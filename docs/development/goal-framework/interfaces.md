@@ -240,3 +240,36 @@ The standalone record checks validate data only. Authority checks take a synchro
 No repository adapter is installed by this package. The contracts perform no network, merge, dispatch, budget reservation, or workspace mutation.
 
 Audit output updates the original issue with accepted criteria, remaining defects, exact evidence, authorized next step and metric coverage. Goal #362 gets phase/activation summaries. No duplicate live-status JSON in repository files; `plan.json` is a stable allocation map, not a runtime database.
+# Operator exact-input interface
+
+The external Node 22 `adapters/operator-task-start.mjs --request <absolute-json>`
+port is a manual operator route. Its closed request schema, required review
+pins and copy/paste usage are in [execution](execution.md#external-operator-task-start-bounded-gf-06-increment).
+It fetches only the fixed repository's current open non-PR task, requires the
+reviewed body digest and both `inspectV3Body` and merged `validate_task` parser
+agreement, and rejects embedded issue pointers. Dependency ambiguity refuses.
+`mergedV3Parser` and `observeWorkspace` expose local facts separately from the
+existing authenticated `pinnedV3Parser` and `inspectWorkspace` wrappers; they
+do not accept fabricated verification callbacks. Existing supervised contracts
+retain their external attestation prerequisites.
+
+`PFM_OPERATOR_BOOTSTRAP=1` selects the strict helper checks under an explicit
+operator transport. Its absolute Git/Python and main/head/local-head/receipt
+pins are supplied by the entrypoint, not an authority signature. It cannot be
+combined with supervisor transport or ordinary/test/recovery fallbacks.
+`PFM_OPERATOR_PREFLIGHT=1` is a read-only reobservation using those same checks;
+it emits actual readiness/receipt/preflight evidence without preparation.
+The operator extension permits reuse and explicitly reviewed descendant drift
+only for clean unpublished absent-receipt worktrees. Ordinary and supervised
+preparation keep their existing behavior and never gain that reuse exception.
+
+Preparation returns `PREPARATION_ONLY`, actual output digests, receipt status,
+and unknown hook trust/acceptance. An optional genuinely human-confirmed
+foreground launch delivers exact full body bytes through one fixed CLI argv.
+`MANUAL_CLI_RETURNED` records only the interactive process return; independent
+hook review is required. Refusals expose finite redacted codes, with no raw
+issue, receipt, credentials or session payloads. Partial/uncertain effects keep
+coordination evidence and forbid automatic retry. No result is a grant,
+reservation, native ID, lifecycle terminal/settlement proof, scheduling
+activation, or hard prewrite/precharge control. Inline manual transport cannot
+satisfy native prepared-receipt/issue binding or supervised handoff admission.

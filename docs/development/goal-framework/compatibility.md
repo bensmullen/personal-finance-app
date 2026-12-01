@@ -192,3 +192,30 @@ continues after cancellation. GF-06/P3 hybrid acceptance and GF-07 dispatch
 require both certifications. GF-09 can compare measured phase time, CI
 runner minutes, avoided retries, host cost and acceptance latency before
 changing defaults.
+# Manual operator transport compatibility
+
+GF-06's bounded operator task-start increment consolidates the independently
+reviewed V3 CLI route. It preserves supervised-preparation, supervised-handoff,
+bootstrap-host, authorization, lifecycle, resource/reservation and runner
+boundaries. The only new strict-helper reuse/drift exception is operator-owned
+and requires exact reviewed pins, an unpublished clean linked owner, absent
+receipt and no unique commits. Published branches never merge/rebase main.
+
+Existing first-party Remote project selection and issue pointers remain manual
+options where available. Inline CLI delivery preserves complete saved-body
+bytes and avoids Desktop paste transformations, but requires a frozen issue
+through the turn because it lacks pointer-bound live authority checks. Runtime
+DNS and host authentication can still refuse. The #148 reported publication
+and prior path typo are manual observations, not native certification. Git
+readiness remains distinct from hook trust (#382); actual hook producer and
+canonical value tests cover the port seam (#381). Explicit primitive failures
+retain capability-aware refusal (#39), with exact live inline transport (#353).
+
+Fixtures provide synthetic host/CLI/human evidence only. No local model turn,
+canary, cloud/app-server, scheduling or native admission ran in engineering or
+CI. GF-R06/R07/R09/R12/R22/R23 and GF-V06/V07/V09/V12/V22/V23 remain bounded
+by GF-A01/A03/A04/A07. Full GF-06/P3 stays open on #368, #369 stays blocked;
+#364–367 and accepted #380/#383/#384/#385 increments are unchanged. No plan,
+register, roadmap, dependency or source-authority change is implied. After
+merge, separately approved local then cloud native canaries remain prerequisites
+to GF-07. See [operator execution](execution.md#external-operator-task-start-bounded-gf-06-increment).

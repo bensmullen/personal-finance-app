@@ -14,7 +14,7 @@ export function readBoundedFile(path, limit) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);
-    requireResource(info.isFile() && info.size <= limit, 'FILE_BOUND');
+    requireResource(info.isFile() && info.nlink === 1 && info.size <= limit, 'FILE_BOUND');
     const buffer = Buffer.alloc(info.size + 1);
     let offset = 0;
     while (offset < buffer.length) {
@@ -33,7 +33,7 @@ function stat(path) {
   return lstatSync(path, { throwIfNoEntry: false });
 }
 
-function receiptAt(directory, branch) {
+export function receiptAt(directory, branch) {
   const codex = join(directory, '.codex');
   if (!stat(codex)) return { status: 'absent' };
   requireResource(stat(codex)?.isDirectory(), 'WORKTREE_RECEIPT_PATH');
@@ -124,6 +124,14 @@ export function inspectWorkspace({ directory, git, environment, repository, base
     && identifier.test(environment ?? '') && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repository)
     && sha.test(base) && Array.isArray(additionalPaths) && additionalPaths.length <= 256, 'WORKTREE_INPUT');
   resourceAttest(verify, 'readonly_git_environment', { directory, git, environment, repository });
+  return observeWorkspace({ directory, git, environment, repository, base, additionalPaths });
+}
+
+// Local facts are separate from the authenticated supervised wrapper.
+export function observeWorkspace({ directory, git, environment, repository, base, additionalPaths = [] }) {
+  requireResource(isAbsolute(directory) && realpathSync(directory) === directory && isAbsolute(git)
+    && identifier.test(environment ?? '') && /^[a-z0-9-]+\/[a-z0-9_.-]+$/.test(repository)
+    && sha.test(base) && Array.isArray(additionalPaths) && additionalPaths.length <= 256, 'WORKTREE_INPUT');
   const read = gitReader(git, directory);
   const get = (args, exits) => read(args, exits).trimEnd();
   requireResource(get(['rev-parse', '--show-toplevel']) === directory, 'WORKTREE_ROOT');

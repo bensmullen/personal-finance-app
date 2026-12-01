@@ -116,6 +116,162 @@ contains no production installation for those services.
    Keep the supervised result `PREPARATION_ONLY` while the independent
    pre-write and pre-charge handshake is unresolved.
 
+## External operator task start (bounded GF-06 increment)
+
+`tools/codex/goal-framework/adapters/operator-task-start.mjs` consolidates the
+manual exact-input CLI route. Run it **outside an implementation turn**, using
+Node 22 from independently reviewed merged source. It is a human operator tool,
+not the supervised runner. Do not run a model turn or canary in implementation
+or CI. Full GF-06/P3 and #368 remain open; #369 remains blocked.
+
+Independently review the open task issue, its full saved-body SHA-256, exact
+branch, current live main SHA, source checkout and installed CLI version/hash.
+Keep these dispatch pins in a private JSON request outside the checkout. A
+fetch by this tool does not approve its own inputs. Any changed pin needs
+renewed review. The dependency endpoint must report no declared blockers;
+unavailable/ambiguous dependency authority is a refusal, not inferred approval.
+Review dependencies described in the task as well before approving its digest.
+
+First use the canonical checkout's `git worktree list --porcelain` to discover
+the exact unique registered owner of the reviewed target branch. Select the
+literal registered `worktree` path paired with its exact `branch refs/heads/...`
+line; never transcribe a generated slug or search home directories. If there
+is no owner, select an explicit new absolute target with an existing canonical
+parent. The entrypoint repeats this discovery in the approved source roots.
+The source must be clean, at the reviewed current main, and contain this merged
+entrypoint. Use a fresh isolated canonical source if a historical squashed
+feature worktree/receipt is retained. Never delete historical evidence to fit
+this route, and do not use #148 or its worktrees.
+
+The following is one preparation invocation. Set each variable to its
+independently reviewed value first. `PFM_CANONICAL_SOURCE` is the verified
+absolute source checkout, `PFM_OPERATOR_NODE` the installed absolute Node 22,
+and `PFM_OPERATOR_REQUEST` an absolute private JSON file. The request itself
+uses **no** environment variables, substitutions, or relative paths.
+
+```bash
+cd -- "${PFM_CANONICAL_SOURCE:?set the verified absolute merged source checkout}" &&
+git worktree list --porcelain &&
+"${PFM_OPERATOR_NODE:?set the reviewed absolute Node 22 path}" \
+  tools/codex/goal-framework/adapters/operator-task-start.mjs \
+  --request "${PFM_OPERATOR_REQUEST:?set the private absolute reviewed request file}"
+```
+
+Request schema (replace every bracketed value; this is a template, not dispatch
+approval). All fields are required, including explicit nulls. Paths identify
+already installed executables, resolved to their real absolute paths. No tool
+is installed or discovered through PATH. `source_roots` lists only additional
+explicitly approved canonical repositories when needed, otherwise `[]`.
+
+```json
+{
+  "issue": 400,
+  "body_sha256": "<reviewed full UTF8 saved-body SHA256>",
+  "branch": "codex/<reviewed task branch>",
+  "main": "<reviewed live main SHA>",
+  "source": "<verified canonical merged source absolute path>",
+  "source_roots": [],
+  "target": "<exact registered owner or explicit new absolute path>",
+  "mode": "new",
+  "head": null,
+  "prior_base": null,
+  "prior_owner": null,
+  "cli": "<private pinned separately managed first-party CLI absolute path>",
+  "cli_version": "<reviewed numeric executable version>",
+  "cli_sha256": "<reviewed executable SHA256>",
+  "git": "<reviewed real absolute Git path>",
+  "bash": "<reviewed real absolute Bash path>",
+  "python": "<reviewed compatible real absolute Python path>",
+  "gh": "<reviewed real absolute authenticated GitHub CLI path>"
+}
+```
+
+For resume, set `mode` to `resume`, `head` to the exact independently approved
+published feature SHA, and `prior_owner` to an operator-confirmed object:
+`{"stopped":true,"published_head":"<same head>","local_head":"<observed old local head>",
+"receipt_sha256":"<observed closed receipt SHA256 or absent>","owner":"<prior session identity>",
+"authorization_id":"<prior authorization identity>","contract_identity":"<exact prior TASK_IDENTITY>"}`.
+The old writer must actually have stopped, including when the target receipt
+is absent. Inline receipts identify `contract:<hash>`, not an issue number.
+For a closed receipt the pointer/state hash and all listed identities must
+match the actual state. An absent/deleted remote branch is never stopped-owner
+proof. No automatic supersession, receipt edits or stale-lock recovery occur.
+
+An existing clean unpublished linked branch with no upstream and absent receipt
+can be reobserved at the same main. A compatible descendant main requires
+independent compatibility review of both exact commits and `prior_base` equal
+to that branch's exact old base. Only this reviewed unpublished case may fast
+forward. Published resume uses the exact approved remote head, allowing only
+a proven behind fast-forward. Unique/unpushed/diverged work, unexpected remote
+refs, dirty state, locked/duplicate/foreign registrations and unreviewed drift
+are refusals. Old worktrees, branches, receipts and commits survive unchanged.
+
+Host Git runs with system/global config disabled, no prompting, fixed safety
+overrides and the strict helper's local-config allowlist. Existing SSH host
+authentication can be used; HTTPS requiring an excluded credential helper
+can refuse. GitHub reads use the explicitly selected `gh` and existing host
+authentication. Unsupported strict host transport is a finite refusal; do not
+enable supervisor variables, add a production fixture override or fall back to
+ordinary bootstrap. Python must provide `fcntl.flock` and no-follow reads.
+The CLI must be a stable bounded regular executable with canonical private
+ancestry and no unsafe write permissions. Concurrent installers/updates or
+other writers to these tool paths must be excluded by the operator. Streaming
+hash and identity checks repeat before delivery; a substituted tool refuses.
+The pinned numeric `cli_version` must match the executable's exact
+`codex-cli <version>` version line; unknown output formats refuse.
+
+Preparation runs only reviewed Git preparation and read-only preflight. It
+returns compact digest/disposition evidence. `readiness=helper-prepared` means
+new strict helper output was parsed; `readiness=reobserved` means an existing
+workspace passed actual read-only helper reobservation. Both carry real helper
+`PR_WORKTREE_READY`, `PR_TASK_RECEIPT` and `PREFLIGHT_OK` output digests.
+Neither creates a task receipt or launches a model. Keep hook trust
+`unknown/approval-required` and acceptance `unobserved`.
+
+Only a separately approved foreground manual session may add `--launch`:
+
+```bash
+cd -- "${PFM_CANONICAL_SOURCE:?set the verified absolute merged source checkout}" &&
+"${PFM_OPERATOR_NODE:?set the reviewed absolute Node 22 path}" \
+  tools/codex/goal-framework/adapters/operator-task-start.mjs \
+  --request "${PFM_OPERATOR_REQUEST:?set the private absolute reviewed request file}" --launch
+```
+
+The controlling interactive terminal must type the fresh exact confirmation
+digest binding issue/body, branch/head, CLI and stopped-owner statement. This
+permits just the pinned CLI with exact target cwd, fixed `--no-daemon --sandbox
+workspace-write --ask-for-approval on-request`, and the complete untrimmed UTF8
+body as one positional argv element. It never appends an issue pointer, uses a
+shell/eval/clipboard, auto-approves trust, edits hooks, or switches transport.
+Issue bodies over 96 KiB and unsupported argv/process primitives refuse.
+SessionStart, UserPromptSubmit and first mutation hooks remain authoritative.
+Human project/hook trust choices remain genuine. A zero CLI exit is not proof
+of hook acceptance or a native control guarantee. Active/prepared or ambiguous
+outcomes retain evidence and stop; do not start a second executor.
+
+The issue is delivered inline: there is no pointer-bound live issue recheck
+during the model turn. **Keep the approved issue frozen for the whole turn.**
+The tool re-fetches the issue and main/feature refs before preparation and
+immediately before delivery. Its common-directory `pfm-operator-task-start.lock`
+serializes its own starts on this host; it is neither global fencing nor the
+hook's policy lock. A crash/partial result preserves that directory for
+read-only operator reconciliation. Never delete it or rerun automatically.
+The policy lock is tested nonblocking and is never held across launch.
+
+Normal first-party Remote remains available for human project selection and
+pointer submission where supported; no third-party remote app is introduced.
+The #148 reported CLI publication is manual evidence only. Runtime DNS can
+prevent live issue lookup, and Desktop paste can rewrite/truncate exact input.
+The earlier path typo reinforces using Git registration and exact printed
+worktree selection. None of those observations verifies native trust, a
+prepared native receipt, pre-write/pre-charge/budget/stop controls or actual
+provider settlement. The fixtures exercise the real parser/bootstrap/hooks
+with synthetic GitHub/CLI/human transport, never a real model turn. Preserve
+accepted #380/#383/#384/#385 increments. After merge, a separately approved
+local native canary, then a separately approved cloud canary, are still needed
+before GF-07. AL-002 keeps task authority compact; AL-003 means publish the
+draft linked to #368, then stop without CI polling.
+
 ## Post-merge local capability observation
 
 Collect one static advisory observation after merge with the reviewed probe.

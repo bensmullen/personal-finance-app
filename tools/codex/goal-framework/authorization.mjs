@@ -19,11 +19,20 @@ print(json.dumps({'errors': errors, 'values': values, 'writes': writes}))
 `;
 
 export function pinnedV3Parser({ source, revision, python, verify }) {
+  const parse = mergedV3Parser({ source, revision, python });
+  const pin = { revision, digest: sha256(source), python };
+  return (issue) => {
+    resourceAttest(verify, 'merged_v3_parser', pin);
+    return parse(issue);
+  };
+}
+
+// Facts only: the operator establishes merged source and interpreter identity.
+export function mergedV3Parser({ source, revision, python }) {
   requireResource(typeof source === 'string' && Buffer.byteLength(source) <= maxIssueBytes
     && /^[a-f0-9]{40}$/.test(revision) && isAbsolute(python), 'PINNED_PARSER_INPUT');
   const pin = { revision, digest: sha256(source), python };
   return (issue) => {
-    resourceAttest(verify, 'merged_v3_parser', pin);
     const offline = inspectV3Body(issue.body);
     requireResource(!offline.allowedPaths.some((path) => /^\.codex\/logs(?:\/|$)/i.test(path)), 'PROTECTED_RUNTIME_PATH');
     const result = spawnSync(python, ['-I', '-B', '-c', parserBridge], {
