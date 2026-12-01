@@ -10,6 +10,7 @@ import { applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically, cl
   visitOverlappingPayrollHealthPostings } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
+import { domainId } from "../../../../src/identity/index.js";
 import { compileHouseholdKernel, exportHouseholdReplayCheckpointRoots, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import type { HouseholdOperationFacts } from "../../../../src/simulation/r3/domainOperations.js";
@@ -127,7 +128,7 @@ describe("#280 authentic issuer and elected aftertax premium household BANK debi
     state.accounts[payrollAccount] = { id: payrollAccount, ownerId: ids.other, kind: "checking", cash: money("0") };
     applyPayrollHealthTransactionAtomically(state, original.transaction, original.deduction, f.context);
     const healthDeduction = payrollHealthPostingEvidence(state, original.transaction.id, f.context);
-    expect(healthDeduction).toEqual(original.deduction);
+    expect(canonicalSerialize(healthDeduction)).toBe(canonicalSerialize(original.deduction));
     expect(Object.values(state.d2PostedTransactions!)).toHaveLength(1);
     const before = canonicalSerialize(state);
     const facts = { cash: { payrollWithholding: [{ healthDeduction }] } } as unknown as HouseholdOperationFacts;
@@ -164,11 +165,20 @@ describe("#280 authentic issuer and elected aftertax premium household BANK debi
     expect(matches(state)).toEqual([]);
     expect(matches(candidate)).toEqual([original.transaction.id]);
     expect(matches(cold)).toEqual([original.transaction.id]);
-    expect(matches(cold, { ...scope, householdId: ids.person })).toEqual([]);
+    expect(matches(cold, { ...scope, householdId: domainId("household", "28000000-0000-4000-8000-000000000099") })).toEqual([]);
     expect(matches(cold, { ...scope, start: end, end: instant("2031-02-01T00:00:00.000Z") })).toEqual([]);
     expect(matches(cold, { ...scope, start: instant("2026-01-01T00:00:00.000Z"), end: start })).toEqual([]);
     expect(matches(cold, { ...scope, memberIds: [] })).toEqual([]);
     expect(matches(cold, { ...scope, memberIds: [], payerId: ids.other })).toEqual([original.transaction.id]);
+    const f = fixture({ card: false });
+    expect(f.admissions[0]!.admittedOperationIds).toHaveLength(1);
+    const denied = runHouseholdKernel({ kernel: f.kernel, runContext: run, overlay: { reconciledOpeningState: cold } });
+    expect(denied.status).toBe("incomplete");
+    expect(denied.diagnostics).toContainEqual(expect.objectContaining({ message: "DUPLICATE_PREMIUM_PAYROLL_ROUTE" }));
+    expect(canonicalSerialize(denied.state)).toBe(canonicalSerialize(cold));
+    const replaced = cloneAuthoritativeState(candidate);
+    replaced.d2PostedTransactions = {};
+    expect(() => matches(replaced)).toThrow("Posting proof history changed");
     control.payroll = { ...control.payroll, deduction: { ...control.payroll.deduction, employeeAmount: money("299") } };
     expect(() => matches(cold)).toThrow();
   });

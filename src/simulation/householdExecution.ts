@@ -421,9 +421,10 @@ const runCompiledHouseholdProjectionInternal = (
   const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
   const participantIds = new Set(participants.map(participant => participant.id));
   const countParticipantWork = (counts: Readonly<Record<string, number>>) => performance.counters(counts);
-  const dispatch = externalParticipants.size === 0 && participantIds.size === participants.length
-    ? planPremiumGuardDispatch(participants, compiled.cashFlowInput?.expenses ?? [], countParticipantWork) : participants;
-  const observers = dispatch.filter(entry => !("id" in entry) || entry.observe !== undefined);
+  const { dispatch, validateDueBinding, hasInvalidBinding } = planPremiumGuardDispatch(participants,
+    compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, countParticipantWork,
+    externalParticipants.size === 0 && participantIds.size === participants.length);
+  const observers = dispatch.filter(entry => !("id" in entry) || (entry.observe !== undefined && !hasInvalidBinding(entry)));
   if (String(runContext.scenarioId) !== compiled.scenarioIdentity)
     throw new ValidationError({
       severity: "error",
@@ -524,6 +525,7 @@ const runCompiledHouseholdProjectionInternal = (
         additional.push(...participant.prepare(periodContext, period, investmentOpening));
         continue;
       }
+      validateDueBinding(participant, period);
       const external = externalParticipants.has(participant);
       if (external) observeAuthoritativeSourceHistory(investmentOpening, runContext);
       const participantOpening: OperationState = {

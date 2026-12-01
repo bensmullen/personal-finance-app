@@ -671,6 +671,7 @@ export class PersistentStringIndex<T> {
     for (const [key, value] of entries) this.set(key, value);
   }
   get size(): number { return indexSize(this.#root); }
+  sharesRoot(other: PersistentStringIndex<T>): boolean { return this.#root === other.#root; }
   fork(): PersistentStringIndex<T> {
     const next = new PersistentStringIndex<T>();
     next.#root = this.#root;
@@ -2028,8 +2029,12 @@ export const visitOverlappingPayrollHealthPostings = (state: AuthoritativeState,
   inspect: (source: PayrollHealthSourceBinding, members?: readonly string[]) => void,
   count: (counts: Readonly<Record<string, number>>) => void): void => {
   const history = d2PostingHistories.get(state);
-  if (!history && state.d2PostedTransactions === undefined) return;
-  if (!history) validateD2PostedTransactions(state);
+  const record = state.d2PostedTransactions;
+  if (record === undefined && history === undefined) return;
+  const root = record === undefined ? undefined : indexedRecords.get(record)?.index;
+  if (history === undefined || (record === undefined ? history.index.size !== 0
+    : root === undefined || !history.index.sharesRoot(root)))
+    validateD2PostedTransactions(state);
   const index = d2PostingHistories.get(state)!.payrollIntervals;
   const candidates = new Map<string, PayrollPostingInterval>();
   let visits = 0;

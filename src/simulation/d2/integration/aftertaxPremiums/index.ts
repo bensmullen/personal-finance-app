@@ -242,6 +242,7 @@ interface IndexedPremiumGuard {
   readonly period: Period;
   readonly original: PremiumOriginalReader;
 }
+type PremiumGuardDispatch = readonly (HouseholdKernelParticipant | PremiumGuardGroup)[];
 interface PremiumGuardGroup {
   readonly prepare: (context: RunContext, period: Period, state: AuthoritativeState) => readonly PreparedOperationParticipant<HouseholdOperationFacts>[];
   readonly observe: (rows: readonly ReturnType<typeof qualifyPostedRow>[]) => void;
@@ -255,22 +256,32 @@ export const qualifyPremiumGuardPayrollRows = (facts: HouseholdOperationFacts, o
 /** Internal dispatch only. Restore has the same factory ownership as attach,
  * but a restored date is eligible only when it binds the actual v1 stream. */
 export function planPremiumGuardDispatch(participants: readonly HouseholdKernelParticipant[],
-  expenses: readonly RecurringExpenseStream[], count: CountWork): readonly (HouseholdKernelParticipant | PremiumGuardGroup)[] {
+  expenses: readonly RecurringExpenseStream[], householdId: string | undefined, count: CountWork, useGroups: boolean): {
+    readonly dispatch: PremiumGuardDispatch;
+    readonly validateDueBinding: (participant: HouseholdKernelParticipant, period: Period) => void;
+    readonly hasInvalidBinding: (participant: HouseholdKernelParticipant) => boolean;
+  } {
   const streams = new Map<string, RecurringExpenseStream | undefined>();
   for (const expense of expenses) if (expense.householdExpenseSource?.original.family === "health_premium") {
     const key = canonicalSerialize(expense.householdExpenseSource.original);
     streams.set(key, streams.has(key) ? undefined : expense);
   }
+  const mismatches = new Map<HouseholdKernelParticipant, Instant>();
   const indexGuard = (participant: HouseholdKernelParticipant, order: number): IndexedPremiumGuard | undefined => {
     const entry = ownedParticipants.get(participant);
     if (!entry) return undefined;
     const { binding } = entry, c = binding.context;
-    if (!c || typeof c !== "object") return undefined;
     const stream = streams.get(canonicalSerialize(binding.source.original));
-    if (!stream || !same(stream.householdExpenseSource, binding.source) || c.direction !== "debit"
+    if (stream?.recurrence?.kind !== "utc_monthly") return undefined;
+    const eventAt = stream.recurrence.anchor;
+    if (!c || typeof c !== "object" || !same(stream.householdExpenseSource, binding.source) || c.direction !== "debit"
+      || c.householdId !== householdId
       || c.personId !== stream.ownerId || c.bankAccountId !== stream.paymentAccountId
       || c.eventId !== `settlement:obligation:recognition:expense:${stream.id}:${c.eventAt}`
-      || stream.recurrence?.kind !== "utc_monthly" || c.eventAt !== stream.recurrence.anchor) return undefined;
+      || c.eventAt !== eventAt) {
+      mismatches.set(participant, eventAt);
+      return undefined;
+    }
     try {
       const date = civilDate(instant(c.eventAt).slice(0, 10));
       const period = { start: at(`${date.slice(0, 7)}-01`), end: at(monthEnd(date)) };
@@ -301,7 +312,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
         selected.push(guard);
       }
       count({ premiumGuardDateIndexVisits: visits });
-      return selected.sort((a, b) => a.order - b.order);
+      return selected;
     };
     const read = (guard: IndexedPremiumGuard) => {
       const d = guard.original();
@@ -313,7 +324,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
       prepare(context, period, state) {
         count({ premiumGuardGroupPreparations: 1 });
         return select(guard => guard.binding.context.eventAt < period.start,
-          guard => guard.binding.context.eventAt < period.end).map(guard => {
+          guard => guard.binding.context.eventAt < period.end).sort((a, b) => a.order - b.order).map(guard => {
           count({ premiumGuardPreparations: 1 });
           checkRunContext(guard.binding, context);
           const d = read(guard);
@@ -324,11 +335,16 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
       },
       observe(rows) {
         count({ premiumGuardGroupObservations: 1 });
-        for (const { source, members } of rows) {
-          for (const guard of select(g => g.period.end <= source.periodStart, g => g.period.start < source.periodEnd)) {
-            count({ premiumGuardObservations: 1 });
-            inspectPremium(read(guard), source, members);
-          }
+        const matches: { guard: IndexedPremiumGuard; row: (typeof rows)[number] }[] = [];
+        for (const row of rows) {
+          const { source } = row;
+          for (const guard of select(g => g.period.end <= source.periodStart, g => g.period.start < source.periodEnd))
+            matches.push({ guard, row });
+        }
+        matches.sort((a, b) => a.guard.order - b.guard.order);
+        for (const { guard, row: { source, members } } of matches) {
+          count({ premiumGuardObservations: 1 });
+          inspectPremium(read(guard), source, members);
         }
       },
     };
@@ -337,7 +353,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
   let pending: IndexedPremiumGuard[] = [];
   for (const [order, participant] of participants.entries()) {
     const guard = indexGuard(participant, order);
-    if (guard) pending.push(guard);
+    if (guard && useGroups) pending.push(guard);
     else {
       if (pending.length) plan.push(group(pending));
       pending = [];
@@ -345,7 +361,10 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
     }
   }
   if (pending.length) plan.push(group(pending));
-  return plan;
+  return { dispatch: plan, hasInvalidBinding: participant => mismatches.has(participant), validateDueBinding(participant, period) {
+    const due = mismatches.get(participant);
+    if (due !== undefined && due >= period.start && due < period.end) reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+  } };
 }
 
 /** Optional physical adapter: all money is executed by VS2. Each confirmed occurrence gets

@@ -7,5 +7,9 @@ import { installRecurringSources, recurringFixture } from "./recurringSources.js
 const { artifact, selected, count } = JSON.parse(readFileSync(process.env.PFM_C1_PAYLOAD!, "utf8"));
 installRecurringSources();
 recurringFixture(count);
-const result = replayHouseholdForecastWindow(restorePortableHouseholdReplayArtifact(artifact), selected);
-process.stdout.write(JSON.stringify({ state: canonicalSerialize(result.state) }));
+const restored = restorePortableHouseholdReplayArtifact(artifact);
+const results = (selected as readonly Parameters<typeof replayHouseholdForecastWindow>[1][]).map(window => {
+  const result = replayHouseholdForecastWindow(restored, window);
+  return { state: canonicalSerialize(result.state), periods: canonicalSerialize(result.periods) };
+});
+process.stdout.write(JSON.stringify(results));
