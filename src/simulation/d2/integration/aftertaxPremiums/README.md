@@ -39,3 +39,27 @@ sources append no expense for the affected coverage. Empty input preserves the
 baseline kernel. This adapter does not wire canonical/editor input into defaults
 or complete C1/D2. See the independent integration evidence under
 `test/d2/integrated/aftertaxPremiums/README.md`.
+
+## Recurring payroll exclusivity
+
+Household execution groups contiguous native v1 premium guards when their
+immutable event bindings match the associated month-bounded expense streams.
+The groups use date lookups for due preparation and for overlap with each
+independently qualified, actually posted elected wage. They retain the original
+participant identities, fingerprint inputs and portable codec. Direct calls,
+external callback runs and ambiguous bindings use individual guards.
+
+Opening history uses a private persistent index of canonical payroll posting
+references. Household, plan or coverage, payer or qualified member, and
+half-open bounds narrow the query. Each candidate is independently requalified
+and checked against the indexed scope and interval. Candidate forks share roots
+and cold archival validation rebuilds the index. Selected BANK and original
+checks and complete outward history observation still apply.
+
+The recurring integration witness logs 1, 12 and 24 signed payroll and premium
+occurrences. It reports prior dispatch work derived from the observed operation
+count and canonical payroll inventory, current callback and interval visits,
+publisher reads, and consumed envelope bytes. Source counts at the performance
+release boundary distinguish the final committed-history observation from
+internal guard work. The witness also exercises individual dispatch with an
+external callback and checks a supported wage-only reference path.

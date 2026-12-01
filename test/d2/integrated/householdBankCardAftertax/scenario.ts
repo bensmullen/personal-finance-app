@@ -42,8 +42,10 @@ export function payrollOriginal() {
 export const control: { card?: (d: CardBankDocument) => CardBankDocument | undefined;
   premium?: (d: AftertaxPremiumOriginal) => AftertaxPremiumOriginal | undefined;
   bank?: (d: HouseholdBankOriginalInventory) => HouseholdBankOriginalInventory | undefined;
+  payroll?: ReturnType<typeof payrollOriginal>;
   premiumReads: number; bankReads: number; legacy: boolean } = { premiumReads: 0, bankReads: 0, legacy: false };
 export const reset = () => { delete control.card; delete control.premium; delete control.bank;
+  delete control.payroll;
   control.premiumReads = 0; control.bankReads = 0; control.legacy = false; };
 export const context = (months = 2) => createRunContext({ runId: runId("203a0000-0000-4000-8000-000000000006"),
   scenarioId: scenarioId("203a0000-0000-4000-8000-000000000007"), asOf: instant("2026-03-02T00:00:00.000Z"),
@@ -107,7 +109,7 @@ export function premiumOriginal(n = 0): AftertaxPremiumOriginal {
 }
 export function install(): void {
   registerPayrollHealthSourceAuthority({ qualify: binding => {
-    const original = payrollOriginal();
+    const original = control.payroll ?? payrollOriginal();
     return canonicalSerialize(binding) === canonicalSerialize(original.deduction.source)
       ? { status: "qualified", ...original } : { status: "incomplete", reason: "source_not_qualified" };
   } });

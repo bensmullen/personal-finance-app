@@ -635,30 +635,31 @@ interface IndexNode<T> {
   readonly right: IndexNode<T> | undefined;
   readonly height: number;
   readonly size: number;
+  readonly maxEnd?: Instant;
 }
 const indexHeight = <T>(node: IndexNode<T> | undefined): number => node?.height ?? 0;
 const indexSize = <T>(node: IndexNode<T> | undefined): number => node?.size ?? 0;
 const indexNode = <T>(key: string, value: T, left?: IndexNode<T>, right?: IndexNode<T>): IndexNode<T> =>
   ({ key, value, left, right, height: 1 + Math.max(indexHeight(left), indexHeight(right)), size: 1 + indexSize(left) + indexSize(right) });
-const indexRotateLeft = <T>(node: IndexNode<T>): IndexNode<T> => {
+const indexRotateLeft = <T>(node: IndexNode<T>, build = indexNode<T>): IndexNode<T> => {
   const right = node.right!;
-  return indexNode(right.key, right.value, indexNode(node.key, node.value, node.left, right.left), right.right);
+  return build(right.key, right.value, build(node.key, node.value, node.left, right.left), right.right);
 };
-const indexRotateRight = <T>(node: IndexNode<T>): IndexNode<T> => {
+const indexRotateRight = <T>(node: IndexNode<T>, build = indexNode<T>): IndexNode<T> => {
   const left = node.left!;
-  return indexNode(left.key, left.value, left.left, indexNode(node.key, node.value, left.right, node.right));
+  return build(left.key, left.value, left.left, build(node.key, node.value, left.right, node.right));
 };
-const indexBalance = <T>(node: IndexNode<T>): IndexNode<T> => {
+const indexBalance = <T>(node: IndexNode<T>, build = indexNode<T>): IndexNode<T> => {
   const difference = indexHeight(node.left) - indexHeight(node.right);
   if (difference > 1) {
     const left = node.left!;
     return indexRotateRight(indexHeight(left.left) >= indexHeight(left.right) ? node
-      : indexNode(node.key, node.value, indexRotateLeft(left), node.right));
+      : build(node.key, node.value, indexRotateLeft(left, build), node.right), build);
   }
   if (difference < -1) {
     const right = node.right!;
     return indexRotateLeft(indexHeight(right.right) >= indexHeight(right.left) ? node
-      : indexNode(node.key, node.value, node.left, indexRotateRight(right)));
+      : build(node.key, node.value, node.left, indexRotateRight(right, build)), build);
   }
   return node;
 };
@@ -1983,10 +1984,78 @@ interface D2PostingHistory {
   /** References into the same archive; legacy families need no additional scan. */
   readonly sourceProofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly s4Proofs: PersistentStringIndex<D2PostedTransactionProof>;
+  readonly payrollIntervals: PersistentStringIndex<IndexNode<PayrollPostingInterval>>;
   readonly fixedLoanTotals: PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>;
   readonly identities: AuthoritativeIdentityRegistry;
 }
 const d2PostingHistories = new WeakMap<AuthoritativeState, D2PostingHistory>();
+interface PayrollPostingInterval {
+  readonly proof: D2PostedTransactionProof;
+  readonly start: Instant;
+  readonly end: Instant;
+  readonly scopes: readonly string[];
+}
+const payrollScopes = (householdId: string, planId: string, coverageId: string, owner: string, members: readonly string[]) =>
+  [["plan", planId], ["coverage", coverageId]].flatMap(([kind, id]) =>
+    [JSON.stringify([householdId, kind, id, "payer", owner]),
+      ...[...new Set(members)].sort().map(member => JSON.stringify([householdId, kind, id, "member", member]))]);
+const payrollInterval = (proof: D2PostedTransactionProof, source: PayrollHealthSourceBinding,
+  members: readonly string[] = [source.ownerId]): PayrollPostingInterval =>
+  ({ proof, start: source.periodStart, end: source.periodEnd,
+    scopes: payrollScopes(source.householdId, source.planId, source.coverageId, source.ownerId, members) });
+const payrollIntervalNode = (key: string, value: PayrollPostingInterval, left?: IndexNode<PayrollPostingInterval>,
+  right?: IndexNode<PayrollPostingInterval>): IndexNode<PayrollPostingInterval> => {
+  let maxEnd = value.end;
+  if (left?.maxEnd !== undefined && left.maxEnd > maxEnd) maxEnd = left.maxEnd;
+  if (right?.maxEnd !== undefined && right.maxEnd > maxEnd) maxEnd = right.maxEnd;
+  return { ...indexNode(key, value, left, right), maxEnd };
+};
+const appendPayrollInterval = (index: D2PostingHistory["payrollIntervals"], value: PayrollPostingInterval): void => {
+  const key = `${value.start}:${value.proof.transaction.id}`;
+  const insert = (node: IndexNode<PayrollPostingInterval> | undefined): IndexNode<PayrollPostingInterval> => {
+    if (!node) return payrollIntervalNode(key, value);
+    return indexBalance(key < node.key ? payrollIntervalNode(node.key, node.value, insert(node.left), node.right)
+      : payrollIntervalNode(node.key, node.value, node.left, insert(node.right)), payrollIntervalNode);
+  };
+  for (const scope of value.scopes) index.set(scope, insert(index.get(scope)));
+};
+
+/** Internal query over canonical posting references. Each selected proof is
+ * independently requalified before its metadata is returned to the guard. */
+export const visitOverlappingPayrollHealthPostings = (state: AuthoritativeState, context: D2SettlementSourceContext,
+  premium: { readonly householdId: string; readonly planId: string; readonly coverageId: string;
+    readonly payerId: string; readonly memberIds: readonly string[]; readonly start: Instant; readonly end: Instant },
+  inspect: (source: PayrollHealthSourceBinding, members?: readonly string[]) => void,
+  count: (counts: Readonly<Record<string, number>>) => void): void => {
+  const history = d2PostingHistories.get(state);
+  if (!history && state.d2PostedTransactions === undefined) return;
+  if (!history) validateD2PostedTransactions(state);
+  const index = d2PostingHistories.get(state)!.payrollIntervals;
+  const candidates = new Map<string, PayrollPostingInterval>();
+  let visits = 0;
+  const visit = (node: IndexNode<PayrollPostingInterval> | undefined): void => {
+    if (!node) return;
+    visits++;
+    if (node.maxEnd! <= premium.start) return;
+    visit(node.left);
+    if (node.value.start >= premium.end) return;
+    if (node.value.end > premium.start) candidates.set(node.value.proof.transaction.id, node.value);
+    visit(node.right);
+  };
+  const scopes = payrollScopes(premium.householdId, premium.planId, premium.coverageId, premium.payerId, premium.memberIds);
+  for (const scope of scopes) visit(index.get(scope));
+  count({ premiumPayrollHistoryScopeLookups: scopes.length, premiumPayrollHistoryIndexVisits: visits,
+    premiumPayrollHistoryCandidates: candidates.size });
+  for (const id of [...candidates.keys()].sort()) {
+    const interval = candidates.get(id)!, proof = interval.proof;
+    const composite = householdPayrollHealthPostingEvidence(proof, context);
+    const source = (composite?.deduction ?? requalifyPayrollHealthPosting(proof, context)).source;
+    const observed = payrollInterval(proof, source, composite?.memberIds);
+    if (observed.start !== interval.start || observed.end !== interval.end || !samePaymentValue(observed.scopes, interval.scopes))
+      d2Invalid("Payroll health posting scope or interval changed");
+    inspect(source, composite?.memberIds);
+  }
+};
 const validatePayrollHealthPosting = (state: AuthoritativeState, proof: D2PostedTransactionProof): void => {
   const r = proof.registration;
   if (r.kind !== "payroll_health_deduction") return;
@@ -2444,6 +2513,7 @@ export const validateD2PostedTransactions = (state: AuthoritativeState): void =>
   const sources = previous?.sources.fork() ?? new PersistentStringIndex<D2PostingRegistration>();
   const sourceProofs = previous?.sourceProofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
+  const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
   const fixedLoanTotals = previous?.fixedLoanTotals.fork() ?? new PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>();
   const priorIds = previous === undefined ? undefined : identityIndexes.get(previous.identities), nextIds = identityIndexes.get(state.identities);
   const checkIds = (proof: D2PostedTransactionProof, commitment = d2PostingKey(proof)): void => {
@@ -2512,9 +2582,13 @@ export const validateD2PostedTransactions = (state: AuthoritativeState): void =>
         JSON.stringify([r.kind, "claim", r.deduction.source.claimId])];
     // Check the newly archived posting again after establishing its journal
     // and identity binding. Composite payroll also indexes its health claim.
-    const healthSource = r.kind === "household_domain"
-      ? qualifyHouseholdPosting(proof.transaction, r.evidence)?.deduction.source : undefined;
-    if (healthSource) sourceKeys.push(JSON.stringify(["payroll_health_deduction", "claim", healthSource.claimId]));
+    const health = r.kind === "household_domain" ? qualifyHouseholdPosting(proof.transaction, r.evidence) : undefined;
+    if (health) {
+      sourceKeys.push(JSON.stringify(["payroll_health_deduction", "claim", health.deduction.source.claimId]));
+      appendPayrollInterval(payrollIntervals, payrollInterval(proof, health.deduction.source, health.memberIds));
+    } else if (r.kind === "payroll_health_deduction") {
+      appendPayrollInterval(payrollIntervals, payrollInterval(proof, r.deduction.source));
+    }
     for (const sourceKey of sourceKeys) {
       const prior = sources.get(sourceKey);
       const { role: _role, operationId: _operation, nativeHousehold: attachment, ...binding } = r;
@@ -2583,7 +2657,7 @@ export const validateD2PostedTransactions = (state: AuthoritativeState): void =>
         (r.kind === "card_interest_payment" && !state.liabilities[r.liabilityId] || r.kind === "heloc_phase_service" && !state.liabilities[r.service.liabilityId]))
       d2Invalid("Archived resource removed");
   }
-  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, s4Proofs, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
+  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {
   if (previous !== undefined && (next === undefined || paymentValue(previous) !== paymentValue(next)))
