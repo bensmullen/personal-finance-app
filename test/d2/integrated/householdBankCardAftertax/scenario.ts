@@ -42,8 +42,10 @@ export function payrollOriginal() {
 export const control: { card?: (d: CardBankDocument) => CardBankDocument | undefined;
   premium?: (d: AftertaxPremiumOriginal) => AftertaxPremiumOriginal | undefined;
   bank?: (d: HouseholdBankOriginalInventory) => HouseholdBankOriginalInventory | undefined;
+  payroll?: ReturnType<typeof payrollOriginal>;
   premiumReads: number; bankReads: number; legacy: boolean } = { premiumReads: 0, bankReads: 0, legacy: false };
 export const reset = () => { delete control.card; delete control.premium; delete control.bank;
+  delete control.payroll;
   control.premiumReads = 0; control.bankReads = 0; control.legacy = false; };
 export const context = (months = 2) => createRunContext({ runId: runId("203a0000-0000-4000-8000-000000000006"),
   scenarioId: scenarioId("203a0000-0000-4000-8000-000000000007"), asOf: instant("2026-03-02T00:00:00.000Z"),
@@ -68,22 +70,30 @@ export function request(n = 0): PremiumRequest {
       schedule: { anchor: civilDate(`${period.start.slice(0, 7)}-20`), frequency: "monthly", interval: 1, invalidDay: "skip", amountBasis: "per_occurrence_no_proration" } },
   }] };
 }
-export function confirmation(n = 0): Omit<ConfirmedPremium, "householdExpenseSource"> {
-  return { proposal: proposePremiums(request(n)).proposals[0]!, expenseId: domainId("expense", uuid(10 + n * 4)),
+export function confirmation(n = 0, input = request(n)): Omit<ConfirmedPremium, "householdExpenseSource"> {
+  const quoted = proposePremiums(input);
+  const proposal = quoted.proposals[0];
+  const coverage = input.coverages[0];
+  if (quoted.proposals.length !== 1 || !proposal || !coverage || coverage.route.kind !== "aftertax_bank")
+    throw new Error("Expected one aftertax premium proposal");
+  return { proposal, expenseId: domainId("expense", uuid(10 + n * 4)),
     primitiveIds: { indexGrowth: domainId("primitive-instance", uuid(11 + n * 4)), inflationLink: domainId("primitive-instance", uuid(12 + n * 4)),
       recurrence: domainId("primitive-instance", uuid(13 + n * 4)) }, settlementPriority: n,
-    bank: { accountId: ids.bank, householdId: ids.household, payerId: ids.other, classification: "BANK", evidence: premiumSource() },
-    payable: { liabilityId: payable, householdId: ids.household, payerId: ids.other, coverageId: "elected-coverage", evidence: premiumSource() } };
+    bank: { accountId: domainId("account", coverage.route.sourceAccountId),
+      householdId: proposal.householdId, payerId: proposal.payerId, classification: "BANK", evidence: premiumSource() },
+    payable: { liabilityId: payable, householdId: proposal.householdId, payerId: proposal.payerId,
+      coverageId: proposal.coverageId, evidence: premiumSource() } };
 }
-const raw = (n: number) => ({ version: "1", publishedAt: instant("2026-01-01T12:00:00.000Z"),
-  knownAt: instant("2026-01-01T13:00:00.000Z"), request: request(n), confirmation: confirmation(n) });
-export const source = (n = 0): HouseholdExpenseSourceRef => ({ version: "household-expense-source/v1",
-  bank: { publisherId: "stage-e-bank", sourceId: "shared" }, beneficiary: ids.other,
-  original: { version: "household-economic-original/v1", family: "health_premium", publisherId: "stage-e-coverage",
-    sourceId: `premium:${n}`, revisionId: "1", digest: aftertaxPremiumOriginalDigest(raw(n)) } });
+const raw = (n: number, input: PremiumRequest) => ({ version: "1", publishedAt: instant("2026-01-01T12:00:00.000Z"),
+  knownAt: instant("2026-01-01T13:00:00.000Z"), request: input, confirmation: confirmation(n, input) });
 /** Publisher reconstructs from its own raw elected plan and physical IDs. */
-export function premiumOriginal(n = 0): AftertaxPremiumOriginal {
-  const d = raw(n), b = d.confirmation, p = b.proposal, at = instant(`${p.effectiveAt}T00:00:00.000Z`), c = context();
+export function publishPremiumOriginal(n: number, input: PremiumRequest, c: ReturnType<typeof context>,
+  publisherId: string, bank: HouseholdExpenseSourceRef["bank"]) {
+  const d = raw(n, input), b = d.confirmation, p = b.proposal, at = instant(`${p.effectiveAt}T00:00:00.000Z`);
+  const payer = domainId("person", p.payerId), beneficiary = domainId("person", p.memberIds[0]!);
+  const ref: HouseholdExpenseSourceRef = { version: "household-expense-source/v1", bank, beneficiary,
+    original: { version: "household-economic-original/v1", family: "health_premium", publisherId,
+      sourceId: `premium:${n}`, revisionId: d.version, digest: aftertaxPremiumOriginalDigest(d) } };
   const claimId = `obligation:recognition:expense:${b.expenseId}:${at}`, eventId = `settlement:${claimId}`;
   const premiumTrace = `d2:aftertax-premium:${canonicalSerialize([p.householdId, p.payerId, p.coverageId, p.planId, p.quoteId, p.effectiveAt, p.source, p.memberIds])}`;
   const traces = freezeTraceRefs([premiumTrace, ...p.traceRefs, b.bank.evidence.ruleSnapshotId, b.payable.evidence.ruleSnapshotId,
@@ -92,22 +102,28 @@ export function premiumOriginal(n = 0): AftertaxPremiumOriginal {
   const tx = (id: string, type: string, legs: AccountingLegDraft[]) => createAccountingTransaction({ id: accountingTransactionId(id),
     date: at, type, traceRefs: traces, legs: legs.map(l => createAccountingLeg({ ...l, traceRefs: traces })) });
   const eventContext: HouseholdBankEventContext = { runId: c.runId, asOf: c.asOf, dataCutoff: c.dataCutoff,
-    householdId: ids.household, personId: ids.other, bankAccountId: ids.bank, direction: "debit", eventId, eventAt: at };
-  return { ...d, original: { version: "household-expense-original/v1", context: eventContext, checkedAt: c.asOf, completeThrough: c.dataCutoff,
-    completeness: "complete", expenseId: b.expenseId, claimId, period: monthStart(n),
+    householdId: domainId("household", p.householdId), personId: payer, bankAccountId: b.bank.accountId, direction: "debit", eventId, eventAt: at };
+  const document: AftertaxPremiumOriginal = { ...d, original: { version: "household-expense-original/v1", context: eventContext,
+    checkedAt: c.asOf, completeThrough: c.dataCutoff, completeness: "complete", expenseId: b.expenseId, claimId,
+    period: { start: instant(`${input.period.start}T00:00:00.000Z`), end: instant(`${input.period.endExclusive}T00:00:00.000Z`) },
     occurrenceId: generatedOccurrenceKey({ scenarioId: c.scenarioId, primitiveInstanceId: b.primitiveIds.recurrence,
       scheduledAt: at, semanticEffectType: "expense-recognition", economicTargetId: b.expenseId }),
-    witness: { original: source(n).original, source: { kind: "organization", id: "insurer" }, payer: { kind: "person", id: ids.other }, beneficiary: ids.other },
+    witness: { original: ref.original, source: { kind: "organization", id: p.recipientId }, payer: { kind: "person", id: payer }, beneficiary },
     recognition: tx(`tx:recognition:recognition:expense:${b.expenseId}:${at}`, "expense_recognition", [
-      { type: "expense", posting: "debit", amount: p.memberAmount }, { type: "liability", posting: "credit", amount: p.memberAmount, entityId: payable }]),
+      { type: "expense", posting: "debit", amount: p.memberAmount }, { type: "liability", posting: "credit", amount: p.memberAmount, entityId: b.payable.liabilityId }]),
     settlement: tx(`tx:${eventId}`, "expense_settlement", [
-      { type: "liability", posting: "debit", amount: p.memberAmount, entityId: payable },
-      { type: "cash", posting: "credit", amount: p.memberAmount, accountId: ids.bank, cashFlowClass: "operating" }]),
+      { type: "liability", posting: "debit", amount: p.memberAmount, entityId: b.payable.liabilityId },
+      { type: "cash", posting: "credit", amount: p.memberAmount, accountId: b.bank.accountId, cashFlowClass: "operating" }]),
   } };
+  return { document, ref };
 }
+const stageEPremium = (n: number) => publishPremiumOriginal(n, request(n), context(), "stage-e-coverage",
+  { publisherId: "stage-e-bank", sourceId: "shared" });
+export const premiumOriginal = (n = 0) => stageEPremium(n).document;
+export const source = (n = 0) => stageEPremium(n).ref;
 export function install(): void {
   registerPayrollHealthSourceAuthority({ qualify: binding => {
-    const original = payrollOriginal();
+    const original = control.payroll ?? payrollOriginal();
     return canonicalSerialize(binding) === canonicalSerialize(original.deduction.source)
       ? { status: "qualified", ...original } : { status: "incomplete", reason: "source_not_qualified" };
   } });

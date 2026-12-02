@@ -39,3 +39,36 @@ sources append no expense for the affected coverage. Empty input preserves the
 baseline kernel. This adapter does not wire canonical/editor input into defaults
 or complete C1/D2. See the independent integration evidence under
 `test/d2/integrated/aftertaxPremiums/README.md`.
+
+## Recurring payroll exclusivity
+
+Household execution groups contiguous native v1 premium guards when their
+immutable event bindings match the associated month-bounded expense streams.
+The groups use date lookups for due preparation and for overlap with each
+independently qualified, actually posted elected wage. They retain the original
+participant identities, fingerprint inputs and portable codec. Direct calls,
+external callback runs and ambiguous bindings use individual guards.
+A restored guard that disagrees with its uniquely identified stream retains its
+empty prepared identity before the stream's due period, without calling its
+preparation or observation callbacks. The stream's due period rejects the binding
+before the guard can read an original.
+
+Opening history uses a private persistent index of canonical payroll posting
+references. Household, plan or coverage, payer or qualified member, and
+half-open bounds narrow the query. Each candidate is independently requalified
+and checked against the indexed scope and interval. Candidate forks share roots.
+Queries verify the current canonical posting root, and cold archival validation
+rebuilds the index. Selected BANK and original
+checks and complete outward history observation still apply.
+
+The recurring integration witness logs 1, 12 and 24 signed payroll and premium
+occurrences. It reports prior dispatch work derived from the observed operation
+count and canonical payroll inventory, current callback and interval visits,
+publisher reads, and consumed envelope bytes. For the isolated monthly
+installments, date lookups and structural index work grow with the number of
+periods and actual postings times the logarithm of the inventory size, plus the
+candidate visits. Long intervals are queried directly against half-open
+bounds. Source counts at the performance release boundary measure internal
+work and final committed-history observation independently. The witness also
+exercises individual dispatch with external callbacks, a supported wage-only
+reference path, and fresh-process replay of early, sparse and terminal windows.

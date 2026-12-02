@@ -3,16 +3,19 @@ import { registerHouseholdCallbackOwner } from "../../../../state/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
-import { householdPayrollHealthPostingEvidence, qualifyPayrollHealthSource, requalifyPayrollHealthPosting, type HouseholdBankEventContext,
+import { householdPayrollHealthPostingEvidence, qualifyPayrollHealthSource, requalifyPayrollHealthPosting, visitOverlappingPayrollHealthPostings,
+  type AuthoritativeState, type HouseholdBankEventContext,
   type HouseholdEconomicOriginalReference, type PayrollHealthSourceBinding } from "../../../../state/index.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../funding/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
-import { civilDate, instant, type CivilDate } from "../../../../time/index.js";
+import { civilDate, instant, type CivilDate, type Instant, type Period } from "../../../../time/index.js";
 import { Currency, Money, Rate, rateConvention } from "../../../../values/index.js";
 import { applyHouseholdExecutionOverlay, type CompiledHouseholdKernel } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
+import type { PreparedOperationParticipant } from "../../../r3/operations.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { qualifyHouseholdExpense, registerHouseholdExpenseOriginalProvider,
   type HouseholdExpenseOriginal, type HouseholdExpenseSourceRef } from "../householdBank/expenses.js";
@@ -148,30 +151,55 @@ export function registerAftertaxPremiumSourcePort(port: AftertaxPremiumSourcePor
 interface PremiumGuardBinding { readonly source: HouseholdExpenseSourceRef; readonly context: HouseholdBankEventContext; }
 /** Observe the real payroll proof, regardless of which route executes first.
  * A conflict rolls back the period; this guard never posts money. */
-const ownedParticipants = new WeakSet<object>();
+type PremiumOriginalReader = () => AftertaxPremiumOriginal;
+const ownedParticipants = new WeakMap<object, { readonly binding: PremiumGuardBinding; readonly original: PremiumOriginalReader }>();
 registerHouseholdCallbackOwner("aftertax_premiums", participant => ownedParticipants.has(participant));
+const reject = (message: string): never => {
+  throw new ValidationError({ severity: "error", code: "AFTERTAX_PREMIUM_NOT_ADMITTED",
+    entityType: "aftertax_premium", message });
+};
+const checkRunContext = (binding: PremiumGuardBinding, context: RunContext): void => {
+  if (context.runId !== binding.context.runId || context.asOf !== binding.context.asOf || context.dataCutoff !== binding.context.dataCutoff)
+    reject("PREMIUM_RUN_CONTEXT_CHANGED");
+};
+const inspectPremium = (d: AftertaxPremiumOriginal, s: PayrollHealthSourceBinding, members: readonly string[] = [s.ownerId]): void => {
+  const p = d.confirmation.proposal;
+  if (s.householdId === p.householdId && (s.planId === p.planId || s.coverageId === p.coverageId)
+    && (s.ownerId === p.payerId || members.some(member => p.memberIds.includes(member)))
+    && s.periodStart < d.original.period.end && s.periodEnd > d.original.period.start)
+    reject("DUPLICATE_PREMIUM_PAYROLL_ROUTE");
+};
+type Observation = NonNullable<Parameters<NonNullable<HouseholdKernelParticipant["observe"]>>[3]>;
+const payrollRows = (facts: HouseholdOperationFacts) => facts.cash?.payrollWithholding ?? facts.summary?.cash?.payrollWithholding ?? [];
+const qualifyPostedRow = (row: ReturnType<typeof payrollRows>[number], observation: Observation) => {
+  if (!nonempty(row.transactionId)) return reject("PAYROLL_POSTING_UNAVAILABLE");
+  const transactionId = accountingTransactionId(row.transactionId);
+  const proof = observation.postingProofs?.[transactionId];
+  if (!proof || proof.transaction.id !== transactionId || proof.transaction.type !== "payroll_income"
+    || proof.transaction.date !== row.at || proof.registration.role !== "original"
+    || proof.registration.operationId !== transactionId) return reject("PAYROLL_POSTING_UNAVAILABLE");
+  const composite = householdPayrollHealthPostingEvidence(proof, observation.context);
+  const deduction = composite?.deduction ?? (proof.registration.kind === "payroll_health_deduction"
+    ? requalifyPayrollHealthPosting(proof, observation.context) : undefined);
+  if (!deduction || !same(deduction, row.healthDeduction) || deduction.source.transactionId !== transactionId
+    || deduction.source.incomeId !== row.incomeId || deduction.source.ownerId !== row.ownerId
+    || deduction.source.employerId !== row.employerId || deduction.source.occurrenceId !== row.occurrenceId
+    || deduction.source.bankAccountId !== row.depositAccountId || deduction.source.householdId !== proof.registration.householdId
+    || deduction.source.ownerId !== proof.registration.personId || deduction.source.bankAccountId !== proof.registration.bankAccountId)
+    return reject("PAYROLL_HEALTH_ORIGINAL_UNAVAILABLE");
+  return { source: deduction.source, members: composite?.memberIds };
+};
 function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
   const binding = immutableConfiguration(input), id = `aftertax-source:${canonicalSerialize(binding.source.original)}`;
-  const reject = (message: string): never => {
-    throw new ValidationError({ severity: "error", code: "AFTERTAX_PREMIUM_NOT_ADMITTED",
-      entityType: "aftertax_premium", message });
-  };
   const original = () => {
     try { return readPremiumOriginal(binding.source.original, binding.context); }
     catch (error) { return reject(error instanceof Error ? error.message : "PREMIUM_ORIGINAL_UNAVAILABLE"); }
   };
-  const inspect = (s: PayrollHealthSourceBinding, members: readonly string[] = [s.ownerId]) => {
-    const d = original(), p = d.confirmation.proposal;
-    if (s.householdId === p.householdId && (s.planId === p.planId || s.coverageId === p.coverageId)
-      && (s.ownerId === p.payerId || members.some(member => p.memberIds.includes(member)))
-      && s.periodStart < d.original.period.end && s.periodEnd > d.original.period.start)
-      reject("DUPLICATE_PREMIUM_PAYROLL_ROUTE");
-  };
+  const inspect = (s: PayrollHealthSourceBinding, members?: readonly string[]) => inspectPremium(original(), s, members);
   const participant = Object.freeze({ id, version: "1", portableCodec: "d2-aftertax-source/v1", economicInputs: binding,
     prepare: (context, period, opening) => {
       if (binding.context.eventAt >= period.start && binding.context.eventAt < period.end) {
-        if (context.runId !== binding.context.runId || context.asOf !== binding.context.asOf || context.dataCutoff !== binding.context.dataCutoff)
-          reject("PREMIUM_RUN_CONTEXT_CHANGED");
+        checkRunContext(binding, context);
         original();
         for (const proof of Object.values(opening.state.d2PostedTransactions ?? {})) {
           if (proof.registration.kind === "payroll_health_deduction") {
@@ -185,7 +213,7 @@ function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
       return { id, operations: [] };
     },
     observe: (_descriptor, facts, runtime, observation) => {
-      for (const row of facts.cash?.payrollWithholding ?? facts.summary?.cash?.payrollWithholding ?? []) {
+      for (const row of payrollRows(facts)) {
         if (!row.healthDeduction) continue;
         if (!observation) {
           // Legacy direct callers can still identify an overlap through the
@@ -195,30 +223,149 @@ function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
             && same(legacy.deduction, row.healthDeduction)) inspect(legacy.deduction.source);
           return reject("PAYROLL_POSTING_UNAVAILABLE");
         }
-        if (!nonempty(row.transactionId)) return reject("PAYROLL_POSTING_UNAVAILABLE");
-        const transactionId = accountingTransactionId(row.transactionId);
-        const proof = observation.postingProofs?.[transactionId];
-        if (!proof || proof.transaction.id !== transactionId || proof.transaction.type !== "payroll_income"
-          || proof.transaction.date !== row.at || proof.registration.role !== "original"
-          || proof.registration.operationId !== transactionId) return reject("PAYROLL_POSTING_UNAVAILABLE");
-        const composite = householdPayrollHealthPostingEvidence(proof, observation.context);
-        const deduction = composite?.deduction ?? (proof.registration.kind === "payroll_health_deduction"
-          ? requalifyPayrollHealthPosting(proof, observation.context) : undefined);
-        if (!deduction || !same(deduction, row.healthDeduction) || deduction.source.transactionId !== transactionId
-          || deduction.source.incomeId !== row.incomeId || deduction.source.ownerId !== row.ownerId
-          || deduction.source.employerId !== row.employerId || deduction.source.occurrenceId !== row.occurrenceId
-          || deduction.source.bankAccountId !== row.depositAccountId || deduction.source.householdId !== proof.registration.householdId
-          || deduction.source.ownerId !== proof.registration.personId || deduction.source.bankAccountId !== proof.registration.bankAccountId)
-          return reject("PAYROLL_HEALTH_ORIGINAL_UNAVAILABLE");
-        inspect(deduction.source, composite?.memberIds);
+        const { source, members } = qualifyPostedRow(row, observation);
+        inspect(source, members);
       }
       return runtime;
     },
   } satisfies HouseholdKernelParticipant);
-  ownedParticipants.add(participant);
+  ownedParticipants.set(participant, { binding, original });
   return participant;
 }
 registerHouseholdParticipantCodec({ codec: "d2-aftertax-source/v1", restore: value => premiumGuard(value as PremiumGuardBinding) });
+
+type CountWork = (counts: Readonly<Record<string, number>>) => void;
+interface IndexedPremiumGuard {
+  readonly id: string;
+  readonly order: number;
+  readonly binding: PremiumGuardBinding;
+  readonly period: Period;
+  readonly original: PremiumOriginalReader;
+}
+type PremiumGuardDispatch = readonly (HouseholdKernelParticipant | PremiumGuardGroup)[];
+interface PremiumGuardGroup {
+  readonly prepare: (context: RunContext, period: Period, state: AuthoritativeState) => readonly PreparedOperationParticipant<HouseholdOperationFacts>[];
+  readonly observe: (rows: readonly ReturnType<typeof qualifyPostedRow>[]) => void;
+}
+export const qualifyPremiumGuardPayrollRows = (facts: HouseholdOperationFacts, observation: Observation, count: CountWork) =>
+  payrollRows(facts).filter(row => row.healthDeduction).map(row => {
+    count({ premiumPayrollRowsQualified: 1 });
+    return qualifyPostedRow(row, observation);
+  });
+
+/** Internal dispatch only. Restore has the same factory ownership as attach,
+ * but a restored date is eligible only when it binds the actual v1 stream. */
+export function planPremiumGuardDispatch(participants: readonly HouseholdKernelParticipant[],
+  expenses: readonly RecurringExpenseStream[], householdId: string | undefined, count: CountWork, useGroups: boolean): {
+    readonly dispatch: PremiumGuardDispatch;
+    readonly validateDueBinding: (participant: HouseholdKernelParticipant, period: Period) => void;
+    readonly hasInvalidBinding: (participant: HouseholdKernelParticipant) => boolean;
+  } {
+  const streams = new Map<string, RecurringExpenseStream | undefined>();
+  for (const expense of expenses) if (expense.householdExpenseSource?.original.family === "health_premium") {
+    const key = canonicalSerialize(expense.householdExpenseSource.original);
+    streams.set(key, streams.has(key) ? undefined : expense);
+  }
+  const mismatches = new Map<HouseholdKernelParticipant, Instant>();
+  const indexGuard = (participant: HouseholdKernelParticipant, order: number): IndexedPremiumGuard | undefined => {
+    const entry = ownedParticipants.get(participant);
+    if (!entry) return undefined;
+    const { binding } = entry, c = binding.context;
+    const stream = streams.get(canonicalSerialize(binding.source.original));
+    if (stream?.recurrence?.kind !== "utc_monthly") return undefined;
+    const eventAt = stream.recurrence.anchor;
+    if (!c || typeof c !== "object" || !same(stream.householdExpenseSource, binding.source) || c.direction !== "debit"
+      || c.householdId !== householdId
+      || c.personId !== stream.ownerId || c.bankAccountId !== stream.paymentAccountId
+      || c.eventId !== `settlement:obligation:recognition:expense:${stream.id}:${c.eventAt}`
+      || c.eventAt !== eventAt) {
+      mismatches.set(participant, eventAt);
+      return undefined;
+    }
+    try {
+      const date = civilDate(instant(c.eventAt).slice(0, 10));
+      const period = { start: at(`${date.slice(0, 7)}-01`), end: at(monthEnd(date)) };
+      if (c.eventAt !== at(date) || stream.start !== period.start || stream.end !== period.end) return undefined;
+      return { id: participant.id, order, ...entry, period };
+    } catch {
+      return undefined;
+    }
+  };
+
+  const group = (guards: readonly IndexedPremiumGuard[]): PremiumGuardGroup => {
+    const byEvent = [...guards].sort((a, b) => String(a.binding.context.eventAt).localeCompare(b.binding.context.eventAt));
+    // Both month bounds are monotone in event order. A binary search skips
+    // every earlier month, including when a payroll interval spans many years.
+    const select = (before: (guard: IndexedPremiumGuard) => boolean, through: (guard: IndexedPremiumGuard) => boolean) => {
+      let low = 0, high = byEvent.length, visits = 0;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        visits++;
+        if (before(byEvent[mid]!)) low = mid + 1;
+        else high = mid;
+      }
+      const selected: IndexedPremiumGuard[] = [];
+      for (let index = low; index < byEvent.length; index++) {
+        const guard = byEvent[index]!;
+        visits++;
+        if (!through(guard)) break;
+        selected.push(guard);
+      }
+      count({ premiumGuardDateIndexVisits: visits });
+      return selected;
+    };
+    const read = (guard: IndexedPremiumGuard) => {
+      const d = guard.original();
+      if (d.original.period.start !== guard.period.start || d.original.period.end !== guard.period.end)
+        return reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+      return d;
+    };
+    return {
+      prepare(context, period, state) {
+        count({ premiumGuardGroupPreparations: 1 });
+        return select(guard => guard.binding.context.eventAt < period.start,
+          guard => guard.binding.context.eventAt < period.end).sort((a, b) => a.order - b.order).map(guard => {
+          count({ premiumGuardPreparations: 1 });
+          checkRunContext(guard.binding, context);
+          const d = read(guard);
+          visitOverlappingPayrollHealthPostings(state, context,
+            { ...d.confirmation.proposal, ...guard.period }, (source, members) => inspectPremium(d, source, members), count);
+          return { id: guard.id, operations: [] };
+        });
+      },
+      observe(rows) {
+        count({ premiumGuardGroupObservations: 1 });
+        const matches: { guard: IndexedPremiumGuard; row: (typeof rows)[number] }[] = [];
+        for (const row of rows) {
+          const { source } = row;
+          for (const guard of select(g => g.period.end <= source.periodStart, g => g.period.start < source.periodEnd))
+            matches.push({ guard, row });
+        }
+        matches.sort((a, b) => a.guard.order - b.guard.order);
+        for (const { guard, row: { source, members } } of matches) {
+          count({ premiumGuardObservations: 1 });
+          inspectPremium(read(guard), source, members);
+        }
+      },
+    };
+  };
+  const plan: (HouseholdKernelParticipant | PremiumGuardGroup)[] = [];
+  let pending: IndexedPremiumGuard[] = [];
+  for (const [order, participant] of participants.entries()) {
+    const guard = indexGuard(participant, order);
+    if (guard && useGroups) pending.push(guard);
+    else {
+      if (pending.length) plan.push(group(pending));
+      pending = [];
+      plan.push(participant);
+    }
+  }
+  if (pending.length) plan.push(group(pending));
+  return { dispatch: plan, hasInvalidBinding: participant => mismatches.has(participant), validateDueBinding(participant, period) {
+    const due = mismatches.get(participant);
+    if (due !== undefined && due >= period.start && due < period.end) reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+  } };
+}
 
 /** Optional physical adapter: all money is executed by VS2. Each confirmed occurrence gets
  * one month-bounded recurring stream, preserving identities across split requests/replay.
