@@ -2,8 +2,12 @@
 
 # Default first-pass implementation model. Surgical repairs should explicitly
 # select a cheaper model when appropriate.
-model = "gpt-6.1-sol"
+model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
+
+# Route eligible native approval requests to Codex automatic review instead
+# of interrupting the PM. PFM hooks, sandbox and scope limits remain in force.
+approvals_reviewer = "auto_review"
 plan_mode_reasoning_effort = "low"
 model_reasoning_summary = "none"
 model_verbosity = "low"
