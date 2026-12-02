@@ -105,11 +105,14 @@ establish enforcement.
 
 `PFM_STAGED_ADMISSION_REVIEW_V1` is compact, non-releasing evidence. It
 references the stage, live barrier, receipt digest, grant, runner binding,
-workspace, authorization, fence and deadline. The reviewed runner capability
-reference and GF-05 resource-profile reference are distinct. The result
-contains no native start intent or effect authority. The cleanup-only
-supervisor method verifies current authorization and nonstart evidence
-against the immutable stage and actual receipt, Git and accounting
+workspace, authorization, fence and deadline. After the final composition
+attestation, the supervisor samples its clock once under the gate and refuses
+at or after the earliest of the stage expiry, live barrier expiry and validated
+runner context deadline. The result's deadline describes the reviewed context.
+The reviewed runner capability reference and GF-05 resource-profile reference
+are distinct. The result contains no native start intent or release authority.
+The cleanup-only supervisor method verifies current authorization and nonstart
+evidence against the immutable stage and actual receipt, Git and accounting
 observations. Its terminal reference remains attached to the stage.
 
 This adapter-local protocol uses closed V1 records and immutable references.

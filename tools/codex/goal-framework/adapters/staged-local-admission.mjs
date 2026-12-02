@@ -114,8 +114,9 @@ export function createStagedLocalAdmission({ supervisor, runner, resources, host
           stage: reference, barrier: session.barrier, receipt_digest: hook.receipt_digest, ...review };
         resourceAttest(verify, 'staged_composition_current',
           { request, result, stage, session, process_tree: live.process_tree, observed, gate, now });
-        authority.requireCurrentUntil(stage.binding.expires_at);
-        authority.requireCurrentUntil(live.expires_at);
+        const expiry = Math.min(resourceTime(stage.binding.expires_at), resourceTime(live.expires_at),
+          resourceTime(review.deadline));
+        authority.requireCurrentUntil(new Date(expiry).toISOString());
         return result;
       });
     },
