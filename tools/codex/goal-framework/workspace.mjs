@@ -22,7 +22,9 @@ export function readBoundedFile(path, limit) {
       if (count === 0) break;
       offset += count;
     }
-    requireResource(offset === info.size, 'FILE_CHANGED');
+    const identity = (s) => [s.dev, s.ino, s.nlink, s.mode, s.uid, s.gid, s.size, s.mtimeMs, s.ctimeMs].join(':');
+    requireResource(offset === info.size && identity(info) === identity(fstatSync(fd))
+      && identity(info) === identity(lstatSync(path)), 'FILE_CHANGED');
     return buffer.subarray(0, offset);
   } finally {
     closeSync(fd);

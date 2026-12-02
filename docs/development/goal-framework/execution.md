@@ -125,7 +125,8 @@ not the supervised runner. Do not run a model turn or canary in implementation
 or CI. Full GF-06/P3 and #368 remain open; #369 remains blocked.
 
 Independently review the open task issue, its full saved-body SHA-256, exact
-branch, current live main SHA, source checkout and installed CLI version/hash.
+branch, current live main SHA, source checkout and complete installed runtime
+package provenance/version/manifest/member hashes.
 Keep these dispatch pins in a private JSON request outside the checkout. A
 fetch by this tool does not approve its own inputs. Any changed pin needs
 renewed review. The dependency endpoint must report no declared blockers;
@@ -171,7 +172,7 @@ explicitly approved canonical repositories when needed, otherwise `[]`.
   "main": "<reviewed live main SHA>",
   "source": "<verified canonical merged source absolute path>",
   "source_roots": [],
-  "target": "<exact registered owner or explicit new absolute path>",
+  "target": "<exact registered owner, or null for discovery, or explicit new absolute path>",
   "mode": "new",
   "head": null,
   "prior_base": null,
@@ -179,6 +180,17 @@ explicitly approved canonical repositories when needed, otherwise `[]`.
   "cli": "<private pinned separately managed first-party CLI absolute path>",
   "cli_version": "<reviewed numeric executable version>",
   "cli_sha256": "<reviewed executable SHA256>",
+  "runtime": {
+    "root": "<reviewed canonical private complete package root>",
+    "target": "<reviewed host-compatible official target triple>",
+    "manifest_sha256": "<reviewed codex-package.json SHA256>",
+    "members": {
+      "bin/codex": "<same reviewed main executable SHA256>",
+      "bin/codex-code-mode-host": "<reviewed companion SHA256>",
+      "bin/codex-exec-server": "<reviewed companion SHA256>",
+      "codex-path/rg": "<reviewed ripgrep SHA256>"
+    }
+  },
   "git": "<reviewed real absolute Git path>",
   "bash": "<reviewed real absolute Bash path>",
   "python": "<reviewed compatible real absolute Python path>",
@@ -196,6 +208,23 @@ is absent. Inline receipts identify `contract:<hash>`, not an issue number.
 For a closed receipt the pointer/state hash and all listed identities must
 match the actual state. An absent/deleted remote branch is never stopped-owner
 proof. No automatic supersession, receipt edits or stale-lock recovery occur.
+For a genuinely absent receipt use the literal `"receipt_sha256":"absent"`
+and `null` for `owner`, `authorization_id`, and `contract_identity`. Do not
+invent session or authorization IDs. The stopped statement and exact published
+and observed local checkpoints remain mandatory. A closed inline receipt needs
+the actual old `contract:<hash>` approved by the reviewer, even when the new
+repair body has a different hash; its recorded base must be an ancestor of the
+reviewed prior local checkpoint. Runtime history must contain only consistent
+closed records, a valid current pointer, and an unheld regular policy lock.
+
+`target: null` discovers an existing unique owner only. Without an owner a new
+absolute target is required. All named roots are validated; duplicate common
+directories, duplicate owners, ambiguous refs, and unowned local branches
+refuse. An owner in a different approved source is a finite
+`FOREIGN_OWNER_SELECT_SOURCE` refusal: select and independently requalify that
+source instead of silently borrowing its worktree. The actual target config,
+policy hook and bootstrap bytes (tracked and on disk) must match the reviewed
+merged source. Different feature controls need separately reviewed policy.
 
 An existing clean unpublished linked branch with no upstream and absent receipt
 can be reobserved at the same main. A compatible descendant main requires
@@ -213,10 +242,30 @@ can refuse. GitHub reads use the explicitly selected `gh` and existing host
 authentication. Unsupported strict host transport is a finite refusal; do not
 enable supervisor variables, add a production fixture override or fall back to
 ordinary bootstrap. Python must provide `fcntl.flock` and no-follow reads.
-The CLI must be a stable bounded regular executable with canonical private
-ancestry and no unsafe write permissions. Concurrent installers/updates or
-other writers to these tool paths must be excluded by the operator. Streaming
-hash and identity checks repeat before delivery; a substituted tool refuses.
+The supported runtime is the complete `codex` variant of layout version 1 from
+[official tagged layout.py](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/codex_package/layout.py)
+and [install.sh](https://github.com/openai/codex/blob/rust-v0.172.0/scripts/install/install.sh),
+version `0.172.0`. Only matching x86-64/arm64 Darwin and Linux GNU/musl target
+triples are accepted. The manifest must declare the exact `entrypoint`,
+`execServer`, `resourcesDir`, and `pathDir` from that tag, with no extra fields.
+The root contains only `codex-package.json`, `bin`, `codex-path`, and
+`codex-resources`; on Linux add `"codex-resources/bwrap":"<reviewed SHA256>"`
+to `members`. Darwin's resources directory is empty. Other variants, legacy
+standalone/npm layouts and installer selection symlinks are unsupported.
+Select the real complete release directory; the adapter installs nothing.
+
+Review package provenance and all pins independently before creating the
+request; hashes freshly computed from an unknown binary are not approval.
+The package root is canonical, owned by the operator and private (no group or
+other access); members and their ancestry must be nonaliased and not writable
+by another user. The main executable maximum is 512 MiB, each companion
+256 MiB, manifest 64 KiB, and aggregate 1 GiB. Reads stream through a 64 KiB
+buffer with finite bounds; raw binaries are never retained. Whole-package
+hashes precede CLI execution/preparation and repeat at delivery. Consecutive
+read-only checks use stable metadata witnesses to avoid redundant large reads;
+changed identity/metadata refuses. Device/inode/link count, owner, mode, size,
+mtime and ctime matter; harmless atime changes do not. Concurrent installers
+and other writers to the selected paths must be excluded by the operator.
 The pinned numeric `cli_version` must match the executable's exact
 `codex-cli <version>` version line; unknown output formats refuse.
 
@@ -225,6 +274,10 @@ returns compact digest/disposition evidence. `readiness=helper-prepared` means
 new strict helper output was parsed; `readiness=reobserved` means an existing
 workspace passed actual read-only helper reobservation. Both carry real helper
 `PR_WORKTREE_READY`, `PR_TASK_RECEIPT` and `PREFLIGHT_OK` output digests.
+Read-only readiness requires the actual tracked `origin/main` to equal live
+reviewed main, plus exact local head and upstream/tracking feature head. Stale
+tracking data takes strict pinned preparation when eligible, or refuses;
+live remote equality alone never supplies `PREFLIGHT_OK`.
 Neither creates a task receipt or launches a model. Keep hook trust
 `unknown/approval-required` and acceptance `unobserved`.
 
@@ -237,17 +290,29 @@ cd -- "${PFM_CANONICAL_SOURCE:?set the verified absolute merged source checkout}
   --request "${PFM_OPERATOR_REQUEST:?set the private absolute reviewed request file}" --launch
 ```
 
-The controlling interactive terminal must type the fresh exact confirmation
-digest binding issue/body, branch/head, CLI and stopped-owner statement. This
+All inherited stdin/stdout/stderr descriptors must be TTYs on the same terminal
+and in its controlling foreground process group, checked with the pinned
+Python stdlib before confirmation and immediately before launch. Pipes,
+heredocs, background groups and a noncontrolling PTY refuse; no redirection
+fabricates a terminal. The controlling interactive terminal must type the fresh
+exact confirmation within 55 seconds, binding issue/body, branch/head, complete
+runtime pins and stopped-owner statement. This
 permits just the pinned CLI with exact target cwd, fixed `--no-daemon --sandbox
 workspace-write --ask-for-approval on-request`, and the complete untrimmed UTF8
 body as one positional argv element. It never appends an issue pointer, uses a
 shell/eval/clipboard, auto-approves trust, edits hooks, or switches transport.
 Issue bodies over 96 KiB and unsupported argv/process primitives refuse.
 SessionStart, UserPromptSubmit and first mutation hooks remain authoritative.
-Human project/hook trust choices remain genuine. A zero CLI exit is not proof
-of hook acceptance or a native control guarantee. Active/prepared or ambiguous
-outcomes retain evidence and stop; do not start a second executor.
+Human project/hook trust choices remain genuine. A zero CLI exit is insufficient:
+ordinary `MANUAL_CLI_RETURNED` requires a fresh hash-verified closed inline
+receipt matching the delivered contract and starting base, plus either a clean
+published checkpoint observed locally and remotely, or a clean unchanged base
+with no writes. An absent, unchanged, active, prepared, foreign, partial or
+malformed receipt retains coordination evidence and refuses another start.
+Nonzero/signal/lost outcomes and the finite 24-hour interactive process bound
+do likewise. No automatic retry, cleanup or receipt mutation occurs; explicit
+operator reconciliation is outside this turn. This observation is still not
+native approval, resource settlement, or global writer fencing.
 
 The issue is delivered inline: there is no pointer-bound live issue recheck
 during the model turn. **Keep the approved issue frozen for the whole turn.**
@@ -266,8 +331,15 @@ The earlier path typo reinforces using Git registration and exact printed
 worktree selection. None of those observations verifies native trust, a
 prepared native receipt, pre-write/pre-charge/budget/stop controls or actual
 provider settlement. The fixtures exercise the real parser/bootstrap/hooks
-with synthetic GitHub/CLI/human transport, never a real model turn. Preserve
-accepted #380/#383/#384/#385 increments. After merge, a separately approved
+with synthetic GitHub/CLI/human transport, never a real model turn.
+The reported terminal panic, atime-only false refusal, missing
+`codex-code-mode-host`, and later manual publication using a complete package
+are historical manual evidence; CLI/first-party Desktop/Remote session
+visibility remains unverified. After independent acceptance and merge,
+evaluate supported authenticated app-server/Remote inspection and steering
+during actual staged admission qualification only. A Desktop chat mirror is
+not required, and no speculative separate sync phase or remote app is added.
+Preserve accepted #380/#383/#384/#385 increments. After merge, a separately approved
 local native canary, then a separately approved cloud canary, are still needed
 before GF-07. AL-002 keeps task authority compact; AL-003 means publish the
 draft linked to #368, then stop without CI polling.

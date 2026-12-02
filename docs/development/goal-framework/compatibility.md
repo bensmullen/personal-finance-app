@@ -211,6 +211,23 @@ readiness remains distinct from hook trust (#382); actual hook producer and
 canonical value tests cover the port seam (#381). Explicit primitive failures
 retain capability-aware refusal (#39), with exact live inline transport (#353).
 
+The earlier terminal panic, access-time false refusal and missing
+`codex-code-mode-host` explain why executable-only checks were insufficient.
+Later complete-package manual publication is evidence of that manual route
+only. This adapter supports the reviewed rust-v0.172.0 complete package layout,
+explicit manifest/member review pins, and genuine controlling foreground TTYs.
+It does not accept a standalone main binary, selection symlink, unknown
+layout/target, or use a zero process exit as receipt/authorization acceptance.
+Closed prior ownership, absent receipt unknown identities, unique registered
+source selection, exact merged target controls and tracked-main preflight are
+explicit parts of the request/observation contract.
+
+CLI/first-party Desktop/Remote visibility remains unverified. After independent
+acceptance and merge, evaluate supported authenticated app-server/Remote
+inspection and steering during actual staged admission qualification only.
+No mandatory Desktop chat mirror, sync investigation, daemon activation, new
+remote app or speculative separate phase is introduced by this patch.
+
 Fixtures provide synthetic host/CLI/human evidence only. No local model turn,
 canary, cloud/app-server, scheduling or native admission ran in engineering or
 CI. GF-R06/R07/R09/R12/R22/R23 and GF-V06/V07/V09/V12/V22/V23 remain bounded

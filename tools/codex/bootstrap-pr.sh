@@ -291,7 +291,10 @@ def read(path, limit):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
             raise ValueError()
         data = file.read(limit + 1)
-        if len(data) != info.st_size:
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_nlink, s.st_mode, s.st_uid,
+                              s.st_gid, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if (len(data) != info.st_size or identity(info) != identity(os.fstat(file.fileno())) or
+                identity(info) != identity(os.lstat(path))):
             raise ValueError()
         return data
 
@@ -328,17 +331,23 @@ def receipt():
                 entries.append(entry.name)
                 if len(entries) > 256:
                     raise ValueError()
+        history_bytes = 0
         for name in entries:
             if name in ('policy.lock', 'latest-task.json'):
                 continue
             if not re.fullmatch(r'[A-Za-z0-9_.-]{1,200}\.json', name):
                 raise ValueError()
-            old = json.loads(read(directory / name, 512 * 1024), object_pairs_hook=unique)
+            raw_old = read(directory / name, 512 * 1024)
+            history_bytes += len(raw_old)
+            if history_bytes > 4 * 1024 * 1024:
+                raise ValueError()
+            old = json.loads(raw_old, object_pairs_hook=unique)
             if (old.get('WORKTREE') != root or old.get('TARGET_BRANCH') != branch or
                     old.get('ACTIVE') is not False or old.get('PREPARED', False) is not False or
                     not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', old.get(k, ''))
                             for k in ('SESSION_ID', 'AUTHORIZATION_ID')) or
-                    not isinstance(old.get('TASK_IDENTITY'), str)):
+                    not isinstance(old.get('TASK_IDENTITY'), str) or
+                    not re.fullmatch(r'[a-f0-9]{40}', old.get('BASE_HEAD', ''))):
                 raise ValueError()
     if expected == 'absent':
         with os.scandir(directory) as entries:
@@ -494,6 +503,8 @@ supervised_bootstrap() {
   if [ "$operator" = 1 ] && [ "${PFM_OPERATOR_PREFLIGHT:-0}" = 1 ]; then
     [ "$owner" = "$target_abs" ] || supervised_fail 'preflight needs registered owner'
     supervised_remote
+    [ "$(git rev-parse --verify "$remote_main")" = "$origin_main" ] ||
+      supervised_fail 'stale tracked main in operator preflight'
     if [ "$mode" = new ]; then
       [ "$local_head" = "$origin_main" ] && [ "$PFM_SUPERVISOR_RECEIPT" = absent ] ||
         supervised_fail 'unpublished preflight mismatch'
@@ -501,6 +512,8 @@ supervised_bootstrap() {
       verify_ready "$target_abs" "$origin_main"
     else
       [ "$local_head" = "$remote_head" ] || supervised_fail 'published preflight mismatch'
+      [ "$(git rev-parse --verify "$remote_target")" = "$remote_head" ] ||
+        supervised_fail 'stale tracked feature in operator preflight'
       verify_ready "$target_abs" "$remote_head"
     fi
     printf 'PREFLIGHT_OK path=%s branch=%s\n' "$target_abs" "$branch"

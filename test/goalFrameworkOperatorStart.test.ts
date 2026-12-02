@@ -1,13 +1,13 @@
-// @ts-expect-error Node stdlib JS fixture has no separate declaration file.
 import { operatorHost, digest } from './fixtures/goalFramework/operatorStart/host.mjs';
 // @ts-expect-error Use the actual declared JavaScript port, not a duplicate TS model.
-import { executableIdentity, launchArguments } from '../tools/codex/goal-framework/adapters/operator-task-start.mjs';
+import { executableIdentity, launchArguments, runtimeIdentity } from '../tools/codex/goal-framework/adapters/operator-task-start.mjs';
 // @ts-expect-error Shared production parser port.
 import { mergedV3Parser, pinnedV3Parser } from '../tools/codex/goal-framework/authorization.mjs';
 // @ts-expect-error Exercise the production canonical value contract.
 import { canonicalJson } from '../tools/codex/goal-framework/contracts.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -25,6 +25,246 @@ function success(result: { status: number | null; stdout: string; stderr: string
 afterEach(() => { for (const path of directories.splice(0)) rmSync(path, { recursive: true, force: true }); });
 
 describe('GF-06 operator exact-input start (synthetic host, never a model session)', () => {
+  it.each(['GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_CONFIG_COUNT'])('refuses explicit inherited %s before effects', (key) => {
+    const f = fixture();
+    expect(f.invoke({}, false, false, { [key]: '1' }).stderr).toContain('HOST_ENVIRONMENT');
+    expect(existsSync(f.request.target)).toBe(false);
+    expect(existsSync(f.capture)).toBe(false);
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(false);
+  });
+
+  it('discovers a null target only for its unique registered selected-source owner', () => {
+    const f = fixture();
+    expect(f.invoke({ target: null }).stderr).toContain('EXPLICIT_NEW_TARGET_REQUIRED');
+    expect(existsSync(f.request.target)).toBe(false);
+    success(f.invoke());
+    expect(success(f.invoke({ target: null })).directory).toBe(f.request.target);
+    expect(f.invoke({ source_roots: [f.checkout] }).stderr).toContain('SOURCE_ROOTS');
+    expect(f.invoke({ target: null, source_roots: [f.request.target] }).stderr).toContain('DUPLICATE_SOURCE_COMMON');
+  }, 20000);
+
+  it('requires requalification of a different approved source and refuses duplicate owners', () => {
+    const f = fixture();
+    const other = join(dirnameOf(f.checkout), 'other-source');
+    const target = join(dirnameOf(f.checkout), 'foreign-target');
+    f.run(dirnameOf(f.checkout), 'clone', f.remote, other);
+    f.run(other, 'remote', 'set-url', 'origin', 'https://github.com/bensmullen/personal-finance-app.git');
+    f.run(other, 'worktree', 'add', '-b', f.request.branch, target, f.main);
+    expect(f.invoke({ target: null, source_roots: [other] }).stderr).toContain('FOREIGN_OWNER_SELECT_SOURCE');
+    success(f.invoke());
+    expect(f.invoke({ target: null, source_roots: [other] }).stderr).toContain('DUPLICATE_OWNER');
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it('preserves an unowned local branch rather than guessing a new owner', () => {
+    const f = fixture();
+    f.run(f.checkout, 'branch', f.request.branch);
+    expect(f.invoke().stderr).toContain('UNOWNED_BRANCH');
+    expect(existsSync(f.request.target)).toBe(false);
+    expect(f.run(f.checkout, 'rev-parse', `refs/heads/${f.request.branch}`)).toBe(f.main);
+  });
+
+  it('refreshes stale tracking data through strict preparation instead of false read-only readiness', () => {
+    const f = fixture(); success(f.invoke());
+    const older = f.run(f.checkout, 'rev-parse', 'HEAD^');
+    f.run(f.checkout, 'update-ref', 'refs/remotes/origin/main', older);
+    expect(success(f.invoke()).readiness).toBe('helper-prepared');
+    expect(f.run(f.checkout, 'rev-parse', 'refs/remotes/origin/main')).toBe(f.main);
+    const resume = f.published();
+    f.run(f.checkout, 'update-ref', `refs/remotes/origin/${f.request.branch}`, older);
+    expect(success(f.invoke(resume)).readiness).toBe('helper-prepared');
+  }, 20000);
+
+  it('refuses changed target controls and ambiguous local refs before helper effects', () => {
+    const f = fixture(); success(f.invoke());
+    const path = join(f.request.target, '.codex/config.toml');
+    const original = readFileSync(path);
+    writeFileSync(path, '# changed effective hooks\n');
+    expect(f.invoke().stderr).toContain('TARGET_CONTROL_VERSION');
+    writeFileSync(path, original);
+    f.run(f.checkout, 'tag', f.request.branch);
+    expect(f.invoke().stderr).toContain('AMBIGUOUS_REF');
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it.each(['missing', 'bytes', 'symlink', 'hardlink', 'writable'])('refuses a %s companion before any CLI execution', (kind) => {
+    const f = fixture();
+    // If version were reached this witness would leave a marker.
+    const marker = join(f.request.runtime.root, '..', 'version-launched');
+    const cli = `#!${f.node}\nrequire('node:fs').writeFileSync(${JSON.stringify(marker)}, 'launched');\n`;
+    writeFileSync(f.request.cli, cli);
+    const member = join(f.request.runtime.root, 'bin/codex-code-mode-host');
+    if (kind === 'missing') rmSync(member);
+    if (kind === 'bytes') writeFileSync(member, '#!/bin/sh\nexit 9\n');
+    if (kind === 'symlink') { rmSync(member); symlinkSync(f.request.cli, member); }
+    if (kind === 'hardlink') { rmSync(member); linkSync(f.request.cli, member); }
+    if (kind === 'writable') chmodSync(member, 0o777);
+    const result = f.invoke({ cli_sha256: digest(cli) });
+    expect(result.stderr).toMatch(/PACKAGE_LAYOUT|PACKAGE_MEMBER_HASH|EXECUTABLE_ALIAS|EXECUTABLE_FILE/);
+    expect(existsSync(marker)).toBe(false);
+    expect(existsSync(f.request.target)).toBe(false);
+  });
+
+  it.each(['layoutVersion', 'version', 'target', 'variant', 'entrypoint', 'execServer', 'resourcesDir', 'pathDir'])('binds exact manifest field %s to reviewed layout', (field) => {
+    const f = fixture();
+    const path = join(f.request.runtime.root, 'codex-package.json');
+    const metadata: Record<string, unknown> = JSON.parse(readFileSync(path, 'utf8'));
+    metadata[field] = field === 'layoutVersion' ? 2 : 'unreviewed';
+    writeFileSync(path, JSON.stringify(metadata));
+    expect(f.invoke().stderr).toContain('PACKAGE_MANIFEST_HASH');
+    expect(f.invoke({ runtime: { ...f.request.runtime, manifest_sha256: digest(readFileSync(path)) } }).stderr)
+      .toContain('PACKAGE_MANIFEST');
+    expect(existsSync(f.capture)).toBe(false);
+    expect(existsSync(f.request.target)).toBe(false);
+  });
+
+  it('rejects incompatible architecture and entrypoint request pins', () => {
+    const f = fixture();
+    expect(f.invoke({ runtime: { ...f.request.runtime, target: 'unknown-architecture' } }).stderr).toContain('PACKAGE_ARCHITECTURE');
+    expect(f.invoke({ cli: join(f.request.runtime.root, 'bin/codex-exec-server') }).stderr).toContain('PACKAGE_ENTRYPOINT');
+  });
+
+  it('ignores atime-only reads but detects companion substitution and stable identity changes', () => {
+    const f = fixture();
+    const path = join(f.request.runtime.root, 'bin/codex-code-mode-host');
+    utimesSync(path, new Date(0), statSync(path).mtime);
+    const before = runtimeIdentity(f.request);
+    readFileSync(path);
+    expect(canonicalJson(runtimeIdentity(f.request))).toBe(canonicalJson(before));
+    const replacement = join(dirnameOf(f.checkout), 'replacement');
+    writeFileSync(replacement, readFileSync(path), { mode: 0o700 });
+    renameSync(replacement, path);
+    expect(canonicalJson(runtimeIdentity(f.request))).not.toBe(canonicalJson(before));
+    const code = `#!${f.node}\nrequire('node:fs').appendFileSync(${JSON.stringify(path)}, '# changed'); process.stdout.write('codex-cli 0.172.0\\n');\n`;
+    writeFileSync(f.request.cli, code);
+    expect(f.invoke({ cli_sha256: digest(code) }).stderr).toContain('TOOL_CHANGED');
+    expect(existsSync(f.request.target)).toBe(false);
+  });
+
+  it('refuses identical companion bytes with substituted inode identity during version execution', () => {
+    const f = fixture();
+    const member = join(f.request.runtime.root, 'bin/codex-code-mode-host');
+    const replacement = join(dirnameOf(f.checkout), 'same-bytes');
+    writeFileSync(replacement, readFileSync(member), { mode: 0o700 });
+    const cli = `#!${f.node}\nrequire('node:fs').renameSync(${JSON.stringify(replacement)}, ${JSON.stringify(member)}); process.stdout.write('codex-cli 0.172.0\\n');\n`;
+    writeFileSync(f.request.cli, cli);
+    expect(f.invoke({ cli_sha256: digest(cli) }).stderr).toContain('TOOL_CHANGED');
+    expect(existsSync(f.request.target)).toBe(false);
+    expect(existsSync(f.capture)).toBe(false);
+  });
+
+  it('streams a real sparse main member above 256 MiB within the 512 MiB cap', () => {
+    const f = fixture();
+    const size = 257 * 1024 * 1024;
+    const fd = openSync(f.request.cli, 'w');
+    try { ftruncateSync(fd, size); } finally { closeSync(fd); }
+    const digestState = createHash('sha256');
+    const chunk = Buffer.alloc(64 * 1024);
+    for (let count = 0; count < size / chunk.length; count++) digestState.update(chunk);
+    const cli_sha256 = digestState.digest('hex');
+    const runtime = { ...f.request.runtime, members: { ...f.request.runtime.members, 'bin/codex': cli_sha256 } };
+    expect(runtimeIdentity({ ...f.request, runtime, cli_sha256 }).files)
+      .toContainEqual(expect.objectContaining({ path: f.request.cli, sha256: cli_sha256 }));
+    expect(() => executableIdentity(f.request.cli)).toThrow('EXECUTABLE_FILE');
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it('rejects main, companion, manifest and aggregate size limits before unbounded reads', () => {
+    const f = fixture();
+    const resize = (path: string, size: number) => {
+      const fd = openSync(path, 'r+');
+      try { ftruncateSync(fd, size); } finally { closeSync(fd); }
+    };
+    resize(f.request.cli, 512 * 1024 * 1024 + 1);
+    expect(() => runtimeIdentity(f.request)).toThrow('EXECUTABLE_FILE');
+    resize(f.request.cli, 1);
+    const companion = join(f.request.runtime.root, 'bin/codex-code-mode-host');
+    resize(companion, 256 * 1024 * 1024 + 1);
+    // Supply the original main bytes again to reach the companion cap.
+    f.cliScript();
+    expect(() => runtimeIdentity(f.request)).toThrow('EXECUTABLE_FILE');
+    for (const name of Object.keys(f.request.runtime.members)) resize(join(f.request.runtime.root, name), 256 * 1024 * 1024);
+    resize(f.request.cli, 512 * 1024 * 1024);
+    expect(() => runtimeIdentity(f.request)).toThrow('PACKAGE_AGGREGATE');
+    resize(join(f.request.runtime.root, 'codex-package.json'), 64 * 1024 + 1);
+    expect(() => runtimeIdentity(f.request)).toThrow('EXECUTABLE_FILE');
+    expect(existsSync(f.request.target)).toBe(false);
+  });
+
+  it('treats a zero CLI exit without hook acceptance as ambiguous and retains coordination', () => {
+    const f = fixture(); f.cliScript('', false);
+    const cli_sha256 = digest(readFileSync(f.request.cli));
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_RECEIPT_UNSETTLED');
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
+    const capture = readFileSync(f.capture);
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
+    expect(readFileSync(f.capture).equals(capture)).toBe(true);
+  }, 20000);
+
+  it.each(['prepared', 'active'] as const)('retains genuine %s hook evidence after a zero-exit interrupted witness', (stage) => {
+    const f = fixture(); f.cliScript('', true, stage);
+    const cli_sha256 = digest(readFileSync(f.request.cli));
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_RECEIPT_UNSETTLED');
+    const runtime = join(f.request.target, '.codex/runtime');
+    const pointer = JSON.parse(readFileSync(join(runtime, 'latest-task.json'), 'utf8')) as { path: string };
+    const bytes = readFileSync(join(runtime, pointer.path));
+    const state = JSON.parse(bytes.toString('utf8')) as { ACTIVE: boolean; PREPARED: boolean };
+    expect(state.ACTIVE).toBe(stage === 'active');
+    expect(state.PREPARED).toBe(stage === 'prepared');
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
+    expect(readFileSync(join(runtime, pointer.path)).equals(bytes)).toBe(true);
+  }, 20000);
+
+  it('retains an unchanged closed receipt after a zero-exit no-start witness', () => {
+    const f = fixture(); success(f.invoke());
+    const resume = f.published();
+    f.hook('UserPromptSubmit', { prompt: f.body });
+    expect(f.hook('Stop', { last_assistant_message: 'TASK_STATUS: BLOCKED\nBLOCKER: fixture no-write stop' }))
+      .toEqual({ continue: true });
+    const runtime = join(f.request.target, '.codex/runtime');
+    const pointerBytes = readFileSync(join(runtime, 'latest-task.json'));
+    const pointer = JSON.parse(pointerBytes.toString('utf8')) as { path: string; sha256: string };
+    const state = JSON.parse(readFileSync(join(runtime, pointer.path), 'utf8')) as {
+      SESSION_ID: string; AUTHORIZATION_ID: string; TASK_IDENTITY: string };
+    const prior_owner = { ...resume.prior_owner, receipt_sha256: pointer.sha256, owner: state.SESSION_ID,
+      authorization_id: state.AUTHORIZATION_ID, contract_identity: state.TASK_IDENTITY };
+    f.cliScript('', false);
+    const cli_sha256 = digest(readFileSync(f.request.cli));
+    expect(f.invoke({ ...resume, prior_owner, cli_sha256 }, true, true).stderr).toContain('CLI_RECEIPT_UNSETTLED');
+    expect(readFileSync(join(runtime, 'latest-task.json')).equals(pointerBytes)).toBe(true);
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
+  }, 20000);
+
+  it('binds archived runtime history across a strict helper and retains evidence on drift', () => {
+    const f = fixture(); success(f.invoke());
+    const resume = f.published();
+    f.hook('UserPromptSubmit', { prompt: f.body });
+    expect(f.hook('Stop', { last_assistant_message: 'TASK_STATUS: BLOCKED\nBLOCKER: fixture closed owner' }))
+      .toEqual({ continue: true });
+    const runtime = join(f.request.target, '.codex/runtime');
+    const pointer = JSON.parse(readFileSync(join(runtime, 'latest-task.json'), 'utf8')) as { path: string; sha256: string };
+    const bytes = readFileSync(join(runtime, pointer.path));
+    const state = JSON.parse(bytes.toString()) as { SESSION_ID: string; AUTHORIZATION_ID: string; TASK_IDENTITY: string };
+    const prior_owner = { ...resume.prior_owner, receipt_sha256: pointer.sha256, owner: state.SESSION_ID,
+      authorization_id: state.AUTHORIZATION_ID, contract_identity: state.TASK_IDENTITY };
+    const archive = join(runtime, 'archive.json');
+    writeFileSync(archive, bytes);
+    f.changeHistoryOnFetch(archive);
+    f.run(f.checkout, 'update-ref', 'refs/remotes/origin/main', f.run(f.checkout, 'rev-parse', 'HEAD^'));
+    expect(f.invoke({ ...resume, prior_owner }).stderr).toContain('RUNTIME_HISTORY_CHANGED');
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
+    expect(f.run(f.request.target, 'rev-parse', 'HEAD')).toBe(resume.head);
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it.each(['pipe', 'noncontrolling', 'background', 'stderr-pipe'] as const)('refuses %s descriptors before confirmation or CLI launch', (kind) => {
+    const f = fixture();
+    expect(f.invoke({}, true, true, {}, kind).stderr).toContain('FOREGROUND_TERMINAL_REQUIRED');
+    expect(existsSync(f.capture)).toBe(false);
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(false);
+  }, 20000);
+
   it('prepares new, reobserves existing-new, and passes exact argv/cwd to the manual CLI witness', () => {
     const f = fixture();
     const prepared = success(f.invoke());
@@ -38,8 +278,8 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     expect(success(f.invoke({}, true, true)).disposition).toBe('MANUAL_CLI_RETURNED');
     expect(JSON.parse(readFileSync(f.capture, 'utf8'))).toEqual({ cwd: f.request.target,
       argv: ['--no-daemon', '--sandbox', 'workspace-write', '--ask-for-approval', 'on-request', f.body],
-      body_hex: Buffer.from(f.body).toString('hex') });
-    expect(existsSync(join(f.request.target, '.codex/runtime/latest-task.json'))).toBe(false);
+      body_hex: Buffer.from(f.body).toString('hex'), foreground: true });
+    expect(existsSync(join(f.request.target, '.codex/runtime/latest-task.json'))).toBe(true);
   }, 20000);
 
   it('allows only explicitly reviewed compatible main drift of an unpublished absent-receipt branch', () => {
@@ -60,7 +300,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     const f = fixture();
     success(f.invoke());
     const resume = f.published();
-    expect(f.invoke({ ...resume, prior_owner: null }).stderr).toContain('PRIOR_LOCAL_CHECKPOINT');
+    expect(f.invoke({ ...resume, prior_owner: null }).stderr).toContain('STOPPED_OWNER_CONFIRMATION');
     expect(success(f.invoke(resume)).head).toBe(resume.head);
     // Publish through a separate clone, preserving the actual old linked owner.
     const other = join(dirnameOf(f.checkout), 'publisher');
@@ -72,6 +312,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     f.run(other, 'add', '.'); f.run(other, 'commit', '-m', 'published successor'); f.run(other, 'push');
     const head = f.run(other, 'rev-parse', 'HEAD');
     const behind = { ...resume, head, prior_owner: { ...resume.prior_owner, published_head: head } };
+    expect(f.invoke({ ...behind, prior_owner: null }).stderr).toContain('PRIOR_LOCAL_CHECKPOINT');
     expect(success(f.invoke(behind)).head).toBe(head);
     expect(f.run(f.request.target, 'rev-parse', 'HEAD')).toBe(head);
     expect(existsSync(f.capture)).toBe(false);
@@ -107,7 +348,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     ['PR', { pull_request: {} }, 'ISSUE_IDENTITY'],
     ['wrong issue', { number: 401 }, 'ISSUE_IDENTITY'],
     ['changed body', { body: 'changed' }, 'ISSUE_BODY_PIN'],
-  ])('refuses %s live authority before preparation', (_name, change, gate) => {
+  ] as const)('refuses %s live authority before preparation', (_name, change, gate) => {
     const f = fixture(); f.issue(change);
     expect(f.invoke().stderr).toContain(gate);
     expect(existsSync(f.request.target)).toBe(false);
@@ -155,7 +396,9 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
   it('refuses pinned executable hash/version, aliases, writable paths and oversized argv', () => {
     const f = fixture();
     expect(f.invoke({ cli_sha256: '0'.repeat(64) }).stderr).toContain('CLI_HASH');
-    expect(f.invoke({ cli_version: '9.9.9' }).stderr).toContain('CLI_VERSION');
+    f.cliScript();
+    writeFileSync(f.request.cli, readFileSync(f.request.cli, 'utf8').replace('codex-cli 0.172.0', 'codex-cli 9.9.9'));
+    expect(f.invoke({ cli_sha256: digest(readFileSync(f.request.cli)) }).stderr).toContain('CLI_VERSION');
     const alias = join(dirnameOf(f.checkout), 'alias'); symlinkSync(f.request.cli, alias);
     expect(() => executableIdentity(alias)).toThrow('EXECUTABLE_ALIAS');
     chmodSync(f.request.cli, 0o777);
@@ -167,7 +410,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
 
   it('detects executable substitution during the version check, before Git preparation', () => {
     const f = fixture();
-    writeFileSync(f.request.cli, `#!${f.node}\nconst fs = require('node:fs'); fs.appendFileSync(__filename, '\\n'); process.stdout.write('codex-cli 1.2.3\\n');\n`, { mode: 0o700 });
+    writeFileSync(f.request.cli, `#!${f.node}\nconst fs = require('node:fs'); fs.appendFileSync(__filename, '\\n'); process.stdout.write('codex-cli 0.172.0\\n');\n`, { mode: 0o700 });
     expect(f.invoke({ cli_sha256: digest(readFileSync(f.request.cli)) }).stderr).toContain('TOOL_CHANGED');
     expect(existsSync(f.request.target)).toBe(false);
     expect(existsSync(f.capture)).toBe(false);
@@ -288,6 +531,10 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     const prior_owner = { ...resume.prior_owner, receipt_sha256: pointer.sha256,
       owner: state.SESSION_ID, authorization_id: state.AUTHORIZATION_ID, contract_identity: state.TASK_IDENTITY };
     expect(success(f.invoke({ ...resume, prior_owner })).receipt).toBe('closed');
+    const repairedBody = f.body.replace('Keep every UTF8 byte.', 'Keep every UTF8 byte in the reviewed repair.');
+    f.issue({ body: repairedBody });
+    expect(success(f.invoke({ ...resume, prior_owner, body_sha256: digest(repairedBody) })).receipt).toBe('closed');
+    f.issue({});
     expect(f.invoke({ ...resume, prior_owner: { ...prior_owner, contract_identity: 'issue:400' } }).stderr)
       .toContain('PRIOR_CONTRACT_IDENTITY');
     expect(existsSync(f.capture)).toBe(false);
