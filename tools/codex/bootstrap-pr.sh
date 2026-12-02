@@ -29,6 +29,18 @@ mode="$1"
 branch="$2"
 target_arg="${3:-}"
 supervised="${PFM_SUPERVISOR_BOOTSTRAP:-0}"
+# Operator transport reuses strict checks, without claiming supervisor isolation,
+# a grant, or any authenticated host attestation. Never enable both transports.
+operator="${PFM_OPERATOR_BOOTSTRAP:-0}"
+if [ "$operator" = 1 ]; then
+  [ "$supervised" = 0 ] || { printf 'PR_BOOTSTRAP_FAIL incompatible transports\n' >&2; exit 1; }
+  supervised=1
+  export PFM_SUPERVISOR_GIT="${PFM_OPERATOR_GIT:-}"
+  export PFM_SUPERVISOR_PYTHON="${PFM_OPERATOR_PYTHON:-}"
+  export PFM_SUPERVISOR_RECEIPT="${PFM_OPERATOR_RECEIPT:-}"
+  export PFM_SUPERVISOR_LOCAL_HEAD="${PFM_OPERATOR_LOCAL_HEAD:-}"
+  export PFM_SUPERVISOR_EXPECTED_HEAD="${PFM_OPERATOR_EXPECTED_HEAD:-}"
+fi
 
 supervised_fail() {
   printf 'PR_BOOTSTRAP_FAIL supervised %s\n' "$1" >&2
@@ -279,7 +291,10 @@ def read(path, limit):
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
             raise ValueError()
         data = file.read(limit + 1)
-        if len(data) != info.st_size:
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_nlink, s.st_mode, s.st_uid,
+                              s.st_gid, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if (len(data) != info.st_size or identity(info) != identity(os.fstat(file.fileno())) or
+                identity(info) != identity(os.lstat(path))):
             raise ValueError()
         return data
 
@@ -300,6 +315,40 @@ def receipt():
         if not stat.S_ISDIR(directory.lstat().st_mode):
             raise ValueError()
     pointer = directory / 'latest-task.json'
+    if os.environ.get('PFM_OPERATOR_BOOTSTRAP') == '1':
+        import fcntl
+        lock = directory / 'policy.lock'
+        if os.path.lexists(lock):
+            fd = os.open(lock, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, 'rb') as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError()
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with os.scandir(directory) as scan:
+            entries = []
+            for entry in scan:
+                entries.append(entry.name)
+                if len(entries) > 256:
+                    raise ValueError()
+        history_bytes = 0
+        for name in entries:
+            if name in ('policy.lock', 'latest-task.json'):
+                continue
+            if not re.fullmatch(r'[A-Za-z0-9_.-]{1,200}\.json', name):
+                raise ValueError()
+            raw_old = read(directory / name, 512 * 1024)
+            history_bytes += len(raw_old)
+            if history_bytes > 4 * 1024 * 1024:
+                raise ValueError()
+            old = json.loads(raw_old, object_pairs_hook=unique)
+            if (old.get('WORKTREE') != root or old.get('TARGET_BRANCH') != branch or
+                    old.get('ACTIVE') is not False or old.get('PREPARED', False) is not False or
+                    not all(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', old.get(k, ''))
+                            for k in ('SESSION_ID', 'AUTHORIZATION_ID')) or
+                    not isinstance(old.get('TASK_IDENTITY'), str) or
+                    not re.fullmatch(r'[a-f0-9]{40}', old.get('BASE_HEAD', ''))):
+                raise ValueError()
     if expected == 'absent':
         with os.scandir(directory) as entries:
             if any(entry.name != 'policy.lock' for entry in entries):
@@ -389,7 +438,8 @@ supervised_check_target() {
   owner_check="$(branch_owner)"
   [ "$owner_check" = "$owner" ] || supervised_fail 'branch owner changed'
   registered="$(registered_at_target)"
-  if [ "$mode" = new ] && [ "${1:-}" != created ]; then
+  if [ "$mode" = new ] && [ "${1:-}" != created ] &&
+      ! { [ "$operator" = 1 ] && [ "$owner" = "$target_abs" ]; }; then
     [ -z "$remote_head" ] && [ "$PFM_SUPERVISOR_RECEIPT" = absent ] && [ -z "$owner" ] &&
       [ -z "$registered" ] && [ ! -e "$target_abs" ] &&
       supervised_ref_absent "$local_ref" ||
@@ -450,6 +500,25 @@ supervised_bootstrap() {
   fi
   [ "${local_head:-absent}" = "$PFM_SUPERVISOR_LOCAL_HEAD" ] || supervised_fail 'observed local head changed'
   supervised_check_target
+  if [ "$operator" = 1 ] && [ "${PFM_OPERATOR_PREFLIGHT:-0}" = 1 ]; then
+    [ "$owner" = "$target_abs" ] || supervised_fail 'preflight needs registered owner'
+    supervised_remote
+    [ "$(git rev-parse --verify "$remote_main")" = "$origin_main" ] ||
+      supervised_fail 'stale tracked main in operator preflight'
+    if [ "$mode" = new ]; then
+      [ "$local_head" = "$origin_main" ] && [ "$PFM_SUPERVISOR_RECEIPT" = absent ] ||
+        supervised_fail 'unpublished preflight mismatch'
+      supervised_ref_absent "$remote_target" || supervised_fail 'unexpected tracking ref'
+      verify_ready "$target_abs" "$origin_main"
+    else
+      [ "$local_head" = "$remote_head" ] || supervised_fail 'published preflight mismatch'
+      [ "$(git rev-parse --verify "$remote_target")" = "$remote_head" ] ||
+        supervised_fail 'stale tracked feature in operator preflight'
+      verify_ready "$target_abs" "$remote_head"
+    fi
+    printf 'PREFLIGHT_OK path=%s branch=%s\n' "$target_abs" "$branch"
+    return
+  fi
   prior_config="$(git config --no-includes --null --list | git hash-object --stdin)"
   prior_index="$(supervised_index)"
   if [ "$mode" = new ]; then
@@ -476,7 +545,22 @@ supervised_bootstrap() {
   [ "$(git config --no-includes --null --list | git hash-object --stdin)" = "$prior_config" ] &&
     [ "$(supervised_index)" = "$prior_index" ] || supervised_fail 'Git configuration or index changed'
   if [ "$mode" = new ]; then
-    git worktree add --no-track -b "$branch" "$target_abs" "$origin_main"
+    if [ "$operator" = 1 ] && [ -n "$owner" ]; then
+      [ "$PFM_SUPERVISOR_RECEIPT" = absent ] &&
+        [ -z "$(git -C "$owner" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)" ] ||
+        supervised_fail 'existing new branch must be unpublished with absent receipt'
+      if [ "$local_head" != "$origin_main" ]; then
+        [ "$local_head" = "${PFM_OPERATOR_PRIOR_BASE:-}" ] &&
+          [[ "$PFM_OPERATOR_PRIOR_BASE" =~ ^[a-f0-9]{40}$ ]] &&
+          git merge-base --is-ancestor "$local_head" "$origin_main" ||
+          supervised_fail 'unreviewed main drift or unique commits'
+        supervised_remote
+        supervised_check_target
+        git -C "$owner" -c merge.autostash=false merge --ff-only "$origin_main" >/dev/null
+      fi
+    else
+      git worktree add --no-track -b "$branch" "$target_abs" "$origin_main"
+    fi
     owner="$target_abs"
     local_head="$origin_main"
     # After creation check the exact registered owner using the same path,

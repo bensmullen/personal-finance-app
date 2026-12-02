@@ -240,3 +240,78 @@ The standalone record checks validate data only. Authority checks take a synchro
 No repository adapter is installed by this package. The contracts perform no network, merge, dispatch, budget reservation, or workspace mutation.
 
 Audit output updates the original issue with accepted criteria, remaining defects, exact evidence, authorized next step and metric coverage. Goal #362 gets phase/activation summaries. No duplicate live-status JSON in repository files; `plan.json` is a stable allocation map, not a runtime database.
+# Operator exact-input interface
+
+The external Node 22 `adapters/operator-task-start.mjs --request <absolute-json>`
+port is a manual operator route. Its closed request schema, required review
+pins and copy/paste usage are in [execution](execution.md#external-operator-task-start-bounded-gf-06-increment).
+It fetches only the fixed repository's current open non-PR task, requires the
+reviewed body digest and both `inspectV3Body` and merged `validate_task` parser
+agreement, and rejects embedded issue pointers. Dependency ambiguity refuses.
+`mergedV3Parser` and `observeWorkspace` expose local facts separately from the
+existing authenticated `pinnedV3Parser` and `inspectWorkspace` wrappers; they
+do not accept fabricated verification callbacks. Existing supervised contracts
+retain their external attestation prerequisites.
+
+`PFM_OPERATOR_BOOTSTRAP=1` selects the strict helper checks under an explicit
+operator transport. Its absolute Git/Python and main/head/local-head/receipt
+pins are supplied by the entrypoint, not an authority signature. It cannot be
+combined with supervisor transport or ordinary/test/recovery fallbacks.
+`PFM_OPERATOR_PREFLIGHT=1` is a read-only reobservation using those same checks;
+it emits actual readiness/receipt/preflight evidence without preparation.
+That read-only path checks tracked `origin/main` against the reviewed live pin
+and requires exact head/upstream/tracking head. Stale tracking data requires
+eligible strict preparation or finite refusal. `target: null` discovers only
+an existing unique registered owner in the selected approved source/common
+directory. A foreign approved owner requires source selection/requalification;
+no owner requires an explicit absolute new target. All roots, local refs,
+target hook/config/bootstrap identity and closed/absent receipt history are
+checked before preparation. Closed prior inline receipts use the actual
+reviewed old contract hash and base ancestry; absent receipt identities are
+explicit nulls alongside the human stopped-owner/checkpoint statement.
+The operator extension permits reuse and explicitly reviewed descendant drift
+only for clean unpublished absent-receipt worktrees. Ordinary and supervised
+preparation keep their existing behavior and never gain that reuse exception.
+
+Preparation returns `PREPARATION_ONLY`, actual output digests, receipt status,
+and unknown hook trust/acceptance. An optional genuinely human-confirmed
+foreground launch delivers exact full body bytes through one fixed CLI argv.
+The closed `profile` request and result describe the reviewed #389 config blob
+and the exact GPT-6.2 Sol, medium, auto-review, workspace-write, on-request and
+no-daemon settings. The adapter checks the pinned live main config blob and
+compares the source and target config and hook bytes before delivery. Profile
+fields and CLI overrides are fixed. Auto-review is risk-based and potentially
+chargeable. Product-manager authorization and effective native policy evidence
+are separate.
+The request additionally pins a complete private `runtime` root, official
+host-compatible target, manifest digest and all required member digests.
+Only the reviewed rust-v0.172.0 `codex` layout version 1 is supported: main,
+code-mode host, exec server, ripgrep and Linux bwrap (empty Darwin resources).
+The main/companion/manifest/aggregate limits are 512 MiB/256 MiB/64 KiB/1 GiB.
+Bounded streaming hashes and stable metadata witnesses exclude atime, reject
+aliases/substitution and validate the package before any version execution,
+preparation and delivery. Hashing unknown files never supplies review approval.
+
+Launch requires all three inherited TTY descriptors on the controlling
+foreground group, rechecked with pinned Python before confirmation and launch.
+Confirmation binds the resolved request, delivery head and fixed argv prefix.
+A zero exit with absent or unchanged receipt is ambiguous. `MANUAL_CLI_RETURNED`
+requires a fresh matching hash-verified closed inline receipt and a clean
+published checkpoint or clean unchanged base. Both outcomes check live and
+tracked main and feature refs, upstream, and stability of terminal receipt
+history across checkpoint observations. Independent native hook/session review
+is still required. Refusals expose finite redacted codes, with no raw
+issue, receipt, credentials or session payloads. Partial/uncertain effects keep
+coordination evidence and forbid automatic retry. No result is a grant,
+reservation, native ID, lifecycle terminal/settlement proof, scheduling
+activation, or hard prewrite/precharge control. Inline manual transport cannot
+satisfy native prepared-receipt/issue binding or supervised handoff admission.
+
+The fixture calls the merged hook producers. `PreToolUse` denies through
+`hookSpecificOutput.permissionDecision` and `permissionDecisionReason` and
+allows the tested mutation with `{}` and an active receipt. `PermissionRequest`
+allows safe publication through `hookSpecificOutput.decision.behavior`.
+`PostToolUse` returns `{}` on success and `continue: false` with
+`stopReason` on scope violation. `Stop` returns `continue: true` on an
+accepted stop. The fixture also verifies the resulting closed receipt and the
+exact published checkpoint.
