@@ -125,8 +125,8 @@ not the supervised runner. Do not run a model turn or canary in implementation
 or CI. Full GF-06/P3 and #368 remain open; #369 remains blocked.
 
 Independently review the open task issue, its full saved-body SHA-256, exact
-branch, current live main SHA, source checkout and complete installed runtime
-package provenance/version/manifest/member hashes.
+branch, current live main SHA, source checkout, approved manual launch profile
+and complete installed runtime package provenance/version/manifest/member hashes.
 Keep these dispatch pins in a private JSON request outside the checkout. A
 fetch by this tool does not approve its own inputs. Any changed pin needs
 renewed review. The dependency endpoint must report no declared blockers;
@@ -180,6 +180,15 @@ explicitly approved canonical repositories when needed, otherwise `[]`.
   "cli": "<private pinned separately managed first-party CLI absolute path>",
   "cli_version": "<reviewed numeric executable version>",
   "cli_sha256": "<reviewed executable SHA256>",
+  "profile": {
+    "model": "gpt-6.2-sol",
+    "model_reasoning_effort": "medium",
+    "approvals_reviewer": "auto_review",
+    "sandbox": "workspace-write",
+    "approval_policy": "on-request",
+    "no_daemon": true,
+    "config_blob": "2c9b22ce427970a043a82cf60bda0400beebc0d6"
+  },
   "runtime": {
     "root": "<reviewed canonical private complete package root>",
     "target": "<reviewed host-compatible official target triple>",
@@ -213,18 +222,22 @@ and `null` for `owner`, `authorization_id`, and `contract_identity`. Do not
 invent session or authorization IDs. The stopped statement and exact published
 and observed local checkpoints remain mandatory. A closed inline receipt needs
 the actual old `contract:<hash>` approved by the reviewer, even when the new
-repair body has a different hash; its recorded base must be an ancestor of the
-reviewed prior local checkpoint. Runtime history must contain only consistent
-closed records, a valid current pointer, and an unheld regular policy lock.
+repair body has a different hash. Its recorded base must be an ancestor of the
+reviewed prior local checkpoint. Runtime history requires consistent closed
+inline records, a valid current pointer and an unheld regular policy lock.
+Issue-backed and attachment-backed receipts are outside this route.
 
 `target: null` discovers an existing unique owner only. Without an owner a new
 absolute target is required. All named roots are validated; duplicate common
 directories, duplicate owners, ambiguous refs, and unowned local branches
 refuse. An owner in a different approved source is a finite
 `FOREIGN_OWNER_SELECT_SOURCE` refusal: select and independently requalify that
-source instead of silently borrowing its worktree. The actual target config,
-policy hook and bootstrap bytes (tracked and on disk) must match the reviewed
-merged source. Different feature controls need separately reviewed policy.
+source for a fresh independent review. The closed `profile` object requires
+every field and exact value shown. Its config blob is the reviewed config from
+#389. The adapter checks the actual blob at pinned live main, then checks that
+the merged source and target config, policy hook and bootstrap bytes match the
+pinned Git objects and their required on-disk counterparts. A profile or config
+change requires separate review before this route can support it.
 
 An existing clean unpublished linked branch with no upstream and absent receipt
 can be reobserved at the same main. A compatible descendant main requires
@@ -295,20 +308,34 @@ and in its controlling foreground process group, checked with the pinned
 Python stdlib before confirmation and immediately before launch. Pipes,
 heredocs, background groups and a noncontrolling PTY refuse; no redirection
 fabricates a terminal. The controlling interactive terminal must type the fresh
-exact confirmation within 55 seconds, binding issue/body, branch/head, complete
-runtime pins and stopped-owner statement. This
-permits just the pinned CLI with exact target cwd, fixed `--no-daemon --sandbox
-workspace-write --ask-for-approval on-request`, and the complete untrimmed UTF8
-body as one positional argv element. It never appends an issue pointer, uses a
-shell/eval/clipboard, auto-approves trust, edits hooks, or switches transport.
+exact confirmation within 55 seconds. The digest binds the complete resolved
+request, delivery head and fixed argument prefix. The request includes the
+exact body digest, profile, package pins and stopped-owner statement. The
+summary reports the requested profile. The pinned CLI receives the exact
+target cwd and the following arguments in order.
+
+```text
+--no-daemon --model gpt-6.2-sol -c model_reasoning_effort="medium" -c approvals_reviewer="auto_review" --sandbox workspace-write --ask-for-approval on-request
+```
+
+Each `-c` value is one argument including the literal double quotes. The
+untrimmed UTF-8 issue body is one final positional argument. Auto-review is
+risk-based and may incur usage charges. Product-manager authorization and PFM
+scope remain separate. The requested flags describe launch inputs. Effective
+native model and policy, trust, budget/resource enforcement, approval cost
+and authenticated intervention are evidence for later staged admission.
 Issue bodies over 96 KiB and unsupported argv/process primitives refuse.
 SessionStart, UserPromptSubmit and first mutation hooks remain authoritative.
-Human project/hook trust choices remain genuine. A zero CLI exit is insufficient:
-ordinary `MANUAL_CLI_RETURNED` requires a fresh hash-verified closed inline
-receipt matching the delivered contract and starting base, plus either a clean
-published checkpoint observed locally and remotely, or a clean unchanged base
-with no writes. An absent, unchanged, active, prepared, foreign, partial or
-malformed receipt retains coordination evidence and refuses another start.
+Human project and hook trust choices remain required. `MANUAL_CLI_RETURNED`
+requires zero exit and a fresh hash-verified closed inline receipt matching the
+contract identity computed by the merged hook and the starting base. For
+published work, it checks the clean branch, allowed paths, exact upstream,
+tracking head and live feature head. For a clean unchanged starting base,
+it requires the original tracking and live
+feature state, including absence for new work. Both paths reobserve pinned
+live and tracked main and verify receipt and runtime history stability across
+the checkpoint observations. An absent, unchanged, active, prepared, foreign,
+partial or malformed receipt retains coordination evidence and refuses another start.
 Nonzero/signal/lost outcomes and the finite 24-hour interactive process bound
 do likewise. No automatic retry, cleanup or receipt mutation occurs; explicit
 operator reconciliation is outside this turn. This observation is still not
@@ -330,8 +357,10 @@ prevent live issue lookup, and Desktop paste can rewrite/truncate exact input.
 The earlier path typo reinforces using Git registration and exact printed
 worktree selection. None of those observations verifies native trust, a
 prepared native receipt, pre-write/pre-charge/budget/stop controls or actual
-provider settlement. The fixtures exercise the real parser/bootstrap/hooks
-with synthetic GitHub/CLI/human transport, never a real model turn.
+provider settlement. The fixtures exercise the real parser, bootstrap and hooks
+with synthetic GitHub, CLI and human transport. The hook witness checks nested
+denial and permission decisions, writer receipt transitions, exact patch scope,
+publication through disposable Git, and Stop closure.
 The reported terminal panic, atime-only false refusal, missing
 `codex-code-mode-host`, and later manual publication using a complete package
 are historical manual evidence; CLI/first-party Desktop/Remote session

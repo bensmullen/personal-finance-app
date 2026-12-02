@@ -15,6 +15,15 @@ const repository = 'bensmullen/personal-finance-app';
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const hash = /^[a-f0-9]{64}$/;
 const maxBody = 96 * 1024; // Below Linux's per-argument limit, including UTF-8.
+const approvedProfile = Object.freeze({
+  model: 'gpt-6.2-sol',
+  model_reasoning_effort: 'medium',
+  approvals_reviewer: 'auto_review',
+  sandbox: 'workspace-write',
+  approval_policy: 'on-request',
+  no_daemon: true,
+  config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6',
+});
 const check = (ok, code) => { if (!ok) throw new Error(code); };
 const present = (path) => lstatSync(path, { throwIfNoEntry: false });
 const decode = (bytes) => decoder.decode(bytes);
@@ -153,8 +162,9 @@ function command(executable, argv, { cwd, input, env = toolEnv(), limit = 512 * 
 function validateRequest(r) {
   check(r && typeof r === 'object' && !Array.isArray(r), 'REQUEST');
   const fields = ['issue', 'body_sha256', 'branch', 'main', 'source', 'source_roots', 'target',
-    'mode', 'head', 'prior_base', 'prior_owner', 'cli', 'cli_version', 'cli_sha256', 'runtime', 'git', 'bash', 'python', 'gh'];
+    'mode', 'head', 'prior_base', 'prior_owner', 'cli', 'cli_version', 'cli_sha256', 'runtime', 'profile', 'git', 'bash', 'python', 'gh'];
   check(Object.keys(r).length === fields.length && fields.every((k) => Object.hasOwn(r, k)), 'REQUEST_FIELDS');
+  check(same(r.profile, approvedProfile), 'LAUNCH_PROFILE');
   check(['body_sha256', 'branch', 'main', 'mode', 'cli_version', 'cli_sha256'].every((key) => typeof r[key] === 'string')
     && (r.head === null || typeof r.head === 'string') && (r.prior_base === null || typeof r.prior_base === 'string')
     && Number.isSafeInteger(r.issue) && r.issue > 0 && hash.test(r.body_sha256) && typeof r.main === 'string'
@@ -200,13 +210,13 @@ export function readLiveIssue(r) {
   return issue.body;
 }
 
-function liveRefs(r, read) {
+function liveRefs(r, read, featureHead, error) {
   const output = read('ls-remote', '--refs', '--sort=refname', 'origin', 'refs/heads/main', `refs/heads/${r.branch}`);
-  const expected = [`${r.main}\trefs/heads/main`, ...(r.mode === 'resume' ? [`${r.head}\trefs/heads/${r.branch}`] : [])].sort((a, b) => a.split('\t')[1].localeCompare(b.split('\t')[1]));
-  check(output === expected.join('\n'), 'REMOTE_PINS');
+  const expected = [`${r.main}\trefs/heads/main`, ...(featureHead === null ? [] : [`${featureHead}\trefs/heads/${r.branch}`])].sort((a, b) => a.split('\t')[1].localeCompare(b.split('\t')[1]));
+  check(output === expected.join('\n'), error);
 }
 
-function sources(r) {
+function sources(r, featureHead = r.head, refError = 'REMOTE_PINS') {
   const entries = new Map();
   const commons = new Set();
   for (const root of [r.source, ...r.source_roots]) {
@@ -239,11 +249,12 @@ function sources(r) {
       check(!entries.has(key) || entries.get(key).root !== root, 'DUPLICATE_REGISTRATION');
       entries.set(key, { root, common, lines });
     }
-    liveRefs(r, read);
+    liveRefs(r, read, featureHead, refError);
   }
   check(entries.size <= 1, 'DUPLICATE_OWNER');
   const read = gitReader(r, r.source);
   check(read('rev-parse', 'HEAD') === r.main && read('status', '--porcelain=v1', '--untracked-files=all') === '', 'MERGED_SOURCE');
+  check(read('rev-parse', `${r.main}:.codex/config.toml`) === approvedProfile.config_blob, 'PROFILE_CONFIG_PIN');
   check(fileURLToPath(import.meta.url) === join(r.source, 'tools/codex/goal-framework/adapters/operator-task-start.mjs'), 'INSTALLED_SOURCE');
   const controls = ['.codex/config.toml', '.codex/hooks/pfm-policy.py', 'tools/codex/bootstrap-pr.sh',
     ...['adapters/operator-task-start.mjs', 'adapters/bootstrap-host.mjs', 'authorization.mjs', 'workspace.mjs',
@@ -321,7 +332,8 @@ function priorOwner(r, receipt) {
     const bytes = readBoundedFile(join(runtime, pointer.path), 512 * 1024);
     const state = JSON.parse(decode(bytes));
     check(typeof p.contract_identity === 'string' && /^contract:[a-f0-9]{64}$/.test(p.contract_identity)
-      && sha256(bytes) === receipt.digest && state.TASK_IDENTITY === p.contract_identity && !state.TASK_ISSUE,
+      && sha256(bytes) === receipt.digest && state.TASK_IDENTITY === p.contract_identity
+      && !Object.hasOwn(state, 'TASK_ISSUE') && !Object.hasOwn(state, 'TASK_ATTACHMENT'),
       'PRIOR_CONTRACT_IDENTITY');
     check(sha.test(state.BASE_HEAD), 'PRIOR_BASE');
     gitReader(r, r.target)('merge-base', '--is-ancestor', state.BASE_HEAD, p.local_head);
@@ -345,7 +357,10 @@ function helper(r, bytes, observation, preflight) {
 
 export function launchArguments(body) {
   check(typeof body === 'string' && Buffer.byteLength(body) <= maxBody && !body.includes('\0'), 'ARGV_BOUND');
-  return ['--no-daemon', '--sandbox', 'workspace-write', '--ask-for-approval', 'on-request', body];
+  return ['--no-daemon', '--model', approvedProfile.model,
+    '-c', `model_reasoning_effort="${approvedProfile.model_reasoning_effort}"`,
+    '-c', `approvals_reviewer="${approvedProfile.approvals_reviewer}"`,
+    '--sandbox', approvedProfile.sandbox, '--ask-for-approval', approvedProfile.approval_policy, body];
 }
 
 // Launch confirmation always comes from the controlling terminal. There is no
@@ -372,7 +387,8 @@ export function operatorTaskStart(request, { launch = false } = {}) {
   };
   let source = sources(r);
   const mergedBytes = (path) => command(r.git, ['-C', r.source, 'show', `${r.main}:${path}`]);
-  const parser = mergedV3Parser({ source: decode(mergedBytes('.codex/hooks/pfm-policy.py')), revision: r.main, python: r.python });
+  const parser = mergedV3Parser({ source: decode(mergedBytes('.codex/hooks/pfm-policy.py')),
+    revision: r.main, python: r.python, includeInlineIdentity: true });
   const body = readLiveIssue(r);
   const parsed = parser({ body });
   check(parsed.branch === r.branch, 'ISSUE_BRANCH');
@@ -411,14 +427,16 @@ export function operatorTaskStart(request, { launch = false } = {}) {
     check(observation?.head === (r.head ?? r.main), 'DELIVERY_HEAD');
     ambiguous = false; // All postconditions and final delivery pins observed.
     const summary = { disposition: 'PREPARATION_ONLY', issue: r.issue, body_sha256: r.body_sha256,
-      directory: r.target, branch: r.branch, head: observation.head, cli_sha256: cli.sha256, runtime: r.runtime,
+      directory: r.target, branch: r.branch, main: r.main, head: observation.head,
+      cli_version: r.cli_version, cli_sha256: cli.sha256, runtime: r.runtime,
+      profile: approvedProfile,
       receipt: observation.receipt.status, receipt_sha256: observation.receipt.digest ?? null,
       readiness: ready ? 'reobserved' : 'helper-prepared', bootstrap_sha256: bootstrapDigest,
       preflight_sha256: preflightDigest, hook_trust: 'unknown/approval-required', acceptance: 'unobserved',
       grant: false, reservation: false, native_effects: false };
     if (!launch) return summary;
-    const confirmation = sha256(canonicalJson({ issue: r.issue, body: r.body_sha256, branch: r.branch,
-      head: observation.head, runtime: r.runtime, prior_owner: r.prior_owner }));
+    const argv = launchArguments(body);
+    const confirmation = sha256(canonicalJson({ request: r, head: observation.head, argv: argv.slice(0, -1) }));
     foregroundTerminal(r);
     check(terminalConfirm({ ...summary, confirmation }, r.python) === true, 'HUMAN_CONFIRMATION_REQUIRED');
     ambiguous = true;
@@ -433,36 +451,50 @@ export function operatorTaskStart(request, { launch = false } = {}) {
     foregroundTerminal(r);
     // One foreground interactive route. No retry, shell, pointer,
     // daemon, app-server, exec command, or hidden model session.
-    const child = spawnSync(r.cli, launchArguments(body), { cwd: r.target, stdio: 'inherit', env: process.env,
+    const child = spawnSync(r.cli, argv, { cwd: r.target, stdio: 'inherit', env: process.env,
       timeout: 24 * 60 * 60 * 1000, killSignal: 'SIGKILL' });
     check(!child.error && child.status === 0 && !child.signal, 'CLI_OUTCOME_AMBIGUOUS');
     const receipt = receiptAt(r.target, r.branch);
     // Exit zero is not hook acceptance. Even a closed receipt needs independent
     // native/session review; active/prepared results must never admit a retry.
     check(receipt.status === 'closed' && receipt.digest !== originalReceipt.digest, 'CLI_RECEIPT_UNSETTLED');
-    check(originalReceipt.status !== 'closed' || receipt.status === 'closed', 'CLI_RECEIPT_LOST');
-    operatorRuntimeCheck(r);
-    if (receipt.status === 'closed' && receipt.digest !== originalReceipt.digest) {
-      const runtime = join(r.target, '.codex/runtime');
-      const pointer = JSON.parse(decode(readBoundedFile(join(runtime, 'latest-task.json'), 1024)));
-      const bytes = readBoundedFile(join(runtime, pointer.path), 512 * 1024);
-      const state = JSON.parse(decode(bytes));
-      check(sha256(bytes) === receipt.digest && state.TASK_IDENTITY === `contract:${sha256(body.trim())}`
-        && state.BASE_HEAD === observation.head && !state.TASK_ISSUE, 'CLI_RECEIPT_FOREIGN');
-    }
-    const finished = observeWorkspace({ directory: r.target, git: r.git, environment: 'operator-local', repository,
-      base: observation.head });
-    check(!finished.dirty && !finished.conflicted && finished.branch === r.branch
-      && (finished.head === observation.head || finished.upstream === `origin/${r.branch}`
-        && finished.upstream_head === finished.head
-        && gitReader(r, r.target)('ls-remote', '--refs', 'origin', `refs/heads/${r.branch}`)
-          === `${finished.head}\trefs/heads/${r.branch}`), 'CLI_CHECKPOINT_AMBIGUOUS');
+    const terminalHistory = operatorRuntimeCheck(r);
+    const runtime = join(r.target, '.codex/runtime');
+    const pointer = JSON.parse(decode(readBoundedFile(join(runtime, 'latest-task.json'), 1024)));
+    check(typeof pointer.path === 'string' && /^[A-Za-z0-9_.-]{1,200}\.json$/.test(pointer.path) && pointer.path !== 'latest-task.json'
+      && pointer.sha256 === receipt.digest, 'RECEIPT_CHANGED');
+    const bytes = readBoundedFile(join(runtime, pointer.path), 512 * 1024);
+    const state = JSON.parse(decode(bytes));
+    check(sha256(bytes) === receipt.digest && state.TASK_IDENTITY === parsed.inline_identity
+      && state.BASE_HEAD === observation.head && state.ACTIVE === false && state.PREPARED === false
+      && !Object.hasOwn(state, 'TASK_ISSUE') && !Object.hasOwn(state, 'TASK_ATTACHMENT')
+      && receipt.authorization_id !== originalReceipt.authorization_id, 'CLI_RECEIPT_FOREIGN');
+    const observeFinished = () => observeWorkspace({ directory: r.target, git: r.git, environment: 'operator-local',
+      repository, base: observation.head });
+    const finished = observeFinished();
+    const published = finished.head !== observation.head;
+    const featureHead = published ? finished.head : r.head;
+    const localRef = `refs/heads/${r.branch}`;
+    const tracking = `refs/remotes/origin/${r.branch}`;
+    check(!finished.dirty && !finished.conflicted && finished.linked && finished.branch === r.branch
+      && finished.upstream === (featureHead === null ? null : `origin/${r.branch}`)
+      && finished.upstream_head === featureHead, 'CLI_CHECKPOINT_AMBIGUOUS');
     check(finished.paths.every((path) => parsed.allowedPaths.some((allowed) =>
       allowed === path || allowed.endsWith('/**') && path.startsWith(allowed.slice(0, -2)))), 'CLI_SCOPE');
-    check(same(receiptAt(r.target, r.branch), receipt), 'RECEIPT_CHANGED');
+    verifyTools();
+    const terminalSource = sources(r, featureHead, 'CLI_CHECKPOINT_AMBIGUOUS');
+    check(terminalSource.owner && terminalSource.owner.common === common
+      && terminalSource.read('rev-parse', '--verify', 'refs/remotes/origin/main') === r.main
+      && terminalSource.read('for-each-ref', '--format=%(objectname) %(refname) upstream=%(upstream)', localRef)
+        === `${finished.head} ${localRef} upstream=${featureHead === null ? '' : tracking}`
+      && terminalSource.read('for-each-ref', '--format=%(objectname) %(refname)', tracking)
+        === (featureHead === null ? '' : `${featureHead} ${tracking}`)
+      && same(observeFinished(), finished), 'CLI_CHECKPOINT_AMBIGUOUS');
+    check(same(finished.receipt, receipt) && same(receiptAt(r.target, r.branch), receipt), 'RECEIPT_CHANGED');
+    check(operatorRuntimeCheck(r) === terminalHistory, 'RUNTIME_HISTORY_CHANGED');
     ambiguous = false;
     return { ...summary, disposition: 'MANUAL_CLI_RETURNED', acceptance: 'requires-independent-hook-review',
-      head: finished.head, checkpoint: finished.head === observation.head ? 'no-write-clean-base' : 'published',
+      head: finished.head, checkpoint: published ? 'published' : 'no-write-clean-base',
       receipt: receipt.status, receipt_sha256: receipt.digest ?? null, native_effects: 'unobserved' };
   } finally {
     if (!ambiguous) rmdirSync(lock);
@@ -518,7 +550,8 @@ if os.path.lexists(directory):
                 assert state.get('WORKTREE') == root and state.get('TARGET_BRANCH') == branch
                 assert state.get('ACTIVE') is False and state.get('PREPARED', False) is False
                 assert all(isinstance(state.get(key), str) and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}', state[key]) for key in ('SESSION_ID','AUTHORIZATION_ID'))
-                assert re.fullmatch(r'contract:[a-f0-9]{64}', state.get('TASK_IDENTITY', '')) and not state.get('TASK_ISSUE')
+                assert re.fullmatch(r'contract:[a-f0-9]{64}', state.get('TASK_IDENTITY', ''))
+                assert 'TASK_ISSUE' not in state and 'TASK_ATTACHMENT' not in state
                 assert re.fullmatch(r'[a-f0-9]{40}', state.get('BASE_HEAD', ''))
     finally:
         if held is not None: os.close(held)

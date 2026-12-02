@@ -77,13 +77,47 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
 
   it('refuses changed target controls and ambiguous local refs before helper effects', () => {
     const f = fixture(); success(f.invoke());
-    const path = join(f.request.target, '.codex/config.toml');
-    const original = readFileSync(path);
-    writeFileSync(path, '# changed effective hooks\n');
-    expect(f.invoke().stderr).toContain('TARGET_CONTROL_VERSION');
-    writeFileSync(path, original);
+    for (const control of ['.codex/config.toml', '.codex/hooks/pfm-policy.py']) {
+      const path = join(f.request.target, control);
+      const original = readFileSync(path);
+      writeFileSync(path, '# changed effective hooks\n');
+      expect(f.invoke().stderr).toContain('TARGET_CONTROL_VERSION');
+      writeFileSync(path, original);
+    }
     f.run(f.checkout, 'tag', f.request.branch);
     expect(f.invoke().stderr).toContain('AMBIGUOUS_REF');
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it('refuses missing, substituted and extra launch profile settings before effects', () => {
+    const f = fixture();
+    const { profile } = f.request;
+    expect(f.invoke({ profile: undefined }).stderr).toContain('REQUEST_FIELDS');
+    const substitutions = [
+      { model: 'unreviewed-model' }, { model_reasoning_effort: 'high' }, { approvals_reviewer: 'user' },
+      { sandbox: 'read-only' }, { approval_policy: 'never' }, { no_daemon: false },
+      { config_blob: '0'.repeat(40) }, { additional_config: 'features.hooks=false' },
+    ];
+    for (const change of substitutions) {
+      expect(f.invoke({ profile: { ...profile, ...change } }).stderr).toContain('LAUNCH_PROFILE');
+    }
+    const { model: _model, ...incomplete } = profile;
+    expect(f.invoke({ profile: incomplete }).stderr).toContain('LAUNCH_PROFILE');
+    expect(existsSync(f.request.target)).toBe(false);
+    expect(existsSync(f.capture)).toBe(false);
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(false);
+  }, 20000);
+
+  it('requires the approved config blob even on a clean, pinned live main successor', () => {
+    const f = fixture();
+    const path = join(f.checkout, '.codex/config.toml');
+    writeFileSync(path, readFileSync(path, 'utf8').replace('approvals_reviewer = "auto_review"', 'approvals_reviewer = "user"'));
+    f.run(f.checkout, 'add', '.codex/config.toml');
+    f.run(f.checkout, 'commit', '-m', 'unapproved manual profile config');
+    f.run(f.checkout, 'push', f.remote, 'HEAD:main');
+    const main = f.run(f.checkout, 'rev-parse', 'HEAD');
+    expect(f.invoke({ main }).stderr).toContain('PROFILE_CONFIG_PIN');
+    expect(existsSync(f.request.target)).toBe(false);
     expect(existsSync(f.capture)).toBe(false);
   }, 20000);
 
@@ -206,13 +240,17 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     const cli_sha256 = digest(readFileSync(f.request.cli));
     expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_RECEIPT_UNSETTLED');
     const runtime = join(f.request.target, '.codex/runtime');
-    const pointer = JSON.parse(readFileSync(join(runtime, 'latest-task.json'), 'utf8')) as { path: string };
+    const pointerBytes = readFileSync(join(runtime, 'latest-task.json'));
+    const pointer = JSON.parse(pointerBytes.toString()) as { path: string; sha256: string };
     const bytes = readFileSync(join(runtime, pointer.path));
     const state = JSON.parse(bytes.toString('utf8')) as { ACTIVE: boolean; PREPARED: boolean };
+    expect(pointer.sha256).toBe(digest(bytes));
     expect(state.ACTIVE).toBe(stage === 'active');
     expect(state.PREPARED).toBe(stage === 'prepared');
+    expect(readFileSync(join(f.request.target, 'src/primary.ts'), 'utf8')).toBe('original\n');
     expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
     expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
+    expect(readFileSync(join(runtime, 'latest-task.json')).equals(pointerBytes)).toBe(true);
     expect(readFileSync(join(runtime, pointer.path)).equals(bytes)).toBe(true);
   }, 20000);
 
@@ -249,6 +287,10 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     const prior_owner = { ...resume.prior_owner, receipt_sha256: pointer.sha256, owner: state.SESSION_ID,
       authorization_id: state.AUTHORIZATION_ID, contract_identity: state.TASK_IDENTITY };
     const archive = join(runtime, 'archive.json');
+    const attached = { ...state, TASK_ATTACHMENT: { path: 'unsupported' } };
+    writeFileSync(archive, JSON.stringify(attached));
+    expect(f.invoke({ ...resume, prior_owner }).stderr).toContain('HOST_COMMAND_REFUSED');
+    expect(JSON.parse(readFileSync(archive, 'utf8'))).toEqual(attached);
     writeFileSync(archive, bytes);
     f.changeHistoryOnFetch(archive);
     f.run(f.checkout, 'update-ref', 'refs/remotes/origin/main', f.run(f.checkout, 'rev-parse', 'HEAD^'));
@@ -275,11 +317,54 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     expect(success(f.invoke()).readiness).toBe('reobserved');
     expect(f.invoke({}, true).stderr).toContain('HUMAN_CONFIRMATION_REQUIRED');
     expect(existsSync(f.capture)).toBe(false);
-    expect(success(f.invoke({}, true, true)).disposition).toBe('MANUAL_CLI_RETURNED');
+    // The hook strips U+0085 when deriving TASK_IDENTITY. Delivery retains it.
+    const body = f.body + '\u0085';
+    const body_sha256 = digest(body);
+    f.issue({ body });
+    expect(f.invoke().stderr).toContain('ISSUE_BODY_PIN');
+    const launched = f.invoke({ body_sha256 }, true, true);
+    const finished = success(launched);
+    const argv = ['--no-daemon', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="medium"',
+      '-c', 'approvals_reviewer="auto_review"', '--sandbox', 'workspace-write', '--ask-for-approval', 'on-request'];
+    const confirmation = JSON.parse(launched.stdout.split(/\r?\n/)[0]!);
+    expect(confirmation).toMatchObject({ profile: f.request.profile,
+      confirmation: digest(canonicalJson({ request: { ...f.request, body_sha256 }, head: f.main, argv })) });
     expect(JSON.parse(readFileSync(f.capture, 'utf8'))).toEqual({ cwd: f.request.target,
-      argv: ['--no-daemon', '--sandbox', 'workspace-write', '--ask-for-approval', 'on-request', f.body],
-      body_hex: Buffer.from(f.body).toString('hex'), foreground: true });
-    expect(existsSync(join(f.request.target, '.codex/runtime/latest-task.json'))).toBe(true);
+      argv: [...argv, body],
+      body_hex: Buffer.from(body).toString('hex'), foreground: true });
+    const head = f.run(f.request.target, 'rev-parse', 'HEAD');
+    const runtime = join(f.request.target, '.codex/runtime');
+    const pointer = JSON.parse(readFileSync(join(runtime, 'latest-task.json'), 'utf8'));
+    const state = readFileSync(join(runtime, pointer.path));
+    expect(digest(state)).toBe(pointer.sha256);
+    expect(JSON.parse(state.toString())).toMatchObject({ TASK_IDENTITY: 'contract:' + digest(f.body.trim()),
+      BASE_HEAD: f.main, ACTIVE: false, PREPARED: false });
+    expect(finished).toMatchObject({ disposition: 'MANUAL_CLI_RETURNED', checkpoint: 'published',
+      head, receipt: 'closed', receipt_sha256: pointer.sha256, profile: f.request.profile, native_effects: 'unobserved' });
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(false);
+  }, 20000);
+
+  it.each(['none', 'main', 'feature'] as const)('checks no-write outcome with %s remote drift after genuine Stop', (drift) => {
+    const f = fixture();
+    let checkpoint: Partial<ReturnType<typeof f.published>> = {};
+    if (drift === 'feature') {
+      success(f.invoke());
+      checkpoint = f.published();
+    }
+    const ref = drift === 'main' ? 'refs/heads/main' : `refs/heads/${f.request.branch}`;
+    const args = ['--git-dir', f.remote, 'update-ref', ref, f.run(f.checkout, 'rev-parse', 'HEAD^')];
+    const tail = drift === 'none' ? '' : `execFileSync(${JSON.stringify(f.realGit)}, ${JSON.stringify(args)});`;
+    f.cliScript(tail, true, 'no-write');
+    const result = f.invoke({ ...checkpoint, cli_sha256: digest(readFileSync(f.request.cli)) }, true, true);
+    if (drift === 'none') {
+      expect(success(result)).toMatchObject({ disposition: 'MANUAL_CLI_RETURNED', checkpoint: 'no-write-clean-base',
+        head: f.main, receipt: 'closed' });
+    } else {
+      expect(result.stderr).toContain('CLI_CHECKPOINT_AMBIGUOUS');
+    }
+    expect(f.run(f.request.target, 'rev-parse', 'HEAD')).toBe(f.main);
+    expect(f.run(f.request.target, 'status', '--porcelain=v1', '--untracked-files=all')).toBe('');
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(drift !== 'none');
   }, 20000);
 
   it('allows only explicitly reviewed compatible main drift of an unpublished absent-receipt branch', () => {
@@ -329,11 +414,15 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     expect(canonicalJson(local({ body: f.body }))).toBe(canonicalJson(verified({ body: f.body })));
     expect(() => pinnedV3Parser({ source, revision: f.main, python: f.python, verify: () => false })({ body: f.body }))
       .toThrow('UNAUTHENTICATED merged_v3_parser');
-    expect(f.hook('SessionStart').hookSpecificOutput.additionalContext).toContain('linked_worktree=yes');
-    expect(f.hook('UserPromptSubmit', { prompt: f.body }).hookSpecificOutput.additionalContext).toContain('authorization accepted');
+    expect(f.hook('SessionStart')).toMatchObject({ continue: true, hookSpecificOutput: {
+      hookEventName: 'SessionStart', additionalContext: expect.stringContaining('linked_worktree=yes'),
+    } });
+    expect(f.hook('UserPromptSubmit', { prompt: f.body })).toMatchObject({ hookSpecificOutput: {
+      hookEventName: 'UserPromptSubmit', additionalContext: expect.stringContaining('authorization accepted'),
+    } });
     const mutation = f.hook('PreToolUse', { tool_name: 'apply_patch', tool_input: {
       command: '*** Begin Patch\n*** Update File: src/primary.ts\n@@\n-original\n+fixture\n*** End Patch' } });
-    expect(JSON.stringify(mutation)).not.toContain('"decision":"block"');
+    expect(mutation).toEqual({});
     const runtime = join(f.request.target, '.codex/runtime');
     const pointer = JSON.parse(readFileSync(join(runtime, 'latest-task.json'), 'utf8'));
     const state = JSON.parse(readFileSync(join(runtime, pointer.path), 'utf8'));
@@ -341,6 +430,19 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
       TASK_IDENTITY: 'contract:' + digest(f.body.trim()) });
     expect(f.invoke().stderr).toContain('TARGET_NOT_READY');
     expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it('receives a PostToolUse scope stop for a changed path outside an active fixture grant', () => {
+    const f = fixture(); success(f.invoke());
+    f.hook('UserPromptSubmit', { prompt: f.body });
+    const mutation = { tool_name: 'apply_patch', tool_input: {
+      command: '*** Begin Patch\n*** Update File: src/primary.ts\n@@\n-original\n+fixture\n*** End Patch',
+    } };
+    expect(f.hook('PreToolUse', mutation)).toEqual({});
+    const unexpected = join(f.request.target, 'outside.ts');
+    writeFileSync(unexpected, 'fixture outside scope\n');
+    expect(f.hook('PostToolUse', mutation)).toMatchObject({ continue: false, stopReason: 'SCOPE_VIOLATION: outside.ts' });
+    expect(readFileSync(unexpected, 'utf8')).toBe('fixture outside scope\n');
   }, 20000);
 
   it.each([
@@ -463,9 +565,11 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
 
   it('retains coordination evidence after a failed CLI and never launches a second writer', () => {
     const f = fixture();
-    f.cliScript('process.exitCode = 23;');
+    const marker = join(dirnameOf(f.capture), 'intentional-nonzero');
+    f.cliScript(`fs.writeFileSync(${JSON.stringify(marker)}, '23', {flag:'wx'}); process.exitCode = 23;`);
     const cli_sha256 = digest(readFileSync(f.request.cli));
     expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_OUTCOME_AMBIGUOUS');
+    expect(readFileSync(marker, 'utf8')).toBe('23');
     const capture = readFileSync(f.capture);
     expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
     expect(readFileSync(f.capture).equals(capture)).toBe(true);

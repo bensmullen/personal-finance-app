@@ -276,6 +276,13 @@ preparation keep their existing behavior and never gain that reuse exception.
 Preparation returns `PREPARATION_ONLY`, actual output digests, receipt status,
 and unknown hook trust/acceptance. An optional genuinely human-confirmed
 foreground launch delivers exact full body bytes through one fixed CLI argv.
+The closed `profile` request and result describe the reviewed #389 config blob
+and the exact GPT-6.2 Sol, medium, auto-review, workspace-write, on-request and
+no-daemon settings. The adapter checks the pinned live main config blob and
+compares the source and target config and hook bytes before delivery. Profile
+fields and CLI overrides are fixed. Auto-review is risk-based and potentially
+chargeable. Product-manager authorization and effective native policy evidence
+are separate.
 The request additionally pins a complete private `runtime` root, official
 host-compatible target, manifest digest and all required member digests.
 Only the reviewed rust-v0.172.0 `codex` layout version 1 is supported: main,
@@ -287,13 +294,24 @@ preparation and delivery. Hashing unknown files never supplies review approval.
 
 Launch requires all three inherited TTY descriptors on the controlling
 foreground group, rechecked with pinned Python before confirmation and launch.
-Confirmation binds complete package pins and stopped-owner evidence. A zero
-exit with absent or unchanged receipt is ambiguous. `MANUAL_CLI_RETURNED`
+Confirmation binds the resolved request, delivery head and fixed argv prefix.
+A zero exit with absent or unchanged receipt is ambiguous. `MANUAL_CLI_RETURNED`
 requires a fresh matching hash-verified closed inline receipt and a clean
-published checkpoint or clean unchanged base; independent native hook/session
-review is still required. Refusals expose finite redacted codes, with no raw
+published checkpoint or clean unchanged base. Both outcomes check live and
+tracked main and feature refs, upstream, and stability of terminal receipt
+history across checkpoint observations. Independent native hook/session review
+is still required. Refusals expose finite redacted codes, with no raw
 issue, receipt, credentials or session payloads. Partial/uncertain effects keep
 coordination evidence and forbid automatic retry. No result is a grant,
 reservation, native ID, lifecycle terminal/settlement proof, scheduling
 activation, or hard prewrite/precharge control. Inline manual transport cannot
 satisfy native prepared-receipt/issue binding or supervised handoff admission.
+
+The fixture calls the merged hook producers. `PreToolUse` denies through
+`hookSpecificOutput.permissionDecision` and `permissionDecisionReason` and
+allows the tested mutation with `{}` and an active receipt. `PermissionRequest`
+allows safe publication through `hookSpecificOutput.decision.behavior`.
+`PostToolUse` returns `{}` on success and `continue: false` with
+`stopReason` on scope violation. `Stop` returns `continue: true` on an
+accepted stop. The fixture also verifies the resulting closed receipt and the
+exact published checkpoint.

@@ -11,11 +11,14 @@ export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex'
 // Execute only after the exact reviewed source and interpreter are attested.
 const parserBridge = `
 import json, sys
-source, body = json.load(sys.stdin)
+source, body, include_inline_identity = json.load(sys.stdin)
 scope = {'__name__': 'pfm_pinned_policy'}
 exec(compile(source, '<trusted-pfm-policy>', 'exec'), scope)
 errors, values, writes = scope['validate_task'](body)
-print(json.dumps({'errors': errors, 'values': values, 'writes': writes}))
+result = {'errors': errors, 'values': values, 'writes': writes}
+if include_inline_identity and not errors:
+    result['inline_identity'] = scope['task_identity'](body, None)
+print(json.dumps(result))
 `;
 
 export function pinnedV3Parser({ source, revision, python, verify }) {
@@ -28,7 +31,7 @@ export function pinnedV3Parser({ source, revision, python, verify }) {
 }
 
 // Facts only: the operator establishes merged source and interpreter identity.
-export function mergedV3Parser({ source, revision, python }) {
+export function mergedV3Parser({ source, revision, python, includeInlineIdentity = false }) {
   requireResource(typeof source === 'string' && Buffer.byteLength(source) <= maxIssueBytes
     && /^[a-f0-9]{40}$/.test(revision) && isAbsolute(python), 'PINNED_PARSER_INPUT');
   const pin = { revision, digest: sha256(source), python };
@@ -36,15 +39,18 @@ export function mergedV3Parser({ source, revision, python }) {
     const offline = inspectV3Body(issue.body);
     requireResource(!offline.allowedPaths.some((path) => /^\.codex\/logs(?:\/|$)/i.test(path)), 'PROTECTED_RUNTIME_PATH');
     const result = spawnSync(python, ['-I', '-B', '-c', parserBridge], {
-      input: JSON.stringify([source, issue.body]), encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+      input: JSON.stringify([source, issue.body, includeInlineIdentity]), encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
       env: { LC_ALL: 'C' },
     });
     requireResource(!result.error && result.status === 0, 'PINNED_PARSER_UNAVAILABLE');
-    const { errors, values, writes } = JSON.parse(result.stdout);
+    const { errors, values, writes, inline_identity } = JSON.parse(result.stdout);
     requireResource(errors.length === 0 && values.TARGET_BRANCH === offline.branch
       && values.TASK_KIND === offline.taskKind && values.DEPENDENCY_POLICY === offline.dependencyPolicy
       && canonicalJson(writes) === canonicalJson(offline.allowedPaths), 'PINNED_PARSER_DISAGREEMENT');
-    return { ...offline, parser_revision: revision, parser_digest: pin.digest };
+    const parsed = { ...offline, parser_revision: revision, parser_digest: pin.digest };
+    if (!includeInlineIdentity) return parsed;
+    requireResource(typeof inline_identity === 'string' && /^contract:[a-f0-9]{64}$/.test(inline_identity), 'INLINE_IDENTITY');
+    return { ...parsed, inline_identity };
   };
 }
 

@@ -216,11 +216,21 @@ The earlier terminal panic, access-time false refusal and missing
 Later complete-package manual publication is evidence of that manual route
 only. This adapter supports the reviewed rust-v0.172.0 complete package layout,
 explicit manifest/member review pins, and genuine controlling foreground TTYs.
-It does not accept a standalone main binary, selection symlink, unknown
-layout/target, or use a zero process exit as receipt/authorization acceptance.
+Only the closed #389 manual profile is supported. The request and evidence
+carry the pinned config blob, GPT-6.2 Sol, medium, auto-review,
+workspace-write, on-request and no-daemon. Config and hook bytes are checked
+against the pinned merged source before delivery. Effective native model and
+approval policy, approval cost and authenticated intervention remain staged
+admission work.
 Closed prior ownership, absent receipt unknown identities, unique registered
 source selection, exact merged target controls and tracked-main preflight are
 explicit parts of the request/observation contract.
+
+After zero exit, both published and clean no-write outcomes require a fresh
+matching closed inline receipt, stable receipt history, and exact live and
+local tracking checkpoints. Unpublished no-write outcomes require continued
+absence of the feature ref. The disposable fixtures exercise the real nested
+hook decisions, scope stop, safe publication and closed receipt.
 
 CLI/first-party Desktop/Remote visibility remains unverified. After independent
 acceptance and merge, evaluate supported authenticated app-server/Remote

@@ -9,6 +9,11 @@ import { disposableGit } from '../supervisor/disposable-git.mjs';
 const repo = fileURLToPath(new URL('../../../../', import.meta.url));
 export const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const quote = (value) => JSON.stringify(value);
+const profile = {
+  model: 'gpt-6.2-sol', model_reasoning_effort: 'medium', approvals_reviewer: 'auto_review',
+  sandbox: 'workspace-write', approval_policy: 'on-request', no_daemon: true,
+  config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6',
+};
 
 // All transport substitutions live exclusively in the test fixture. Production
 // has neither a test-environment switch nor an alternate repository/provider.
@@ -65,18 +70,86 @@ const assert = require('node:assert/strict');
 const hook = (event, fields = {}) => JSON.parse(execFileSync(${quote(f.python)}, ['-I', '-B', ${quote(join(f.checkout, '.codex/hooks/pfm-policy.py'))}], {
  cwd: process.cwd(), env: ${quote(f.hookEnv)}, encoding:'utf8', timeout:5000,
  input: JSON.stringify({hook_event_name:event,session_id:'cli-witness',turn_id:'one',cwd:process.cwd(),...fields})}));
+const stage = ${quote(stage)};
+const read = path => fs.readFileSync(path, 'utf8');
+const latest = () => {
+ const directory = '.codex/runtime/';
+ const pointer = read(directory + 'latest-task.json');
+ const ref = JSON.parse(pointer);
+ const bytes = read(directory + ref.path);
+ assert.equal(require('node:crypto').createHash('sha256').update(bytes).digest('hex'), ref.sha256);
+ return {pointer, bytes, state: JSON.parse(bytes)};
+};
+const git = (...args) => execFileSync(${quote(f.realGit)}, ['-c', ${quote(`url.${f.remote}.insteadOf=https://github.com/bensmullen/personal-finance-app.git`)}, ...args],
+ {env:${quote(f.env)},encoding:'utf8',timeout:5000}).trim();
+const base = git('rev-parse', 'HEAD');
 assert.match(hook('SessionStart').hookSpecificOutput.additionalContext, /linked_worktree=yes/);
 assert.match(hook('UserPromptSubmit', {prompt:process.argv.at(-1)}).hookSpecificOutput.additionalContext, /authorization accepted/);
-if (${quote(stage)} === 'prepared') process.exit(0);
-const patch = (path) => ({tool_name:'apply_patch',tool_input:{command:'*** Begin Patch\\n*** Update File: '+path+'\\n@@\\n-original\\n+fixture\\n*** End Patch'}});
-assert.equal(hook('PreToolUse',patch('outside.ts')).decision, 'block');
-assert.notEqual(hook('PreToolUse',patch('src/primary.ts')).decision, 'block');
-if (${quote(stage)} === 'active') process.exit(0);
-fs.writeFileSync('src/primary.ts', 'CLI hook witness\\n');
-assert.notEqual(hook('PostToolUse', patch('src/primary.ts')).decision, 'block');
-const git = (...args) => execFileSync(${quote(f.realGit)}, ['-c', ${quote(`url.${f.remote}.insteadOf=https://github.com/bensmullen/personal-finance-app.git`)}, ...args], {env:${quote(f.env)},encoding:'utf8',timeout:5000});
-git('add','src/primary.ts'); git('commit','-m','fixture admitted mutation'); git('push','-u','origin','HEAD');
-assert.deepEqual(hook('Stop',{last_assistant_message:'TASK_STATUS: COMPLETE\\nACCEPTANCE_STATUS: SATISFIED'}), {continue:true});
+const prepared = latest();
+assert.equal(prepared.state.PREPARED, true);
+assert.equal(prepared.state.ACTIVE, false);
+if (stage === 'prepared') process.exit(0);
+if (stage === 'no-write') {
+ assert.deepEqual(hook('Stop', {last_assistant_message:'TASK_STATUS: BLOCKED\\nBLOCKER: fixture no-write stop'}), {continue:true});
+ assert.equal(git('rev-parse', 'HEAD'), base);
+} else {
+ const path = 'src/primary.ts';
+ const before = 'original\\n';
+ const after = 'fixture\\n';
+ const patch = (path) => ({tool_name:'apply_patch',
+  tool_input:{command:'*** Begin Patch\\n*** Update File: '+path+'\\n@@\\n-'+before+'+'+after+'*** End Patch'}});
+ const deny = (state) => {
+  assert.deepEqual(hook('PreToolUse', patch('outside.ts')), {hookSpecificOutput:{
+   hookEventName:'PreToolUse', permissionDecision:'deny', permissionDecisionReason:'Out-of-scope edit blocked: outside.ts'}});
+  assert.deepEqual(latest(), state);
+  assert.equal(read(path), before);
+  assert.equal(fs.existsSync('outside.ts'), false);
+ };
+ deny(prepared);
+ const mutation = patch(path);
+ assert.deepEqual(hook('PreToolUse', mutation), {});
+ const active = latest();
+ assert.notEqual(active.pointer, prepared.pointer);
+ assert.equal(active.state.ACTIVE, true);
+ assert.equal(active.state.PREPARED, false);
+ assert.equal(active.state.AUTHORIZATION_ID, prepared.state.AUTHORIZATION_ID);
+ deny(active);
+ if (stage === 'active') process.exit(0);
+ fs.writeFileSync(path, after);
+ assert.equal(read(path), after);
+ assert.deepEqual(hook('PostToolUse', mutation), {});
+ assert.deepEqual(latest(), active);
+ const branch = ${quote(branch)};
+ const push = {tool_name:'Bash',tool_input:{command:'git push -u origin '+branch}};
+ git('add', path);
+ git('commit', '-m', 'fixture admitted mutation');
+ assert.deepEqual(hook('PermissionRequest', {tool_name:'Bash',tool_input:{command:'git push -u origin codex/other'}}), {
+  hookSpecificOutput:{hookEventName:'PermissionRequest',decision:{
+   behavior:'deny',message:'Unsafe push blocked: push may target only the current task branch'}}});
+ assert.deepEqual(hook('PreToolUse', push), {});
+ assert.deepEqual(hook('PermissionRequest', push), {
+  hookSpecificOutput:{hookEventName:'PermissionRequest',decision:{behavior:'allow'}}});
+ git('push', '-u', 'origin', branch);
+ assert.deepEqual(hook('PostToolUse', push), {});
+ const head = git('rev-parse', 'HEAD');
+ assert.notEqual(head, base);
+ assert.equal(git('symbolic-ref', '--short', 'HEAD'), branch);
+ assert.equal(git('status', '--porcelain=v1', '--untracked-files=all'), '');
+ assert.equal(git('rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'), 'origin/'+branch);
+ assert.equal(git('rev-parse', '@{u}'), head);
+ assert.equal(git('ls-remote', '--refs', 'origin', 'refs/heads/'+branch), head+'\\trefs/heads/'+branch);
+ assert.deepEqual(hook('Stop',{last_assistant_message:'TASK_STATUS: COMPLETE\\nACCEPTANCE_STATUS: SATISFIED'}), {continue:true});
+}
+const closed = latest();
+assert.notEqual(closed.pointer, prepared.pointer);
+assert.equal(closed.state.ACTIVE, false);
+assert.equal(closed.state.PREPARED, false);
+assert.equal(closed.state.AUTHORIZATION_ID, prepared.state.AUTHORIZATION_ID);
+assert.equal(closed.state.BASE_HEAD, base);
+assert.match(closed.state.TASK_IDENTITY, /^contract:[a-f0-9]{64}$/);
+assert.equal(closed.state.TASK_IDENTITY, prepared.state.TASK_IDENTITY);
+assert.equal(Object.hasOwn(closed.state, 'TASK_ISSUE'), false);
+assert.equal(Object.hasOwn(closed.state, 'TASK_ATTACHMENT'), false);
 ` : ''}
 ${tail}
 `, { mode: 0o700 });
@@ -85,7 +158,7 @@ ${tail}
   const request = { issue: 400, body_sha256: digest(body), branch, main, source: f.checkout, source_roots: [],
     target: join(parent, 'target'), mode: 'new', head: null, prior_base: null, prior_owner: null,
     cli, cli_version: '0.172.0', cli_sha256: digest(readFileSync(cli)),
-    runtime: { root: packageRoot, target, manifest_sha256: digest(readFileSync(manifest)),
+    profile: { ...profile }, runtime: { root: packageRoot, target, manifest_sha256: digest(readFileSync(manifest)),
       members: Object.fromEntries(['bin/codex', ...companions].map((name) => [name, digest(readFileSync(join(packageRoot, name)))])) },
     git: f.git, bash: f.bash, python: f.python, gh };
   const harness = join(parent, 'harness.mjs');
@@ -141,7 +214,9 @@ try:
             if len(data) > 32768: raise ValueError('fixture output bound')
             match = re.search(rb'Type LAUNCH ([a-f0-9]{64})', data)
             if match and not sent:
-                os.write(master, b'LAUNCH ' + match[1] + b'\\n' if sys.argv[3] == 'yes' else b'NO\\n')
+                approved = match[1]
+                wrong = approved[:-1] + (b'1' if approved[-1:] == b'0' else b'0')
+                os.write(master, b'LAUNCH ' + (approved if sys.argv[3] == 'yes' else wrong) + b'\\n')
                 sent = True
         else:
             waited, code = os.waitpid(pid, os.WNOHANG)
