@@ -1597,12 +1597,12 @@ describe("GF-06 staged local admission", () => {
     const cleanup = { reference: stage.reference, paths: [primary], task_kind: "product", proof, authorization };
     const supervisor = offline.reopen();
     let cleanupChecks = 0;
-    const checks = { request, stage, approval: authorization, proof, gate: ref("gate-staged-cleanup"), now: at(6) };
-    f.boundaries.set("staged_cleanup_only_authorization", (observed) => digest(observed) === digest(checks));
+    const cleanupBinding = { request, stage, approval: authorization, proof, gate: ref("gate-staged-cleanup"), now: at(6) };
+    f.boundaries.set("staged_cleanup_only_authorization", (observed) => digest(observed) === digest(cleanupBinding));
     f.boundaries.set("staged_cleanup_nonstart_and_no_future_writer", (observed) => {
       cleanupChecks++;
       const { observed: gitState, run: terminal, ...binding } = observed;
-      return digest(binding) === digest(checks) && digest(gitState.workspace) === digest(offline.observe())
+      return digest(binding) === digest(cleanupBinding) && digest(gitState.workspace) === digest(offline.observe())
         && gitState.workspace.receipt.status === "closed" && digest(terminal) === digest(resources.lookup(input.budget.id));
     });
     const reconcile = () => supervisor.reconcileStagedNonstart(offline.envelope, cleanup);
