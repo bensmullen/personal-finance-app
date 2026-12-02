@@ -48,9 +48,10 @@ The groups use date lookups for due preparation and for overlap with each
 independently qualified, actually posted elected wage. They retain the original
 participant identities, fingerprint inputs and portable codec. Direct calls,
 external callback runs and ambiguous bindings use individual guards.
-A restored guard that disagrees with its uniquely identified stream is rejected
-in the stream's due period. Its supplied date cannot move the rejection or
-trigger original reads for unrelated earlier payroll events.
+A restored guard that disagrees with its uniquely identified stream retains its
+empty prepared identity before the stream's due period, without calling its
+preparation or observation callbacks. The stream's due period rejects the binding
+before the guard can read an original.
 
 Opening history uses a private persistent index of canonical payroll posting
 references. Household, plan or coverage, payer or qualified member, and

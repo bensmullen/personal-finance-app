@@ -13,7 +13,7 @@ import { compileHouseholdKernel, applyHouseholdExecutionOverlay } from "../../..
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { taxBalanceIds } from "../../../../src/simulation/tax/participant.js";
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../../src/simulation/verticalSlice2.js";
-import { civilDate, instant } from "../../../../src/time/index.js";
+import { civilDate, instant, type Instant } from "../../../../src/time/index.js";
 import { money, Quantity, Rate, rateConvention, Unit, USD } from "../../../../src/values/index.js";
 import { coverage, payroll } from "../../health/premiums/payrollBinding/fixtures.js";
 import { bank, context, ids, installBank, revision, sameObservation, seenAt } from "../jointHousehold/s8Five/bank.js";
@@ -27,7 +27,8 @@ const bobWageBank = { publisherId: "c1-independent-bank", sourceId: "bob-wage" }
 const wages = new Map<string, HouseholdWageOriginal>();
 const health = new Map<string, HouseholdPayrollHealthOriginal>();
 const premiums = new Map<string, AftertaxPremiumOriginal>();
-export const faults: { premium?: string; changedPremium?: string; wage?: string; health?: string } = {};
+export const faults: { premium?: string; changedPremium?: string; wage?: string; health?: string;
+  onPremiumRead?: (sourceId: string, eventAt: Instant) => void } = {};
 
 export function installRecurringSources(): void {
   installBank();
@@ -47,6 +48,7 @@ export function installRecurringSources(): void {
       ] } as const);
   } });
   registerAftertaxPremiumSourcePort({ publisherId: premiumPublisher, readOriginal(ref, event) {
+    faults.onPremiumRead?.(ref.sourceId, event.eventAt);
     const original = premiums.get(ref.sourceId);
     if (!original || !sameObservation(event) || event.eventAt !== original.original.context.eventAt || faults.premium === ref.sourceId)
       return undefined;

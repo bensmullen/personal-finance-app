@@ -13,7 +13,7 @@ import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../..
 import { runCompiledHouseholdProjection as runReferenceWages } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { SummaryOperationSink } from "../../../../src/simulation/r3/summarySink.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { civilDate, instant } from "../../../../src/time/index.js";
+import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { decimal, money, USD } from "../../../../src/values/index.js";
 import { ids } from "../jointHousehold/s8Five/bank.js";
 import { measureSourceWork, reads, type SourceWork } from "../jointHousehold/s8Five/sourceMeter.js";
@@ -275,21 +275,92 @@ describe("#148 recurring premium and elected wage overlap guard", () => {
     }
   });
 
-  it("rejects a restored guard whose event time was moved off its signed stream", () => {
+  it.each([
+    ["earlier", "grouped"], ["later", "grouped"], ["earlier", "external"], ["later", "external"],
+  ] as const)("rejects a restored guard moved %s at its signed due period with %s dispatch", (direction, dispatch) => {
     const fixture = recurringFixture(2);
     const [first, second] = fixture.kernel.executable.participants!;
-    const portable = portableHouseholdParticipant(second!);
-    const binding = portable.economicInputs as { context: object };
-    const forged = restoreHouseholdParticipant({ ...portable, economicInputs: { ...binding,
-      context: { ...binding.context, eventAt: instant("2030-03-20T00:00:00.000Z") } } });
-    const { observer, counters } = countersFor(fixture);
-    const result = runHouseholdKernel({ ...fixture, overlay: { participants: [first!, forged] } }, observer);
-    expect(result.status).toBe("incomplete");
-    expect(result.diagnostics).toContainEqual(expect.objectContaining({ message: "PREMIUM_ORIGINAL_NOT_QUALIFIED" }));
-    expect(counters.premiumGuardPreparations).toBe(1);
-    expect(counters.premiumGuardObservations).toBe(1);
     const { wage, premium } = fixture.pairs[0]!;
-    expect(Object.keys(result.state.d2PostedTransactions!).sort()).toEqual([wage.transaction.id, premium.original.settlement.id].sort());
+    const original = premium.original, due = fixture.pairs[1]!.premium.original;
+    const sourceId = due.witness.original.sourceId;
+    const eventAt = direction === "earlier" ? original.context.eventAt : instant("2026-04-20T00:00:00.000Z");
+    const portable = portableHouseholdParticipant(second!);
+    const binding = portable.economicInputs as { context: typeof due.context };
+    const forged = restoreHouseholdParticipant({ ...portable, economicInputs: { ...binding,
+      context: { ...binding.context, eventAt, eventId: binding.context.eventId.replace(due.context.eventAt, eventAt) } } });
+    expect(forged.id).toBe(second!.id);
+
+    faults.premium = sourceId;
+    const prefix = runHouseholdKernel({ ...fixture, resultTier: "detail" });
+    delete faults.premium;
+    expect(prefix.stoppedAt).toBe(due.period.start);
+    expect(prefix.diagnostics).toContainEqual(expect.objectContaining({ message: "PREMIUM_ORIGINAL_UNAVAILABLE" }));
+
+    const attempts: { sourceId: string; eventAt: typeof eventAt }[] = [];
+    faults.onPremiumRead = (sourceId, eventAt) => { attempts.push({ sourceId, eventAt }); };
+    const { observer, counters } = countersFor(fixture);
+    const seen: string[] = [];
+    const external: HouseholdKernelParticipant = { id: "a-external", version: "1", economicInputs: {},
+      prepare: (_context, period) => { seen.push(period.start); return { id: "a-external", operations: [] }; } };
+    const participants = dispatch === "external" ? [first!, forged, external] : [first!, forged];
+    let releaseBoundary: number | undefined;
+    try {
+      // The restored callback can reach the publisher with the forged date.
+      // Publisher rejection must still be visible to the attempt meter.
+      const forgedPeriod = direction === "earlier" ? original.period : utcMonthlyPeriods(due.period.end, 1)[0]!;
+      expect(() => forged.prepare(fixture.runContext, forgedPeriod,
+        { state: fixture.opening, primitiveState: fixture.kernel.executable.reconciledPrimitiveState }))
+        .toThrow("PREMIUM_ORIGINAL_UNAVAILABLE");
+      expect(attempts.splice(0)).toEqual([{ sourceId, eventAt }]);
+
+      const result = runHouseholdKernel({ ...fixture, resultTier: "detail", overlay: { participants } }, {
+        ...observer, sink: { record: measurement => {
+          releaseBoundary ??= attempts.length;
+          observer.sink.record(measurement);
+        } },
+      });
+      expect(result.status).toBe("incomplete");
+      expect(result.stoppedAt).toBe(due.period.start);
+      expect(result.reachedThrough).toBe(original.period.end);
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({
+        code: "AFTERTAX_PREMIUM_NOT_ADMITTED", message: "PREMIUM_ORIGINAL_NOT_QUALIFIED",
+      }));
+      expect(canonicalSerialize(result.periods)).toBe(canonicalSerialize(prefix.periods));
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(prefix.state));
+      expect(canonicalSerialize(result.primitiveState)).toBe(canonicalSerialize(prefix.primitiveState));
+      expect(result.state.accounts[ids.bank]!.cash.equals(money("10399.63"))).toBe(true);
+      expect(result.periods.flatMap(period => period.transactions).map(tx => canonicalSerialize(tx)).sort())
+        .toEqual([wage.transaction, original.recognition, original.settlement].map(tx => canonicalSerialize(tx)).sort());
+      expect(Object.keys(result.state.d2PostedTransactions!).sort()).toEqual([wage.transaction.id, original.settlement.id].sort());
+      expect(counters[`participant.${forged.id}.observations`]).toBeUndefined();
+      if (dispatch === "grouped") {
+        expect(counters.premiumGuardPreparations).toBe(1);
+        expect(counters.premiumGuardObservations).toBe(1);
+      } else {
+        expect(counters.premiumGuardPreparations).toBeUndefined();
+        expect(counters[`participant.${first!.id}.observations`]).toBe(counters["participant.cash_flow.operations"]);
+        expect(seen).toEqual([...prefix.periods.map(period => period.period.start), due.period.start]);
+      }
+      const committedRead = { sourceId: original.witness.original.sourceId, eventAt: original.context.eventAt };
+      expect(releaseBoundary).toBeDefined();
+      expect(attempts.slice(0, releaseBoundary)).toContainEqual(committedRead);
+      expect(attempts.slice(releaseBoundary)).toContainEqual(committedRead);
+      expect(attempts.filter(attempt => attempt.sourceId === sourceId)).toEqual([]);
+
+      if (dispatch === "grouped") {
+        attempts.length = 0;
+        const summary = runHouseholdKernel({ ...fixture, overlay: { participants } });
+        expect(summary.runMetadata).toEqual(result.runMetadata);
+        const restored = restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary));
+        const replayed = replayHouseholdForecastWindow(restored, original.period);
+        expect(replayed.status).toBe("completed");
+        expect(canonicalSerialize(replayed.state)).toBe(canonicalSerialize(prefix.state));
+        expect(attempts).toContainEqual(committedRead);
+        expect(attempts.filter(attempt => attempt.sourceId === sourceId)).toEqual([]);
+      }
+    } finally {
+      delete faults.onPremiumRead;
+    }
   });
 
   it("matches the frozen reference for its supported elected wage path", () => {

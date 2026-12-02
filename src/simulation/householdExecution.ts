@@ -525,7 +525,11 @@ const runCompiledHouseholdProjectionInternal = (
         additional.push(...participant.prepare(periodContext, period, investmentOpening));
         continue;
       }
-      validateDueBinding(participant, period);
+      if (hasInvalidBinding(participant)) {
+        validateDueBinding(participant, period);
+        additional.push({ id: participant.id, operations: [] });
+        continue;
+      }
       const external = externalParticipants.has(participant);
       if (external) observeAuthoritativeSourceHistory(investmentOpening, runContext);
       const participantOpening: OperationState = {
