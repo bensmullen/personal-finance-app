@@ -9,6 +9,7 @@ import { firstDependencyOrder, indexReachability, indexSequencingInstants } from
 import { compareReachableStates, createReachableStateCounters } from "./r3/reachableStates.js";
 import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
 import { withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
+import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
 import { createTaxDiagnosticKey, type TaxCapabilityDiagnostic, type TaxOutputCapabilities } from "./tax/contracts.js";
 import { fundingPoolConservationProof, guaranteedFundingIncomeProof } from "./r3/commutativity.js";
@@ -418,6 +419,12 @@ const runCompiledHouseholdProjectionInternal = (
   const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant)));
   const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
+  const participantIds = new Set(participants.map(participant => participant.id));
+  const countParticipantWork = (counts: Readonly<Record<string, number>>) => performance.counters(counts);
+  const { dispatch, validateDueBinding, hasInvalidBinding } = planPremiumGuardDispatch(participants,
+    compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, countParticipantWork,
+    externalParticipants.size === 0 && participantIds.size === participants.length);
+  const observers = dispatch.filter(entry => !("id" in entry) || (entry.observe !== undefined && !hasInvalidBinding(entry)));
   if (String(runContext.scenarioId) !== compiled.scenarioIdentity)
     throw new ValidationError({
       severity: "error",
@@ -511,7 +518,18 @@ const runCompiledHouseholdProjectionInternal = (
           );
     const periodContext = Object.freeze({ ...runContext, simulationStart: period.start, simulationEnd: period.end });
     const builtins = householdDomainParticipants({ cash, investments, liabilities }, compiled, periodContext, kernel, tier);
-    const additional = participants.map(participant => {
+    const preparationDispatch = builtins.some(item => participantIds.has(item.id)) ? participants : dispatch;
+    const additional: PreparedOperationParticipant<HouseholdOperationFacts>[] = [];
+    for (const participant of preparationDispatch) {
+      if (!("id" in participant)) {
+        additional.push(...participant.prepare(periodContext, period, investmentOpening));
+        continue;
+      }
+      if (hasInvalidBinding(participant)) {
+        validateDueBinding(participant, period);
+        additional.push({ id: participant.id, operations: [] });
+        continue;
+      }
       const external = externalParticipants.has(participant);
       if (external) observeAuthoritativeSourceHistory(investmentOpening, runContext);
       const participantOpening: OperationState = {
@@ -530,7 +548,7 @@ const runCompiledHouseholdProjectionInternal = (
       if (prepared.id !== participant.id)
         throw new ValidationError({ severity: "error", code: "HOUSEHOLD_PARTICIPANT_MISMATCH",
           message: "Prepared participant identity must match its registration.", entityType: "household_projection" });
-      return { id: prepared.id, operations: prepared.operations.map(operation => ({
+      additional.push({ id: prepared.id, operations: prepared.operations.map(operation => ({
         ...operation,
         execute: (opening: OperationState, statuses: Map<string, string>) => {
           if (external) observeAuthoritativeSourceHistory(opening.state, runContext);
@@ -540,8 +558,8 @@ const runCompiledHouseholdProjectionInternal = (
             runtime: opening.runtime,
           }, statuses);
         },
-      })) };
-    });
+      })) });
+    }
     const operations = indexPreparedOperations([...builtins, ...additional]);
     return Object.freeze({ cash, investments, liabilities, operations, descriptors: operations.descriptors,
       ...(sink === undefined ? {} : { summaryEvidence: sink.snapshot() }) });
@@ -664,7 +682,7 @@ const runCompiledHouseholdProjectionInternal = (
         const debitDenials = new Map(prefix?.debitDenials);
         for (const descriptor of order) {
           if (debitDenials.size > 0 && [...debitDenials.keys()].some(id => explicitReaches(id, descriptor.id))) continue;
-          const opening = { state: participants.some(participant => participant.observe !== undefined) ? cloneAuthoritativeState(nextState) : nextState,
+          const opening = { state: observers.length > 0 ? cloneAuthoritativeState(nextState) : nextState,
             primitiveState: nextPrimitiveState, runtime: operationRuntime(nextState) };
           let result;
           try {
@@ -680,7 +698,15 @@ const runCompiledHouseholdProjectionInternal = (
           nextState = result.state; nextPrimitiveState = result.primitiveState;
           if (result.facts.instrumentation !== undefined) performance.counters(result.facts.instrumentation);
           let runtime = operationRuntime(nextState);
-          for (const participant of participants) if (participant.observe !== undefined) {
+          let electedRows: ReturnType<typeof qualifyPremiumGuardPayrollRows> | undefined;
+          for (const participant of observers) {
+            if (!("id" in participant)) {
+              electedRows ??= qualifyPremiumGuardPayrollRows(result.facts,
+                { postingProofs: nextState.d2PostedTransactions, context: runContext }, countParticipantWork);
+              participant.observe(electedRows);
+              continue;
+            }
+            if (participant.observe === undefined) continue;
             performance.counters({ [`participant.${participant.id}.observations`]: 1 });
             const external = externalParticipants.has(participant);
             if (external) observeAuthoritativeSourceHistory(nextState, runContext);

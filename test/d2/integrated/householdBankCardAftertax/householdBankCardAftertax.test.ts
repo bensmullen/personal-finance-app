@@ -4,18 +4,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
-import { applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically, createAuthoritativeState,
+import { applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically, cloneAuthoritativeState, createAuthoritativeState,
   applyPayrollHealthTransactionAtomically, payrollHealthPostingEvidence,
-  d2SettlementPostingRegistration, requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
+  d2SettlementPostingRegistration, requalifyD2SettlementReceiptHistory,
+  visitOverlappingPayrollHealthPostings } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
+import { domainId } from "../../../../src/identity/index.js";
 import { compileHouseholdKernel, exportHouseholdReplayCheckpointRoots, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import type { HouseholdOperationFacts } from "../../../../src/simulation/r3/domainOperations.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { qualifyCardBankSource } from "../../../../src/simulation/d2/integration/cardBank/index.js";
 import type { HouseholdBankOriginal } from "../../../../src/simulation/d2/integration/householdBank/index.js";
-import { attachAftertaxPremiums } from "../../../../src/simulation/d2/integration/aftertaxPremiums/index.js";
+import { attachAftertaxPremiums, qualifyPremiumGuardPayrollRows } from "../../../../src/simulation/d2/integration/aftertaxPremiums/index.js";
 import { fixture as legacyCardFixture } from "../cardBank/scenario.js";
 import { confirmation, context, control, fixture, ids, install, opening, payable, payrollAccount, payrollOriginal,
   request, reset, source, sourceId } from "./scenario.js";
@@ -126,7 +128,7 @@ describe("#280 authentic issuer and elected aftertax premium household BANK debi
     state.accounts[payrollAccount] = { id: payrollAccount, ownerId: ids.other, kind: "checking", cash: money("0") };
     applyPayrollHealthTransactionAtomically(state, original.transaction, original.deduction, f.context);
     const healthDeduction = payrollHealthPostingEvidence(state, original.transaction.id, f.context);
-    expect(healthDeduction).toEqual(original.deduction);
+    expect(canonicalSerialize(healthDeduction)).toBe(canonicalSerialize(original.deduction));
     expect(Object.values(state.d2PostedTransactions!)).toHaveLength(1);
     const before = canonicalSerialize(state);
     const facts = { cash: { payrollWithholding: [{ healthDeduction }] } } as unknown as HouseholdOperationFacts;
@@ -142,6 +144,59 @@ describe("#280 authentic issuer and elected aftertax premium household BANK debi
     expect(canonicalSerialize(rejected.state)).toBe(before);
     expect(canonicalSerialize(state)).toBe(before);
     expect(canonicalSerialize(f.state)).toBe(canonicalSerialize(opening()));
+  });
+  it("finds long legacy periods after cold validation and keeps discarded candidate intervals private", () => {
+    const run = context(), original = payrollOriginal();
+    const start = instant("2026-02-01T00:00:00.000Z"), end = instant("2031-01-01T00:00:00.000Z");
+    control.payroll = { ...original, deduction: { ...original.deduction,
+      source: { ...original.deduction.source, periodStart: start, periodEnd: end } } };
+    const state = opening();
+    state.accounts[payrollAccount] = { id: payrollAccount, ownerId: ids.other, kind: "checking", cash: money("0") };
+    const candidate = cloneAuthoritativeState(state);
+    applyPayrollHealthTransactionAtomically(candidate, original.transaction, control.payroll.deduction, run);
+    const cold = createAuthoritativeState({ ...candidate, d2PostedTransactions: { ...candidate.d2PostedTransactions } });
+    const scope = { householdId: ids.household, planId: "health-plan", coverageId: "different-coverage",
+      payerId: ids.person, memberIds: [ids.other], start: instant("2030-12-01T00:00:00.000Z"), end };
+    const matches = (opening: typeof state, premium = scope) => {
+      const found: string[] = [];
+      visitOverlappingPayrollHealthPostings(opening, run, premium, deduction => found.push(deduction.transactionId), () => {});
+      return found;
+    };
+    expect(matches(state)).toEqual([]);
+    expect(matches(candidate)).toEqual([original.transaction.id]);
+    expect(matches(cold)).toEqual([original.transaction.id]);
+    expect(matches(cold, { ...scope, householdId: domainId("household", "28000000-0000-4000-8000-000000000099") })).toEqual([]);
+    expect(matches(cold, { ...scope, start: end, end: instant("2031-02-01T00:00:00.000Z") })).toEqual([]);
+    expect(matches(cold, { ...scope, start: instant("2026-01-01T00:00:00.000Z"), end: start })).toEqual([]);
+    expect(matches(cold, { ...scope, memberIds: [] })).toEqual([]);
+    expect(matches(cold, { ...scope, memberIds: [], payerId: ids.other })).toEqual([original.transaction.id]);
+    const f = fixture({ card: false });
+    expect(f.admissions[0]!.admittedOperationIds).toHaveLength(1);
+    const denied = runHouseholdKernel({ kernel: f.kernel, runContext: run, overlay: { reconciledOpeningState: cold } });
+    expect(denied.status).toBe("incomplete");
+    expect(denied.diagnostics).toContainEqual(expect.objectContaining({ message: "DUPLICATE_PREMIUM_PAYROLL_ROUTE" }));
+    expect(canonicalSerialize(denied.state)).toBe(canonicalSerialize(cold));
+    const replaced = cloneAuthoritativeState(candidate);
+    replaced.d2PostedTransactions = {};
+    expect(() => matches(replaced)).toThrow("Posting proof history changed");
+    control.payroll = { ...control.payroll, deduction: { ...control.payroll.deduction, employeeAmount: money("299") } };
+    expect(() => matches(cold)).toThrow();
+  });
+  it("rejects missing and mismatched elected rows before using their period as a dispatch key", () => {
+    const c = context(), original = payrollOriginal(), d = original.deduction, state = opening();
+    state.accounts[payrollAccount] = { id: payrollAccount, ownerId: ids.other, kind: "checking", cash: money("0") };
+    applyPayrollHealthTransactionAtomically(state, original.transaction, d, c);
+    const row = { transactionId: original.transaction.id, at: d.at, incomeId: d.source.incomeId, ownerId: d.source.ownerId,
+      employerId: d.source.employerId, occurrenceId: d.source.occurrenceId, depositAccountId: d.source.bankAccountId, healthDeduction: d };
+    const facts = (withholding = row) => ({ cash: { payrollWithholding: [withholding] } } as unknown as HouseholdOperationFacts);
+    const observation = { postingProofs: state.d2PostedTransactions, context: c };
+    expect(qualifyPremiumGuardPayrollRows(facts(), observation, () => {})).toEqual([{ source: d.source, members: undefined }]);
+    expect(() => qualifyPremiumGuardPayrollRows(facts({ ...row, transactionId: "" as typeof row.transactionId }), observation, () => {}))
+      .toThrow("PAYROLL_POSTING_UNAVAILABLE");
+    expect(() => qualifyPremiumGuardPayrollRows(facts(), { ...observation, postingProofs: {} }, () => {}))
+      .toThrow("PAYROLL_POSTING_UNAVAILABLE");
+    expect(() => qualifyPremiumGuardPayrollRows(facts({ ...row, employerId: "other-employer" }), observation, () => {}))
+      .toThrow("PAYROLL_HEALTH_ORIGINAL_UNAVAILABLE");
   });
   it.each(["late", "issuer", "missing"])("rejects unavailable or changed card originals: %s", mode => {
     control.card = d => mode === "missing" ? undefined : mode === "late" ? { ...d, provenance: d.provenance.map(p => ({ ...p,
