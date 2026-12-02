@@ -77,6 +77,41 @@ The local observations support continuing manual V3 and offline work. They yield
 
 ## GF-06 supervised preparation and handoff
 
+### Staged local initial review
+
+The preparation journal keeps its V1 envelope, HMAC, authenticated
+generation/readback, lock, 100-record limit and 96 KiB ceiling. An optional
+`stage` field holds immutable reservation and prospective barrier references,
+runtime and scope digests, expiry, disposition and terminal proof reference.
+The stage identity derives from the bootstrap effect ID. Its canonical
+digest also binds the parent request and Git-ready reference. The journal
+stores the incremental fields once and reconstructs the digest from the
+authenticated parent. Older entries without a stage remain readable and
+carry no staged authority. Mixed control versions must never share ownership
+of a live gate or journal.
+
+`createStagedLocalAdmission` accepts an explicit local initial request and
+a read-only GF-05 lookup. The independent reservation verifier resolves the
+actual GF-05 record and current capacity, including the implementation
+operation, initial attempt, host and request mapping. The lookup projection
+alone cannot establish those facts. The external barrier reader resolves an
+immutable witness by reference. The verifier authenticates its issuer,
+current enforcement and revocation state under the gate. The prospective
+witness has no session, turn or process binding. The live witness names the
+same policy, exact stage, process tree, session and turn. Both witnesses must
+cover all native descendants and independently enforce no model egress and
+no repository writes. An advisory flag or installed metadata cannot
+establish enforcement.
+
+`PFM_STAGED_ADMISSION_REVIEW_V1` is compact, non-releasing evidence. It
+references the stage, live barrier, receipt digest, grant, runner binding,
+workspace, authorization, fence and deadline. The reviewed runner capability
+reference and GF-05 resource-profile reference are distinct. The result
+contains no native start intent or effect authority. The cleanup-only
+supervisor method verifies current authorization and nonstart evidence
+against the immutable stage and actual receipt, Git and accounting
+observations. Its terminal reference remains attached to the stage.
+
 This adapter-local protocol uses closed V1 records and immutable references.
 `PFM_PREPARATION_REQUEST_V1` binds repository, goal revision and control
 digest, task issue/revision/lineage, exact V3 body digest, reviewed census,

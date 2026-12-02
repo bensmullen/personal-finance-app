@@ -131,6 +131,20 @@ export function createSupervisedPreparation({ journal, bootstrap, host }) {
       live, now };
   }
 
+  function loadReadiness(intent) {
+    const readiness = host.loadGitReady(intent.evidence);
+    requireResource(readiness && intent.evidence.digest === digest(readiness)
+      && readiness.intent.effect_id === intent.effect_id && readiness.intent.request_digest === intent.request_digest,
+    'PREPARATION_GIT_READY_BINDING');
+    return readiness;
+  }
+
+  function requireSameGit(readiness, observed) {
+    requireResource(readiness.workspace === workspaceGitDigest(observed.workspace)
+      && readiness.git_identity === observed.git_identity
+      && readiness.prior_owner === digest(observed.priorOwner), 'PREPARATION_GIT_READY_CHANGED');
+  }
+
   return Object.freeze({
     prepare(raw) {
       const envelope = readPreparationRequest(raw);
@@ -219,19 +233,75 @@ export function createSupervisedPreparation({ journal, bootstrap, host }) {
         const intent = journal.observe(binding);
         requireResource(intent?.status === 'git-ready', 'PREPARATION_GIT_NOT_READY');
         const current = review(envelope, gate);
-        const readiness = host.loadGitReady(intent.evidence);
-        requireResource(readiness && intent.evidence.digest === digest(readiness)
-          && readiness.intent.effect_id === intent.effect_id && readiness.intent.request_digest === intent.request_digest,
-        'PREPARATION_GIT_READY_BINDING');
+        const readiness = loadReadiness(intent);
         const observed = bootstrap.inspect(request, current.paths, current.taskKind, phase, gate);
-        requireResource(readiness.workspace === workspaceGitDigest(observed.workspace)
-          && readiness.git_identity === observed.git_identity
-          && readiness.prior_owner === digest(observed.priorOwner)
-          && (phase === 'prepared' || readiness.receipt === digest(observed.workspace.receipt)),
+        requireSameGit(readiness, observed);
+        requireResource(phase === 'prepared' || readiness.receipt === digest(observed.workspace.receipt),
         'PREPARATION_GIT_READY_CHANGED');
         resourceAttest(verify, 'preparation_git_ready_current', { request, intent, readiness, observed, gate });
-        return consume({ request, intent, observed, readiness, gate, verify, now: current.now, live: current.live,
-          consumedNonces: host.consumedNonces });
+        let open = true;
+        try {
+          return consume({ request, intent, observed, readiness, gate, verify, now: current.now, live: current.live,
+            consumedNonces: host.consumedNonces,
+            observeStage() {
+              requireResource(open, 'STAGED_ADMISSION_GATE');
+              return journal.observeStage(binding);
+            },
+            requireCurrentUntil(expiry) {
+              requireResource(open && resourceTime(clock()) < resourceTime(expiry), 'STAGED_ADMISSION_EXPIRED');
+            },
+            armStage(fields) {
+              requireResource(open && phase === 'handoff' && request.mode === 'new'
+                && observed.workspace.receipt.status === 'absent', 'STAGED_ADMISSION_INITIAL_RECEIPT');
+              requireResource(resourceTime(clock()) < resourceTime(fields.expires_at), 'STAGED_ADMISSION_EXPIRED');
+              return journal.armStage(binding, { ...fields, scope_digest: digest([current.paths, current.taskKind]) }, gate);
+            },
+          });
+        } finally {
+          open = false;
+        }
+      });
+    },
+    reconcileStagedNonstart(raw, input) {
+      const { request, binding } = readPreparationRequest(raw);
+      return underGate(request, 'staged-cleanup', (gate) => {
+        const { reference, paths, task_kind, authorization, proof: rawProof } = exactFields(input,
+          ['reference', 'paths', 'task_kind', 'authorization', 'proof'], 'STAGED_CLEANUP_FIELDS');
+        resourceRef(reference);
+        const proof = exactFields(rawProof, ['kind', 'evidence'], 'STAGED_CLEANUP_PROOF');
+        requireResource(['no-envelope', 'stopped'].includes(proof.kind), 'STAGED_CLEANUP_PROOF');
+        resourceRef(proof.evidence);
+        const intent = journal.observe(binding);
+        const stage = journal.observeStage(binding);
+        requireResource(stage && request.mode === 'new' && digest(stage.reference) === digest(reference)
+          && stage.binding.scope_digest === digest([paths, task_kind]), 'STAGED_CLEANUP_BINDING');
+        const now = clock();
+        const approval = exactFields(authorization, ['evidence', 'issued_at', 'expires_at'], 'STAGED_CLEANUP_AUTHORIZATION');
+        resourceRef(approval.evidence);
+        const issued = resourceTime(approval.issued_at);
+        const expires = resourceTime(approval.expires_at);
+        requireResource(issued <= resourceTime(now) && resourceTime(now) < expires && expires - issued <= 120_000,
+          'STAGED_CLEANUP_WINDOW');
+        resourceAttest(verify, 'staged_cleanup_only_authorization', { request, stage, approval, proof, gate, now });
+        const observed = bootstrap.inspect(request, paths, task_kind, 'staged-cleanup', gate);
+        requireSameGit(loadReadiness(intent), observed);
+        const { receipt } = observed.workspace;
+        requireResource(receipt.status === 'absent' || (receipt.status === 'closed'
+          && receipt.issue === request.task_issue && receipt.body_digest === request.issue_body_digest),
+        'STAGED_CLEANUP_RECEIPT');
+        const run = host.resources.lookup(stage.binding.reservation.id);
+        requireResource(run.reservation.id === stage.binding.reservation.id
+          && digest(run.reservation) === stage.binding.reservation.digest
+          && run.status === 'terminal' && run.actual_profile_status === 'not_started' && run.native_run_id === null,
+        'STAGED_CLEANUP_RESOURCE');
+        resourceAttest(verify, 'staged_cleanup_nonstart_and_no_future_writer',
+          { request, stage, approval, proof, observed, run, gate, now });
+        requireResource(resourceTime(clock()) < expires, 'STAGED_CLEANUP_WINDOW');
+        if (stage.status === 'nonstart') {
+          requireResource(digest(stage.terminal) === digest(proof.evidence), 'STAGED_CLEANUP_CONFLICT');
+          return stage;
+        }
+        return journal.finishStage(binding, reference, proof.evidence, gate);
       });
     },
   });

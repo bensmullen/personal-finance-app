@@ -3,7 +3,7 @@ import { closeSync, constants, fsyncSync, lstatSync, openSync, realpathSync, ren
 import { join } from 'node:path';
 import { types } from 'node:util';
 import { canonicalJson, digest } from '../contracts.mjs';
-import { requireResource, resourceAttest, resourceRef } from '../resources.mjs';
+import { requireResource, resourceAttest, resourceRef, resourceTime } from '../resources.mjs';
 import { identifier, readBoundedFile } from '../workspace.mjs';
 
 const schema = 'PFM_PREPARATION_JOURNAL_V1';
@@ -174,6 +174,15 @@ export function openPreparationJournal({ directory, hostId, key, withLock, curre
     return record;
   }
 
+  function stageFor(intent) {
+    if (!intent.stage) return null;
+    const { status, terminal, ...fields } = intent.stage;
+    const binding = { schema: 'PFM_STAGED_ADMISSION_INTENT_V1',
+      id: digest(['staged-local-initial', intent.effect_id]), git_ready: intent.evidence,
+      request_digest: intent.request_digest, ...fields };
+    return { binding, reference: { id: binding.id, digest: digest(binding) }, status, terminal };
+  }
+
   return Object.freeze({
     observe(binding) {
       return locked((lock) => {
@@ -189,7 +198,8 @@ export function openPreparationJournal({ directory, hostId, key, withLock, curre
         if (previous && previous.status !== 'git-ready') return { created: false, intent: copy(previous) };
         requireResource(!exists(staging), 'PREPARATION_JOURNAL_RECOVERY');
         if (previous) return { created: false, intent: copy(previous) };
-        requireResource(state.records.length < limit && !state.records.some((entry) => entry.status === 'unresolved'),
+        requireResource(state.records.length < limit && !state.records.some((entry) =>
+          entry.status === 'unresolved' || entry.stage?.status === 'unresolved'),
           'PREPARATION_CAPACITY_UNAVAILABLE');
         const intent = { schema: 'PFM_PREPARATION_INTENT_V1', id: binding.id, nonce_digest: binding.nonce_digest,
           request_digest: binding.request_digest, approval_digest: binding.approval_digest,
@@ -200,6 +210,60 @@ export function openPreparationJournal({ directory, hostId, key, withLock, curre
         state.records.push(intent);
         store(state, current, lock);
         return { created: true, intent: copy(intent) };
+      });
+    },
+    observeStage(binding) {
+      return locked((lock) => {
+        const { state } = load(lock);
+        requireResource(!exists(staging), 'PREPARATION_JOURNAL_RECOVERY');
+        const intent = find(state, binding);
+        requireResource(intent?.status === 'git-ready', 'PREPARATION_GIT_NOT_READY');
+        return stageFor(intent);
+      });
+    },
+    armStage(binding, fields, gate) {
+      return locked((lock) => {
+        const { state, current } = load(lock);
+        requireResource(!exists(staging), 'PREPARATION_JOURNAL_RECOVERY');
+        const intent = find(state, binding);
+        requireResource(intent?.status === 'git-ready', 'PREPARATION_GIT_NOT_READY');
+        const { reservation, runtime_digest, barrier, scope_digest, expires_at } = fields;
+        resourceRef(reservation);
+        resourceRef(barrier);
+        requireResource([runtime_digest, scope_digest].every((value) => typeof value === 'string' && hash.test(value)),
+          'STAGED_ADMISSION_BINDING');
+        resourceTime(expires_at);
+        const fieldsToStore = { reservation, runtime_digest, barrier, scope_digest, expires_at };
+        const previous = stageFor(intent);
+        if (previous) {
+          const { status, terminal, ...stored } = intent.stage;
+          requireResource(status === 'unresolved' && digest(stored) === digest(fieldsToStore), 'STAGED_ADMISSION_CONFLICT');
+          return previous;
+        }
+        requireResource(!state.records.some((entry) => entry.status === 'unresolved'
+          || entry.stage?.status === 'unresolved' || entry.stage?.reservation.id === reservation.id),
+        'STAGED_ADMISSION_CAPACITY');
+        intent.stage = { ...fieldsToStore, status: 'unresolved', terminal: null };
+        const stage = stageFor(intent);
+        resourceAttest(verify, 'staged_admission_journal_arm', { stage, gate });
+        store(state, current, lock);
+        return stage;
+      });
+    },
+    finishStage(binding, expected, terminal, gate) {
+      return locked((lock) => {
+        const { state, current } = load(lock);
+        requireResource(!exists(staging), 'PREPARATION_JOURNAL_RECOVERY');
+        const intent = find(state, binding);
+        const stage = intent && stageFor(intent);
+        resourceRef(expected);
+        resourceRef(terminal);
+        requireResource(stage?.status === 'unresolved' && digest(stage.reference) === digest(expected),
+          'STAGED_ADMISSION_CONFLICT');
+        resourceAttest(verify, 'staged_admission_journal_nonstart', { stage, terminal, gate });
+        Object.assign(intent.stage, { status: 'nonstart', terminal });
+        store(state, current, lock);
+        return stageFor(intent);
       });
     },
     reserveRead(binding, gate) {
