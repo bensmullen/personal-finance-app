@@ -83,6 +83,7 @@ export interface OperatorFixture {
   bodyPath: string;
   blockers: string;
   capture: string;
+  deliveries: string;
   run(cwd: string, ...args: string[]): string;
   invoke(changes?: OperatorRequestChanges, launch?: boolean, confirmed?: boolean,
     injectedEnv?: Record<string, string>, terminalKind?: 'controlling' | 'pipe' | 'noncontrolling' | 'background' | 'stderr-pipe'): SpawnSyncReturns<string>;

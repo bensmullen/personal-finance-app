@@ -6,7 +6,7 @@ import { mergedV3Parser, pinnedV3Parser } from '../tools/codex/goal-framework/au
 // @ts-expect-error Exercise the production canonical value contract.
 import { canonicalJson } from '../tools/codex/goal-framework/contracts.mjs';
 import { afterEach, describe, expect, it } from 'vitest';
-import { chmodSync, closeSync, existsSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, ftruncateSync, linkSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -563,16 +563,107 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     expect(existsSync(f.capture)).toBe(false);
   }, 20000);
 
+  it('retains coordination after a nonzero CLI exit before publication', () => {
+    const f = fixture(); f.cliScript('process.exitCode = 23;', false);
+    const cli_sha256 = digest(readFileSync(f.request.cli));
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_OUTCOME_AMBIGUOUS');
+    expect(f.run(f.request.target, 'rev-parse', 'HEAD')).toBe(f.main);
+    expect(f.run(f.checkout, 'ls-remote', '--refs', f.remote, `refs/heads/${f.request.branch}`)).toBe('');
+    expect(existsSync(join(f.request.target, '.codex/runtime/latest-task.json'))).toBe(false);
+    expect(existsSync(join(f.checkout, '.git/pfm-operator-task-start.lock'))).toBe(true);
+    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
+    expect(readFileSync(f.deliveries, 'utf8')).toBe('delivered\n');
+  }, 20000);
+
   it('retains coordination evidence after a failed CLI and never launches a second writer', () => {
     const f = fixture();
     const marker = join(dirnameOf(f.capture), 'intentional-nonzero');
-    f.cliScript(`fs.writeFileSync(${JSON.stringify(marker)}, '23', {flag:'wx'}); process.exitCode = 23;`);
+    const publications = join(dirnameOf(f.capture), 'received-publications');
+    const remoteHooks = join(f.remote, 'hooks');
+    mkdirSync(remoteHooks, { recursive: true });
+    writeFileSync(join(remoteHooks, 'post-receive'), `#!${f.node}
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(publications)}, fs.readFileSync(0));
+`, { mode: 0o700 });
+    f.cliScript(`process.on('exit', status => fs.writeFileSync(${JSON.stringify(marker)}, String(status), {flag:'wx'}));
+process.exitCode = 23;`);
     const cli_sha256 = digest(readFileSync(f.request.cli));
-    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('CLI_OUTCOME_AMBIGUOUS');
+    const pins = { cli_sha256, runtime: { ...f.request.runtime,
+      members: { ...f.request.runtime.members, 'bin/codex': cli_sha256 } } };
+    const first = f.invoke(pins, true, true);
+    expect(first.status).toBe(1);
+    expect(first.stderr).toContain('CLI_OUTCOME_AMBIGUOUS');
     expect(readFileSync(marker, 'utf8')).toBe('23');
+    expect(readFileSync(f.deliveries, 'utf8')).toBe('delivered\n');
+
+    const { branch, target } = f.request;
+    const featureRef = `refs/heads/${branch}`;
+    const gitEvidence = () => ({
+      branch: f.run(target, 'symbolic-ref', '--short', 'HEAD'),
+      head: f.run(target, 'rev-parse', 'HEAD'),
+      upstream: f.run(target, 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'),
+      tracking: f.run(target, 'rev-parse', `refs/remotes/origin/${branch}`),
+      status: f.run(target, '--no-optional-locks', 'status', '--porcelain=v1', '--untracked-files=all'),
+      liveFeature: f.run(target, 'ls-remote', '--refs', '--exit-code', f.remote, featureRef),
+      liveMain: f.run(target, 'ls-remote', '--refs', '--exit-code', f.remote, 'refs/heads/main'),
+    });
+    const git = gitEvidence();
+    const [publishedHead = '', liveRef] = git.liveFeature.split('\t');
+    expect(liveRef).toBe(featureRef);
+    expect(publishedHead).toMatch(/^[a-f0-9]{40}$/);
+    expect(git).toMatchObject({ branch, head: publishedHead, upstream: `origin/${branch}`, tracking: publishedHead,
+      status: '', liveMain: `${f.request.main}\trefs/heads/main` });
+    expect(git.head).not.toBe(f.request.main);
+    expect(readFileSync(join(target, 'src/primary.ts'), 'utf8')).toBe('fixture\n');
+    const publication = `${'0'.repeat(40)} ${publishedHead} ${featureRef}\n`;
+    expect(readFileSync(publications, 'utf8')).toBe(publication);
+
+    const runtime = join(target, '.codex/runtime');
+    const runtimeEvidence = () => Object.fromEntries(readdirSync(runtime).sort().map((name) =>
+      [name, readFileSync(join(runtime, name))]));
+    const history = runtimeEvidence();
+    const pointer = JSON.parse(history['latest-task.json']!.toString('utf8')) as { path: string; sha256: string };
+    expect(pointer.path).toMatch(/^[A-Za-z0-9_.-]{1,200}\.json$/);
+    expect(pointer.path).not.toBe('latest-task.json');
+    const receipt = history[pointer.path]!;
+    expect(digest(receipt)).toBe(pointer.sha256);
+    const state = JSON.parse(receipt.toString('utf8')) as {
+      SESSION_ID: string; AUTHORIZATION_ID: string; TASK_IDENTITY: string;
+    };
+    expect(state).toMatchObject({ WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: f.request.main,
+      ACTIVE: false, PREPARED: false, SESSION_ID: 'cli-witness', TURN_ID: 'one',
+      AUTHORIZATION_ID: expect.stringMatching(/^[a-f0-9]{32}$/), TASK_IDENTITY: `contract:${digest(f.body.trim())}` });
+    expect(state).not.toHaveProperty('TASK_ISSUE');
+    expect(state).not.toHaveProperty('TASK_ATTACHMENT');
+
+    const lock = join(f.checkout, '.git/pfm-operator-task-start.lock');
+    expect(existsSync(lock)).toBe(true);
+    const lockEvidence = () => {
+      const { dev, ino, ctimeMs } = statSync(lock);
+      return { dev, ino, ctimeMs, entries: readdirSync(lock).sort() };
+    };
+    const retainedLock = lockEvidence();
     const capture = readFileSync(f.capture);
-    expect(f.invoke({ cli_sha256 }, true, true).stderr).toContain('OPERATOR_START_BUSY');
-    expect(readFileSync(f.capture).equals(capture)).toBe(true);
+    const expectPreserved = () => {
+      expect(gitEvidence()).toEqual(git);
+      expect(runtimeEvidence()).toEqual(history);
+      expect(lockEvidence()).toEqual(retainedLock);
+      expect(readFileSync(f.capture).equals(capture)).toBe(true);
+      expect(readFileSync(marker, 'utf8')).toBe('23');
+      expect(readFileSync(f.deliveries, 'utf8')).toBe('delivered\n');
+      expect(readFileSync(publications, 'utf8')).toBe(publication);
+    };
+
+    expect(f.invoke({ ...pins, mode: 'new', head: null }, true, true).stderr).toContain('REMOTE_PINS');
+    expectPreserved();
+
+    const resume = { ...f.request, ...pins, mode: 'resume' as const, head: publishedHead, prior_owner: {
+      // The first foreground invocation returned after Stop and the observed exit.
+      stopped: true, local_head: git.head, published_head: publishedHead, receipt_sha256: pointer.sha256,
+      owner: state.SESSION_ID, authorization_id: state.AUTHORIZATION_ID, contract_identity: state.TASK_IDENTITY,
+    } };
+    expect(f.invoke(resume, true, true).stderr).toContain('OPERATOR_START_BUSY');
+    expectPreserved();
   }, 20000);
 
   it('refuses a genuinely held hook policy lock before bootstrap or delivery', async () => {

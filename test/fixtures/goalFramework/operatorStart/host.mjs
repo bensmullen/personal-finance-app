@@ -33,6 +33,7 @@ export function operatorHost(parent) {
   const bodyPath = join(parent, 'issue.json');
   const blockers = join(parent, 'blockers.json');
   const capture = join(parent, 'cli.json');
+  const deliveries = join(parent, 'cli-deliveries');
   const packageRoot = join(parent, 'package');
   mkdirSync(packageRoot, { mode: 0o700 });
   for (const name of ['bin', 'codex-path', 'codex-resources']) mkdirSync(join(packageRoot, name));
@@ -62,6 +63,7 @@ process.stdout.write(fs.readFileSync(endpoint.includes('/dependencies/') ? ${quo
 const fs = require('node:fs');
 const {execFileSync, spawnSync} = require('node:child_process');
 if (process.argv[2] === '--version') { process.stdout.write('codex-cli 0.172.0\\n'); process.exit(0); }
+fs.appendFileSync(${quote(deliveries)}, 'delivered\\n');
 const foreground = spawnSync(${quote(f.python)}, ['-I', '-B', '-c', 'import os; assert all(os.isatty(fd) and os.tcgetpgrp(fd) == os.getpgrp() for fd in (0,1,2))'], {stdio:'inherit'}).status === 0;
 if (!foreground) throw Error('fixture foreground');
 fs.writeFileSync(${quote(capture)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2), body_hex: Buffer.from(process.argv.at(-1)).toString('hex'), foreground }));
@@ -301,5 +303,5 @@ done
   const hook = (event, fields = {}) => JSON.parse(execFileSync(f.python, ['-I', '-B', join(f.checkout, '.codex/hooks/pfm-policy.py')],
     { cwd: request.target, env: f.hookEnv, encoding: 'utf8', timeout: 5000,
       input: JSON.stringify({ hook_event_name: event, session_id: 'operator-hook-fixture', turn_id: 'turn-1', cwd: request.target, ...fields }) }));
-  return { ...f, main, request, invoke, issue, changeIssueOnRead, moveRemoteOnRead, changeHistoryOnFetch, body, bodyPath, blockers, capture, cliScript, published, hook, node };
+  return { ...f, main, request, invoke, issue, changeIssueOnRead, moveRemoteOnRead, changeHistoryOnFetch, body, bodyPath, blockers, capture, deliveries, cliScript, published, hook, node };
 }
