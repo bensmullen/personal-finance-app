@@ -1,0 +1,26 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+buildroot-2025.02.20.tar.xz released Tue Nov 17 18:23:20 UTC 2026
+
+SHA1: 11208b0fda5f93ca9fd86425c06c1574fb84043a  buildroot-2025.02.20.tar.xz
+SHA256: fa79fa606387b3d485a6cfd30eb2302b2cc30775ffb668f2a1269ff4c9674b6b  buildroot-2025.02.20.tar.xz
+
+To verify this signature, you can obtain my public key
+from https://gitlab.com/-/snippets/4836881/raw/main/arnout@rnout.be.asc
+-----BEGIN PGP SIGNATURE-----
+
+iQIzBAEBCgAdFiEEGMffKBnBcz2CLVmepQDW7pyw5UAFAmr8m1wACgkQpQDW7pyw
+5UBZEA/+IawnO8AlRUIjuwrBlJKmlk8Xj5P56JE7p12DEGrGTQsO4lVPveFbpLSM
+eRYHoX3MNGvVtjb7ARWm1zUVYpXESQZv5jvUrEjDyrb0GM8zN7XU7TXXKj5ZkdBy
+idWwIrGhFAaaHOPV+avNYToqGFqS4KTuGBdeyx/ZYmXrg4hZD0P88Yc4u3LnonPg
+cOz95fjfyLSLUQ31EB6M+zJv9gnjTDl5t3wqDYbmgi1GiqEOYAdJa0G/RtmazCqo
++KClxsmS+wlFfSu/Mf2vPZbe4k86himhll9omoaKP5XUrElMOlkPEnyCeXXetwb7
+jnRwbwB11hm7jsNPumvJF+LK5ukPRx8mFQxXWrUzXahKfPztKS3MvZ2De/yKn/g5
+1GUyshxiBg2QU0b1PW6Alvzy2poaoDumdfBLkbs9C6LmQi6H5H82DwNbJG2vlGd/
+pWU74LVphUk2Lxkpupw/yQkUUfx2QfSmFkV6BhjeJHR4yYD1csW7iXNJtLZIzOFB
++baZmFRV8zMP77ahb2rjPxtGrbX9mT7SoxKhblQ09Ec7Vk2lZnfb56cvwK14HL/o
+8MJEZg+BhxlInsPHkvxrzVyycuabwJDFq3+OHM6NII+hRdo6ST9F+/pE5gmPU++J
+VSd/M5kK22zLi3iuWHTtsNIucfOWHMpItUm+HQvFvfuajO0yyKQ=
+=I7qm
+-----END PGP SIGNATURE-----
