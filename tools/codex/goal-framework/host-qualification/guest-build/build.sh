@@ -21,10 +21,9 @@ evidence=
 trap 'rm -rf -- "$work"; if [[ -n $evidence ]]; then rm -rf -- "$evidence"; fi' EXIT
 witness_args=()
 if [[ $mode == config-only ]]; then
-  # Bash defers this trap while the foreground pipeline runs. Keep the
-  # monitored recipe alive while its host supervisor cleans up, so the outer
-  # timeout can still escalate against the entire group if cleanup stalls.
-  trap 'exit 124' TERM
+  # Allow cooperative cleanup after the foreground pipeline returns. The
+  # outer supervisor retains group ownership independently of this trap.
+  trap 'exit 124' TERM INT HUP
   [[ ! -e $destination.stage && ! -L $destination.stage ]]
   evidence=$(mktemp -d "${destination}.partial.XXXXXXXXXX")
   mkdir "$work/witness"
@@ -35,13 +34,27 @@ export HOME="$work/home" TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1
 export GF06_BUILDROOT="$work/buildroot-2025.02.20"
 export GF06_FETCHED="$work/fetched" GF06_ADMITTED="$work/admitted"
 
-host_tools=(cc curl flock gpg readelf timeout xz xzcat)
+host_tools=(cc curl flock gpg readelf xz xzcat)
 if [[ $mode == config-only ]]; then
   host_tools+=(bzip2 make patch python3 tar)
+else
+  host_tools+=(timeout)
 fi
 for tool in "${host_tools[@]}"; do
   command -v "$tool" >/dev/null || { printf 'Missing host prerequisite %s\n' "$tool" >&2; exit 1; }
 done
+
+if [[ $mode == config-only ]]; then
+  # Public-key verification needs no agent. Prevent GnuPG from autostarting
+  # a daemon outside the recipe group during the key import.
+  mkdir "$work/bin"
+  cat > "$work/bin/gpg" <<'EOF'
+#!/bin/bash
+exec /usr/bin/gpg --no-autostart "$@"
+EOF
+  chmod 700 "$work/bin/gpg"
+  export PATH="$work/bin:$PATH"
+fi
 
 bounded() {
   local phase=$1

@@ -11,6 +11,7 @@ const build = readFileSync(new URL("build.sh", recipe), "utf8");
 const config = readFileSync(new URL("guest.defconfig", recipe), "utf8");
 const checkout = "uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683";
 const upload = "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+const supervisorCommand = "/usr/bin/python3 -I tools/codex/goal-framework/host-qualification/guest-build/config-supervisor.py";
 
 function dispatchGuards(yaml: string, job = "candidate"): boolean {
   const event = yaml.match(/^on:\n([\s\S]+?)^\S/m)?.[1];
@@ -46,6 +47,12 @@ function configDispatchGuards(yaml: string): boolean {
   const success = successSection.split("\n").map((line) => line.trim());
   const failure = failureSection.split("\n").map((line) => line.trim());
   const pathPrefix = "${{ runner.temp }}/gf06-config-only/";
+  const invocation = [
+    "          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \\",
+    `            ${supervisorCommand} \\`,
+    '            --config-only "$destination" "$GITHUB_SHA" "$(git rev-parse \'HEAD^{tree}\')" \\',
+    '            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" || status=$?',
+  ].join("\n");
   return dispatchGuards(yaml, "config_only")
     && yaml.includes("concurrency:\n  group: gf06-synthetic-guest\n  cancel-in-progress: false\n")
     && yaml.match(/uses: [^\n]+/g)?.join("\n") === [checkout, upload, upload].join("\n")
@@ -59,12 +66,10 @@ function configDispatchGuards(yaml: string): boolean {
       '[[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]',
       '[[ "$GITHUB_RUN_ATTEMPT" == 1 && "$(uname -m)" == x86_64 && "$ImageOS" == ubuntu24 ]]',
       "ref: ${{ github.sha }}", "persist-credentials: false", "timeout-minutes: 10",
-      "env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \\",
-      "timeout --kill-after=5s 450s \\",
-      '--config-only "$destination" "$GITHUB_SHA" "$(git rev-parse \'HEAD^{tree}\')" \\',
       'if (( status == 124 || status == 137 )); then reason=timeout; fi',
       'exit "$status"',
     ].every((line) => lines.includes(line))
+    && yaml.includes(invocation)
     && !/retry|workflow_run:|workflow_call:|sudo\b|apt-get\b|GH_TOKEN|GITHUB_TOKEN/i.test(yaml)
     && success.includes("if: ${{ success() && steps.witness.outcome == 'success' }}")
     && success.includes("name: gf06-config-only-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}")
@@ -130,7 +135,10 @@ describe("GF-06 synthetic guest recipe", () => {
       ['"$RUNNER_ARCH" == X64', '"$RUNNER_ARCH" == ARM64'],
       ['"$(uname -m)" == x86_64', '"$(uname -m)" == aarch64'],
       ["timeout-minutes: 10", "timeout-minutes: 11"],
-      ["--kill-after=5s 450s", "--kill-after=5s 481s"],
+      [supervisorCommand, "/bin/bash tools/codex/goal-framework/host-qualification/guest-build/build.sh"],
+      [supervisorCommand, `timeout 450s ${supervisorCommand}`],
+      ["/usr/bin/python3 -I", "/usr/bin/python3"],
+      ['"$ImageVersion" || status=$?', '"$ImageVersion" --deadline=481 || status=$?'],
       ["contents: read", "contents: write"],
       ["persist-credentials: false", "persist-credentials: true"],
       ["env -i PATH=", "env PATH="],
@@ -234,7 +242,10 @@ describe("GF-06 synthetic guest recipe", () => {
     "substituted-evidence", "extra-evidence", "missing-evidence", "symlink-evidence", "wrong-count",
     "timeout", "host-timeout", "host-outer-timeout", "host-startup-cancel", "host-kill-escalation",
     "invalid-mode", "extra-argument",
-  ])("exercises the actual shell recipe with synthetic inputs (%s)", (scenario) => {
+    "supervisor-startup-cancel", "supervisor-leader-success", "supervisor-leader-refusal",
+    "supervisor-leader-cancel", "supervisor-cooperative-leftover", "supervisor-published-cancel",
+    "supervisor-promoted-cancel", "supervisor-incomplete-success", "supervisor-output-collision",
+  ])("exercises the guest recipe or production supervisor with synthetic inputs (%s)", (scenario) => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/orchestration.py", import.meta.url));
     const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), scenario], {
       encoding: "utf8",

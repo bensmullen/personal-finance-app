@@ -50,8 +50,7 @@ jobs:
           destination="$RUNNER_TEMP/gf06-config-only"
           status=0
           env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
-            timeout --kill-after=5s 450s \
-            /bin/bash tools/codex/goal-framework/host-qualification/guest-build/build.sh \
+            /usr/bin/python3 -I tools/codex/goal-framework/host-qualification/guest-build/config-supervisor.py \
             --config-only "$destination" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" \
             "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" || status=$?
           if (( status == 0 )) && [[ ! -f "$destination/config-witness.json" || -L "$destination/config-witness.json" ]]; then

@@ -675,10 +675,24 @@ target with the guarded Make arguments. Buildroot produces the
 configuration and fixup stamps. The recipe checks for guest build and
 installation outputs and stops after validating the post-fixup
 configuration and its host-generated applet table. Each host command has
-a 60-second cap and runs in the recipe's process group. The host supervisor
-terminates and reaps descendants on timeout or cancellation. The outer timeout
-can still kill the whole group at the 450-second deadline plus five seconds
-of kill grace.
+a 60-second cap and runs in the recipe's private process group. Public-key
+verification uses GnuPG with agent autostart disabled. The Linux configuration
+supervisor runs outside the recipe group and adopts orphaned descendants. It
+holds the recipe leader unreaped to reserve the group ID through cleanup,
+including when the recipe or a pipeline exits early.
+
+The recipe has a fixed 450-second monotonic deadline. The supervisor responds
+to that deadline or to TERM, INT or HUP delivered to it by beginning group
+termination. Its five-second grace includes TERM, KILL escalation halfway
+through the grace if processes remain, and reaping. A verified timeout or
+cancellation returns 124 without escalation, and forced escalation returns
+137. A successful recipe that leaves live children is refused even if TERM
+cleans them up. Unverified cleanup also fails. The supervisor releases the
+complete witness from private staging only after clean recipe completion and
+reaping. Cancellation before that final decision suppresses or withdraws the
+owned witness. An uncatchable kill of the supervisor or a process stuck in
+uninterruptible kernel sleep can prevent cleanup. The ten-minute job ceiling
+remains the last resort.
 
 Retrieve `gf06-config-only-<commit>-<run>-<attempt>` within three days.
 Review the commit, tree, run, attempt and runner image in

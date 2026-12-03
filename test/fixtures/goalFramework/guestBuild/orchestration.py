@@ -47,6 +47,19 @@ HOST_TIMEOUTS = {
     "host-startup-cancel": (124, "host tool cancelled"),
     "host-kill-escalation": (137, None),
 }
+SUPERVISOR_CASES = {
+    "supervisor-startup-cancel": (124, "cancelled"),
+    "supervisor-leader-success": (137, "recipe left live children"),
+    "supervisor-leader-refusal": (137, "recipe left live children"),
+    "supervisor-leader-cancel": (137, "cancelled"),
+    "supervisor-cooperative-leftover": (1, "recipe left live children"),
+    "supervisor-published-cancel": (124, "cancelled"),
+    "supervisor-promoted-cancel": (124, "cancelled"),
+    "supervisor-incomplete-success": (1, "refused"),
+    "supervisor-output-collision": (1, "refused"),
+}
+PUBLICATION_CASES = {"supervisor-published-cancel", "supervisor-promoted-cancel",
+                     "supervisor-incomplete-success", "supervisor-output-collision"}
 FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "all", "audit.py final"}
 
 
@@ -65,6 +78,110 @@ def mode():
 def trace(entry):
     with (fixture_root() / "calls").open("a", encoding="ascii") as output:
         print(entry, file=output)
+
+
+def proc_fields(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+    except FileNotFoundError:
+        return None
+
+
+def write_identity(path):
+    pid = os.getpid()
+    fields = proc_fields(pid)
+    pending = path.with_suffix(".pending")
+    pending.write_text(f"{pid} {fields[19]} {fields[2]}\n")
+    pending.rename(path)
+
+
+def run_supervisor(argv):
+    recipe, *arguments = argv
+    spec = importlib.util.spec_from_file_location("config_supervisor", Path(recipe) / "config-supervisor.py")
+    supervisor = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(supervisor)
+    supervisor.RECIPE_SECONDS = 5
+    supervisor.GRACE_SECONDS = 1
+    supervisor.RECIPE_ENV = dict(os.environ)
+    if mode().startswith("supervisor-"):
+        supervisor.RECIPE = fixture_root() / "build.sh"
+    setpgid = os.setpgid
+    waitid = os.waitid
+    promote = supervisor.promote
+
+    def observed_setpgid(pid, group):
+        setpgid(pid, group)
+        (fixture_root() / "recipe-group").write_text(f"{pid} {os.getpgrp()}\n")
+        if mode() == "supervisor-startup-cancel":
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def observed_waitid(*args):
+        result = waitid(*args)
+        if result and mode() in {"supervisor-leader-cancel", "supervisor-published-cancel"}:
+            os.kill(os.getpid(), signal.SIGINT)
+        return result
+
+    def observed_promote(*args):
+        result = promote(*args)
+        assert result is not None
+        (fixture_root() / "promotion-observed").touch()
+        os.kill(os.getpid(), signal.SIGHUP)
+        return result
+
+    supervisor.os.setpgid = observed_setpgid
+    supervisor.os.waitid = observed_waitid
+    if mode() == "supervisor-promoted-cancel":
+        supervisor.promote = observed_promote
+    sys.exit(supervisor.main(arguments))
+
+
+def short_recipe(argv):
+    config_only, destination, *identity = argv
+    assert config_only == "--config-only" and identity == IDENTITY
+    root = fixture_root()
+    write_identity(root / "leader-pid")
+    if mode() in PUBLICATION_CASES:
+        # Simulate the recipe's publication into the supervisor's private path.
+        output = Path(destination)
+        output.mkdir()
+        files = () if mode() == "supervisor-incomplete-success" else (
+            "baseline.config", "overlay.config", "resolved.config", "post-fixup.config",
+            "resolved-applet_tables.h", "resolved-NUM_APPLETS.h",
+            "post-fixup-applet_tables.h", "post-fixup-NUM_APPLETS.h",
+        )
+        for name in files:
+            (output / name).touch()
+        (output / "config-witness.json").write_text(json.dumps({
+            "status": "config-only-witness-complete",
+            "commit": identity[0], "tree": identity[1], "runId": identity[2], "attempt": 1,
+            "runner": {"image": identity[4], "imageVersion": identity[5], "architecture": "x86_64"},
+        }))
+        if mode() == "supervisor-output-collision":
+            external = root / "output"
+            external.mkdir()
+            (external / "sentinel").write_bytes(b"unrelated\n")
+        (root / "private-publication").touch()
+        return
+    subprocess.Popen([sys.executable, "-B", __file__, "resistant-descendant"])
+    deadline = time.monotonic() + 1
+    while not (root / "descendant-pid").is_file():
+        assert time.monotonic() < deadline, "resistant descendant failed to start"
+        time.sleep(0.01)
+    sys.exit(19 if mode() == "supervisor-leader-refusal" else 0)
+
+
+def resistant_descendant():
+    root = fixture_root()
+
+    def record_term(_sig, _frame):
+        (root / "descendant-term").touch()
+        if mode() == "supervisor-cooperative-leftover":
+            sys.exit(0)
+
+    signal.signal(signal.SIGTERM, record_term)
+    write_identity(root / "descendant-pid")
+    time.sleep(30)
+    sys.exit("fixture descendant was not stopped")
 
 
 def source_module(recipe):
@@ -173,6 +290,13 @@ def python_fixture(args):
     if script.name == "source.py":
         trace(f"source.py {action}")
         if action == "release":
+            if mode() == "config-only-good":
+                # Cover public-key verification with the recipe's no-autostart
+                # GPG wrapper using the existing offline signature.
+                reviewed = script.parent / "fixtures"
+                cleartext = src.verify_signature(reviewed / "buildroot-release-key.asc",
+                                                 reviewed / f"{src.RELEASE}.sign")
+                src.signed_checksum(cleartext, src.RELEASE, src.RELEASE_SHA)
             shutil.copyfile(fixture / src.RELEASE, Path(args[2]) / src.RELEASE)
         else:
             src.main(action, *args[2:])
@@ -291,6 +415,8 @@ class OrchestrationTests(unittest.TestCase):
             self.check_invalid(requested_mode="--other")
         elif SCENARIO == "extra-argument":
             self.check_invalid(extra=("--other",))
+        elif SCENARIO in SUPERVISOR_CASES:
+            self.check_supervisor(SCENARIO)
         else:
             self.fail(f"unknown orchestration scenario {SCENARIO!r}")
 
@@ -303,36 +429,99 @@ class OrchestrationTests(unittest.TestCase):
                    "GF06_FIXTURE": str(root), "GF06_FIXTURE_CASE": case, "GF06_RECIPE": str(RECIPE),
                    "GF06_DRIVER": str(FIXTURES / "orchestration.py")}
             mode_flags = [requested_mode or "--config-only"] if config_only else []
-            command = ["/usr/bin/timeout", "--kill-after=1s", "5s", "/bin/bash", RECIPE / "build.sh",
-                       *mode_flags, destination, *IDENTITY, *extra]
-            run = subprocess.run(command, env=env, text=True, capture_output=True, timeout=7)
+            if config_only:
+                command = [sys.executable, "-B", __file__, "supervise", RECIPE,
+                           *mode_flags, destination, *IDENTITY, *extra]
+            else:
+                command = ["/usr/bin/timeout", "--kill-after=1s", "5s", "/bin/bash", RECIPE / "build.sh",
+                           destination, *IDENTITY, *extra]
+            if case in SUPERVISOR_CASES:
+                stub = root / "build.sh"
+                stub.write_text('#!/bin/bash\nexec /usr/bin/python3 -B "$GF06_DRIVER" short-recipe "$@"\n')
+            unrelated = subprocess.Popen(["/bin/sleep", "30"])
+            unrelated_before = proc_fields(unrelated.pid)
+            try:
+                # Spool output so a leaked descendant cannot keep a pipe open
+                # and delay the first post-return process observation.
+                with (root / "stdout").open("w+") as out, (root / "stderr").open("w+") as err:
+                    run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=7)
+                    out.seek(0)
+                    err.seek(0)
+                    run.stdout, run.stderr = out.read(), err.read()
+                if case in HOST_TIMEOUTS:
+                    self.check_reaped(root, "host-pids", 2)
+                if case == "host-kill-escalation":
+                    for name in ("producer-term", "grandchild-term"):
+                        self.assertTrue((root / f"host-pids.{name}").is_file(), name)
+                if case in SUPERVISOR_CASES:
+                    self.check_supervisor_processes(root, case)
+                unrelated_after = proc_fields(unrelated.pid)
+                self.assertIsNotNone(unrelated_after)
+                self.assertNotEqual(unrelated_after[0], "Z")
+                self.assertEqual(unrelated_after[19], unrelated_before[19])
+            finally:
+                # Emergency fixture cleanup follows the first identity check.
+                for pid, start, _ in self.identities(root, "host-pids", "leader-pid", "descendant-pid"):
+                    try:
+                        pidfd = os.pidfd_open(int(pid))
+                        try:
+                            fields = proc_fields(pid)
+                            if fields is not None and fields[19] == start and fields[0] != "Z":
+                                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                        finally:
+                            os.close(pidfd)
+                    except ProcessLookupError:
+                        pass
+                unrelated.kill()
+                unrelated.wait()
             calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
             files = {path.name: path.read_bytes() for path in destination.iterdir()} if destination.exists() else {}
             progress = destination.with_suffix(".stage")
             stage = progress.read_text().strip() if progress.exists() else None
-            if case in HOST_TIMEOUTS:
-                self.check_host_processes_stopped(root, case)
+            if config_only:
+                self.assertFalse(list(root.glob(".gf06-config-*")))
             return run, files, calls, stage
 
-    def check_host_processes_stopped(self, root, case):
-        recorded = (root / "host-pids").read_text().splitlines()
-        self.assertEqual(len(recorded), 2)
-        for record in recorded:
-            pid, start = record.split()
-            deadline = time.monotonic() + 0.3
-            while True:
-                try:
-                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
-                except FileNotFoundError:
-                    break
-                if fields[19] != start:
-                    break
-                # After a group KILL, an orphan may await the system reaper.
-                if case == "host-kill-escalation" and fields[0] == "Z":
-                    break
-                if time.monotonic() >= deadline:
-                    self.fail(f"host process {pid} still present in state {fields[0]}")
-                time.sleep(0.01)
+    def identities(self, root, *names):
+        for name in names:
+            path = root / name
+            if path.is_file():
+                yield from (record.split() for record in path.read_text().splitlines())
+
+    def check_reaped(self, root, name, count):
+        records = list(self.identities(root, name))
+        self.assertEqual(len(records), count)
+        self.assertEqual(len({pid for pid, _, _ in records}), count)
+        group, supervisor_group = (root / "recipe-group").read_text().split()
+        self.assertNotEqual(group, supervisor_group)
+        for pid, start, actual_group in records:
+            self.assertEqual(actual_group, group)
+            fields = proc_fields(pid)
+            if fields is not None and fields[19] == start:
+                state = "unreaped zombie" if fields[0] == "Z" else f"still live in state {fields[0]}"
+                self.fail(f"owned process {pid}: {state}")
+
+    def check_supervisor_processes(self, root, case):
+        if case == "supervisor-startup-cancel":
+            self.assertFalse((root / "leader-pid").exists(), "recipe ran after startup cancellation")
+            return
+        self.check_reaped(root, "leader-pid", 1)
+        if case in PUBLICATION_CASES:
+            self.assertTrue((root / "private-publication").is_file())
+            if case == "supervisor-promoted-cancel":
+                self.assertTrue((root / "promotion-observed").is_file())
+        else:
+            self.check_reaped(root, "descendant-pid", 1)
+            self.assertTrue((root / "descendant-term").is_file(), "descendant did not observe TERM")
+
+    def check_supervisor(self, case):
+        run, files, calls, stage = self.run_recipe(case)
+        status, diagnostic = SUPERVISOR_CASES[case]
+        self.assertEqual(run.returncode, status, run.stderr)
+        self.assertIn(diagnostic, run.stderr)
+        self.assertEqual("forced KILL" in run.stderr, status == 137)
+        self.assertEqual(files, {"sentinel": b"unrelated\n"} if case == "supervisor-output-collision" else {})
+        self.assertFalse(calls or stage)
 
     def check_config_only_product(self, case):
         run, files, calls, _ = self.run_recipe(case)
@@ -400,13 +589,16 @@ class OrchestrationTests(unittest.TestCase):
         self.assertFalse(FORBIDDEN.intersection(calls))
         if case == "timeout":
             self.assertEqual(run.returncode, 124, run.stdout + run.stderr)
+            self.assertIn("deadline", run.stderr)
+            self.assertNotIn("forced KILL", run.stderr)
             self.assertIn("fixup", calls)
             self.assertEqual(stage, "apply BusyBox Kconfig fixups")
         else:
             status, diagnostic = HOST_TIMEOUTS[case]
-            # The checked-in workflow reads the status from Bash.
-            shell_status = 128 - run.returncode if run.returncode < 0 else run.returncode
-            self.assertEqual(shell_status, status, run.stdout + run.stderr)
+            self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+            self.assertEqual("forced KILL" in run.stderr, status == 137)
+            if case in ("host-outer-timeout", "host-kill-escalation"):
+                self.assertIn("deadline; sending TERM", run.stderr)
             self.assertEqual(stage, "resolve BusyBox host configuration")
             self.assertNotIn("fixup", calls)
             self.assertNotIn("config-evidence.py publish", calls)
@@ -440,6 +632,12 @@ if __name__ == "__main__":
         python_fixture(sys.argv[1:])
     elif sys.argv[1] == "stage":
         make_stage(sys.argv[2])
+    elif sys.argv[1] == "supervise":
+        run_supervisor(sys.argv[2:])
+    elif sys.argv[1] == "short-recipe":
+        short_recipe(sys.argv[2:])
+    elif sys.argv[1] == "resistant-descendant":
+        resistant_descendant()
     else:
         if len(sys.argv) != 3:
             sys.exit("expected a recipe directory and one orchestration scenario")

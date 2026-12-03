@@ -67,17 +67,30 @@ elif tool == "cc":
 else:
     assert tool == "applet_tables" and len(args) == 2
     if mode in {"host-timeout", "host-outer-timeout", "host-startup-cancel", "host-kill-escalation"}:
-        # Both processes require cleanup even after the outer group gets TERM.
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
-                                 stdin=subprocess.DEVNULL)
+        status = Path(Path("fixture-status").read_text())
+
+        def record_term(_sig, _frame):
+            status.with_suffix(".producer-term").touch()
+
+        signal.signal(signal.SIGTERM, record_term)
+        child = subprocess.Popen([sys.executable, "-c", """
+from pathlib import Path
+import signal, sys, time
+status = Path(sys.argv[1])
+signal.signal(signal.SIGTERM, lambda *_: status.with_suffix(".grandchild-term").touch())
+status.with_suffix(".grandchild-ready").touch()
+time.sleep(30)
+""", str(status)], stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + 1
+        while not status.with_suffix(".grandchild-ready").exists():
+            assert time.monotonic() < deadline, "synthetic producer's child failed to start"
+            time.sleep(0.01)
         identities = {}
         for pid in (os.getpid(), child.pid):
             fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
-            identities[pid] = fields[19]
-        status = Path(Path("fixture-status").read_text())
+            identities[pid] = (fields[19], fields[2])
         pending = status.with_suffix(".pending")
-        pending.write_text("".join(f"{pid} {start}\n" for pid, start in identities.items()))
+        pending.write_text("".join(f"{pid} {start} {group}\n" for pid, (start, group) in identities.items()))
         pending.rename(status)
         time.sleep(30)
         sys.exit("fixture host process was not stopped")

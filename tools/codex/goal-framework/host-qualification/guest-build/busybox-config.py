@@ -88,7 +88,7 @@ def reap_host_children(process):
 
 def supervised_host(stage, command, tree, env, log, input_bytes):
     # Inherit the recipe's process group from the very first fork so the
-    # outer timeout can kill the entire group even during Popen or cleanup.
+    # outer supervisor can kill the entire group even during Popen or cleanup.
     # Record cancellation without unwinding Popen before it returns a handle.
     cancelled = False
 
