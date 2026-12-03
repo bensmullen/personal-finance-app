@@ -41,7 +41,9 @@ const positive = (months = 1, cash = "10000") => {
 const rollback = (f: Pick<ReturnType<typeof positive>, "state" | "context">, kernel: MedicareBankInput["kernel"],
   diagnostic: string | { code: string; message: string }, context = f.context, resultTier: "summary" | "detail" = "summary") => {
   const before = canonicalSerialize(f.state);
-  const result = runHouseholdKernel({ kernel, runContext: context, resultTier });
+  const result = resultTier === "detail"
+    ? runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" })
+    : runHouseholdKernel({ kernel, runContext: context });
   expect(result.status).toBe("incomplete");
   expect(result.periods).toEqual([]);
   expect(result.stoppedAt).toBe(context.simulationStart);
