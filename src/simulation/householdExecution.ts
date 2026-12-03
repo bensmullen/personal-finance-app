@@ -38,6 +38,8 @@ import {
   registerAuthoritativeIdentity,
   validateAuthoritativeState,
   authoritativeCheckpointDelta,
+  legacyPaidExpenseReplayCommitments,
+  type D2PostedTransactionProof,
   authoritativeStateChangesSince,
   snapshotAuthoritativeCheckpoint,
   isAuthoritativeCheckpointSnapshot,
@@ -1485,11 +1487,32 @@ export const assertHouseholdReplayRegenerates = (
   const compare = (archived: AuthoritativeState, reconstructed: AuthoritativeState, boundary: string) => {
     const actual = authoritativeCheckpointDelta(archived, archivedBefore, equal);
     const regenerated = authoritativeCheckpointDelta(reconstructed, expectedBefore, equal);
+    const legacyKeys = new Set<string>(), newKeys = new Set<string>();
+    const oldAdds = new Set(actual.identities.externalIdempotencyKeys?.add);
+    const newAdds = new Set(regenerated.identities.externalIdempotencyKeys?.add);
     for (const key of Object.keys(regenerated.records)) {
-      if (!equal(actual.records[key], regenerated.records[key])) mismatch(`${boundary} records: ${key}`);
+      const old = actual.records[key]!, next = regenerated.records[key]!;
+      if (equal(old, next)) continue;
+      if (key !== "d2PostedTransactions" || old.present !== next.present || !equal(old.remove, next.remove) ||
+          !equal(Object.keys(old.set).sort(), Object.keys(next.set).sort())) mismatch(`${boundary} records: ${key}`);
+      for (const [id, expected] of Object.entries(next.set)) {
+        const observed = old.set[id];
+        if (equal(observed, expected)) continue;
+        const pair = legacyPaidExpenseReplayCommitments(observed as D2PostedTransactionProof, expected as D2PostedTransactionProof);
+        if (!pair || !oldAdds.has(pair.archived) || !newAdds.has(pair.regenerated) ||
+            legacyKeys.has(pair.archived) || newKeys.has(pair.regenerated))
+          return mismatch(`${boundary} posting proof: ${id}`);
+        legacyKeys.add(pair.archived);
+        newKeys.add(pair.regenerated);
+      }
     }
     for (const key of Object.keys(regenerated.identities)) {
-      if (!equal(actual.identities[key], regenerated.identities[key])) mismatch(`${boundary} identities: ${key}`);
+      const old = actual.identities[key]!, next = regenerated.identities[key]!;
+      if (key === "externalIdempotencyKeys" && legacyKeys.size) {
+        if (!equal(old.remove, next.remove) ||
+            !equal(old.add.filter(id => !legacyKeys.has(id)), next.add.filter(id => !newKeys.has(id))))
+          mismatch(`${boundary} identities: ${key}`);
+      } else if (!equal(old, next)) mismatch(`${boundary} identities: ${key}`);
     }
     archivedBefore = archived;
     expectedBefore = reconstructed;

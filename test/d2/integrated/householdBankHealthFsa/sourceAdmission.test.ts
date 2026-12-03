@@ -22,7 +22,8 @@ import { createHouseholdTaxParticipant } from "../../../../src/simulation/tax/pa
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
 import { attachFsaCash, registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { depositOperationId, originalOperationId, originalTransaction, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
-import { admitS4OpeningSources, applyD2SettlementAtomically, createAuthoritativeState, householdPayrollHealthPostingEvidence, type HouseholdBankEventContext } from "../../../../src/state/index.js";
+import { admitS4OpeningSources, applyD2SettlementAtomically, createAuthoritativeState, householdPayrollHealthPostingEvidence,
+  requalifyD2SettlementReceiptHistory, type HouseholdBankEventContext } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { Money, money, Quantity, Rate, rateConvention, Ratio, SHARE, Unit, USD } from "../../../../src/values/index.js";
 import { coverage, payroll, scenario, household, person, bank, source as premiumEvidence } from "../../health/premiums/payrollBinding/fixtures.js";
@@ -30,6 +31,7 @@ import { fixture as fsaFixture, ids as fsaIds, input as fsaInput, legacyParticip
 import { confirmation as aftertaxConfirmation } from "../householdBankCardAftertax/scenario.js";
 import { taxRule } from "../../../fixtures/t1aTaxRules.js";
 import { employerWage } from "../../../fixtures/employerWage.js";
+import { amendPaidExpense, paidExpenseEdits } from "../householdBankExpenses/scenario.js";
 
 const expenseId = domainId("expense", "27900000-0000-4000-8000-000000000001");
 const primitive = domainId("primitive-instance", "27900000-0000-4000-8000-000000000002");
@@ -50,6 +52,8 @@ let health: HouseholdPayrollHealthOriginal | undefined;
 let wage: HouseholdWageOriginal | undefined;
 let fsa: FsaCashSource | undefined;
 let premium: AftertaxPremiumOriginal | undefined;
+let premiumReads = 0;
+let observePremium: ((original: AftertaxPremiumOriginal) => AftertaxPremiumOriginal) | undefined;
 let healthReads = 0;
 let withdrawOnRead = Number.POSITIVE_INFINITY;
 let amendedHealth = false;
@@ -86,8 +90,11 @@ beforeAll(() => {
       original: amendedHealth && query.context.dataCutoff >= amended ? { ...health, revisionId: "2" } : health };
   } });
   registerFsaCashSourceProvider({ lookup: id => fsa?.sourceId === id ? fsa : undefined }, "s4-fsa");
-  registerAftertaxPremiumSourcePort({ publisherId: "s4-aftertax", readOriginal: ref =>
-    ref.sourceId === premium?.original.witness.original.sourceId ? premium : undefined });
+  registerAftertaxPremiumSourcePort({ publisherId: "s4-aftertax", readOriginal: ref => {
+    if (!premium || ref.sourceId !== premium.original.witness.original.sourceId) return undefined;
+    premiumReads++;
+    return observePremium?.(premium) ?? premium;
+  } });
 });
 
 function contribution(priority: number, character: "traditional_401k" | "employee_hsa", amount: string,
@@ -379,6 +386,42 @@ describe("S4 authoritative BANK source admission", () => {
       expect(forecast.state.accounts[bank]!.cash).toEqual(money("840"));
       const debit = premium!.original.settlement;
       expect(forecast.state.d2PostedTransactions?.[debit.id]?.transaction).toEqual(debit);
+    }
+  });
+
+  it.each(paidExpenseEdits)("requalifies a real paid health_premium after %s changes", edit => {
+    const { opening, cashFlowInput } = paycheck();
+    const kernel = attachPremium(compileHouseholdKernel({ ...emptyRun(opening).compiled,
+      cashFlowInput: { ...cashFlowInput, incomes: [] } }, context.simulationStart), "20");
+    const original = premium!.original;
+    const request = { kernel, runContext: context };
+    const paid = runHouseholdForecastSummary(request);
+    expect(paid.periods).toHaveLength(1);
+    expect(paid.state.accounts[bank]!.cash.equals(money("40"))).toBe(true);
+    expect(paid.state.d2PostedTransactions?.[original.settlement.id]?.registration).toMatchObject({
+      kind: "household_domain", evidence: { version: "household-domain-posting/v2", originals: [original.witness] },
+    });
+    const artifact = createPortableHouseholdReplayArtifact(paid, true);
+    const before = canonicalSerialize(opening);
+    try {
+      // Execution first reads in the due guard, then compares the actual VS2
+      // journals, and next qualifies the original again inside the writer.
+      for (const runner of [runHouseholdForecastSummary, () => runCompiledHouseholdProjection({
+        compiled: { ...kernel.executable, executionKernel: kernel }, runContext: context,
+      })]) {
+        premiumReads = 0;
+        observePremium = value => premiumReads <= 2 ? value : { ...value, original: amendPaidExpense(value.original, edit) };
+        const failed = runner(request);
+        expect(premiumReads).toBeGreaterThan(2);
+        expect(failed.periods).toHaveLength(0);
+        expect(canonicalSerialize(failed.state)).toBe(before);
+      }
+      observePremium = value => ({ ...value, original: amendPaidExpense(value.original, edit) });
+      expect(() => requalifyD2SettlementReceiptHistory(paid.state, context)).toThrow();
+      expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+      expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)))).toThrow();
+    } finally {
+      observePremium = undefined;
     }
   });
 

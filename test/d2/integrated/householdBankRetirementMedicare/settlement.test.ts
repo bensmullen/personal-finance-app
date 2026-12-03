@@ -1,7 +1,8 @@
 import { beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { accountingTransactionId } from "../../../../src/accounting/index.js";
 import { createAuthoritativeState, requalifyD2SettlementReceiptHistory, requalifyRetirementDistributionHistory, registerAuthoritativeIdentity } from "../../../../src/state/index.js";
-import { runHouseholdKernel, replayHouseholdForecastWindow, applyHouseholdExecutionOverlay, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
+import { runHouseholdKernel, replayHouseholdForecastWindow, applyHouseholdExecutionOverlay, assertHouseholdReplayRegenerates,
+  type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
 import { idempotencyKey } from "../../../../src/identity/index.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
@@ -18,7 +19,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { fixture as personFixture, input as personInput } from "../retirementCash/scenario.js";
 import { fixture as personMedicareFixture, input as personMedicareInput } from "../medicareBank/scenario.js";
-import { attached, bob, control, expenseOriginal, fixture, ids, install, legacyAccounts, legacyOriginal, premiums, request, reset, retirementOriginal, retirementPlan } from "./scenario.js";
+import { attached, bob, control, expenseOriginal, fixture, ids, install, legacyAccounts, legacyOriginal, managedParts, premiums,
+  request, reset, retirementOriginal, retirementPlan, standaloneParts } from "./scenario.js";
+import { amendPaidExpense, paidExpenseEdits } from "../householdBankExpenses/scenario.js";
+import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 
 beforeAll(install);
 beforeEach(reset);
@@ -145,6 +149,72 @@ describe("source-qualified ordinary retirement transfers", () => {
 });
 
 describe("separately sourced NON-SSA Medicare VS2 premiums", () => {
+  it.each([
+    [standaloneParts, ["322.07", "76.19"], "601.74"],
+    [managedParts, ["42.13", "31.23"], "926.64"],
+  ] as const)("uses independently signed native journals for %j", (elected, amounts, balance) => {
+    const f = attached({ retirement: false, cash: "1000", elected }), result = execute(f);
+    expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+    expect(result.state.accounts[ids.bank]!.cash.equals(money(balance))).toBe(true);
+    expect(result.state.accounts[ids.bank]!.ownerId).toBe(ids.household);
+    expect(Object.values(result.state.obligations)).toHaveLength(2);
+    expect(Object.values(result.state.d2PostedTransactions!)).toHaveLength(2);
+    for (const [i, part] of elected.entries()) {
+      const orig = expenseOriginal("2026-06", part), proof = result.state.d2PostedTransactions![orig.settlement.id]!;
+      const claim = result.state.obligations[orig.claimId]!;
+      const payer = part === "advantage" ? ids.person : bob;
+      expect(claim.originalAmount.equals(money(amounts[i]!))).toBe(true);
+      expect(claim.outstandingAmount.isZero()).toBe(true);
+      expect(claim.economicOwnerId).toBe(payer);
+      expect(claim.settlementIds).toEqual([orig.context.eventId]);
+      expect(result.state.identities.generatedOccurrenceKeys).toContain(orig.occurrenceId);
+      expect(canonicalSerialize(proof.transaction)).toBe(canonicalSerialize(orig.settlement));
+      expect(result.periods[0]!.transactions.some(tx => canonicalSerialize(tx) === canonicalSerialize(orig.recognition))).toBe(true);
+      expect(proof.registration).toMatchObject({ kind: "household_domain", personId: payer, bankAccountId: ids.bank,
+        evidence: { version: "household-domain-posting/v2", context: orig.context,
+          originals: [{ ...orig.witness, beneficiary: bob }] } });
+    }
+  });
+
+  it.each(paidExpenseEdits)("rolls back newly paid and B/D premiums when %s changes after admission", edit => {
+    for (const elected of [standaloneParts, ["part_b", "part_d"] as const]) {
+      reset();
+      const f = attached({ elected, retirement: false, cash: "1000" });
+      const paid = execute(f);
+      expect(paid.periods).toHaveLength(1);
+      reset();
+      control.expense = v => control.expenseReads === 1 ? v : amendPaidExpense(v, edit);
+      noCommit(f);
+      expect(control.expenseReads).toBeGreaterThan(1);
+      expect(() => requalifyD2SettlementReceiptHistory(paid.state, f.context)).toThrow();
+    }
+  });
+
+  it("retains the full unpaid native new Part claims without BANK debits or paid proof", () => {
+    const result = execute(attached({ retirement: false, cash: "0", elected: standaloneParts }));
+    expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+    expect(result.state.accounts[ids.bank]!.cash.isZero()).toBe(true);
+    expect(Object.values(result.state.obligations).map(c => c.outstandingAmount.amount.toString()).sort()).toEqual(["322.07", "76.19"]);
+    expect(result.periods[0]!.transactions.map(t => t.type)).toEqual(["expense_recognition", "expense_recognition"]);
+    expect(result.state.identities.settlementIds).toEqual([]);
+    expect(Object.values(result.state.d2PostedTransactions ?? {})).toEqual([]);
+  });
+
+  it("refuses an unfunded overlay that drops the required native original address", () => {
+    const f = attached({ retirement: false, cash: "0", elected: standaloneParts });
+    const cash = f.kernel.cash!.input;
+    const overlay = { cashFlowInput: { ...cash, expenses: cash.expenses.map(stream => {
+      const { householdExpenseSource: _source, ...withoutSource } = stream;
+      return withoutSource;
+    }) } };
+    control.expense = () => undefined;
+    const request = { kernel: f.kernel, runContext: f.context, overlay };
+    for (const result of [runHouseholdKernel(request), runHouseholdKernel({ ...request, resultTier: "detail" })]) {
+      expect(result.periods).toHaveLength(0);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(f.state));
+    }
+  });
+
   it("recognizes 80 B and 120 D, then settles each exactly once from the one BANK", () => {
     const result = execute(attached({ retirement: false }));
     expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
@@ -202,6 +272,51 @@ describe("separately sourced NON-SSA Medicare VS2 premiums", () => {
 });
 
 describe("two members sharing BANK, replay and references", () => {
+  it("replays a later window with independent native Part A and Medigap publishers", () => {
+    const f = attached({ cash: "500", elected: standaloneParts, months: 2 });
+    const summary = runHouseholdKernel({ kernel: f.kernel, runContext: f.context });
+    expect(summary.periods.map(p => p.cash.amount.toString())).toEqual(["601.74", "601.74"]);
+    const artifact = createPortableHouseholdReplayArtifact(summary, true);
+    const selected = summary.periods[1]!.period;
+    for (const saved of [artifact, JSON.parse(JSON.stringify(artifact))]) {
+      const restored = restorePortableHouseholdReplayArtifact(saved);
+      expect(replayHouseholdForecastWindow(restored, selected).state.accounts[ids.bank]!.cash.equals(money("601.74"))).toBe(true);
+    }
+    const directory = mkdtempSync(join(tmpdir(), "pfm-stage-c-parts-")), path = join(directory, "synthetic.json");
+    try {
+      writeFileSync(path, JSON.stringify({ artifact, selected, sources: true }));
+      const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 10_000,
+        env: { ...process.env, PFM_STAGE_C_PAYLOAD: path } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout)).toEqual({ bank: "601.74", ira: "500" });
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+    control.expense = v => amendPaidExpense(v, "occurrence");
+    expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)))).toThrow();
+  });
+
+  it("compares a prior paid v1 proof and the unrelated native retirement proof during independent replay", () => {
+    const f = attached();
+    const forecast = runHouseholdKernel({ kernel: f.kernel, runContext: f.context });
+    const state = forecast.state, proof = Object.values(state.d2PostedTransactions!).find(p => p.transaction.type === "expense_settlement")!;
+    if (proof.registration.kind !== "household_domain" || proof.registration.evidence.version !== "household-domain-posting/v2")
+      throw new Error("Expected a paid v2 expense proof");
+    const { paidExpenseBinding: _digest, ...evidence } = proof.registration.evidence;
+    const registration = { ...proof.registration, evidence: { ...evidence, version: "household-domain-posting/v1" as const } };
+    const body = (r: typeof proof.registration) => canonicalSerialize({ transactionId: proof.transaction.id, writer: proof.writer, registration: r });
+    const oldKey = idempotencyKey("d2-shared:posted-proof", body(registration));
+    const newKey = idempotencyKey("d2-shared:posted-proof", `sha256:${sha256(body(proof.registration))}`);
+    expect(state.identities.externalIdempotencyKeys).toContain(newKey);
+    const archived = createAuthoritativeState({ ...state,
+      d2PostedTransactions: { ...state.d2PostedTransactions, [proof.transaction.id]: { ...proof, registration } },
+      identities: { ...state.identities, externalIdempotencyKeys: state.identities.externalIdempotencyKeys.map(k => k === newKey ? oldKey : k) },
+    });
+    expect(() => assertHouseholdReplayRegenerates(forecast, archived, [], false)).not.toThrow();
+    registerAuthoritativeIdentity(archived.identities, "externalIdempotencyKeys", idempotencyKey("test", "unrelated-late-key"));
+    expect(() => assertHouseholdReplayRegenerates(forecast, archived, [], false)).toThrow(/identities/);
+  });
+
   it.each([false, true])("combines original retirement and Medicare journals with one exact balance (%s)", rmd => {
     const f = attached({ rmd }), result = execute(f);
     expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
@@ -285,6 +400,33 @@ describe("two members sharing BANK, replay and references", () => {
     }
     expect(sizes[1]!).toBeLessThan(sizes[0]! * 13);
     expect(sizes[2]!).toBeLessThan(sizes[1]! * 2.1);
+  });
+
+  it("bounds observed proof bytes and economic source reads for two new Parts per month", () => {
+    const bytes: number[] = [];
+    for (const months of [1, 12, 24]) {
+      reset();
+      const f = fixture("10000", months);
+      let kernel = f.kernel;
+      for (let n = 0; n < months; n++) {
+        const month = new Date(Date.UTC(2026, 5 + n, 1)).toISOString().slice(0, 7);
+        const a = attachMedicareBank({ kernel, request: request(month, standaloneParts), confirmed: premiums(month, standaloneParts),
+          asOf: civilDate(f.context.asOf.slice(0, 10)), representations: [] });
+        expect(a.diagnostics).toEqual([]);
+        kernel = a.kernel;
+      }
+      const result = execute({ ...f, kernel });
+      expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(months);
+      expect(Object.values(result.state.d2PostedTransactions!)).toHaveLength(months * 2);
+      expect(result.state.accounts[ids.bank]!.cash.toJSON()).toEqual(money({
+        1: "9601.74", 12: "5220.88", 24: "441.76",
+      }[months as 1 | 12 | 24]).toJSON());
+      expect(control.expenseReads).toBeGreaterThanOrEqual(months * 2);
+      expect(control.expenseReads).toBeLessThanOrEqual(months * 32);
+      bytes.push(new TextEncoder().encode(JSON.stringify(result.state.d2PostedTransactions)).byteLength);
+    }
+    expect(bytes[1]!).toBeLessThanOrEqual(bytes[0]! * 13);
+    expect(bytes[2]!).toBeLessThanOrEqual(bytes[1]! * 2.1);
   });
 });
 const domainOther = personFixture().context.scenarioId as unknown as typeof bob;
