@@ -276,3 +276,38 @@ by GF-A01/A03/A04/A07. Full GF-06/P3 stays open on #368, #369 stays blocked;
 register, roadmap, dependency or source-authority change is implied. After
 merge, separately approved local then cloud native canaries remain prerequisites
 to GF-07. See [operator execution](execution.md#external-operator-task-start-bounded-gf-06-increment).
+
+## Darwin synthetic VM feasibility
+
+A Linux VM with an empty network inventory and read-only synthetic
+directory is a feasibility candidate for an externally controlled boundary.
+The prototype uses `VZVirtualMachineConfiguration`, `VZLinuxBootLoader`,
+`VZVirtioFileSystemDeviceConfiguration`, `VZSharedDirectory`,
+`VZFileHandleSerialPortAttachment`, and the VM stop/state APIs. Its reviewed
+inventory covers macOS 13–14 and requires native architecture, framework
+support and the host helper's virtualization entitlement.
+[Virtualization](https://developer.apple.com/documentation/virtualization) ·
+[Virtualization entitlement](https://developer.apple.com/documentation/virtualization/adding-the-virtualization-entitlement-to-your-project) ·
+[Network devices](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/networkdevices) ·
+[Socket devices](https://developer.apple.com/documentation/virtualization/vzvirtualmachineconfiguration/socketdevices) ·
+[Shared directory](https://developer.apple.com/documentation/virtualization/vzshareddirectory) ·
+[VM canStop](https://developer.apple.com/documentation/virtualization/vzvirtualmachine/canstop)
+
+Operating-system support, signing, compatible artifacts and actual behavior
+on the operator's machine are pending independent qualification. An
+unsupported configuration refuses on this surface. Qualification that needs
+provisioning or a separate OS runtime requires a PM decision. The measurement
+is advisory and leaves the production runtime decision open. A dynamic
+device/share API alone cannot prove safe release.
+
+Real local admission still requires evidence of authenticated Codex hook
+receipt provenance and a protected writable receipt channel, exact guest
+versus host workspace/runtime binding, credential separation, a trusted
+same-session pause and release before any generation or repository write,
+a hard provider ceiling, revocation, stop and late settlement, and
+authenticated Remote inspection. #390's offline staged controls continue
+to require their existing independent observations. The probe has no
+release or native execution path. Separate approval and evidence are
+required for a synthetic host probe and for any real native or paid turn.
+Qualify local first, then cloud, before #369. See the [operator qualification
+procedure](execution.md#separate-darwin-synthetic-host-qualification).

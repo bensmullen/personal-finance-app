@@ -353,3 +353,66 @@ allows safe publication through `hookSpecificOutput.decision.behavior`.
 `stopReason` on scope violation. `Stop` returns `continue: true` on an
 accepted stop. The fixture also verifies the resulting closed receipt and the
 exact published checkpoint.
+
+## Darwin host isolation evidence
+
+`PFM_HOST_ISOLATION_REQUEST_V1` is an 8 KiB closed canonical JSON record.
+Its fields are `schema`, `id` (a fresh 32-lowercase-hex nonce), `host`
+(host identity SHA-256), `arch` (`arm64` or `x86_64`), `purpose`
+(`check` or `run`), `issued_at` and `expires_at` (UTC with three
+fractional digits), integers `boot_ms` and `cleanup_ms`, and raw SHA-256
+pins `kernel`, `initramfs`, `probe`, `helper` and `control`. The control
+pin covers the reviewed entitlements bytes and the helper pin covers the
+actual signed binary. The separately supplied request SHA-256 covers all
+fields. Each boot artifact is capped at 256 MiB. Host staging uses fixed
+paths, private ownership and exclusive creation. The pinned archive's
+`/init` bytes must match the separately pinned probe.
+
+The accepted configuration has two vCPUs, 2 GiB, a single `pfm-canary`
+read-only directory share and a single serial output pipe. The helper
+inspects actual Virtualization framework objects and calls `validate()`
+before boot. The Linux guest attempts truncation, rename and unlink directly
+and in a forked descendant, requiring `EROFS` on each operation. It verifies
+a write/read/delete in bounded tmpfs, inventories interfaces and routes,
+and requires `ENETUNREACH` from an IPv4 UDP send to the RFC 5737 address
+`198.51.100.1` on port 9. The exact ASCII serial frame binds the run ID
+and fixed witnesses. The guest supplies diagnostic bytes only. The host
+separately checks the sentinel bytes and directory/file identities before
+and after the run.
+
+The guest must reach terminal state and finish the frame within the bounded
+probe window. At the boot deadline or capture failure the helper attempts
+one framework force stop when the machine can stop. A confirmed force stop
+cannot salvage a positive observation. Success requires guest stop
+notification, observed `.stopped` state, and capture EOF. Exit or timeout
+without confirmed terminal state leaves the prewritten uncertainty report.
+The independent watchdog bounds the helper wait. Operator reconciliation
+owns any remaining VM state. A stop request alone conveys no terminal proof.
+
+`PFM_HOST_ISOLATION_REPORT_V1` has a separate 16 KiB bound, as does
+`serial.capture`. Its closed fields are `schema`, `id`, `request`
+(`{id,digest}`), `host`, `mode`, `status`, `reason`, `started_at`,
+`observed_at`, `elapsed_ms`, `configuration`, `terminal`, `capture`,
+`canary_before` and `canary_after`. Capture and canary fields carry only
+digests or null. The provisional uncertainty report has a null capture
+digest, so independently retained bytes can be inspected even if the helper
+fails before sealing the file.
+
+`reviewHostIsolation` parses bounded canonical request/report bytes and
+bounded capture bytes. The trusted caller supplies independent request and
+report references, the expected host, the current review time, replay state
+and a verifier for `independent_host_isolation_observation`. That verifier
+must resolve an authenticated external observation of the exact host, run,
+artifact pins, terminal and evidence binding, and confirm freshness,
+independence and current unused nonce state. A matching SHA-256, fixture
+callback or guest frame alone cannot authenticate the report. Reserve the
+single-use run independently and record its review in trusted state outside
+this read-only adapter. Keep signer credentials outside worker reach.
+
+Dispositions are `unsupported`, `refused`, `cleanup_uncertain`,
+`synthetic_observed` for an authenticated fixture, and `actual_advisory`
+for an authenticated host measurement using the synthetic workload.
+All return only the disposition, report reference and `authority: none`.
+The reader has no native effect port or state/publication writer. The
+existing independently authenticated `PFM_EXTERNAL_ADMISSION_BARRIER_V1`
+and `RUNNER_CAPABILITIES_V1` controls continue to govern their own inputs.
