@@ -1,12 +1,12 @@
-import { civilDate, instant } from "../../../../src/time/index.js";
+import { civilDate, instant, type CivilDate } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import type { MedicareCoordinationRequest, SsaDeductionTerms } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
   type OriginalDetermination, type OriginalLifeEvent, type OriginalQuery } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
-import type { MedicareElection, PremiumSource } from "../../../../src/simulation/d2/health/premiums/index.js";
+import type { EffectivePeriod, MedicareElection, PremiumSource } from "../../../../src/simulation/d2/health/premiums/index.js";
 import { registerMedicareBankIrmaaOriginals, type MedicareBankIrmaaPin } from "../../../../src/simulation/d2/integration/medicareBank/originalSources.js";
-import { medicareRouteOriginalDigest, medicareRouteOriginalVersion as version, registerMedicareRouteOriginalProvider,
+import { medicareRouteHistoryDigest, medicareRouteOriginalDigest, medicareRouteOriginalVersion as version, registerMedicareRouteOriginalProvider,
   type MedicareRouteOriginalDocument, type MedicareRouteOriginalInventory, type MedicareRouteOriginalProvider,
   type MedicareRouteOriginalPublication, type MedicareRouteOriginalReference, type MedicareRouteQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { coordinateSocialSecurity } from "../../../../src/simulation/d2/retirement/benefits/coordination/index.js";
@@ -37,6 +37,8 @@ interface MemberOptions {
   readonly award?: boolean;
   readonly grant?: boolean;
   readonly bankPayer?: number;
+  readonly ssaEvidenceVersion?: string;
+  readonly magi?: string;
 }
 let sequence = 0;
 export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean } = {}) {
@@ -61,9 +63,8 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const inventory: MedicareRouteOriginalInventory = { version, publisherId: id, query, completeness: "complete",
       checkedAt: query.asOf, completeThrough: query.dataCutoff,
       activeRevisionId: last?.status === "active" ? last.revisionId : null, originals };
-    const answer = controls.route ? controls.route(inventory, count) : inventory;
-    meter.route.bytes += answer ? size(answer) : 0;
-    return answer;
+    meter.route.bytes += size(inventory);
+    return controls.route ? controls.route(inventory, count) : inventory;
   } };
   const a1: SsaOriginalProvider = { publisherId: a1Id, readOriginals: query => {
     const count = ++meter.a1.reads;
@@ -95,20 +96,31 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
   if (options.registerLegal !== false) registerMedicareBankIrmaaOriginals(legalId, legal);
   registerMedicareRouteOriginalProvider(route, options.registerSsa === false ? [] : [a1]);
 
+  function authorSsaOriginal(period: EffectivePeriod, member: string, gross: string,
+    availableOn?: CivilDate, evidenceVersion?: string) {
+    const benefit = publication(member);
+    const entitlement = benefit.recipient.quotes[0]!;
+    const { calendarSource } = entitlement.award;
+    const ssa: SsaOriginalPublication = { ...benefit, publisherId: a1Id, sourceId: `${member}:ssa:${period.start}`,
+      originalId: `${member}:original:${period.start}`, householdId: household, eventPeriod: period,
+      ...(availableOn === undefined ? {} : { publishedAt: availableOn, asOf: availableOn, knownAt: availableOn }),
+      recipient: { ...benefit.recipient, quotes: [{ ...entitlement, award: { ...entitlement.award,
+        householdId: household, calendarSource: { ...calendarSource, version: evidenceVersion ?? calendarSource.version },
+        quote: { ...entitlement.award.quote!, grossAmount: money(gross) } } }] } };
+    a1Book.set(member, [...(a1Book.get(member) ?? []).filter(o => o.sourceId !== ssa.sourceId), ssa]);
+    return ssa;
+  }
+
   function authorMember(month: string, n: number, settings: MemberOptions) {
     const { elected = ["part_b", "part_d"], ssaParts = ["part_b"], gross = "1500", award = true, grant = false,
-      surcharge = { b: "20", d: "30" }, base = { part_b: "60", part_d: "90" }, bankPayer = n } = settings;
+      surcharge = { b: "20", d: "30" }, base = { part_b: "60", part_d: "90" },
+      bankPayer = n, ssaEvidenceVersion, magi } = settings;
     const facts = request(month, elected, n, surcharge, base);
     const { period } = facts.premiums, year = Number(month.slice(0, 4));
-    const member = person(n), benefit = publication(member);
-    const entitlement = benefit.recipient.quotes[0]!;
-    const ssa: SsaOriginalPublication = { ...benefit, publisherId: a1Id, sourceId: `${member}:ssa:${period.start}`,
-      householdId: household, eventPeriod: period,
-      recipient: { ...benefit.recipient, quotes: [{ ...entitlement, award: { ...entitlement.award,
-        householdId: household, quote: { ...entitlement.award.quote!, grossAmount: money(gross) } } }] } };
-    const ssaPins = award ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
-    if (award) a1Book.set(member, [...(a1Book.get(member) ?? []).filter(o => o.sourceId !== ssa.sourceId), ssa]);
-    const payment = award ? coordinateSocialSecurity({ householdId: household, horizon: period,
+    const member = person(n);
+    const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion) : undefined;
+    const ssaPins = ssa ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
+    const payment = ssa ? coordinateSocialSecurity({ householdId: household, horizon: period,
       knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }).proposals[0] : undefined;
     if (award && !payment) throw new Error("Independent A1 fixture failed");
     const awards = payment ? [payment.quotedAward] : [];
@@ -130,14 +142,16 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       accountId: bank(bankPayer), ownerIds: [person(bankPayer)] }] : [];
 
     const { irmaa: law } = facts;
-    const { taxReturnRef, ...income } = law.histories[0]!;
+    const { taxReturnRef, ...reportedIncome } = law.histories[0]!;
+    const income = magi === undefined ? reportedIncome : { ...reportedIncome, magi: money(magi) };
+    const taxReturn = { ...income, taxReturnRef };
     const rule = law.rules[0]!;
     const override = { ...income, ...period, applicableRuleSnapshotId: rule.source.ruleSnapshotId,
       premiumTaxYear: year, authority: "SSA" as const, qualification: "verified_legal_determination" as const,
       lifeEventRef: `life:${member}`, determinationId: `grant:${member}`, incomeReference: `revised:${member}`,
       source: source("irmaa_override", year) };
     const hasLegal = law.enrollments.length > 0;
-    const irmaa = { ...law, rules: hasLegal ? law.rules : [], histories: hasLegal && !grant ? law.histories : [],
+    const irmaa = { ...law, rules: hasLegal ? law.rules : [], histories: hasLegal && !grant ? [taxReturn] : [],
       overrides: hasLegal && grant ? [override] : [] };
     const irmaaPins: MedicareBankIrmaaPin[] = law.enrollments.map(enrollment => {
       const { coverageId, part } = enrollment;
@@ -148,7 +162,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
         rules: [original("CMS", rule.source, "cms:synthetic-table", { rule, permittedLifeEvents: ["retirement"] })],
         enrollments: [original("CMS", enrollment.source, `cms:${coverageId}`, { enrollment, birthDate,
           eligibility: period, eligible: true })],
-        returns: grant ? [] : [original("IRS", income.source, `irs:${taxReturnRef}`, { income: { ...income, taxReturnRef },
+        returns: grant ? [] : [original("IRS", income.source, `irs:${taxReturnRef}`, { income: taxReturn,
           filedAt: published, status: "filed" })],
         determinations: grant ? [original<OriginalDetermination>("SSA", override.source, override.determinationId,
           { override: { ...override, qualification: "unqualified" }, granted: true,
@@ -167,6 +181,8 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
 
   const address = (query: MedicareRouteQuery, doc: MedicareRouteOriginalPublication): MedicareRouteOriginalReference => ({
     version, publisherId: id, sourceId: doc.sourceId, revisionId: doc.revisionId, digest: medicareRouteOriginalDigest(doc), query,
+    historyDigest: medicareRouteHistoryDigest(id, query,
+      (routeBook.get(query.period.start) ?? []).filter(o => o.knownAt <= query.dataCutoff)),
   });
   function author(month = "2026-06", options: readonly MemberOptions[] = [{}]) {
     const members = options.map((config, n) => authorMember(month, n, config));
@@ -196,7 +212,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       },
       history: (originals: MedicareRouteOriginalPublication[]) => routeBook.set(query.period.start, originals) };
   }
-  return { author, controls, meter, route, a1, legalBook, legalKey, address, resetMeter: () => {
+  return { author, authorSsaOriginal, controls, meter, route, a1, legalBook, legalKey, address, resetMeter: () => {
     for (const value of Object.values(meter)) Object.assign(value, counter());
   } };
 }
