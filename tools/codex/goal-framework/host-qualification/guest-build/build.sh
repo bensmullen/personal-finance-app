@@ -21,6 +21,10 @@ evidence=
 trap 'rm -rf -- "$work"; if [[ -n $evidence ]]; then rm -rf -- "$evidence"; fi' EXIT
 witness_args=()
 if [[ $mode == config-only ]]; then
+  # Bash defers this trap while the foreground pipeline runs. Keep the
+  # monitored recipe alive while its host supervisor cleans up, so the outer
+  # timeout can still escalate against the entire group if cleanup stalls.
+  trap 'exit 124' TERM
   [[ ! -e $destination.stage && ! -L $destination.stage ]]
   evidence=$(mktemp -d "${destination}.partial.XXXXXXXXXX")
   mkdir "$work/witness"
@@ -31,7 +35,11 @@ export HOME="$work/home" TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1
 export GF06_BUILDROOT="$work/buildroot-2025.02.20"
 export GF06_FETCHED="$work/fetched" GF06_ADMITTED="$work/admitted"
 
-for tool in cc curl flock gpg readelf timeout xz xzcat; do
+host_tools=(cc curl flock gpg readelf timeout xz xzcat)
+if [[ $mode == config-only ]]; then
+  host_tools+=(bzip2 make patch python3 tar)
+fi
+for tool in "${host_tools[@]}"; do
   command -v "$tool" >/dev/null || { printf 'Missing host prerequisite %s\n' "$tool" >&2; exit 1; }
 done
 
@@ -118,8 +126,10 @@ bounded "check package download plan" python3 "$recipe/source.py" plan "$GF06_BU
 # Use the host producer in the authenticated, Buildroot-patched BusyBox tree.
 busybox="$out/build/busybox-1.37.0"
 if [[ $mode == config-only ]]; then
+  busybox_vars=(BUSYBOX_DIR BUSYBOX_FINAL_DOWNLOAD_DEPENDENCIES BUSYBOX_FINAL_EXTRACT_DEPENDENCIES
+                BUSYBOX_FINAL_PATCH_DEPENDENCIES BUSYBOX_KCONFIG_DEPENDENCIES)
   bounded "resolve BusyBox Kconfig target" record_busybox_vars "$work/busybox-vars" \
-    "${build[@]}" -s 'VARS=BUSYBOX_DIR BUSYBOX_KCONFIG_DEPENDENCIES' printvars
+    "${build[@]}" -s "VARS=${busybox_vars[*]}" printvars
   bounded "verify BusyBox Kconfig target" python3 "$recipe/config-evidence.py" target "$work"
   bounded "admit pinned BusyBox archive" "${build[@]}" busybox-source
   bounded "verify BusyBox admission" python3 "$recipe/config-evidence.py" admission "$work"

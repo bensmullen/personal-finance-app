@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -20,6 +21,33 @@ BUSYBOX = "busybox-1.37.0.tar.bz2"
 PATCHES = {"0002-second.patch": b"second in filename, first applied\n",
            "0001-first.patch": b"first in filename, second applied\n"}
 IDENTITY = ["a" * 40, "b" * 40, "123456", "1", "ubuntu24", "20261203.1"]
+TARGET_STAGE = "verify BusyBox Kconfig target"
+REFUSALS = {
+    **dict.fromkeys(("wrong-dir", "dependencies", "download-dependencies", "extract-dependencies",
+                     "patch-dependencies", "missing-dependency-record", "duplicate-dependency-record",
+                     "malformed-dependency-record", "unexpected-dependency-record", "infrastructure"),
+                    TARGET_STAGE),
+    "source-bytes": "verify BusyBox admission",
+    "no-admission": "verify BusyBox admission",
+    "patch-bytes": "verify applied BusyBox patches",
+    "stale-stamp": "check fresh BusyBox Kconfig stamps",
+    "missing-stamp": "check BusyBox Kconfig stamps and build effects",
+    "build-stamp": "check BusyBox Kconfig stamps and build effects",
+    "target-output": "check BusyBox Kconfig stamps and build effects",
+    "extra-applet": "resolve BusyBox host configuration",
+    "transition": "witness post-fixup BusyBox configuration",
+    "failed-fixup": "apply BusyBox Kconfig fixups",
+    "prompt-fixup": "apply BusyBox Kconfig fixups",
+    **dict.fromkeys(("substituted-evidence", "extra-evidence", "missing-evidence",
+                     "symlink-evidence", "wrong-count"), "validate and publish configuration evidence"),
+}
+HOST_TIMEOUTS = {
+    "host-timeout": (124, "host tool timed out"),
+    "host-outer-timeout": (124, None),
+    "host-startup-cancel": (124, "host tool cancelled"),
+    "host-kill-escalation": (137, None),
+}
+FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "all", "audit.py final"}
 
 
 def sha(data):
@@ -51,8 +79,10 @@ def make_stage(operation):
     work = root.parent
     out = work / "output"
     tree = out / "build/busybox-1.37.0"
-    src = source_module(Path(os.environ["GF06_RECIPE"]))
     if operation == "busybox-patch" and (tree / ".stamp_patched").exists():
+        return
+    archive = work / "dl/busybox" / BUSYBOX
+    if operation == "busybox-source" and archive.is_file():
         return
     trace(operation)
     if operation == "defconfig":
@@ -62,7 +92,7 @@ def make_stage(operation):
     elif operation == "show-info":
         print((fixture_root() / "packages.json").read_text())
     elif operation in ("source", "busybox-source"):
-        archive = work / "dl/busybox" / BUSYBOX
+        src = source_module(Path(os.environ["GF06_RECIPE"]))
         archive.parent.mkdir()
         archive.write_bytes(SOURCE_BYTES)
         (work / "fetched" / sha(SOURCE_BYTES)).write_text(src.SOURCE_URLS[BUSYBOX])
@@ -86,6 +116,8 @@ def make_stage(operation):
         for name in ("allno", "resolved"):
             shutil.copyfile(FIXTURES / f"busybox-{name}.config", tree / f"{name}.fixture")
         (tree / "mode").write_text(mode())
+        if mode() in HOST_TIMEOUTS:
+            (tree / "fixture-status").write_text(str(fixture_root() / "host-pids"))
         if mode() == "stale-stamp":
             (tree / ".stamp_dotconfig").touch()
     elif operation == "dotconfig":
@@ -130,6 +162,9 @@ def make_stage(operation):
 
 def python_fixture(args):
     script = Path(args[0])
+    if script.name == "busybox-config.py" and mode() in HOST_TIMEOUTS:
+        host_fixture(script, args[1:])
+        return
     if script.name not in ("source.py", "config-evidence.py", "audit.py"):
         os.execv("/usr/bin/python3", ["python3", *args])
     action = args[1]
@@ -168,6 +203,36 @@ def python_fixture(args):
     witness.BUILDROOT_BLOBS = json.loads((fixture / "blobs.json").read_text())
     trace(f"config-evidence.py {action}")
     witness.main(action, *args[2:])
+
+
+def host_fixture(script, args):
+    sys.path.insert(0, str(script.parent))
+    spec = importlib.util.spec_from_file_location("busybox_config", script)
+    config = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(config)
+    if mode() == "host-timeout":
+        config.PROCESS_TIMEOUT = 1.5
+    elif mode() in {"host-startup-cancel", "host-kill-escalation"}:
+        original = subprocess.Popen
+
+        def launch(command, **kwargs):
+            process = original(command, **kwargs)
+            if Path(command[0]).name == "applet_tables":
+                deadline = time.monotonic() + 1
+                status = fixture_root() / "host-pids"
+                while not status.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                assert status.is_file(), "synthetic producer failed to start"
+                if mode() == "host-startup-cancel":
+                    os.kill(os.getpid(), signal.SIGTERM)
+                else:
+                    # Stall the caller during startup, even through TERM.
+                    # The outer group KILL must reach the producer and child.
+                    time.sleep(30)
+            return process
+
+        config.subprocess.Popen = launch
+    config.main(args)
 
 
 def prepare(root, recipe):
@@ -213,6 +278,22 @@ def prepare(root, recipe):
 
 
 class OrchestrationTests(unittest.TestCase):
+    def test_selected_scenario(self):
+        if SCENARIO in ("config-only-good", "config-only-explicit-empty"):
+            self.check_config_only_product(SCENARIO)
+        elif SCENARIO in ("full-good", "final-audit"):
+            self.check_full_mode(SCENARIO)
+        elif SCENARIO in REFUSALS:
+            self.check_refusal(SCENARIO, REFUSALS[SCENARIO])
+        elif SCENARIO == "timeout" or SCENARIO in HOST_TIMEOUTS:
+            self.check_timeout(SCENARIO)
+        elif SCENARIO == "invalid-mode":
+            self.check_invalid(requested_mode="--other")
+        elif SCENARIO == "extra-argument":
+            self.check_invalid(extra=("--other",))
+        else:
+            self.fail(f"unknown orchestration scenario {SCENARIO!r}")
+
     def run_recipe(self, case="good", config_only=True, *, extra=(), requested_mode=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
@@ -229,10 +310,32 @@ class OrchestrationTests(unittest.TestCase):
             files = {path.name: path.read_bytes() for path in destination.iterdir()} if destination.exists() else {}
             progress = destination.with_suffix(".stage")
             stage = progress.read_text().strip() if progress.exists() else None
+            if case in HOST_TIMEOUTS:
+                self.check_host_processes_stopped(root, case)
             return run, files, calls, stage
 
-    def test_config_only_product(self):
-        run, files, calls, _ = self.run_recipe()
+    def check_host_processes_stopped(self, root, case):
+        recorded = (root / "host-pids").read_text().splitlines()
+        self.assertEqual(len(recorded), 2)
+        for record in recorded:
+            pid, start = record.split()
+            deadline = time.monotonic() + 0.3
+            while True:
+                try:
+                    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+                except FileNotFoundError:
+                    break
+                if fields[19] != start:
+                    break
+                # After a group KILL, an orphan may await the system reaper.
+                if case == "host-kill-escalation" and fields[0] == "Z":
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail(f"host process {pid} still present in state {fields[0]}")
+                time.sleep(0.01)
+
+    def check_config_only_product(self, case):
+        run, files, calls, _ = self.run_recipe(case)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(calls, [
             "source.py release", "source.py metadata", "source.py install", "defconfig", "audit.py configure",
@@ -251,7 +354,11 @@ class OrchestrationTests(unittest.TestCase):
             {"path": f"package/busybox/{name}", "sha256": sha(data), "bytes": len(data)}
             for name, data in PATCHES.items()
         ])
-        self.assertEqual(witness["target"]["dependencies"], [])
+        self.assertEqual(witness["target"]["dependencies"], {
+            **{f"BUSYBOX_FINAL_{edge}_DEPENDENCIES": {"expansion": "", "printed": True}
+               for edge in ("DOWNLOAD", "EXTRACT", "PATCH")},
+            "BUSYBOX_KCONFIG_DEPENDENCIES": {"expansion": "", "printed": case == "config-only-explicit-empty"},
+        })
         self.assertEqual(witness["stamps"], {".stamp_dotconfig": 0, ".stamp_kconfig_fixup_done": 0})
         self.assertTrue(witness["guestBuildEffectsAbsent"])
         stages = {item["stage"]: item for item in witness["stages"]}
@@ -271,73 +378,55 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(witness["applets"][stage], ["ash", "mount", "poweroff", "sh"])
             self.assertEqual(files[f"{stage}-NUM_APPLETS.h"], b"#define NUM_APPLETS 4\n")
 
-    def test_full_mode_and_candidate_gate(self):
-        for case in ("good", "final-audit"):
-            with self.subTest(case=case):
-                run, files, calls, stage = self.run_recipe(case, config_only=False)
-                self.assertEqual(calls, [
-                    "source.py release", "source.py metadata", "source.py install", "defconfig",
-                    "audit.py configure", "dependencies", "show-info", "source.py plan", "source", "busybox-patch",
-                    "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "all", "audit.py final",
-                ])
-                self.assertIsNone(stage)
-                if case == "good":
-                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-                    self.assertEqual(files, {"manifest.json": b'{"synthetic":true}'})
-                else:
-                    self.assertNotEqual(run.returncode, 0)
-                    self.assertIn("fixture final candidate audit refused", run.stdout)
-                    self.assertFalse(files)
+    def check_full_mode(self, case):
+        run, files, calls, stage = self.run_recipe(case, config_only=False)
+        self.assertEqual(calls, [
+            "source.py release", "source.py metadata", "source.py install", "defconfig",
+            "audit.py configure", "dependencies", "show-info", "source.py plan", "source", "busybox-patch",
+            "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "all", "audit.py final",
+        ])
+        self.assertIsNone(stage)
+        if case == "full-good":
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(files, {"manifest.json": b'{"synthetic":true}'})
+        else:
+            self.assertNotIn(run.returncode, (0, 124, 137))
+            self.assertIn("fixture final candidate audit refused", run.stdout)
+            self.assertFalse(files)
 
-    def test_target_and_source_refusals(self):
-        self.check_refusals({
-            "wrong-dir": "verify BusyBox Kconfig target",
-            "dependencies": "verify BusyBox Kconfig target",
-            "infrastructure": "verify BusyBox Kconfig target",
-            "source-bytes": "verify BusyBox admission",
-            "no-admission": "verify BusyBox admission",
-            "patch-bytes": "verify applied BusyBox patches",
-        })
-
-    def test_fixup_refusals(self):
-        self.check_refusals({
-            "stale-stamp": "check fresh BusyBox Kconfig stamps",
-            "missing-stamp": "check BusyBox Kconfig stamps and build effects",
-            "build-stamp": "check BusyBox Kconfig stamps and build effects",
-            "target-output": "check BusyBox Kconfig stamps and build effects",
-            "extra-applet": "resolve BusyBox host configuration",
-            "transition": "witness post-fixup BusyBox configuration",
-            "failed-fixup": "apply BusyBox Kconfig fixups",
-            "prompt-fixup": "apply BusyBox Kconfig fixups",
-        })
-
-    def test_evidence_refusals(self):
-        self.check_refusals(dict.fromkeys(
-            ("substituted-evidence", "extra-evidence", "missing-evidence", "symlink-evidence", "wrong-count"),
-            "validate and publish configuration evidence",
-        ))
-
-    def test_timeout_and_invalid_modes(self):
-        run, files, calls, stage = self.run_recipe("timeout")
-        self.assertEqual(run.returncode, 124, run.stdout + run.stderr)
-        self.assertIn("fixup", calls)
-        self.assertEqual(stage, "apply BusyBox Kconfig fixups")
+    def check_timeout(self, case):
+        run, files, calls, stage = self.run_recipe(case)
         self.assertFalse(files)
-        for kwargs in ({"requested_mode": "--other"}, {"extra": ("--other",)}):
-            run, files, calls, stage = self.run_recipe(**kwargs)
-            self.assertNotEqual(run.returncode, 0)
-            self.assertFalse(files or calls or stage)
+        self.assertFalse(FORBIDDEN.intersection(calls))
+        if case == "timeout":
+            self.assertEqual(run.returncode, 124, run.stdout + run.stderr)
+            self.assertIn("fixup", calls)
+            self.assertEqual(stage, "apply BusyBox Kconfig fixups")
+        else:
+            status, diagnostic = HOST_TIMEOUTS[case]
+            # The checked-in workflow reads the status from Bash.
+            shell_status = 128 - run.returncode if run.returncode < 0 else run.returncode
+            self.assertEqual(shell_status, status, run.stdout + run.stderr)
+            self.assertEqual(stage, "resolve BusyBox host configuration")
+            self.assertNotIn("fixup", calls)
+            self.assertNotIn("config-evidence.py publish", calls)
+            if diagnostic:
+                self.assertIn(diagnostic, run.stdout)
 
-    def check_refusals(self, cases):
-        for case, expected_stage in cases.items():
-            with self.subTest(case=case):
-                run, files, calls, stage = self.run_recipe(case)
-                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertNotEqual(run.returncode, 124, run.stdout + run.stderr)
-                self.assertEqual(stage, expected_stage, run.stdout + run.stderr)
-                self.assertFalse(files)
-                self.assertFalse({"source", "guest-dependencies", "busybox-configure", "all", "audit.py final"}
-                                 .intersection(calls))
+    def check_invalid(self, **kwargs):
+        run, files, calls, stage = self.run_recipe(**kwargs)
+        self.assertNotIn(run.returncode, (0, 124, 137))
+        self.assertFalse(files or calls or stage)
+
+    def check_refusal(self, case, expected_stage):
+        run, files, calls, stage = self.run_recipe(case)
+        self.assertNotIn(run.returncode, (0, 124, 137), run.stdout + run.stderr)
+        self.assertEqual(stage, expected_stage, run.stdout + run.stderr)
+        self.assertFalse(files)
+        forbidden = FORBIDDEN
+        if expected_stage == TARGET_STAGE:
+            forbidden = forbidden | {"busybox-source", "busybox-patch", "dotconfig", "fixup"}
+        self.assertFalse(forbidden.intersection(calls))
 
 
 if __name__ == "__main__":
@@ -352,5 +441,8 @@ if __name__ == "__main__":
     elif sys.argv[1] == "stage":
         make_stage(sys.argv[2])
     else:
-        RECIPE = Path(sys.argv.pop(1)).resolve()
-        unittest.main()
+        if len(sys.argv) != 3:
+            sys.exit("expected a recipe directory and one orchestration scenario")
+        RECIPE = Path(sys.argv[1]).resolve(strict=True)
+        SCENARIO = sys.argv[2]
+        unittest.main(argv=[sys.argv[0], "OrchestrationTests.test_selected_scenario"])

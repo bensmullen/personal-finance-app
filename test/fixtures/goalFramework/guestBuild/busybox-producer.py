@@ -3,7 +3,10 @@
 import os
 from pathlib import Path
 import shutil
+import signal
+import subprocess
 import sys
+import time
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -63,6 +66,21 @@ elif tool == "cc":
     Path(args[3]).chmod(0o700)
 else:
     assert tool == "applet_tables" and len(args) == 2
+    if mode in {"host-timeout", "host-outer-timeout", "host-startup-cancel", "host-kill-escalation"}:
+        # Both processes require cleanup even after the outer group gets TERM.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                                 stdin=subprocess.DEVNULL)
+        identities = {}
+        for pid in (os.getpid(), child.pid):
+            fields = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()
+            identities[pid] = fields[19]
+        status = Path(Path("fixture-status").read_text())
+        pending = status.with_suffix(".pending")
+        pending.write_text("".join(f"{pid} {start}\n" for pid, start in identities.items()))
+        pending.rename(status)
+        time.sleep(30)
+        sys.exit("fixture host process was not stopped")
     table, count = map(Path, args)
     assert not table.exists() and not count.exists()
     mount = r"httpd\0mount" if mode == "extra-applet" else "mount"

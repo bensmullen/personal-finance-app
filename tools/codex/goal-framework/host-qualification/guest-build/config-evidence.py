@@ -14,6 +14,8 @@ from source import SOURCE_URLS, digest, require, source_hashes
 
 BUSYBOX_ARCHIVE = "busybox-1.37.0.tar.bz2"
 BUSYBOX_DIR = "output/build/busybox-1.37.0"
+FINAL_DEPENDENCIES = tuple(f"BUSYBOX_FINAL_{phase}_DEPENDENCIES" for phase in ("DOWNLOAD", "EXTRACT", "PATCH"))
+KCONFIG_DEPENDENCIES = "BUSYBOX_KCONFIG_DEPENDENCIES"
 STAMPS = (".stamp_dotconfig", ".stamp_kconfig_fixup_done")
 BUILDROOT_BLOBS = {
     "package/pkg-generic.mk": "e6116df39724d4910ac9e44a4982dd2e125fe590",
@@ -86,15 +88,23 @@ def target(work):
         require(name not in BUILDROOT_BLOBS or blob == BUILDROOT_BLOBS[name],
                 f"unreviewed Buildroot infrastructure {name}")
         infrastructure[name] = {"gitBlob": blob, "sha256": sha256(data)}
-    # The pinned printvars enumerates only defined variables. An omitted
-    # optional dependency variable has the same empty expansion in the rule.
-    busybox = str(work / BUSYBOX_DIR)
-    values = read(work / "busybox-vars", 4096).decode("ascii").splitlines()
-    require(values in ([f"BUSYBOX_DIR={busybox}"],
-                       [f"BUSYBOX_DIR={busybox}", "BUSYBOX_KCONFIG_DEPENDENCIES="]),
-            "unexpected BusyBox directory or nonempty Kconfig dependencies")
-    return {"directory": BUSYBOX_DIR, "dependencies": [],
-            "dependencyVariablePrinted": len(values) == 2, "infrastructure": infrastructure}
+    expected = {"BUSYBOX_DIR": str(work / BUSYBOX_DIR),
+                **dict.fromkeys((*FINAL_DEPENDENCIES, KCONFIG_DEPENDENCIES), "")}
+    records = read(work / "busybox-vars", 4096).decode("ascii").split("\n")
+    require(records.pop() == "", "unterminated BusyBox printvars record")
+    values = {}
+    for record in records:
+        name, separator, value = record.partition("=")
+        require(separator and name in expected and name not in values and value == expected[name],
+                "unexpected BusyBox directory or invalid or nonempty dependency record")
+        values[name] = value
+    # The pinned printvars omits undefined variables. The package rules
+    # define the final source/patch dependencies; Kconfig's input is optional.
+    require(all(name in values for name in ("BUSYBOX_DIR", *FINAL_DEPENDENCIES)),
+            "missing required BusyBox printvars record")
+    dependencies = {name: {"expansion": "", "printed": name in values}
+                    for name in (*FINAL_DEPENDENCIES, KCONFIG_DEPENDENCIES)}
+    return {"directory": BUSYBOX_DIR, "dependencies": dependencies, "infrastructure": infrastructure}
 
 
 def admission(work):
@@ -221,9 +231,13 @@ def stages(work, staging):
             for argument in argv
         ], "exit": 0})
     require(tuple(entry["stage"] for entry in entries) == PHASES, "incomplete configuration stage sequence")
-    expected = ["make", "O=$WORK/output", "BR2_DL_DIR=$WORK/dl", "BR2_WGET=$WORK/wget",
-                f"$WORK/{BUSYBOX_DIR}/{STAMPS[1]}"]
-    require(entries[PHASES.index("apply BusyBox Kconfig fixups")]["argv"] == expected,
+    guarded_make = ["make", "O=$WORK/output", "BR2_DL_DIR=$WORK/dl", "BR2_WGET=$WORK/wget"]
+    variables = " ".join(("BUSYBOX_DIR", *FINAL_DEPENDENCIES, KCONFIG_DEPENDENCIES))
+    require(entries[PHASES.index("resolve BusyBox Kconfig target")]["argv"]
+            == ["record_busybox_vars", "$WORK/busybox-vars", *guarded_make, "-s", f"VARS={variables}", "printvars"],
+            "unexpected BusyBox dependency query")
+    require(entries[PHASES.index("apply BusyBox Kconfig fixups")]["argv"]
+            == [*guarded_make, f"$WORK/{BUSYBOX_DIR}/{STAMPS[1]}"],
             "unexpected Kconfig stamp invocation")
     entries.append({"stage": "validate and publish configuration evidence", "argv": [
         "python3", "$RECIPE/config-evidence.py", "publish", "$WORK", "$STAGING", "$DESTINATION",

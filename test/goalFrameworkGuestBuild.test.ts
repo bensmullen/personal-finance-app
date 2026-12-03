@@ -39,11 +39,13 @@ const configFiles = [
 function configDispatchGuards(yaml: string): boolean {
   const lines = yaml.split("\n").map((line) => line.trim());
   const sections = yaml.split(`      - ${upload}\n`);
-  const success = sections[1]?.split("\n").map((line) => line.trim()) ?? [];
-  const failure = sections[2]?.split("\n").map((line) => line.trim()) ?? [];
+  const [, successSection, failureSection] = sections;
+  if (sections.length !== 3 || successSection === undefined || failureSection === undefined) return false;
+  const pathBlock = successSection.match(/^ {10}path: \|\n([\s\S]*?)(?=^ {10}\S)/m)?.[1];
+  if (pathBlock === undefined || pathBlock.trim() === "") return false;
+  const success = successSection.split("\n").map((line) => line.trim());
+  const failure = failureSection.split("\n").map((line) => line.trim());
   const pathPrefix = "${{ runner.temp }}/gf06-config-only/";
-  const successPaths = sections[1]?.match(/^ {10}path: \|\n((?: {12}\S[^\n]*\n)+)/m)?.[1]
-    .trim().split("\n").map((line) => line.trim());
   return dispatchGuards(yaml, "config_only")
     && yaml.includes("concurrency:\n  group: gf06-synthetic-guest\n  cancel-in-progress: false\n")
     && yaml.match(/uses: [^\n]+/g)?.join("\n") === [checkout, upload, upload].join("\n")
@@ -68,7 +70,7 @@ function configDispatchGuards(yaml: string): boolean {
     && success.includes("name: gf06-config-only-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}")
     && success.includes("if-no-files-found: error") && success.includes("retention-days: 3")
     && success.filter((line) => line.startsWith("path:")).length === 1
-    && successPaths?.join("\n") === configFiles.map((file) => pathPrefix + file).join("\n")
+    && pathBlock === configFiles.map((file) => `            ${pathPrefix}${file}\n`).join("")
     && failure.includes("if: ${{ failure() && steps.witness.outcome == 'failure' }}")
     && failure.includes("name: gf06-config-incomplete-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}")
     && failure.includes("if-no-files-found: ignore") && failure.includes("retention-days: 3")
@@ -151,6 +153,15 @@ describe("GF-06 synthetic guest recipe", () => {
       expect(configWorkflow, before).toContain(before);
       expect(configDispatchGuards(configWorkflow.replace(before, after)), before).toBe(false);
     }
+    const uploadPaths = /^ {10}path: \|\n(?: {12}[^\n]+\n)+/m;
+    expect(configWorkflow).toMatch(uploadPaths);
+    for (const replacement of ["", "          path: |\n", "          path: |\n             /tmp/*\n"]) {
+      expect(configDispatchGuards(configWorkflow.replace(uploadPaths, replacement))).toBe(false);
+    }
+    expect(configDispatchGuards(configWorkflow.replace(
+      "            ${{ runner.temp }}/gf06-config-only/post-fixup-NUM_APPLETS.h\n",
+      "            ${{ runner.temp }}/gf06-config-only/post-fixup-NUM_APPLETS.h\n             /tmp/*\n",
+    ))).toBe(false);
   });
 
   it("pins the release bytes, target toolchain, kernel and authenticated download path", () => {
@@ -212,15 +223,20 @@ describe("GF-06 synthetic guest recipe", () => {
   }, 25_000);
 
   it.skipIf(process.platform !== "linux").each([
-    "test_config_only_product",
-    "test_full_mode_and_candidate_gate",
-    "test_target_and_source_refusals",
-    "test_fixup_refusals",
-    "test_evidence_refusals",
-    "test_timeout_and_invalid_modes",
+    "config-only-good", "config-only-explicit-empty",
+    "full-good", "final-audit",
+    "wrong-dir", "dependencies", "download-dependencies", "extract-dependencies", "patch-dependencies",
+    "missing-dependency-record", "duplicate-dependency-record", "malformed-dependency-record",
+    "unexpected-dependency-record",
+    "infrastructure", "source-bytes", "no-admission", "patch-bytes",
+    "stale-stamp", "missing-stamp", "build-stamp", "target-output", "extra-applet",
+    "transition", "failed-fixup", "prompt-fixup",
+    "substituted-evidence", "extra-evidence", "missing-evidence", "symlink-evidence", "wrong-count",
+    "timeout", "host-timeout", "host-outer-timeout", "host-startup-cancel", "host-kill-escalation",
+    "invalid-mode", "extra-argument",
   ])("exercises the actual shell recipe with synthetic inputs (%s)", (scenario) => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/orchestration.py", import.meta.url));
-    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), `OrchestrationTests.${scenario}`], {
+    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), scenario], {
       encoding: "utf8",
       timeout: 20_000,
       maxBuffer: 64 * 1024,

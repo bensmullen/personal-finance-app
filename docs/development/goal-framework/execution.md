@@ -659,18 +659,26 @@ job skips, refuses, fails or times out. The attempt guard excludes reruns,
 and a new dispatch requires fresh PM approval.
 
 The shared recipe authenticates the signed Buildroot 2025.02.20 release,
-validates the full package plan and admits only the pinned BusyBox 1.37.0
-archive in this mode. It uses Buildroot's actual patch sequence and checks
+validates the full package plan, checks the available host tools and runs
+Buildroot's host prerequisite checks. Before BusyBox source admission or
+patching, it verifies the exact private `BUSYBOX_DIR` and empty effective
+expansions of `BUSYBOX_FINAL_DOWNLOAD_DEPENDENCIES`,
+`BUSYBOX_FINAL_EXTRACT_DEPENDENCIES`, `BUSYBOX_FINAL_PATCH_DEPENDENCIES`
+and `BUSYBOX_KCONFIG_DEPENDENCIES`. The three final dependency records
+must be present. The optional Kconfig record can be omitted when undefined.
+The recipe admits only the pinned BusyBox 1.37.0 archive in this mode.
+It uses Buildroot's actual patch sequence and checks
 the applied entries against the authenticated release bytes. The recipe
 captures the unseeded baseline, seed overlay and `oldconfig` result, then
 invokes the absolute `output/build/busybox-1.37.0/.stamp_kconfig_fixup_done`
-target with the guarded Make arguments. It checks that the resolved
-`BUSYBOX_DIR` is the private output path and the effective
-`BUSYBOX_KCONFIG_DEPENDENCIES` expansion is empty. Buildroot produces the
+target with the guarded Make arguments. Buildroot produces the
 configuration and fixup stamps. The recipe checks for guest build and
 installation outputs and stops after validating the post-fixup
-configuration and its host-generated applet table. The recipe has a
-450-second deadline and a five-second kill grace period.
+configuration and its host-generated applet table. Each host command has
+a 60-second cap and runs in the recipe's process group. The host supervisor
+terminates and reaps descendants on timeout or cancellation. The outer timeout
+can still kill the whole group at the 450-second deadline plus five seconds
+of kill grace.
 
 Retrieve `gf06-config-only-<commit>-<run>-<attempt>` within three days.
 Review the commit, tree, run, attempt and runner image in
@@ -684,8 +692,8 @@ patch rules. Confirm the BusyBox upstream release commit
 Recompute the hashes of the four configurations and both pairs of generated
 headers. Inspect the symbol transitions, each `NUM_APPLETS.h`, and the
 exact `ash`, `mount`, `poweroff` and `sh` applet names before and after
-fixups. Check the guarded target and stage exits, both stamps and the
-absence of guest build effects. An incomplete attempt can retain
+fixups. Check the guarded target, effective dependency records, stage exits,
+both stamps and the absence of guest build effects. An incomplete attempt can retain
 `gf06-config-incomplete-<commit>-<run>-<attempt>` with its stage and refusal
 or timeout status.
 
