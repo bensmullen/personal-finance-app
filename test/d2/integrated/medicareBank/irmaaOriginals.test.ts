@@ -4,20 +4,23 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createAuthoritativeState, legacyPaidExpenseReplayCommitments, observeAuthoritativeSourceHistory } from "../../../../src/state/index.js";
+import { createAuthoritativeState, legacyPaidExpenseReplayCommitments, observeAuthoritativeSourceHistory,
+  registerHouseholdEconomicOriginalAuthority, type D2PostedTransactionProof } from "../../../../src/state/index.js";
 import { idempotencyKey } from "../../../../src/identity/index.js";
 import { claimId } from "../../../../src/semantics/identity.js";
 import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
-import { replayHouseholdForecastWindow, runHouseholdKernel, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
+import { composeMedicareObligations } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
+import { applyHouseholdExecutionOverlay, replayHouseholdForecastWindow, runHouseholdKernel,
+  type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { attachMedicareBank, medicareBankIrmaaExpenseDigest, type MedicareBankInput } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import { registerHouseholdExpenseOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
 import { bank, confirmations, payable, person, request } from "./scenario.js";
-import { baseCutoff, control, installIrmaaPublishers, nativeIrmaaFixture, publishIrmaa, resetIrmaaPublishers,
+import { baseCutoff, control, installIrmaaPublishers, nativeIrmaaFixture, publishIrmaa, resetIrmaaPublishers, resetIrmaaReadCounts,
   syntheticIrmaaRequest, withGrant } from "./irmaaScenario.js";
 import { attached as legacyNative, ids as legacyIds, install as installLegacyNative,
   request as legacyNativeRequest } from "../householdBankRetirementMedicare/scenario.js";
@@ -35,14 +38,47 @@ const positive = (months = 1, cash = "10000") => {
   const f = nativeIrmaaFixture(months, cash);
   return { ...f, input: publishIrmaa(syntheticIrmaaRequest(), f.context, f.kernel) };
 };
-const rollback = (f: ReturnType<typeof positive>, kernel: MedicareBankInput["kernel"], diagnostic: string, context = f.context) => {
+const rollback = (f: Pick<ReturnType<typeof positive>, "state" | "context">, kernel: MedicareBankInput["kernel"],
+  diagnostic: string | { code: string; message: string }, context = f.context, resultTier: "summary" | "detail" = "summary") => {
   const before = canonicalSerialize(f.state);
-  const result = runHouseholdKernel({ kernel, runContext: context });
+  const result = runHouseholdKernel({ kernel, runContext: context, resultTier });
+  expect(result.status).toBe("incomplete");
   expect(result.periods).toEqual([]);
-  expect(JSON.stringify(result.diagnostics)).toContain(diagnostic);
+  expect(result.stoppedAt).toBe(context.simulationStart);
+  if (typeof diagnostic === "string") expect(JSON.stringify(result.diagnostics)).toContain(diagnostic);
+  else expect(result.diagnostics).toContainEqual(expect.objectContaining(diagnostic));
+  // Includes BANK, payables, claims, journal identities, and posting proofs.
   expect(canonicalSerialize(result.state)).toBe(before);
   expect(canonicalSerialize(f.state)).toBe(before);
 };
+const expectNoOriginalReads = () => {
+  expect(control.expenseReads).toBe(0);
+  expect(Object.values(control.inventories).map(c => c.reads)).toEqual([0, 0, 0, 0, 0]);
+};
+function expectIrsPublicationRace(f: ReturnType<typeof positive>, kernel: MedicareBankInput["kernel"],
+  tier: "summary" | "detail", diagnostic: { code: string; message: string }): void {
+  resetIrmaaReadCounts();
+  const expenseClaims: string[] = [], changedReturns: string[] = [];
+  control.expense = v => { expenseClaims.push(v.original.claimId); return v; };
+  control.legal = (kind, _q, docs) => {
+    if (kind !== "returns" || control.expenseReads !== 2) return docs;
+    return docs.map(doc => {
+      changedReturns.push(doc.claimId);
+      return { ...doc, publication: "same amount, amended IRS publication" };
+    });
+  };
+  rollback(f, kernel, diagnostic, f.context, tier);
+  const first = f.input.confirmed.find(b => b.obligation.part === "part_b")!;
+  const event = f.input.irmaaPins!.find(pin => pin.query.part === "part_b")!.query.eventAt;
+  const claim = `obligation:recognition:expense:${first.expenseId}:${event}`;
+  expect(expenseClaims).toEqual([claim, claim]);
+  expect(control.expenseReads).toBe(2);
+  // First qualification reads and verifies both Parts. The second reads the
+  // amended return twice for the first pin and fails before the peer pin.
+  expect(control.inventories.returns.reads).toBe(8);
+  const returnClaim = `irs:filed:${f.input.request.irmaa.histories[0]!.taxReturnRef}`;
+  expect(changedReturns).toEqual([returnClaim, returnClaim]);
+}
 const rejectAttachment = (i: MedicareBankInput, message: string) => {
   const rejected = attachMedicareBank(i);
   expect(rejected.kernel).toBe(i.kernel);
@@ -219,20 +255,34 @@ describe("independent standalone Medicare BANK IRMAA", () => {
     expect(control.expenseReads).toBe(2);
   });
 
-  it("rereads actual legal sources before unpaid recognition and around paid posting", () => {
+  it("refuses a run cutoff before the attachment source clock without publisher reads", () => {
     const f = positive(), kernel = attach(f.input);
-    rollback(f, kernel, "MEDICARE_IRMAA_ORIGINAL_NOT_ADMITTED",
-      { ...f.context, dataCutoff: instant("2025-12-31T00:00:00.000Z") });
-    let change = false, refusedReads = 0;
-    control.legal = (kind, _q, docs) => {
-      if (!change || kind !== "returns") return docs;
-      refusedReads++;
-      return docs.map(d => ({ ...d, publication: "same amount, different IRS original" }));
-    };
-    control.expense = v => { if (control.expenseReads === 2) change = true; return v; };
-    rollback(f, kernel, "Independent economic ORIGINAL");
-    expect(refusedReads).toBeGreaterThan(0);
-    expect(control.expenseReads).toBeGreaterThanOrEqual(2);
+    resetIrmaaReadCounts();
+    rollback(f, kernel, { code: "MEDICARE_SOURCE_AFTER_CUTOFF",
+      message: "Source-bound Medicare execution requires USD and event/run-known sources" },
+    { ...f.context, dataCutoff: instant("2025-12-31T00:00:00.000Z") });
+    expectNoOriginalReads();
+  });
+
+  it("refuses a due pin at a different cutoff after the attachment source clock passes", () => {
+    const f = positive(), kernel = attach(f.input);
+    resetIrmaaReadCounts();
+    const later = instant("2026-01-02T00:00:00.000Z");
+    rollback(f, kernel, { code: "MEDICARE_IRMAA_ORIGINAL_NOT_ADMITTED",
+      message: "Due IRMAA original differs from the run data cutoff" }, { ...f.context, asOf: later, dataCutoff: later });
+    expectNoOriginalReads();
+  });
+
+  it.each(["summary", "detail"] as const)("rejects a paid writer IRS publication race in %s", tier => {
+    const f = positive(), kernel = attach(f.input);
+    expectIrsPublicationRace(f, kernel, tier, { code: "D2_SETTLEMENT_RECEIPT_INVALID",
+      message: "Independent economic ORIGINAL missing, amended, withdrawn or journal changed" });
+  });
+
+  it.each(["summary", "detail"] as const)("rejects an unfunded IRS publication race before retaining recognition in %s", tier => {
+    const f = positive(1, "1"), kernel = attach(f.input);
+    expectIrsPublicationRace(f, kernel, tier, { code: "VERTICAL_SLICE_2_INPUT_INVALID",
+      message: "HOUSEHOLD_EXPENSE_ORIGINAL_NOT_ADMITTED" });
   });
 
   it("rejects publisher changes after binder evaluation while leaving its expense journals and reference intact", () => {
@@ -308,6 +358,56 @@ describe("independent standalone Medicare BANK IRMAA", () => {
     expect(control.expenseReads).toBe(0);
   });
 
+  it.each([
+    { fact: "rules", tier: "summary", d: "0" },
+    { fact: "enrollments", tier: "detail", d: "28.13" },
+  ] as const)("reconciles restored zero totals against the full due $fact in $tier", ({ fact, tier, d }) => {
+    const f = nativeIrmaaFixture(2);
+    const r = request("2026-06", ["part_b", "part_d"], 0, { b: "0", d: "0" }, { part_b: "0", part_d: d });
+    const rule = r.irmaa.rules[0]!, unused = { ...rule.tables[0]!, filingStatus: "head_of_household" };
+    const raw = { ...r.irmaa, rules: [{ ...rule, tables: [...rule.tables, unused] }] };
+    const i = publishIrmaa({ ...r, irmaa: raw }, f.context, f.kernel), kernel = attach(i);
+    const wire = portableHouseholdParticipant(kernel.executable.participants![0]!);
+    resetIrmaaReadCounts();
+    const restored = restoreHouseholdParticipant(wire);
+    const compiled = applyHouseholdExecutionOverlay(kernel, { participants: [restored] });
+    expectNoOriginalReads();
+    const valid = runHouseholdKernel({ kernel: compiled, runContext: f.context, resultTier: "detail" });
+    expect(valid.periods, JSON.stringify(valid.diagnostics)).toHaveLength(2);
+    expect(valid.periods[0]!.transactions.map(tx => tx.type)).toEqual(d === "0" ? [] : ["expense_recognition", "expense_settlement"]);
+    expect(valid.state.accounts[bank()]!.cash.equals(money(d === "0" ? "10000" : "9971.87"))).toBe(true);
+    expect(Object.values(valid.state.d2PostedTransactions ?? {})).toHaveLength(d === "0" ? 0 : 1);
+    if (d === "0") {
+      expect(control.inventories.rules.reads).toBe(6);
+      expect(control.inventories.enrollments.reads).toBe(6);
+      expect(control.expenseReads).toBe(0);
+    }
+
+    const changed = { ...i.request, irmaa: fact === "rules" ? { ...raw, rules: [{ ...rule, tables: [rule.tables[0]!,
+      { ...unused, tiers: unused.tiers.map(t => ({ ...t, id: "changed-unused-tier" })) }] }] }
+      : { ...raw, enrollments: raw.enrollments.map(e => e.part === "part_d"
+        ? { ...e, source: { ...e.source, sourcePublication: "changed peer enrollment publication" } } : e) } };
+    expect(canonicalSerialize(composeMedicareObligations(changed))).toBe(canonicalSerialize(composeMedicareObligations(i.request)));
+    const july = attach(publishIrmaa(syntheticIrmaaRequest("2026-07"), f.context, kernel));
+    resetIrmaaReadCounts();
+    const tampered = restoreHouseholdParticipant({ ...wire, economicInputs: { version: i.version, asOf: i.asOf,
+      request: changed, confirmed: i.confirmed, irmaaPins: i.irmaaPins } });
+    expect(tampered.id).toBe(restored.id);
+    expectNoOriginalReads();
+    const scopes: string[] = [];
+    control.legal = (kind, q, docs) => {
+      if (kind === fact) scopes.push(`${q.period.start}/${q.part}`);
+      return docs;
+    };
+    rollback(f, applyHouseholdExecutionOverlay(july, { participants: july.executable.participants!.map(p =>
+      p.id === tampered.id ? tampered : p) }), { code: "MEDICARE_IRMAA_ORIGINAL_NOT_ADMITTED",
+      message: `Scoped IRMAA ${fact} differs from the union of independently consumed originals` }, f.context, tier);
+    expect(control.expenseReads).toBe(0);
+    // Fingerprint preparation and transactional preparation each observe
+    // both independent June inventories twice before raw reconciliation fails.
+    expect(scopes.sort()).toEqual(["part_b", "part_d"].flatMap(part => Array<string>(4).fill(`2026-06-01/${part}`)));
+  });
+
   it("retains only an independently requalified committed prefix after a later legal original fails", () => {
     const f = positive(2), june = attach(f.input);
     const july = publishIrmaa(syntheticIrmaaRequest("2026-07"), f.context, june);
@@ -331,6 +431,31 @@ describe("independent standalone Medicare BANK IRMAA", () => {
 });
 
 describe("strict paid-v2 archive authority", () => {
+  it("retains the registered proof floor when the caller mutates its authority and rejects duplicate registration", () => {
+    const f = positive(), result = runHouseholdKernel({ kernel: attach(f.input), runContext: f.context });
+    const proof = Object.values(result.state.d2PostedTransactions ?? {})[0];
+    if (proof?.registration.kind !== "household_domain" || proof.registration.evidence.version !== "household-domain-posting/v2")
+      throw new Error("Expected genuine paid v2");
+    const publisherId = "test-immutable-medicare-floor";
+    let qualifications = 0;
+    const authority: { requiresPaidExpenseBinding?: true; qualify: () => undefined } = {
+      requiresPaidExpenseBinding: true, qualify: () => { qualifications++; return undefined; },
+    };
+    registerHouseholdEconomicOriginalAuthority("medicare", publisherId, authority);
+    delete authority.requiresPaidExpenseBinding;
+    expect(() => registerHouseholdEconomicOriginalAuthority("medicare", publisherId, authority))
+      .toThrow("HOUSEHOLD_ECONOMIC_AUTHORITY_DUPLICATE");
+    const r = proof.registration, v2 = proof.registration.evidence;
+    const { paidExpenseBinding, ...evidence } = v2;
+    const originals = evidence.originals.map(w => ({ ...w, original: { ...w.original, publisherId } }));
+    const archived: D2PostedTransactionProof = { ...proof, registration: { ...r,
+      evidence: { ...evidence, originals, version: "household-domain-posting/v1" } } };
+    const regenerated: D2PostedTransactionProof = { ...proof, registration: { ...r,
+      evidence: { ...v2, originals, paidExpenseBinding } } };
+    expect(() => legacyPaidExpenseReplayCommitments(archived, regenerated)).toThrow(/requires paid expense proof v2/);
+    expect(qualifications).toBe(0);
+  });
+
   it.each([1, 13])("refuses the exact legacy projection in direct state, comparison and portable restore (%s months)", months => {
     const f = positive(months);
     const forecast = runHouseholdKernel({ kernel: attach(f.input), runContext: f.context });

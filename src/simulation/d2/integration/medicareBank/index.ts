@@ -225,7 +225,15 @@ function qualifyIrmaaBinding(binding: SourceBinding, rows: readonly MedicareObli
 
 function verifyAttachmentOriginals(binding: SourceBinding, rows: readonly MedicareObligation[]): void {
   if (binding.version !== medicareBankV2) return;
-  const pins = binding.irmaaPins!;
+  reconcileIrmaaOriginals(binding.request.irmaa, rows, binding.irmaaPins!);
+  for (const b of binding.confirmed) {
+    if (b.obligation.irmaa !== null) requireIrmaa(isDedicatedMedicareExpense(b.householdExpenseSource!),
+      "No dedicated IRMAA original expense authority is registered at the confirmed address");
+  }
+}
+
+function reconcileIrmaaOriginals(request: ConsumedIrmaaFacts, rows: readonly MedicareObligation[],
+  pins: readonly MedicareBankIrmaaPin[]): void {
   const observed = new Map(pins.map(pin => [irmaaPinKey(pin.query),
     { pin, legal: readMedicareBankIrmaa(pin, pin.query.knownAt) }]));
   const union = <T>(facts: readonly T[]) => [...new Map(facts.map(f => [irmaaOriginalDigest(f), f])).values()];
@@ -236,7 +244,6 @@ function verifyAttachmentOriginals(binding: SourceBinding, rows: readonly Medica
     histories: union(admissions.flatMap(a => a.histories)),
     overrides: union(admissions.flatMap(a => a.overrides)),
   };
-  const request = binding.request.irmaa;
   for (const key of ["enrollments", "rules", "histories", "overrides"] as const)
     requireIrmaa(irmaaOriginalDigest(facts[key]) === irmaaOriginalDigest(request[key]),
       `Scoped IRMAA ${key} differs from the union of independently consumed originals`);
@@ -247,10 +254,19 @@ function verifyAttachmentOriginals(binding: SourceBinding, rows: readonly Medica
       e.personId === row.personId && e.start < row.period.endExclusive && row.period.start < e.endExclusive) });
   }
   for (const admission of admissions) admission.verify();
-  for (const b of binding.confirmed) {
-    if (b.obligation.irmaa !== null) requireIrmaa(isDedicatedMedicareExpense(b.householdExpenseSource!),
-      "No dedicated IRMAA original expense authority is registered at the confirmed address");
-  }
+}
+
+function dueIrmaaFacts(request: MedicareCoordinationRequest["irmaa"], { personId, period }: MedicareObligation): ConsumedIrmaaFacts {
+  const overlaps = (fact: EffectivePeriod) => fact.start < period.endExclusive && period.start < fact.endExclusive;
+  const rules = request.rules.filter(r => r.taxYear === request.taxYear && overlaps(r.source));
+  const overrides = request.overrides.filter(o => o.personId === personId && o.premiumTaxYear === request.taxYear && overlaps(o));
+  return {
+    enrollments: request.enrollments.filter(e => e.personId === personId && overlaps(e)),
+    rules,
+    // A return used in another month can coexist with this month's grant.
+    histories: overrides.length ? [] : request.histories.filter(h => h.personId === personId && rules.some(r => r.lookbackTaxYear === h.taxYear)),
+    overrides,
+  };
 }
 const guardId = (result: ReturnType<typeof qualify>, binding: SourceBinding) => `${participantPrefix}${canonicalSerialize(
   binding.scopedEmptyInventory ? result.memberMonths.map(m => memberMonth(m.personId, m.period.start)).sort()
@@ -397,17 +413,25 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
       if (!v2) qualify(binding);
       if (!context.baseCurrency.equals(USD) || !knownBy(binding, context.dataCutoff))
         fail("MEDICARE_SOURCE_AFTER_CUTOFF", "Source-bound Medicare execution requires USD and event/run-known sources");
-      for (const { pin, row, source } of duePins.get(period.start.slice(0, 7)) ?? []) {
-        if (pin.query.eventAt < period.start || pin.query.eventAt >= period.end) continue;
+      const due = (duePins.get(period.start.slice(0, 7)) ?? []).filter(({ pin }) =>
+        pin.query.eventAt >= period.start && pin.query.eventAt < period.end);
+      const dueGroups = new Map<string, typeof due>();
+      for (const entry of due) {
+        const { pin, row, source } = entry;
         requireIrmaa(pin.query.knownAt === context.dataCutoff, "Due IRMAA original differs from the run data cutoff");
-        if (!row.memberObligation.isZero()) {
+        if (row.memberObligation.isPositive()) {
           requireIrmaa(source !== undefined && isDedicatedMedicareExpense(source), "Dedicated IRMAA expense authority unavailable at due execution");
-          continue;
         }
-        const admitted = readMedicareBankIrmaa(pin, context.dataCutoff);
-        requireIrmaaCandidate(row, pin.query, { ...admitted, enrollments: binding.request.irmaa.enrollments.filter(e =>
-          e.personId === row.personId && e.start < row.period.endExclusive && row.period.start < e.endExclusive) });
-        admitted.verify();
+        const group = dueGroups.get(row.personId) ?? [];
+        group.push(entry);
+        dueGroups.set(row.personId, group);
+      }
+      // Zero totals have no VS2 occurrence. Reconcile the due member's raw
+      // request with independent B/D originals before releasing coverage.
+      for (const peers of dueGroups.values()) {
+        const zero = peers.find(({ row }) => row.memberObligation.isZero());
+        if (zero) reconcileIrmaaOriginals(dueIrmaaFacts(binding.request.irmaa, zero.row),
+          peers.map(entry => entry.row), peers.map(entry => entry.pin));
       }
       const attempt = householdPreparationAttempt(opening);
       let priorMonths = attempt && attemptPremiumMonths.get(attempt);

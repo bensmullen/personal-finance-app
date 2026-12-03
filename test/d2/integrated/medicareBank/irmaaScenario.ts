@@ -35,12 +35,15 @@ export const control: { expenseReads: number; inventories: ReturnType<typeof cou
   legal?: (kind: LegalInventory, query: OriginalQuery, docs: readonly Original<unknown>[]) => readonly Original<unknown>[] | undefined;
   expense?: (v: MedicareBankIrmaaExpenseOriginal) => MedicareBankIrmaaExpenseOriginal | undefined;
 } = { expenseReads: 0, inventories: counters() };
+export function resetIrmaaReadCounts(): void {
+  control.expenseReads = 0;
+  control.inventories = counters();
+}
 export function resetIrmaaPublishers(): void {
   legal.clear();
   expenses.clear();
   bankFacts.clear();
-  control.expenseReads = 0;
-  control.inventories = counters();
+  resetIrmaaReadCounts();
   delete control.legal;
   delete control.expense;
 }
@@ -150,7 +153,7 @@ export function publishIrmaa(r: MedicareCoordinationRequest, context: RunContext
     if (!proposal.candidates[0]) throw new Error(JSON.stringify(proposal.diagnostics));
     return [{ publisherId: legalId, query: q, candidateDigest: irmaaOriginalDigest(proposal.candidates[0]) }];
   });
-  const confirmed = confirmations(r, member => r.premiums.memberIds.indexOf(domainId("person", member))).map(b => {
+  const confirmed = confirmations(r, member => r.premiums.memberIds.indexOf(domainId("person", member))).map((b): ConfirmedMedicareBankPremium => {
     const pin = irmaaPins.find(({ query: q }) => q.personId === b.obligation.personId && q.part === b.obligation.part &&
       q.period.start === b.obligation.period.start);
     if (!pin) return b;
@@ -159,7 +162,8 @@ export function publishIrmaa(r: MedicareCoordinationRequest, context: RunContext
     const peerPins = irmaaPins.filter(({ query: q }) => q.personId === pin.query.personId &&
       q.period.start === pin.query.period.start && q.part !== pin.query.part);
     const ref = { ...address, digest: medicareBankIrmaaExpenseDigest(address, pin, b, peerPins) };
-    const source = { version: "household-expense-source/v1" as const, bank: bankAddress, beneficiary: pin.query.personId, original: ref };
+    const source = { version: "household-expense-source/v1" as const, bank: bankAddress,
+      beneficiary: domainId("person", pin.query.personId), original: ref };
     const confirmation = { ...b, householdExpenseSource: source };
     expenses.set(address.sourceId, observed => ({ pin, peerPins, confirmation: b,
       original: expenseJournal(confirmation, pin, context.scenarioId, observed) }));
@@ -197,7 +201,7 @@ function expenseJournal(b: ConfirmedMedicareBankPremium, pin: MedicareBankIrmaaP
     checkedAt: observed.asOf, completeThrough: observed.dataCutoff, completeness: "complete",
     expenseId: b.expenseId, occurrenceId, claimId, period: utcMonthlyPeriods(date, 1)[0]!,
     witness: { original: b.householdExpenseSource!.original, source: { kind: "organization", id: "synthetic-CMS" },
-      payer: { kind: "person", id: payer }, beneficiary: o.personId },
+      payer: { kind: "person", id: payer }, beneficiary: domainId("person", o.personId) },
     recognition: tx(`tx:recognition:recognition:expense:${b.expenseId}:${eventAt}`, "expense_recognition", [
       { type: "expense", posting: "debit", amount }, { type: "liability", posting: "credit", entityId: liability, amount }]),
     settlement: tx(`tx:settlement:${claimId}`, "expense_settlement", [

@@ -65,7 +65,7 @@ export function medicareBankIrmaaExpenseDigest(address: MedicareBankExpenseAddre
     irmaaOriginalDigest(confirmation), irmaaOriginalDigest(peerPins)]));
 }
 
-export const irmaaPinKey = ({ personId, part, period }: Pick<OriginalQuery, "personId" | "part" | "period">): string =>
+export const irmaaPinKey = ({ personId, part, period }: Pick<MedicareObligation, "personId" | "part" | "period">): string =>
   JSON.stringify([personId, part, period.start]);
 
 export function validateIrmaaPin(pin: MedicareBankIrmaaPin, row?: MedicareObligation): void {
