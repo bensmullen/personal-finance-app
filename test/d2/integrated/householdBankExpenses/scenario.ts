@@ -2,7 +2,7 @@ import { accountingTransactionId, createAccountingLeg, createAccountingTransacti
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
-import { createAuthoritativeState } from "../../../../src/state/index.js";
+import { createAuthoritativeState, type HouseholdBankEventContext } from "../../../../src/state/index.js";
 import { createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { registerHouseholdBankOriginalProvider, type HouseholdBankOriginalInventory } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { registerHouseholdExpenseOriginalProvider, type HouseholdExpenseOriginal, type HouseholdExpenseSourceRef } from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
@@ -38,9 +38,22 @@ export const opening = (cash = "100") => createAuthoritativeState({ accounts: { 
   id: ids.bank, ownerId: ids.household, kind: "checking", cash: money(cash) } }, liabilities: { [ids.payable]: { id: ids.payable, balance: money("0") } } });
 
 export const control: { reads: number; bankReads: number; day?: string;
-  economic?: (v: HouseholdExpenseOriginal) => HouseholdExpenseOriginal | undefined;
+  economic?: (v: HouseholdExpenseOriginal, observation: HouseholdBankEventContext) => HouseholdExpenseOriginal | undefined;
   bank?: (v: HouseholdBankOriginalInventory) => HouseholdBankOriginalInventory | undefined } = { reads: 0, bankReads: 0 };
 export function reset(): void { control.reads = 0; control.bankReads = 0; delete control.economic; delete control.bank; delete control.day; }
+
+export const paidExpenseEdits = ["recognition transaction trace", "recognition leg trace", "occurrence", "period"] as const;
+export function amendPaidExpense(original: HouseholdExpenseOriginal, edit: typeof paidExpenseEdits[number]): HouseholdExpenseOriginal {
+  const traceRefs = [...(original.recognition.traceRefs ?? []), calculationTraceRef(calculationTraceId("amended-recognition"))];
+  switch (edit) {
+    case "recognition transaction trace": return { ...original, recognition: { ...original.recognition, traceRefs } };
+    case "recognition leg trace": return { ...original, recognition: { ...original.recognition,
+      legs: [{ ...original.recognition.legs[0]!, traceRefs }, original.recognition.legs[1]!] } };
+    case "occurrence": return { ...original, occurrenceId: `${original.occurrenceId}:amended` };
+    case "period": return { ...original, period: { ...original.period,
+      end: instant(new Date(Date.parse(original.period.end) - 1).toISOString()) } };
+  }
+}
 
 /** Original archive reconstructs from its own schedule, parties and cents. It
  * receives only an address and event context, never the candidate's journals. */
@@ -86,6 +99,6 @@ export function install(): void {
     const n = ref.sourceId === "independent-obligation:0" ? 0 : ref.sourceId === "independent-obligation:1" ? 1 : undefined;
     if (n === undefined || c.eventAt.slice(8, 10) !== (control.day ?? (n === 0 ? "15" : "20"))) return undefined;
     const value = reconstruct(n, c.eventAt);
-    return control.economic ? control.economic(value) : value;
+    return control.economic ? control.economic(value, c) : value;
   } });
 }

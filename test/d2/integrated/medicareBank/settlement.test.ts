@@ -122,9 +122,85 @@ describe("#149 opt-in physical Medicare B/D BANK execution", () => {
     expect(result.state.accounts[bank()]!.cash.equals(money("2000"))).toBe(true);
   });
 
-  it.each(["advantage", "medigap", "supplement"] as const)("keeps elected %s outside the bounded bank adapter", part => {
-    const r = request("2026-06", [part]);
-    rejected(input(r));
+  it.each([
+    ["part_a", "322.07", "1677.93"], ["advantage", "42.13", "1957.87"],
+    ["medigap", "76.19", "1923.81"], ["supplement", "31.23", "1968.77"],
+  ] as const)("recognizes and settles sourced %s at exact cents", (part, amount, closing) => {
+    const i = input(request("2026-06", [part], 0, undefined, { [part]: amount }));
+    expect(i.confirmed[0]!.obligation.irmaa).toBeNull();
+    expect(i.confirmed[0]!.obligation.surcharge.isZero()).toBe(true);
+    const result = run(i);
+    expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+    expect(result.state.accounts[bank()]!.cash.equals(money(closing))).toBe(true);
+    const claims = Object.values(result.state.obligations);
+    expect(claims).toHaveLength(1);
+    expect(claims[0]!.originalAmount.equals(money(amount))).toBe(true);
+    expect(claims[0]!.outstandingAmount.isZero()).toBe(true);
+    expect(claims[0]!.balanceEntityId).toBe(payable(part));
+    expect(result.periods[0]!.transactions.map(t => t.type)).toEqual(["expense_recognition", "expense_settlement"]);
+    expect(result.periods[0]!.transactions.every(t => t.legs.every(l => l.amount.equals(money(amount))))).toBe(true);
+  });
+
+  it.each(["part_b", "part_d", "advantage", "medigap", "supplement"] as const)(
+    "treats an explicitly quoted zero %s as coverage only", part => {
+      const i = input(request("2026-06", [part], 0, undefined, { [part]: "0" }));
+      expect(attachMedicareBank(i).diagnostics).toEqual([]);
+      expect(i.confirmed).toEqual([]);
+      const result = run(i);
+      expect(result.periods[0]!.transactions).toEqual([]);
+      expect(result.state.obligations).toEqual({});
+      expect(result.state.accounts[bank()]!.cash.equals(money("2000"))).toBe(true);
+    },
+  );
+
+  it("settles a coordinated A, B, D and Medigap inventory without inferred surcharges", () => {
+    const i = input(request("2026-06", ["part_a", "part_b", "part_d", "medigap"], 0,
+      { b: "13.25", d: "7.50" }, { part_a: "322.07", medigap: "76.19" }));
+    const result = run(i);
+    expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+    expect(result.state.accounts[bank()]!.cash.equals(money("1380.99"))).toBe(true);
+    expect(result.periods[0]!.transactions).toHaveLength(8);
+    expect(Object.values(result.state.obligations).map(c => c.originalAmount.amount.toString()).sort())
+      .toEqual(["127.5", "322.07", "76.19", "93.25"]);
+  });
+
+  it.each(["medigap", "part_d"] as const)("rejects Advantage with unsupported %s compatibility", part => {
+    rejected(input(request("2026-06", ["advantage", part])));
+  });
+
+  it.each(["eligibility", "quote", "late enrollment"] as const)("requires source-owned %s for a positive new Part", missing => {
+    const i = input(request("2026-06", ["part_a"], 0, undefined, { part_a: "322.07" }));
+    const c = i.request.premiums.coverages[0]!;
+    const changed = missing === "eligibility" ? { ...c, eligibility: [] }
+      : missing === "quote" ? { ...c, quote: { ...c.quote, quoteId: "" } }
+        : { ...c, medicare: { ...c.medicare!, enrollmentEvidence: { ...c.medicare!.enrollmentEvidence, asOf: civilDate("2026-06-02") } } };
+    rejected({ ...i, request: { ...i.request, premiums: { ...i.request.premiums, coverages: [changed] } } });
+  });
+
+  it("preserves distinct recipients for positive added Parts across a calendar year", () => {
+    const f = fixture(2, "1000", 2, "2026-12");
+    let kernel = f.kernel;
+    for (const [month, member] of [["2026-12", 0], ["2027-01", 1]] as const) {
+      const a = attachMedicareBank(input(request(month, ["supplement"], member, undefined, { supplement: "31.23" }), kernel));
+      expect(a.diagnostics).toEqual([]);
+      kernel = a.kernel;
+    }
+    const result = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+    expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(2);
+    expect([0, 1].map(n => result.state.accounts[bank(n)]!.cash.amount.toString())).toEqual(["968.77", "968.77"]);
+    expect(new Set(Object.values(result.state.obligations).map(c => c.economicOwnerId))).toEqual(new Set([person(), person(1)]));
+  });
+
+  it("rejects separate exhaustive inventories for the same member/month, including zero versus positive", () => {
+    const zero = input(request("2026-06", ["part_a"]));
+    const first = attachMedicareBank(zero);
+    expect(first.diagnostics).toEqual([]);
+    expect(attachMedicareBank({ ...zero, kernel: first.kernel }).kernel).toBe(first.kernel);
+    rejected(input(request("2026-06", ["part_a"], 0, undefined, { part_a: "322.07" }), first.kernel));
+    rejected(input(request("2026-06", ["part_b"]), first.kernel));
+    const advantage = attachMedicareBank(input(request("2026-06", ["advantage"])));
+    expect(advantage.diagnostics).toEqual([]);
+    rejected(input(request("2026-06", ["medigap"]), advantage.kernel));
   });
 
   it("reattaches as a no-op and preserves results under reversed source and confirmation ordering", () => {
@@ -263,6 +339,22 @@ describe("#149 opt-in physical Medicare B/D BANK execution", () => {
     });
     const next = input(request("2026-06", ["part_d"]), kernel);
     expect(rejected(next).diagnostics.some(d => d.diagnosticCode === "MEDICARE_DUPLICATE_PART")).toBe(true);
+  });
+
+  it("rolls back a date-shifted and renamed premium added through an execution overlay", () => {
+    const f = fixture(), first = attachMedicareBank(input(request("2026-06", ["part_b"]), f.kernel));
+    const cash = first.kernel.cash!.input, original = cash.expenses[0]!;
+    const nextDay = instant("2026-06-02T00:00:00.000Z");
+    const renamed = { ...original, id: domainId("expense", uuid(980)),
+      recurrence: { ...original.recurrence, anchor: nextDay }, inflationBaseAt: nextDay, payableLiabilityId: payable("supplement"),
+      primitiveIds: { indexGrowth: domainId("primitive-instance", uuid(981)),
+        inflationLink: domainId("primitive-instance", uuid(982)), recurrence: domainId("primitive-instance", uuid(983)) } };
+    const run = { kernel: first.kernel, overlay: { cashFlowInput: { ...cash, expenses: [...cash.expenses, renamed] } }, runContext: f.context };
+    for (const result of [runHouseholdKernel(run), runHouseholdKernel({ ...run, resultTier: "detail" })]) {
+      expect(result.diagnostics.map(d => d.code)).toContain("MEDICARE_DUPLICATE_PART");
+      expect(result.periods).toEqual([]);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(f.state));
+    }
   });
 
   it("does not admit BANK over an already attached SSA-deducted member/Part/month", () => {

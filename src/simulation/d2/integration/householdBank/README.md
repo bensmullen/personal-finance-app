@@ -92,9 +92,20 @@ liquidity preserves the whole unpaid claim with the existing availability
 diagnostics, no cash debit, no settlement identity and no posting proof; the
 original and route are reread before retaining that recognition. A funded event
 posts its actual unchanged settlement through S1's atomic writer, which rereads
-both sources around commit and archives exactly one witness/proof. Replay uses
-the same registered economic publisher to reconstruct the settlement again.
-No per-event source cache or full-history lookup is introduced.
+both sources around commit and archives exactly one settlement proof. New paid
+expense proofs use household-domain evidence v2. Its domain-separated SHA-256
+binding commits to the expense, occurrence, claim, period and both journals.
+Each observation checks the BANK, publisher reference and real cutoff separately.
+The digest detects a change relative to the committed original. Publisher
+authentication comes from independent qualification.
+
+Prior paid expense v1 proofs keep their original structure and commitment.
+The state reader reconstructs the canonical VS2 recognition journal from the
+settlement, including its transaction and leg traces, and compares it to the
+publisher's recognition. V1 carries no committed occurrence or period digest.
+Cold mixed-capability replay compares an exact v1 projection of the independently
+regenerated v2 registration and its corresponding v1 commitment. All other
+records and commitments continue to compare exactly.
 
 Handoff to **#278 standalone Medicare** and **#280 after-tax premiums**: their
 real source owners must install this port, reconstruct the two ordinary VS2

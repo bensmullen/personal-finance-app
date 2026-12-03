@@ -12,7 +12,8 @@ import { attachRetirementCash, registerRetirementRawSourcePort, type RetirementC
 import { retirementRawSourceDigest } from "../../../../src/simulation/d2/integration/retirementCash/source.js";
 import { attachMedicareBank, type ConfirmedMedicareBankPremium } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import { fixture as retirementFixture, input as retirementInput, rmdInput, ids, uuid, source as withdrawalSource } from "../retirementCash/scenario.js";
-import { request as medicareRequest, confirmations, person, payable } from "../medicareBank/scenario.js";
+import { request as medicareRequest, confirmations, person, payable, parts } from "../medicareBank/scenario.js";
+import type { MedicareElection } from "../../../../src/simulation/d2/health/premiums/index.js";
 import type { MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { sha256 as digestText } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 
@@ -63,10 +64,26 @@ function relabel(value: unknown): unknown {
   if (value && Object.getPrototypeOf(value) === Object.prototype) return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, relabel(v)]));
   return value;
 }
-export const request = (month = "2026-06") => relabel(medicareRequest(month)) as MedicareCoordinationRequest;
-export const premiums = (month = "2026-06"): readonly ConfirmedMedicareBankPremium[] => (relabel(confirmations(medicareRequest(month))) as readonly ConfirmedMedicareBankPremium[]).map((b, n) => ({
-  ...b, settlementPriority: n + 1, bank: { ...b.bank, accountId: ids.bank, payerId: bob },
-  payable: { ...b.payable, liabilityId: payable(n === 0 ? "part_b" : "part_d"), payerId: bob },
+const existingParts = ["part_b", "part_d"] as const;
+export const standaloneParts = ["part_a", "medigap"] as const;
+export const managedParts = ["advantage", "supplement"] as const;
+export const request = (month = "2026-06", elected: readonly MedicareElection[] = existingParts): MedicareCoordinationRequest => {
+  const request = relabel(medicareRequest(month, elected, 0, undefined,
+    { part_a: "322.07", advantage: "42.13", medigap: "76.19", supplement: "31.23" })) as MedicareCoordinationRequest;
+  if (!elected.includes("advantage")) return request;
+  const inventory = request.inventories[0]!;
+  return { ...request, premiums: { ...request.premiums, memberIds: [bob, ids.person],
+    coverages: request.premiums.coverages.map(c => c.medicare?.premiumFor === "advantage"
+      ? { ...c, route: { ...c.route, payerId: ids.person } } : c) },
+    irmaa: { ...request.irmaa, personIds: [bob, ids.person] },
+    banks: request.banks.map(b => ({ ...b, ownerIds: [bob, ids.person] })),
+    inventories: [inventory, { ...inventory, personId: ids.person,
+      parts: inventory.parts.map(e => ({ part: e.part, status: "excluded", reason: "source-excluded", source: e.source })) }],
+  };
+};
+export const premiums = (month = "2026-06", elected: readonly MedicareElection[] = existingParts): readonly ConfirmedMedicareBankPremium[] =>
+  confirmations(request(month, elected), () => 0).map(b => ({
+  ...b,
   householdExpenseSource: { version: "household-expense-source/v1", bank: bankAddress, beneficiary: bob,
     original: { version: "household-economic-original/v1", family: "medicare", publisherId: "stage-c-CMS",
       sourceId: `CMS:${month}:${b.obligation.part}`, revisionId: "v1", digest: `synthetic-legal:${month}:${b.obligation.part}` } },
@@ -74,7 +91,9 @@ export const premiums = (month = "2026-06"): readonly ConfirmedMedicareBankPremi
 
 /** Reconstruct exact VS2 trace and journals from CMS/enrollment/IRMAA originals. */
 export function expenseOriginal(month: string, part: string): HouseholdExpenseOriginal {
-  const b = premiums(month).find(b => b.obligation.part === part)!, o = b.obligation;
+  const elected = [standaloneParts, managedParts, existingParts].find(group => group.some(p => p === part))!;
+  const b = premiums(month, elected).find(b => b.obligation.part === part)!, o = b.obligation;
+  const payer = domainId("person", o.payerId);
   const eventAt = instant(`${o.effectiveAt}T00:00:00.000Z`), span = utcMonthlyPeriods(instant(`${month}-01T00:00:00.000Z`), 1)[0]!;
   // This is a source-owned exact journal oracle, not the stream/candidate writer.
   const bindingTrace = `d2:medicare-bank-binding:sha256:${digest(b)}`;
@@ -87,12 +106,12 @@ export function expenseOriginal(month: string, part: string): HouseholdExpenseOr
   const tx = (id: string, type: string, legs: AccountingLegDraft[]) => createAccountingTransaction({ id: accountingTransactionId(id), type,
     date: eventAt, traceRefs, legs: legs.map(l => createAccountingLeg({ ...l, traceRefs })) });
   return { version: "household-expense-original/v1", context: { asOf: sourceContext.asOf, dataCutoff: sourceContext.dataCutoff,
-    runId: sourceContext.runId, eventId: `settlement:${claimId}`, eventAt, householdId: ids.household, personId: bob, bankAccountId: ids.bank, direction: "debit" },
+    runId: sourceContext.runId, eventId: `settlement:${claimId}`, eventAt, householdId: ids.household, personId: payer, bankAccountId: ids.bank, direction: "debit" },
     checkedAt: sourceContext.asOf, completeThrough: sourceContext.dataCutoff, completeness: "complete", expenseId: b.expenseId,
     occurrenceId: generatedOccurrenceKey({ scenarioId: sourceContext.scenarioId, primitiveInstanceId: b.primitiveIds.recurrence,
       scheduledAt: eventAt, semanticEffectType: "expense-recognition", economicTargetId: b.expenseId }), claimId, period: span,
     witness: { original: b.householdExpenseSource!.original, source: { kind: "organization", id: `CMS:${o.recipientId}` },
-      payer: { kind: "person", id: bob }, beneficiary: bob },
+      payer: { kind: "person", id: payer }, beneficiary: bob },
     recognition: tx(`tx:recognition:recognition:expense:${b.expenseId}:${eventAt}`, "expense_recognition", [
       { type: "expense", posting: "debit", amount: o.memberObligation }, { type: "liability", posting: "credit", entityId: b.payable.liabilityId, amount: o.memberObligation }]),
     settlement: tx(`tx:settlement:${claimId}`, "expense_settlement", [
@@ -110,17 +129,18 @@ export function fixture(cash = "200", months = 1, retirementCash = "1000", sourc
   const base = retirementFixture(months), state = createAuthoritativeState({ accounts: {
     [ids.ira]: { id: ids.ira, ownerId: sourceOwner, kind: "retirement", cash: money(retirementCash) },
     [ids.bank]: { id: ids.bank, ownerId: ids.household, kind: "checking", cash: money(cash) },
-  }, liabilities: Object.fromEntries(["part_b", "part_d"].map(p => [payable(p), { id: payable(p), balance: money("0") }])) });
+  }, liabilities: Object.fromEntries(parts.map(p => [payable(p), { id: payable(p), balance: money("0") }])) });
   const kernel = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: {}, scenarioBindings: {},
     executionMonths: months, scenarioIdentity: base.context.scenarioId, cashFlowInput: { householdId: ids.household, ownerId: ids.person,
       cashAccountId: ids.bank, expensePayableLiabilityId: payable("part_b"), baseCurrency: base.context.baseCurrency, incomes: [], expenses: [], events: [] } }, base.context.simulationStart);
   return { ...base, state, kernel };
 }
-export function attached(options: { retirement?: boolean; rmd?: boolean; medicare?: boolean; cash?: string; months?: number } = {}) {
+export function attached(options: { retirement?: boolean; rmd?: boolean; medicare?: boolean; cash?: string; months?: number;
+  elected?: readonly MedicareElection[] } = {}) {
   const f = fixture(options.cash ?? (options.retirement === false || options.medicare === false ? "200" : "400"), options.months);
   let kernel = f.kernel;
   if (options.medicare !== false) {
-    const attachment = attachMedicareBank({ kernel, request: request(), confirmed: premiums(),
+    const attachment = attachMedicareBank({ kernel, request: request(undefined, options.elected), confirmed: premiums(undefined, options.elected),
       asOf: request().premiums.period.start, representations: [] });
     if (attachment.netCashCoverage !== "complete") throw new Error(JSON.stringify(attachment.diagnostics));
     kernel = attachment.kernel;
@@ -152,7 +172,7 @@ export function install() {
   } });
   registerHouseholdExpenseOriginalProvider({ family: "medicare", publisherId: "stage-c-CMS", readOriginal: ref => {
     control.expenseReads++;
-    const m = /^CMS:(\d{4}-\d{2}):(part_b|part_d)$/.exec(ref.sourceId);
+    const m = /^CMS:(\d{4}-\d{2}):(part_a|part_b|part_d|advantage|medigap|supplement)$/.exec(ref.sourceId);
     if (!m) return undefined;
     const v = expenseOriginal(m[1]!, m[2]!);
     return control.expense ? control.expense(v) : v;
