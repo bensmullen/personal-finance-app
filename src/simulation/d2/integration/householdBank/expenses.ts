@@ -24,6 +24,7 @@ export interface HouseholdExpenseOriginal extends HouseholdPaidExpenseOriginal {
 export interface HouseholdExpenseOriginalProvider {
   readonly family: HouseholdEconomicOriginalReference["family"];
   readonly publisherId: string;
+  readonly requiresPaidExpenseBinding?: true;
   /** Independently reconstruct both journals and occurrence at the real cutoff.
    * No caller amount, journal, period or payer is passed to the publisher. */
   readonly readOriginal: (reference: HouseholdEconomicOriginalReference,
@@ -68,9 +69,13 @@ function read(provider: HouseholdExpenseOriginalProvider, ref: HouseholdEconomic
  * State reconstructs again; the execution read is never its authority. */
 export function registerHouseholdExpenseOriginalProvider(provider: HouseholdExpenseOriginalProvider): void {
   need(provider.publisherId.trim().length > 0 && !providers.has(key(provider)));
+  const requiresPaidExpenseBinding = provider.requiresPaidExpenseBinding;
+  need(requiresPaidExpenseBinding === undefined || requiresPaidExpenseBinding === true);
   const registered = Object.freeze({ family: provider.family, publisherId: provider.publisherId,
+    ...(requiresPaidExpenseBinding === true ? { requiresPaidExpenseBinding } : {}),
     readOriginal: provider.readOriginal.bind(provider) });
-  registerHouseholdEconomicOriginalAuthority(provider.family, provider.publisherId, {
+  registerHouseholdEconomicOriginalAuthority(registered.family, registered.publisherId, {
+    ...(registered.requiresPaidExpenseBinding === true ? { requiresPaidExpenseBinding: true } : {}),
     qualify: (ref, context) => {
       try {
         const original = read(registered, ref, context);
@@ -79,7 +84,7 @@ export function registerHouseholdExpenseOriginalProvider(provider: HouseholdExpe
       } catch { return undefined; }
     },
   });
-  providers.set(key(provider), registered);
+  providers.set(key(registered), registered);
 }
 
 export function qualifyHouseholdExpense(source: HouseholdExpenseSourceRef, context: HouseholdBankEventContext,

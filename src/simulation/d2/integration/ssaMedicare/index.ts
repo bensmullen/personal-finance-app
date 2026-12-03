@@ -3,7 +3,7 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import { domainId, idempotencyKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import type { SsaDeductionSource, SsaMedicareDeductionTerms, SsaPayableEvidence, SettlementDraft } from "../../../../semantics/settlement.js";
-import { applySsaMedicarePaymentAtomically, cloneAuthoritativeState, isNativeSsaMedicareOriginalInput,
+import { applySsaMedicarePaymentAtomically, cloneAuthoritativeState, isNativeSsaMedicareOriginalInput, isOwnedHouseholdCallbackParticipant,
   registerSsaMedicareSourceAuthority, ssaMedicarePaymentJournal, validateAuthoritativeState, type AuthoritativeState,
   type SsaMedicarePaymentInput, type SsaMedicarePaymentRecord } from "../../../../state/index.js";
 import { instant, type Instant } from "../../../../time/index.js";
@@ -20,6 +20,7 @@ import type { coordinateSocialSecurity, CoordinatedPayableAward } from "../../re
 import type { SsaMedicareOriginalSources } from "./originalSources.js";
 import { qualifyDistinctWage, wageStreamOriginal } from "../householdWages/index.js";
 import type { ConfirmedMedicareBankPremium } from "../medicareBank/index.js";
+import { medicareBankCodecV2, medicareBankInventory, medicareBankV2, medicareRouteMonth } from "../medicareBank/routeInventory.js";
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
 import { qualifyNativeSsaMedicareInput, type NativeSsaMedicareOriginalInput } from "./nativeHouseholdOriginalBridge/index.js";
 import { at, exact, fail, knownBy, orderedPayment, qualifyRawPayment, same } from "./nativeHouseholdOriginalBridge/qualification.js";
@@ -85,14 +86,28 @@ function nativeInput(event: NativeSsaMedicareOccurrence, householdId: string, co
     householdId: domainId("household", householdId), eventId, eventAt, personId, bankAccountId,
   } };
 }
-function verifyExclusiveMedicareRoute(participants: readonly HouseholdKernelParticipant[], event: NativeSsaMedicareOccurrence, householdId: string) {
+function verifyExclusiveMedicareRoute(participants: readonly HouseholdKernelParticipant[]) {
+  const nativeBankMonths = new Set<string>(), legacyBankMonths = new Set<string>();
   for (const participant of participants) {
-    if (participant.portableCodec !== "d2-medicare-bank/v1") continue;
-    const input = participant.economicInputs as { readonly confirmed: readonly ConfirmedMedicareBankPremium[] };
-    if (input.confirmed.some(({ obligation }) => obligation.householdId === householdId && obligation.personId === event.personId &&
-      event.eventAt >= at(obligation.period.start) && event.eventAt < at(obligation.period.endExclusive)))
-      fail("MEDICARE_DOUBLE_ROUTE", "A source-bound BANK Medicare month cannot also execute an SSA Medicare payment");
+    if (participant.portableCodec === medicareBankCodecV2 || participant.version === medicareBankV2) {
+      const inventory = medicareBankInventory(participant);
+      if (participant.portableCodec !== medicareBankCodecV2 || participant.version !== medicareBankV2 ||
+        !isOwnedHouseholdCallbackParticipant(participant) || inventory === undefined)
+        fail("MEDICARE_DOUBLE_ROUTE", "Medicare BANK v2 requires its original immutable inventory");
+      for (const month of inventory!) nativeBankMonths.add(month);
+    } else if (participant.portableCodec === "d2-medicare-bank/v1") {
+      const input = participant.economicInputs as { readonly confirmed: readonly ConfirmedMedicareBankPremium[] };
+      for (const { obligation: o } of input.confirmed)
+        legacyBankMonths.add(medicareRouteMonth(o.householdId, o.personId, o.period.start));
+    } else if (participant.id.startsWith("d2_medicare_bank:")) {
+      fail("MEDICARE_DOUBLE_ROUTE", "Unknown Medicare BANK participant inventory");
+    }
   }
+  return (householdId: string, personId: string, eventAt: Instant, native: boolean) => {
+    const month = medicareRouteMonth(householdId, personId, eventAt);
+    if (nativeBankMonths.has(month) || native && legacyBankMonths.has(month))
+      fail("MEDICARE_DOUBLE_ROUTE", "A source-bound BANK Medicare month cannot also execute an SSA Medicare payment");
+  };
 }
 const taxDiagnostics = [taxDiagnostic("ssa_provisional_income",
   "Gross SSA and Medicare cash execution is recorded. Social Security provisional income, deductibility and projected tax remain unsupported.")];
@@ -288,10 +303,11 @@ export function attachSsaMedicare(kernel: CompiledHouseholdKernel, input: SsaMed
     fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Duplicated wage source or stream cannot establish exclusivity");
   const participant = createSsaMedicareParticipant({ ...input, ...(sources.length === 0 ? {} : { exclusiveWages: wages.filter(w => w.householdWageSource !== undefined) }) });
   const existing = kernel.executable.participants ?? [], prior = existing.find(p => p.id === id);
+  const exclusiveRoute = verifyExclusiveMedicareRoute(existing);
   if (prior && (prior.version !== participant.version || !same(prior.economicInputs, participant.economicInputs)))
     fail("SSA_CHANGED_PARTICIPANT", "Cannot replace an attached source-bound SSA participant");
   for (const event of input.nativePayments ?? []) {
-    verifyExclusiveMedicareRoute(existing, event, input.householdId);
+    exclusiveRoute(input.householdId, event.personId, event.eventAt, true);
     if (wages.some(wage => (wage.ownerId === event.personId || wage.ownerId === input.householdId) &&
       wage.start <= event.eventAt && (wage.end === undefined || wage.end > event.eventAt) &&
       (wage.ownerId === input.householdId || wage.householdWageSource?.original.family !== "wage")))
@@ -300,6 +316,7 @@ export function attachSsaMedicare(kernel: CompiledHouseholdKernel, input: SsaMed
   // Generic income has no SSA lineage contract: overlapping recipient streams
   // cannot be proved exclusive, even when they use another BANK/date.
   for (const q of input.payments) {
+    exclusiveRoute(input.householdId, q.payable.recipientId, q.payable.paymentAt, false);
     if (q.originalSources !== undefined) qualifySsaMedicarePayment(q, input.householdId, q.payable.recipientId);
     const cash = kernel.executable.cashFlowInput;
     if (cash?.incomes.some(s => (s.ownerId === q.payable.recipientId || s.ownerId === input.householdId)
@@ -365,22 +382,33 @@ export function validateSsaMedicareReplayHistory(
   const participant = participants?.find(p => p.id === id);
   const input = participant?.economicInputs as SsaMedicareInput | undefined;
   const events = input?.nativePayments ?? [];
+  const exclusiveRoute = verifyExclusiveMedicareRoute(participants ?? []);
   const inherited = new Map<string, SsaMedicarePaymentRecord>(), expected = new Set<string>();
   const wages = cashFlow?.incomes ?? [];
   const wageChecks: SsaPayableEvidence[] = [];
   const legacy: SsaMedicarePaymentRecord[] = [];
   for (const receipt of Object.values(opening.ssaMedicarePayments ?? {})) {
-    if (!isNativeSsaMedicareOriginalInput(receipt.sourceInputs)) continue;
+    const native = isNativeSsaMedicareOriginalInput(receipt.sourceInputs), p = receipt.payable;
+    if (!native) {
+      exclusiveRoute(p.householdId, p.recipientId, p.paymentAt, false);
+      continue;
+    }
     if (receipt.payable.paymentAt >= context.simulationStart)
       fail("SSA_CHANGED_PAYMENT", "Opening SSA history contains a current or future installment");
     validateNativeSsaMedicareReceipt(receipt, context);
+    exclusiveRoute(p.householdId, p.recipientId, p.paymentAt, false);
     const terminalReceipt = terminal.state.ssaMedicarePayments?.[receipt.id];
     if (receipt !== terminalReceipt && !same(receipt, terminalReceipt))
       fail("SSA_CHANGED_PAYMENT", "Committed native SSA opening history changed during replay");
     inherited.set(receipt.id, receipt);
   }
-  let next = 0;
+  let next = 0, nextLegacy = 0;
+  const declaredLegacy = input?.payments ?? [];
   for (const frontier of [...checkpoints, terminal]) {
+    while (nextLegacy < declaredLegacy.length && declaredLegacy[nextLegacy]!.payable.paymentAt < frontier.at) {
+      const { payable } = declaredLegacy[nextLegacy++]!;
+      exclusiveRoute(payable.householdId, payable.recipientId, payable.paymentAt, false);
+    }
     while (next < events.length && events[next]!.eventAt < frontier.at) {
       const event = events[next++]!;
       const paymentId = event.eventId.slice("ssa-medicare:".length);
@@ -398,7 +426,7 @@ export function validateSsaMedicareReplayHistory(
       // Requalify the source even when the entire receipt/proof was omitted.
       const source = nativeInput(event, input!.householdId, context, receipt?.bankCashBefore ?? Money.zero(USD));
       const { payment: qualified, raw } = qualifyNativeSsaMedicareInput(source);
-      verifyExclusiveMedicareRoute(participants ?? [], event, input!.householdId);
+      exclusiveRoute(input!.householdId, event.personId, event.eventAt, true);
       if (cashFlow?.incomes.some(wage => (wage.ownerId === event.personId || wage.ownerId === input!.householdId) &&
         wage.start <= event.eventAt && (wage.end === undefined || wage.end > event.eventAt) &&
         (wage.ownerId === input!.householdId || wage.householdWageSource?.original.family !== "wage")) ||
@@ -428,6 +456,8 @@ export function validateSsaMedicareReplayHistory(
     }
     else if (!expected.has(receipt.id) && !inherited.has(receipt.id))
       fail("SSA_CHANGED_PAYMENT", "Committed native SSA payment falls outside the qualified frontier");
+    const p = receipt.payable;
+    exclusiveRoute(p.householdId, p.recipientId, p.paymentAt, false);
   }
   // Valid only alongside a fresh observation of this same immutable terminal
   // journal. That observation rebuilds every admitted native receipt from its
