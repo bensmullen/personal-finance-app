@@ -17,7 +17,7 @@ export HOME="$work/home" TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1
 export GF06_BUILDROOT="$work/buildroot-2025.02.20"
 export GF06_FETCHED="$work/fetched" GF06_ADMITTED="$work/admitted"
 
-for tool in curl flock gpg readelf xz xzcat; do
+for tool in cc curl flock gpg readelf timeout xz xzcat; do
   command -v "$tool" >/dev/null || { printf 'Missing host prerequisite %s\n' "$tool" >&2; exit 1; }
 done
 
@@ -69,17 +69,14 @@ bounded "record source and license declarations" /bin/bash -c \
 bounded "check package download plan" python3 "$recipe/source.py" plan "$GF06_BUILDROOT" "$work/packages.json"
 bounded "admit pinned source archives" "${build[@]}" source
 
-# Generate a full config from the authenticated, Buildroot-patched BusyBox.
-# KCONFIG_ALLCONFIG applies the required choices during allnoconfig, so newly
-# visible options receive the same all-no treatment as other optional symbols.
+# Use the host producer in the authenticated, Buildroot-patched BusyBox tree.
 busybox="$out/build/busybox-1.37.0"
 bounded "prepare admitted BusyBox source" "${build[@]}" busybox-patch
-bounded "generate closed BusyBox configuration" env KCONFIG_ALLCONFIG="$recipe/busybox.config" \
-  KCONFIG_NOTIMESTAMP=1 make -C "$busybox" allnoconfig
-cp -- "$busybox/.config" busybox.config
-bounded "resolve BusyBox with Buildroot fixups" "${build[@]}" busybox-configure
-bounded "check resolved BusyBox configuration" python3 "$recipe/audit.py" busybox \
-  "$GF06_BUILDROOT/busybox.config" "$busybox/.config"
+resolved="$GF06_BUILDROOT/busybox.config"
+python3 "$recipe/busybox-config.py" resolve "$busybox" "$resolved"
+bounded "resolve BusyBox with Buildroot fixups" timeout --kill-after=5s 120s \
+  "${build[@]}" busybox-configure </dev/null
+python3 "$recipe/busybox-config.py" post-fixup "$busybox" "$resolved"
 bounded "build pinned guest" "${build[@]}"
 bounded "audit and stage candidate artifacts" python3 "$recipe/audit.py" "$work" "$out" "$probe" "$@"
 mv -- "$work/publish" "$destination"
