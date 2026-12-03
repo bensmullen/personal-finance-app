@@ -1,5 +1,35 @@
 # GF-06 adapter compatibility
 
+## Staged review and the native barrier
+
+In Codex `rust-v0.172.0` at commit
+`3d86e43b075adeba2193ec5c22ac92f55afd82e6`, `turn/start` submits input and
+returns an InProgress turn. The pinned implementation exposes no documented
+prepared/release handshake there. Core turn handling can pre-compact before
+prompt hooks run. A hook event or turn acknowledgement alone cannot prove
+that model generation was withheld. These are source observations. Running
+host configuration, hook trust and enforcement need separate evidence.
+[turn/start](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/app-server/src/request_processors/turn_processor.rs#L741-L804) ·
+[Pre-turn compaction](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/session/turn.rs#L243-L284) ·
+[Prompt hooks](https://github.com/openai/codex/blob/3d86e43b075adeba2193ec5c22ac92f55afd82e6/codex-rs/core/src/session/turn.rs#L458-L468)
+
+The offline composition validates proof binding and order. External host
+enforcement remains unimplemented and unqualified, including pre-turn
+compaction, MCP and other auxiliary paths, actual hook trust and bypass
+resistance across the process tree. This increment establishes neither a
+supported Mac egress/write barrier nor a provider hard ceiling. Native
+inventory remains unverified. There is no native launcher, private API,
+custom model proxy or credential change, approval profile change, or
+dependency on Desktop/CLI session synchronization.
+
+The next local host qualification requires separate bounded approval.
+Hard model ceiling, effective policy and usage, kill and stop, late
+settlement and terminal acknowledgement each require evidence before local
+certification. Cloud certification follows separately. Authenticated
+first-party Remote can support optional human inspection or intervention
+after independent evidence binds that surface to the actual session.
+GF-06 stays open and #369 remains blocked.
+
 Issue #368 owns this checkpoint. The runner adapter and optional preflight
 planner are tooling-only. Continue with operator-run V3 and ordinary GitHub CI.
 

@@ -33,12 +33,15 @@ export function supervisedHandoff(raw, supervisor, host) {
 // Read actual UserPromptSubmit output from the protected worktree. A native
 // host would have to establish this barrier independently before calling here.
 // This port only reviews evidence and has no transition or native call.
-export function reviewHookPreparedForAdmission(raw, supervisor, handoff, target, input, host) {
+export function reviewHookPreparedForAdmission(raw, supervisor, handoff, target, input, host, consume) {
   const session = exactFields(target, ['session', 'turn', 'barrier'], 'HANDOFF_SESSION_FIELDS');
   requireResource([session.session, session.turn].every((value) => typeof value === 'string' && identifier.test(value)),
     'HANDOFF_SESSION');
   resourceRef(session.barrier);
-  return supervisor.withFreshHandoff(raw, 'prepared', (authority) => reviewPrepared(authority, handoff, session, input, host));
+  return supervisor.withFreshHandoff(raw, 'prepared', (authority) => {
+    const review = reviewPrepared(authority, handoff, session, input, host);
+    return consume ? consume(review, authority, session) : review;
+  });
 }
 
 function reviewPrepared({ request, intent, observed, verify, gate, live, now, consumedNonces }, handoff, session, input, host) {

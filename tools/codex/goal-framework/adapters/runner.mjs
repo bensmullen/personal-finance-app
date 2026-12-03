@@ -88,14 +88,7 @@ export function createRunnerAdapter({ surface, repository, host }) {
     return { identity, auth, workspace, authority, live };
   }
 
-  function dispatch(operation, request, checkpoint) {
-    const runtime = loadRuntime();
-    if (!certified(runtime) || typeof host.commitEffect !== 'function') {
-      return reply(operation, 'unavailable', { reason: 'native-profile-uncertified' });
-    }
-    if (surface === 'cloud') {
-      resourceAttest(verify, 'adapter_local_certification_before_cloud', { repository });
-    }
+  function validateStart(operation, request, checkpoint, runtime) {
     const { identity, auth, workspace, authority, live } = ready(request.task_issue, operation);
     const { grant, runnerBinding } = live;
     const budget = grant?.budget_reservation_ref;
@@ -116,7 +109,7 @@ export function createRunnerAdapter({ surface, repository, host }) {
     requireResource(digest(request.grant) === digest(grantRef)
       && workspace.authorization_id === validated.authorization_id
       && workspace.receipt_status === 'prepared', 'ADAPTER_GRANT_IDENTITY');
-    if (run.status !== 'reserved') return reply(operation, 'reconcile', { reservation: budget });
+    if (run.status !== 'reserved') return { budget, inactive: true };
     requireResource(run.native_run_id === null && run.reservation.estimated_ceiling > 0
       && run.reservation.max_admitted_model_calls > 0 && run.reservation.limits.cleanup_reserve > 0
       && resourceTime(authority.now) < resourceTime(run.reservation.limits.execution_deadline), 'ADAPTER_BUDGET');
@@ -159,6 +152,20 @@ export function createRunnerAdapter({ surface, repository, host }) {
     } else {
       requireResource(task.checkpoint === null, 'ADAPTER_RESUME_REQUIRED');
     }
+    return { auth, workspace, live, budget, run, task, validated, grantRef, runnerBinding, previous };
+  }
+
+  function dispatch(operation, request, checkpoint) {
+    const runtime = loadRuntime();
+    if (!certified(runtime) || typeof host.commitEffect !== 'function') {
+      return reply(operation, 'unavailable', { reason: 'native-profile-uncertified' });
+    }
+    if (surface === 'cloud') {
+      resourceAttest(verify, 'adapter_local_certification_before_cloud', { repository });
+    }
+    const start = validateStart(operation, request, checkpoint, runtime);
+    if (start.inactive) return reply(operation, 'reconcile', { reservation: start.budget });
+    const { auth, workspace, live, budget, run, task, validated, grantRef, runnerBinding, previous } = start;
     // No Goals, subagent, escalation or merge operation is exposed by V1.
     const intent = { schema: 'PFM_ADAPTER_INTENT_V1', operation, repository, surface, task_issue: task.task_issue,
       idempotency_key: digest(['native-start', repository, budget.id]), grant: grantRef, reservation: budget,
@@ -277,6 +284,31 @@ export function createRunnerAdapter({ surface, repository, host }) {
     },
     launch(raw) {
       return dispatch('launch', copy(raw));
+    },
+    inspectStagedRuntime() {
+      requireResource(surface === 'local', 'STAGED_ADMISSION_LOCAL_ONLY');
+      const runtime = loadRuntime();
+      requireResource(Object.values(identityOf(runtime)).every((value) => value !== null), 'ADAPTER_RUNTIME_IDENTITY');
+      return { runtime_digest: digest(runtime), resource_profile: runtime.resource_profile };
+    },
+    reviewStagedInitial(raw, binding) {
+      requireResource(surface === 'local', 'STAGED_ADMISSION_LOCAL_ONLY');
+      const runtime = loadRuntime();
+      requireResource(certified(runtime), 'STAGED_ADMISSION_UNCERTIFIED_CONTROLS');
+      requireResource(digest(runtime) === binding.runtime_digest, 'STAGED_ADMISSION_RUNTIME_CHANGED');
+      const start = validateStart('launch', copy(raw), null, runtime);
+      requireResource(!start.inactive && digest(start.budget) === digest(binding.reservation), 'STAGED_ADMISSION_RESERVATION');
+      const { task, workspace, live, validated, grantRef, runnerBinding } = start;
+      const hook = binding.hook;
+      requireResource(task.intent === null && task.resource === binding.resource
+        && task.task_revision === binding.task_revision && task.lineage_id === binding.lineage_id
+        && digest(workspace.reference) === digest(hook.workspace)
+        && workspace.authorization_id === hook.authorization_id && workspace.receipt_digest === hook.receipt_digest
+        && workspace.owner === hook.session && digest(live.input.observation) === hook.observation_digest
+        && digest(live.input.remote) === digest(hook.remote), 'STAGED_ADMISSION_PREPARED_BINDING');
+      return { grant: grantRef, runner_binding: { id: runnerBinding.id, digest: digest(runnerBinding) },
+        workspace: workspace.reference, authorization_id: validated.authorization_id, fence: task.fence,
+        deadline: live.context.session.deadline };
     },
     observe(raw) {
       const binding = copy(raw);

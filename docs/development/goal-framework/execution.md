@@ -116,6 +116,41 @@ contains no production installation for those services.
    Keep the supervised result `PREPARATION_ONLY` while the independent
    pre-write and pre-charge handshake is unresolved.
 
+## Staged local initial admission (offline)
+
+The stage starts from a fresh, issue-backed `new` handoff on the global
+supervisor gate. Read the actual GF-05 reservation and verify the underlying
+initial implementation record with a separate authority. Confirm that the
+branch has no remote feature ref, the worktree has no receipt, and the
+reviewed runtime and resource profile match the reservation. Before any
+envelope, authenticate a current external policy and enforcement witness
+covering both model egress and repository writes for the full native process
+tree. Persist the reference-bound intent and confirm its journal generation.
+GF-05 stays reserved throughout. The offline adapter emits no envelope.
+
+The disposable composition supplies the actual merged `UserPromptSubmit`
+hook only after observing that durable intent. It prepares GF-03 from the
+non-owning PREPARED receipt while GF-05 remains reserved. A single fresh
+gate checks actual Git and hook observations, the same stage and reservation,
+the current process/session/turn-bound external witness, GF-03 prepared
+state and the ordinary runner's grant, runtime, profile and context checks.
+The result is `NON_RELEASING`. No writer claim, GF-05 begin/start, native
+effect or model request occurs. Resume, steer, fork and cloud are outside
+this stage. Manual operator task start remains independent.
+
+An unresolved intent fences new bootstrap and other staged admissions.
+Expiry, conflicting evidence, failed durability readback and lost or late
+replies leave the journal and accounting available for reconciliation.
+Explicit nonstart reconciliation takes the same global gate with separate,
+short-lived cleanup-only authority. It compares the immutable Git-ready
+binding with a fresh read-only bootstrap inspection that sees an absent or
+valid closed receipt. It requires independent proof of no envelope or a
+stopped process, with no possible future writer, and a matching GF-05
+`terminal`/`not_started` observation with null native run ID. Cleanup works
+after the original admission expires or is revoked. It records a tombstone
+and leaves settlement in GF-05. Prepared, active or ambiguous receipts,
+unexpected Git drift, and incomplete proof keep the fence.
+
 ## External operator task start (bounded GF-06 increment)
 
 `tools/codex/goal-framework/adapters/operator-task-start.mjs` consolidates the

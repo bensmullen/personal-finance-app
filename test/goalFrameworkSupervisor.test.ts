@@ -299,5 +299,66 @@ describe("GF-06 supervised preparation protocol", () => {
     expect(() => journal.begin(binding(101), gate)).toThrow("PREPARATION_CAPACITY_UNAVAILABLE");
     expect(journal.begin(binding(1), gate).created).toBe(false);
   });
+
+  it("keeps one staged slot across restart and preserves compact terminal bindings alongside older records", () => {
+    const { journal, reopen, binding, gate, evidence, file, currentState, allowRelease } = journalFixture();
+    allowRelease();
+    const records = Array.from({ length: 11 }, (_, index) => binding(index + 1));
+    for (const item of records) {
+      journal.begin(item, gate);
+      journal.finish(item, "git-ready", evidence, gate);
+      expect(journal.observeStage(item)).toBeNull();
+    }
+    const makeFields = (index: number) => ({
+      reservation: ref(`reservation-${index}`), runtime_digest: digest("exact-runtime"),
+      barrier: ref("compact-barrier"), scope_digest: digest([["src/allowed.ts"], "product"]), expires_at: request.expires_at,
+    });
+    const before = readFileSync(file).length;
+    const first = records[0]!;
+    const second = records[1]!;
+    currentState.fault("after");
+    expect(() => journal.armStage(first, makeFields(1), gate)).toThrow("fixture lost commit acknowledgement");
+    currentState.fault(null);
+    const armed = reopen().observeStage(first);
+    expect(armed.reference.digest).toBe(digest(armed.binding));
+    expect(reopen().armStage(first, makeFields(1), gate)).toEqual(armed);
+    expect(() => reopen().armStage(first, makeFields(2), gate)).toThrow("STAGED_ADMISSION_CONFLICT");
+    expect(() => reopen().armStage(second, makeFields(2), gate)).toThrow("STAGED_ADMISSION_CAPACITY");
+    expect(() => reopen().begin(binding(12), gate)).toThrow("PREPARATION_CAPACITY_UNAVAILABLE");
+    expect(() => reopen().finishStage(first, ref("wrong-intent"), evidence, gate)).toThrow("STAGED_ADMISSION_CONFLICT");
+    expect(reopen().finishStage(first, armed.reference, evidence, gate)).toEqual({ ...armed, status: "nonstart", terminal: evidence });
+    const oneStageBytes = readFileSync(file).length - before;
+    expect(oneStageBytes).toBeLessThan(600);
+    expect(() => reopen().armStage(second, makeFields(1), gate)).toThrow("STAGED_ADMISSION_CAPACITY");
+    expect(() => reopen().armStage(first, makeFields(1), gate)).toThrow("STAGED_ADMISSION_CONFLICT");
+    for (const [index, item] of records.slice(1, 10).entries()) {
+      const stage = journal.armStage(item, makeFields(index + 2), gate);
+      journal.finishStage(item, stage.reference, evidence, gate);
+    }
+    expect(readFileSync(file).length - before).toBeLessThanOrEqual(10 * (oneStageBytes + 4));
+    expect(reopen().observeStage(records[10]!)).toBeNull();
+  });
+
+  it("fences a partially persisted stage or cleanup under the existing durability witness", () => {
+    for (const [phase, arming] of [["after-write", true], ["after-rename", false]] as const) {
+      const { journal, reopen, binding, gate, evidence, failWrite, allowRelease } = journalFixture();
+      allowRelease();
+      const item = binding();
+      journal.begin(item, gate);
+      journal.finish(item, "git-ready", evidence, gate);
+      const fields = { reservation: ref("reserved"), barrier: ref("external-barrier"),
+        runtime_digest: digest("runtime"), scope_digest: digest("scope"), expires_at: request.expires_at };
+      const stage = arming ? null : journal.armStage(item, fields, gate);
+      failWrite(phase);
+      expect(() => stage ? journal.finishStage(item, stage.reference, evidence, gate)
+        : journal.armStage(item, fields, gate)).toThrow(phase);
+      if (phase === "after-write") {
+        expect(() => reopen().observeStage(item)).toThrow("PREPARATION_JOURNAL_RECOVERY");
+        expect(() => reopen().begin(binding(2), gate)).toThrow("PREPARATION_JOURNAL_RECOVERY");
+      } else {
+        expect(() => reopen()).toThrow("PREPARATION_JOURNAL_COMMIT_UNKNOWN");
+      }
+    }
+  });
 });
 

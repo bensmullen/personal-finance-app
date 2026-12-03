@@ -16,15 +16,17 @@ const { createBootstrapHost } = await load("adapters/bootstrap-host");
 const { openPreparationJournal } = await load("adapters/preparation-journal");
 const { createSupervisedPreparation, readPreparationRequest } = await load("adapters/supervised-preparation");
 const { supervisedHandoff, reviewHookPreparedForAdmission } = await load("adapters/supervised-handoff");
+const { createStagedLocalAdmission } = await load("adapters/staged-local-admission");
 
 const repository = "bensmullen/personal-finance-app";
 const origin = `https://github.com/${repository}.git`;
 const branch = "codex/lifecycle";
 const head = "a".repeat(40);
 const nextHead = "b".repeat(40);
-const ref = (id: string) => ({ id, digest: digest(id) });
-const recordRef = (record: { id: string }) => ({ id: record.id, digest: digest(record) });
-const at = (minutes: number) => new Date(Date.UTC(2026, 0, 1, 0, minutes)).toISOString();
+type Reference = { id: string; digest: string };
+const ref = (id: string): Reference => ({ id, digest: digest(id) });
+const recordRef = (record: { id: string }): Reference => ({ id: record.id, digest: digest(record) });
+const at = (minutes: number, milliseconds = 0) => new Date(Date.UTC(2026, 0, 1, 0, minutes, 0, milliseconds)).toISOString();
 const worker = "local-turn";
 const primary = "src/primary.ts";
 const sibling = "src/sibling.ts";
@@ -80,6 +82,21 @@ function body(paths = [primary], target = branch, eol = "\n") {
 
 function envelope(schema: string, id = schema.toLowerCase()) {
   return { schema, repository, id, revision: 1, created_at: at(0), producer, references: [] };
+}
+
+function runnerInventory(selected: typeof profile, controlRevision: string) {
+  const capability = { status: "verified", evidence: [ref("fixture-control-observation")] };
+  const runner = { ...envelope("RUNNER_CAPABILITIES_V1", `runner-${selected.surface}`),
+    surface: selected.surface, product: "synthetic-runner", runtime_version: "installed-version",
+    tool_version: "installed-tool", authentication_ref: ref(`fixture-auth-${selected.surface}`),
+    operations: Object.fromEntries(Object.keys(schemas.RUNNER_CAPABILITIES_V1.properties.operations.properties)
+      .map((name) => [name, capability])) };
+  return { runner, transport: "fixture-transport", config_digest: digest("fixture-config"),
+    permissions_digest: digest("fixture-permissions"), control_revision: controlRevision,
+    runtime: selected.runtime, resource_profile: recordRef(selected), native: Object.fromEntries([
+      "hard_ceiling", "deadline_watchdog", "host_isolation", "foreground_capacity", "kill_switch", "publication_fence",
+      "late_usage", "artifact_retention", "credential_separation", "native_identity",
+    ].map((name) => [name, capability])) };
 }
 
 type PrepareOptions = {
@@ -283,7 +300,38 @@ function fixture({ realResources = false, parserPython }: { realResources?: bool
 
   return { journal, ledger, resourceLedger, preparationInputs, reserve, prepare, started, claimed, closeUnpublished, withContext, publication, event, submit, reopen, denied, otherDirectory,
     verify, boundaries, parseSaved, clock: () => now,
-    fault: (phase: string | null) => { phaseFault = phase; }, time: (minutes: number) => { now = at(minutes); } };
+    fault: (phase: string | null) => { phaseFault = phase; },
+    time: (minutes: number, milliseconds = 0) => { now = at(minutes, milliseconds); } };
+}
+
+function runnerGrant(input: ReturnType<ReturnType<typeof fixture>["prepare"]>,
+  selected: typeof profile, runtime: ReturnType<typeof runnerInventory>) {
+  const { runner } = runtime;
+  const receipt = input.observation.receipt;
+  const keys = { repository, goal_issue: input.goal.goal_issue, goal_revision: input.goal.control_revision,
+    goal_control_digest: goalControlDigest(input.goal), task_issue: input.issue.number,
+    task_revision: input.task_revision, lineage_id: input.lineage_id };
+  const identity = { repository, goal_issue: keys.goal_issue, goal_revision: keys.goal_revision,
+    task_issue: keys.task_issue, head_sha: input.workspace.head_sha };
+  const metadata = { surface: runner.surface, product: runner.product, runtime_version: runner.runtime_version,
+    tool_version: runner.tool_version, authentication_ref: runner.authentication_ref, transport: runtime.transport,
+    config_digest: runtime.config_digest, permissions_digest: runtime.permissions_digest,
+    control_revision: runtime.control_revision, runtime: runtime.runtime, resource_profile: runtime.resource_profile };
+  const grantId = `execution-${receipt.authorization_id}`;
+  const workspaceRef = recordRef(input.workspace);
+  const runnerBinding = { ...envelope("RUNNER_PROFILE_BINDING_V1", `binding-${receipt.authorization_id}`), ...keys,
+    runner_ref: recordRef(runner), resource_profile_ref: recordRef(selected), budget_reservation_ref: input.budget,
+    workspace_receipt_ref: workspaceRef, grant_id: grantId, authorization_id: receipt.authorization_id,
+    writer_fence: input.workspace.writer_fence, surface: selected.surface, transport: runtime.transport,
+    config_digest: runtime.config_digest, permissions_digest: runtime.permissions_digest, control_revision: runtime.control_revision,
+    runtime: selected.runtime, model: selected.model, reasoning: selected.reasoning, expires_at: at(30), revocation_ref: null as Reference | null };
+  const grant = { ...envelope("EXECUTION_GRANT_V1", grantId), ...keys, references: [recordRef(runnerBinding)],
+    issue_body_digest: receipt.body_digest, branch, head_sha: identity.head_sha, v3_marker: "PFM_TASK_V3",
+    workspace_receipt_ref: workspaceRef, scope_census_ref: recordRef(input.census), runtime_profile_ref: recordRef(runner),
+    budget_reservation_ref: input.budget, writer_fence: input.workspace.writer_fence,
+    authorization_id: receipt.authorization_id, expires_at: at(30), revocation_ref: null as Reference | null };
+  const context = { telemetry: null, session: { opened_at: at(0), deadline: at(20), lineage_deadline: at(90) } };
+  return { identity, input, grant, runnerBinding, context, keys, metadata, grantId };
 }
 
 describe("GF-06 offline adapter composition", () => {
@@ -321,42 +369,10 @@ describe("GF-06 offline adapter composition", () => {
     function configured(input: ReturnType<typeof f.prepare>, selected: typeof profile) {
       const receipt = input.observation.receipt;
       const reservation = resources.lookup(input.budget.id).reservation;
-      const identity = { repository, goal_issue: reservation.goal_issue, goal_revision: reservation.goal_revision,
-        task_issue: reservation.task_issue, head_sha: input.workspace.head_sha };
-      const keys = { repository, goal_issue: reservation.goal_issue, goal_revision: reservation.goal_revision,
-        goal_control_digest: reservation.goal_control_digest, task_issue: reservation.task_issue,
-        task_revision: reservation.task_revision, lineage_id: reservation.lineage_id };
-      const capability = { status: "verified", evidence: [ref("fixture-control-observation")] };
-      const runner = { ...envelope("RUNNER_CAPABILITIES_V1", `runner-${selected.surface}`),
-        surface: selected.surface, product: "synthetic-runner", runtime_version: "installed-version",
-        tool_version: "installed-tool", authentication_ref: ref(`fixture-auth-${selected.surface}`),
-        operations: Object.fromEntries(Object.keys(schemas.RUNNER_CAPABILITIES_V1.properties.operations.properties)
-          .map((name) => [name, capability])) };
-      const runtime = { runner, transport: "fixture-transport", config_digest: digest("fixture-config"),
-        permissions_digest: digest("fixture-permissions"), control_revision: f.parseSaved(input.issue).parser_revision,
-        runtime: selected.runtime, resource_profile: recordRef(selected), native: Object.fromEntries([
-          "hard_ceiling", "deadline_watchdog", "host_isolation", "foreground_capacity", "kill_switch", "publication_fence",
-          "late_usage", "artifact_retention", "credential_separation", "native_identity",
-        ].map((name) => [name, capability])) };
-      const metadata = { surface: runner.surface, product: runner.product, runtime_version: runner.runtime_version,
-        tool_version: runner.tool_version, authentication_ref: runner.authentication_ref, transport: runtime.transport,
-        config_digest: runtime.config_digest, permissions_digest: runtime.permissions_digest,
-        control_revision: runtime.control_revision, runtime: runtime.runtime, resource_profile: runtime.resource_profile };
-      const grantId = `execution-${receipt.authorization_id}`;
-      const workspaceRef = recordRef(input.workspace);
-      const runnerBinding = { ...envelope("RUNNER_PROFILE_BINDING_V1", `binding-${receipt.authorization_id}`), ...keys,
-        runner_ref: recordRef(runner), resource_profile_ref: recordRef(selected), budget_reservation_ref: input.budget,
-        workspace_receipt_ref: workspaceRef, grant_id: grantId, authorization_id: receipt.authorization_id,
-        writer_fence: input.workspace.writer_fence, surface: selected.surface, transport: runtime.transport,
-        config_digest: runtime.config_digest, permissions_digest: runtime.permissions_digest, control_revision: runtime.control_revision,
-        runtime: selected.runtime, model: selected.model, reasoning: selected.reasoning, expires_at: at(30), revocation_ref: null };
-      const grant = { ...envelope("EXECUTION_GRANT_V1", grantId), ...keys, references: [recordRef(runnerBinding)],
-        issue_body_digest: receipt.body_digest, branch, head_sha: identity.head_sha, v3_marker: "PFM_TASK_V3",
-        workspace_receipt_ref: workspaceRef, scope_census_ref: recordRef(input.census), runtime_profile_ref: recordRef(runner),
-        budget_reservation_ref: input.budget, writer_fence: input.workspace.writer_fence,
-        authorization_id: receipt.authorization_id, expires_at: at(30), revocation_ref: null };
-      const context = { telemetry: null, session: { opened_at: at(0), deadline: at(20), lineage_deadline: at(90) } };
-      const live = { identity, input, grant, runnerBinding, context };
+      const runtime = runnerInventory(selected, f.parseSaved(input.issue).parser_revision);
+      const { runner } = runtime;
+      const { keys, metadata, grantId, ...live } = runnerGrant(input, selected, runtime);
+      const { identity, grant, runnerBinding } = live;
       const grantInputs = { goal: input.goal, approval: input.approval, taskAlignment: input.alignment,
         savedBody: input.issue.body, census: input.census, scopeRequirements: input.routes, workspace: input.workspace,
         runner, reservation, runtimeIdentity: metadata, runnerBinding, resourceProfile: selected };
@@ -1018,14 +1034,22 @@ function offlineBootstrap(git: GitFixture, f: ReturnType<typeof fixture>, fault?
   type ReconcileRead = (limits: { signal: AbortSignal; timeout_ms: number; max_observations: number }) => unknown;
   let readReconciliation: ReconcileRead = () => undefined;
   let dropGateReply = false;
+  let gateHeld = false;
   const host = { verify: f.verify, clock: f.clock, consumedNonces: new Set<string>(),
+    resources: f.resourceLedger,
     withGate: <T>(_request: typeof request, operation: string, action: Locked<T>) => {
-      const result = action(ref(`gate-${operation}`));
-      if (dropGateReply) {
-        dropGateReply = false;
-        throw new Error("fixture lost gate acknowledgement");
+      if (gateHeld) throw new Error("nested supervisor gate");
+      gateHeld = true;
+      try {
+        const result = action(ref(`gate-${operation}`));
+        if (dropGateReply) {
+          dropGateReply = false;
+          throw new Error("fixture lost gate acknowledgement");
+        }
+        return result;
+      } finally {
+        gateHeld = false;
       }
-      return result;
     },
     loadLive: () => {
       if (fault === "changed-issue" && sha256(live.issue.body) !== request.issue_body_digest) stages.add("live:changed");
@@ -1072,6 +1096,9 @@ function offlineBootstrap(git: GitFixture, f: ReturnType<typeof fixture>, fault?
   return { supervisor, reopen: () => createSupervisedPreparation({ journal: openPreparationJournal(options), bootstrap, host }),
     baseline, update: (changes: Partial<typeof baseline>) => { live = { ...baseline, ...changes }; },
     envelope, effects: () => effects, observe, input, target, parent, journalOptions: options,
+    observeStage: () => journal.observeStage(binding),
+    gateMatches: ({ request: current, operation, gate }: { request: unknown; operation: string; gate: Reference }) =>
+      gateHeld && canonicalJson(current) === approvedRequest && digest(gate) === digest(ref(`gate-${operation}`)),
     timeoutWitness: () => timedOut, readyWitnesses, loadReady, clearReady: () => readyRecords.clear(),
     stages: () => [...stages], diagnostics: () => [...stages].join(", "),
     dropNextGateReply: () => { dropGateReply = true; },
@@ -1089,41 +1116,48 @@ function actualHook(git: GitFixture, target: string, issue: string) {
   };
 }
 
-function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
-  const { supervisor, baseline, update, envelope, effects, observe, input, target, parent, diagnostics } = offlineBootstrap(git, f);
+function prepareWithActualHook<T>(git: GitFixture, f: ReturnType<typeof fixture>,
+  beforeSubmit?: (offline: ReturnType<typeof offlineBootstrap>) => { reserved: ReturnType<typeof f.reserve>; value: T },
+  { exerciseRefusals = true }: { exerciseRefusals?: boolean } = {}) {
+  const offline = offlineBootstrap(git, f);
+  const { supervisor, baseline, update, envelope, effects, observe, input, target, parent, diagnostics } = offline;
   const { request } = envelope;
-  const reject = (changes: Parameters<typeof update>[0], reason: string) => {
-    update(changes);
-    expect(() => supervisor.prepare(envelope)).toThrow(reason);
-    update({});
-  };
-  expect(() => supervisor.prepare({ ...envelope, approval: { ...envelope.approval, proof: ref("forged") } }))
-    .toThrow("pm_exact_preparation_approval");
-  expect(() => supervisor.prepare({ ...envelope, approval: input.approval })).toThrow("PREPARATION_APPROVAL_FIELDS");
-  reject({ issue: { ...baseline.issue, repository: "foreign/repository" } }, "SAVED_ISSUE_IDENTITY");
-  reject({ issue: { ...baseline.issue, number: 999 } }, "SAVED_ISSUE_IDENTITY");
-  reject({ issue: { ...baseline.issue, state: "closed" } }, "SAVED_ISSUE_IDENTITY");
-  reject({ issue: { ...baseline.issue, body: body([primary], "codex/other") } }, "PREPARATION_V3");
-  reject({ parser: { ...baseline.parser, source: root + "\n" } }, "PREPARATION_PARSER_PIN");
-  reject({ task: { ...baseline.task, task_revision: 2 } }, "PREPARATION_TASK");
-  reject({ task: { ...baseline.task, lineage_id: "foreign-lineage" } }, "PREPARATION_TASK");
-  reject({ alignment: { ...baseline.alignment, unresolved: ["missing-decision"] } }, "UNRESOLVED_OR_CONFLICTING_ALIGNMENT");
-  reject({ census: { ...baseline.census, id: "foreign-census" } }, "PREPARATION_TASK");
-  reject({ allowance: { ...baseline.allowance, processes: 0 } }, "PREPARATION_ALLOWANCE");
-  for (const boundary of ["pm_exact_preparation_approval", "preparation_live_control_and_host", "task_dependencies_satisfied",
-    "preparation_admissions_open", "preparation_host_allowance", "preparation_global_gate", "bootstrap_readonly_host_isolation",
-    "merged_supervised_bootstrap"]) {
-    f.denied.add(boundary);
-    expect(() => supervisor.prepare(envelope)).toThrow(boundary);
-    f.denied.delete(boundary);
+  if (exerciseRefusals) {
+    const reject = (changes: Parameters<typeof update>[0], reason: string) => {
+      update(changes);
+      expect(() => supervisor.prepare(envelope)).toThrow(reason);
+      update({});
+    };
+    expect(() => supervisor.prepare({ ...envelope, approval: { ...envelope.approval, proof: ref("forged") } }))
+      .toThrow("pm_exact_preparation_approval");
+    expect(() => supervisor.prepare({ ...envelope, approval: input.approval })).toThrow("PREPARATION_APPROVAL_FIELDS");
+    reject({ issue: { ...baseline.issue, repository: "foreign/repository" } }, "SAVED_ISSUE_IDENTITY");
+    reject({ issue: { ...baseline.issue, number: 999 } }, "SAVED_ISSUE_IDENTITY");
+    reject({ issue: { ...baseline.issue, state: "closed" } }, "SAVED_ISSUE_IDENTITY");
+    reject({ issue: { ...baseline.issue, body: body([primary], "codex/other") } }, "PREPARATION_V3");
+    reject({ parser: { ...baseline.parser, source: root + "\n" } }, "PREPARATION_PARSER_PIN");
+    reject({ task: { ...baseline.task, task_revision: 2 } }, "PREPARATION_TASK");
+    reject({ task: { ...baseline.task, lineage_id: "foreign-lineage" } }, "PREPARATION_TASK");
+    reject({ alignment: { ...baseline.alignment, unresolved: ["missing-decision"] } }, "UNRESOLVED_OR_CONFLICTING_ALIGNMENT");
+    reject({ census: { ...baseline.census, id: "foreign-census" } }, "PREPARATION_TASK");
+    reject({ allowance: { ...baseline.allowance, processes: 0 } }, "PREPARATION_ALLOWANCE");
+    for (const boundary of ["pm_exact_preparation_approval", "preparation_live_control_and_host", "task_dependencies_satisfied",
+      "preparation_admissions_open", "preparation_host_allowance", "preparation_global_gate", "bootstrap_readonly_host_isolation",
+      "merged_supervised_bootstrap"]) {
+      f.denied.add(boundary);
+      expect(() => supervisor.prepare(envelope)).toThrow(boundary);
+      f.denied.delete(boundary);
+    }
+    f.time(5);
+    expect(() => supervisor.prepare(envelope)).toThrow("PREPARATION_ALLOWANCE");
+    f.time(1);
+    expect(effects()).toBe(0);
   }
-  f.time(5);
-  expect(() => supervisor.prepare(envelope)).toThrow("PREPARATION_ALLOWANCE");
-  f.time(1);
-  expect(effects()).toBe(0);
   const readiness = supervisor.prepare(envelope);
   expect(readiness.status, diagnostics()).toBe("git-ready");
-  expect(supervisor.prepare(envelope)).toEqual(readiness);
+  if (exerciseRefusals) {
+    expect(supervisor.prepare(envelope)).toEqual(readiness);
+  }
   expect(effects()).toBe(1);
   expect(observe().receipt.status).toBe("absent");
   if (f.resourceLedger) expect(() => f.resourceLedger.lookup("reservation-1")).toThrow("UNKNOWN_RESERVATION");
@@ -1131,8 +1165,10 @@ function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
   const handoff = supervisedHandoff(envelope, supervisor, { verify: f.verify });
   expect(handoff).toMatchObject({ status: "PREPARATION_ONLY", native: "HANDOFF_UNVERIFIED", trust: "unknown", session: null, directory: target,
     prompt: "PFM_TASK_ISSUE: 365" });
-  expect(() => supervisedHandoff({ ...envelope, approval: { ...envelope.approval, proof: ref("wrong-pm-proof") } },
-    supervisor, {})).toThrow("PREPARATION_REQUEST_CONFLICT");
+  if (exerciseRefusals) {
+    expect(() => supervisedHandoff({ ...envelope, approval: { ...envelope.approval, proof: ref("wrong-pm-proof") } },
+      supervisor, {})).toThrow("PREPARATION_REQUEST_CONFLICT");
+  }
   const config = readFileSync(new URL("../.codex/config.toml", import.meta.url));
   const inventoryEvidence = { id: "fixture-hook-inventory", digest: digest([sha256(root), sha256(config), target]) };
   const inventory = { status: "observed", trust: "observed", evidence: inventoryEvidence };
@@ -1141,21 +1177,26 @@ function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
     digest(current) === envelope.approval.request_digest && [inventory, pending,
       { status: "unavailable", trust: "unknown", evidence: ref("no-local-handshake") }]
       .some((known) => digest(known) === digest(observed)));
-  expect(supervisedHandoff(envelope, supervisor, { inventory: () => pending })).toMatchObject({
-    status: "PREPARATION_ONLY", native: "HANDOFF_APPROVAL_REQUIRED", trust: "pending", session: null,
-  });
-  expect(supervisedHandoff(envelope, supervisor, { inventory: () => inventory })).toMatchObject({
-    status: "PREPARATION_ONLY", native: "HANDOFF_UNVERIFIED", trust: "observed", session: null,
-  });
-  expect(supervisedHandoff(envelope, supervisor, { verify: f.verify, inventory: () => ({
-    status: "unavailable", trust: "unknown", evidence: ref("no-local-handshake"),
-  }) }).native).toBe("HANDOFF_UNAVAILABLE");
-  update({ task: { ...baseline.task, lineage_id: "revised-lineage" } });
-  expect(() => supervisedHandoff(envelope, supervisor, { verify: f.verify })).toThrow("PREPARATION_TASK");
-  update({});
+  if (exerciseRefusals) {
+    expect(supervisedHandoff(envelope, supervisor, { inventory: () => pending })).toMatchObject({
+      status: "PREPARATION_ONLY", native: "HANDOFF_APPROVAL_REQUIRED", trust: "pending", session: null,
+    });
+    expect(supervisedHandoff(envelope, supervisor, { inventory: () => inventory })).toMatchObject({
+      status: "PREPARATION_ONLY", native: "HANDOFF_UNVERIFIED", trust: "observed", session: null,
+    });
+    expect(supervisedHandoff(envelope, supervisor, { verify: f.verify, inventory: () => ({
+      status: "unavailable", trust: "unknown", evidence: ref("no-local-handshake"),
+    }) }).native).toBe("HANDOFF_UNAVAILABLE");
+    update({ task: { ...baseline.task, lineage_id: "revised-lineage" } });
+    expect(() => supervisedHandoff(envelope, supervisor, { verify: f.verify })).toThrow("PREPARATION_TASK");
+    update({});
+  }
   const host = { inventory: () => inventory };
   const session = { session: worker, turn: "hook-turn", barrier: ref("fixture-write-barrier") };
-  expect(() => reviewHookPreparedForAdmission(envelope, supervisor, handoff, session, input, host)).toThrow("HANDOFF_HOOK_PREPARED");
+  if (exerciseRefusals) {
+    expect(() => reviewHookPreparedForAdmission(envelope, supervisor, handoff, session, input, host)).toThrow("HANDOFF_HOOK_PREPARED");
+  }
+  const staged = beforeSubmit?.(offline);
   const issue = join(parent, "saved-issue.md");
   writeFileSync(issue, input.issue.body);
   const hook = actualHook(git, target, issue);
@@ -1174,8 +1215,9 @@ function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
     && value.session.turn === session.turn && value.workspace.receipt_owner === worker && value.workspace.writer_fence === 1
     && digest(value.receipt) === digest(observation.receipt));
   let barrierAvailable = false;
+  let boundBarrier = session.barrier;
   f.boundaries.set("handoff_live_nonwriting_barrier", (value) =>
-    barrierAvailable && digest(value.session.barrier) === digest(session.barrier));
+    barrierAvailable && digest(value.session.barrier) === digest(boundBarrier));
   const workspace = { schema: "WORKSPACE_RECEIPT_V1", repository, id: "workspace_receipt_v1", revision: 1,
     created_at: at(0), producer, references: [], task_issue: request.task_issue, directory: target,
     environment: observation.environment, origin_repository: repository, branch, issue_body_digest: request.issue_body_digest,
@@ -1185,33 +1227,40 @@ function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
   const prepared = { ...input, workspace, observation, remote };
   const reviewWith = (candidate = handoff, identity = session, supplied = prepared) =>
     reviewHookPreparedForAdmission(envelope, supervisor, candidate, identity, supplied, host);
-  expect(() => reviewWith()).toThrow("handoff_live_nonwriting_barrier");
-  barrierAvailable = true;
-  configDigest = digest("mismatched-hook-config");
-  expect(() => reviewWith()).toThrow("handoff_actual_hook_configuration");
-  configDigest = inventoryEvidence.digest;
-  expect(() => reviewHookPreparedForAdmission(envelope, supervisor, handoff, session, prepared, { inventory: () => pending }))
-    .toThrow("HANDOFF_NATIVE_TRUST");
-  for (const invalid of [{ ...session, turn: "wrong-turn" }, { ...session, session: "wrong-session" }]) {
-    expect(() => reviewWith(handoff, invalid)).toThrow(/HANDOFF_HOOK_/);
+  if (exerciseRefusals) {
+    expect(() => reviewWith()).toThrow("handoff_live_nonwriting_barrier");
   }
-  const forged = ref("copied-substitute-readiness");
-  expect(() => reviewWith({ ...handoff, git_ready: forged }, session,
-    { ...prepared, workspace: { ...workspace, ready_proof: forged } })).toThrow("HANDOFF_IDENTITY");
-  expect(() => reviewWith(handoff, session, { ...prepared, observation: { ...observation, dirty: true } }))
-    .toThrow("HANDOFF_OBSERVATION_CHANGED");
-  expect(() => reviewWith(handoff, session, { ...prepared, workspace: { ...workspace, writer_fence: 2 } }))
-    .toThrow("handoff_worker_session");
-  expect(() => reviewWith(handoff, session, { ...prepared, workspace: { ...workspace, receipt_owner: "foreign-owner" } }))
-    .toThrow("handoff_worker_session");
-  f.denied.add("preparation_admissions_open");
-  expect(() => reviewWith()).toThrow("preparation_admissions_open");
-  f.denied.delete("preparation_admissions_open");
+  barrierAvailable = true;
+  if (exerciseRefusals) {
+    configDigest = digest("mismatched-hook-config");
+    expect(() => reviewWith()).toThrow("handoff_actual_hook_configuration");
+    configDigest = inventoryEvidence.digest;
+    expect(() => reviewHookPreparedForAdmission(envelope, supervisor, handoff, session, prepared, { inventory: () => pending }))
+      .toThrow("HANDOFF_NATIVE_TRUST");
+    for (const invalid of [{ ...session, turn: "wrong-turn" }, { ...session, session: "wrong-session" }]) {
+      expect(() => reviewWith(handoff, invalid)).toThrow(/HANDOFF_HOOK_/);
+    }
+    const forged = ref("copied-substitute-readiness");
+    expect(() => reviewWith({ ...handoff, git_ready: forged }, session,
+      { ...prepared, workspace: { ...workspace, ready_proof: forged } })).toThrow("HANDOFF_IDENTITY");
+    expect(() => reviewWith(handoff, session, { ...prepared, observation: { ...observation, dirty: true } }))
+      .toThrow("HANDOFF_OBSERVATION_CHANGED");
+    expect(() => reviewWith(handoff, session, { ...prepared, workspace: { ...workspace, writer_fence: 2 } }))
+      .toThrow("handoff_worker_session");
+    expect(() => reviewWith(handoff, session, { ...prepared, workspace: { ...workspace, receipt_owner: "foreign-owner" } }))
+      .toThrow("handoff_worker_session");
+    f.denied.add("preparation_admissions_open");
+    expect(() => reviewWith()).toThrow("preparation_admissions_open");
+    f.denied.delete("preparation_admissions_open");
+  }
   const review = reviewWith();
   expect(review).toMatchObject({ status: "HOOK_PREPARED", authorization_id: observation.receipt.authorization_id,
     receipt_digest: observation.receipt.digest, session: worker, turn: "hook-turn" });
   let mutationCalls = 0;
-  return { input: { ...prepared, observation: review.observation, remote: review.remote, ...f.reserve(input) }, observe,
+  return { input: { ...prepared, observation: review.observation, remote: review.remote, ...(staged?.reserved ?? f.reserve(input)) },
+    staged: staged?.value,
+    observe, offline, handoff, host, session,
+    bindBarrier: (reference: Reference) => { boundBarrier = reference; },
     mutationCalls: () => mutationCalls,
     mutation(sessionId: string, turnId: string, path: string) {
       mutationCalls++;
@@ -1232,6 +1281,541 @@ function prepareWithActualHook(git: GitFixture, f: ReturnType<typeof fixture>) {
     stop: () => hook("Stop", worker, "hook-turn", { last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: disposable witness" }),
   };
 }
+
+function stagedAdmissionFixture({
+  stageEnds = 3, liveEnds = 3, contextEnds = 20,
+}: { stageEnds?: number; liveEnds?: number; contextEnds?: number } = {}) {
+  const git = disposableGit(temporary());
+  const f = fixture({ realResources: true, parserPython: git.python });
+  const resources = f.resourceLedger;
+  if (!resources) throw new Error("missing fixture resource ledger");
+  const runtime = runnerInventory(profile, parserRevision);
+  type RunnerLive = ReturnType<typeof runnerGrant>;
+  type Barrier = {
+    schema: string; id: string; phase: string; status: string; scope: string;
+    no_model_egress: boolean; no_repository_write: boolean; policy: Reference; binding_digest: string;
+    issued_at: string; expires_at: string; session: string | null; turn: string | null;
+    process_tree: Reference | null; stage: Reference | null;
+  };
+  const barriers = new Map<string, string>();
+  const authenticate = (barrier: Barrier) => {
+    const reference = recordRef(barrier);
+    barriers.set(reference.id, canonicalJson(barrier));
+    return reference;
+  };
+  const readBarrier = (reference: Reference): Barrier | null => {
+    const bytes = barriers.get(reference.id);
+    return bytes ? JSON.parse(bytes) as Barrier : null;
+  };
+  let reservationAuthority: string | undefined;
+  let nativeEffects = 0;
+  let prospectiveChecks = 0;
+  let liveChecks = 0;
+  let grantChecks = 0;
+  let compositionChecks = 0;
+  let executionGrantChecks = 0;
+  let contextChecks = 0;
+  let grantBinding: string | undefined;
+  let live: RunnerLive | undefined;
+  type Run = { reservation: { id: string; runtime_profile_ref: Reference }; status: string; native_run_id: string | null };
+  type ReservationAuthority = { reservation: Run["reservation"]; operation: string; attempt: string;
+    pilot: boolean; host: typeof hostEstimate; parent: string | null; fence: string; goal_key: string };
+  f.boundaries.set("resource_reservation_authority", (run: ReservationAuthority) => {
+    if (run.operation !== "implementation" || run.attempt !== "initial" || run.parent !== null
+      || run.fence !== "writer-1" || run.goal_key !== "goal-362" || !run.pilot
+      || digest(run.host) !== digest(hostEstimate)) return false;
+    reservationAuthority = digest(run.reservation);
+    return true;
+  });
+  f.boundaries.set("adapter_capability", ({ name, capability }) =>
+    digest(capability) === digest(runtime.runner.operations[name] ?? runtime.native[name]));
+  f.boundaries.set("live_runner_resource_profile_binding", (proof) => {
+    grantChecks++;
+    return digest(proof) === grantBinding;
+  });
+  f.boundaries.set("live_execution_grant", ({ grant, taskAlignment }) => {
+    executionGrantChecks++;
+    return live !== undefined && digest(grant) === digest(live.grant)
+      && digest(taskAlignment) === digest(live.input.alignment);
+  });
+  f.boundaries.set("bounded_context_session", (context) => {
+    contextChecks++;
+    return live !== undefined && digest(context) === digest(live.context.session);
+  });
+  let observedRuntime = runtime;
+  let runtimeReads = 0;
+  let secondRuntime: typeof runtime | undefined;
+  let resolvedProfile = profile;
+  const runner = createRunnerAdapter({ surface: "local", repository, host: {
+    verify: f.verify, clock: f.clock, parseSaved: f.parseSaved, consumedNonces: new Set<string>(), resources,
+    lifecycle: f.ledger, inventory: () => {
+      runtimeReads++;
+      return runtimeReads === 2 && secondRuntime ? secondRuntime : observedRuntime;
+    },
+    preparation: () => live && JSON.parse(canonicalJson(live)),
+    resolveResourceProfile: (reference: Reference) => digest(reference) === digest(recordRef(profile)) ? resolvedProfile : null,
+    commitEffect() { nativeEffects++; throw new Error("unexpected staged effect"); },
+  } });
+
+  const arm = (offline: ReturnType<typeof offlineBootstrap>, { exerciseRefusals = false } = {}) => {
+    const { request, approval } = offline.envelope;
+    f.boundaries.set("preparation_global_gate", offline.gateMatches);
+    const staged = createStagedLocalAdmission({ supervisor: offline.supervisor, runner, resources, host: { readBarrier } });
+    const reserved = f.reserve(offline.input);
+    const run: Run = resources.lookup(reserved.budget.id);
+    const ready = offline.supervisor.prepare(offline.envelope);
+    const runtimeBinding = { runtime_digest: digest(runtime), resource_profile: recordRef(profile) };
+    const binding = { request_digest: approval.request_digest, git_ready: ready.evidence, reservation: reserved.budget,
+      runtime: runtimeBinding, expires_at: at(stageEnds) };
+    const prospective: Barrier = { schema: "PFM_EXTERNAL_ADMISSION_BARRIER_V1", id: "prospective-fixture",
+      phase: "prospective", status: "enforced", scope: "native-processes-and-descendants",
+      no_model_egress: true, no_repository_write: true, policy: ref("external-fixture-policy"),
+      binding_digest: digest(binding), issued_at: at(1), expires_at: at(3), session: null, turn: null,
+      process_tree: null, stage: null };
+    const prospectiveRef = authenticate(prospective);
+    const fields = { surface: "local", attempt: "initial", reservation: reserved.budget,
+      barrier: prospectiveRef, expires_at: binding.expires_at };
+    f.boundaries.set("staged_reserved_initial_implementation", ({ request: current, request_digest, run: observed,
+      runtime: checked, gate, now }) => digest(current) === digest(request) && request_digest === approval.request_digest
+      && digest(checked) === digest(runtimeBinding) && digest(observed.reservation) === reservationAuthority
+      && digest(observed) === digest(resources.lookup(reserved.budget.id)) && now === f.clock()
+      && ["gate-handoff", "gate-prepared"].some((id) => digest(gate) === digest(ref(id))));
+    f.boundaries.set("staged_prospective_external_barrier", ({ request: current, reference, binding: candidate,
+      witness, gate, now }) => {
+      prospectiveChecks++;
+      return digest(current) === digest(request) && digest(reference) === digest(prospectiveRef)
+        && digest(candidate) === digest(binding) && digest(witness) === digest(prospective) && now === f.clock()
+        && ["gate-handoff", "gate-prepared"].some((id) => digest(gate) === digest(ref(id)));
+    });
+    let armWrites = 0;
+    f.boundaries.set("staged_admission_journal_arm", ({ stage, gate }) => {
+      armWrites++;
+      return digest(gate) === digest(ref("gate-handoff")) && stage.status === "unresolved"
+        && stage.binding.request_digest === approval.request_digest
+        && digest(stage.binding.reservation) === digest(reserved.budget)
+        && digest(stage.binding.barrier) === digest(prospectiveRef)
+        && stage.reference.digest === digest(stage.binding);
+    });
+    expect(run).toMatchObject({ status: "reserved", native_run_id: null });
+    expect(run.reservation.runtime_profile_ref).toEqual(recordRef(profile));
+    expect(f.ledger.inspect(repository, request.task_issue)).toBeNull();
+    expect(offline.observe().receipt.status).toBe("absent");
+    expect(offline.observeStage()).toBeNull();
+    if (exerciseRefusals) {
+      const accounting = resources.summary();
+      const workspace = offline.observe();
+      const journalPath = join(offline.journalOptions.directory, "preparations.json");
+      const journalBefore = readFileSync(journalPath);
+      expect(() => staged.arm(offline.envelope, { ...fields, surface: "cloud" })).toThrow("STAGED_ADMISSION_INITIAL_ONLY");
+      expect(() => staged.arm(offline.envelope, { ...fields, attempt: "continuation" })).toThrow("STAGED_ADMISSION_INITIAL_ONLY");
+      expect(() => staged.arm(offline.envelope, { ...fields, reservation: ref(reserved.budget.id) }))
+        .toThrow("STAGED_ADMISSION_RESERVATION_BINDING");
+      const staleRequest = { ...request, task_revision: request.task_revision + 1 };
+      expect(() => staged.arm({ request: staleRequest, approval: { ...approval, request_digest: digest(staleRequest) } }, fields))
+        .toThrow("preparation_global_gate");
+      expect(() => staged.arm(offline.envelope, { ...fields, barrier: ref("missing-prospective") }))
+        .toThrow("STAGED_BARRIER_FIELDS");
+      for (const change of [{ no_model_egress: false }, { no_repository_write: false }, { status: "advisory" },
+        { scope: "parent-only" }, { issued_at: at(0), expires_at: at(1) }]) {
+        const invalid = authenticate({ ...prospective, ...change, id: "invalid-prospective" });
+        expect(() => staged.arm(offline.envelope, { ...fields, barrier: invalid })).toThrow("STAGED_BARRIER_BINDING");
+      }
+      f.denied.add("staged_prospective_external_barrier");
+      expect(() => staged.arm(offline.envelope, fields)).toThrow("staged_prospective_external_barrier");
+      f.denied.delete("staged_prospective_external_barrier");
+      expect(armWrites).toBe(0);
+      expect(offline.observeStage()).toBeNull();
+      expect(readFileSync(journalPath)).toEqual(journalBefore);
+      expect(offline.observe()).toEqual(workspace);
+      expect(resources.lookup(reserved.budget.id)).toEqual(run);
+      expect(resources.summary()).toEqual(accounting);
+      offline.dropNextGateReply();
+      expect(() => staged.arm(offline.envelope, fields)).toThrow("fixture lost gate acknowledgement");
+      expect(resources.summary()).toEqual(accounting);
+    }
+    const armed = exerciseRefusals ? null : staged.arm(offline.envelope, fields);
+    const stage = offline.observeStage();
+    if (!stage) throw new Error("missing armed stage");
+    if (armed) expect(armed).toEqual({ status: "STAGED_INTENT_RECORDED", reference: stage.reference });
+    if (exerciseRefusals) {
+      const restarted = offline.reopen();
+      const repeat = createStagedLocalAdmission({ supervisor: restarted, runner, resources, host: { readBarrier } });
+      expect(repeat.arm(offline.envelope, fields)).toEqual({ status: "STAGED_INTENT_RECORDED", reference: stage.reference });
+    }
+    expect(offline.observeStage()).toEqual(stage);
+    expect(armWrites).toBe(1);
+    expect(prospectiveChecks).toBe(exerciseRefusals ? 2 : 1);
+    expect(resources.lookup(reserved.budget.id)).toEqual(run);
+    expect(offline.observe().receipt.status).toBe("absent");
+    return { reserved, value: { stage, binding, prospective, run } };
+  };
+
+  function prepareReview({ afterAttestation = () => {}, refusals }: {
+    afterAttestation?: () => void; refusals?: "barrier-and-grant" | "workspace-and-authority";
+  } = {}) {
+    const hookFixture = prepareWithActualHook(git, f, arm, { exerciseRefusals: false });
+    const staged = hookFixture.staged;
+    if (!staged) throw new Error("missing staged fixture");
+    const { stage, binding, prospective, run } = staged;
+    const { offline, input, handoff, session, host } = hookFixture;
+    const { request } = offline.envelope;
+    expect(input.observation.receipt.status).toBe("prepared");
+    expect(input.remote.head).toBeNull();
+    expect(input.observation.upstream).toBeNull();
+    live = runnerGrant(input, profile, runtime);
+    live.context.session.deadline = at(contextEnds);
+    grantBinding = digest({ grant: live.grant, binding: live.runnerBinding, runner: runtime.runner,
+      profile, runtime: live.metadata, reservation: run.reservation, workspace: input.workspace });
+    const goodLive: Barrier = { ...prospective, id: "live-fixture", phase: "live", session: session.session, turn: session.turn,
+      process_tree: ref("independent-process-tree"), stage: stage.reference, expires_at: at(liveEnds) };
+    const liveRef = authenticate(goodLive);
+    f.boundaries.set("staged_live_external_barrier", ({ request: current, reference, witness, binding: candidate, gate }) => {
+      liveChecks++;
+      return digest(current) === digest(request) && digest(reference) === digest(liveRef)
+        && digest(witness) === digest(goodLive) && digest(candidate) === digest(binding)
+        && digest(gate) === digest(ref("gate-prepared"));
+    });
+    const expectedResult = { schema: "PFM_STAGED_ADMISSION_REVIEW_V1", status: "NON_RELEASING",
+      stage: stage.reference, barrier: liveRef, receipt_digest: input.observation.receipt.digest, grant: recordRef(live.grant),
+      runner_binding: recordRef(live.runnerBinding), workspace: recordRef(input.workspace),
+      authorization_id: input.observation.receipt.authorization_id, fence: 1, deadline: at(contextEnds) };
+    f.boundaries.set("staged_composition_current", (proof) => {
+      if (digest(proof.request) !== digest(request) || digest(proof.stage) !== digest(stage)
+        || digest(proof.process_tree) !== digest(goodLive.process_tree)
+        || digest(proof.session) !== digest({ ...session, barrier: liveRef })
+        || digest(proof.observed.workspace) !== digest(offline.observe())
+        || digest(proof.result) !== digest(expectedResult) || proof.now !== f.clock()
+        || !offline.gateMatches({ request, operation: "prepared", gate: proof.gate })) return false;
+      compositionChecks++;
+      afterAttestation();
+      return true;
+    });
+    const admission = createStagedLocalAdmission({ supervisor: offline.reopen(), runner, resources, host: { ...host, readBarrier } });
+    const review = (barrier = liveRef, candidate = input, target = session, grant = recordRef(live!.grant), reference = stage.reference) => {
+      hookFixture.bindBarrier(barrier);
+      runtimeReads = 0;
+      return admission.review(offline.envelope, handoff, { ...target, barrier }, candidate, { reference, grant });
+    };
+    const snapshot = () => ({
+      journal: readFileSync(join(offline.journalOptions.directory, "preparations.json")),
+      lifecycle: readFileSync(join(f.journal, "state.json")),
+      accounting: resources.summary(),
+      run: resources.lookup(input.budget.id),
+      workspace: offline.observe(),
+      remoteRefs: git.run(git.checkout, "--git-dir", git.remote, "show-ref"),
+    });
+    if (refusals === "barrier-and-grant") {
+      const before = snapshot();
+      expect(f.ledger.inspect(repository, request.task_issue)).toBeNull();
+      expect(() => review()).toThrow("ADAPTER_LIFECYCLE_BINDING");
+      expect(grantChecks).toBe(1);
+      expect(liveChecks).toBe(1);
+      expect(compositionChecks).toBe(0);
+      expect(snapshot()).toEqual(before);
+    }
+    expect(f.submit("prepare", "staged-prepare", 0, input, request.task_issue, git.main).phase).toBe("prepared");
+    const prepared = refusals && snapshot();
+    if (refusals === "barrier-and-grant") {
+      expect(() => review(liveRef, input, session, recordRef(live!.grant), ref("missing-stage"))).toThrow("STAGED_ADMISSION_INTENT");
+      expect(() => review(ref("missing-live"))).toThrow("STAGED_BARRIER_FIELDS");
+      for (const change of [{ no_model_egress: false }, { no_repository_write: false }, { status: "unsupported" },
+        { turn: "substituted-turn" }, { session: "substituted-session" }, { stage: ref("other-stage") }]) {
+        const invalid = authenticate({ ...goodLive, ...change, id: "invalid-live" });
+        expect(() => review(invalid)).toThrow(/STAGED_BARRIER_(BINDING|SESSION)/);
+      }
+      expect(liveChecks).toBe(1);
+      f.denied.add("staged_live_external_barrier");
+      expect(() => review()).toThrow("staged_live_external_barrier");
+      f.denied.delete("staged_live_external_barrier");
+      observedRuntime = { ...runtime, permissions_digest: digest("changed-permissions") };
+      expect(() => review()).toThrow("STAGED_ADMISSION_RUNTIME_CHANGED");
+      observedRuntime = runtime;
+      secondRuntime = { ...runtime, native: { ...runtime.native, hard_ceiling: { status: "unverified", evidence: [] } } };
+      expect(() => review()).toThrow("STAGED_ADMISSION_UNCERTIFIED_CONTROLS");
+      expect(runtimeReads).toBe(2);
+      secondRuntime = undefined;
+      resolvedProfile = { ...profile, evidence: ref("substituted-resource-profile") };
+      expect(() => review()).toThrow("GRANT_RESOURCE_PROFILE");
+      resolvedProfile = profile;
+      live.grant.revocation_ref = ref("revoked-grant");
+      expect(() => review()).toThrow("GRANT_INACTIVE");
+      live.grant.revocation_ref = null;
+      live.context.session.deadline = at(1);
+      expect(() => review()).toThrow("ADAPTER_CONTEXT");
+      live.context.session.deadline = at(contextEnds);
+      expect(() => review(liveRef, input, session, ref("other-grant"))).toThrow("ADAPTER_GRANT_IDENTITY");
+      f.denied.add("staged_reserved_initial_implementation");
+      expect(() => review()).toThrow("staged_reserved_initial_implementation");
+      f.denied.delete("staged_reserved_initial_implementation");
+    }
+    if (refusals === "workspace-and-authority") {
+      expect(() => review(liveRef, { ...input, observation: { ...input.observation,
+        receipt: { ...input.observation.receipt, digest: digest("stale-receipt") } } })).toThrow("HANDOFF_OBSERVATION_CHANGED");
+      const runtimeDir = join(offline.target, ".codex", "runtime");
+      const pointerPath = join(runtimeDir, "latest-task.json");
+      const pointerBytes = readFileSync(pointerPath);
+      const pointer = JSON.parse(pointerBytes.toString()) as { path: string; sha256: string };
+      const receiptPath = join(runtimeDir, pointer.path);
+      const receiptBytes = readFileSync(receiptPath);
+      const receiptRecord = JSON.parse(receiptBytes.toString()) as Record<string, unknown>;
+      for (const [change, failure] of [
+        [{ ACTIVE: true, PREPARED: false }, "HANDOFF_HOOK_PREPARED"],
+        [{ ACTIVE: false, PREPARED: false }, "HANDOFF_HOOK_PREPARED"],
+        [{ TARGET_BRANCH: "codex/wrong-receipt" }, "WORKTREE_RECEIPT_IDENTITY"],
+      ] as const) {
+        const bytes = Buffer.from(canonicalJson({ ...receiptRecord, ...change }));
+        writeFileSync(receiptPath, bytes);
+        writeFileSync(pointerPath, canonicalJson({ ...pointer, sha256: sha256(bytes) }));
+        try {
+          expect(() => review()).toThrow(failure);
+        } finally {
+          writeFileSync(receiptPath, receiptBytes);
+          writeFileSync(pointerPath, pointerBytes);
+        }
+      }
+      expect(() => review(liveRef, { ...input, census: { ...input.census, id: "stale-census" } })).toThrow("HANDOFF_AUTHORITY");
+      expect(() => review(liveRef, { ...input, workspace: { ...input.workspace, writer_fence: 2 } })).toThrow("handoff_worker_session");
+      hookFixture.setRemote(git.main);
+      expect(() => review()).toThrow("BOOTSTRAP_GIT_IDENTITY");
+      hookFixture.setRemote(null);
+      const nextMain = git.run(git.checkout, "commit-tree", `${git.main}^{tree}`, "-p", git.main, "-m", "Fixture advanced main");
+      git.run(git.checkout, "push", git.remote, `${nextMain}:refs/heads/main`);
+      expect(() => review()).toThrow("BOOTSTRAP_GIT_IDENTITY");
+      git.run(git.checkout, "--git-dir", git.remote, "update-ref", "refs/heads/main", git.main, nextMain);
+      offline.update({ issue: { ...offline.baseline.issue, body: body([primary], "codex/other") } });
+      expect(() => review()).toThrow("PREPARATION_V3");
+      offline.update({ task: { ...offline.baseline.task, task_revision: request.task_revision + 1 } });
+      expect(() => review()).toThrow("PREPARATION_TASK");
+      offline.update({});
+      f.time(3);
+      expect(() => review()).toThrow("STAGED_ADMISSION_RESERVATION");
+      f.time(1);
+    }
+    if (refusals) {
+      expect(snapshot()).toEqual(prepared);
+      expect(offline.observeStage()).toEqual(stage);
+      expect(compositionChecks).toBe(0);
+      expect(hookFixture.mutationCalls()).toBe(0);
+      expect(nativeEffects).toBe(0);
+      expect(offline.effects()).toBe(1);
+    }
+    return { hookFixture, offline, input, request, stage, run, goodLive, review, expectedResult,
+      checks: () => ({ compositionChecks, executionGrantChecks, grantChecks, contextChecks, liveChecks }) };
+  }
+
+  return { git, f, resources, arm, prepareReview, nativeEffects: () => nativeEffects };
+}
+
+describe("GF-06 staged local admission", () => {
+  it("refuses invalid arms and recovers a lost arm acknowledgement before any hook receipt", () => {
+    const { git, f, arm, nativeEffects } = stagedAdmissionFixture();
+    const offline = offlineBootstrap(git, f);
+    arm(offline, { exerciseRefusals: true });
+    expect(f.ledger.inspect(repository, offline.envelope.request.task_issue)).toBeNull();
+    expect(nativeEffects()).toBe(0);
+    expect(offline.effects()).toBe(1);
+  }, 20_000);
+
+  it("refuses staged review without GF03 preparation or with invalid barrier, runtime, or grant authority", () => {
+    stagedAdmissionFixture().prepareReview({ refusals: "barrier-and-grant" });
+  }, 20_000);
+
+  it("refuses staged review with changed receipt, workspace, Git, task authority, or reservation window", () => {
+    stagedAdmissionFixture().prepareReview({ refusals: "workspace-and-authority" });
+  }, 20_000);
+
+  it("records a reserved intent before the actual hook and reviews the composed grant without releasing", () => {
+    const { f, resources, prepareReview, nativeEffects } = stagedAdmissionFixture();
+    const { hookFixture, offline, input, request, stage, run, review, expectedResult, checks } = prepareReview();
+    const accounting = resources.summary();
+    const preparedTask = f.ledger.inspect(repository, request.task_issue);
+    expect(review()).toEqual(expectedResult);
+    expect(checks().compositionChecks).toBe(1);
+    expect(nativeEffects()).toBe(0);
+    expect(hookFixture.mutationCalls()).toBe(0);
+    expect(offline.effects()).toBe(1);
+    expect(resources.summary()).toEqual(accounting);
+    expect(resources.lookup(input.budget.id)).toEqual(run);
+    expect(f.ledger.inspect(repository, request.task_issue)).toEqual(preparedTask);
+    expect(offline.observe()).toEqual(input.observation);
+    expect(offline.observeStage()).toEqual(stage);
+
+    f.time(6);
+    f.denied.add("pm_exact_preparation_approval");
+    const proof = { kind: "stopped", evidence: ref("independent-stopped-and-fenced-process") };
+    const authorization = { evidence: ref("cleanup-only-approval"), issued_at: at(6), expires_at: at(7) };
+    const cleanup = { reference: stage.reference, paths: [primary], task_kind: "product", proof, authorization };
+    const supervisor = offline.reopen();
+    let cleanupChecks = 0;
+    const cleanupBinding = { request, stage, approval: authorization, proof, gate: ref("gate-staged-cleanup"), now: at(6) };
+    f.boundaries.set("staged_cleanup_only_authorization", (observed) => digest(observed) === digest(cleanupBinding));
+    f.boundaries.set("staged_cleanup_nonstart_and_no_future_writer", (observed) => {
+      cleanupChecks++;
+      const { observed: gitState, run: terminal, ...binding } = observed;
+      return digest(binding) === digest(cleanupBinding) && digest(gitState.workspace) === digest(offline.observe())
+        && gitState.workspace.receipt.status === "closed" && digest(terminal) === digest(resources.lookup(input.budget.id));
+    });
+    const reconcile = () => supervisor.reconcileStagedNonstart(offline.envelope, cleanup);
+    expect(() => reconcile()).toThrow("BOOTSTRAP_EXISTING_WRITER");
+    expect(hookFixture.stop().continue).toBe(true);
+    const closed = offline.observe();
+    expect(closed.receipt.status).toBe("closed");
+    f.boundaries.set("bootstrap_stopped_published_owner", ({ workspace, gate }) =>
+      digest(workspace) === digest(closed) && digest(gate) === digest(ref("gate-staged-cleanup")));
+    expect(() => review()).toThrow("pm_exact_preparation_approval");
+    expect(() => reconcile()).toThrow("STAGED_CLEANUP_RESOURCE");
+    const terminal = { reservation_id: input.budget.id, native_run_id: null, outcome: "not_started", evidence: proof.evidence };
+    f.boundaries.set("resource_terminal_ack", ({ data }) => digest(data) === digest(terminal));
+    resources.terminal("fixture-proved-nonstart", terminal);
+    const settledLater = resources.lookup(input.budget.id);
+    expect(settledLater).toMatchObject({ status: "terminal", actual_profile_status: "not_started",
+      native_run_id: null, billed: null, liability: 4 });
+    expect(() => supervisor.reconcileStagedNonstart(offline.envelope,
+      { ...cleanup, proof: { ...proof, evidence: ref("forged-cleanup") } }))
+      .toThrow("staged_cleanup_only_authorization");
+    f.denied.add("staged_cleanup_nonstart_and_no_future_writer");
+    expect(() => reconcile()).toThrow("staged_cleanup_nonstart_and_no_future_writer");
+    f.denied.delete("staged_cleanup_nonstart_and_no_future_writer");
+    expect(offline.observeStage()).toEqual(stage);
+    f.boundaries.set("staged_admission_journal_nonstart", (value) => digest(value.stage) === digest(stage)
+      && digest(value.terminal) === digest(proof.evidence) && digest(value.gate) === digest(ref("gate-staged-cleanup")));
+    expect(reconcile()).toEqual({ ...stage, status: "nonstart", terminal: proof.evidence });
+    expect(cleanupChecks).toBe(1);
+    expect(resources.lookup(input.budget.id)).toEqual(settledLater);
+    expect(f.ledger.inspect(repository, request.task_issue)).toEqual(preparedTask);
+    expect(offline.observe()).toEqual(closed);
+    expect(nativeEffects()).toBe(0);
+  }, 20_000);
+
+  it.each([
+    { earliest: "context", stageEnds: 3, liveEnds: 3, contextEnds: 2 },
+    { earliest: "stage", stageEnds: 2, liveEnds: 3, contextEnds: 20 },
+    { earliest: "live barrier", stageEnds: 3, liveEnds: 2, contextEnds: 20 },
+  ] as const)("requires time remaining after final attestation when $earliest expires first", (windows) => {
+    const { git, f, resources, prepareReview, nativeEffects } = stagedAdmissionFixture(windows);
+    const deadline = 2;
+    let offset = -1;
+    const { hookFixture, offline, input, request, stage, run, goodLive, review, expectedResult, checks } =
+      prepareReview({ afterAttestation: () => f.time(deadline, offset) });
+    const journalPath = join(offline.journalOptions.directory, "preparations.json");
+    const lifecyclePath = join(f.journal, "state.json");
+    const snapshot = () => ({
+      journal: readFileSync(journalPath),
+      lifecycle: readFileSync(lifecyclePath),
+      accounting: resources.summary(),
+      run: resources.lookup(input.budget.id),
+      workspace: offline.observe(),
+      remoteRefs: git.run(git.checkout, "--git-dir", git.remote, "show-ref"),
+    });
+    const before = snapshot();
+    expect(before.remoteRefs).toBe(`${git.main} refs/heads/main`);
+    expect(before.run).toEqual(run);
+    expect(f.ledger.inspect(repository, request.task_issue)).toMatchObject({ phase: "prepared", intent: null });
+    const until = { context: expectedResult.deadline, stage: stage.binding.expires_at, "live barrier": goodLive.expires_at };
+    expect(until[windows.earliest]).toBe(at(deadline));
+    for (const [name, expiry] of Object.entries(until)) {
+      if (name !== windows.earliest) expect(Date.parse(expiry)).toBeGreaterThan(Date.parse(at(deadline)));
+    }
+
+    expect(review()).toEqual(expectedResult);
+    expect(f.clock()).toBe(at(deadline, -1));
+    expect(checks()).toEqual({ compositionChecks: 1, executionGrantChecks: 1, grantChecks: 1, contextChecks: 1, liveChecks: 1 });
+    offset = 0;
+    expect(() => review()).toThrow("STAGED_ADMISSION_EXPIRED");
+    expect(f.clock()).toBe(at(deadline));
+    expect(checks()).toEqual({ compositionChecks: 2, executionGrantChecks: 2, grantChecks: 2, contextChecks: 2, liveChecks: 2 });
+
+    expect(snapshot()).toEqual(before);
+    expect(offline.observeStage()).toEqual(stage);
+    expect(hookFixture.mutationCalls()).toBe(0);
+    expect(nativeEffects()).toBe(0);
+    expect(offline.effects()).toBe(1);
+  });
+
+  it("records and reopens a no-envelope tombstone with fresh cleanup authority and retained liability", () => {
+    const { git, f, resources, arm, nativeEffects } = stagedAdmissionFixture();
+    const offline = offlineBootstrap(git, f);
+    const { request } = offline.envelope;
+    const { reserved, value: { stage, run: reservedRun } } = arm(offline);
+    const initialWorkspace = offline.observe();
+    expect(initialWorkspace.receipt.status).toBe("absent");
+    expect(f.ledger.inspect(repository, request.task_issue)).toBeNull();
+    const proof = { kind: "no-envelope", evidence: ref("independent-no-envelope-and-no-future-writer") };
+    const gate = ref("gate-staged-cleanup");
+    const approval = { evidence: ref("fresh-no-envelope-cleanup"), issued_at: at(41), expires_at: at(42) };
+    const renewed = { evidence: ref("renewed-no-envelope-cleanup"), issued_at: at(42), expires_at: at(43) };
+    const tombstone = { ...stage, status: "nonstart", terminal: proof.evidence };
+    const terminal = { reservation_id: reserved.budget.id, native_run_id: null, outcome: "not_started", evidence: proof.evidence };
+    const firstBinding = { request, stage, approval, proof, gate, now: at(41) };
+    const repeatBinding = { request, stage: tombstone, approval: renewed, proof, gate, now: at(42) };
+    const authorized = new Set([digest(firstBinding), digest(repeatBinding)]);
+    const currentGate = () => offline.gateMatches({ request, operation: "staged-cleanup", gate });
+
+    f.time(41);
+    f.denied.add("pm_exact_preparation_approval");
+    expect([request.expires_at, stage.binding.expires_at, resources.lookup(reserved.budget.id).reservation.expires_at]
+      .every((expiry) => Date.parse(expiry) < Date.parse(f.clock()))).toBe(true);
+    f.boundaries.set("staged_cleanup_only_authorization", (candidate) => currentGate() && authorized.has(digest(candidate)));
+    f.boundaries.set("resource_terminal_ack", ({ data, run, now }) => now === Date.parse(at(41))
+      && run.status === "reserved" && run.native === null && run.operation === "implementation" && run.attempt === "initial"
+      && digest(run.reservation) === reserved.budget.digest && digest(data) === digest(terminal));
+    const reconcile = (authorization = approval, evidence = proof.evidence) => offline.reopen()
+      .reconcileStagedNonstart(offline.envelope, { reference: stage.reference, paths: [primary], task_kind: "product",
+        proof: { ...proof, evidence }, authorization });
+    expect(() => reconcile()).toThrow("STAGED_CLEANUP_RESOURCE");
+    const journalPath = join(offline.journalOptions.directory, "preparations.json");
+    const unresolved = readFileSync(journalPath);
+    const reservedAccounting = resources.summary();
+    expect(() => resources.terminal("no-envelope-nonstart", { ...terminal, evidence: ref("substituted-terminal") }))
+      .toThrow("resource_terminal_ack");
+    expect(resources.lookup(reserved.budget.id)).toEqual(reservedRun);
+    expect(resources.summary()).toEqual(reservedAccounting);
+    expect(readFileSync(journalPath)).toEqual(unresolved);
+    expect(offline.observe()).toEqual(initialWorkspace);
+    expect(f.ledger.inspect(repository, request.task_issue)).toBeNull();
+    expect(resources.terminal("no-envelope-nonstart", terminal).disposition).toBe("committed");
+    const terminalRun = resources.lookup(reserved.budget.id);
+    expect(terminalRun).toMatchObject({ status: "terminal", actual_profile_status: "not_started",
+      native_run_id: null, billed: null, liability: 4 });
+
+    let independentlyConfirmed = false;
+    let cleanupChecks = 0;
+    f.boundaries.set("staged_cleanup_nonstart_and_no_future_writer", ({ observed, run, ...candidate }) => {
+      if (!independentlyConfirmed || !currentGate() || !authorized.has(digest(candidate))
+        || digest(observed.workspace) !== digest(initialWorkspace) || observed.snapshot.remote_head !== null
+        || digest(run) !== digest(terminalRun)) return false;
+      cleanupChecks++;
+      return true;
+    });
+    const accounting = resources.summary();
+    expect(() => reconcile(approval, ref("substituted-no-envelope"))).toThrow("staged_cleanup_only_authorization");
+    expect(() => reconcile()).toThrow("staged_cleanup_nonstart_and_no_future_writer");
+    expect(readFileSync(journalPath)).toEqual(unresolved);
+    expect(offline.observeStage()).toEqual(stage);
+    independentlyConfirmed = true;
+    let tombstoneWrites = 0;
+    f.boundaries.set("staged_admission_journal_nonstart", (candidate) => {
+      tombstoneWrites++;
+      return currentGate() && digest(candidate) === digest({ stage, terminal: proof.evidence, gate });
+    });
+    expect(reconcile()).toEqual(tombstone);
+    const persisted = readFileSync(journalPath);
+    expect(persisted).not.toEqual(unresolved);
+    f.time(42);
+    expect(() => reconcile()).toThrow("STAGED_CLEANUP_WINDOW");
+    expect(reconcile(renewed)).toEqual(tombstone);
+    expect(cleanupChecks).toBe(2);
+    expect(tombstoneWrites).toBe(1);
+    expect(readFileSync(journalPath)).toEqual(persisted);
+    expect(offline.observeStage()).toEqual(tombstone);
+    expect(resources.lookup(reserved.budget.id)).toEqual(terminalRun);
+    expect(resources.summary()).toEqual(accounting);
+    expect(offline.observe()).toEqual(initialWorkspace);
+    expect(f.ledger.inspect(repository, request.task_issue)).toBeNull();
+    expect(nativeEffects()).toBe(0);
+    expect(offline.effects()).toBe(1);
+  });
+});
 
 describe("GF-V03, GF-V04, GF-V07 and GF-V23: supervised lifecycle", () => {
   it("reserves prospective outcomes across goals and retains both slots through publication and journal replay", () => {

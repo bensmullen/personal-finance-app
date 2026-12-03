@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { accountingTransactionId } from "../../../../../src/accounting/index.js";
 import { domainId, idempotencyKey } from "../../../../../src/identity/index.js";
 import { createAuthoritativeState, type AuthoritativeState, type HouseholdBankEventContext } from "../../../../../src/state/index.js";
@@ -373,26 +373,22 @@ function expectCommittedOriginals(state: AuthoritativeState, count: number): voi
 }
 
 describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", () => {
-  it("posts 1/12/24 distinct installments with proportional non-HELOC publisher reads and bytes", () => {
+  describe.sequential("combined installment scaling (run the full file)", { shuffle: false }, () => {
+    const counts = [1, 12, 24] as const;
+    const tiers = ["summary", "detail"] as const;
+    const structuralCounters = ["stateCurrencyEntriesChecked", "stateCurrencyIndexNodesVisited"] as const;
     const measuredLinearFamilies = families.filter(family => family !== "helocIssuer");
-    const baseline = new Map<string, SourceWork>();
-    const structuralAt12 = new Map<string, number>();
-    const limitReads = (phase: string, count: number, work: ReadonlyMap<Family, SourceWork> = reads) => {
-      for (const family of measuredLinearFamilies) {
-        const stats = work.get(family);
-        expect(stats?.count, `${phase} ${family}`).toBeGreaterThanOrEqual(count);
-        expect(stats?.consumedEnvelopeBytes, `${phase} ${family}`).toBeGreaterThan(0);
-        const key = `${phase}:${family}`;
-        if (count === 12) baseline.set(key, { ...stats! });
-        if (count === 24) {
-          expect(stats!.count, key).toBeLessThanOrEqual(2.5 * baseline.get(key)!.count);
-          expect(stats!.bytes, key).toBeLessThanOrEqual(2.5 * baseline.get(key)!.bytes);
-          expect(stats!.consumedEnvelopeBytes, key).toBeLessThanOrEqual(2.5 * baseline.get(key)!.consumedEnvelopeBytes);
-        }
-      }
-    };
-    let bytesAt12 = 0;
-    let nodesAt12 = 0;
+    const sourceFields = ["count", "bytes", "consumedEnvelopeBytes"] as const;
+    const sourcePhases = ["summary execution", "summary release", "summary", "detail execution", "detail release",
+      "detail", "export", "cold restore", "warm restore", "first window", "terminal window"];
+    const readMetricKeys = sourcePhases.flatMap(phase => measuredLinearFamilies.flatMap(family =>
+      sourceFields.map(field => `${phase}:${family}:${field}`)));
+    const sizeMetricKeys = [...readMetricKeys, "serializedBytes"];
+    const indexMetricKeys = tiers.flatMap(tier => structuralCounters.map(counter => `${tier}:${counter}`));
+    const expectedKeys = [...sizeMetricKeys, ...indexMetricKeys, "exportIndexNodesVisited", "restoreIndexNodesVisited"].sort();
+    const samples = new Map<number, ReadonlyMap<string, number>>();
+    let comparisonRan = false;
+
     const measure = <T>(count: number, phase: string, run: () => T): T => {
       const cpuAtStart = process.cpuUsage();
       const started = performance.now();
@@ -404,7 +400,16 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
           cpuMicroseconds: cpu.user + cpu.system, wallMs: performance.now() - started, sources: Object.fromEntries(reads) }));
       }
     };
-    for (const count of [1, 12, 24]) {
+    function measureInstallments(count: typeof counts[number]): ReadonlyMap<string, number> {
+      const metrics = new Map<string, number>();
+      const limitReads = (phase: string, work: ReadonlyMap<Family, SourceWork> = reads) => {
+        for (const family of measuredLinearFamilies) {
+          const stats = work.get(family);
+          expect(stats?.count, `${phase} ${family}`).toBeGreaterThanOrEqual(count);
+          expect(stats?.consumedEnvelopeBytes, `${phase} ${family}`).toBeGreaterThan(0);
+          for (const field of sourceFields) metrics.set(`${phase}:${family}:${field}`, stats![field]);
+        }
+      };
       reads.clear();
       const { kernel, context, fixed, helocs, periods, retirement } = measure(count, "fixture", () => combined(count));
       const n = BigInt(count);
@@ -414,7 +419,7 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
       const intrinsicBytes = helocs.reduce((sum, { issuer }) => sum + bytes(issuer), 0);
       expect(intrinsicRows).toBe(count === 24 ? 276 : count === 12 ? 66 : 0);
       let summary: HouseholdForecastSummaryResult | undefined;
-      for (const tier of ["summary", "detail"] as const) {
+      for (const tier of tiers) {
         reads.clear();
         ssaPublisher.changeSsa = original => observe("ssaAward", original);
         ssaPublisher.changeInventory = (_family, original) => observe("irmaa", original);
@@ -425,7 +430,7 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
             executionLocation: "local_node", cacheState: "not_applicable" },
           sink: { record: measurement => {
             beforeRelease ??= new Map([...reads].map(([family, work]) => [family, { ...work }]));
-            for (const counter of ["stateCurrencyEntriesChecked", "stateCurrencyIndexNodesVisited"]) {
+            for (const counter of structuralCounters) {
               structural.set(counter, Math.max(structural.get(counter) ?? 0, measurement.resources?.structuralCounters?.[counter] ?? 0));
             }
           } } };
@@ -455,12 +460,11 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
         for (const [counter, value] of structural) {
           const key = `${tier}:${counter}`;
           expect(value, key).toBeGreaterThan(0);
-          if (count === 12) structuralAt12.set(key, value);
-          if (count === 24) expect(value, key).toBeLessThanOrEqual(3 * structuralAt12.get(key)!);
+          metrics.set(key, value);
         }
         console.info("Synthetic combined execution index", JSON.stringify({ count, tier, counters: Object.fromEntries(structural) }));
         expect(beforeRelease).toBeDefined();
-        limitReads(`${tier} execution`, count, beforeRelease);
+        limitReads(`${tier} execution`, beforeRelease);
         const release = new Map<Family, SourceWork>();
         for (const [family, total] of reads) {
           const earlier = beforeRelease!.get(family);
@@ -468,8 +472,8 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
             consumedEnvelopeBytes: total.consumedEnvelopeBytes - (earlier?.consumedEnvelopeBytes ?? 0) });
         }
         console.info("Synthetic combined source release", JSON.stringify({ count, tier, sources: Object.fromEntries(release) }));
-        limitReads(`${tier} release`, count, release);
-        limitReads(tier, count);
+        limitReads(`${tier} release`, release);
+        limitReads(tier);
         expect(reads.get("ssaInstallment")!.count).toBeLessThanOrEqual(20 * count);
         expect(reads.get("medicareInstallment")!.count).toBeLessThanOrEqual(20 * count);
         expect(reads.get("helocIssuer")!.count).toBeLessThanOrEqual(14 * count);
@@ -481,17 +485,16 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
       reads.clear();
       const artifact = measure(count, "export", () =>
         createPortableHouseholdReplayArtifact(summary!, false, measurement => { exported = measurement; }));
-      limitReads("export", count);
+      limitReads("export");
       const wire = JSON.stringify(artifact);
-      if (count === 12) bytesAt12 = wire.length;
-      if (count === 24) expect(wire.length).toBeLessThanOrEqual(2.5 * bytesAt12);
+      metrics.set("serializedBytes", wire.length);
       const terminal = periods.at(-1)!;
       const transported: unknown = JSON.parse(wire);
       reads.clear();
       const restored = measure(count, "cold restore", () => restorePortableHouseholdReplayArtifact(transported, {
         now: () => performance.now(), record: measurement => { cold = measurement; },
       }));
-      limitReads("cold restore", count);
+      limitReads("cold restore");
       expect(cold?.cache).toBe("cold");
       expect(cold?.checkpointFullStateMaterializations ?? 0).toBe(0);
       expect(exported?.materializedCheckpointStates).toBe(0);
@@ -502,25 +505,62 @@ describe("combined independent FSA/card/SSA/HELOC/fixed loan original history", 
         restoreIndexNodesVisited: cold?.checkpointIndexNodesVisited ?? 0,
         restoreRecordChanges: cold?.checkpointRecordChanges ?? 0,
       } }));
-      if (count === 12) nodesAt12 = (exported?.checkpointIndexNodesVisited ?? 0) + (cold?.checkpointIndexNodesVisited ?? 0);
-      if (count === 24) expect((exported?.checkpointIndexNodesVisited ?? 0) + (cold?.checkpointIndexNodesVisited ?? 0))
-        .toBeLessThanOrEqual(3 * nodesAt12);
+      const exportNodes = exported?.checkpointIndexNodesVisited;
+      const restoreNodes = cold?.checkpointIndexNodesVisited;
+      expect(exportNodes, "export index nodes visited").toBeDefined();
+      expect(restoreNodes, "cold restore index nodes visited").toBeDefined();
+      metrics.set("exportIndexNodesVisited", exportNodes!);
+      metrics.set("restoreIndexNodesVisited", restoreNodes!);
       reads.clear();
       expect(measure(count, "warm restore", () => restorePortableHouseholdReplayArtifact(transported))).toBe(restored);
-      limitReads("warm restore", count);
+      limitReads("warm restore");
       reads.clear();
       const first = measure(count, "first window", () => replayHouseholdForecastWindow(restored, periods[0]!));
       expect(first.periods.map(period => period.period)).toEqual([periods[0]]);
       expect(first.periods[0]!.netWorth).toEqual(summary.periods[0]!.netWorth);
-      limitReads("first window", count);
+      limitReads("first window");
       reads.clear();
       const latest = measure(count, "terminal window", () => replayHouseholdForecastWindow(restored, terminal));
-      limitReads("terminal window", count);
+      limitReads("terminal window");
       expect(latest.state).toEqual(summary.state);
       reads.clear();
       expect(measure(count, "repeat terminal window", () => replayHouseholdForecastWindow(restored, terminal))).toEqual(latest);
+      return metrics;
     }
-  }, 60_000);
+
+    it.each(counts)("posts and replays %i distinct installments", count => {
+      samples.delete(count);
+      samples.set(count, measureInstallments(count));
+    }, 60_000);
+
+    it("bounds 24-installment growth against the measured 12-installment baseline", () => {
+      comparisonRan = true;
+      expect([...samples.keys()].sort((a, b) => a - b), "Run the full file to collect all three installment samples")
+        .toEqual(counts);
+      for (const count of counts) {
+        const sample = samples.get(count)!;
+        expect([...sample.keys()].sort(), `Incomplete metric keys for ${count} installments`).toEqual(expectedKeys);
+        for (const [key, value] of sample) {
+          expect(Number.isSafeInteger(value) && value >= 0, `Invalid ${count}-installment metric ${key}: ${value}`).toBe(true);
+        }
+      }
+      const baseline = samples.get(12)!;
+      const largest = samples.get(24)!;
+      for (const key of sizeMetricKeys) expect(largest.get(key), key).toBeLessThanOrEqual(2.5 * baseline.get(key)!);
+      for (const key of indexMetricKeys) expect(largest.get(key), key).toBeLessThanOrEqual(3 * baseline.get(key)!);
+      const portableNodes = (sample: ReadonlyMap<string, number>) =>
+        sample.get("exportIndexNodesVisited")! + sample.get("restoreIndexNodesVisited")!;
+      expect(portableNodes(largest), "combined export and cold restore index work")
+        .toBeLessThanOrEqual(3 * portableNodes(baseline));
+    }, 60_000);
+
+    afterAll(() => {
+      const compared = comparisonRan;
+      comparisonRan = false;
+      samples.clear();
+      expect(compared, "Run the full file to include the cross-size growth assertion").toBe(true);
+    });
+  });
 
   it("refuses a committed SSA original withdrawn by a replay-phase callback", () => {
     const { kernel, context, periods, events } = combined(1);
