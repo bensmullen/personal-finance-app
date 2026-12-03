@@ -18,6 +18,13 @@ import type { PremiumRepresentation } from "../aftertaxPremiums/index.js";
 import type { SsaMedicareInput } from "../ssaMedicare/index.js";
 import type { HouseholdExpenseSourceRef } from "../householdBank/expenses.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
+import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index.js";
+import { irmaaPinKey, isDedicatedMedicareExpense, readMedicareBankIrmaa, requireIrmaa, requireIrmaaCandidate,
+  requireIrmaaExpenseAddress, validateIrmaaPin, type ConsumedIrmaaFacts, type MedicareBankIrmaaPin } from "./originalSources.js";
+import { medicareBankCodecV2, medicareBankV2, registerMedicareBankInventoryReader } from "./routeInventory.js";
+export { medicareBankIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher, registerMedicareBankIrmaaOriginals,
+  type MedicareBankExpenseAddress, type MedicareBankIrmaaPin, type MedicareBankIrmaaExpenseOriginal,
+  type MedicareBankIrmaaExpensePublisher, type MedicareBankPremiumFacts } from "./originalSources.js";
 
 /** Confirmation is not posting authority: the raw C1/C2 request is re-derived. */
 export interface ConfirmedMedicareBankPremium {
@@ -40,6 +47,8 @@ interface SourceBinding {
   readonly confirmed: readonly ConfirmedMedicareBankPremium[];
   /** Legacy v1 bindings with no elections used one empty-list identity. */
   readonly scopedEmptyInventory?: true;
+  readonly version?: typeof medicareBankV2;
+  readonly irmaaPins?: readonly MedicareBankIrmaaPin[];
 }
 export interface MedicareBankInput extends SourceBinding {
   readonly kernel: CompiledHouseholdKernel;
@@ -94,6 +103,8 @@ const openingPremiumMonths = (state: AuthoritativeState): ReadonlySet<string> =>
 };
 const ownedParticipants = new WeakSet<object>();
 registerHouseholdCallbackOwner("medicare_bank", participant => ownedParticipants.has(participant));
+const v2Inventories = new WeakMap<HouseholdKernelParticipant, readonly string[]>();
+registerMedicareBankInventoryReader(participant => v2Inventories.get(participant));
 const exact = (m: Money) => m instanceof Money && m.currency.equals(USD) && m.amount.fitsScale(2) && !m.isNegative();
 function fail(code: string, message: string): never {
   throw new ValidationError({ severity: "error", code, message, entityType: "medicare_bank" });
@@ -167,7 +178,95 @@ function qualify(binding: SourceBinding) {
       && c.obligation.effectiveAt === o.effectiveAt && c.settlementPriority === b.settlementPriority))
       fail("MEDICARE_PRIORITY_REQUIRED", "Same BANK/date Parts need distinct authored priorities");
   }
+  qualifyIrmaaBinding(binding, result.obligations);
   return result;
+}
+
+function qualifyIrmaaBinding(binding: SourceBinding, rows: readonly MedicareObligation[]): void {
+  if (!Object.hasOwn(binding, "version") && !Object.hasOwn(binding, "irmaaPins")) {
+    requireIrmaa(binding.confirmed.every(b => !b.householdExpenseSource || !isDedicatedMedicareExpense(b.householdExpenseSource)),
+      "The dedicated IRMAA expense publisher requires Medicare BANK v2");
+    return;
+  }
+  const pins = binding.irmaaPins;
+  requireIrmaa(binding.version === medicareBankV2 && Array.isArray(pins) &&
+    Object.keys(binding).every(key => ["request", "asOf", "confirmed", "scopedEmptyInventory", "version", "irmaaPins"].includes(key)),
+    "Unknown Medicare BANK original binding version or fields");
+  const legalRows = rows.filter(o => o.part === "part_b" || o.part === "part_d");
+  const byKey = new Map(legalRows.map(row => [irmaaPinKey(row), row]));
+  const positives = new Map(binding.confirmed.map(b => [irmaaPinKey(b.obligation), b]));
+  requireIrmaa(pins.length === legalRows.length && new Set(pins.map(pin => irmaaPinKey(pin.query))).size === pins.length,
+    "Every elected B/D requires exactly one original pin, including zero");
+  const byMemberMonth = new Map<string, MedicareBankIrmaaPin[]>();
+  const births = new Map<string, CivilDate>();
+  for (const pin of pins) {
+    const key = irmaaPinKey(pin.query), row = byKey.get(key);
+    requireIrmaa(row !== undefined && pin.query.knownAt.slice(0, 10) <= binding.asOf,
+      "Original pin is outside the exact elected inventory or attachment cutoff");
+    validateIrmaaPin(pin, row);
+    const birth = births.get(row.personId);
+    requireIrmaa(birth === undefined || birth === pin.query.birthDate, "IRMAA pins disagree on the beneficiary birth date");
+    births.set(row.personId, pin.query.birthDate);
+    const month = memberMonth(row.personId, row.period.start);
+    const group = byMemberMonth.get(month) ?? [];
+    group.push(pin);
+    byMemberMonth.set(month, group);
+  }
+  for (const group of byMemberMonth.values()) {
+    for (const pin of group) {
+      const confirmation = positives.get(irmaaPinKey(pin.query));
+      if (confirmation) requireIrmaaExpenseAddress(confirmation, pin, group.filter(peer => peer !== pin));
+    }
+  }
+  requireIrmaa(binding.confirmed.every(b => b.obligation.irmaa !== null ||
+    !b.householdExpenseSource || !isDedicatedMedicareExpense(b.householdExpenseSource)),
+    "The dedicated IRMAA expense publisher requires a B/D obligation");
+}
+
+function verifyAttachmentOriginals(binding: SourceBinding, rows: readonly MedicareObligation[]): void {
+  if (binding.version !== medicareBankV2) return;
+  reconcileIrmaaOriginals(binding.request.irmaa, rows, binding.irmaaPins!);
+  for (const b of binding.confirmed) {
+    if (b.obligation.irmaa !== null) requireIrmaa(isDedicatedMedicareExpense(b.householdExpenseSource!),
+      "No dedicated IRMAA original expense authority is registered at the confirmed address");
+  }
+}
+
+function reconcileIrmaaOriginals(request: ConsumedIrmaaFacts, rows: readonly MedicareObligation[],
+  pins: readonly MedicareBankIrmaaPin[]): void {
+  const observed = new Map(pins.map(pin => [irmaaPinKey(pin.query),
+    { pin, legal: readMedicareBankIrmaa(pin, pin.query.knownAt) }]));
+  const union = <T>(facts: readonly T[]) => [...new Map(facts.map(f => [irmaaOriginalDigest(f), f])).values()];
+  const admissions = [...observed.values()].map(entry => entry.legal);
+  const facts: ConsumedIrmaaFacts = {
+    enrollments: union(admissions.flatMap(a => a.enrollments)),
+    rules: union(admissions.flatMap(a => a.rules)),
+    histories: union(admissions.flatMap(a => a.histories)),
+    overrides: union(admissions.flatMap(a => a.overrides)),
+  };
+  for (const key of ["enrollments", "rules", "histories", "overrides"] as const)
+    requireIrmaa(irmaaOriginalDigest(facts[key]) === irmaaOriginalDigest(request[key]),
+      `Scoped IRMAA ${key} differs from the union of independently consumed originals`);
+  for (const row of rows) {
+    if (row.irmaa === null) continue;
+    const { pin, legal } = observed.get(irmaaPinKey(row))!;
+    requireIrmaaCandidate(row, pin.query, { ...legal, enrollments: facts.enrollments.filter(e =>
+      e.personId === row.personId && e.start < row.period.endExclusive && row.period.start < e.endExclusive) });
+  }
+  for (const admission of admissions) admission.verify();
+}
+
+function dueIrmaaFacts(request: MedicareCoordinationRequest["irmaa"], { personId, period }: MedicareObligation): ConsumedIrmaaFacts {
+  const overlaps = (fact: EffectivePeriod) => fact.start < period.endExclusive && period.start < fact.endExclusive;
+  const rules = request.rules.filter(r => r.taxYear === request.taxYear && overlaps(r.source));
+  const overrides = request.overrides.filter(o => o.personId === personId && o.premiumTaxYear === request.taxYear && overlaps(o));
+  return {
+    enrollments: request.enrollments.filter(e => e.personId === personId && overlaps(e)),
+    rules,
+    // A return used in another month can coexist with this month's grant.
+    histories: overrides.length ? [] : request.histories.filter(h => h.personId === personId && rules.some(r => r.lookbackTaxYear === h.taxYear)),
+    overrides,
+  };
 }
 const guardId = (result: ReturnType<typeof qualify>, binding: SourceBinding) => `${participantPrefix}${canonicalSerialize(
   binding.scopedEmptyInventory ? result.memberMonths.map(m => memberMonth(m.personId, m.period.start)).sort()
@@ -194,9 +293,34 @@ function streamFor(b: ConfirmedMedicareBankPremium): RecurringExpenseStream {
 function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
   const binding = immutableConfiguration(ordered(configuration)), composed = qualify(binding), months = composed.memberMonths;
   const id = guardId(composed, binding);
+  const v2 = binding.version === medicareBankV2;
+  if (v2) requireIrmaa(composed.obligations.length === 0
+    ? binding.scopedEmptyInventory === true : !Object.hasOwn(binding, "scopedEmptyInventory"),
+    "Medicare BANK v2 inventory identity differs from its composed obligations");
   const monthKeys = new Set(months.map(row => memberMonth(row.personId, row.period.start)));
   const calendarMonths = new Set(months.map(row =>
     householdMemberMonth(binding.request.premiums.householdId, row.personId, row.period.start)));
+  const duePins = new Map<string, { pin: MedicareBankIrmaaPin; row: MedicareObligation; source?: HouseholdExpenseSourceRef }[]>();
+  const rows = new Map(composed.obligations.map(row => [irmaaPinKey(row), row]));
+  const sources = new Map(binding.confirmed.map(b => [b.obligation.claimId, b.householdExpenseSource]));
+  for (const pin of binding.irmaaPins ?? []) {
+    const key = pin.query.period.start.slice(0, 7), month = duePins.get(key) ?? [];
+    const row = rows.get(irmaaPinKey(pin.query))!, source = sources.get(row.claimId);
+    month.push({ pin, row, ...(source === undefined ? {} : { source }) });
+    duePins.set(key, month);
+  }
+  const coveragePrefixes = new Map<string, string>();
+  if (v2) {
+    const byCalendarMonth = new Map<string, string[]>();
+    for (const { personId, period } of months) {
+      const month = period.start.slice(0, 7), keys = byCalendarMonth.get(month) ?? [];
+      keys.push(householdMemberMonth(binding.request.premiums.householdId, personId, period.start));
+      byCalendarMonth.set(month, keys);
+    }
+    for (const [month, keys] of byCalendarMonth)
+      coveragePrefixes.set(month, `${participantPrefix}${canonicalSerialize(keys.sort())}:v2`);
+  }
+  const coveragePrefix = (date: string) => coveragePrefixes.get(date.slice(0, 7)) ?? id;
   const expectedByExpense = new Map(binding.confirmed.map(b => [String(b.expenseId), { b, stream: streamFor(b) }]));
   const expectedRecurrences = new Set(binding.confirmed.map(b => String(b.primitiveIds.recurrence)));
   const ownedTraces = new Set(composed.obligations.flatMap(o => [o.claimId, o.quoteId, `${prefix}${o.claimId}`]));
@@ -219,12 +343,17 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
   const taxDiagnostics = [taxDiagnostic("medicare_bank_tax_characterization", "Medicare BANK payments are recorded; medical deductibility and projected tax remain unsupported.")];
   const inspect = (descriptor: Parameters<NonNullable<HouseholdKernelParticipant["observe"]>>[0],
     boundExpense: boolean) => {
-    if (descriptor.operationClass === "cash_flow:medicare_bank_coverage" && !descriptor.id.startsWith(`${id}:tax:`)) {
+    if (descriptor.operationClass === "cash_flow:medicare_bank_coverage" &&
+      descriptor.id !== `${coveragePrefix(descriptor.sequencingInstant)}:tax:${descriptor.sequencingInstant}`) {
       const suffix = descriptor.id.lastIndexOf(":tax:");
       try {
-        const keys: unknown = JSON.parse(descriptor.id.slice(participantPrefix.length, suffix));
-        if (Array.isArray(keys) && keys.some((row: unknown) => {
+        const modern = descriptor.id.slice(0, suffix).endsWith(":v2");
+        const keys: unknown = JSON.parse(descriptor.id.slice(participantPrefix.length, modern ? suffix - 3 : suffix));
+        if (!descriptor.id.startsWith(participantPrefix) || !Array.isArray(keys))
+          fail("MEDICARE_CHANGED_BINDING", "Malformed Medicare coverage inventory identity");
+        if (keys.some((row: unknown) => {
           if (typeof row !== "string") return false;
+          if (modern) return calendarMonths.has(row);
           if (monthKeys.has(row)) return true;
           const key = premiumKey(`${prefix}${row}`);
           return key?.householdId === binding.request.premiums.householdId && monthKeys.has(memberMonth(key.personId, key.month));
@@ -240,7 +369,9 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
     if (descriptor.operationClass === "cash_flow:ssa_medicare") {
       let identity: unknown;
       try { identity = JSON.parse(descriptor.id.slice("ssa-medicare:".length)); } catch { /* Unknown source identity fails below. */ }
-      if (!Array.isArray(identity) || identity[0] !== "d2-quoted-benefit/v1")
+      if (!Array.isArray(identity) || identity[0] !== "d2-quoted-benefit/v1" ||
+        v2 && (!descriptor.id.startsWith("ssa-medicare:") || identity.length !== 5 ||
+          !identity.slice(1, 4).every(text) || identity[4] !== descriptor.sequencingInstant.slice(0, 10)))
         fail("MEDICARE_DOUBLE_ROUTE", "SSA Medicare work requires an inspectable source-owned recipient identity");
       const installment = identity;
       if (binding.request.premiums.householdId === installment[1] &&
@@ -274,13 +405,34 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
       fail("MEDICARE_DUPLICATE_PART", "An unbound VS2 expense refers to this Medicare member/month inventory");
     return undefined;
   };
-  const participant = Object.freeze({ id, version: "medicare-bank/v1", portableCodec: "d2-medicare-bank/v1", economicInputs: binding,
+  const participant = Object.freeze({ id, version: v2 ? medicareBankV2 : "medicare-bank/v1",
+    portableCodec: v2 ? medicareBankCodecV2 : "d2-medicare-bank/v1", economicInputs: binding,
     prepare: (context, period, opening, work = []) => {
       const dueMonths = months.filter(m => at(m.period.start) < period.end && at(m.period.endExclusive) > period.start);
       if (!dueMonths.length) return { id, operations: [] };
-      qualify(binding);
+      if (!v2) qualify(binding);
       if (!context.baseCurrency.equals(USD) || !knownBy(binding, context.dataCutoff))
         fail("MEDICARE_SOURCE_AFTER_CUTOFF", "Source-bound Medicare execution requires USD and event/run-known sources");
+      const due = (duePins.get(period.start.slice(0, 7)) ?? []).filter(({ pin }) =>
+        pin.query.eventAt >= period.start && pin.query.eventAt < period.end);
+      const dueGroups = new Map<string, typeof due>();
+      for (const entry of due) {
+        const { pin, row, source } = entry;
+        requireIrmaa(pin.query.knownAt === context.dataCutoff, "Due IRMAA original differs from the run data cutoff");
+        if (row.memberObligation.isPositive()) {
+          requireIrmaa(source !== undefined && isDedicatedMedicareExpense(source), "Dedicated IRMAA expense authority unavailable at due execution");
+        }
+        const group = dueGroups.get(row.personId) ?? [];
+        group.push(entry);
+        dueGroups.set(row.personId, group);
+      }
+      // Zero totals have no VS2 occurrence. Reconcile the due member's raw
+      // request with independent B/D originals before releasing coverage.
+      for (const peers of dueGroups.values()) {
+        const zero = peers.find(({ row }) => row.memberObligation.isZero());
+        if (zero) reconcileIrmaaOriginals(dueIrmaaFacts(binding.request.irmaa, zero.row),
+          peers.map(entry => entry.row), peers.map(entry => entry.pin));
+      }
       const attempt = householdPreparationAttempt(opening);
       let priorMonths = attempt && attemptPremiumMonths.get(attempt);
       if (!priorMonths) {
@@ -307,7 +459,7 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
           || !boundExpenses.has(b.expenseId))
           fail("MEDICARE_EXECUTION_BINDING_MISMATCH", "Original owned BANK, payable and exactly one bound VS2 occurrence required");
       }
-      return { id, operations: [{ descriptor: { id: `${id}:tax:${period.start}`, domain: "cash_flow", operationClass: "cash_flow:medicare_bank_coverage",
+      return { id, operations: [{ descriptor: { id: `${coveragePrefix(period.start)}:tax:${period.start}`, domain: "cash_flow", operationClass: "cash_flow:medicare_bank_coverage",
         sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
         execute: candidate => ({ ...candidate, facts: { taxDiagnostics, outputCapabilities: taxOutputCapabilities(taxDiagnostics) } }) }] };
     },
@@ -358,9 +510,19 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
     },
   } satisfies HouseholdKernelParticipant);
   ownedParticipants.add(participant);
+  if (v2) v2Inventories.set(participant, Object.freeze([...calendarMonths]));
   return participant;
 }
-registerHouseholdParticipantCodec({ codec: "d2-medicare-bank/v1", restore: value => sourceGuard(value as SourceBinding) });
+registerHouseholdParticipantCodec({ codec: "d2-medicare-bank/v1", restore: value => {
+  const binding = value as SourceBinding;
+  requireIrmaa(!Object.hasOwn(binding, "version") && !Object.hasOwn(binding, "irmaaPins"), "Legacy BANK codec refuses v2 original bindings");
+  return sourceGuard(binding);
+} });
+registerHouseholdParticipantCodec({ codec: medicareBankCodecV2, restore: value => {
+  const binding = value as SourceBinding;
+  requireIrmaa(binding.version === medicareBankV2, "Medicare BANK v2 codec requires its explicit original binding");
+  return sourceGuard(binding);
+} });
 
 /** Atomic admission: a rejected request returns the original immutable kernel. */
 export function attachMedicareBank(input: MedicareBankInput) {
@@ -368,13 +530,16 @@ export function attachMedicareBank(input: MedicareBankInput) {
   const diagnostics: { diagnosticCode: string; sourceEntityPath: string; period: EffectivePeriod;
     affectedOutput: "net_cash"; coverage: "incomplete"; missingFacts: readonly string[]; ruleSnapshotId: string | null; traceRefs: readonly string[] }[] = [];
   try {
-    const raw = ordered({ request: input.request, asOf: input.asOf, confirmed: input.confirmed });
+    const raw = ordered({ request: input.request, asOf: input.asOf, confirmed: input.confirmed,
+      ...(Object.hasOwn(input, "version") ? { version: input.version } : {}),
+      ...(Object.hasOwn(input, "irmaaPins") ? { irmaaPins: input.irmaaPins } : {}) });
     const composed = qualify(raw), cash = kernel.cash?.input;
     if (!cash || !cash.baseCurrency.equals(USD) || cash.householdId !== input.request.premiums.householdId
       || at(input.request.premiums.period.start) < kernel.horizon.start
       || at(input.request.premiums.period.endExclusive) > kernel.horizon.periods.at(-1)!.end)
       fail("MEDICARE_KERNEL_REQUIRED", "Matching existing USD VS2 household and full-month request inside compiled horizon required");
     const participants = kernel.executable.participants ?? [];
+    verifyAttachmentOriginals(raw, composed.obligations);
     const binding: SourceBinding = composed.obligations.length || participants.some(p =>
       p.id === guardId(composed, raw) && same(p.economicInputs, raw)) ? raw : { ...raw, scopedEmptyInventory: true };
     const guard = sourceGuard(binding);
@@ -386,10 +551,13 @@ export function attachMedicareBank(input: MedicareBankInput) {
     const conflicts = (personId: string, date: string) => composed.memberMonths.some(m =>
       m.personId === personId && containsDate(m.period, date));
     let overlappingInventory = false;
-    for (const existing of participants.filter(p => p.id.startsWith(participantPrefix))) {
+    for (const existing of participants.filter(p => p.id.startsWith(participantPrefix) ||
+      p.portableCodec === medicareBankCodecV2 || p.version === medicareBankV2)) {
+      if (!ownedParticipants.has(existing))
+        fail("MEDICARE_CHANGED_BINDING", "Previously attached Medicare proof must come from the immutable BANK factory");
       const old = existing.economicInputs as SourceBinding;
       const verified = qualify(old);
-      if (!ownedParticipants.has(existing) || existing.id !== guardId(verified, old) ||
+      if (existing.id !== guardId(verified, old) ||
         old.request.premiums.householdId !== cash.householdId)
         fail("MEDICARE_CHANGED_BINDING", "Previously attached Medicare proof must requalify to its original source-bound identity");
       if (existing !== prior && verified.memberMonths.some(m => memberMonths.has(memberMonth(m.personId, m.period.start))))

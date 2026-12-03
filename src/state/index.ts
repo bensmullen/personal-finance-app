@@ -271,6 +271,7 @@ export interface HouseholdBankRouteAuthority {
   readonly qualify: (pin: HouseholdBankRoutePin, context: HouseholdBankEventContext) => boolean;
 }
 export interface HouseholdEconomicOriginalAuthority {
+  readonly requiresPaidExpenseBinding?: true;
   /** Reconstruct from independently owned originals, including amendments and
    * withdrawals. Existing family ports may be explicitly rebound by owners. */
   readonly qualify: (reference: HouseholdEconomicOriginalReference, context: HouseholdBankEventContext) => {
@@ -302,7 +303,11 @@ export const registerHouseholdEconomicOriginalAuthority = (family: HouseholdEcon
   authority: HouseholdEconomicOriginalAuthority): void => {
   const key = JSON.stringify([family, publisherId]);
   if (!publisherId.trim() || householdEconomicAuthorities.has(key)) throw new Error("HOUSEHOLD_ECONOMIC_AUTHORITY_DUPLICATE");
-  householdEconomicAuthorities.set(key, Object.freeze({ qualify: authority.qualify.bind(authority) }));
+  const requiresPaidExpenseBinding = authority.requiresPaidExpenseBinding;
+  if (requiresPaidExpenseBinding !== undefined && requiresPaidExpenseBinding !== true)
+    throw new Error("HOUSEHOLD_ECONOMIC_AUTHORITY_INVALID_PROOF_FLOOR");
+  householdEconomicAuthorities.set(key, Object.freeze({ qualify: authority.qualify.bind(authority),
+    ...(requiresPaidExpenseBinding === true ? { requiresPaidExpenseBinding } : {}) }));
 };
 
 export interface PayrollHealthSourceBinding {
@@ -2225,7 +2230,11 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
         ![ref.publisherId, ref.sourceId, ref.revisionId, ref.digest, witness.source.id, witness.payer.id, witness.beneficiary].every(householdToken) ||
         !["person", "household", "organization", "account"].includes(witness.source.kind) ||
         !["person", "household", "organization", "account"].includes(witness.payer.kind)) d2Invalid("Invalid economic original reference");
-    const qualified = householdEconomicAuthorities.get(JSON.stringify([ref.family, ref.publisherId]))?.qualify(ref, c);
+    const authority = householdEconomicAuthorities.get(JSON.stringify([ref.family, ref.publisherId]));
+    if (authority?.requiresPaidExpenseBinding &&
+        (transaction.type !== "expense_settlement" || !/^[a-f0-9]{64}$/.test(paidExpenseBinding ?? "")))
+      d2Invalid("Independent economic original requires paid expense proof v2");
+    const qualified = authority?.qualify(ref, c);
     if (!qualified || !samePaymentValue(qualified.witness, witness) ||
         !samePaymentValue(qualified.context, c) || !samePaymentValue(qualified.transaction, transaction) ||
         !samePaymentValue([...qualified.requiredFamilies].sort(), families))
