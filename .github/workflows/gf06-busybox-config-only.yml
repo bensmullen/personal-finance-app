@@ -1,0 +1,94 @@
+name: GF-06 BusyBox configuration-only witness
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_commit:
+        description: Exact independently reviewed protected main commit (40 lowercase hex characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gf06-synthetic-guest
+  cancel-in-progress: false
+
+jobs:
+  config_only:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' && github.sha == inputs.reviewed_commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate reviewed dispatch
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: |
+          [[ "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ && "$REVIEWED_COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$RUNNER_ARCH" == X64 ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify checked-out commit and host
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$REVIEWED_COMMIT" && "$REVIEWED_COMMIT" == "$GITHUB_SHA" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$(uname -m)" == x86_64 && "$ImageOS" == ubuntu24 ]]
+      - name: Collect configuration-only evidence
+        id: witness
+        run: |
+          destination="$RUNNER_TEMP/gf06-config-only"
+          status=0
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            timeout --kill-after=5s 450s \
+            /bin/bash tools/codex/goal-framework/host-qualification/guest-build/build.sh \
+            --config-only "$destination" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion" || status=$?
+          if (( status == 0 )) && [[ ! -f "$destination/config-witness.json" || -L "$destination/config-witness.json" ]]; then
+            status=1
+          fi
+          if (( status != 0 )); then
+            reason=refusal
+            if (( status == 124 || status == 137 )); then reason=timeout; fi
+            phase=initialization
+            if [[ -f "$destination.stage" && ! -L "$destination.stage" ]]; then
+              IFS= read -r -n 80 phase < "$destination.stage" || true
+              [[ "$phase" =~ ^[[:alnum:][:blank:]-]{1,80}$ ]] || phase=unavailable
+            fi
+            printf 'status=incomplete\nreason=%s\nstage=%s\nexit=%s\n' "$reason" "$phase" "$status" \
+              > "$RUNNER_TEMP/gf06-config-incomplete.txt"
+            exit "$status"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ success() && steps.witness.outcome == 'success' }}
+        with:
+          name: gf06-config-only-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gf06-config-only/config-witness.json
+            ${{ runner.temp }}/gf06-config-only/baseline.config
+            ${{ runner.temp }}/gf06-config-only/overlay.config
+            ${{ runner.temp }}/gf06-config-only/resolved.config
+            ${{ runner.temp }}/gf06-config-only/post-fixup.config
+            ${{ runner.temp }}/gf06-config-only/resolved-applet_tables.h
+            ${{ runner.temp }}/gf06-config-only/resolved-NUM_APPLETS.h
+            ${{ runner.temp }}/gf06-config-only/post-fixup-applet_tables.h
+            ${{ runner.temp }}/gf06-config-only/post-fixup-NUM_APPLETS.h
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ failure() && steps.witness.outcome == 'failure' }}
+        with:
+          name: gf06-config-incomplete-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/gf06-config-incomplete.txt
+          if-no-files-found: ignore
+          retention-days: 3

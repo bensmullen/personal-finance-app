@@ -67,4 +67,4 @@ else:
     assert not table.exists() and not count.exists()
     mount = r"httpd\0mount" if mode == "extra-applet" else "mount"
     table.write_text(rf'const char applet_names[] ALIGN1 = "ash\0" "{mount}\0" "poweroff\0" "sh";')
-    count.write_text("#define NUM_APPLETS 4\n")
+    count.write_text("#define NUM_APPLETS 5\n" if mode == "wrong-count" else "#define NUM_APPLETS 4\n")
