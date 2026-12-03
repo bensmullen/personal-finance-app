@@ -1,0 +1,60 @@
+name: GF-06 synthetic x86-64 guest candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      reviewed_commit:
+        description: Exact independently reviewed protected main commit (40 lowercase hex characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gf06-synthetic-guest
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.run_attempt == 1 &&
+      github.ref_protected && github.ref == 'refs/heads/main' &&
+      github.event.repository.default_branch == 'main' && github.sha == inputs.reviewed_commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Validate reviewed dispatch
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: |
+          [[ "$REVIEWED_COMMIT" =~ ^[0-9a-f]{40}$ && "$REVIEWED_COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" && "$RUNNER_ARCH" == X64 ]]
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Build and audit the candidate
+        env:
+          REVIEWED_COMMIT: ${{ inputs.reviewed_commit }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$REVIEWED_COMMIT" && "$REVIEWED_COMMIT" == "$GITHUB_SHA" ]]
+          [[ -z "$(git status --porcelain=v1 --untracked-files=all)" ]]
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 && "$(uname -m)" == x86_64 ]]
+          env -i PATH=/usr/bin:/bin LANG=C.UTF-8 \
+            /bin/bash tools/codex/goal-framework/host-qualification/guest-build/build.sh \
+            "$RUNNER_TEMP/gf06-candidate" "$GITHUB_SHA" "$(git rev-parse 'HEAD^{tree}')" \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$ImageOS" "$ImageVersion"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gf06-candidate-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/gf06-candidate/kernel
+            ${{ runner.temp }}/gf06-candidate/initramfs
+            ${{ runner.temp }}/gf06-candidate/manifest.json
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
