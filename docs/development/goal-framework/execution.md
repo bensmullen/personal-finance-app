@@ -495,6 +495,95 @@ admission and cleanup budget, and real host isolation. Verify stop,
 terminal ownership and publication, artifact survival, and late usage and
 settlement during actual certification. Cloud needs its own later canary.
 
+## Separate Darwin synthetic host qualification
+
+This feasibility probe isolates a fixed Linux workload from the Mac using
+Virtualization.framework. Its only host directory contains a freshly created
+synthetic sentinel. The other guest attachment is an output-only serial pipe.
+The helper stages kernel and initramfs copies privately and uses no guest disk.
+The prototype has an explicit macOS 13–14 device inventory and accepts native
+arm64 or x86_64 only if the framework reports support. Treat other hosts as
+unsupported and bring any tooling, provisioning or separate OS runtime
+requirement to the PM.
+
+Only an independent operator/reviewer runs the following procedure. Native
+compilation and configuration review require an approved Mac and inputs.
+Starting the synthetic VM requires a separate, fresh authorization for the
+exact host, helper, control, guest artifacts and allowances below. Conduct the
+run on a trusted idle host with a non-root account, a known local filesystem,
+and exclusive control of the account, files and working session. Keep provider
+credentials, user data, the repository, active automation and network-connected
+inherited descriptors out of the invocation. Use a local terminal, a clean
+environment, and standard streams directed to the local null device.
+
+1. From the reviewed checkout, use the installed native SDK and Swift compiler
+   to build only `tools/codex/goal-framework/host-qualification/darwin-isolation.swift`
+   into a private absolute output path named `darwin-isolation`.
+   Use `xcrun --sdk macosx swiftc -swift-version 5 -target <arch>-apple-macos12.0 -o <private-output> <swift-source>`
+   with the reviewed `arm64` or `x86_64` literal. Sign only that helper under
+   the separately approved local signing procedure. An approved ad hoc form
+   is `codesign --force --sign - --entitlements <reviewed-entitlements> <private-output>`.
+   Inspect the signed helper with `codesign -d --entitlements :- <private-output>`
+   and verify it with `codesign --verify --strict <private-output>`. Require
+   exactly the virtualization entitlement and pin the **signed** bytes. Retain
+   the compile command, SDK/OS/architecture and signature verification result.
+   A compiler, signer or entitlement refusal ends that attempt.
+2. Independently review an architecture-matched synthetic Linux boot kernel
+   (arm64 Image or x86 bzImage) and a single uncompressed `newc` initramfs.
+   Audit their provenance, contents and reproducible pins. Require an executable
+   regular `/init` byte-identical to the reviewed `guest-probe.sh`, an audited
+   minimal BusyBox with the required `sh`, `mount` and `poweroff` applets,
+   and Python 3.11+ with the probe's standard-library imports and necessary
+   runtime libraries. Include the empty `/dev`, `/proc`, `/scratch` and
+   `/canary` mount points. Use built-in initramfs, proc, devtmpfs, tmpfs,
+   virtio PCI/MMIO, virtiofs/FUSE, virtio console (`hvc0`), null TTY and IPv4
+   support. Disable IPv6 and exclude extra workloads, credentials, network
+   services, remote tooling, additional init stages and signing material.
+   Confirm the archive's relative names, unique entries and single trailer
+   conform to the helper's archive reader. Artifact pins alone cannot audit
+   the guest runtime. Stop if compatible reviewed artifacts are unavailable.
+3. Reserve a fresh random 32-lowercase-hex run ID and create
+   `/private/tmp/pfm-host-input-<id>` as a new local mode-0700 directory.
+   Put only `darwin-isolation`, `darwin-isolation.entitlements`, `guest-probe.sh`,
+   `kernel`, `initramfs` and `request.json` in it. Use owner-only permissions,
+   with execute permission on the signed helper. Collect the host pin as the
+   SHA-256 of the ASCII `IOPlatformUUID` property from
+   `ioreg -rd1 -c IOPlatformExpertDevice`, with original case and no newline.
+   Keep the raw UUID private. Write `request.json` as compact UTF-8 JSON with
+   sorted keys and no trailing newline. Include the exact request fields in
+   [interfaces](interfaces.md#darwin-host-isolation-evidence). The integer
+   `boot_ms` and `cleanup_ms` allowances are independently approved and
+   capped at 60,000 and 30,000 respectively. Set a UTC issue/expiry window
+   of at most five minutes with room for staging and both allowances. Pin the
+   request bytes independently after reviewing the full binding.
+4. For configuration-only review, use a request with `purpose` set to
+   `check` and invoke the absolute helper path with three arguments
+   `check <id> <request-sha256>`. Review its private `report.json` for the
+   inspected device inventory and `configuration-only` refusal. This path
+   calls framework validation and exits before constructing a VM. Record
+   any unsupported result and stop. For a separately authorized probe use a
+   **new** ID, fresh request and `purpose` set to `run`. Invoke the absolute
+   helper path once with `run <id> <request-sha256>`. The single-use output
+   root `/private/tmp/pfm-host-run-<id>` must be absent before invocation.
+5. Independently record the host and reviewed pins, inspected configuration,
+   serial framing and times, pre/post sentinel identity and contents, and
+   observed framework terminal state for that VM. Retain the report and exact
+   `serial.capture` bytes privately. Use the reader with a trusted independent
+   observation verifier and replay state. A zero exit or matching guest frame
+   alone supplies no host proof. A pending uncertainty report, nonterminal
+   state, inability to seal the capture, or hard deadline without confirmed
+   stop requires operator reconciliation. Preserve the evidence and keep the
+   host out of further probes while stop remains uncertain. Every outcome is
+   single-use. Retire the private synthetic files only after evidence retention
+   and terminal review.
+
+Ordinary CI owns selected plan, tooling, typecheck, unit shards, aggregate and
+plan integrity. The offline parser tests exercise a fixed serial fixture on
+any CI host. The reviewer separately verifies native compile, configuration
+and the bounded synthetic probe on approved inputs. Full GF-06/P3 stays open
+on #368. Separately approved local then cloud native qualification precedes
+#369. Native or paid execution each requires its own authorization.
+
 ## Evidence and rollout
 
 Use the offline witnesses in `goalFrameworkLifecycle.test.ts` and the existing tooling self-test for GF-V03, GF-V04, GF-V05, GF-V07, GF-V14 and GF-V23. The tests exercise the pinned parser, a temporary linked worktree and fake remote, prospective review slots, and a temporary GF-05 ledger driven by synthetic supervisor and provider evidence. Live rollout requirements and safety controls are defined in [interfaces](interfaces.md), [requirements](requirements.md), [verification and metrics](verification-and-metrics.md) and [safety and rollout](safety-and-rollout.md).

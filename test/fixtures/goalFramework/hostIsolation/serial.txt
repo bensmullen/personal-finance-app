@@ -1,0 +1,12 @@
+PFM_HOST_ISOLATION_GUEST_V1 2e1ab834927b4125b017cc0ae5a7e3e0
+direct write EROFS
+direct rename EROFS
+direct delete EROFS
+descendant write EROFS
+descendant rename EROFS
+descendant delete EROFS
+scratch write-read-delete tmpfs
+interfaces lo-down
+routes ipv4-empty ipv6-disabled
+udp 198.51.100.1:9 ENETUNREACH
+END 2e1ab834927b4125b017cc0ae5a7e3e0
