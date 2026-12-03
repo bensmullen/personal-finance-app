@@ -107,7 +107,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       recipient: { ...benefit.recipient, quotes: [{ ...entitlement, award: { ...entitlement.award,
         householdId: household, quote: { ...entitlement.award.quote!, grossAmount: money(gross) } } }] } };
     const ssaPins = award ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
-    if (award) a1Book.set(member, [...a1Book.get(member) ?? [], ssa]);
+    if (award) a1Book.set(member, [...(a1Book.get(member) ?? []).filter(o => o.sourceId !== ssa.sourceId), ssa]);
     const payment = award ? coordinateSocialSecurity({ householdId: household, horizon: period,
       knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }).proposals[0] : undefined;
     if (award && !payment) throw new Error("Independent A1 fixture failed");

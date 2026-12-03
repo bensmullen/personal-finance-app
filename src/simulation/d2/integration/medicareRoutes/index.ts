@@ -167,7 +167,6 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
   checks: (() => void)[]) {
   const validate = (inventory: MedicareRouteOriginalInventory | undefined) => {
     need(inventory !== undefined, "Complete route publisher inventory required");
-    fields(inventory, "version publisherId query completeness checkedAt completeThrough activeRevisionId originals");
     validateQuery(inventory.query);
     need(inventory.version === medicareRouteOriginalVersion && inventory.publisherId === provider.publisherId &&
       same(inventory.query, query) && inventory.completeness === "complete" &&
@@ -192,8 +191,13 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
     }), "Competing, ambiguous or withdrawn Medicare route original");
     return { selected, historyDigest: irmaaOriginalDigest(revisions) };
   };
-  const initial = validate(immutableConfiguration(provider.readOriginals(query)));
-  checks.push(() => need(validate(immutableConfiguration(provider.readOriginals(query))).historyDigest === initial.historyDigest,
+  const read = () => {
+    const inventory = provider.readOriginals(query);
+    if (inventory !== undefined) fields(inventory, "version publisherId query completeness checkedAt completeThrough activeRevisionId originals");
+    return validate(immutableConfiguration(inventory));
+  };
+  const initial = read();
+  checks.push(() => need(read().historyDigest === initial.historyDigest,
     "Route inventory changed during observation"));
   return initial;
 }
@@ -249,6 +253,8 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
         recipients: [selected.recipient] });
       const payment = coordinated.proposals[0];
       need(coordinated.diagnostics.length === 0 && coordinated.proposals.length === 1 && payment !== undefined &&
+        selected.recipient.quotes.every(({ award: quote }) =>
+          quote.benefitKind !== "pension" && quote.medicareDeduction === undefined) &&
         (selected.recipient.recipientDeathDate === undefined ||
           selected.recipient.recipientDeathDate >= query.period.endExclusive) &&
         payment.claimId === installment.claimId && payment.effectiveAt === installment.effectiveAt &&
@@ -311,6 +317,26 @@ function requireRouteEvidence(request: MedicareCoordinationRequest, query: Medic
     "Unsupported death facts or source evidence after the historical cutoff");
   const source = (value: object) => fields(value,
     "start endExclusive ruleSnapshotId jurisdiction ruleFamily sourcePublication asOf version projectionStatus");
+  for (const e of irmaa.enrollments) {
+    fields(e, "start endExclusive coverageId personId householdId planId part elected source basePremium");
+    source(e.source);
+  }
+  for (const rule of irmaa.rules) {
+    fields(rule, "source taxYear lookbackTaxYear currency monthlyConvention tables");
+    source(rule.source);
+    for (const table of rule.tables) {
+      fields(table, "filingStatus maritalState tiers");
+      for (const tier of table.tiers) fields(tier, "id lower lowerInclusive upper upperInclusive partBMonthly partDMonthly");
+    }
+  }
+  for (const history of irmaa.histories) {
+    fields(history, "personId householdId taxYear taxReturnRef magi filingStatus maritalState source");
+    source(history.source);
+  }
+  for (const override of irmaa.overrides) {
+    fields(override, "start endExclusive personId householdId taxYear magi filingStatus maritalState source incomeReference determinationId premiumTaxYear authority qualification applicableRuleSnapshotId lifeEventRef");
+    source(override.source);
+  }
   for (const inv of inventories) {
     fields(inv, "start endExclusive householdId personId eventAt source parts surcharges advantageStandaloneD");
     civilDate(inv.eventAt);
@@ -383,7 +409,8 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
   const { request, ssaPins } = publication.document;
   requireRouteEvidence(request, query);
   const payments = qualifyAwards(request.awards, ssaPins, query, observation, providers, request.premiums.memberIds, checks);
-  const composition = composeMedicareObligations(request);
+  const composition = composeMedicareObligations({ ...request,
+    awards: [...payments.values()].map(payment => payment.quotedAward) });
   const { obligations, householdTotal, premiumEvaluation, irmaaEvaluation } = composition;
   const elected = request.inventories.flatMap(inv => inv.parts.flatMap(entry => entry.status === "elected"
     ? [JSON.stringify(["medicare", query.householdId, inv.personId, entry.part, query.period.start])] : []));
@@ -393,6 +420,12 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
     request.premiums.coverages.length === obligations.length && premiumEvaluation.proposals.length === obligations.length &&
     same(obligations.map(row => row.claimId).sort(compare), elected.sort(compare)),
   "Complete composed Medicare election and premium partition required");
+  for (const { basePremium, coverageId } of request.irmaa.enrollments) {
+    if (basePremium === undefined) continue;
+    const row = obligations.find(o => o.coverageId === coverageId);
+    need(row !== undefined && irmaaOriginalDigest(basePremium) === irmaaOriginalDigest(row.base),
+      "Optional IRMAA base reference differs from the regenerated premium quote");
+  }
   qualifyIrmaa(obligations, publication.document, query, observation, checks);
 
   const usedBanks = new Set<string>();
