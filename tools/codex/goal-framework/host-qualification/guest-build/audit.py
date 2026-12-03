@@ -134,7 +134,8 @@ def check_busybox_transition(before, after, allowed=None):
     # A disabled option may disappear when its dependencies are invisible.
     differences = sorted(symbol for symbol in prior.keys() | final.keys()
                          if final.get(symbol, "n") != prior.get(symbol, "n")
-                         and (allowed is None or allowed.get(symbol) != final.get(symbol)))
+                         and (allowed is None or symbol not in allowed or symbol not in final
+                              or final[symbol] != allowed[symbol]))
     require(not differences, "unexpected BusyBox value changes: " + ", ".join(differences[:16]))
 
 

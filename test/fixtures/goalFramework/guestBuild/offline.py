@@ -565,6 +565,53 @@ class ConfigTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     audit.overlay_busybox(good, invalid)
 
+    def test_busybox_transition_requires_an_explicit_exact_allowance(self):
+        enabled = "CONFIG_PLATFORM_LINUX=y\n"
+        nonboolean = 'CONFIG_PREFIX="./_install"\n'
+        disabled = "# CONFIG_HUSH is not set\n"
+        base = enabled + nonboolean + disabled
+        sha_symbol = "CONFIG_USE_BB_CRYPT_SHA"
+        sha_enabled = f"{sha_symbol}=y\n"
+        sha_disabled = f"# {sha_symbol} is not set\n"
+        sha_wrong = f"{sha_symbol}=m\n"
+        allowance = {sha_symbol: "y"}
+
+        for allowed in (None, allowance):
+            with self.subTest(allowed=allowed):
+                audit.check_busybox_transition(base, base, allowed)
+                audit.check_busybox_transition(base, enabled + nonboolean, allowed)
+
+        audit.check_busybox_transition(base, base + sha_enabled, allowance)
+        audit.check_busybox_transition(base + sha_disabled, base + sha_enabled, allowance)
+        audit.check_busybox_transition(base + sha_enabled, base + sha_enabled, allowance)
+
+        unauthorized = (
+            ("remove enabled", nonboolean + disabled, "CONFIG_PLATFORM_LINUX"),
+            ("remove nonboolean", enabled + disabled, "CONFIG_PREFIX"),
+            ("add enabled", base + "CONFIG_HTTPD=y\n", "CONFIG_HTTPD"),
+            ("add nonboolean", base + "CONFIG_FEATURE_EDITING_HISTORY=255\n", "CONFIG_FEATURE_EDITING_HISTORY"),
+            ("disable enabled", base.replace(enabled, "# CONFIG_PLATFORM_LINUX is not set\n"),
+             "CONFIG_PLATFORM_LINUX"),
+            ("change nonboolean", base.replace(nonboolean, 'CONFIG_PREFIX="/usr"\n'), "CONFIG_PREFIX"),
+            ("remove both", disabled, "CONFIG_PLATFORM_LINUX, CONFIG_PREFIX"),
+        )
+        cases = [(case, base, final, allowed, symbols)
+                 for allowed in (None, allowance) for case, final, symbols in unauthorized]
+        cases += [
+            ("add SHA-crypt without allowance", base, base + sha_enabled, None, sha_symbol),
+            ("add wrong SHA-crypt value", base, base + sha_wrong, allowance, sha_symbol),
+            ("remove SHA-crypt", base + sha_enabled, base, allowance, sha_symbol),
+            ("disable SHA-crypt", base + sha_enabled, base + sha_disabled, allowance, sha_symbol),
+            ("change SHA-crypt to wrong value", base + sha_enabled, base + sha_wrong, allowance, sha_symbol),
+            ("enable SHA-crypt and remove unrelated enabled", base, nonboolean + disabled + sha_enabled,
+             allowance, "CONFIG_PLATFORM_LINUX"),
+        ]
+        for case, before, final, allowed, symbols in cases:
+            with self.subTest(case=case, allowed=allowed):
+                with self.assertRaises(ValueError) as refusal:
+                    audit.check_busybox_transition(before, final, allowed)
+                self.assertEqual(str(refusal.exception), f"unexpected BusyBox value changes: {symbols}")
+
     def test_host_config_helper_witnesses_producer_and_fixup_order(self):
         for mode, expected_error in {
             "good": None,
@@ -608,17 +655,25 @@ class ConfigTests(unittest.TestCase):
                 self.assertIn("resolved: applets=ash,mount,poweroff,sh", result.stdout)
                 sequence = ["allnoconfig", "oldconfig", "silentoldconfig", "cc", "applet_tables"]
                 self.assertEqual((tree / "calls").read_text().splitlines(), sequence)
+                resolved = destination.read_bytes()
                 fixed = destination.read_text() + "CONFIG_USE_BB_CRYPT_SHA=y\n"
                 (tree / ".config").write_text(fixed)
                 result = run("post-fixup")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("post-fixup: applets=ash,mount,poweroff,sh", result.stdout)
                 self.assertEqual((tree / "calls").read_text().splitlines(), sequence + sequence[2:])
-                (tree / ".config").write_text(fixed.replace("CONFIG_PLATFORM_LINUX=y\n", ""))
+                headers = (tree / "headers.config").read_bytes()
+                changed = fixed.replace("CONFIG_PLATFORM_LINUX=y\n", "")
+                self.assertNotEqual(changed, fixed)
+                (tree / ".config").write_text(changed)
                 result = run("post-fixup")
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("CONFIG_PLATFORM_LINUX", result.stderr)
+                self.assertEqual(result.stderr.strip(), "BusyBox post-fixup refused: "
+                                 "unexpected BusyBox value changes: CONFIG_PLATFORM_LINUX")
                 self.assertEqual((tree / "calls").read_text().splitlines(), sequence + sequence[2:])
+                self.assertEqual((tree / ".config").read_text(), changed)
+                self.assertEqual(destination.read_bytes(), resolved)
+                self.assertEqual((tree / "headers.config").read_bytes(), headers)
 
     def test_kernel_header_requires_64bit(self):
         kernel = bytearray(0x238)
