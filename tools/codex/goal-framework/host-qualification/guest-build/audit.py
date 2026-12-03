@@ -31,7 +31,10 @@ LIBRARIES = {"ld-linux-x86-64.so.2", "libc.so.6", "libdl.so.2", "libgcc_s.so.1",
              "libpthread.so.0", "libpython3.12.so.1.0", "librt.so.1", "libutil.so.1"}
 ENTRY_POINTS = {"init", "bin/busybox", "usr/bin/python3"}
 APPLET_TABLE = b"ash\0mount\0poweroff\0sh\0"
-ELF_LOADER = re.compile(r"/lib(?:64)?/ld-linux-x86-64\.so\.2")
+LOADER = "ld-linux-x86-64.so.2"
+LOADER_PATH = f"lib64/{LOADER}"
+EXECUTABLES = ENTRY_POINTS | {LOADER_PATH}
+INTERPRETERS = {f"/lib/{LOADER}", f"/{LOADER_PATH}"}
 
 
 def bounded_bytes(path, limit=LIMIT):
@@ -64,12 +67,32 @@ def check_buildroot_config(root):
     config_has(root, "BR2_x86_64=y", "BR2_x86_x86_64=y", "BR2_TOOLCHAIN_EXTERNAL=y",
                "BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_X86_64_GLIBC_STABLE=y",
                "BR2_TOOLCHAIN_USES_GLIBC=y", "BR2_TOOLCHAIN_GCC_AT_LEAST_13=y",
-               "BR2_INIT_NONE=y", "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y", "BR2_SHARED_LIBS=y",
+               "BR2_INIT_NONE=y", "BR2_SYSTEM_BIN_SH_NONE=y",
+               "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y", "BR2_SHARED_LIBS=y",
                'BR2_KERNEL_MIRROR="https://www.kernel.org/pub"', 'BR2_BACKUP_SITE=""',
+               'BR2_PACKAGE_BUSYBOX_CONFIG="busybox.config"',
                "BR2_LINUX_KERNEL_BZIMAGE=y", "BR2_PACKAGE_PYTHON3=y", "BR2_PACKAGE_BUSYBOX=y",
                'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.117"', "BR2_PACKAGE_PYTHON3_PY_ONLY=y")
     config_off(root, "BR2_TOOLCHAIN_BUILDROOT", "BR2_PACKAGE_DROPBEAR", "BR2_PACKAGE_OPENSSH",
                "BR2_PACKAGE_DHCPCD", "BR2_PACKAGE_DHCP", "BR2_TARGET_ROOTFS_TAR")
+
+
+def check_busybox(config):
+    config_has(config, "CONFIG_HAVE_DOT_CONFIG=y", "CONFIG_BUSYBOX=y", "CONFIG_LFS=y",
+               "CONFIG_ASH=y", "CONFIG_SH_IS_ASH=y", "CONFIG_MOUNT=y",
+               "CONFIG_FEATURE_MOUNT_FLAGS=y", "CONFIG_POWEROFF=y")
+    config_off(config, "CONFIG_STATIC", "CONFIG_INIT", "CONFIG_UDHCPC", "CONFIG_UDHCPD",
+               "CONFIG_FEATURE_CALL_TELINIT")
+
+
+def check_busybox_resolution(baseline, resolved):
+    check_busybox(baseline)
+    check_busybox(resolved)
+    enabled = re.compile(r"^(CONFIG_[A-Z0-9_]+)=y$", re.MULTILINE)
+    additions = set(enabled.findall(resolved)) - set(enabled.findall(baseline))
+    # The pinned package may enable SHA-crypt for the system password choice.
+    require(additions <= {"CONFIG_USE_BB_CRYPT_SHA"},
+            f"unexpected BusyBox configuration additions: {', '.join(sorted(additions))}")
 
 
 def check_configs(configs):
@@ -82,9 +105,7 @@ def check_configs(configs):
     require(not re.search(r"^CONFIG_[A-Z0-9_]+=m$", kernel, re.MULTILINE), "loadable kernel module")
     config_off(kernel, "CONFIG_MODULES", "CONFIG_IPV6", "CONFIG_IP_PNP", "CONFIG_VIRTIO_NET",
                "CONFIG_ETHERNET", "CONFIG_WLAN")
-    config_has(busybox, "CONFIG_ASH=y", "CONFIG_SH_IS_ASH=y", "CONFIG_MOUNT=y",
-               "CONFIG_FEATURE_MOUNT_FLAGS=y", "CONFIG_POWEROFF=y")
-    config_off(busybox, "CONFIG_STATIC", "CONFIG_INIT", "CONFIG_UDHCPC", "CONFIG_UDHCPD")
+    check_busybox(busybox)
 
 
 def check_kernel(kernel):
@@ -107,12 +128,16 @@ def elf(path, *, executable=False, symbol=None):
             and not re.search(r"x86-64-v[234]", report), f"unsupported ELF in {path.name}")
     interpreters = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", report)
     needed = set(re.findall(r"\(NEEDED\).*\[([^\]]+)\]", report))
+    require(len(re.findall(r"^[ \t]*INTERP[ \t]", report, re.MULTILINE)) == len(interpreters),
+            f"unreadable ELF interpreter in {path.name}")
+    # Both admitted paths reach LOADER_PATH through the fixed archive layout:
+    # /lib64 is a directory and /lib is exactly its only alias.
     if executable:
-        require(len(interpreters) == 1 and ELF_LOADER.fullmatch(interpreters[0]) and needed,
+        require(len(interpreters) == 1 and interpreters[0] in INTERPRETERS and needed,
                 f"missing pinned dynamic interpreter for {path.name}")
     else:
         require(not interpreters or (path.name == "libc.so.6" and len(interpreters) == 1
-                                     and ELF_LOADER.fullmatch(interpreters[0])),
+                                     and interpreters[0] in INTERPRETERS),
                 f"unexpected interpreter in {path.name}")
     require(needed <= LIBRARIES, f"unexpected dynamic dependency in {path.name}")
     if symbol:
@@ -180,7 +205,7 @@ def classify(entries):
             continue
         if stat.S_ISLNK(mode):
             continue
-        require(stat.S_IMODE(mode) == (0o755 if name in ENTRY_POINTS else 0o644),
+        require(stat.S_IMODE(mode) == (0o755 if name in EXECUTABLES else 0o644),
                 f"unexpected executable mode at {name}")
         extension = re.fullmatch(
             rf"{re.escape(PYTHON_ROOT)}/lib-dynload/(\w+)\.{SOABI}\.so", name)
@@ -192,7 +217,8 @@ def classify(entries):
         else:
             files.add(name)
     require(directories == DIRECTORIES | {"."} and files == expected_files
-            and set(extensions) == EXTENSIONS and stat.S_ISLNK(entries.get("lib", (0, b""))[0]),
+            and set(extensions) == EXTENSIONS and libraries.get(LOADER) == LOADER_PATH
+            and entries.get("lib") == (stat.S_IFLNK | 0o777, b"lib64"),
             "archive differs from the closed guest inventory")
     return extensions, libraries
 
@@ -267,7 +293,7 @@ def stage(out, probe, dest):
             elif name == "lib":
                 mode, data = stat.S_IFLNK | 0o777, b"lib64"
             else:
-                mode = stat.S_IFREG | (0o755 if name in ENTRY_POINTS else 0o644)
+                mode = stat.S_IFREG | (0o755 if name in EXECUTABLES else 0o644)
                 data = bounded_bytes(files[name])
             require(archive.tell() + len(data) + 1024 <= LIMIT, "archive exceeds allowance")
             newc_record(archive, name, mode, data, index)
@@ -328,6 +354,8 @@ def publish(work, out, probe, commit, tree, run, attempt, image, image_version):
     publish_dir.mkdir()
     configs = configurations(out)
     check_configs(configs)
+    check_busybox_resolution(bounded_bytes(work / "buildroot-2025.02.20/busybox.config", 512 * 1024)
+                             .decode("utf-8"), configs["busybox"])
     kernel = bounded_bytes(out / "images/bzImage")
     check_kernel(kernel)
     (publish_dir / "kernel").write_bytes(kernel)
@@ -399,6 +427,9 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "configure":
             check_buildroot_config(bounded_bytes(Path(sys.argv[2]), 512 * 1024).decode("utf-8"))
+        elif len(sys.argv) == 4 and sys.argv[1] == "busybox":
+            check_busybox_resolution(*(bounded_bytes(Path(path), 512 * 1024).decode("utf-8")
+                                       for path in sys.argv[2:]))
         else:
             work, out, probe, *binding = sys.argv[1:]
             publish(Path(work), Path(out), Path(probe), *binding)

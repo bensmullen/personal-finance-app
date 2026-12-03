@@ -83,6 +83,23 @@ describe("GF-06 synthetic guest recipe", () => {
     expect(build).not.toMatch(/\b(qemu\S*|chroot|sudo|docker|apt-get)\b/);
   });
 
+  it("checks the effective and persisted Buildroot download binding before source admission", () => {
+    expect(build).toContain('build=("${configured_make[@]}" "BR2_WGET=$work/wget")');
+    expect(build).toContain('printf \'BR2_WGET="%s"\\n\' "$work/wget" >> guest.defconfig');
+    const admission = build.indexOf('"${build[@]}" source');
+    for (const gate of [
+      "check effective download binding",
+      "check persisted download binding",
+      "check Buildroot host prerequisites",
+      "check package download plan",
+    ]) {
+      expect(build.indexOf(gate)).toBeGreaterThan(0);
+      expect(build.indexOf(gate)).toBeLessThan(admission);
+    }
+    expect(build.indexOf('make -C "$busybox" allnoconfig')).toBeGreaterThan(admission);
+    expect(build.indexOf('"${build[@]}" busybox-configure')).toBeLessThan(build.indexOf("build pinned guest"));
+  });
+
   it.skipIf(process.platform !== "linux")("exercises real GPG and readelf with bounded offline fixtures", () => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/offline.py", import.meta.url));
     const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe)], {

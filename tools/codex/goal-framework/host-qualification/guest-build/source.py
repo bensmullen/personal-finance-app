@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -38,8 +39,11 @@ SOURCE_URLS = {
         "https://toolchains.bootlin.com/downloads/releases/toolchains/x86-64/tarballs/"
         "x86-64--glibc--stable-2024.05-1.tar.xz"
     ),
+    "Python-3.12.16.tar.xz": "https://python.org/ftp/python/3.12.16/Python-3.12.16.tar.xz",
+    "busybox-1.37.0.tar.bz2": "https://www.busybox.net/downloads/busybox-1.37.0.tar.bz2",
 }
 MAX_SOURCE = 256 * 1024 * 1024
+BACKENDS_REFUSED = ("bzr", "cp", "curl", "cvs", "file", "git", "hg", "scp", "sftp", "svn")
 
 
 def require(condition, message):
@@ -122,15 +126,24 @@ def authenticate(archive, key, signed):
     signed_checksum(verify_signature(key, signed), RELEASE, RELEASE_SHA)
 
 
-def fetch(url, output, limit=MAX_SOURCE):
+def https_url(url):
     parsed = urlsplit(url)
-    require(parsed.scheme == "https" and parsed.hostname and not parsed.username
-            and not parsed.password and not parsed.fragment, "expected a public HTTPS source")
-    subprocess.run(["curl", "--disable", "--globoff", "--fail", "--silent", "--show-error", "--location",
-                    "--max-redirs", "4", "--proto", "=https", "--proto-redir", "=https",
-                    "--retry", "0", "--connect-timeout", "15", "--max-time", "240",
-                    "--max-filesize", str(limit), "--output", str(output), "--url", url],
-                   check=True, timeout=245)
+    require(url.startswith("https://") and parsed.hostname and parsed.username is None
+            and parsed.password is None and parsed.port in {None, 443}
+            and not parsed.fragment and not re.search(r"[\s\\\x00-\x1f\x7f]", url),
+            "expected a public HTTPS source")
+    return parsed
+
+
+def fetch(url, output, limit=MAX_SOURCE):
+    https_url(url)
+    response = subprocess.run(
+        ["curl", "--disable", "--globoff", "--fail", "--silent", "--show-error", "--location",
+         "--max-redirs", "4", "--proto", "=https", "--proto-redir", "=https",
+         "--retry", "0", "--connect-timeout", "15", "--max-time", "240",
+         "--max-filesize", str(limit), "--write-out", "%{http_code}", "--output", str(output), "--url", url],
+        check=True, stdout=subprocess.PIPE, timeout=245)
+    require(response.stdout == b"200", "HTTPS source did not return a complete response")
     require(0 < output.stat().st_size <= limit, "download exceeds its size allowance")
 
 
@@ -158,10 +171,11 @@ def check_release_metadata(root):
         require(recorded == [approved], f"reviewed SHA256 is missing or ambiguous for {basename}")
 
 
-def check_download(file, basename, paths, root, receipts, admitted, exemptions):
+def source_basename(basename):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,254}", basename), "invalid source basename")
-    require(basename not in re.split(r"[\s:]+", exemptions), f"hash exemption for {basename}")
-    require(file.is_file() and 0 < file.stat().st_size <= MAX_SOURCE, "invalid source file size")
+
+
+def source_hashes(basename, paths, root):
     strong = {}
     metadata = {}
     for path in paths:
@@ -169,37 +183,104 @@ def check_download(file, basename, paths, root, receipts, admitted, exemptions):
         if path.is_file():
             for algorithm, value in hash_rows(path, basename):
                 if algorithm in {"sha256", "sha384", "sha512"}:
+                    require(re.fullmatch(rf"[a-f0-9]{{{int(algorithm[3:]) // 4}}}", value),
+                            f"invalid {algorithm} pin for {basename}")
                     prior = strong.setdefault(algorithm, value)
                     require(value == prior, f"conflicting {algorithm} pins for {basename}")
                     metadata[str(path.resolve().relative_to(root))] = digest(path)
     require(strong, f"no strong source pin in release metadata for {basename}")
+    if basename in PINS:
+        require(strong.get("sha256") == PINS[basename][1], f"reviewed SHA256 mismatch for {basename}")
+    return strong, metadata
+
+
+def source_url(url, basename):
+    parsed = https_url(url)
+    require(Path(unquote(parsed.path)).name == basename, f"URL basename mismatch for {basename}")
+    if basename in SOURCE_URLS:
+        require(url == SOURCE_URLS[basename], f"reviewed URL mismatch for {basename}")
+
+
+def check_download(file, basename, paths, root, receipts, admitted, exemptions):
+    source_basename(basename)
+    require(basename not in re.split(r"[\s:]+", exemptions), f"hash exemption for {basename}")
+    require(file.is_file() and 0 < file.stat().st_size <= MAX_SOURCE, "invalid source file size")
+    strong, metadata = source_hashes(basename, paths, root)
     for algorithm, value in strong.items():
-        require(re.fullmatch(r"[a-f0-9]+", value) and digest(file, algorithm) == value,
-                f"{algorithm} mismatch for {basename}")
+        require(digest(file, algorithm) == value, f"{algorithm} mismatch for {basename}")
     sha256 = digest(file)
     receipt = receipts / sha256
     require(receipt.is_file(), f"no bounded HTTPS receipt for {basename}")
     url = receipt.read_text(encoding="ascii")
-    if basename in PINS:
-        require(sha256 == PINS[basename][1], f"reviewed SHA256 mismatch for {basename}")
-    if basename in SOURCE_URLS:
-        require(url == SOURCE_URLS[basename], f"reviewed URL mismatch for {basename}")
+    source_url(url, basename)
     record = {"name": basename, "sha256": sha256, "size": file.stat().st_size,
               "url": url, "releaseHashes": strong, "hashMetadata": metadata}
     (admitted / basename).write_text(json.dumps(record, sort_keys=True), encoding="ascii")
 
 
+def without_quiet(args):
+    return args[1:] if args and args[0] == "-q" else args
+
+
 def buildroot_wget(args, receipts):
-    # Buildroot's wget backend supplies an output, possibly -q, and one URL.
-    args = [arg for arg in args if arg not in {"-q", "--quiet", "--"}]
-    require(len(args) == 3 and args[0] == "-O", "unexpected Buildroot HTTPS backend arguments")
+    # The pinned wget backend calls WGET with ${quiet} -O output URL.
+    args = without_quiet(args)
+    require(len(args) == 3 and args[0] == "-O" and args[1] and not args[1].startswith("-"),
+            "unexpected Buildroot HTTPS backend arguments")
     output = Path(args[1])
     url = args[2]
     basename = Path(unquote(urlsplit(url).path)).name
-    require(basename not in SOURCE_URLS or url == SOURCE_URLS[basename],
-            f"unexpected URL for reviewed source {basename}")
+    source_basename(basename)
+    source_url(url, basename)
     fetch(url, output)
     (receipts / digest(output)).write_text(url, encoding="ascii")
+
+
+def buildroot_check(args, root, receipts, admitted, exemptions):
+    operands = without_quiet(args)
+    require(len(operands) >= 3 and all(arg and not arg.startswith("-") for arg in operands),
+            "expected optional -q followed by file, basename and hash metadata paths")
+    file, basename, *hashes = operands
+    source_basename(basename)
+    native = subprocess.run([root / "support/download/gf06-native-check-hash", *args], timeout=120)
+    if native.returncode:
+        return 128 - native.returncode if native.returncode < 0 else native.returncode
+    check_download(Path(file), basename, list(map(Path, hashes)), root, receipts, admitted, exemptions)
+    return 0
+
+
+def install_wrappers(root, wget):
+    backends = root / "support/download"
+    check = backends / "check-hash"
+    check.rename(backends / "gf06-native-check-hash")
+    for path, action in ((check, "check"), (wget, "wget")):
+        command = f"exec /usr/bin/python3 {shlex.quote(str(RECIPE / 'source.py'))} {action}"
+        path.write_text(f'#!/bin/sh\n{command} "$@"\n', encoding="utf-8")
+        path.chmod(0o700)
+    for backend in BACKENDS_REFUSED:
+        path = backends / backend
+        path.write_text('#!/bin/sh\necho "GF-06 source backend refused" >&2\nexit 1\n', encoding="ascii")
+        path.chmod(0o700)
+
+
+def check_download_plan(root, package_file):
+    require(0 < package_file.stat().st_size <= 512 * 1024, "invalid Buildroot package metadata size")
+    packages = json.loads(package_file.read_bytes())
+    require({"busybox", "linux", "python3", "host-python3", "libffi", "host-kmod"} <= packages.keys(),
+            "incomplete guest package graph")
+    planned = set()
+    for info in packages.values():
+        for download in info.get("downloads", ()):
+            basename = download["source"]
+            source_basename(basename)
+            paths = [root / path for path in info["hashes"]]
+            source_hashes(basename, paths, root)
+            uris = download["uris"]
+            require(len(uris) == 1 and uris[0].startswith("https+https://"),
+                    f"unexpected Buildroot download backend or fallback for {basename}")
+            source_url(f"{uris[0].removeprefix('https+')}/{basename}", basename)
+            planned.add(basename)
+    require(PINS.keys() <= planned, "reviewed sources missing from Buildroot package graph")
 
 
 def main(action, *args):
@@ -207,18 +288,21 @@ def main(action, *args):
         release(Path(args[0]))
     elif action == "metadata":
         check_release_metadata(Path(args[0]))
+    elif action == "install":
+        install_wrappers(*map(Path, args))
+    elif action == "plan":
+        check_download_plan(*map(Path, args))
     elif action == "wget":
         buildroot_wget(args, Path(os.environ["GF06_FETCHED"]))
     elif action == "check":
-        check_download(Path(args[0]), args[1], list(map(Path, args[2:])),
-                       Path(os.environ["GF06_BUILDROOT"]), Path(os.environ["GF06_FETCHED"]),
-                       Path(os.environ["GF06_ADMITTED"]), os.environ.get("BR_NO_CHECK_HASH_FOR", ""))
+        return buildroot_check(args, Path(os.environ["GF06_BUILDROOT"]), Path(os.environ["GF06_FETCHED"]),
+                               Path(os.environ["GF06_ADMITTED"]), os.environ.get("BR_NO_CHECK_HASH_FOR", ""))
     else:
         raise ValueError("unknown source admission operation")
 
 
 if __name__ == "__main__":
     try:
-        main(*sys.argv[1:])
+        sys.exit(main(*sys.argv[1:]))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         sys.exit(f"source admission refused: {error}")

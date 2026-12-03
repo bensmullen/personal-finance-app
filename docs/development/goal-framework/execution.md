@@ -606,10 +606,21 @@ with the independently pinned public key and checks the authenticated SHA256
 record against the downloaded archive before extraction. Linux 6.12.117,
 Bootlin x86-64 glibc stable 2024.05-1, Python 3.12.16 and BusyBox 1.37.0 are
 matched to release metadata. Every source must have a strong digest in that
-authenticated metadata. An absent pin, hash exemption, unexpected source,
-missing host prerequisite or mismatch ends the attempt without a candidate.
-The host uses bounded HTTPS for sources and stages only the audited guest
-inventory. A failure may expose a bounded diagnostic tail in the workflow log.
+authenticated metadata. Before package source admission, the recipe checks
+Buildroot's effective and persisted `BR2_WGET` binding, host prerequisites and
+resolved package download metadata. Buildroot's native hash check and the
+bounded HTTPS receipt check both apply to fresh downloads and cache hits. An
+absent pin, hash exemption, unsupported source, missing host prerequisite or
+mismatch ends the attempt without a candidate. A failure may expose a bounded
+diagnostic tail in the workflow log.
+
+The pinned BusyBox source generates a full configuration with
+`allnoconfig` and the recipe's required options. The audit checks the
+configuration after Buildroot fixups and checks the generated and compiled
+applet table for exactly `ash`, `mount`, `poweroff` and `sh`. The archive
+includes only the probe's Python 3.12 modules and the audited ELF dependency
+closure. Both reviewed ELF interpreter paths resolve to the executable
+`/lib64/ld-linux-x86-64.so.2` through the fixed `/lib` alias or directly.
 
 On success, the three-day artifact is named for the exact commit, run and
 attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently

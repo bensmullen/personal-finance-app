@@ -17,6 +17,10 @@ export HOME="$work/home" TMPDIR="$work/tmp" PYTHONDONTWRITEBYTECODE=1
 export GF06_BUILDROOT="$work/buildroot-2025.02.20"
 export GF06_FETCHED="$work/fetched" GF06_ADMITTED="$work/admitted"
 
+for tool in curl flock gpg readelf xz xzcat; do
+  command -v "$tool" >/dev/null || { printf 'Missing host prerequisite %s\n' "$tool" >&2; exit 1; }
+done
+
 bounded() {
   local phase=$1
   shift
@@ -34,41 +38,48 @@ sys.stdout.buffer.write(tail)
   }
 }
 
+check_wget_binding() {
+  local expected=$1 actual
+  shift
+  actual=$("$@" -s VARS=BR2_WGET printvars) && [[ $actual == "$expected" ]]
+}
+
 bounded "authenticate release" python3 "$recipe/source.py" release "$work"
 bounded "extract authenticated release" tar -xJf "$work/buildroot-2025.02.20.tar.xz" \
   --no-same-owner --no-same-permissions -C "$work"
 cd -- "$GF06_BUILDROOT"
 bounded "check reviewed package metadata" python3 "$recipe/source.py" metadata "$GF06_BUILDROOT"
 
-# These changes are private to the extracted, authenticated build tree. Keep
-# Buildroot's original checks and require the additional gate on every source.
-mv support/download/check-hash support/download/gf06-native-check-hash
-{
-  printf '%s\n' '#!/bin/bash' 'set -euo pipefail'
-  printf '%s\n' '"$GF06_BUILDROOT/support/download/gf06-native-check-hash" "$@"'
-  printf 'exec /usr/bin/python3 %q check "$@"\n' "$recipe/source.py"
-} > support/download/check-hash
-{
-  printf '%s\n' '#!/bin/bash'
-  printf 'exec /usr/bin/python3 %q wget "$@"\n' "$recipe/source.py"
-} > "$work/wget"
-chmod 700 support/download/check-hash "$work/wget"
-# The reviewed build uses release tarballs. Refuse VCS and local-copy backends
-# even if a future package configuration would otherwise select them.
-for backend in bzr cp cvs file git hg scp sftp svn; do
-  if [[ -f support/download/$backend ]]; then
-    printf '%s\n' '#!/bin/sh' 'echo "GF-06 source backend refused" >&2' 'exit 1' > "support/download/$backend"
-  fi
-done
+bounded "install private download guards" python3 "$recipe/source.py" install "$GF06_BUILDROOT" "$work/wget"
 
-cp -- "$recipe/guest.defconfig" "$recipe/kernel.config" "$recipe/busybox.config" .
+cp -- "$recipe/guest.defconfig" "$recipe/kernel.config" .
+printf 'BR2_WGET="%s"\n' "$work/wget" >> guest.defconfig
 out="$work/output"
-build=(make "O=$out" "BR2_DL_DIR=$work/dl" "WGET=$work/wget")
+# DOWNLOAD assigns WGET from BR2_WGET. Buildroot clears MAKEOVERRIDES for
+# package submakes, so keep the same binding in the resolved configuration.
+configured_make=(make "O=$out" "BR2_DL_DIR=$work/dl")
+build=("${configured_make[@]}" "BR2_WGET=$work/wget")
 bounded "resolve build configuration" "${build[@]}" BR2_DEFCONFIG="$GF06_BUILDROOT/guest.defconfig" defconfig
 bounded "check final Buildroot configuration" python3 "$recipe/audit.py" configure "$out/.config"
-bounded "admit pinned source archives" "${build[@]}" source
-bounded "build pinned guest" "${build[@]}"
+bounded "check effective download binding" check_wget_binding "BR2_WGET=$work/wget" "${build[@]}"
+bounded "check persisted download binding" check_wget_binding "BR2_WGET=\"$work/wget\"" "${configured_make[@]}"
+bounded "check Buildroot host prerequisites" "${build[@]}" dependencies
 bounded "record source and license declarations" /bin/bash -c \
   'dest=$1; shift; exec "$@" > "$dest"' bash "$work/packages.json" "${build[@]}" -s show-info
+bounded "check package download plan" python3 "$recipe/source.py" plan "$GF06_BUILDROOT" "$work/packages.json"
+bounded "admit pinned source archives" "${build[@]}" source
+
+# Generate a full config from the authenticated, Buildroot-patched BusyBox.
+# KCONFIG_ALLCONFIG applies the required choices during allnoconfig, so newly
+# visible options receive the same all-no treatment as other optional symbols.
+busybox="$out/build/busybox-1.37.0"
+bounded "prepare admitted BusyBox source" "${build[@]}" busybox-patch
+bounded "generate closed BusyBox configuration" env KCONFIG_ALLCONFIG="$recipe/busybox.config" \
+  KCONFIG_NOTIMESTAMP=1 make -C "$busybox" allnoconfig
+cp -- "$busybox/.config" busybox.config
+bounded "resolve BusyBox with Buildroot fixups" "${build[@]}" busybox-configure
+bounded "check resolved BusyBox configuration" python3 "$recipe/audit.py" busybox \
+  "$GF06_BUILDROOT/busybox.config" "$busybox/.config"
+bounded "build pinned guest" "${build[@]}"
 bounded "audit and stage candidate artifacts" python3 "$recipe/audit.py" "$work" "$out" "$probe" "$@"
 mv -- "$work/publish" "$destination"
