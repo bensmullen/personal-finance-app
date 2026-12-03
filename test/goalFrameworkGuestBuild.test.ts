@@ -1,0 +1,113 @@
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const recipe = new URL("../tools/codex/goal-framework/host-qualification/guest-build/", import.meta.url);
+const workflow = readFileSync(new URL("../.github/workflows/gf06-synthetic-guest.yml", import.meta.url), "utf8");
+const build = readFileSync(new URL("build.sh", recipe), "utf8");
+const config = readFileSync(new URL("guest.defconfig", recipe), "utf8");
+
+function dispatchGuards(yaml: string): boolean {
+  const event = yaml.match(/^on:\n([\s\S]+?)^\S/m)?.[1];
+  const permissions = yaml.match(/^permissions:\n([\s\S]+?)^\S/m)?.[1];
+  const enumeration = Array.from(yaml.matchAll(/^ {2}(\w+):\n {4}if:/gm), (match) => match[1]);
+  return !!event && !!permissions
+    && event.match(/^ {2}\w+:/gm)?.join() === "  workflow_dispatch:"
+    && permissions.trim() === "contents: read"
+    && enumeration.join() === "candidate"
+    && yaml.includes("github.event_name == 'workflow_dispatch' && github.run_attempt == 1")
+    && yaml.includes("github.ref_protected && github.ref == 'refs/heads/main'")
+    && yaml.includes("github.event.repository.default_branch == 'main' && github.sha == inputs.reviewed_commit")
+    && yaml.includes("[[ \"$REVIEWED_COMMIT\" =~ ^[0-9a-f]{40}$")
+    && yaml.includes("$(git rev-parse HEAD)\" == \"$REVIEWED_COMMIT\"")
+    && yaml.includes("runs-on: ubuntu-24.04")
+    && /^    timeout-minutes: (?:[1-8]?\d|90)$/m.test(yaml)
+    && yaml.includes("group: gf06-synthetic-guest")
+    && !/matrix:|actions\/cache|self-hosted|secrets\.|id-token:|continue-on-error:/.test(yaml);
+}
+
+function usesPinnedSources(defconfig: string): boolean {
+  return [
+    "BR2_x86_x86_64=y",
+    "BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_X86_64_GLIBC_STABLE=y",
+    "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y",
+    'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.117"',
+    'BR2_KERNEL_MIRROR="https://www.kernel.org/pub"',
+    'BR2_BACKUP_SITE=""',
+  ].every((line) => defconfig.split("\n").includes(line))
+    && !defconfig.includes("BR2_TOOLCHAIN_BUILDROOT=y");
+}
+
+describe("GF-06 synthetic guest recipe", () => {
+  it("limits the manual workflow to one bound protected-main attempt", () => {
+    expect(dispatchGuards(workflow)).toBe(true);
+    expect(workflow.match(/uses: [^\n]+/g)).toEqual([
+      "uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683",
+      "uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+    ]);
+    expect(workflow).toContain("persist-credentials: false");
+    expect(workflow).toContain("retention-days: 3");
+    for (const changed of [
+      workflow.replace("  workflow_dispatch:", "  push:\n  workflow_dispatch:"),
+      workflow.replace("  workflow_dispatch:", "  pull_request:\n  workflow_dispatch:"),
+      workflow.replace("github.run_attempt == 1", "github.run_attempt >= 1"),
+      workflow.replace("github.ref_protected", "true"),
+      workflow.replace("github.sha == inputs.reviewed_commit", "true"),
+      workflow.replace("contents: read", "contents: write"),
+      workflow.replace("timeout-minutes: 90", "timeout-minutes: 91"),
+      workflow.replace("ubuntu-24.04", "self-hosted"),
+    ]) expect(dispatchGuards(changed)).toBe(false);
+  });
+
+  it("pins the release bytes, target toolchain, kernel and authenticated download path", () => {
+    const publicKey = readFileSync(new URL("fixtures/buildroot-release-key.asc", recipe));
+    const signed = readFileSync(new URL("fixtures/buildroot-2025.02.20.tar.xz.sign", recipe));
+    expect(publicKey).toHaveLength(4093);
+    expect(signed).toHaveLength(1255);
+    expect(createHash("sha256").update(publicKey).digest("hex"))
+      .toBe("40108422ae134eee1c10005050149247e76443549dff450274caa920c6e55976");
+    expect(createHash("sha256").update(signed).digest("hex"))
+      .toBe("21499ab457225f390bda4c0eaaab9e1634a8e55a163f2be9c94633ef2bccbc89");
+    expect(usesPinnedSources(config)).toBe(true);
+    for (const changed of [
+      config.replace("BR2_DOWNLOAD_FORCE_CHECK_HASHES=y", "# BR2_DOWNLOAD_FORCE_CHECK_HASHES is not set"),
+      config.replace("6.12.117", "6.12"),
+      config.replace("BOOTLIN_X86_64_GLIBC_STABLE", "BOOTLIN_X86_64_GLIBC_BLEEDING_EDGE"),
+      config.replace("https://www.kernel.org", "http://www.kernel.org"),
+      config.replace('BR2_BACKUP_SITE=""', 'BR2_BACKUP_SITE="https://mirror.invalid"'),
+    ]) expect(usesPinnedSources(changed)).toBe(false);
+    expect(build.indexOf('"$recipe/source.py" release')).toBeGreaterThan(0);
+    expect(build.indexOf('"$recipe/source.py" release')).toBeLessThan(build.indexOf("tar -xJf"));
+    expect(build).not.toMatch(/\b(qemu\S*|chroot|sudo|docker|apt-get)\b/);
+  });
+
+  it("checks the effective and persisted Buildroot download binding before source admission", () => {
+    expect(build).toContain('build=("${configured_make[@]}" "BR2_WGET=$work/wget")');
+    expect(build).toContain('printf \'BR2_WGET="%s"\\n\' "$work/wget" >> guest.defconfig');
+    const admission = build.indexOf('"${build[@]}" source');
+    for (const gate of [
+      "check effective download binding",
+      "check persisted download binding",
+      "check Buildroot host prerequisites",
+      "check package download plan",
+    ]) {
+      expect(build.indexOf(gate)).toBeGreaterThan(0);
+      expect(build.indexOf(gate)).toBeLessThan(admission);
+    }
+    expect(build.indexOf('make -C "$busybox" allnoconfig')).toBeGreaterThan(admission);
+    expect(build.indexOf('"${build[@]}" busybox-configure')).toBeLessThan(build.indexOf("build pinned guest"));
+  });
+
+  it.skipIf(process.platform !== "linux")("exercises real GPG and readelf with bounded offline fixtures", () => {
+    const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/offline.py", import.meta.url));
+    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe)], {
+      encoding: "utf8",
+      timeout: 20_000,
+      maxBuffer: 64 * 1024,
+    });
+    expect(result.error?.message, result.stderr).toBeUndefined();
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+  }, 25_000);
+});

@@ -584,6 +584,57 @@ and the bounded synthetic probe on approved inputs. Full GF-06/P3 stays open
 on #368. Separately approved local then cloud native qualification precedes
 #369. Native or paid execution each requires its own authorization.
 
+### Manual x86-64 guest candidate build for #368
+
+The [manual workflow](../../../.github/workflows/gf06-synthetic-guest.yml)
+and [guest recipe](../../../tools/codex/goal-framework/host-qualification/guest-build/)
+produce an x86-64 candidate for the existing Darwin feasibility probe. After
+merge and selected CI, the independent reviewer verifies the exact protected
+`main` commit and its tree, the workflow, the reviewed source pins and the
+package and guest allowlists. Only the independent operator dispatches the
+workflow, on `main`, with that exact 40-character commit as `reviewed_commit`.
+The approval covers one dispatch on the standard Ubuntu 24.04 x86-64 runner
+for at most 90 runner minutes. Dispatch consumes approval even if the job is
+skipped, fails or times out. The attempt and concurrency guards cannot prevent
+a second manual dispatch across runs. A rerun or new dispatch requires fresh
+PM approval. Ordinary CI exercises offline fixtures, including real GPG and
+ELF inspection on Linux.
+
+Buildroot 2025.02.20 comes from the reviewed release archive and its exact
+clear-signed checksum message. The recipe verifies the SHA512 OpenPGP signature
+with the independently pinned public key and checks the authenticated SHA256
+record against the downloaded archive before extraction. Linux 6.12.117,
+Bootlin x86-64 glibc stable 2024.05-1, Python 3.12.16 and BusyBox 1.37.0 are
+matched to release metadata. Every source must have a strong digest in that
+authenticated metadata. Before package source admission, the recipe checks
+Buildroot's effective and persisted `BR2_WGET` binding, host prerequisites and
+resolved package download metadata. Buildroot's native hash check and the
+bounded HTTPS receipt check both apply to fresh downloads and cache hits. An
+absent pin, hash exemption, unsupported source, missing host prerequisite or
+mismatch ends the attempt without a candidate. A failure may expose a bounded
+diagnostic tail in the workflow log.
+
+The pinned BusyBox source generates a full configuration with
+`allnoconfig` and the recipe's required options. The audit checks the
+configuration after Buildroot fixups and checks the generated and compiled
+applet table for exactly `ash`, `mount`, `poweroff` and `sh`. The archive
+includes only the probe's Python 3.12 modules and the audited ELF dependency
+closure. Both reviewed ELF interpreter paths resolve to the executable
+`/lib64/ld-linux-x86-64.so.2` through the fixed `/lib` alias or directly.
+
+On success, the three-day artifact is named for the exact commit, run and
+attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently
+inspect the manifest's commit, tree, runner, action revisions, source and
+license evidence, final configurations and member inventory. Recalculate the
+two boot files' sizes and SHA256 values and verify the archived `/init` against
+the exact probe bytes. Independently review the closed runtime on the host
+before privately transferring the exact reviewed files. Preserve evidence for
+review before retention expires. Follow the existing procedure for a separately
+approved configuration-only check, followed by a fresh, separately approved
+finite synthetic boot. Static ELF, configuration and archive checks leave
+native device compatibility, syscall behavior and isolation unobserved.
+The candidate carries no release or native admission authority.
+
 ## Evidence and rollout
 
 Use the offline witnesses in `goalFrameworkLifecycle.test.ts` and the existing tooling self-test for GF-V03, GF-V04, GF-V05, GF-V07, GF-V14 and GF-V23. The tests exercise the pinned parser, a temporary linked worktree and fake remote, prospective review slots, and a temporary GF-05 ledger driven by synthetic supervisor and provider evidence. Live rollout requirements and safety controls are defined in [interfaces](interfaces.md), [requirements](requirements.md), [verification and metrics](verification-and-metrics.md) and [safety and rollout](safety-and-rollout.md).
