@@ -227,7 +227,7 @@ class DownloadTests(unittest.TestCase):
                 shutil.copyfile(FIXTURES / source_name, backend / output)
                 (backend / output).chmod(0o700)
             native = backend / "check-hash"
-            native.write_text('#!/bin/sh\nprintf "%s\\n" "$1" >> "$GF06_NATIVE_LOG"\n'
+            native.write_text('#!/bin/sh\nprintf "%s\\n" "$@" "" >> "$GF06_NATIVE_LOG"\n'
                               'exit "${GF06_NATIVE_STATUS:-0}"\n', encoding="ascii")
             native.chmod(0o700)
             fake_bin = root / "bin"
@@ -242,9 +242,10 @@ class DownloadTests(unittest.TestCase):
                 'for option in ("--proto", "--proto-redir"):\n'
                 '    assert args[args.index(option) + 1] == "=https"\n'
                 'assert args[-2:] == ["--url", "https://fixture.invalid/sample.tar.xz"]\n'
-                'with open(os.environ["GF06_CURL_LOG"], "ab") as log:\n'
-                '    log.write(b"download\\n")\n'
-                'Path(args[args.index("--output") + 1]).write_bytes(b"source fixture")\n'
+                'output = Path(args[args.index("--output") + 1])\n'
+                'with open(os.environ["GF06_CURL_LOG"], "a", encoding="utf-8") as log:\n'
+                '    print(output, file=log)\n'
+                'output.write_bytes(b"source fixture")\n'
                 'print("200", end="")\n', encoding="ascii")
             fake_curl.chmod(0o700)
             receipts, admitted, build_dir = (root / name for name in ("fetched", "admitted", "build"))
@@ -253,14 +254,21 @@ class DownloadTests(unittest.TestCase):
             wget = root / "bounded-wget"
             source.install_wrappers(root, wget)
             curl_log, native_log = root / "curl-log", root / "native-log"
+            curl_log.touch()
+            native_log.touch()
             env = {**os.environ, "PATH": f"{fake_bin}:/usr/bin:/bin", "GF06_BUILDROOT": str(root),
                    "GF06_FETCHED": str(receipts), "GF06_ADMITTED": str(admitted),
                    "GF06_NATIVE_LOG": str(native_log), "GF06_CURL_LOG": str(curl_log)}
+            for variable in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS", "MAKEOVERRIDES", "MAKELEVEL", "MAKEFILES",
+                             "GF06_NATIVE_STATUS"):
+                env.pop(variable, None)
             name = "sample.tar.xz"
+            url = f"https://fixture.invalid/{name}"
             pin = root / "sample.hash"
             cache = build_dir / "dl" / name
             admitted_file = admitted / name
             sha = hashlib.sha256(b"source fixture").hexdigest()
+            receipt_file = receipts / sha
             good = f"sha256 {sha} {name}\n"
             pin.write_text(good, encoding="ascii")
             make = ["make", "--no-print-directory", "-f", FIXTURES / "download.mk",
@@ -272,71 +280,122 @@ class DownloadTests(unittest.TestCase):
             def download(*flags, site="https+https://fixture.invalid", **overrides):
                 return run(*make, f"BR2_WGET={wget}", *flags, f"SOURCE_SITE={site}", "source", **overrides)
 
-            for quiet in ((), ("-s",)):
+            def assert_native(*args):
+                # The stub ends each invocation with a blank line.
+                expected = [*map(str, args), ""] if args else []
+                self.assertEqual(native_log.read_text().splitlines(), expected)
                 native_log.write_bytes(b"")
-                result = download(*quiet)
+
+            def assert_receipt(expected_url):
+                self.assertEqual(list(receipts.iterdir()), [receipt_file] if expected_url else [])
+                if expected_url:
+                    self.assertEqual(receipt_file.read_text(encoding="ascii"), expected_url)
+
+            def assert_fresh_download(*quiet):
+                downloads = curl_log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(downloads), 1, downloads)
+                output = Path(downloads[0])
+                self.assertEqual(output.name, "output")
+                self.assertEqual(output.parent.parent, build_dir)
+                self.assertTrue(output.parent.name.startswith(".sample."))
+                self.assertFalse(output.parent.exists())
+                curl_log.write_bytes(b"")
+                assert_native(*quiet, output, name, pin)
+                assert_receipt(url)
+
+            for flags, quiet in (((), ()), (("-s",), ("-q",))):
+                result = download(*flags)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
+                assert_fresh_download(*quiet)
                 self.assertTrue(admitted_file.is_file())
                 self.assertEqual(cache.read_bytes(), b"source fixture")
-                expected_log = curl_log.read_bytes()
                 admitted_file.unlink()
-                result = download(*quiet)
+                for path in (cache, receipt_file):
+                    os.utime(path, (1, 1))
+                result = download(*flags)
                 self.assertEqual(result.returncode, 0, result.stderr.decode())
-                self.assertEqual(curl_log.read_bytes(), expected_log)
+                assert_native(*quiet, cache, name, pin)
+                self.assertEqual(curl_log.read_bytes(), b"")
+                assert_receipt(url)
+                self.assertEqual(receipt_file.stat().st_mtime, 1)
+                self.assertEqual(cache.stat().st_mtime, 1)
+                self.assertEqual(cache.read_bytes(), b"source fixture")
                 self.assertTrue(admitted_file.is_file())
-                first_args = native_log.read_text().splitlines()
-                if quiet:
-                    self.assertEqual(first_args, ["-q", "-q"])
-                else:
-                    self.assertTrue(first_args[0].endswith("/output"))
-                    self.assertEqual(first_args[1], str(cache))
                 cache.unlink()
+                receipt_file.unlink()
                 admitted_file.unlink()
-            self.assertEqual(curl_log.read_bytes(), b"download\n" * 2)
 
             (build_dir / ".config").write_text(f'BR2_WGET="{wget}"\n', encoding="ascii")
             result = run(*make, "-s", "WGET=unbounded-default-must-not-run",
                          "SOURCE_SITE=https+https://fixture.invalid", "configured-source")
             self.assertEqual(result.returncode, 0, result.stderr.decode())
+            assert_fresh_download("-q")
             self.assertTrue(admitted_file.is_file())
+            self.assertEqual(cache.read_bytes(), b"source fixture")
             cache.unlink()
+            receipt_file.unlink()
             admitted_file.unlink()
-            self.assertEqual(curl_log.read_bytes(), b"download\n" * 3)
 
             check = backend / "check-hash"
             for args in ((), ("-q", cache, name), ("-q", "-q", cache, name, pin),
                          ("--", cache, name, pin), (cache, name, "-q"), ("", name, pin)):
                 with self.subTest(args=args):
                     self.assertNotEqual(run(check, *args).returncode, 0)
-            for args in (("-q", "-q", "-O", cache, f"https://fixture.invalid/{name}"),
-                         ("-O", cache, "--", f"https://fixture.invalid/{name}")):
+            for args in (("-q", "-q", "-O", cache, url), ("-O", cache, "--", url)):
                 self.assertNotEqual(run(wget, *args).returncode, 0)
-            for site in ("http+http://fixture.invalid", "ftp+ftp://fixture.invalid",
-                         "ftps+ftps://fixture.invalid", "smb+smb://fixture.invalid"):
-                self.assertNotEqual(download("-s", site=site).returncode, 0)
-            self.assertEqual(curl_log.read_bytes(), b"download\n" * 3)
+            for scheme, message in (("http", b"expected a public HTTPS source"),
+                                    ("ftp", b"source backend refused"),
+                                    ("ftps", b"source backend refused"),
+                                    ("smb", b"source backend refused")):
+                site = f"{scheme}+{scheme}://fixture.invalid"
+                with self.subTest(site=site):
+                    result = download("-s", site=site)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(message, result.stderr)
+            assert_native()
+            self.assertEqual(curl_log.read_bytes(), b"")
+            assert_receipt(None)
+            self.assertFalse(cache.exists())
+            self.assertFalse(admitted_file.exists())
 
             pin.write_text(good.replace(sha, "0" * 64), encoding="ascii")
-            self.assertNotEqual(download("-s").returncode, 0)
+            result = download("-s")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"sha256 mismatch", result.stderr)
+            assert_fresh_download("-q")
             self.assertFalse(cache.exists())
             self.assertFalse(admitted_file.exists())
+            receipt_file.unlink()
             pin.write_text(good, encoding="ascii")
             self.assertNotEqual(download("-s", GF06_NATIVE_STATUS="4").returncode, 0)
+            assert_fresh_download("-q")
             self.assertFalse(cache.exists())
             self.assertFalse(admitted_file.exists())
+            receipt_file.unlink()
             cache.write_bytes(b"source fixture")
-            for receipt in (None, f"http://fixture.invalid/{name}"):
-                (receipts / sha).unlink(missing_ok=True)
+            for receipt, message in ((None, b"no bounded HTTPS receipt"),
+                                     (f"http://fixture.invalid/{name}", b"expected a public HTTPS source")):
                 if receipt:
-                    (receipts / sha).write_text(receipt, encoding="ascii")
-                self.assertNotEqual(download("-s").returncode, 0)
+                    receipt_file.write_text(receipt, encoding="ascii")
+                result = download("-s")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                assert_native("-q", cache, name, pin)
+                assert_receipt(receipt)
+                self.assertEqual(curl_log.read_bytes(), b"")
+                self.assertEqual(cache.read_bytes(), b"source fixture")
                 self.assertFalse(admitted_file.exists())
-            (receipts / sha).write_text(f"https://fixture.invalid/{name}", encoding="ascii")
+            receipt_file.write_text(url, encoding="ascii")
             for status in ("1", "2", "3", "4"):
                 result = run(check, "-q", cache, name, pin, GF06_NATIVE_STATUS=status)
                 self.assertEqual(result.returncode, int(status))
+                assert_native("-q", cache, name, pin)
                 self.assertFalse(admitted_file.exists())
             self.assertNotEqual(download("-s", GF06_NATIVE_STATUS="4").returncode, 0)
+            assert_native("-q", cache, name, pin)
+            assert_receipt(url)
+            self.assertEqual(curl_log.read_bytes(), b"")
+            self.assertEqual(cache.read_bytes(), b"source fixture")
             self.assertFalse(admitted_file.exists())
 
     def test_insecure_transport_refused_before_invoking_curl(self):

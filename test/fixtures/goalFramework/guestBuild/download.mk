@@ -4,7 +4,6 @@
 -include $(BUILD_DIR)/.config
 BR2_WGET ?= "unbounded-default-must-not-run"
 qstrip = $(strip $(subst ",,$(1)))
-QUIET := $(if $(findstring s,$(filter-out --%,$(MAKEFLAGS))),-q)
 PKG = SAMPLE
 SAMPLE_DL_DIR = $(BUILD_DIR)/dl
 SAMPLE_HASH_FILES = $(HASH_FILE)
@@ -18,9 +17,10 @@ DOWNLOAD_URIS = $(SOURCE_SITE)
 BR2_DOWNLOAD_FORCE_CHECK_HASHES = y
 BR_NO_CHECK_HASH_FOR =
 export BUILD_DIR
-# Buildroot clears overrides after its outer recursive invocation.
+# Buildroot clears overrides in the recursive child before computing QUIET.
 ifneq ($(MAKELEVEL),0)
 MAKEOVERRIDES :=
+QUIET := $(if $(findstring s,$(filter-out --%,$(MAKEFLAGS))),-q)
 endif
 
 define DOWNLOAD
