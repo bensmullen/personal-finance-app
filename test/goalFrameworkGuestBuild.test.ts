@@ -96,8 +96,16 @@ describe("GF-06 synthetic guest recipe", () => {
       expect(build.indexOf(gate)).toBeGreaterThan(0);
       expect(build.indexOf(gate)).toBeLessThan(admission);
     }
-    expect(build.indexOf('make -C "$busybox" allnoconfig')).toBeGreaterThan(admission);
-    expect(build.indexOf('"${build[@]}" busybox-configure')).toBeLessThan(build.indexOf("build pinned guest"));
+    const prepare = build.indexOf('"${build[@]}" busybox-patch');
+    const resolve = build.indexOf('"$recipe/busybox-config.py" resolve');
+    const configure = build.indexOf('"${build[@]}" busybox-configure');
+    const postFixup = build.indexOf('"$recipe/busybox-config.py" post-fixup');
+    expect(prepare).toBeGreaterThan(admission);
+    expect(resolve).toBeGreaterThan(prepare);
+    expect(configure).toBeGreaterThan(resolve);
+    expect(postFixup).toBeGreaterThan(configure);
+    expect(build.indexOf("build pinned guest")).toBeGreaterThan(postFixup);
+    expect(build).not.toContain("KCONFIG_ALLCONFIG");
   });
 
   it.skipIf(process.platform !== "linux")("exercises real GPG and readelf with bounded offline fixtures", () => {

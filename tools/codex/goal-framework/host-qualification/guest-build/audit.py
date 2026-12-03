@@ -31,6 +31,13 @@ LIBRARIES = {"ld-linux-x86-64.so.2", "libc.so.6", "libdl.so.2", "libgcc_s.so.1",
              "libpthread.so.0", "libpython3.12.so.1.0", "librt.so.1", "libutil.so.1"}
 ENTRY_POINTS = {"init", "bin/busybox", "usr/bin/python3"}
 APPLET_TABLE = b"ash\0mount\0poweroff\0sh\0"
+BUSYBOX_SEED = Path(__file__).with_name("busybox.config")
+CONFIG_LIMIT = 512 * 1024
+BUSYBOX_CHOICES = {
+    "SH_IS_": ("ASH", "HUSH", "NONE"),
+    "BASH_IS_": ("ASH", "HUSH", "NONE"),
+    "INSTALL_APPLET_": ("SYMLINKS", "HARDLINKS", "SCRIPT_WRAPPERS", "DONT"),
+}
 LOADER = "ld-linux-x86-64.so.2"
 LOADER_PATH = f"lib64/{LOADER}"
 EXECUTABLES = ENTRY_POINTS | {LOADER_PATH}
@@ -77,22 +84,65 @@ def check_buildroot_config(root):
                "BR2_PACKAGE_DHCPCD", "BR2_PACKAGE_DHCP", "BR2_TARGET_ROOTFS_TAR")
 
 
+def busybox_values(config):
+    values = {}
+    require(len(config) <= CONFIG_LIMIT and config.isascii(), "invalid BusyBox configuration size or encoding")
+    for number, line in enumerate(config.split("\n"), 1):
+        unset = re.fullmatch(r"# (CONFIG_[A-Z0-9_]{1,96}) is not set", line)
+        setting = re.fullmatch(
+            r'(CONFIG_[A-Z0-9_]{1,96})=(y|m|n|-?[0-9]+|0x[0-9a-fA-F]+|"(?:[^"\\\x00-\x1f\x7f]|\\[\\"])*")',
+            line)
+        if unset:
+            symbol, value = unset[1], "n"
+        elif setting:
+            symbol, value = setting.groups()
+        else:
+            require(not line or (line.startswith("#") and "CONFIG_" not in line
+                                 and all(" " <= char <= "~" for char in line)),
+                    f"malformed BusyBox record on line {number}")
+            continue
+        require(symbol not in values, f"duplicate BusyBox symbol {symbol} on line {number}")
+        values[symbol] = value
+    require(values, "empty BusyBox configuration")
+    for prefix, choices in BUSYBOX_CHOICES.items():
+        selected = [prefix + choice for choice in choices if values.get("CONFIG_" + prefix + choice) == "y"]
+        require(len(selected) <= 1, "conflicting BusyBox choices: " + ", ".join(selected))
+    return values
+
+
+def read_busybox_config(path):
+    return bounded_bytes(path, CONFIG_LIMIT).decode("ascii")
+
+
+def overlay_busybox(baseline, seed):
+    values = busybox_values(baseline) | busybox_values(seed)
+    merged = "".join(f"# {symbol} is not set\n" if value == "n" else f"{symbol}={value}\n"
+                     for symbol, value in values.items())
+    busybox_values(merged)
+    return merged
+
+
 def check_busybox(config):
-    config_has(config, "CONFIG_HAVE_DOT_CONFIG=y", "CONFIG_BUSYBOX=y", "CONFIG_LFS=y",
-               "CONFIG_ASH=y", "CONFIG_SH_IS_ASH=y", "CONFIG_MOUNT=y",
-               "CONFIG_FEATURE_MOUNT_FLAGS=y", "CONFIG_POWEROFF=y")
-    config_off(config, "CONFIG_STATIC", "CONFIG_INIT", "CONFIG_UDHCPC", "CONFIG_UDHCPD",
-               "CONFIG_FEATURE_CALL_TELINIT")
+    values = busybox_values(config)
+    expected = busybox_values(read_busybox_config(BUSYBOX_SEED))
+    differences = sorted(symbol for symbol, value in expected.items() if values.get(symbol, "n") != value)
+    require(not differences, "required BusyBox values differ: " + ", ".join(differences[:16]))
 
 
-def check_busybox_resolution(baseline, resolved):
-    check_busybox(baseline)
+def check_busybox_transition(before, after, allowed=None):
+    prior, final = busybox_values(before), busybox_values(after)
+    # A disabled option may disappear when its dependencies are invisible.
+    differences = sorted(symbol for symbol in prior.keys() | final.keys()
+                         if final.get(symbol, "n") != prior.get(symbol, "n")
+                         and (allowed is None or allowed.get(symbol) != final.get(symbol)))
+    require(not differences, "unexpected BusyBox value changes: " + ", ".join(differences[:16]))
+
+
+def check_busybox_resolution(resolved, fixed):
     check_busybox(resolved)
-    enabled = re.compile(r"^(CONFIG_[A-Z0-9_]+)=y$", re.MULTILINE)
-    additions = set(enabled.findall(resolved)) - set(enabled.findall(baseline))
+    check_busybox(fixed)
     # The pinned package may enable SHA-crypt for the system password choice.
-    require(additions <= {"CONFIG_USE_BB_CRYPT_SHA"},
-            f"unexpected BusyBox configuration additions: {', '.join(sorted(additions))}")
+    check_busybox_transition(resolved, fixed, {"CONFIG_USE_BB_CRYPT_SHA": "y"})
 
 
 def check_configs(configs):
@@ -239,15 +289,18 @@ def find_library(target, name):
     return next(iter(candidates.values()))
 
 
-def verify_applets(binary, table):
-    # The compiled BusyBox dispatch table and the generated applet names must agree.
+def check_applet_table(table):
     generated = re.search(r"\bapplet_names\b[^=]*=\s*((?:\"[^\"]*\"\s*)+);", table)
     require(generated is not None, "missing generated BusyBox applet table")
     names = "".join(re.findall(r'"([^"]*)"', generated[1])).replace(r"\0", "\0")
     if not names.endswith("\0"):
         names += "\0"
-    require(names.encode("ascii") == APPLET_TABLE and APPLET_TABLE in binary,
-            "unexpected compiled BusyBox applet table")
+    require(names.encode("ascii") == APPLET_TABLE, "unexpected generated BusyBox applet table")
+
+
+def verify_applets(binary, table):
+    check_applet_table(table)
+    require(APPLET_TABLE in binary, "unexpected compiled BusyBox applet table")
 
 
 def stage(out, probe, dest):
@@ -354,8 +407,8 @@ def publish(work, out, probe, commit, tree, run, attempt, image, image_version):
     publish_dir.mkdir()
     configs = configurations(out)
     check_configs(configs)
-    check_busybox_resolution(bounded_bytes(work / "buildroot-2025.02.20/busybox.config", 512 * 1024)
-                             .decode("utf-8"), configs["busybox"])
+    check_busybox_resolution(read_busybox_config(work / "buildroot-2025.02.20/busybox.config"),
+                             configs["busybox"])
     kernel = bounded_bytes(out / "images/bzImage")
     check_kernel(kernel)
     (publish_dir / "kernel").write_bytes(kernel)
@@ -427,9 +480,6 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "configure":
             check_buildroot_config(bounded_bytes(Path(sys.argv[2]), 512 * 1024).decode("utf-8"))
-        elif len(sys.argv) == 4 and sys.argv[1] == "busybox":
-            check_busybox_resolution(*(bounded_bytes(Path(path), 512 * 1024).decode("utf-8")
-                                       for path in sys.argv[2:]))
         else:
             work, out, probe, *binding = sys.argv[1:]
             publish(Path(work), Path(out), Path(probe), *binding)

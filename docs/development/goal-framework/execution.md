@@ -614,13 +614,63 @@ absent pin, hash exemption, unsupported source, missing host prerequisite or
 mismatch ends the attempt without a candidate. A failure may expose a bounded
 diagnostic tail in the workflow log.
 
-The pinned BusyBox source generates a full configuration with
-`allnoconfig` and the recipe's required options. The audit checks the
-configuration after Buildroot fixups and checks the generated and compiled
-applet table for exactly `ash`, `mount`, `poweroff` and `sh`. The archive
-includes only the probe's Python 3.12 modules and the audited ELF dependency
-closure. Both reviewed ELF interpreter paths resolve to the executable
-`/lib64/ld-linux-x86-64.so.2` through the fixed `/lib` alias or directly.
+Run 47156215626 attempt 1 reached the patched BusyBox configuration producer
+and consumed its build approval. BusyBox 1.37.0's seeded `allnoconfig` dropped
+required options because the all-no mode forces changeable booleans and
+tristates off. The recipe now generates an unseeded baseline in the admitted,
+patched tree, replaces symbol records with the reviewed seed and uses BusyBox
+`oldconfig` (conf `-o`) with finite default input to resolve dependencies.
+The pre-fixup result becomes Buildroot's configuration input. The recipe
+compares configuration values after Buildroot's fixups and uses BusyBox's
+host applet table producer on both configurations before guest compilation.
+The generated table must list exactly `ash`, `mount`, `poweroff` and `sh`.
+The final audit also checks the build-generated table and the compiled
+dispatch table. The archive includes only the probe's Python 3.12 modules and
+the audited ELF dependency closure. Both reviewed ELF interpreter paths
+resolve to the executable `/lib64/ld-linux-x86-64.so.2` through the fixed
+`/lib` alias or directly.
+
+### Reviewer witness for the BusyBox host configuration
+
+Before approving another full build, obtain a separate reviewer/operator
+witness on an approved Ubuntu 24.04 x86-64 Linux host with Python 3, GNU Make,
+a working host C toolchain and BusyBox's standard host Kconfig prerequisites
+(including a POSIX shell and standard GNU shell tools). Use a private scratch
+directory, an exact reviewed recipe commit/tree, and a fresh writable
+BusyBox tree prepared from already authenticated inputs. Verify the signed
+Buildroot 2025.02.20 release against the recipe's pinned key, signed message
+and archive hashes in `source.py`. Verify the exact BusyBox 1.37.0 tarball
+against both the recipe pin and the authenticated release's
+`package/busybox/busybox.hash`. Prepare the source with the authenticated
+Buildroot release's BusyBox package patches in Buildroot's applied order,
+using the recipe's resolved Buildroot configuration to identify the patch
+set. Use only the admitted archive and release patch bytes. Confirm the
+BusyBox version and record the upstream release commit
+`be7d1b7b1701d225379bc1665487ed0871b592a5` and its
+`scripts/kconfig/conf.c` blob `39ec1cdb63ecb9232cfc1647d1d836b6d57e1835`.
+
+From the reviewed checkout root, invoke
+`python3 -B tools/codex/goal-framework/host-qualification/guest-build/busybox-config.py resolve "$patched_busybox" "$resolved_config"`
+with absolute paths to the prepared tree (no existing `.config`) and a new
+config file under private scratch. The helper runs host-only configuration
+and applet table generation. Retain the exact recipe commit/tree, archive
+hashes and authentication result, applied patch names/order/hashes, host
+identity, invocation and exit status, stage config hashes and relevant
+symbol values, resolved config hash, and table hash and exact applet names.
+Inspect the actual generated table independently if needed by compiling
+`applets/applet_tables.c` from the prepared tree with `cc -Iinclude` after
+the helper creates the config headers, and passing scratch paths for
+`applet_tables.h` and `NUM_APPLETS.h` to the resulting host tool. Retain the
+same bounds as the helper (60 seconds per host command and 2 MiB per output
+file) and match the generated table hash to the helper log. The normal
+guarded recipe also runs the helper's `post-fixup` mode with the exact
+pre-fixup file and the patched tree after `busybox-configure`.
+
+Ordinary CI exercises the same helper sequence with offline synthetic
+producers. The corrected upstream producer and generated table are pending
+the separate witness. The witness grants no full-build, workflow-dispatch,
+native configuration, boot or admission approval. A new build requires a
+fresh PM approval after review of exact-head CI and the host witness.
 
 On success, the three-day artifact is named for the exact commit, run and
 attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently
