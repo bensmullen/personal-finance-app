@@ -1,9 +1,8 @@
-import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { failValidation, issueCodes } from "../../../../diagnostics/index.js";
-import { registerHouseholdEconomicOriginalAuthority, type HouseholdBankEventContext,
+import { householdPaidExpenseBinding, registerHouseholdEconomicOriginalAuthority, type HouseholdBankEventContext,
   type HouseholdDomainPostingEvidence, type HouseholdEconomicOriginalReference,
-  type HouseholdEconomicWitness } from "../../../../state/index.js";
-import type { Instant, Period } from "../../../../time/index.js";
+  type HouseholdEconomicWitness, type HouseholdPaidExpenseOriginal } from "../../../../state/index.js";
+import type { Instant } from "../../../../time/index.js";
 import { canonicalSerialize } from "../../../run.js";
 import { qualifyHouseholdBankRoute } from "./index.js";
 
@@ -14,19 +13,13 @@ export interface HouseholdExpenseSourceRef {
   readonly original: HouseholdEconomicOriginalReference;
   readonly beneficiary: HouseholdEconomicWitness["beneficiary"];
 }
-export interface HouseholdExpenseOriginal {
+export interface HouseholdExpenseOriginal extends HouseholdPaidExpenseOriginal {
   readonly version: "household-expense-original/v1";
   readonly context: HouseholdBankEventContext;
   readonly checkedAt: Instant;
   readonly completeThrough: Instant;
   readonly completeness: "complete";
-  readonly expenseId: string;
-  readonly occurrenceId: string;
-  readonly claimId: string;
-  readonly period: Period;
   readonly witness: HouseholdEconomicWitness;
-  readonly recognition: AccountingTransaction;
-  readonly settlement: AccountingTransaction;
 }
 export interface HouseholdExpenseOriginalProvider {
   readonly family: HouseholdEconomicOriginalReference["family"];
@@ -82,7 +75,7 @@ export function registerHouseholdExpenseOriginalProvider(provider: HouseholdExpe
       try {
         const original = read(registered, ref, context);
         return { witness: original.witness, transaction: original.settlement, context: original.context,
-          requiredFamilies: [registered.family] };
+          requiredFamilies: [registered.family], paidExpense: original };
       } catch { return undefined; }
     },
   });
@@ -90,7 +83,7 @@ export function registerHouseholdExpenseOriginalProvider(provider: HouseholdExpe
 }
 
 export function qualifyHouseholdExpense(source: HouseholdExpenseSourceRef, context: HouseholdBankEventContext,
-  expected: Pick<HouseholdExpenseOriginal, "expenseId" | "occurrenceId" | "claimId" | "period" | "recognition" | "settlement">,
+  expected: HouseholdPaidExpenseOriginal,
 ): HouseholdDomainPostingEvidence {
   try {
     need(source.version === "household-expense-source/v1" && source.original.version === "household-economic-original/v1");
@@ -100,7 +93,8 @@ export function qualifyHouseholdExpense(source: HouseholdExpenseSourceRef, conte
     need(original.witness.beneficiary === source.beneficiary && equal({ expenseId: original.expenseId,
       occurrenceId: original.occurrenceId, claimId: original.claimId, period: original.period,
       recognition: original.recognition, settlement: original.settlement }, expected));
-    return Object.freeze({ version: "household-domain-posting/v1", context: Object.freeze({ ...context }),
+    return Object.freeze({ version: "household-domain-posting/v2", paidExpenseBinding: householdPaidExpenseBinding(expected),
+      context: Object.freeze({ ...context }),
       route: qualifyHouseholdBankRoute(source.bank.publisherId, source.bank.sourceId, context),
       originals: Object.freeze([original.witness]) });
   } catch {

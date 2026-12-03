@@ -8,7 +8,7 @@ import { accountingTransactionId } from "../../../../src/accounting/index.js";
 import { applyAccountingTransactionAtomically, applyHouseholdDomainTransactionAtomically, authoritativeCheckpointDelta,
   createAuthoritativeState, createIndexedExecutionState, restoreAuthoritativeCheckpointDelta,
   requalifyD2SettlementReceiptHistory, validateAuthoritativeState,
-  type HouseholdDomainPostingEvidence, type D2PostingRegistration } from "../../../../src/state/index.js";
+  type D2PostingRegistration } from "../../../../src/state/index.js";
 import { qualifyHouseholdBankRoute, type HouseholdBankOriginal } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { instant } from "../../../../src/time/index.js";
@@ -162,7 +162,7 @@ describe("source-controlled household BANK authority and canonical posting", () 
     expect(canonicalSerialize(state)).toBe(before);
   });
   it("does not archive unbounded caller fields alongside compact original references", () => {
-    reject(e => ({ ...e, evidence: { ...e.evidence, appendix: "synthetic source only ".repeat(1000) } as HouseholdDomainPostingEvidence }));
+    reject(e => ({ ...e, evidence: { ...e.evidence, appendix: "synthetic source only ".repeat(1000) } as typeof e.evidence }));
   });
   it("preserves person-owned legacy proof bytes and rejects an unqualified household substitution", () => {
     const legacy = opening(); Object.assign(legacy.accounts[ids.bank]!, { ownerId: ids.alice });

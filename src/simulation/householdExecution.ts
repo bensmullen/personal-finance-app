@@ -38,6 +38,8 @@ import {
   registerAuthoritativeIdentity,
   validateAuthoritativeState,
   authoritativeCheckpointDelta,
+  legacyPaidExpenseReplayCommitments,
+  type D2PostedTransactionProof,
   authoritativeStateChangesSince,
   snapshotAuthoritativeCheckpoint,
   isAuthoritativeCheckpointSnapshot,
@@ -80,6 +82,7 @@ import {
   type RunMetadata,
 } from "./run.js";
 import type {
+  RecurringExpenseStream,
   VerticalSlice2Input,
   VerticalSlice2PeriodResult,
 } from "./verticalSlice2.js";
@@ -184,6 +187,15 @@ interface HouseholdPreparationAttempt { readonly hasExternalParticipants: boolea
 const ownedParticipantInputs = new WeakMap<object, HouseholdPreparationAttempt>();
 export const householdPreparationAttempt = (input: object): HouseholdPreparationAttempt | undefined => ownedParticipantInputs.get(input);
 
+interface PreparedExpenseBinding {
+  readonly householdId: VerticalSlice2Input["householdId"];
+  readonly stream: RecurringExpenseStream;
+}
+type PreparedExpenseLookup = (descriptor: HouseholdWorkDescriptor) => PreparedExpenseBinding | undefined;
+const ownedPreparedExpenses = new WeakMap<object, PreparedExpenseLookup>();
+export const householdPreparedExpense = (input: object, descriptor: HouseholdWorkDescriptor): PreparedExpenseBinding | undefined =>
+  ownedPreparedExpenses.get(input)?.(descriptor);
+
 /** Explicit reusable boundary for repeated deterministic evaluations. */
 interface HouseholdKernelRunInput {
   readonly kernel: CompiledHouseholdKernel; readonly overlay?: HouseholdExecutionOverlay;
@@ -265,6 +277,7 @@ type HouseholdInvestmentOperationResult = {
 };
 
 type PreparedHouseholdPeriod = {
+  readonly expenseFor: PreparedExpenseLookup;
   readonly summaryEvidence?: SummaryAccountingEvidence;
   readonly descriptors: readonly HouseholdWorkDescriptor[];
   readonly cash: PreparedVerticalSlice2Period | undefined;
@@ -518,6 +531,23 @@ const runCompiledHouseholdProjectionInternal = (
           );
     const periodContext = Object.freeze({ ...runContext, simulationStart: period.start, simulationEnd: period.end });
     const builtins = householdDomainParticipants({ cash, investments, liabilities }, compiled, periodContext, kernel, tier);
+    // Resolve exact built-in descriptor objects against the same post-overlay
+    // occurrence input used by both VS2 execution tiers. Build once on demand.
+    let expensesByDescriptor: Map<HouseholdWorkDescriptor, PreparedExpenseBinding | undefined> | undefined;
+    const expenseFor: PreparedExpenseLookup = descriptor => {
+      if (expensesByDescriptor === undefined) {
+        expensesByDescriptor = new Map();
+        for (const occurrence of cash?.occurrences ?? []) {
+          const work = occurrence.descriptor;
+          if (work.operationClass !== "cash_expense_settlement") continue;
+          const input = kernel.cash?.occurrenceInput(occurrence.streamId);
+          const stream = input?.expenses[0];
+          expensesByDescriptor.set(work, !expensesByDescriptor.has(work) && input?.expenses.length === 1 &&
+            stream?.id === occurrence.streamId ? Object.freeze({ householdId: input.householdId, stream }) : undefined);
+        }
+      }
+      return expensesByDescriptor.get(descriptor);
+    };
     const preparationDispatch = builtins.some(item => participantIds.has(item.id)) ? participants : dispatch;
     const additional: PreparedOperationParticipant<HouseholdOperationFacts>[] = [];
     for (const participant of preparationDispatch) {
@@ -537,13 +567,17 @@ const runCompiledHouseholdProjectionInternal = (
         primitiveState: createPrimitiveRuntimeStateStore(investmentPrimitiveOpening),
         runtime: operationRuntime(opening),
       };
-      if (!external) ownedParticipantInputs.set(participantOpening, preparationAttempt);
+      if (!external) {
+        ownedParticipantInputs.set(participantOpening, preparationAttempt);
+        ownedPreparedExpenses.set(participantOpening, expenseFor);
+      }
       let prepared: ReturnType<HouseholdKernelParticipant["prepare"]>;
       try {
         prepared = participant.prepare(periodContext, period, participantOpening,
           builtins.flatMap(item => item.operations.map(operation => operation.descriptor)), tier);
       } finally {
         ownedParticipantInputs.delete(participantOpening);
+        ownedPreparedExpenses.delete(participantOpening);
       }
       if (prepared.id !== participant.id)
         throw new ValidationError({ severity: "error", code: "HOUSEHOLD_PARTICIPANT_MISMATCH",
@@ -561,7 +595,7 @@ const runCompiledHouseholdProjectionInternal = (
       })) });
     }
     const operations = indexPreparedOperations([...builtins, ...additional]);
-    return Object.freeze({ cash, investments, liabilities, operations, descriptors: operations.descriptors,
+    return Object.freeze({ cash, investments, liabilities, operations, descriptors: operations.descriptors, expenseFor,
       ...(sink === undefined ? {} : { summaryEvidence: sink.snapshot() }) });
   };
   // The executable inputs and the prepared descriptors are fingerprinted as
@@ -711,11 +745,15 @@ const runCompiledHouseholdProjectionInternal = (
             const external = externalParticipants.has(participant);
             if (external) observeAuthoritativeSourceHistory(nextState, runContext);
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
-            if (!external) ownedParticipantInputs.set(observation, preparationAttempt);
+            if (!external) {
+              ownedParticipantInputs.set(observation, preparationAttempt);
+              ownedPreparedExpenses.set(observation, prepared.expenseFor);
+            }
             try {
               runtime = participant.observe(descriptor, result.facts, runtime, observation);
             } finally {
               ownedParticipantInputs.delete(observation);
+              ownedPreparedExpenses.delete(observation);
             }
           }
           restoreOperationRuntime(nextState, runtime);
@@ -1485,11 +1523,32 @@ export const assertHouseholdReplayRegenerates = (
   const compare = (archived: AuthoritativeState, reconstructed: AuthoritativeState, boundary: string) => {
     const actual = authoritativeCheckpointDelta(archived, archivedBefore, equal);
     const regenerated = authoritativeCheckpointDelta(reconstructed, expectedBefore, equal);
+    const legacyKeys = new Set<string>(), newKeys = new Set<string>();
+    const oldAdds = new Set(actual.identities.externalIdempotencyKeys?.add);
+    const newAdds = new Set(regenerated.identities.externalIdempotencyKeys?.add);
     for (const key of Object.keys(regenerated.records)) {
-      if (!equal(actual.records[key], regenerated.records[key])) mismatch(`${boundary} records: ${key}`);
+      const old = actual.records[key]!, next = regenerated.records[key]!;
+      if (equal(old, next)) continue;
+      if (key !== "d2PostedTransactions" || old.present !== next.present || !equal(old.remove, next.remove) ||
+          !equal(Object.keys(old.set).sort(), Object.keys(next.set).sort())) mismatch(`${boundary} records: ${key}`);
+      for (const [id, expected] of Object.entries(next.set)) {
+        const observed = old.set[id];
+        if (equal(observed, expected)) continue;
+        const pair = legacyPaidExpenseReplayCommitments(observed as D2PostedTransactionProof, expected as D2PostedTransactionProof);
+        if (!pair || !oldAdds.has(pair.archived) || !newAdds.has(pair.regenerated) ||
+            legacyKeys.has(pair.archived) || newKeys.has(pair.regenerated))
+          return mismatch(`${boundary} posting proof: ${id}`);
+        legacyKeys.add(pair.archived);
+        newKeys.add(pair.regenerated);
+      }
     }
     for (const key of Object.keys(regenerated.identities)) {
-      if (!equal(actual.identities[key], regenerated.identities[key])) mismatch(`${boundary} identities: ${key}`);
+      const old = actual.identities[key]!, next = regenerated.identities[key]!;
+      if (key === "externalIdempotencyKeys" && legacyKeys.size) {
+        if (!equal(old.remove, next.remove) ||
+            !equal(old.add.filter(id => !legacyKeys.has(id)), next.add.filter(id => !newKeys.has(id))))
+          mismatch(`${boundary} identities: ${key}`);
+      } else if (!equal(old, next)) mismatch(`${boundary} identities: ${key}`);
     }
     archivedBefore = archived;
     expectedBefore = reconstructed;

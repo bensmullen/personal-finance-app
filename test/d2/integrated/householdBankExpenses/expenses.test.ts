@@ -6,12 +6,15 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAuthoritativeState, authoritativeCheckpointDelta, requalifyD2SettlementReceiptHistory,
   restoreAuthoritativeCheckpointDelta } from "../../../../src/state/index.js";
+import { idempotencyKey } from "../../../../src/identity/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { executeVerticalSlice2PeriodCandidate, runVerticalSlice2, type RecurringExpenseStream } from "../../../../src/simulation/verticalSlice2.js";
-import { compileHouseholdKernel, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { compileHouseholdKernel, replayHouseholdForecastWindow, runHouseholdKernel,
+  type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { Currency, money } from "../../../../src/values/index.js";
-import { context, control, ids, input, install, opening, reconstruct, reset, source, start, stream } from "./scenario.js";
+import { amendPaidExpense, context, control, ids, input, install, opening, paidExpenseEdits, reconstruct, reset, source, start, stream } from "./scenario.js";
 
 beforeAll(install);
 beforeEach(reset);
@@ -175,6 +178,124 @@ describe("compiled kernel, replay and bounded growth", () => {
     expect(result.state.accounts[ids.bank]!.cash.equals(money("100"))).toBe(true);
     expect(Object.keys(result.state.d2PostedTransactions ?? {})).toEqual([]);
     expect(result.state.identities.settlementIds).toEqual([]);
+  });
+  it.each(paidExpenseEdits)("reobserves %s on the real paid write and historical read", edit => {
+    const initial = execute().state;
+    const before = canonicalSerialize(opening()), committed = canonicalSerialize(initial);
+    for (const changedAfter of [1, 2]) {
+      reset();
+      control.economic = v => control.reads > changedAfter ? amendPaidExpense(v, edit) : v;
+      expect(() => execute()).toThrow();
+      expect(control.reads).toBeGreaterThan(changedAfter);
+      for (const tier of ["summary", "detail"] as const) {
+        control.reads = 0;
+        const request = { kernel: kernelFixture(), runContext: context() };
+        const result = tier === "summary" ? runHouseholdKernel(request) : runHouseholdKernel({ ...request, resultTier: "detail" });
+        expect(control.reads).toBeGreaterThan(changedAfter);
+        expect(result.periods).toHaveLength(0);
+        expect(canonicalSerialize(result.state)).toBe(before);
+      }
+    }
+    reset();
+    control.economic = v => amendPaidExpense(v, edit);
+    expect(() => requalifyD2SettlementReceiptHistory(initial, context())).toThrow();
+    expect(control.reads).toBeGreaterThan(0);
+    expect(canonicalSerialize(initial)).toBe(committed);
+  });
+
+  it.each(paidExpenseEdits)("refuses %s before a later portable selection", edit => {
+    const runContext = context(2), kernel = kernelFixture([stream()], "100", 2);
+    const forecast = runHouseholdKernel({ kernel, runContext });
+    expect(forecast.periods.map(p => p.cash.amount.toString())).toEqual(["74.63", "49.26"]);
+    const artifact = createPortableHouseholdReplayArtifact(forecast, true);
+    const cold = JSON.parse(JSON.stringify(artifact));
+    const selected = forecast.periods[1]!.period;
+    const restored = restorePortableHouseholdReplayArtifact(artifact);
+    expect(replayHouseholdForecastWindow(restored, selected).periods[0]!.cash.equals(money("49.26"))).toBe(true);
+    control.economic = v => v.context.eventAt < selected.start ? amendPaidExpense(v, edit) : v;
+    expect(() => replayHouseholdForecastWindow(restored, selected)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(cold)).toThrow();
+  });
+
+  it("reobserves a paid expense before a sparse checkpoint's selected tail", () => {
+    const runContext = context(13), kernel = kernelFixture([stream()], "1000", 13);
+    const forecast = runHouseholdKernel({ kernel, runContext });
+    expect(forecast.periods).toHaveLength(13);
+    const artifact = createPortableHouseholdReplayArtifact(forecast, true);
+    const transported = JSON.parse(JSON.stringify(artifact));
+    const window = forecast.periods[12]!.period;
+    const restored = restorePortableHouseholdReplayArtifact(transported);
+    expect(replayHouseholdForecastWindow(restored, window).periods[0]!.cash.equals(money("670.19"))).toBe(true);
+    control.economic = v => v.context.eventAt < forecast.periods[0]!.period.end ? amendPaidExpense(v, "period") : v;
+    expect(() => replayHouseholdForecastWindow(restored, window)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)))).toThrow();
+  });
+
+  it("keeps the original binding fixed while checking a genuine later cutoff", () => {
+    const state = execute().state;
+    const later = instant("2025-12-02T00:00:00.000Z"), observations: string[] = [];
+    const current = { asOf: later, dataCutoff: later };
+    control.bank = v => ({ ...v, checkedAt: v.query.context.asOf, completeThrough: v.query.context.dataCutoff });
+    control.economic = (v, observation) => {
+      observations.push(observation.dataCutoff);
+      return { ...v, context: observation, checkedAt: observation.asOf, completeThrough: observation.dataCutoff };
+    };
+    expect(() => requalifyD2SettlementReceiptHistory(state, current)).not.toThrow();
+    expect(observations).toContain(later);
+    const unchanged = control.economic;
+    observations.length = 0;
+    control.economic = (v, c) => c.dataCutoff === later ? amendPaidExpense(unchanged(v, c)!, "occurrence") : unchanged(v, c);
+    expect(() => requalifyD2SettlementReceiptHistory(state, current)).toThrow();
+    expect(observations).toContain(later);
+  });
+
+  it("withholds a paid prefix when a later callback boundary sees a changed original", () => {
+    const kernel = kernelFixture([stream()], "100", 2), runContext = context(2);
+    const firstEnd = utcMonthlyPeriods(start, 2)[0]!.end;
+    let observedFirstPayment = false, reachedLaterCallback = false;
+    const external: HouseholdKernelParticipant = {
+      id: "paid-prefix-observer", version: "test/v1", economicInputs: {},
+      prepare: (_context, period) => {
+        if (period.start >= firstEnd) reachedLaterCallback = true;
+        return { id: "paid-prefix-observer", operations: [] };
+      },
+      observe: (_descriptor, _facts, runtime, observation) => {
+        if (!observedFirstPayment && Object.keys(observation?.postingProofs ?? {}).length) {
+          observedFirstPayment = true;
+          control.economic = v => amendPaidExpense(v, "recognition leg trace");
+        }
+        return runtime;
+      },
+    };
+    expect(() => runHouseholdKernel({ kernel, runContext, participants: [external] })).toThrow();
+    expect(observedFirstPayment).toBe(true);
+    expect(reachedLaterCallback).toBe(false);
+    expect(canonicalSerialize(kernel.executable.reconciledOpeningState)).toBe(canonicalSerialize(opening()));
+  });
+
+  it("reads an exact old expense proof and rejects stripped or malformed v2 pins", () => {
+    const state = execute().state, [proof] = Object.values(state.d2PostedTransactions!);
+    if (proof?.registration.kind !== "household_domain" || proof.registration.evidence.version !== "household-domain-posting/v2")
+      throw new Error("Expected a newly committed paid expense");
+    const { paidExpenseBinding, ...base } = proof.registration.evidence;
+    expect(paidExpenseBinding).toMatch(/^[a-f0-9]{64}$/);
+    const old = { ...proof, registration: { ...proof.registration, evidence: { ...base, version: "household-domain-posting/v1" as const } } };
+    const withProof = (replacement: unknown) => ({ ...state, d2PostedTransactions: { [proof.transaction.id]: replacement } }) as typeof state;
+    const commitment = idempotencyKey("d2-shared:posted-proof", canonicalSerialize({
+      transactionId: old.transaction.id, writer: old.writer, registration: old.registration,
+    }));
+    expect(() => createAuthoritativeState(withProof(old))).toThrow();
+    for (const e of [{ ...base }, { ...base, paidExpenseBinding: "bogus" }, { ...base, paidExpenseBinding: "0".repeat(64) }]) {
+      expect(() => createAuthoritativeState(withProof({ ...proof, registration: { ...proof.registration, evidence: e } }))).toThrow();
+    }
+    const historical = createAuthoritativeState({ ...withProof(old), identities: {
+      ...state.identities, externalIdempotencyKeys: [commitment],
+    } });
+    expect(historical.accounts[ids.bank]!.cash.equals(money("74.63"))).toBe(true);
+    for (const edit of paidExpenseEdits.slice(0, 2)) {
+      control.economic = v => amendPaidExpense(v, edit);
+      expect(() => requalifyD2SettlementReceiptHistory(historical, context())).toThrow();
+    }
   });
   it("authenticates two compiled members and preserves same-instant funding order", () => {
     const different = kernelRun([stream(1), stream(0)]);

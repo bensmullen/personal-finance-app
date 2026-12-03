@@ -16,7 +16,7 @@ import type { ClaimId, RecognitionId, SettlementId } from "../semantics/identity
 import type { CalculationTraceId } from "../lineage/index.js";
 import { createRecognitionFact as createRecognitionFactWithHistory, type RecognitionFactDraft, type RecognitionFact } from "../semantics/recognition.js";
 import { DecimalAmount, Money, Quantity, USD, decimal, type Currency, type Rate } from "../values/index.js";
-import { instant, type Instant } from "../time/index.js";
+import { instant, type Instant, type Period } from "../time/index.js";
 import { sha256 } from "../rules/tax/t1b/contentIdentity.js";
 
 /** Source-owner lookup addresses; neither these values nor their fingerprint
@@ -237,13 +237,24 @@ export interface HouseholdEconomicWitness {
   readonly payer: HouseholdEconomicParty;
   readonly beneficiary: DomainId<"person">;
 }
-export interface HouseholdDomainPostingEvidence {
-  readonly version: "household-domain-posting/v1";
+interface HouseholdDomainPostingContext {
   readonly context: HouseholdBankEventContext;
   readonly route: HouseholdBankRoutePin;
   /** One combined proof/journal, including wage + payroll-health where needed.
    * Each publisher independently confirms the complete family set. */
   readonly originals: readonly HouseholdEconomicWitness[];
+}
+export type HouseholdDomainPostingEvidence = HouseholdDomainPostingContext & (
+  | { readonly version: "household-domain-posting/v1"; readonly paidExpenseBinding?: never }
+  | { readonly version: "household-domain-posting/v2"; readonly paidExpenseBinding: string }
+);
+export interface HouseholdPaidExpenseOriginal {
+  readonly expenseId: string;
+  readonly occurrenceId: string;
+  readonly claimId: string;
+  readonly period: Period;
+  readonly recognition: AccountingTransaction;
+  readonly settlement: AccountingTransaction;
 }
 /** A native journal attachment authenticates source identity, never a second
  * ledger. NONBANK is reserved for an issuer card original without cash. */
@@ -267,6 +278,7 @@ export interface HouseholdEconomicOriginalAuthority {
     readonly transaction: AccountingTransaction;
     readonly context: HouseholdBankEventContext;
     readonly requiredFamilies: readonly HouseholdEconomicFamily[];
+    readonly paidExpense?: HouseholdPaidExpenseOriginal;
     readonly payrollHealth?: HouseholdPayrollHealthEvidence;
     readonly payrollHealthCommitCutoff?: D2SettlementSourceContext;
     readonly payrollHealthPublisher?: Pick<HouseholdEconomicOriginalReference, "publisherId" | "sourceId">;
@@ -586,6 +598,10 @@ const matchingPaymentFields = (left: unknown, right: unknown): boolean => {
 
 const samePaymentValue = (left: unknown, right: unknown): boolean =>
   matchingPaymentFields(left, right) || paymentValue(left) === paymentValue(right);
+
+export const householdPaidExpenseBinding = ({ expenseId, occurrenceId, claimId, period, recognition, settlement }:
+  HouseholdPaidExpenseOriginal): string =>
+  sha256(paymentValue(["household-paid-vs2-expense/v2", expenseId, occurrenceId, claimId, period, recognition, settlement]));
 
 const frozenPaymentValues = new WeakSet<object>();
 const freezePayment = <T>(v: T): T => {
@@ -1952,9 +1968,10 @@ export const applyRetirementDistributionAtomically = (state: AuthoritativeState,
 // operation/source registration. It is consistency evidence, not provider auth.
 const d2PostingKey = (proof: D2PostedTransactionProof): IdempotencyKey => {
   const binding = paymentValue({ transactionId: proof.transaction.id, writer: proof.writer, registration: proof.registration });
-  // The proof already holds the full registration. Keep each fixed-loan
-  // commitment distinct without storing a second copy in its identity.
-  return idempotencyKey("d2-shared:posted-proof", proof.registration.kind === "fixed_loan_original"
+  // Fixed-loan and v2 paid-expense commitments bind the whole registration
+  // without storing a second copy in the identity inventory.
+  return idempotencyKey("d2-shared:posted-proof", proof.registration.kind === "fixed_loan_original" ||
+    (proof.registration.kind === "household_domain" && proof.registration.evidence.version === "household-domain-posting/v2")
     ? `sha256:${sha256(binding)}` : binding);
 };
 const generatedD2PostingProofs = new WeakSet<D2PostedTransactionProof>();
@@ -2130,7 +2147,8 @@ const householdFamilies: readonly HouseholdEconomicFamily[] = ["wage", "payroll_
   "fsa", "card", "heloc", "medicare", "health_premium", "education", "fixed_income"];
 const householdToken = (s: string): boolean => typeof s === "string" && s.trim().length > 0 && s.length <= 256;
 const compactHouseholdEvidence = (e: HouseholdDomainPostingEvidence): HouseholdDomainPostingEvidence => ({
-  version: e.version,
+  ...(e.version === "household-domain-posting/v2"
+    ? { version: e.version, paidExpenseBinding: e.paidExpenseBinding } : { version: e.version }),
   context: { runId: e.context.runId, eventId: e.context.eventId, eventAt: e.context.eventAt, asOf: e.context.asOf,
     dataCutoff: e.context.dataCutoff, householdId: e.context.householdId, personId: e.context.personId,
     bankAccountId: e.context.bankAccountId, direction: e.context.direction },
@@ -2142,13 +2160,45 @@ const compactHouseholdEvidence = (e: HouseholdDomainPostingEvidence): HouseholdD
     source: { kind: w.source.kind, id: w.source.id } as HouseholdEconomicParty,
     payer: { kind: w.payer.kind, id: w.payer.id } as HouseholdEconomicParty, beneficiary: w.beneficiary })),
 });
+// VS2 puts the very same traces on both transactions and every leg, and
+// recognizes one expense against one payable before the single BANK debit.
+const vs2ExpenseRecognition = (settlement: AccountingTransaction, c: HouseholdBankEventContext,
+  original: HouseholdPaidExpenseOriginal): AccountingTransaction => {
+  const { expenseId, occurrenceId, claimId, period } = original;
+  const [liability, cash] = settlement.legs;
+  if (settlement.legs.length !== 2 || liability?.type !== "liability" || liability.posting !== "debit" ||
+      cash?.type !== "cash" || cash.posting !== "credit" || cash.cashFlowClass !== "operating" ||
+      cash.accountId !== c.bankAccountId || !liability.amount.equals(cash.amount) || !cash.amount.isPositive() ||
+      !settlement.traceRefs?.length || !samePaymentValue(liability.traceRefs, settlement.traceRefs) ||
+      !samePaymentValue(cash.traceRefs, settlement.traceRefs) ||
+      c.direction !== "debit" || !expenseId.trim() || !occurrenceId.trim() ||
+      !(instant(period.start) <= c.eventAt && c.eventAt < instant(period.end)) ||
+      claimId !== `obligation:recognition:expense:${expenseId}:${c.eventAt}` ||
+      c.eventId !== `settlement:${claimId}` || settlement.id !== `tx:${c.eventId}`)
+    return d2Invalid("Paid VS2 expense original has a different occurrence or settlement shape");
+  const traceRefs = settlement.traceRefs;
+  return createAccountingTransaction({
+    id: accountingTransactionId(`tx:recognition:recognition:expense:${expenseId}:${c.eventAt}`),
+    date: c.eventAt, type: "expense_recognition", traceRefs,
+    legs: [
+      createAccountingLeg({ type: "expense", posting: "debit", amount: liability.amount, traceRefs }),
+      createAccountingLeg({ type: "liability", posting: "credit", entityId: liability.entityId, amount: liability.amount, traceRefs }),
+    ],
+  });
+};
 const qualifyHouseholdPosting = (transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence,
   currentCutoffCheck = false): HouseholdPayrollHealthEvidence | undefined => {
   const { context: c, route, originals } = freezePayment(evidence);
   if (originals.length > 8 || !samePaymentValue(evidence, compactHouseholdEvidence(evidence)))
     d2Invalid("Household evidence permits only bounded typed references and event context");
   instant(c.asOf); instant(c.dataCutoff); instant(c.eventAt);
-  if (evidence.version !== "household-domain-posting/v1" || route.version !== "household-bank-route/v1" ||
+  const expense = transaction.type === "expense_settlement";
+  if (evidence.version === "household-domain-posting/v2"
+    ? !expense || typeof evidence.paidExpenseBinding !== "string" || !/^[a-f0-9]{64}$/.test(evidence.paidExpenseBinding)
+    : evidence.version !== "household-domain-posting/v1" || Object.hasOwn(evidence, "paidExpenseBinding"))
+    d2Invalid("Missing, invalid or misplaced paid expense binding");
+  if (expense && originals.length !== 1) d2Invalid("Paid VS2 expense requires one independent original");
+  if (route.version !== "household-bank-route/v1" ||
       ![c.runId, c.eventId, c.householdId, c.personId, c.bankAccountId, route.publisherId, route.sourceId, route.revisionId, route.digest].every(householdToken) ||
       c.dataCutoff > c.asOf || transaction.date !== c.eventAt || !["credit", "debit"].includes(c.direction) ||
       route.personOwnerId !== undefined && (route.personOwnerId !== c.personId || c.direction !== "credit" ||
@@ -2160,11 +2210,11 @@ const qualifyHouseholdPosting = (transaction: AccountingTransaction, evidence: H
       (originals.length !== 2 || !originals.some(witness => witness.original.family === "wage") ||
         route.personOwnerId !== undefined || transaction.type !== "payroll_income" || c.direction !== "credit"))
     d2Invalid("Composite payroll requires wage and payroll health originals and a Household BANK");
-  return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck);
+  return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding);
 };
 const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: HouseholdBankEventContext,
   originals: readonly HouseholdEconomicWitness[], nativeSource?: NativeHouseholdOriginalSource,
-  currentCutoffCheck = false): HouseholdPayrollHealthEvidence | undefined => {
+  currentCutoffCheck = false, paidExpenseBinding?: string): HouseholdPayrollHealthEvidence | undefined => {
   if (originals.length < 1 || originals.length > 8 || new Set(originals.map(o => o.original.family)).size !== originals.length)
     d2Invalid("Household posting requires distinct economic ORIGINAL families");
   const families = originals.map(o => o.original.family).sort();
@@ -2180,6 +2230,13 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
         !samePaymentValue(qualified.context, c) || !samePaymentValue(qualified.transaction, transaction) ||
         !samePaymentValue([...qualified.requiredFamilies].sort(), families))
       d2Invalid("Independent economic ORIGINAL missing, amended, withdrawn or journal changed");
+    if (transaction.type === "expense_settlement") {
+      const expense = freezePayment(qualified!.paidExpense);
+      if (!expense || !samePaymentValue(expense.settlement, transaction) ||
+          !samePaymentValue(expense.recognition, vs2ExpenseRecognition(transaction, c, expense)) ||
+          (paidExpenseBinding !== undefined && householdPaidExpenseBinding(expense) !== paidExpenseBinding))
+        d2Invalid("Independent paid VS2 expense ORIGINAL occurrence, period or recognition changed");
+    }
     if (nativeSource !== undefined && !samePaymentValue(qualified!.nativeSource, nativeSource))
       d2Invalid("Independent native plan/member or issuer/liability source identity changed");
     if (transaction.type === "payroll_income" && ref.family === "wage" && families.includes("payroll_health")) {
@@ -2203,6 +2260,22 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
     }
   }
   return payrollHealth;
+};
+
+/** Compare the exact old registration and its original commitment during
+ * independent cold execution. Neither proof nor commitment is rewritten. */
+export const legacyPaidExpenseReplayCommitments = (archived: D2PostedTransactionProof, regenerated: D2PostedTransactionProof) => {
+  const old = archived.registration, next = regenerated.registration;
+  if (archived.transaction.type !== "expense_settlement" || old.kind !== "household_domain" ||
+      next.kind !== "household_domain" || old.evidence.version !== "household-domain-posting/v1" ||
+      next.evidence.version !== "household-domain-posting/v2") return undefined;
+  const { paidExpenseBinding: _binding, ...rest } = next.evidence;
+  const projection: D2PostedTransactionProof = { ...regenerated,
+    registration: { ...next, evidence: { ...rest, version: "household-domain-posting/v1" } } };
+  if (!samePaymentValue(archived, projection)) return undefined;
+  qualifyHouseholdPosting(archived.transaction, old.evidence);
+  qualifyHouseholdPosting(regenerated.transaction, next.evidence);
+  return { archived: d2PostingKey(archived), regenerated: d2PostingKey(regenerated) };
 };
 const nativeFamily = (r: D2PostingRegistration): NativeHouseholdPostingAttachment["family"] | undefined =>
   r.kind === "ssa_medicare_payment" ? "ssa" : r.kind === "retirement_cash_distribution" ? "retirement"
@@ -2327,6 +2400,8 @@ export const applyNativeHouseholdOriginalAtomically = (state: AuthoritativeState
 export const applyHouseholdDomainTransactionAtomically = (state: AuthoritativeState, transaction: AccountingTransaction,
   evidence: HouseholdDomainPostingEvidence): void => {
   const tx = freezePayment(transaction), e = freezePayment(evidence), c = e.context;
+  if (tx.type === "expense_settlement" && e.version !== "household-domain-posting/v2")
+    d2Invalid("New paid expense writes require the complete original binding");
   qualifyHouseholdPosting(tx, e);
   const registration: D2PostingRegistration = { kind: "household_domain", role: "original", operationId: c.eventId,
     householdId: c.householdId, personId: c.personId, bankAccountId: c.bankAccountId, evidence: e };
