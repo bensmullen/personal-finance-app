@@ -9,6 +9,8 @@ import { medicareRouteObligationEvidenceDigest, medicareRouteOriginalDigest, med
   type MedicareRoutePartition,
   type MedicareRouteOriginalDocument, type MedicareRouteOriginalInventory,
   type MedicareRouteOriginalPublication, type MedicareRouteOriginalReference } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
+import { bindSsaOriginals } from "../../../../src/simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
+import { pin } from "../../retirement/benefits/ssaOriginalBinding/fixtures.js";
 import { bank, fixture, household, person, source } from "../medicareBank/scenario.js";
 import { cutoff, legalPorts, observation, publishers } from "./scenario.js";
 
@@ -164,8 +166,20 @@ describe("Medicare household-month route originals", () => {
       expect(row.surcharge.equals(original.obligations[i]!.surcharge)).toBe(true);
       expect(row.evidenceDigest).not.toBe(original.obligations[i]!.evidenceDigest);
     }
-    const updated = p.author("2026-06", [{ ssaEvidenceVersion: "new-calendar-evidence" }]);
+    const ssaEvidenceVersion = "new-entitlement-evidence";
+    const updated = p.author("2026-06", [{ ssaEvidenceVersion }]);
+    p.controls.a1 = history => {
+      expect(history.originals).toHaveLength(1);
+      const { evidence, award } = history.originals[0]!.recipient.quotes[0]!;
+      expect(evidence.source.version).toBe(ssaEvidenceVersion);
+      for (const source of [award.calendarSource, award.quote!.source, award.cola!.source,
+        award.verifiedAward!.source, ...award.cola!.changes.map(change => change.source)]) {
+        expect(source).toEqual(evidence.source);
+      }
+      return history;
+    };
     const changedAward = qualify(updated.ref).inventory;
+    expect(updated.payments[0]!.quotedAward.calendarSource.version).toBe(ssaEvidenceVersion);
     const [prior] = original.ssaInstallments, [next] = changedAward.ssaInstallments;
     expect(next!.grossAmount.equals(prior!.grossAmount)).toBe(true);
     expect(next!.paymentClaimId).toBe(prior!.paymentClaimId);
@@ -176,6 +190,21 @@ describe("Medicare household-month route originals", () => {
     expect(Reflect.set(next!, "awardId", "mutated")).toBe(false);
     expect(Reflect.set(changedAward.obligations[0]!, "evidenceDigest", "mutated")).toBe(false);
     expectInstallments(changedAward, updated);
+  });
+
+  it("refuses an A1 installment when only the entitlement evidence source version changes", () => {
+    const p = publishers();
+    const original = p.authorSsaOriginal(july, person(), "1500");
+    const entitlement = original.recipient.quotes[0]!;
+    const evidence = { ...entitlement.evidence, source: { ...entitlement.evidence.source, version: "mixed-evidence" } };
+    const revised = { ...original, recipient: { ...original.recipient, quotes: [{ ...entitlement, evidence }] } };
+    p.controls.a1 = history => ({ ...history, originals: [revised] });
+    const binding = pin(revised);
+    const result = bindSsaOriginals({ householdId: household, knownAt: civilDate("2026-07-15"),
+      dataCutoff: binding.dataCutoff, horizon: july, pins: [binding] }, [p.a1]);
+    expect(result.coverage).toMatchObject([{ coverage: "incomplete", diagnosticCodes: ["SOURCE_MIX"] }]);
+    expect(result.originals).toEqual([]);
+    expect(result.installments).toEqual([]);
   });
 
   const cases: Record<string, (doc: MedicareRouteOriginalDocument) => MedicareRouteOriginalDocument> = {

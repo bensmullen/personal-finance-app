@@ -100,13 +100,21 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     availableOn?: CivilDate, evidenceVersion?: string) {
     const benefit = publication(member);
     const entitlement = benefit.recipient.quotes[0]!;
-    const { calendarSource } = entitlement.award;
+    const { award, evidence } = entitlement;
+    const { quote, cola, verifiedAward } = award;
+    if (!quote || !cola || !verifiedAward) throw new Error("Independent A1 fixture is missing required award evidence");
+    const revisedSource = evidenceVersion === undefined ? undefined : { ...evidence.source, version: evidenceVersion };
+    const changes = revisedSource === undefined ? cola.changes : cola.changes.map(change => ({
+      ...change, source: { ...change.source, version: revisedSource.version },
+    }));
     const ssa: SsaOriginalPublication = { ...benefit, publisherId: a1Id, sourceId: `${member}:ssa:${period.start}`,
       originalId: `${member}:original:${period.start}`, householdId: household, eventPeriod: period,
       ...(availableOn === undefined ? {} : { publishedAt: availableOn, asOf: availableOn, knownAt: availableOn }),
-      recipient: { ...benefit.recipient, quotes: [{ ...entitlement, award: { ...entitlement.award,
-        householdId: household, calendarSource: { ...calendarSource, version: evidenceVersion ?? calendarSource.version },
-        quote: { ...entitlement.award.quote!, grossAmount: money(gross) } } }] } };
+      recipient: { ...benefit.recipient, quotes: [{ ...entitlement, evidence: { ...evidence, source: revisedSource ?? evidence.source },
+        award: { ...award, householdId: household, calendarSource: revisedSource ?? award.calendarSource,
+          quote: { ...quote, grossAmount: money(gross), source: revisedSource ?? quote.source },
+          cola: { ...cola, source: revisedSource ?? cola.source, changes },
+          verifiedAward: { ...verifiedAward, source: revisedSource ?? verifiedAward.source } } }] } };
     a1Book.set(member, [...(a1Book.get(member) ?? []).filter(o => o.sourceId !== ssa.sourceId), ssa]);
     return ssa;
   }
@@ -120,9 +128,10 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const member = person(n);
     const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion) : undefined;
     const ssaPins = ssa ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
-    const payment = ssa ? coordinateSocialSecurity({ householdId: household, horizon: period,
-      knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }).proposals[0] : undefined;
-    if (award && !payment) throw new Error("Independent A1 fixture failed");
+    const coordination = ssa ? coordinateSocialSecurity({ householdId: household, horizon: period,
+      knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }) : undefined;
+    const payment = coordination?.proposals[0];
+    if (coordination && !payment) throw new Error(`Independent A1 fixture failed: ${JSON.stringify(coordination.diagnostics)}`);
     const awards = payment ? [payment.quotedAward] : [];
     const deductionTerms: SsaDeductionTerms[] = [];
     const coverages = facts.premiums.coverages.map(c => {
