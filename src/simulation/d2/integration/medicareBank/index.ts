@@ -6,7 +6,7 @@ import { domainId, generatedOccurrenceKey } from "../../../../identity/index.js"
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import { civilDate, instant, type CivilDate } from "../../../../time/index.js";
 import { Money, Rate, USD, rateConvention } from "../../../../values/index.js";
-import { applyHouseholdExecutionOverlay, householdPreparationAttempt, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
+import { applyHouseholdExecutionOverlay, householdPreparationAttempt, householdPreparedExpense, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { canonicalSerialize } from "../../../run.js";
@@ -72,7 +72,9 @@ const attemptPremiumMonths = new WeakMap<object, ReadonlySet<string>>();
 const openingPremiumMonths = (state: AuthoritativeState): ReadonlySet<string> => {
   const keys = new Set<string>();
   for (const claim of Object.values(state.obligations)) {
-    if (claim.category !== "expense_payable" && !claim.traceRefs?.some(r => r.traceId.startsWith(prefix))) continue;
+    if (claim.category !== "expense_payable" ||
+      !claim.originatingRecognitionId.startsWith("recognition:expense:") ||
+      claim.id !== `obligation:${claim.originatingRecognitionId}`) continue;
     for (const { traceId } of claim.traceRefs ?? []) {
       const key = premiumKey(traceId);
       if (key) keys.add(householdMemberMonth(key.householdId, key.personId, key.month));
@@ -80,7 +82,8 @@ const openingPremiumMonths = (state: AuthoritativeState): ReadonlySet<string> =>
     // Paid native claims can also be attributed by their independently
     // qualified economic original, even without a Medicare stream marker.
     const paid = state.d2PostedTransactions?.[accountingTransactionId(`tx:settlement:${claim.id}`)];
-    if (paid?.registration.kind === "household_domain" && paid.transaction.type === "expense_settlement") {
+    if (paid?.registration.kind === "household_domain" && paid.transaction.type === "expense_settlement" &&
+      claim.settlementIds.some(id => id === paid.registration.operationId)) {
       const witness = paid.registration.evidence.originals.find(w => w.original.family === "medicare");
       if (witness) keys.add(householdMemberMonth(paid.registration.householdId, witness.beneficiary, paid.transaction.date));
     }
@@ -129,6 +132,8 @@ function qualify(binding: SourceBinding) {
     || positive.length !== binding.confirmed.length
     || new Set(binding.confirmed.map(b => b.obligation.claimId)).size !== binding.confirmed.length)
     fail("MEDICARE_BANK_ROUTE_REQUIRED", "Exclusive monthly BANK intent and exact positive confirmation set required");
+  if (new Set(result.memberMonths.map(m => memberMonth(m.personId, m.period.start))).size !== result.memberMonths.length)
+    fail("MEDICARE_SOURCE_INCOMPLETE", "Each Medicare member/month requires one exhaustive source inventory");
   for (const o of result.obligations) {
     const withIrmaa = o.part === "part_b" || o.part === "part_d";
     if (![o.memberBase, o.surcharge, o.memberObligation].every(exact)
@@ -136,6 +141,7 @@ function qualify(binding: SourceBinding) {
       || (withIrmaa ? !o.irmaa || !o.irmaa.monthlySurcharge.equals(o.surcharge) : o.irmaa !== null || !o.surcharge.isZero()))
       fail("MEDICARE_CENTS_REQUIRED", "Exact USD member base and only the applicable Part-specific monthly IRMAA");
   }
+  const occupied = new Set<string>();
   for (const o of positive) {
     const b = binding.confirmed.find(c => c.obligation.claimId === o.claimId);
     if (!b || !same(ordered(b.obligation), ordered(o))) fail("MEDICARE_CONFIRMATION_MISMATCH", "Exact regenerated member/Part/month/base/IRMAA confirmation required");
@@ -153,9 +159,10 @@ function qualify(binding: SourceBinding) {
     if (!Number.isSafeInteger(b.settlementPriority) || b.settlementPriority < 0)
       fail("MEDICARE_PRIORITY_REQUIRED", "Explicit nonnegative VS2 settlement priority required");
     const ids = [domainId("expense", b.expenseId), ...Object.values(b.primitiveIds).map(id => domainId("primitive-instance", id))];
-    if (ids.length !== 4 || new Set(ids).size !== 4
+    if (ids.length !== 4 || new Set(ids).size !== 4 || ids.some(id => occupied.has(id))
       || !Object.keys(b.primitiveIds).every(k => ["indexGrowth", "inflationLink", "recurrence"].includes(k)))
       fail("MEDICARE_IDENTITY_COLLISION", "Distinct expense and three primitive identities required");
+    for (const id of ids) occupied.add(id);
     if (binding.confirmed.some(c => c !== b && c.bank.accountId === bank.accountId
       && c.obligation.effectiveAt === o.effectiveAt && c.settlementPriority === b.settlementPriority))
       fail("MEDICARE_PRIORITY_REQUIRED", "Same BANK/date Parts need distinct authored priorities");
@@ -188,8 +195,16 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
   const binding = immutableConfiguration(ordered(configuration)), composed = qualify(binding), months = composed.memberMonths;
   const id = guardId(composed, binding);
   const monthKeys = new Set(months.map(row => memberMonth(row.personId, row.period.start)));
+  const calendarMonths = new Set(months.map(row =>
+    householdMemberMonth(binding.request.premiums.householdId, row.personId, row.period.start)));
   const expectedByExpense = new Map(binding.confirmed.map(b => [String(b.expenseId), { b, stream: streamFor(b) }]));
+  const expectedRecurrences = new Set(binding.confirmed.map(b => String(b.primitiveIds.recurrence)));
   const ownedTraces = new Set(composed.obligations.flatMap(o => [o.claimId, o.quoteId, `${prefix}${o.claimId}`]));
+  const linked = (refs: readonly { traceId: string }[] = []) => refs.some(({ traceId }) => {
+    if (ownedTraces.has(traceId)) return true;
+    const key = premiumKey(traceId);
+    return key?.householdId === binding.request.premiums.householdId && monthKeys.has(memberMonth(key.personId, key.month));
+  });
   const matches = (descriptor: Parameters<NonNullable<HouseholdKernelParticipant["observe"]>>[0],
     b: ConfirmedMedicareBankPremium, scenarioId: Parameters<HouseholdKernelParticipant["prepare"]>[0]["scenarioId"]) => {
     const scheduledAt = at(b.obligation.effectiveAt);
@@ -203,7 +218,7 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
   };
   const taxDiagnostics = [taxDiagnostic("medicare_bank_tax_characterization", "Medicare BANK payments are recorded; medical deductibility and projected tax remain unsupported.")];
   const inspect = (descriptor: Parameters<NonNullable<HouseholdKernelParticipant["observe"]>>[0],
-    scenarioId: Parameters<HouseholdKernelParticipant["prepare"]>[0]["scenarioId"]) => {
+    boundExpense: boolean) => {
     if (descriptor.operationClass === "cash_flow:medicare_bank_coverage" && !descriptor.id.startsWith(`${id}:tax:`)) {
       const suffix = descriptor.id.lastIndexOf(":tax:");
       try {
@@ -235,10 +250,29 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
     for (const b of binding.confirmed) {
       if (descriptor.sequencingInstant !== at(b.obligation.effectiveAt)
         || !descriptor.resourceAccesses.some(a => a.accountId === b.bank.accountId)) continue;
-      const isPart = binding.confirmed.some(c => matches(descriptor, c, scenarioId));
       // A VS2 expense priority cannot manufacture order against another source.
-      if (!isPart) fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Medicare and unrelated same-instant BANK work need proven source ordering");
+      if (!boundExpense) fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Medicare and unrelated same-instant BANK work need proven source ordering");
     }
+  };
+  const actualBinding = (work: Parameters<NonNullable<HouseholdKernelParticipant["observe"]>>[0], input: object,
+    scenarioId: Parameters<HouseholdKernelParticipant["prepare"]>[0]["scenarioId"]) => {
+    if (work.operationClass !== "cash_expense_settlement") return undefined;
+    const prepared = householdPreparedExpense(input, work);
+    const actual = prepared?.stream;
+    const booked = actual && expectedByExpense.get(actual.id);
+    if (booked) {
+      if (prepared?.householdId !== binding.request.premiums.householdId ||
+        !matches(work, booked.b, scenarioId) || !same(actual, booked.stream))
+        fail("MEDICARE_EXECUTION_BINDING_MISMATCH", "Prepared VS2 expense differs from its exact original Medicare stream");
+      return booked;
+    }
+    if (work.primitiveInstanceId !== undefined && expectedRecurrences.has(work.primitiveInstanceId))
+      fail("MEDICARE_EXECUTION_BINDING_MISMATCH", "Medicare recurrence requires its exact built-in VS2 expense occurrence");
+    const source = actual?.householdExpenseSource;
+    if (linked(actual?.sourceTraceRefs) || (prepared && source?.original.family === "medicare" &&
+      calendarMonths.has(householdMemberMonth(prepared.householdId, source.beneficiary, work.sequencingInstant))))
+      fail("MEDICARE_DUPLICATE_PART", "An unbound VS2 expense refers to this Medicare member/month inventory");
+    return undefined;
   };
   const participant = Object.freeze({ id, version: "medicare-bank/v1", portableCodec: "d2-medicare-bank/v1", economicInputs: binding,
     prepare: (context, period, opening, work = []) => {
@@ -255,6 +289,14 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
       }
       if (dueMonths.some(m => priorMonths!.has(householdMemberMonth(binding.request.premiums.householdId, m.personId, m.period.start))))
         fail("MEDICARE_ALREADY_RECOGNIZED", "Opening history already contains a Medicare claim or SSA installment for this member/month");
+      const boundExpenses = new Set<string>();
+      for (const descriptor of work) {
+        const booked = actualBinding(descriptor, opening, context.scenarioId);
+        if (booked && boundExpenses.has(booked.b.expenseId))
+          fail("MEDICARE_EXECUTION_BINDING_MISMATCH", "Medicare requires exactly one built-in occurrence per due expense");
+        if (booked) boundExpenses.add(booked.b.expenseId);
+        inspect(descriptor, booked !== undefined);
+      }
       for (const b of binding.confirmed.filter(b => at(b.obligation.effectiveAt) >= period.start && at(b.obligation.effectiveAt) < period.end)) {
         const account = opening.state.accounts[b.bank.accountId];
         if (opening.state.obligations[b.obligation.claimId] ||
@@ -262,31 +304,25 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
           fail("MEDICARE_DOUBLE_ROUTE", "An existing premium claim already owns this member/Part/month");
         if (!account || account.ownerId !== (b.householdExpenseSource ? b.obligation.householdId : b.obligation.payerId) || !["checking", "savings"].includes(account.kind) || !exact(account.cash)
           || !opening.state.liabilities[b.payable.liabilityId]
-          || work.filter(w => matches(w, b, context.scenarioId)).length !== 1)
+          || !boundExpenses.has(b.expenseId))
           fail("MEDICARE_EXECUTION_BINDING_MISMATCH", "Original owned BANK, payable and exactly one bound VS2 occurrence required");
       }
-      for (const descriptor of work) inspect(descriptor, context.scenarioId);
       return { id, operations: [{ descriptor: { id: `${id}:tax:${period.start}`, domain: "cash_flow", operationClass: "cash_flow:medicare_bank_coverage",
         sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
         execute: candidate => ({ ...candidate, facts: { taxDiagnostics, outputCapabilities: taxOutputCapabilities(taxDiagnostics) } }) }] };
     },
     observe: (descriptor, facts, runtime, observation) => {
-      if (observation) inspect(descriptor, observation.context.scenarioId);
+      const booked = observation && actualBinding(descriptor, observation, observation.context.scenarioId);
+      if (observation) inspect(descriptor, booked !== undefined);
       if (descriptor.operationClass !== "cash_expense_settlement") return runtime;
-      const booked = expectedByExpense.get(descriptor.id.split(":", 2)[1] ?? "");
       // Both tiers expose the actual journal legs. Summary keeps their
       // canonical witnesses only for the current operation.
       const journals = facts.cash?.transactions ?? facts.summary?.evidence.witnesses.map(wire => JSON.parse(wire) as {
-        id: string; type: string; date: string;
+        id: string; type: string; date: string; traceRefs?: readonly { traceId: string }[];
         legs: readonly { type: string; posting: string; entityId?: string; traceRefs?: readonly { traceId: string }[] }[];
       }) ?? [];
       const recognition = journals.find(t => t.type === "expense_recognition");
-      const linked = (refs: readonly { traceId: string }[] = []) => refs.some(({ traceId }) => {
-        if (ownedTraces.has(traceId)) return true;
-        const key = premiumKey(traceId);
-        return key?.householdId === binding.request.premiums.householdId && monthKeys.has(memberMonth(key.personId, key.month));
-      });
-      if (!booked && journals.some(t => t.legs.some(l => linked(l.traceRefs))))
+      if (!booked && journals.some(t => linked(t.traceRefs) || t.legs.some(l => linked(l.traceRefs))))
         fail("MEDICARE_DUPLICATE_PART", "A different VS2 occurrence carries this member/month premium binding");
       if (booked) {
         const { b, stream } = booked;
@@ -294,7 +330,7 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
         const recognized = `recognition:expense:${b.expenseId}:${descriptor.sequencingInstant}`;
         const liabilities = recognition?.legs.filter(l => l.type === "liability") ?? [];
         const requiredRefs = stream.sourceTraceRefs ?? [];
-        if (!observation || !matches(descriptor, b, observation.context.scenarioId) ||
+        if (!observation ||
           recognition?.id !== `tx:recognition:${recognized}` || recognition.date !== descriptor.sequencingInstant ||
           recognition.legs.length !== 2 || liabilities.length !== 1 || !("entityId" in liabilities[0]!) ||
           liabilities[0]!.entityId !== b.payable.liabilityId || liabilities[0]!.posting !== "credit" ||

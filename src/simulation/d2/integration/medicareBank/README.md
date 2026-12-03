@@ -36,18 +36,24 @@ Reattachment of the exact original request returns the same kernel. Reattach the
 original request grouping when it overlaps existing bindings; new disjoint months
 or recipients may attach independently. Admission is atomic for the whole request.
 
-A portable source guard requalifies raw sources against the execution cutoff,
-checks the actual VS2 occurrence and amount, and reports tax characterization as
-unsupported. It writes no ledger, receipt or custom replay format. Import this
+A portable source guard requalifies raw sources against the execution cutoff.
+During period preparation it resolves each due built-in descriptor through the
+same post-overlay expense index used for summary and detail execution. The
+whole prepared stream must match the approved binding, including the native
+publisher addresses or the absence of a source on the legacy route. This check
+precedes publisher reads and recognition, including when BANK cash is
+insufficient. The guard verifies actual execution and reports tax
+characterization as unsupported. It writes no ledger, receipt or custom replay format. Import this
 opt-in module before restoring its existing `household-replay/v3` artifact through
 the replay API so its participant codec is registered. Canonical VS2 claim,
 transaction and settlement history remain the payment evidence; the complete
 binding in trace retains separately inspectable Medicare/IRMAA identities.
 Native household BANK payments also retain the compact paid VS2 original binding
 from the [household expense port](../householdBank/README.md#vs2-expense-source-port-s1c-286).
-Per-month guard callbacks still dispatch against the attached participants and
-actual work. The recurring tests bound economic-original reads and serialized
-proof bytes.
+One per-period lookup indexes prepared expense descriptor objects on demand.
+The lookup adds no original reads. Guard callback dispatch still grows with
+the attached participants and actual work. The recurring tests bound economic
+original reads and serialized proof bytes.
 
 `netCashCoverage` on attachment describes admission, not a paid claim or a complete
 forecast. Projected taxes and medical deductibility remain incomplete in actual
