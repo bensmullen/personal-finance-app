@@ -205,7 +205,7 @@ describe("compiled kernel, replay and bounded growth", () => {
 
   it.each(paidExpenseEdits)("refuses %s before a later portable selection", edit => {
     const runContext = context(2), kernel = kernelFixture([stream()], "100", 2);
-    const forecast = runHouseholdKernel({ kernel, runContext, resultTier: "summary" });
+    const forecast = runHouseholdKernel({ kernel, runContext });
     expect(forecast.periods.map(p => p.cash.amount.toString())).toEqual(["74.63", "49.26"]);
     const artifact = createPortableHouseholdReplayArtifact(forecast, true);
     const cold = JSON.parse(JSON.stringify(artifact));

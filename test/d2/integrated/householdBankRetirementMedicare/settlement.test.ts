@@ -259,8 +259,12 @@ describe("separately sourced NON-SSA Medicare VS2 premiums", () => {
 
   it("denies a stripped source with a restored guard when external dispatch is enabled", () => {
     const f = attached({ retirement: false, cash: "1000", elected: standaloneParts });
+    const opening = canonicalSerialize(f.state);
     const forecast = runHouseholdKernel({ kernel: f.kernel, runContext: f.context });
-    expect(forecast.periods[0]!.cash.equals(money("601.74"))).toBe(true);
+    expect(forecast.periods, JSON.stringify(forecast.diagnostics)).toHaveLength(1);
+    expect(forecast.state.accounts[ids.bank]!.cash.equals(money("601.74"))).toBe(true);
+    expect(forecast.state.accounts[ids.ira]!.cash.equals(money("1000"))).toBe(true);
+    expect(forecast.periods[0]!.cash.equals(money("1601.74"))).toBe(true);
     const artifact = JSON.parse(JSON.stringify(createPortableHouseholdReplayArtifact(forecast)));
     const { replay } = restorePortableHouseholdReplayArtifact(artifact);
     const cash = replay.kernel.cash!.input;
@@ -270,9 +274,11 @@ describe("separately sourced NON-SSA Medicare VS2 premiums", () => {
       prepare: () => ({ id: "external", operations: [] }), observe: (_descriptor, _facts, runtime) => { executed = true; return runtime; } };
     reset();
     const result = runHouseholdKernel({ ...replay, participants: [external], overlay: { cashFlowInput: { ...cash, expenses } } });
-    expect(result.diagnostics.map(d => d.code)).toContain("MEDICARE_EXECUTION_BINDING_MISMATCH");
+    expect(result.diagnostics.map(d => d.code), JSON.stringify(result.diagnostics)).toContain("MEDICARE_EXECUTION_BINDING_MISMATCH");
+    expect(result.stoppedAt).toBe(forecast.periods[0]!.period.start);
     expect(result.periods).toEqual([]);
-    expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(f.state));
+    expect(canonicalSerialize(result.state)).toBe(opening);
+    expect(canonicalSerialize(f.state)).toBe(opening);
     expect(executed).toBe(false);
     expect(control.expenseReads).toBe(0);
     expect(control.bankReads).toBe(0);
@@ -390,14 +396,38 @@ describe("separately sourced NON-SSA Medicare VS2 premiums", () => {
 
 describe("two members sharing BANK, replay and references", () => {
   it("replays a later window with independent native Part A and Medigap publishers", () => {
-    const f = attached({ cash: "500", elected: standaloneParts, months: 2 });
+    const f = attached({ cash: "598.26", elected: standaloneParts, months: 2 });
     const summary = runHouseholdKernel({ kernel: f.kernel, runContext: f.context });
-    expect(summary.periods.map(p => p.cash.amount.toString())).toEqual(["601.74", "601.74"]);
+    expect(summary.periods, JSON.stringify(summary.diagnostics)).toHaveLength(2);
+    expect(summary.periods.map(p => p.cash.toJSON())).toEqual([
+      { amount: "1200", currency: "USD" }, { amount: "1200", currency: "USD" },
+    ]);
+    expect(summary.state.accounts[ids.bank]!.cash.equals(money("700"))).toBe(true);
+    expect(summary.state.accounts[ids.ira]!.cash.equals(money("500"))).toBe(true);
+    const distributions = Object.values(summary.state.retirementDistributionAllocations ?? {});
+    expect(distributions).toHaveLength(1);
+    const proofs = summary.state.d2PostedTransactions!;
+    expect(Object.values(proofs)).toHaveLength(3);
+    expect(proofs[distributions[0]!.transactionId]!.transaction).toMatchObject({
+      type: "retirement_cash_transfer", date: instant("2026-06-15T00:00:00.000Z"),
+    });
+    for (const part of standaloneParts) {
+      const original = expenseOriginal("2026-06", part);
+      expect(proofs[original.settlement.id]).toMatchObject({
+        transaction: { type: "expense_settlement", date: original.context.eventAt },
+        registration: { kind: "household_domain", evidence: { version: "household-domain-posting/v2", originals: [original.witness] } },
+      });
+    }
     const artifact = createPortableHouseholdReplayArtifact(summary, true);
     const selected = summary.periods[1]!.period;
-    for (const saved of [artifact, JSON.parse(JSON.stringify(artifact))]) {
-      const restored = restorePortableHouseholdReplayArtifact(saved);
-      expect(replayHouseholdForecastWindow(restored, selected).state.accounts[ids.bank]!.cash.equals(money("601.74"))).toBe(true);
+    const restoredBases = [artifact, JSON.parse(JSON.stringify(artifact))].map(saved => restorePortableHouseholdReplayArtifact(saved));
+    for (const restored of restoredBases) {
+      const replayed = replayHouseholdForecastWindow(restored, selected);
+      expect(replayed.periods, JSON.stringify(replayed.diagnostics)).toHaveLength(1);
+      expect(replayed.periods[0]!.period).toEqual(selected);
+      expect(replayed.periods[0]!.transactions).toEqual([]);
+      expect(replayed.state.accounts[ids.bank]!.cash.equals(money("700"))).toBe(true);
+      expect(replayed.state.accounts[ids.ira]!.cash.equals(money("500"))).toBe(true);
     }
     const directory = mkdtempSync(join(tmpdir(), "pfm-stage-c-parts-")), path = join(directory, "synthetic.json");
     try {
@@ -406,9 +436,19 @@ describe("two members sharing BANK, replay and references", () => {
         fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 10_000,
         env: { ...process.env, PFM_STAGE_C_PAYLOAD: path } });
       expect(child.status, child.stderr).toBe(0);
-      expect(JSON.parse(child.stdout)).toEqual({ bank: "601.74", ira: "500" });
+      expect(JSON.parse(child.stdout)).toEqual({ bank: "700", ira: "500" });
     } finally { rmSync(directory, { recursive: true, force: true }); }
-    control.expense = v => amendPaidExpense(v, "occurrence");
+    let amendedPriorReads = 0;
+    control.expense = v => {
+      if (v.context.eventAt >= selected.start) return v;
+      amendedPriorReads++;
+      return amendPaidExpense(v, "occurrence");
+    };
+    for (const restored of restoredBases) {
+      const beforeReplay = amendedPriorReads;
+      expect(() => replayHouseholdForecastWindow(restored, selected)).toThrow();
+      expect(amendedPriorReads).toBeGreaterThan(beforeReplay);
+    }
     expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
     expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)))).toThrow();
   });
