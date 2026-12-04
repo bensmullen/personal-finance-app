@@ -545,6 +545,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(values["CONFIG_INSTALL_APPLET_DONT"], "y")
         self.assertEqual(values["CONFIG_PREFIX"], '"./_install"')
         self.assertEqual(values["CONFIG_HUSH"], "n")
+        self.assertEqual(values["CONFIG_INCLUDE_SUSv2"], "n")
         audit.check_busybox_transition(merged, (FIXTURES / "busybox-resolved.config").read_text())
         with self.assertRaisesRegex(ValueError, "required BusyBox values differ"):
             audit.check_busybox(baseline)
@@ -564,6 +565,85 @@ class ConfigTests(unittest.TestCase):
                     audit.overlay_busybox(invalid, good)
                 with self.assertRaises(ValueError):
                     audit.overlay_busybox(good, invalid)
+
+    def test_mixed_case_symbols_roundtrip_without_aliases(self):
+        mixed = "CONFIG_INCLUDE_SUSv2"
+        uppercase = "CONFIG_INCLUDE_SUSV2"
+        max_length = "CONFIG_" + "a1_" * 32
+        disabled = f"# {mixed} is not set\n"
+        quoted = r'"Mixed \"value\"\\path"'
+        baseline = disabled + f"{uppercase}={quoted}\n{max_length}=0x0aF\n"
+        self.assertEqual(audit.busybox_values(baseline), {mixed: "n", uppercase: quoted, max_length: "0x0aF"})
+        self.assertEqual(audit.overlay_busybox(baseline, disabled), baseline)
+        setting = f"{mixed}=-007\n"
+        replaced = audit.overlay_busybox(baseline, setting)
+        self.assertEqual(replaced, baseline.replace(disabled, setting))
+        self.assertEqual(audit.busybox_values(replaced),
+                         {mixed: "-007", uppercase: quoted, max_length: "0x0aF"})
+        audit.check_busybox_transition(baseline, baseline.replace(disabled, ""))
+        audit.check_busybox_transition(baseline, baseline.replace(disabled, f"{mixed}=n\n"))
+        self.assertEqual(audit.busybox_values(f"{mixed}=y\n# {max_length} is not set\n"),
+                         {mixed: "y", max_length: "n"})
+
+    def test_busybox_parser_refuses_invalid_symbols_and_values(self):
+        mixed = "CONFIG_INCLUDE_SUSv2"
+        malformed = (
+            "CONFIG_=y", "config_Include_SUSv2=y", "CONFIG_Include-SUSv2=y",
+            "# CONFIG_Include.SUSv2 is not set", "CONFIG_Include\tSUSv2=y",
+            "CONFIG_" + "a" * 97 + "=y", "# CONFIG_" + "a" * 97 + " is not set",
+            f"## {mixed} is not set", f"{mixed}=y # annotation",
+            f"{mixed}=Y", f"{mixed}=+1", f"{mixed}=1.5", f"{mixed}=0x",
+            rf'{mixed}="bad\q"', f'{mixed}="bad\x7f"',
+        )
+        for record in malformed:
+            with self.subTest(record=record), self.assertRaisesRegex(ValueError, "malformed BusyBox record"):
+                audit.busybox_values(record + "\n")
+        for config in ("CONFIG_é=y\n", "# CONFIG_é is not set\n"):
+            with self.subTest(config=config), self.assertRaisesRegex(ValueError, "size or encoding"):
+                audit.busybox_values(config)
+        for records in (f"{mixed}=y\n{mixed}=n\n", f"{mixed}=y\n# {mixed} is not set\n"):
+            with self.subTest(records=records), self.assertRaisesRegex(ValueError, f"duplicate BusyBox symbol {mixed}"):
+                audit.busybox_values(records)
+        for conflicting in ("CONFIG_SH_IS_ASH=y\nCONFIG_SH_IS_HUSH=y\n",
+                            "CONFIG_BASH_IS_NONE=y\nCONFIG_BASH_IS_ASH=y\n",
+                            "CONFIG_INSTALL_APPLET_SYMLINKS=y\nCONFIG_INSTALL_APPLET_DONT=y\n"):
+            with self.subTest(conflicting=conflicting), self.assertRaisesRegex(ValueError, "conflicting BusyBox choices"):
+                audit.busybox_values(f"# {mixed} is not set\n" + conflicting)
+
+    def test_malformed_busybox_record_excerpt_is_bounded_and_escaped(self):
+        prefix = "malformed BusyBox record on line 2: "
+        for record, excerpt in (
+            ("CONFIG_bad-name=y" + "Z" * 200 + "OMITTED",
+             "'CONFIG_bad-name=y" + "Z" * 143 + "'..."),
+            ("\r::error::bad\t\0\x1b\x7f", r"'\r::error::bad\t\x00\x1b\x7f'"),
+            ("\0" * 200, "'" + r"\x00" * 160 + "'..."),
+        ):
+            with self.subTest(record=record):
+                with self.assertRaises(ValueError) as refusal:
+                    audit.busybox_values("CONFIG_MOUNT=y\n" + record + "\nCONFIG_OTHER=y\n")
+                message = str(refusal.exception)
+                self.assertEqual(message, prefix + excerpt)
+                self.assertTrue(all(" " <= char <= "~" for char in message))
+
+    def test_busybox_transition_refuses_mixed_case_changes(self):
+        base = "CONFIG_PLATFORM_LINUX=y\n"
+        mixed = "CONFIG_INCLUDE_SUSv2"
+        disabled = f"# {mixed} is not set\n"
+        enabled = f"{mixed}=y\n"
+        valued = 'CONFIG_Editing_History=255\n'
+        sha_symbol = "CONFIG_USE_BB_CRYPT_SHA"
+        for before, after, changes in (
+            ("", enabled, mixed),
+            (disabled, enabled, mixed),
+            (valued, valued.replace("255", "256"), "CONFIG_Editing_History"),
+            (enabled, "", mixed),
+            (enabled, f"{mixed.upper()}=y\n", f"CONFIG_INCLUDE_SUSV2, {mixed}"),
+            (disabled, enabled + f"{sha_symbol}=y\n", mixed),
+        ):
+            with self.subTest(before=before, after=after):
+                with self.assertRaises(ValueError) as refusal:
+                    audit.check_busybox_transition(base + before, base + after, {sha_symbol: "y"})
+                self.assertEqual(str(refusal.exception), f"unexpected BusyBox value changes: {changes}")
 
     def test_busybox_transition_requires_an_explicit_exact_allowance(self):
         enabled = "CONFIG_PLATFORM_LINUX=y\n"
@@ -620,6 +700,7 @@ class ConfigTests(unittest.TestCase):
             "prompt": "host tool or prompt failure",
             "header-loss": "CONFIG_ASH",
             "extra-applet": "unexpected generated BusyBox applet table",
+            "malformed-symbol": "malformed BusyBox record on line 13: '# CONFIG_INCLUDE_SUS-v2 is not set'",
         }.items():
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as work:
                 tree = Path(work)
@@ -652,6 +733,12 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(destination.read_bytes(), (tree / "resolved.fixture").read_bytes())
                 for stage in ("baseline", "overlay", "resolved"):
                     self.assertIn(f"{stage}: config_sha256=", result.stdout)
+                baseline = (tree / "allno.fixture").read_bytes()
+                overlay = audit.overlay_busybox(baseline.decode("ascii"), audit.BUSYBOX_SEED.read_text()).encode("ascii")
+                for stage, config in (("baseline", baseline), ("overlay", overlay),
+                                      ("resolved", destination.read_bytes())):
+                    self.assertEqual(config.splitlines().count(b"# CONFIG_INCLUDE_SUSv2 is not set"), 1)
+                    self.assertIn(f"{stage}: config_sha256={hashlib.sha256(config).hexdigest()}\n", result.stdout)
                 self.assertIn("resolved: applets=ash,mount,poweroff,sh", result.stdout)
                 sequence = ["allnoconfig", "oldconfig", "silentoldconfig", "cc", "applet_tables"]
                 self.assertEqual((tree / "calls").read_text().splitlines(), sequence)
@@ -661,8 +748,12 @@ class ConfigTests(unittest.TestCase):
                 result = run("post-fixup")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("post-fixup: applets=ash,mount,poweroff,sh", result.stdout)
+                self.assertEqual(fixed.encode("ascii"), resolved + b"CONFIG_USE_BB_CRYPT_SHA=y\n")
+                fixed_digest = hashlib.sha256(fixed.encode("ascii")).hexdigest()
+                self.assertIn(f"post-fixup: config_sha256={fixed_digest}\n", result.stdout)
                 self.assertEqual((tree / "calls").read_text().splitlines(), sequence + sequence[2:])
                 headers = (tree / "headers.config").read_bytes()
+                self.assertEqual(headers, fixed.encode("ascii"))
                 changed = fixed.replace("CONFIG_PLATFORM_LINUX=y\n", "")
                 self.assertNotEqual(changed, fixed)
                 (tree / ".config").write_text(changed)

@@ -33,6 +33,11 @@ ENTRY_POINTS = {"init", "bin/busybox", "usr/bin/python3"}
 APPLET_TABLE = b"ash\0mount\0poweroff\0sh\0"
 BUSYBOX_SEED = Path(__file__).with_name("busybox.config")
 CONFIG_LIMIT = 512 * 1024
+BUSYBOX_SYMBOL = r"CONFIG_[A-Za-z0-9_]{1,96}"
+BUSYBOX_UNSET = re.compile(rf"# ({BUSYBOX_SYMBOL}) is not set")
+BUSYBOX_SETTING = re.compile(
+    rf'({BUSYBOX_SYMBOL})=(y|m|n|-?[0-9]+|0x[0-9a-fA-F]+|"(?:[^"\\\x00-\x1f\x7f]|\\[\\"])*")')
+BUSYBOX_EXCERPT_LIMIT = 160
 BUSYBOX_CHOICES = {
     "SH_IS_": ("ASH", "HUSH", "NONE"),
     "BASH_IS_": ("ASH", "HUSH", "NONE"),
@@ -88,18 +93,19 @@ def busybox_values(config):
     values = {}
     require(len(config) <= CONFIG_LIMIT and config.isascii(), "invalid BusyBox configuration size or encoding")
     for number, line in enumerate(config.split("\n"), 1):
-        unset = re.fullmatch(r"# (CONFIG_[A-Z0-9_]{1,96}) is not set", line)
-        setting = re.fullmatch(
-            r'(CONFIG_[A-Z0-9_]{1,96})=(y|m|n|-?[0-9]+|0x[0-9a-fA-F]+|"(?:[^"\\\x00-\x1f\x7f]|\\[\\"])*")',
-            line)
+        unset = BUSYBOX_UNSET.fullmatch(line)
+        setting = BUSYBOX_SETTING.fullmatch(line)
         if unset:
             symbol, value = unset[1], "n"
         elif setting:
             symbol, value = setting.groups()
         else:
-            require(not line or (line.startswith("#") and "CONFIG_" not in line
-                                 and all(" " <= char <= "~" for char in line)),
-                    f"malformed BusyBox record on line {number}")
+            if line and not (line.startswith("#") and "CONFIG_" not in line
+                             and all(" " <= char <= "~" for char in line)):
+                excerpt = ascii(line[:BUSYBOX_EXCERPT_LIMIT])
+                if len(line) > BUSYBOX_EXCERPT_LIMIT:
+                    excerpt += "..."
+                raise ValueError(f"malformed BusyBox record on line {number}: {excerpt}")
             continue
         require(symbol not in values, f"duplicate BusyBox symbol {symbol} on line {number}")
         values[symbol] = value

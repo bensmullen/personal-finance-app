@@ -24,11 +24,15 @@ if tool == "make":
     answers = sys.stdin.buffer.read()
     if step == "allnoconfig":
         assert not config.exists() and not answers
-        config.write_bytes(Path("allno.fixture").read_bytes())
+        baseline = Path("allno.fixture").read_bytes()
+        if mode == "malformed-symbol":
+            baseline = baseline.replace(b"CONFIG_INCLUDE_SUSv2", b"CONFIG_INCLUDE_SUS-v2")
+        config.write_bytes(baseline)
     elif step == "oldconfig":
         assert answers == b"\n" * 4096
         lines = config.read_text().splitlines()
         for record in (
+            "# CONFIG_INCLUDE_SUSv2 is not set",
             "CONFIG_ASH=y",
             "CONFIG_LFS=y",
             "CONFIG_BUSYBOX=y",
