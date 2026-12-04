@@ -630,48 +630,6 @@ the audited ELF dependency closure. Both reviewed ELF interpreter paths
 resolve to the executable `/lib64/ld-linux-x86-64.so.2` through the fixed
 `/lib` alias or directly.
 
-### Reviewer witness for the BusyBox host configuration
-
-Before approving another full build, obtain a separate reviewer/operator
-witness on an approved Ubuntu 24.04 x86-64 Linux host with Python 3, GNU Make,
-a working host C toolchain and BusyBox's standard host Kconfig prerequisites
-(including a POSIX shell and standard GNU shell tools). Use a private scratch
-directory, an exact reviewed recipe commit/tree, and a fresh writable
-BusyBox tree prepared from already authenticated inputs. Verify the signed
-Buildroot 2025.02.20 release against the recipe's pinned key, signed message
-and archive hashes in `source.py`. Verify the exact BusyBox 1.37.0 tarball
-against both the recipe pin and the authenticated release's
-`package/busybox/busybox.hash`. Prepare the source with the authenticated
-Buildroot release's BusyBox package patches in Buildroot's applied order,
-using the recipe's resolved Buildroot configuration to identify the patch
-set. Use only the admitted archive and release patch bytes. Confirm the
-BusyBox version and record the upstream release commit
-`be7d1b7b1701d225379bc1665487ed0871b592a5` and its
-`scripts/kconfig/conf.c` blob `39ec1cdb63ecb9232cfc1647d1d836b6d57e1835`.
-
-From the reviewed checkout root, invoke
-`python3 -B tools/codex/goal-framework/host-qualification/guest-build/busybox-config.py resolve "$patched_busybox" "$resolved_config"`
-with absolute paths to the prepared tree (no existing `.config`) and a new
-config file under private scratch. The helper runs host-only configuration
-and applet table generation. Retain the exact recipe commit/tree, archive
-hashes and authentication result, applied patch names/order/hashes, host
-identity, invocation and exit status, stage config hashes and relevant
-symbol values, resolved config hash, and table hash and exact applet names.
-Inspect the actual generated table independently if needed by compiling
-`applets/applet_tables.c` from the prepared tree with `cc -Iinclude` after
-the helper creates the config headers, and passing scratch paths for
-`applet_tables.h` and `NUM_APPLETS.h` to the resulting host tool. Retain the
-same bounds as the helper (60 seconds per host command and 2 MiB per output
-file) and match the generated table hash to the helper log. The normal
-guarded recipe also runs the helper's `post-fixup` mode with the exact
-pre-fixup file and the patched tree after `busybox-configure`.
-
-Ordinary CI exercises the same helper sequence with offline synthetic
-producers. The corrected upstream producer and generated table are pending
-the separate witness. The witness grants no full-build, workflow-dispatch,
-native configuration, boot or admission approval. A new build requires a
-fresh PM approval after review of exact-head CI and the host witness.
-
 On success, the three-day artifact is named for the exact commit, run and
 attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently
 inspect the manifest's commit, tree, runner, action revisions, source and
@@ -684,6 +642,85 @@ approved configuration-only check, followed by a fresh, separately approved
 finite synthetic boot. Static ELF, configuration and archive checks leave
 native device compatibility, syscall behavior and isolation unobserved.
 The candidate carries no release or native admission authority.
+
+### Manual BusyBox configuration-only witness for #368
+
+After independent review and PM merge of the workflow PR, wait for the
+selected ordinary CI on the exact protected `main` commit. The independent
+reviewer verifies that commit and tree, the workflow and recipe, and that
+the PM's one configuration-only dispatch allowance is unused. In GitHub
+Actions, open **GF-06 BusyBox configuration-only witness**, choose **Run
+workflow**, select the `main` branch, and enter that exact 40-character
+lowercase commit in `reviewed_commit`. If `main` advances, review the new
+commit, tree and exact-head CI before dispatch. The allowance covers one
+dispatch on the standard Ubuntu 24.04 x86-64 runner for at most ten runner
+minutes, including checkout and upload. Dispatch consumes it even if the
+job skips, refuses, fails or times out. The attempt guard excludes reruns,
+and a new dispatch requires fresh PM approval.
+
+The shared recipe authenticates the signed Buildroot 2025.02.20 release,
+validates the full package plan, checks the available host tools and runs
+Buildroot's host prerequisite checks. Before BusyBox source admission or
+patching, it verifies the exact private `BUSYBOX_DIR` and empty effective
+expansions of `BUSYBOX_FINAL_DOWNLOAD_DEPENDENCIES`,
+`BUSYBOX_FINAL_EXTRACT_DEPENDENCIES`, `BUSYBOX_FINAL_PATCH_DEPENDENCIES`
+and `BUSYBOX_KCONFIG_DEPENDENCIES`. The three final dependency records
+must be present. The optional Kconfig record can be omitted when undefined.
+The recipe admits only the pinned BusyBox 1.37.0 archive in this mode.
+It uses Buildroot's actual patch sequence and checks
+the applied entries against the authenticated release bytes. The recipe
+captures the unseeded baseline, seed overlay and `oldconfig` result, then
+invokes the absolute `output/build/busybox-1.37.0/.stamp_kconfig_fixup_done`
+target with the guarded Make arguments. Buildroot produces the
+configuration and fixup stamps. The recipe checks for guest build and
+installation outputs and stops after validating the post-fixup
+configuration and its host-generated applet table. Each host command has
+a 60-second cap and runs in the recipe's private process group. Public-key
+verification uses GnuPG with agent autostart disabled. The Linux configuration
+supervisor runs outside the recipe group and adopts orphaned descendants. The
+unreaped recipe leader anchors group signals, including after an early exit.
+Once the leader is reaped, the supervisor signals only verified, unreaped
+direct children and rechecks for descendants as they are adopted. The proc
+children list helps discover them. Only `waitpid` returning `ECHILD` confirms
+that all children are gone.
+
+The recipe has a fixed 450-second monotonic deadline. The supervisor responds
+to that deadline or to TERM, INT or HUP delivered to it by beginning group
+termination. Its five-second grace includes TERM, KILL escalation halfway
+through the grace if processes remain, and the final child drain. A drain that
+continues after the leader is reaped uses the same grace deadline. A verified
+timeout or cancellation returns 124 without escalation, and forced escalation returns
+137. A successful recipe that leaves live children is refused even if TERM
+cleans them up. Unverified cleanup also fails. The supervisor releases the
+complete witness from private staging only after clean recipe completion and
+reaping. Cancellation before that final decision suppresses or withdraws the
+owned witness. An uncatchable kill of the supervisor or a process stuck in
+uninterruptible kernel sleep can prevent cleanup. The ten-minute job ceiling
+remains the last resort.
+
+Retrieve `gf06-config-only-<commit>-<run>-<attempt>` within three days.
+Review the commit, tree, run, attempt and runner image in
+`config-witness.json`. Verify the signed release and archive identities
+against `source.py`, and the BusyBox archive against the admission record
+and authenticated `package/busybox/busybox.hash`. Compare the ordered applied
+patch entries and digests to the authenticated release and Buildroot's
+patch rules. Confirm the BusyBox upstream release commit
+`be7d1b7b1701d225379bc1665487ed0871b592a5` and
+`scripts/kconfig/conf.c` blob `39ec1cdb63ecb9232cfc1647d1d836b6d57e1835`.
+Recompute the hashes of the four configurations and both pairs of generated
+headers. Inspect the symbol transitions, each `NUM_APPLETS.h`, and the
+exact `ash`, `mount`, `poweroff` and `sh` applet names before and after
+fixups. Check the guarded target, effective dependency records, stage exits,
+both stamps and the absence of guest build effects. An incomplete attempt can retain
+`gf06-config-incomplete-<commit>-<run>-<attempt>` with its stage and refusal
+or timeout status.
+
+Ordinary CI uses bounded synthetic fixtures. The first upstream witness is
+pending the independent dispatch. After accepting the actual evidence,
+the reviewer requests fresh PM approval for a full guest build. Candidate
+artifact audit, Mac configuration and VM probing, and local then cloud
+qualification retain their separate review and authorization gates.
+#368 stays open and GF-07 #369 stays blocked. D2 remains independent.
 
 ## Evidence and rollout
 
