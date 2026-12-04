@@ -645,11 +645,35 @@ The candidate carries no release or native admission authority.
 
 ### Manual BusyBox configuration-only witness for #368
 
-After independent review and PM merge of the workflow PR, wait for the
-selected ordinary CI on the exact protected `main` commit. The independent
-reviewer verifies that commit and tree, the workflow and recipe, and that
-the PM's one configuration-only dispatch allowance is unused. In GitHub
-Actions, open **GF-06 BusyBox configuration-only witness**, choose **Run
+Both previous configuration-only dispatch allowances were consumed. Run
+47393126107 attempt 1, job 145251503061, passed release authentication,
+package-plan and empty-dependency checks, pinned BusyBox source admission,
+and actual patch application. BusyBox completed `allnoconfig` before the
+recipe rejected baseline line 13. The baseline SHA256 was
+`86f8463896d583f7e3a31a0248bf3a66230288c14878bc020f3f80d56210d4e4`, and
+incomplete artifact 15871052171 was independently verified. The artifact
+did not retain the raw failed line. Pinned source strongly identifies line
+13 as `# CONFIG_INCLUDE_SUSv2 is not set`. The synthetic fixtures
+reconstruct that prefix from source and carry their own fixture bytes and
+hashes.
+
+At BusyBox 1.37.0 commit `be7d1b7b1701d225379bc1665487ed0871b592a5`,
+`Config.in` blob `ad0cd1e26f01fe5ea919ed1a488e96cf0e24a182` declares
+`INCLUDE_SUSv2`, `scripts/kconfig/confdata.c` blob
+`249a3195e84f2bffa0257a1573dd99c637ab36ca` preserves symbol spelling, and
+`scripts/kconfig/zconf.l` blob `6a58b80d360dfe829e29b84c298ddc7dbf0b232f`
+admits ASCII letters of both cases, digits and underscore. The shared audit
+uses `CONFIG_[A-Za-z0-9_]{1,96}` for both assigned and disabled records.
+Malformed-record errors include the line number and an escaped excerpt of
+at most 160 input characters. [Source review and line reconstruction](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7420207165)
+
+Before PM merge of the grammar repair, independently verify the selected
+ordinary CI on the draft PR's exact head, including all selected unit shards,
+the other required gates and verification-plan integrity. After PM merge,
+independently accept the exact protected `main` ref, tree and selected
+ordinary CI, and obtain fresh explicit PM approval for one configuration-only
+dispatch. In GitHub Actions, open **GF-06 BusyBox configuration-only
+witness**, choose **Run
 workflow**, select the `main` branch, and enter that exact 40-character
 lowercase commit in `reviewed_commit`. If `main` advances, review the new
 commit, tree and exact-head CI before dispatch. The allowance covers one
@@ -715,9 +739,10 @@ both stamps and the absence of guest build effects. An incomplete attempt can re
 `gf06-config-incomplete-<commit>-<run>-<attempt>` with its stage and refusal
 or timeout status.
 
-Ordinary CI uses bounded synthetic fixtures. The first upstream witness is
-pending the independent dispatch. After accepting the actual evidence,
-the reviewer requests fresh PM approval for a full guest build. Candidate
+Ordinary CI uses bounded synthetic fixtures. The first complete upstream
+witness is pending the separately approved dispatch. After independently
+accepting the actual configuration evidence, the reviewer requests fresh PM
+approval for a full guest build. Candidate
 artifact audit, Mac configuration and VM probing, and local then cloud
 qualification retain their separate review and authorization gates.
 #368 stays open and GF-07 #369 stays blocked. D2 remains independent.
