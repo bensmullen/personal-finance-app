@@ -44,6 +44,12 @@ function read(provider: HouseholdExpenseOriginalProvider, ref: HouseholdEconomic
   context: HouseholdBankEventContext): HouseholdExpenseOriginal {
   const value = provider.readOriginal(Object.freeze({ ...ref }), Object.freeze({ ...context }));
   need(value !== undefined);
+  return validateHouseholdExpenseOriginal(value, ref, context);
+}
+
+/** Validate expected source journals without creating posting or paid evidence. */
+export function validateHouseholdExpenseOriginal(value: HouseholdExpenseOriginal,
+  ref: HouseholdEconomicOriginalReference, context: HouseholdBankEventContext): HouseholdExpenseOriginal {
   need(value.version === "household-expense-original/v1" && value.completeness === "complete" &&
     value.checkedAt === context.asOf && value.completeThrough === context.dataCutoff &&
     equal(value.context, context) && equal(value.witness.original, ref) &&

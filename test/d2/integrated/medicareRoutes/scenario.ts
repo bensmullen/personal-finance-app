@@ -41,7 +41,8 @@ interface MemberOptions {
   readonly magi?: string;
 }
 let sequence = 0;
-export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean } = {}) {
+export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean;
+  readonly namespaceCoverages?: boolean } = {}) {
   const id = `route-publisher-${++sequence}`;
   const legalId = `${id}:legal`, a1Id = `${id}:a1`;
   const routeBook = new Map<string, MedicareRouteOriginalPublication[]>();
@@ -123,7 +124,15 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const { elected = ["part_b", "part_d"], ssaParts = ["part_b"], gross = "1500", award = true, grant = false,
       surcharge = { b: "20", d: "30" }, base = { part_b: "60", part_d: "90" },
       bankPayer = n, ssaEvidenceVersion, magi } = settings;
-    const facts = request(month, elected, n, surcharge, base);
+    const originalFacts = request(month, elected, n, surcharge, base);
+    const coverageId = (coverage: string) => options.namespaceCoverages ? `${id}:${coverage}` : coverage;
+    const facts = options.namespaceCoverages ? { ...originalFacts,
+      premiums: { ...originalFacts.premiums,
+        coverages: originalFacts.premiums.coverages.map(c => ({ ...c, id: coverageId(c.id) })),
+        coordination: originalFacts.premiums.coordination.map(c => ({ ...c, coverageIds: c.coverageIds.map(coverageId) })) },
+      irmaa: { ...originalFacts.irmaa, enrollments: originalFacts.irmaa.enrollments.map(e => ({ ...e, coverageId: coverageId(e.coverageId) })) },
+      inventories: originalFacts.inventories.map(inv => ({ ...inv, parts: inv.parts.map(p => p.status === "elected"
+        ? { ...p, coverageId: coverageId(p.coverageId) } : p) })) } : originalFacts;
     const { period } = facts.premiums, year = Number(month.slice(0, 4));
     const member = person(n);
     const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion) : undefined;
@@ -185,7 +194,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     });
     const authored: MedicareCoordinationRequest = { ...facts, irmaa, banks, awards, deductionTerms,
       premiums: { ...facts.premiums, coverages, coordination: coverages.length > 1 ? facts.premiums.coordination : [] } };
-    return { authored, irmaaPins, ssaPins, payment };
+    return { authored, irmaaPins, ssaPins, payment, ssa };
   }
 
   const address = (query: MedicareRouteQuery, doc: MedicareRouteOriginalPublication): MedicareRouteOriginalReference => ({
@@ -213,7 +222,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       document: { request: combined, irmaaPins: members.flatMap(m => m.irmaaPins), ssaPins: members.flatMap(m => m.ssaPins) } };
     const query = { householdId: household, period: first.premiums.period, asOf: cutoff, dataCutoff: cutoff };
     routeBook.set(query.period.start, [doc]);
-    return { doc, query, ref: address(query, doc), payments: members.flatMap(m => m.payment ? [m.payment] : []),
+    return { doc, query, ref: address(query, doc), members, payments: members.flatMap(m => m.payment ? [m.payment] : []),
       republish: (document: MedicareRouteOriginalDocument) => {
         const replacement = { ...doc, document };
         routeBook.set(query.period.start, [replacement]);
@@ -221,7 +230,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       },
       history: (originals: MedicareRouteOriginalPublication[]) => routeBook.set(query.period.start, originals) };
   }
-  return { author, authorSsaOriginal, controls, meter, route, a1, legalBook, legalKey, address, resetMeter: () => {
+  return { author, authorSsaOriginal, controls, meter, route, a1, legal, legalBook, legalKey, address, resetMeter: () => {
     for (const value of Object.values(meter)) Object.assign(value, counter());
   } };
 }
