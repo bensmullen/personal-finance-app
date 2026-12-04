@@ -123,6 +123,61 @@ Distinct dates and noncontending accounts are supported. A consistent
 replacement expense ID and address can describe a new candidate. A matching
 digest or serialized plan supplies no independent expense admission.
 
+## Native month observation
+
+| Public type or function | Responsibility |
+| --- | --- |
+| `MedicareRouteNativeMonthInput` | The exact historical `reference`, canonical `RunContext["runId"]` and `RunContext["scenarioId"]`, and dense `ssa` and `bank` address arrays. |
+| `NativeMixedSsaEventAddress` | `paymentClaimId`, `ssaPublisherId`, `medicarePublisherId`, and `bankAccountId`. Supply one address for each A1 installment, including installments without deductions. |
+| `NativeMixedBankEventAddress` | Canonical Part `claimId`, VS2 `expenseId`, and `source: HouseholdExpenseSourceRef`. Supply one address for each positive BANK Part. |
+| `prepareMedicareRouteMonthDescriptor(input, observation?)` | Reads the independent originals at the historical coordinates and any supplied monotone `{ asOf, dataCutoff }`. Returns an immutable `{ descriptor, plan, verify }`. |
+| `qualifyMedicareRouteMonthDescriptor(descriptor, observation?)` | Accepts a serialized-and-restored descriptor. Rebuilds every field from registered readers and checks exact equality. |
+| `registerMedicareBankNonIrmaaExpensePublisher(publisher)` | Opts a trusted non-B/D expense owner into the existing Medicare family and the existing paid-expense binding requirement. Returns a `medicare-bank-non-irmaa-expense-original/v1` document with the expected occurrence and both journals, plus the full independently authored confirmation. |
+
+The observer qualifies the household source once and binds the existing pure
+event plan once. It derives event IDs, UTC dates, beneficiary and payer from
+the reconstructed original and exact expense address. It requires the
+registered native SSA/Medicare pair, independently coordinated A1 and verified
+zero withholding, and the exact beneficiary projection of the complete
+household Medicare document. The actual SSA instructions cover only positive
+SSA deductions. The member projection retains BANK and zero elections and
+their raw evidence. The whole household original retains the other payer
+and BANK facts.
+
+Each elected B/D candidate is evaluated against independent original
+inventories on its applicable premium and SSA collection dates. Qualification
+compares the full consumed legal facts and selected source pointers across
+dates. Each candidate digest binds its own query. A B/D expense original
+must supply the exact selected pin and all same-beneficiary peers, including
+zero or SSA siblings. A non-B/D original binds its confirmation through
+`medicareBankNonIrmaaExpenseDigest(address, confirmation)`. A generic expense
+reader alone cannot supply that confirmation.
+
+The BANK publisher supplies the expected recognition and settlement journals
+and occurrence. The occurrence key binds the canonical scenario ID, actual
+instant, expense, and recurrence primitive. Both event types independently
+check the named BANK permission and selected source pin. The `verify()`
+closure repeats the captured source reads at the bound observation. Use
+fresh qualification for new coordinates.
+
+`medicare-route-month/v1` is keyed by
+`JSON.stringify(["medicare-month", householdId, monthStart])`. It records
+the historical reference, run and scenario, event plan digest, ordered event
+addresses and identities, and one domain-separated descriptor digest. SSA
+rows commit the full selected publications and their historical visible
+revision sets. BANK rows commit the exact selected expense document,
+including both expected journals, and the selected BANK pin. Expense
+reobservation permits only the advancing observation clocks. The expense
+port exposes the selected occurrence and carries no complete revision
+history. The descriptor contains compact commitments and addresses. Source
+documents remain with their publishers, and the plan carries the zero and
+exclusion projections from the authenticated partition.
+
+The result is conditional precommit evidence. Neither an expected journal
+nor a descriptor establishes actual posting, funding, settlement, or durable
+due coverage. Independent publisher reads lack a common atomic snapshot.
+The scaling claim covers fixed-size independent months only.
+
 ## Subsequent writer integration
 
 The plan is conditional, with `committed: false`, `postable: false` and

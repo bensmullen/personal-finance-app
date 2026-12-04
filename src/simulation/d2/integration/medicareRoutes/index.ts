@@ -10,14 +10,18 @@ import type { EffectivePeriod, MedicareElection } from "../../health/premiums/in
 import { coordinateSocialSecurity, type CoordinatedPayableAward } from "../../retirement/benefits/coordination/index.js";
 import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalHistory, type SsaOriginalPin,
   type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
-import { irmaaPinKey, readMedicareBankIrmaa, requireIrmaaCandidate, validateIrmaaPin,
+import { irmaaPinKey, observeMedicareBankIrmaa, requireIrmaaCandidate, validateIrmaaPin,
   type MedicareBankIrmaaPin } from "../medicareBank/originalSources.js";
 import { bindMedicareRouteEvents, medicareRouteObligationEvidenceDigest,
   type MedicareRouteEventPlanInput, type QualifiedMedicareRouteEventPlan } from "./eventBinding.js";
+import { nativeMonthInput, observeNativeMonth, type MedicareRouteMonthDescriptor, type MedicareRouteNativeMonthInput,
+  type QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
 
 export { medicareRouteObligationEvidenceDigest } from "./eventBinding.js";
 export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEventPlanInput,
   QualifiedMedicareRouteEventPlan, SsaRouteEventCandidate } from "./eventBinding.js";
+export type { MedicareRouteMonthDescriptor, MedicareRouteNativeMonthInput, NativeMixedBankEventAddress,
+  NativeMixedSsaEventAddress, QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
 
 export const medicareRouteOriginalVersion = "medicare-route-original/v1";
 type Version = typeof medicareRouteOriginalVersion;
@@ -292,14 +296,14 @@ function knownBy(value: unknown, cutoff: Instant): boolean {
 function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: readonly SsaOriginalPin[],
   query: MedicareRouteQuery, observation: Observation, providers: readonly SsaOriginalProvider[],
   roster: readonly string[], checks: (() => void)[]): ReadonlyMap<string, {
-    readonly payment: CoordinatedPayableAward; readonly originalDigest: string;
+    readonly payment: CoordinatedPayableAward; readonly originalDigest: string; readonly pin: SsaOriginalPin;
   }> {
   const historicalDay = day(query.dataCutoff);
   need(awards.length === pins.length && unique(awards.map(a => a.awardId)) &&
     unique(pins.map(p => p.recipientPersonId)) && unique(pins.flatMap(p => p.awardIds)) &&
     unique(pins.flatMap(p => p.entitlementIds)) && unique(pins.flatMap(p => p.electionIds)),
   "Missing, duplicate or competing A1 award pins");
-  const payments = new Map<string, { payment: CoordinatedPayableAward; originalDigest: string }>();
+  const payments = new Map<string, { payment: CoordinatedPayableAward; originalDigest: string; pin: SsaOriginalPin }>();
   for (const pin of pins) {
     const award = awards.find(a => a.recipientPersonId === pin.recipientPersonId);
     const provider = providers.find(p => p.publisherId === pin.publisherId);
@@ -356,7 +360,7 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
         irmaaOriginalDigest(current.relevant) === irmaaOriginalDigest(historical.relevant),
       "A1 original history changed at the current observation");
     }
-    payments.set(award.awardId, { payment: historical.payment, originalDigest: historical.originalDigest });
+    payments.set(award.awardId, { payment: historical.payment, originalDigest: historical.originalDigest, pin });
   }
   return payments;
 }
@@ -365,7 +369,7 @@ const factUnion = <T>(facts: readonly T[]): T[] =>
   [...new Map(facts.map(fact => [irmaaOriginalDigest(fact), fact])).values()];
 
 function qualifyIrmaa(rows: readonly MedicareObligation[], document: MedicareRouteOriginalDocument,
-  query: MedicareRouteQuery, observation: Observation, checks: (() => void)[]): void {
+  query: MedicareRouteQuery, observation: Observation, checks: (() => void)[]) {
   const premiums = rows.filter(r => r.part === "part_b" || r.part === "part_d");
   const { irmaaPins, request: { irmaa } } = document;
   need(irmaaPins.length === premiums.length && unique(irmaaPins.map(pin => irmaaPinKey(pin.query))),
@@ -379,17 +383,18 @@ function qualifyIrmaa(rows: readonly MedicareObligation[], document: MedicareRou
       "Foreign IRMAA pin or inconsistent beneficiary birth date");
     births.set(personId, birthDate);
     validateIrmaaPin(pin, row);
-    const facts = readMedicareBankIrmaa(pin, observation.dataCutoff);
-    checks.push(facts.verify);
-    return { row, query: pin.query, facts };
+    const observed = observeMedicareBankIrmaa(pin, observation.dataCutoff);
+    checks.push(observed.verify);
+    return { row, pin, observed };
   });
-  const enrollments = factUnion(admitted.flatMap(entry => entry.facts.enrollments));
-  need(irmaaOriginalDigest({ enrollments, rules: factUnion(admitted.flatMap(e => e.facts.rules)),
-    histories: factUnion(admitted.flatMap(e => e.facts.histories)), overrides: factUnion(admitted.flatMap(e => e.facts.overrides)) }) ===
+  const enrollments = factUnion(admitted.flatMap(entry => entry.observed.facts.enrollments));
+  need(irmaaOriginalDigest({ enrollments, rules: factUnion(admitted.flatMap(e => e.observed.facts.rules)),
+    histories: factUnion(admitted.flatMap(e => e.observed.facts.histories)), overrides: factUnion(admitted.flatMap(e => e.observed.facts.overrides)) }) ===
     irmaaOriginalDigest({ enrollments: irmaa.enrollments, rules: irmaa.rules, histories: irmaa.histories, overrides: irmaa.overrides }),
   "IRMAA request differs from the exact independently consumed legal fact union");
-  for (const entry of admitted) requireIrmaaCandidate(entry.row, entry.query,
-    { ...entry.facts, enrollments: enrollments.filter(e => e.personId === entry.row.personId) });
+  for (const entry of admitted) requireIrmaaCandidate(entry.row, entry.pin.query,
+    { ...entry.observed.facts, enrollments: enrollments.filter(e => e.personId === entry.row.personId) });
+  return admitted;
 }
 
 function validateEvidenceRecords(request: MedicareCoordinationRequest): void {
@@ -530,7 +535,7 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
     need(row !== undefined && irmaaOriginalDigest(basePremium) === irmaaOriginalDigest(row.base),
       "Optional IRMAA base reference differs from the regenerated premium quote");
   }
-  qualifyIrmaa(obligations, publication.document, query, observation, checks);
+  const legal = qualifyIrmaa(obligations, publication.document, query, observation, checks);
 
   const usedBanks = new Set<string>();
   const totals = new Map<string, Money>();
@@ -583,7 +588,7 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
   const inventory: MedicareRoutePartition = immutableConfiguration({ original: reference, evidenceTier: "conditional",
     committed: false, postable: false, netCashCoverage: "incomplete", taxEffectsCoverage: "incomplete", householdTotal,
     obligations: rows, ssaInstallments, excluded });
-  return { inventory, obligations, payments, document: publication.document };
+  return { inventory, obligations, payments, legal, document: publication.document };
 }
 
 function qualified<T>(action: () => T): T {
@@ -650,5 +655,28 @@ export function qualifyMedicareRouteEventPlan(input: MedicareRouteEventPlanInput
     const plan = bindMedicareRouteEvents(input, source);
     source.verify();
     return Object.freeze({ plan, verify: source.verify });
+  });
+}
+
+/** Prepare a conditional month against the actual registered native event originals. */
+export function prepareMedicareRouteMonthDescriptor(input: MedicareRouteNativeMonthInput,
+  observation?: Observation): QualifiedMedicareRouteMonth {
+  return qualifyNativeMonth(input, observation);
+}
+
+/** Reconstruct the entire historical descriptor at the supplied observation. */
+export function qualifyMedicareRouteMonthDescriptor(descriptor: MedicareRouteMonthDescriptor,
+  observation?: Observation): QualifiedMedicareRouteMonth {
+  return qualifyNativeMonth(descriptor, observation, descriptor);
+}
+
+function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: Observation,
+  claimed?: MedicareRouteMonthDescriptor): QualifiedMedicareRouteMonth {
+  return qualified(() => {
+    const address = nativeMonthInput(input, observation, claimed !== undefined);
+    const observed = immutableConfiguration(observation);
+    const historical = immutableConfiguration(claimed);
+    const result = observeNativeMonth(address, readQualifiedRoute(address.reference, observed), observed, historical);
+    return Object.freeze({ ...result, verify: () => qualified(result.verify) });
   });
 }

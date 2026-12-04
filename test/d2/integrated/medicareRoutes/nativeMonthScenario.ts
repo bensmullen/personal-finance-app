@@ -1,0 +1,287 @@
+import { accountingTransactionId, createAccountingLeg, createAccountingTransaction,
+  type AccountingLegDraft } from "../../../../src/accounting/index.js";
+import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
+import type { SsaDeductionSource } from "../../../../src/semantics/settlement.js";
+import type { HouseholdBankEventContext } from "../../../../src/state/index.js";
+import { canonicalSerialize, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { composeMedicareObligations, type MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
+import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type OriginalQuery } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
+import type { PremiumSource } from "../../../../src/simulation/d2/health/premiums/index.js";
+import { registerHouseholdBankOriginalProvider, type HouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
+import { registerHouseholdExpenseOriginalProvider, type HouseholdExpenseOriginal, type HouseholdExpenseSourceRef } from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
+import { irmaaPinKey, medicareBankIrmaaExpenseDigest, medicareBankNonIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher,
+  registerMedicareBankNonIrmaaExpensePublisher, type MedicareBankIrmaaExpenseOriginal, type MedicareBankNonIrmaaExpenseOriginal,
+  type MedicareBankPremiumFacts } from "../../../../src/simulation/d2/integration/medicareBank/originalSources.js";
+import type { MedicareRouteNativeMonthInput, MedicareRouteOriginalDocument } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
+import { registerNativeSsaMedicareOriginalProviders, type MedicareInstallmentOriginal,
+  type SsaInstallmentOriginal } from "../../../../src/simulation/d2/integration/ssaMedicare/nativeHouseholdOriginalBridge/index.js";
+import { registerSsaMedicareOriginalSources } from "../../../../src/simulation/d2/integration/ssaMedicare/originalSources.js";
+import { civilDate, instant } from "../../../../src/time/index.js";
+import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
+import { money } from "../../../../src/values/index.js";
+import { bank, household, payable, person, source, uuid } from "../medicareBank/scenario.js";
+import { cutoff, published, publishers } from "./scenario.js";
+
+type NativeProviders = Parameters<typeof registerNativeSsaMedicareOriginalProviders>[0];
+type Inventory<K extends keyof NativeProviders> = NonNullable<ReturnType<NativeProviders[K]["readOriginals"]>>;
+type BankInventory = NonNullable<ReturnType<HouseholdBankOriginalProvider["readOriginals"]>>;
+type Expense = MedicareBankIrmaaExpenseOriginal | MedicareBankNonIrmaaExpenseOriginal;
+type FixturePublishers = ReturnType<typeof publishers>;
+type Options = NonNullable<Parameters<FixturePublishers["author"]>[1]>;
+type MeterKey = "ssa" | "medicare" | "expense" | "bank";
+const at = (date: string) => instant(`${date}T00:00:00.000Z`);
+const memberIndex = (id: string) => Number(id.slice(-12)) - 10;
+const bytes = (value: unknown) => Buffer.byteLength(canonicalSerialize(value));
+const monthScenario = scenarioId(uuid(6));
+const earlier = at("2025-12-03");
+const before = <T extends { readonly context: HouseholdBankEventContext }>(stored: T, c: HouseholdBankEventContext) => {
+  const key = ({ asOf: _asOf, dataCutoff: _dataCutoff, ...identity }: HouseholdBankEventContext) => canonicalSerialize(identity);
+  return c.asOf >= stored.context.asOf && c.dataCutoff >= stored.context.dataCutoff && key(c) === key(stored.context);
+};
+
+function deductionSource(s: PremiumSource, ruleFamily: string, scopeId: string): SsaDeductionSource {
+  return { ruleSnapshotId: s.ruleSnapshotId, sourcePublication: s.sourcePublication, asOf: at(s.asOf),
+    version: s.version, jurisdiction: "US", status: "verified", effectiveStart: s.start, effectiveEndExclusive: s.endExclusive,
+    publishedAt: at(s.asOf), knownAt: at(s.asOf), ruleFamily, scopeId };
+}
+
+function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdExpenseSourceRef,
+  context: HouseholdBankEventContext): HouseholdExpenseOriginal {
+  const { expenseId, obligation, primitiveIds, payable } = facts;
+  const { eventAt, eventId, asOf, dataCutoff } = context;
+  const claimId = `obligation:recognition:expense:${expenseId}:${eventAt}`;
+  const traceRefs = freezeTraceRefs([...new Set([...obligation.traceRefs, obligation.claimId,
+    facts.bank.evidence.ruleSnapshotId, payable.evidence.ruleSnapshotId,
+    `vs2:expense:${expenseId}:base`, `vs2:expense:${expenseId}:recurrence`])]
+    .map(ref => calculationTraceRef(calculationTraceId(ref))))!;
+  const tx = (id: string, type: string, legs: readonly AccountingLegDraft[]) => createAccountingTransaction({
+    id: accountingTransactionId(id), date: eventAt, type, traceRefs,
+    legs: legs.map(leg => createAccountingLeg({ ...leg, traceRefs })),
+  });
+  const amount = obligation.memberObligation;
+  return { version: "household-expense-original/v1", context, checkedAt: asOf, completeThrough: dataCutoff,
+    completeness: "complete", expenseId, claimId,
+    occurrenceId: generatedOccurrenceKey({ scenarioId: monthScenario, primitiveInstanceId: primitiveIds.recurrence,
+      scheduledAt: eventAt, semanticEffectType: "expense-recognition", economicTargetId: expenseId }),
+    period: { start: at(obligation.period.start), end: at(obligation.period.endExclusive) },
+    witness: { original: sourceRef.original, source: { kind: "organization", id: "synthetic-expenses" },
+      payer: { kind: "person", id: context.personId }, beneficiary: sourceRef.beneficiary },
+    recognition: tx(`tx:recognition:recognition:expense:${expenseId}:${eventAt}`, "expense_recognition", [
+      { type: "expense", posting: "debit", amount },
+      { type: "liability", posting: "credit", entityId: payable.liabilityId, amount },
+    ]),
+    settlement: tx(`tx:${eventId}`, "expense_settlement", [
+      { type: "liability", posting: "debit", entityId: payable.liabilityId, amount },
+      { type: "cash", posting: "credit", amount, accountId: context.bankAccountId, cashFlowClass: "operating" },
+    ]) };
+}
+
+export function nativeMonthBook() {
+  const routePublishers: FixturePublishers[] = [];
+  const legalBook = new Map<string, IrmaaOriginals>();
+  const monthForEvent = new Map<string, { count: (key: MeterKey, response: unknown) => number }>();
+  const nativeSsa = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"ssa">["originals"] }>();
+  const nativeMedicare = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"medicare">["originals"] }>();
+  const expectedExpenses = new Map<string, Expense>();
+  const bankEvents = new Map<string, { context: HouseholdBankEventContext; originals: BankInventory["originals"] }>();
+  const controls: {
+    ssa?: (inv: Inventory<"ssa">, count: number) => Inventory<"ssa"> | undefined;
+    medicare?: (inv: Inventory<"medicare">, count: number) => Inventory<"medicare"> | undefined;
+    expense?: (doc: Expense, count: number) => Expense | undefined;
+    bank?: (inv: BankInventory, count: number) => BankInventory | undefined;
+    nativeLegal?: (query: OriginalQuery, registered: IrmaaOriginals) => IrmaaOriginals | undefined;
+  } = {};
+  const ssaPublisherId = "synthetic-native-month:ssa";
+  const medicarePublisherId = "synthetic-native-month:medicare";
+  const bankPublisherId = "synthetic-native-month:bank";
+  const irmaaExpensePublisher = "synthetic-native-month:b-d-expenses";
+  const otherExpensePublisher = "synthetic-native-month:other-expenses";
+  const genericPublisher = "synthetic-native-month:generic-expenses";
+  const getLegal = (query: OriginalQuery) => {
+    const registered = legalBook.get(query.coverageId);
+    return registered && (controls.nativeLegal?.(query, registered) ?? registered);
+  };
+  const legal: IrmaaOriginals = {
+    rules: q => getLegal(q)?.rules(q),
+    enrollments: q => getLegal(q)?.enrollments(q),
+    returns: (q, year) => getLegal(q)?.returns(q, year),
+    determinations: q => getLegal(q)?.determinations(q),
+    lifeEvents: (q, claim) => getLegal(q)?.lifeEvents(q, claim),
+  };
+  const key = (c: HouseholdBankEventContext) => JSON.stringify([c.runId, c.eventId]);
+  function envelope<T>(context: HouseholdBankEventContext, originals: readonly T[]) {
+    const { householdId, personId, eventId, eventAt, asOf, dataCutoff } = context;
+    return { event: { householdId, personId, eventId, eventAt }, checkedAt: asOf, completeThrough: dataCutoff,
+      completeness: "complete" as const, originals };
+  }
+  const counted = (c: HouseholdBankEventContext, kind: MeterKey, response: unknown) =>
+    monthForEvent.get(key(c))!.count(kind, response);
+
+  function install() {
+    registerSsaMedicareOriginalSources({ ssa: routePublishers.map(p => p.a1), irmaa: legal });
+    registerNativeSsaMedicareOriginalProviders({
+      ssa: { publisherId: ssaPublisherId, readOriginals: c => {
+        const record = nativeSsa.get(key(c));
+        if (!record || !before(record, c)) return undefined;
+        const inv = envelope(c, record.originals);
+        const count = counted(c, "ssa", inv);
+        return controls.ssa ? controls.ssa(inv, count) : inv;
+      } },
+      medicare: { publisherId: medicarePublisherId, readOriginals: c => {
+        const record = nativeMedicare.get(key(c));
+        if (!record || !before(record, c)) return undefined;
+        const inv = envelope(c, record.originals);
+        const count = counted(c, "medicare", inv);
+        return controls.medicare ? controls.medicare(inv, count) : inv;
+      } },
+    });
+    registerHouseholdBankOriginalProvider({ publisherId: bankPublisherId, readOriginals: query => {
+      const c = query.context, entry = bankEvents.get(key(c));
+      if (!entry || !before(entry, c) || query.sourceId !== `permission:${key(c)}`) return undefined;
+      const inv: BankInventory = { version: "household-bank-original-inventory/v1", query, publisherId: bankPublisherId,
+        checkedAt: c.asOf, completeThrough: c.dataCutoff, completeness: "complete", originals: entry.originals };
+      const count = counted(c, "bank", inv);
+      return controls.bank ? controls.bank(inv, count) : inv;
+    } });
+    const readExpense = (ref: HouseholdExpenseSourceRef["original"], c: HouseholdBankEventContext) => {
+      const doc = expectedExpenses.get(ref.sourceId);
+      if (!doc || !before(doc.original, c) || canonicalSerialize(ref) !== canonicalSerialize(doc.original.witness.original)) return undefined;
+      const observed = { ...doc, original: { ...doc.original, checkedAt: c.asOf, completeThrough: c.dataCutoff,
+        context: { ...doc.original.context, asOf: c.asOf, dataCutoff: c.dataCutoff } } };
+      const count = counted(c, "expense", observed);
+      return controls.expense ? controls.expense(observed, count) : observed;
+    };
+    registerMedicareBankIrmaaExpensePublisher({ publisherId: irmaaExpensePublisher, readOriginal: (ref, c) => {
+      const doc = readExpense(ref, c);
+      return doc && "pin" in doc ? doc : undefined;
+    } });
+    registerMedicareBankNonIrmaaExpensePublisher({ publisherId: otherExpensePublisher, readOriginal: (ref, c) => {
+      const doc = readExpense(ref, c);
+      return doc && "version" in doc ? doc : undefined;
+    } });
+    registerHouseholdExpenseOriginalProvider({ family: "medicare", publisherId: genericPublisher, requiresPaidExpenseBinding: true,
+      readOriginal: (ref, c) => readExpense(ref, c)?.original });
+  }
+
+  function author(month = "2026-06", settings?: Options, modify?: (request: MedicareCoordinationRequest) => MedicareCoordinationRequest,
+    creditAccount = (n: number) => bank(n + 4)) {
+    const p = publishers({ namespaceCoverages: true });
+    routePublishers.push(p);
+    const f = p.author(month, settings);
+    let document: MedicareRouteOriginalDocument = f.doc.document;
+    if (modify) document = { ...document, request: modify(document.request) };
+    const reference = modify ? f.republish(document) : f.ref;
+    for (const pin of document.irmaaPins) legalBook.set(pin.query.coverageId, p.legal);
+    const r = runId(uuid(700 + routePublishers.length));
+    const meter = Object.fromEntries((["ssa", "medicare", "expense", "bank"] as const)
+      .map(k => [k, { reads: 0, bytes: 0 }])) as Record<MeterKey, { reads: number; bytes: number }>;
+    const counter = { count: (k: MeterKey, response: unknown) => {
+      meter[k].bytes += bytes(response);
+      return ++meter[k].reads;
+    } };
+    const makeContext = (personId: HouseholdBankEventContext["personId"], bankAccountId: HouseholdBankEventContext["bankAccountId"],
+      direction: HouseholdBankEventContext["direction"], eventId: string, eventAt: HouseholdBankEventContext["eventAt"]): HouseholdBankEventContext => ({
+      runId: r, householdId: household, personId, bankAccountId, direction, eventId, eventAt, asOf: cutoff, dataCutoff: cutoff,
+    });
+    const authorBank = (c: HouseholdBankEventContext) => {
+      const id = key(c), sourceId = `permission:${id}`;
+      const common = { revisionId: "v1", knownAt: published, publishedAt: published, status: "active" as const,
+        effectiveFrom: at("2026-01-01"), effectiveUntil: at("2030-01-01") };
+      bankEvents.set(id, { context: c, originals: [
+        { ...common, kind: "account", sourceId: `account:${c.bankAccountId}`, bankAccountId: c.bankAccountId,
+          owner: { kind: "household", id: household }, accountKind: "checking" },
+        { ...common, kind: "household", sourceId: "household", householdId: household },
+        { ...common, kind: "membership", sourceId: `member:${c.personId}`, personId: c.personId, householdId: household },
+        { ...common, kind: "permission", sourceId, personId: c.personId, bankAccountId: c.bankAccountId,
+          direction: c.direction, householdId: household },
+      ] });
+      monthForEvent.set(id, counter);
+      return { publisherId: bankPublisherId, sourceId };
+    };
+    const { request, ssaPins, irmaaPins } = document;
+    const { obligations } = composeMedicareObligations(request);
+    const ssa = f.members.flatMap(member => {
+      const { payment, ssa } = member;
+      if (!payment || !ssa) return [];
+      const personId = domainId("person", payment.recipientPersonId), n = memberIndex(personId);
+      const { claimId: paymentClaimId, quotedAward } = payment;
+      const bankAccountId = creditAccount(n);
+      const c = makeContext(personId, bankAccountId, "credit", `ssa-medicare:${paymentClaimId}`, at(payment.effectiveAt));
+      const evidence = quotedAward.quote!.source;
+      const payableEvidence: PremiumSource = { ...evidence, ...request.premiums.period, jurisdiction: "US",
+        projectionStatus: "verified" };
+      const ssaOriginal: SsaInstallmentOriginal = { recipient: ssa.recipient, award: ssaPins.find(pin => pin.recipientPersonId === personId)!,
+        payableSource: deductionSource(payableEvidence, "ssa_coordinated_payable", paymentClaimId),
+        withholding: { awardId: quotedAward.awardId, workerRecordId: quotedAward.workerRecordPersonId,
+          entitlementId: quotedAward.entitlementId, amount: money("0"), source: deductionSource(payableEvidence, "ssa_withholding", paymentClaimId) },
+        bank: authorBank(c) };
+      const originalPins = irmaaPins.filter(pin => pin.query.personId === personId);
+      const surchargeOriginals = originalPins.map(pin => {
+        const query = { ...pin.query, eventAt: c.eventAt };
+        const candidate = proposeOriginalIrmaa({ events: [query], originals: p.legal, deaths: [] }).candidates[0];
+        if (!candidate) throw new Error("Missing independently authored collection-date IRMAA");
+        return { query, candidateDigest: irmaaOriginalDigest(candidate) };
+      });
+      const deductionTerms = member.authored.deductionTerms;
+      const medicare: MedicareInstallmentOriginal = { premiums: { ...request.premiums, memberIds: [personId],
+        coverages: request.premiums.coverages.filter(row => row.memberIds.includes(personId)),
+        coordination: request.premiums.coordination.filter(row => row.memberId === personId) },
+        inventories: member.authored.inventories, irmaa: member.authored.irmaa, deductionTerms, surchargeOriginals,
+        instructions: deductionTerms.flatMap(term => {
+          if (!term.permittedAmount.isPositive() || term.part !== "part_b" && term.part !== "part_d") return [];
+          const row = obligations.find(o => o.personId === personId && o.part === term.part)!;
+          return [{ part: term.part, premiumSource: deductionSource(row.base.source, "medicare_premium", `premium:${row.claimId}`),
+            authorizationSource: deductionSource(term.source, "ssa_medicare_deduction", `authorization:${row.claimId}`) }];
+        }) };
+      const revisions = <T>(family: string, issuer: string, document: T) => {
+        const active = { id: `${family}:${c.eventId}`, revision: "v2", issuer, knownAt: published,
+          publishedAt: published, status: "active" as const, document };
+        return [{ ...active, revision: "v1", knownAt: earlier, publishedAt: earlier }, active];
+      };
+      nativeSsa.set(key(c), { context: c, originals: revisions("ssa", "SSA", ssaOriginal) });
+      nativeMedicare.set(key(c), { context: c, originals: revisions("medicare", "CMS", medicare) });
+      return [{ paymentClaimId, ssaPublisherId, medicarePublisherId, bankAccountId }];
+    });
+    const bankAddresses = obligations.flatMap((obligation, index) => {
+      const { intendedRoute, part, period, effectiveAt, payerId, personId, recipientId, quoteId, coverageId } = obligation;
+      if (intendedRoute.kind !== "aftertax_bank" || !obligation.memberObligation.isPositive()) return [];
+      const offset = 10_000 + routePublishers.length * 100 + index * 4;
+      const expenseId = domainId("expense", uuid(offset)), payer = domainId("person", payerId);
+      const bankAccountId = domainId("account", intendedRoute.sourceAccountId);
+      const year = Number(effectiveAt.slice(0, 4)), eventAt = at(effectiveAt);
+      const c = makeContext(payer, bankAccountId, "debit", `settlement:obligation:recognition:expense:${expenseId}:${eventAt}`, eventAt);
+      const confirmation: MedicareBankPremiumFacts = { obligation, expenseId, settlementPriority: index,
+        primitiveIds: { indexGrowth: domainId("primitive-instance", uuid(offset + 1)), inflationLink: domainId("primitive-instance", uuid(offset + 2)),
+          recurrence: domainId("primitive-instance", uuid(offset + 3)) },
+        bank: { accountId: bankAccountId, householdId: household, payerId, classification: "BANK", evidence: source("bank_ownership", year) },
+        payable: { liabilityId: payable(part, memberIndex(personId)), householdId: household, payerId, coverageId,
+          personId, part, recipientId, quoteId, period, evidence: source(`payable:${part}`, year) } };
+      const pin = irmaaPins.find(p => irmaaPinKey(p.query) === irmaaPinKey(obligation));
+      const peerPins = irmaaPins.filter(p => p !== pin && p.query.personId === personId);
+      const address = { version: "household-economic-original/v1" as const, family: "medicare" as const,
+        publisherId: pin ? irmaaExpensePublisher : otherExpensePublisher, sourceId: `source:${expenseId}`, revisionId: "v1" };
+      const digest = pin ? medicareBankIrmaaExpenseDigest(address, pin, confirmation, peerPins)
+        : medicareBankNonIrmaaExpenseDigest(address, confirmation);
+      const ref: HouseholdExpenseSourceRef = { version: "household-expense-source/v1",
+        original: { ...address, digest }, bank: authorBank(c), beneficiary: domainId("person", personId) };
+      const original = expenseOriginal(confirmation, ref, c);
+      expectedExpenses.set(address.sourceId, pin ? { original, pin, peerPins, confirmation }
+        : { version: "medicare-bank-non-irmaa-expense-original/v1", original, confirmation });
+      return [{ claimId: obligation.claimId, expenseId, source: ref }];
+    });
+    const input: MedicareRouteNativeMonthInput = { reference, runId: r, scenarioId: monthScenario, ssa, bank: bankAddresses };
+    return { input, document, publishers: p, meter, reset() {
+      p.resetMeter();
+      for (const item of Object.values(meter)) { item.bytes = 0; item.reads = 0; }
+    } };
+  }
+  return { author, install, controls, expectedExpenses, genericPublisher };
+}
+
+// Positive non-B/D expenses can share an instant with an SSA installment only
+// when a different BANK account is used.
+export const bankOnCollectionDay = (request: MedicareCoordinationRequest): MedicareCoordinationRequest => ({
+  ...request, premiums: { ...request.premiums, coverages: request.premiums.coverages.map(c =>
+    c.medicare?.premiumFor === "part_a" ? { ...c, quote: { ...c.quote, schedule: { ...c.quote.schedule,
+      anchor: civilDate(`${c.start.slice(0, 7)}-15`) } } } : c) },
+});
