@@ -245,6 +245,8 @@ describe("GF-06 synthetic guest recipe", () => {
     "supervisor-startup-cancel", "supervisor-leader-success", "supervisor-leader-refusal",
     "supervisor-leader-cancel", "supervisor-cooperative-leftover", "supervisor-published-cancel",
     "supervisor-promoted-cancel", "supervisor-incomplete-success", "supervisor-output-collision",
+    "supervisor-drain-live", "supervisor-drain-exited", "supervisor-drain-empty",
+    "supervisor-drain-cancel", "supervisor-drain-deadline",
   ])("exercises the guest recipe or production supervisor with synthetic inputs (%s)", (scenario) => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/orchestration.py", import.meta.url));
     const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), scenario], {

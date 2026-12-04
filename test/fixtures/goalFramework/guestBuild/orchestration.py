@@ -57,9 +57,22 @@ SUPERVISOR_CASES = {
     "supervisor-promoted-cancel": (124, "cancelled"),
     "supervisor-incomplete-success": (1, "refused"),
     "supervisor-output-collision": (1, "refused"),
+    "supervisor-drain-live": (137, "recipe left live children"),
+    "supervisor-drain-exited": (137, "recipe left residual children"),
+    "supervisor-drain-empty": (0, None),
+    "supervisor-drain-cancel": (124, "cancelled"),
+    "supervisor-drain-deadline": (124, "deadline"),
 }
 PUBLICATION_CASES = {"supervisor-published-cancel", "supervisor-promoted-cancel",
                      "supervisor-incomplete-success", "supervisor-output-collision"}
+DRAIN_RESULTS = {
+    "supervisor-drain-live": "live",
+    "supervisor-drain-exited": "exited",
+    "supervisor-drain-empty": "empty",
+    "supervisor-drain-cancel": "live",
+    "supervisor-drain-deadline": "live",
+}
+DRAIN_STOP_CASES = {"supervisor-drain-cancel", "supervisor-drain-deadline"}
 FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "all", "audit.py final"}
 
 
@@ -105,21 +118,88 @@ def run_supervisor(argv):
     supervisor.RECIPE_ENV = dict(os.environ)
     if mode().startswith("supervisor-"):
         supervisor.RECIPE = fixture_root() / "build.sh"
+    root = fixture_root()
+    case = mode()
     setpgid = os.setpgid
     waitid = os.waitid
+    waitpid = os.waitpid
+    kill, killpg = os.kill, os.killpg
     promote = supervisor.promote
+    children = supervisor.children
+    leader = None
+    leader_reaped = False
+    drain_results = []
+    cancelled = False
 
     def observed_setpgid(pid, group):
+        nonlocal leader
         setpgid(pid, group)
-        (fixture_root() / "recipe-group").write_text(f"{pid} {os.getpgrp()}\n")
-        if mode() == "supervisor-startup-cancel":
+        leader = pid
+        (root / "recipe-group").write_text(f"{pid} {os.getpgrp()}\n")
+        if case == "supervisor-startup-cancel":
             os.kill(os.getpid(), signal.SIGTERM)
 
     def observed_waitid(*args):
+        nonlocal cancelled
+        assert not (leader_reaped and args[:2] == (os.P_PID, leader))
         result = waitid(*args)
-        if result and mode() in {"supervisor-leader-cancel", "supervisor-published-cancel"}:
+        if result and case in {"supervisor-leader-cancel", "supervisor-published-cancel"}:
+            os.kill(os.getpid(), signal.SIGINT)
+        if case == "supervisor-drain-cancel" and not cancelled and (root / "drain-ready").exists():
+            assert result is None and args[:2] == (os.P_PID, leader)
+            cancelled = True
             os.kill(os.getpid(), signal.SIGINT)
         return result
+
+    def recorded_pid(name):
+        return int((root / name).read_text().split()[0])
+
+    def observed_children():
+        listed = children()
+        if drain_results:
+            return listed
+        for name in ("descendant-pid", "exited-pid"):
+            if (root / name).is_file() and (pid := recorded_pid(name)) in listed:
+                (root / f"omitted-{name}").touch()
+                listed.remove(pid)
+        return listed
+
+    def record_wait(result):
+        drain_results.append(result)
+        with (root / "drain-waits").open("a") as output:
+            print(result, file=output)
+
+    def observed_waitpid(pid, flags):
+        nonlocal leader_reaped
+        try:
+            reaped, status = waitpid(pid, flags)
+        except ChildProcessError:
+            if pid == -1:
+                assert leader_reaped
+                record_wait("empty")
+            raise
+        if reaped == leader:
+            assert pid == leader
+            leader_reaped = True
+        if pid == -1:
+            assert leader_reaped and flags == os.WNOHANG
+            if not drain_results and reaped:
+                assert reaped == recorded_pid("exited-pid") and os.waitstatus_to_exitcode(status) == 0
+            record_wait("exited" if reaped else "live")
+        if reaped and (root / "descendant-pid").is_file() and reaped == recorded_pid("descendant-pid"):
+            (root / "descendant-status").write_text(str(os.waitstatus_to_exitcode(status)))
+        return reaped, status
+
+    def observed_kill(pid, sig):
+        assert not (leader_reaped and pid == leader)
+        return kill(pid, sig)
+
+    def observed_killpg(group, sig):
+        assert not (leader_reaped and group == leader)
+        if case in DRAIN_STOP_CASES and sig == signal.SIGTERM:
+            assert group == leader and (root / "drain-ready").exists()
+            (root / "anchored-term").touch()
+        return killpg(group, sig)
 
     def observed_promote(*args):
         result = promote(*args)
@@ -130,7 +210,12 @@ def run_supervisor(argv):
 
     supervisor.os.setpgid = observed_setpgid
     supervisor.os.waitid = observed_waitid
-    if mode() == "supervisor-promoted-cancel":
+    if case in DRAIN_RESULTS:
+        supervisor.children = observed_children
+        supervisor.os.waitpid = observed_waitpid
+        supervisor.os.kill = observed_kill
+        supervisor.os.killpg = observed_killpg
+    if case == "supervisor-promoted-cancel":
         supervisor.promote = observed_promote
     sys.exit(supervisor.main(arguments))
 
@@ -140,7 +225,7 @@ def short_recipe(argv):
     assert config_only == "--config-only" and identity == IDENTITY
     root = fixture_root()
     write_identity(root / "leader-pid")
-    if mode() in PUBLICATION_CASES:
+    if mode() in PUBLICATION_CASES or mode() in DRAIN_RESULTS:
         # Simulate the recipe's publication into the supervisor's private path.
         output = Path(destination)
         output.mkdir()
@@ -161,12 +246,23 @@ def short_recipe(argv):
             external.mkdir()
             (external / "sentinel").write_bytes(b"unrelated\n")
         (root / "private-publication").touch()
-        return
+        if mode() in PUBLICATION_CASES or mode() == "supervisor-drain-empty":
+            return
     subprocess.Popen([sys.executable, "-B", __file__, "resistant-descendant"])
     deadline = time.monotonic() + 1
     while not (root / "descendant-pid").is_file():
         assert time.monotonic() < deadline, "resistant descendant failed to start"
         time.sleep(0.01)
+    if mode() == "supervisor-drain-exited":
+        sibling = os.fork()
+        if sibling == 0:
+            write_identity(root / "exited-pid")
+            os._exit(0)
+        # Leave the real zombie for the supervisor to adopt and reap.
+        os.waitid(os.P_PID, sibling, os.WEXITED | os.WNOWAIT)
+    if mode() in DRAIN_STOP_CASES:
+        (root / "drain-ready").touch()
+        signal.pause()  # Default TERM ends the leader while the detached child survives.
     sys.exit(19 if mode() == "supervisor-leader-refusal" else 0)
 
 
@@ -175,9 +271,11 @@ def resistant_descendant():
 
     def record_term(_sig, _frame):
         (root / "descendant-term").touch()
-        if mode() == "supervisor-cooperative-leftover":
+        if mode() == "supervisor-cooperative-leftover" or mode() in DRAIN_STOP_CASES:
             sys.exit(0)
 
+    if mode() in DRAIN_STOP_CASES:
+        os.setsid()
     signal.signal(signal.SIGTERM, record_term)
     write_identity(root / "descendant-pid")
     time.sleep(30)
@@ -461,7 +559,7 @@ class OrchestrationTests(unittest.TestCase):
                 self.assertEqual(unrelated_after[19], unrelated_before[19])
             finally:
                 # Emergency fixture cleanup follows the first identity check.
-                for pid, start, _ in self.identities(root, "host-pids", "leader-pid", "descendant-pid"):
+                for pid, start, _ in self.identities(root, "host-pids", "leader-pid", "descendant-pid", "exited-pid"):
                     try:
                         pidfd = os.pidfd_open(int(pid))
                         try:
@@ -488,14 +586,14 @@ class OrchestrationTests(unittest.TestCase):
             if path.is_file():
                 yield from (record.split() for record in path.read_text().splitlines())
 
-    def check_reaped(self, root, name, count):
+    def check_reaped(self, root, name, count, *, detached=False):
         records = list(self.identities(root, name))
         self.assertEqual(len(records), count)
         self.assertEqual(len({pid for pid, _, _ in records}), count)
         group, supervisor_group = (root / "recipe-group").read_text().split()
         self.assertNotEqual(group, supervisor_group)
         for pid, start, actual_group in records:
-            self.assertEqual(actual_group, group)
+            self.assertEqual(actual_group, pid if detached else group)
             fields = proc_fields(pid)
             if fields is not None and fields[19] == start:
                 state = "unreaped zombie" if fields[0] == "Z" else f"still live in state {fields[0]}"
@@ -506,7 +604,24 @@ class OrchestrationTests(unittest.TestCase):
             self.assertFalse((root / "leader-pid").exists(), "recipe ran after startup cancellation")
             return
         self.check_reaped(root, "leader-pid", 1)
-        if case in PUBLICATION_CASES:
+        if case in DRAIN_RESULTS:
+            if case != "supervisor-drain-empty":
+                self.check_reaped(root, "descendant-pid", 1, detached=case in DRAIN_STOP_CASES)
+            if case == "supervisor-drain-exited":
+                self.check_reaped(root, "exited-pid", 1)
+                self.assertTrue((root / "omitted-exited-pid").is_file())
+            if case != "supervisor-drain-empty":
+                self.assertTrue((root / "omitted-descendant-pid").is_file())
+                self.assertTrue((root / "descendant-term").is_file(), "descendant did not observe TERM")
+                expected = 0 if case in DRAIN_STOP_CASES else -signal.SIGKILL
+                self.assertEqual(int((root / "descendant-status").read_text()), expected)
+            if case in DRAIN_STOP_CASES:
+                self.assertTrue((root / "anchored-term").is_file())
+            waits = (root / "drain-waits").read_text().splitlines()
+            self.assertEqual(waits[0], DRAIN_RESULTS[case])
+            self.assertEqual(waits[-1], "empty")
+            self.assertTrue((root / "private-publication").is_file())
+        elif case in PUBLICATION_CASES:
             self.assertTrue((root / "private-publication").is_file())
             if case == "supervisor-promoted-cancel":
                 self.assertTrue((root / "promotion-observed").is_file())
@@ -518,9 +633,15 @@ class OrchestrationTests(unittest.TestCase):
         run, files, calls, stage = self.run_recipe(case)
         status, diagnostic = SUPERVISOR_CASES[case]
         self.assertEqual(run.returncode, status, run.stderr)
-        self.assertIn(diagnostic, run.stderr)
+        if diagnostic:
+            self.assertIn(diagnostic, run.stderr)
+        self.assertNotIn("cleanup unverified", run.stderr)
         self.assertEqual("forced KILL" in run.stderr, status == 137)
-        self.assertEqual(files, {"sentinel": b"unrelated\n"} if case == "supervisor-output-collision" else {})
+        if status == 0:
+            self.assertEqual(len(files), 9)
+            self.assertEqual(json.loads(files["config-witness.json"])["status"], "config-only-witness-complete")
+        else:
+            self.assertEqual(files, {"sentinel": b"unrelated\n"} if case == "supervisor-output-collision" else {})
         self.assertFalse(calls or stage)
 
     def check_config_only_product(self, case):

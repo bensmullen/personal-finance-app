@@ -119,45 +119,107 @@ def send(target, sig, *, group=False):
         return True
     except ProcessLookupError:
         return False
+    except OSError as error:
+        print(f"GF-06 supervisor signal failed: {error}", file=sys.stderr, flush=True)
+        return False
 
 
-def observe(leader):
-    # Keep the unreaped leader as the PGID anchor, including after it exits.
-    exit_info = os.waitid(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-    live = []
-    for pid in children():
-        if pid != leader and os.waitpid(pid, os.WNOHANG)[0] == 0:
-            live.append(pid)
-    # With an exited leader, all surviving branches have a direct adopted
-    # root. Recheck after reaping zombies in case more roots arrived.
-    remaining = set(children()) - {leader}
-    return exit_info, live, bool(remaining)
+def observe_adopted(leader, adopted):
+    # /proc is discovery only. Keep checking known children even if it fails
+    # or omits a PID, and use waitpid to establish ownership before signalling.
+    candidates = set(adopted)
+    error = None
+    try:
+        candidates.update(children())
+    except (OSError, ValueError) as problem:
+        error = problem
+    candidates.discard(leader)
+    for pid in candidates:
+        try:
+            reaped, _ = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            adopted.pop(pid, None)
+        except OSError as problem:
+            error = error or problem
+        else:
+            if reaped:
+                adopted.pop(pid, None)
+            else:
+                adopted.setdefault(pid, False)
+    if error is not None:
+        raise error
 
 
-def signal_tree(leader, owns_group, sig, adopted):
-    sent = send(leader, sig, group=owns_group)
-    for pid in adopted:
-        # These are still unreaped direct children. A tool that detached
-        # from the recipe group is reached by PID once it is adopted.
-        if not owns_group or os.getpgid(pid) != leader:
-            sent = send(pid, sig) or sent
-    return sent
+def in_group(pid, group):
+    try:
+        return os.getpgid(pid) == group
+    except OSError:
+        # The caller can fall back to the still-owned child PID.
+        return False
 
 
 def supervision(leader, owns_group, failed, deadline, interrupted):
     stop_at = None
     force = False
     termination_sent = False
+    group_termed = False
     reason = "startup refusal" if failed else None
-    while True:
-        try:
-            exited, adopted, remaining = observe(leader)
-        except (OSError, ValueError) as error:
+    leader_reaped = False
+    status = None
+    exited = None
+    adopted = {}  # Owned, unreaped direct child PID -> TERM delivered.
+
+    def observation_failed(error):
+        nonlocal failed, reason
+        if not failed:
             print(f"GF-06 supervisor observation failed: {error}", file=sys.stderr, flush=True)
-            failed = True
-            reason = reason or "observation refusal"
-            stop_at = time.monotonic() if stop_at is None else stop_at
-            exited, adopted, remaining = None, [], True
+        failed = True
+        reason = reason or "observation refusal"
+
+    while True:
+        empty = False
+        residual = None
+        if not leader_reaped:
+            # Keep the unreaped leader as the PGID anchor, including after exit.
+            try:
+                if exited is None:
+                    exited = os.waitid(os.P_PID, leader, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            except ChildProcessError as error:
+                leader_reaped = True
+                observation_failed(error)
+            except OSError as error:
+                observation_failed(error)
+        if not leader_reaped:
+            try:
+                observe_adopted(leader, adopted)
+            except (OSError, ValueError) as error:
+                observation_failed(error)
+            if exited is not None and not adopted:
+                try:
+                    _, status = os.waitpid(leader, 0)
+                except ChildProcessError as error:
+                    # The anchor is unavailable. Refuse, but drain any remaining children.
+                    leader_reaped = True
+                    observation_failed(error)
+                except OSError as error:
+                    observation_failed(error)
+                else:
+                    leader_reaped = True
+        if leader_reaped:
+            try:
+                reaped, _ = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                empty = True
+            except OSError as error:
+                observation_failed(error)
+            else:
+                adopted.pop(reaped, None)
+                residual = "recipe left residual children" if reaped else "recipe left live children"
+            if not empty:
+                try:
+                    observe_adopted(None, adopted)
+                except (OSError, ValueError) as error:
+                    observation_failed(error)
         now = time.monotonic()
         if stop_at is None:
             cancel = interrupted()
@@ -166,30 +228,38 @@ def supervision(leader, owns_group, failed, deadline, interrupted):
                 stop_at = min(cancel, deadline) if cancel is not None else deadline
             elif failed:
                 stop_at = now
-        if exited is not None and not remaining:
-            _, status = os.waitpid(leader, 0)
-            try:
-                os.waitpid(-1, os.WNOHANG)
-            except ChildProcessError:
-                break
-            print("GF-06 supervisor could not establish empty child set", file=sys.stderr, flush=True)
-            return 137 if force else 1
-        if stop_at is None and exited is not None and adopted:
-            reason, stop_at = "recipe left live children", now
+            elif residual or (exited is not None and adopted):
+                reason, stop_at = residual or "recipe left live children", now
+        if empty:
+            break
         if stop_at is not None:
-            if not termination_sent:
-                print(f"GF-06 supervisor: {reason}; sending TERM", file=sys.stderr, flush=True)
-                signal_tree(leader, owns_group, signal.SIGTERM, adopted)
-                termination_sent = True
-            # Reserve part of the same grace period for KILL delivery and reaping.
-            if now >= stop_at + GRACE_SECONDS / 2 and (exited is None or adopted):
-                if signal_tree(leader, owns_group, signal.SIGKILL, adopted) and not force:
-                    print("GF-06 supervisor: forced KILL", file=sys.stderr, flush=True)
-                    force = True
-            if now >= stop_at + GRACE_SECONDS:
+            remaining_grace = stop_at + GRACE_SECONDS - now
+            if remaining_grace <= 0:
                 print("GF-06 supervisor: cleanup unverified", file=sys.stderr, flush=True)
                 return 137 if force else 1
-        time.sleep(POLL_SECONDS)
+            if not termination_sent:
+                print(f"GF-06 supervisor: {reason}; sending TERM", file=sys.stderr, flush=True)
+                if not leader_reaped:
+                    group_termed = send(leader, signal.SIGTERM, group=owns_group) and owns_group
+                termination_sent = True
+            for pid, term_sent in adopted.items():
+                if not term_sent and (leader_reaped or not group_termed or not in_group(pid, leader)):
+                    adopted[pid] = send(pid, signal.SIGTERM)
+            # Reserve part of the same grace period for KILL delivery and reaping.
+            if now >= stop_at + GRACE_SECONDS / 2:
+                killed = False
+                if not leader_reaped and (exited is None or adopted):
+                    killed = send(leader, signal.SIGKILL, group=owns_group)
+                group_killed = killed and owns_group
+                for pid in adopted:
+                    if not group_killed or not in_group(pid, leader):
+                        killed = send(pid, signal.SIGKILL) or killed
+                if killed and not force:
+                    print("GF-06 supervisor: forced KILL", file=sys.stderr, flush=True)
+                    force = True
+            time.sleep(min(POLL_SECONDS, max(0, stop_at + GRACE_SECONDS - time.monotonic())))
+        else:
+            time.sleep(POLL_SECONDS)
 
     if force:
         return 137

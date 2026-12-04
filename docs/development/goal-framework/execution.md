@@ -677,15 +677,19 @@ installation outputs and stops after validating the post-fixup
 configuration and its host-generated applet table. Each host command has
 a 60-second cap and runs in the recipe's private process group. Public-key
 verification uses GnuPG with agent autostart disabled. The Linux configuration
-supervisor runs outside the recipe group and adopts orphaned descendants. It
-holds the recipe leader unreaped to reserve the group ID through cleanup,
-including when the recipe or a pipeline exits early.
+supervisor runs outside the recipe group and adopts orphaned descendants. The
+unreaped recipe leader anchors group signals, including after an early exit.
+Once the leader is reaped, the supervisor signals only verified, unreaped
+direct children and rechecks for descendants as they are adopted. The proc
+children list helps discover them. Only `waitpid` returning `ECHILD` confirms
+that all children are gone.
 
 The recipe has a fixed 450-second monotonic deadline. The supervisor responds
 to that deadline or to TERM, INT or HUP delivered to it by beginning group
 termination. Its five-second grace includes TERM, KILL escalation halfway
-through the grace if processes remain, and reaping. A verified timeout or
-cancellation returns 124 without escalation, and forced escalation returns
+through the grace if processes remain, and the final child drain. A drain that
+continues after the leader is reaped uses the same grace deadline. A verified
+timeout or cancellation returns 124 without escalation, and forced escalation returns
 137. A successful recipe that leaves live children is refused even if TERM
 cleans them up. Unverified cleanup also fails. The supervisor releases the
 complete witness from private staging only after clean recipe completion and
