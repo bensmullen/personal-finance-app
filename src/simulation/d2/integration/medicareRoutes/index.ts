@@ -12,6 +12,12 @@ import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalHistory, type SsaO
   type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaPinKey, readMedicareBankIrmaa, requireIrmaaCandidate, validateIrmaaPin,
   type MedicareBankIrmaaPin } from "../medicareBank/originalSources.js";
+import { bindMedicareRouteEvents, medicareRouteObligationEvidenceDigest,
+  type MedicareRouteEventPlanInput, type QualifiedMedicareRouteEventPlan } from "./eventBinding.js";
+
+export { medicareRouteObligationEvidenceDigest } from "./eventBinding.js";
+export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEventPlanInput,
+  QualifiedMedicareRouteEventPlan, SsaRouteEventCandidate } from "./eventBinding.js";
 
 export const medicareRouteOriginalVersion = "medicare-route-original/v1";
 type Version = typeof medicareRouteOriginalVersion;
@@ -146,11 +152,6 @@ export function medicareRouteOriginalDigest(publication: MedicareRouteOriginalPu
 export function medicareRouteHistoryDigest(publisherId: string, historicalQuery: MedicareRouteQuery,
   originals: readonly MedicareRouteOriginalPublication[]): string {
   return irmaaOriginalDigest({ domain: "medicare-route-history/v1", publisherId, historicalQuery, originals });
-}
-
-/** Commits the full recomposed obligation, including its base, route and legal candidate. */
-export function medicareRouteObligationEvidenceDigest(obligation: MedicareObligation): string {
-  return irmaaOriginalDigest({ domain: "medicare-route-obligation/v1", obligation });
 }
 
 /** Commits the independently regenerated A1 quote used by the route composer. */
@@ -507,7 +508,7 @@ function requireRouteEvidence(request: MedicareCoordinationRequest, query: Medic
 }
 
 function compilePartition(reference: MedicareRouteOriginalReference, publication: MedicareRouteOriginalPublication,
-  observation: Observation, providers: readonly SsaOriginalProvider[], checks: (() => void)[]): MedicareRoutePartition {
+  observation: Observation, providers: readonly SsaOriginalProvider[], checks: (() => void)[]) {
   const { query } = reference;
   const { request, ssaPins } = publication.document;
   requireRouteEvidence(request, query);
@@ -579,8 +580,10 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
       quotedAwardDigest: medicareRouteQuotedAwardDigest(quotedAward), originalRef: reference.digest };
   }).sort((a, b) => compare(a.collectionAt, b.collectionAt) || compare(a.recipientPersonId, b.recipientPersonId) ||
     compare(a.paymentClaimId, b.paymentClaimId));
-  return immutableConfiguration({ original: reference, evidenceTier: "conditional", committed: false, postable: false,
-    netCashCoverage: "incomplete", taxEffectsCoverage: "incomplete", householdTotal, obligations: rows, ssaInstallments, excluded });
+  const inventory: MedicareRoutePartition = immutableConfiguration({ original: reference, evidenceTier: "conditional",
+    committed: false, postable: false, netCashCoverage: "incomplete", taxEffectsCoverage: "incomplete", householdTotal,
+    obligations: rows, ssaInstallments, excluded });
+  return { inventory, obligations, payments, document: publication.document };
 }
 
 function qualified<T>(action: () => T): T {
@@ -593,41 +596,59 @@ function qualified<T>(action: () => T): T {
   }
 }
 
+function readQualifiedRoute(reference: MedicareRouteOriginalReference, observation?: Observation) {
+  fields(reference, "version publisherId sourceId revisionId digest historyDigest query");
+  validateQuery(reference.query);
+  const original = immutableConfiguration(reference);
+  const { query } = original;
+  const current = immutableConfiguration(observation ?? { asOf: query.asOf, dataCutoff: query.dataCutoff });
+  need(instant(current.dataCutoff) <= instant(current.asOf) && current.asOf >= query.asOf &&
+    current.dataCutoff >= query.dataCutoff, "Observation precedes the historical query or has an invalid cutoff");
+  const providers = publishers.get(original.publisherId);
+  need(original.version === medicareRouteOriginalVersion && [original.publisherId, original.sourceId, original.revisionId].every(identity) &&
+    typeof original.digest === "string" && digestPattern.test(original.digest) &&
+    typeof original.historyDigest === "string" && digestPattern.test(original.historyDigest) && providers !== undefined,
+  "Malformed route reference or original publisher unavailable");
+  const routeChecks: (() => void)[] = [];
+  const legalChecks: (() => void)[] = [];
+  const historical = observeRoute(providers.route, query, query, routeChecks);
+  need(historical.historyDigest === original.historyDigest, "Pinned route history digest mismatch");
+  need(historical.selected.sourceId === original.sourceId &&
+    historical.selected.revisionId === original.revisionId &&
+    medicareRouteOriginalDigest(historical.selected) === original.digest,
+  "Original route reference differs from the selected publication");
+  if (current.asOf !== query.asOf || current.dataCutoff !== query.dataCutoff) {
+    const observed = observeRoute(providers.route, immutableConfiguration({ householdId: query.householdId,
+      period: query.period, asOf: current.asOf, dataCutoff: current.dataCutoff }), query, routeChecks);
+    need(observed.historyDigest === historical.historyDigest, "Original route inventory changed at current observation");
+  }
+  const source = compilePartition(original, historical.selected, current, providers.ssa, legalChecks);
+  const verify = () => qualified(() => {
+    for (const check of legalChecks) check();
+    for (const check of routeChecks) check();
+  });
+  return { ...source, verify };
+}
+
 /** Independently reconstruct the historical partition and reobserve the source inventories. */
 export function qualifyMedicareRouteOriginal(reference: MedicareRouteOriginalReference,
   observation?: Observation): QualifiedMedicareRouteOriginal {
   return qualified(() => {
-    fields(reference, "version publisherId sourceId revisionId digest historyDigest query");
-    validateQuery(reference.query);
-    const original = immutableConfiguration(reference);
-    const { query } = original;
-    const current = immutableConfiguration(observation ?? { asOf: query.asOf, dataCutoff: query.dataCutoff });
-    need(instant(current.dataCutoff) <= instant(current.asOf) && current.asOf >= query.asOf &&
-      current.dataCutoff >= query.dataCutoff, "Observation precedes the historical query or has an invalid cutoff");
-    const providers = publishers.get(original.publisherId);
-    need(original.version === medicareRouteOriginalVersion && [original.publisherId, original.sourceId, original.revisionId].every(identity) &&
-      typeof original.digest === "string" && digestPattern.test(original.digest) &&
-      typeof original.historyDigest === "string" && digestPattern.test(original.historyDigest) && providers !== undefined,
-    "Malformed route reference or original publisher unavailable");
-    const routeChecks: (() => void)[] = [];
-    const legalChecks: (() => void)[] = [];
-    const historical = observeRoute(providers.route, query, query, routeChecks);
-    need(historical.historyDigest === original.historyDigest, "Pinned route history digest mismatch");
-    need(historical.selected.sourceId === original.sourceId &&
-      historical.selected.revisionId === original.revisionId &&
-      medicareRouteOriginalDigest(historical.selected) === original.digest,
-    "Original route reference differs from the selected publication");
-    if (current.asOf !== query.asOf || current.dataCutoff !== query.dataCutoff) {
-      const observed = observeRoute(providers.route, immutableConfiguration({ householdId: query.householdId,
-        period: query.period, asOf: current.asOf, dataCutoff: current.dataCutoff }), query, routeChecks);
-      need(observed.historyDigest === historical.historyDigest, "Original route inventory changed at current observation");
-    }
-    const inventory = compilePartition(original, historical.selected, current, providers.ssa, legalChecks);
-    const verify = () => qualified(() => {
-      for (const check of legalChecks) check();
-      for (const check of routeChecks) check();
-    });
+    const { inventory, verify } = readQualifiedRoute(reference, observation);
     verify();
     return Object.freeze({ inventory, verify });
+  });
+}
+
+/** Bind proposed event selections to one independently reconstructed household month. */
+export function qualifyMedicareRouteEventPlan(input: MedicareRouteEventPlanInput,
+  observation?: Observation): QualifiedMedicareRouteEventPlan {
+  return qualified(() => {
+    fields(input, "reference runId request ssa bank");
+    if (observation !== undefined) fields(observation, "asOf dataCutoff");
+    const source = readQualifiedRoute(input.reference, observation);
+    const plan = bindMedicareRouteEvents(input, source);
+    source.verify();
+    return Object.freeze({ plan, verify: source.verify });
   });
 }
