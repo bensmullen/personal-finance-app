@@ -79,17 +79,62 @@ cumulative history across months.
 | B/D original pins for every elected Part, including zero surcharge and zero total | Missing legal evidence interpreted as zero |
 | No-election and no-deduction inventories, including independently sourced awards with no deduction terms | Inference about other SSA benefits outside the publication |
 
+## Conditional event selection
+
+`qualifyMedicareRouteEventPlan(input, observation?)` reconstructs the same
+independent household-month source once. The input supplies the historical
+reference, run ID, full C2 request, SSA candidates with their full A1 award and
+pin, and BANK candidates with their full confirmation. The request must match
+the original, including raw deduction terms. Candidate contexts use the
+historical as-of and cutoff, the selected event's exact UTC midnight, and its
+actual event identity. A later observation re-reads the sources at the
+forecast's later coordinates while preserving those historical event contexts.
+The returned `verify()` repeats the retained publisher checks at the bound
+observation. Fresh admission requires a new qualification call.
+
+Every admitted A1 installment needs one SSA candidate, including months with
+no elections or positive deductions. An SSA candidate selects the complete
+positive deduction set for that installment and names the proposed credit
+account. Every positive BANK Part needs one debit candidate with its own
+expense and three primitive identities, exact BANK and payable scope, and
+compact household expense source address. The dedicated B/D address must
+commit the selected legal pin and every other elected B/D pin for the same
+beneficiary, including a zero Part or a Part selected for SSA. The helper
+checks address consistency. The expense and BANK publishers authenticate the
+actual occurrence, payer, payable, and funding account during writer
+qualification.
+
+The immutable `medicare-route-event-plan/v1` carries one historical reference,
+the run ID, household obligation total, SSA and BANK selections, zero rows,
+exclusions, and a digest over these facts. SSA rows carry payment and award
+identity, event date and account, gross, conditional deduction and net, and
+compact Part evidence references. BANK rows carry the canonical Part claim,
+actual VS2 claim and event identities, expense and primitive IDs, beneficiary,
+payer, account, payable, priority, amount, expense address, and evidence
+digests. Zero rows carry their canonical claim, route, date, beneficiary and
+source evidence. Exclusions retain their sourced reason. Event ordering is
+deterministic and conveys no execution priority.
+
+The helper refuses partial or duplicate selections, route and identity
+substitutions, physical events for zeros or exclusions, ambiguous BANK
+priorities on an account and date, and same-account SSA credits and BANK
+debits at the same instant, including a fully deducted SSA installment.
+Distinct dates and noncontending accounts are supported. A consistent
+replacement expense ID and address can describe a new candidate. A matching
+digest or serialized plan supplies no independent expense admission.
+
 ## Subsequent writer integration
 
-The partition supplies conditional source evidence only. It grants no
-physical collection, funding, tax, posting, or archival authority.
-Physical integration must reconcile the applicable legal event dates
-individually. Historical candidate digests from different events can differ.
+The plan is conditional, with `committed: false`, `postable: false` and
+incomplete cash and tax coverage. Both existing writers keep their exclusive
+route locks, receipts and replay behavior. The BANK writer retains the
+paid-v2 floor. The helper produces no settlement, journal, funding, persisted
+zero or unfunded coverage, or posting permission.
 
-The next #148 grant must bind the same household-month reference to both SSA
-and BANK writers and their precommit guards. Each writer must enforce its exact
-selected subset and authenticate direct and archived duplicate keys. Preserve
-the legacy whole-month locks and requalify zero and unfunded due history at
-every applicable ADR-023 release. The reviewer owns that design and any
-necessary specification or ADR clarification. #149 retains shared posting
+The next physical grant must reconcile the shared receipt and state version,
+bind both actual source-owned writers at precommit, and check direct and
+archived duplicates and outward releases under ADR-023. Each writer still
+qualifies its own event-specific instructions and independently reconciles raw
+legal facts and source identities for the actual date. Legal candidate digests
+can differ across SSA and premium event dates. #149 retains shared posting
 authority and final D2 acceptance.
