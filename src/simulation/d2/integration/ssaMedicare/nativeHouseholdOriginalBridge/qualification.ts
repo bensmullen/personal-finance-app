@@ -8,7 +8,7 @@ import { civilDate, instant } from "../../../../../time/index.js";
 import { Money, USD } from "../../../../../values/index.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../../run.js";
-import { composeMedicareObligations } from "../../../health/medicare/coordination/index.js";
+import { composeMedicareObligations, type MedicareObligation, type MedicareCoordinationRequest } from "../../../health/medicare/coordination/index.js";
 import { coordinateSocialSecurity } from "../../../retirement/benefits/coordination/index.js";
 import type { SsaMedicarePaymentFacts } from "../index.js";
 import { reviewSsaMedicareOriginals } from "../originalSources.js";
@@ -39,40 +39,31 @@ export const knownBy = (value: unknown, cutoff: string): boolean => {
       ? (v.length === 10 ? at(v) : v) <= cutoff : knownBy(v, cutoff));
 };
 
-/** Recalculate both source owners and bind the complete exact deduction set. */
-function qualifyPayment(q: SsaMedicarePaymentFacts, householdId: string, personId: string,
-  reviewComposition: (value: ReturnType<typeof composeMedicareObligations>) => void,
-  originalInput?: NativeSsaMedicareOriginalInput): SsaMedicarePaymentInput {
-  const p = q.payable, award = q.award;
-  const result = coordinateSocialSecurity(q.a1);
+type PayableFacts = Pick<SsaMedicarePaymentFacts, "a1" | "award" | "payable">;
+export function requireCoordinatedPayable({ a1, award, payable: p }: PayableFacts, householdId: string, personId: string): void {
+  const result = coordinateSocialSecurity(a1);
   const matches = result.proposals.filter(a => a.claimId === award.claimId);
   if (result.diagnostics.length || result.proposals.length !== 1 || matches.length !== 1 || !same(matches[0], award)
-    || q.a1.householdId !== householdId || award.recipientPersonId !== personId
+    || a1.householdId !== householdId || award.recipientPersonId !== personId
     || p.householdId !== householdId || p.recipientId !== personId || p.paymentId !== award.claimId
     || p.rightClaimId !== award.claimId || p.workerRecordId !== award.quotedAward.workerRecordPersonId
     || p.awardId !== award.quotedAward.awardId || p.entitlementId !== award.quotedAward.entitlementId
     || p.benefitKind !== award.quotedAward.benefitKind || !p.grossPayable.equals(award.grossAmount)
     || p.paymentAt !== at(award.effectiveAt) || !lineage(p.source, award.quotedAward.quote!.source))
     fail("SSA_SOURCE_NOT_ADMITTED", "Exact actual coordinated A1 recipient/worker/award/entitlement/installment and source required");
-  const c = composeMedicareObligations(q.c2);
-  reviewComposition(c);
-  if (q.c2.premiums.householdId !== householdId || q.c2.premiums.memberIds.length !== 1
-    || q.c2.premiums.memberIds[0] !== personId || c.medicareTotalCoverage !== "complete"
-    || q.c2.awards.length !== 1 || !same(q.c2.awards[0], award.quotedAward))
-    fail("MEDICARE_SOURCE_NOT_ADMITTED", "Actual complete same-recipient C2 source result and A1 quoted award required");
-  const positive = c.obligations.filter(o => o.memberObligation.isPositive());
-  if ((!positive.length && originalInput === undefined) || positive.length !== q.deductions.length || positive.some(o => !["part_b", "part_d"].includes(o.part))
-    || q.deductions.some(d => !["part_b", "part_d"].includes(d.terms.premium.part))
-    || c.obligations.some(o => o.personId !== personId || o.period.start.slice(0, 7) !== award.effectiveAt.slice(0, 7))
-    || positive.some(o => o.intendedRoute.kind !== "ssa_benefit_deduction_pending" || o.intendedRoute.benefitId !== p.awardId))
-    fail("SSA_MEDICARE_UNSUPPORTED_COVERAGE", "Only complete monthly B/D SSA deductions and explicit sourced-zero other Parts supported");
+}
+
+export function prepareNativeDeductionBatch(p: SsaMedicarePaymentFacts["payable"],
+  deductions: SsaMedicarePaymentFacts["deductions"], positive: readonly MedicareObligation[],
+  legalTerms: MedicareCoordinationRequest["deductionTerms"], allowEmpty: boolean) {
+  const { householdId, recipientId: personId } = p;
   const rightFact = createIndexedRecognitionFact({ id: recognitionId(p.rightRecognitionId), category: "ssa_gross_income",
     amount: p.grossPayable, recognizedAt: p.paymentAt });
-  const right = createRight({ id: claimId(award.claimId), category: "ssa_benefit_payable", originatingRecognitionId: rightFact.id,
+  const right = createRight({ id: claimId(p.paymentId), category: "ssa_benefit_payable", originatingRecognitionId: rightFact.id,
     economicOwnerId: domainId("person", personId), originalAmount: rightFact.amount, recognizedAt: p.paymentAt, dueAt: p.paymentAt });
-  const requests = [...q.deductions].sort((a, b) => a.terms.premium.part.localeCompare(b.terms.premium.part)).map(({ draft, terms }) => {
+  const requests = [...deductions].sort((a, b) => a.terms.premium.part.localeCompare(b.terms.premium.part)).map(({ draft, terms }) => {
     const e = terms.premium, rows = positive.filter(o => o.part === e.part), row = rows[0];
-    const legal = q.c2.deductionTerms.filter(t => t.part === e.part && t.personId === personId
+    const legal = legalTerms.filter(t => t.part === e.part && t.personId === personId
       && t.start <= e.periodStart && t.endExclusive >= e.periodEndExclusive);
     if (rows.length !== 1 || !row || legal.length !== 1 || !lineage(terms.source, legal[0]!.source)
       || !lineage(e.source, row.base.source) || e.householdId !== householdId || e.beneficiaryId !== personId
@@ -86,8 +77,31 @@ function qualifyPayment(q: SsaMedicarePaymentFacts, householdId: string, personI
       economicOwnerId: domainId("person", personId), originalAmount: fact.amount, recognizedAt: p.paymentAt, dueAt: p.paymentAt });
     return { draft, terms, claim };
   });
-  if (!requests.length && originalInput !== undefined) prepareSourcedSsaWithoutMedicare(p, right);
-  else prepareSsaMedicareDeductionProposals(p, right, requests);
+  const conditional = !requests.length && allowEmpty ? prepareSourcedSsaWithoutMedicare(p, right)
+    : prepareSsaMedicareDeductionProposals(p, right, requests);
+  return { right, requests, conditional };
+}
+
+/** Recalculate both source owners and bind the complete exact deduction set. */
+function qualifyPayment(q: SsaMedicarePaymentFacts, householdId: string, personId: string,
+  reviewComposition: (value: ReturnType<typeof composeMedicareObligations>) => void,
+  originalInput?: NativeSsaMedicareOriginalInput): SsaMedicarePaymentInput {
+  const p = q.payable, award = q.award;
+  requireCoordinatedPayable(q, householdId, personId);
+  const c = composeMedicareObligations(q.c2);
+  reviewComposition(c);
+  if (q.c2.premiums.householdId !== householdId || q.c2.premiums.memberIds.length !== 1
+    || q.c2.premiums.memberIds[0] !== personId || c.medicareTotalCoverage !== "complete"
+    || q.c2.awards.length !== 1 || !same(q.c2.awards[0], award.quotedAward))
+    fail("MEDICARE_SOURCE_NOT_ADMITTED", "Actual complete same-recipient C2 source result and A1 quoted award required");
+  const positive = c.obligations.filter(o => o.memberObligation.isPositive());
+  if ((!positive.length && originalInput === undefined) || positive.length !== q.deductions.length || positive.some(o => !["part_b", "part_d"].includes(o.part))
+    || q.deductions.some(d => !["part_b", "part_d"].includes(d.terms.premium.part))
+    || c.obligations.some(o => o.personId !== personId || o.period.start.slice(0, 7) !== award.effectiveAt.slice(0, 7))
+    || positive.some(o => o.intendedRoute.kind !== "ssa_benefit_deduction_pending" || o.intendedRoute.benefitId !== p.awardId))
+    fail("SSA_MEDICARE_UNSUPPORTED_COVERAGE", "Only complete monthly B/D SSA deductions and explicit sourced-zero other Parts supported");
+  const { right, requests } = prepareNativeDeductionBatch(p, q.deductions, positive, q.c2.deductionTerms,
+    originalInput !== undefined);
   const bank = q.bank, s = bank.evidence;
   if (bank.classification !== "BANK" || bank.householdId !== householdId || bank.personId !== personId || !exact(q.bankCashBefore))
     fail("SSA_BANK_NOT_ADMITTED", "Explicit source-known existing recipient-owned USD BANK and exact cash required");

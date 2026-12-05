@@ -5,15 +5,17 @@ import type { SsaDeductionSource, SsaPayableEvidence } from "../../../../../sema
 import { registerHouseholdEconomicOriginalAuthority, ssaMedicarePaymentJournal,
   type HouseholdBankEventContext, type HouseholdEconomicWitness } from "../../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../../time/index.js";
-import { money, type Money } from "../../../../../values/index.js";
+import { Currency, DecimalAmount, money, Money, Ratio, RoundingPolicy } from "../../../../../values/index.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
-import { composeMedicareObligations, type MedicareCoordinationRequest } from "../../../health/medicare/coordination/index.js";
+import { canonicalSerialize } from "../../../../run.js";
+import { composeMedicareObligations, type MedicareCoordinationRequest, type MedicareObligation } from "../../../health/medicare/coordination/index.js";
 import { irmaaOriginalDigest } from "../../../health/medicare/originalBinding/index.js";
-import { coordinateSocialSecurity } from "../../../retirement/benefits/coordination/index.js";
+import { coordinateSocialSecurity, type CoordinatedPayableAward } from "../../../retirement/benefits/coordination/index.js";
 import { qualifyHouseholdBankRoute } from "../../householdBank/index.js";
 import type { SsaMedicarePaymentFacts } from "../index.js";
-import type { SsaMedicareOriginalSources } from "../originalSources.js";
-import { fail, qualifyRawPayment, same } from "./qualification.js";
+import { observeMixedSsaLegalOriginals, type SsaMedicareOriginalSources } from "../originalSources.js";
+import { irmaaPinKey, requireIrmaaCandidate, type MedicareBankIrmaaObservation } from "../../medicareBank/originalSources.js";
+import { at, fail, knownBy, prepareNativeDeductionBatch, qualifyRawPayment, requireCoordinatedPayable, same } from "./qualification.js";
 
 export interface NativeSsaMedicareOriginalInput {
   readonly mode: "ssa-medicare-originals/v2";
@@ -102,7 +104,8 @@ export function registerNativeSsaMedicareOriginalProviders(providers: {
 
 const zero = money("0");
 
-function readCurrent<T>(reader: Reader<T> | undefined, context: HouseholdBankEventContext) {
+function readCurrent<T>(reader: Reader<T> | undefined, context: HouseholdBankEventContext,
+  digestOf = irmaaOriginalDigest) {
   requireOriginal(reader !== undefined);
   const read = () => reader(context);
   const inventory = immutableConfiguration(read());
@@ -123,11 +126,46 @@ function readCurrent<T>(reader: Reader<T> | undefined, context: HouseholdBankEve
   const selected = visible[0];
   requireOriginal(selected !== undefined && selected.status === "active" &&
     selected.knownAt <= eventAt && selected.publishedAt !== visible[1]?.publishedAt);
-  const digest = irmaaOriginalDigest(inventory);
-  return { selected, unchanged: () => requireOriginal(irmaaOriginalDigest(read()) === digest) };
+  const digest = digestOf(inventory);
+  return { selected, visible, unchanged: () => requireOriginal(digestOf(read()) === digest) };
 }
 
 type Observation = Pick<HouseholdBankEventContext, "asOf" | "dataCutoff">;
+
+function originalPayable(s: SsaInstallmentOriginal, award: CoordinatedPayableAward, c: HouseholdBankEventContext): SsaPayableEvidence {
+  const quoted = award.quotedAward;
+  requireOriginal(s.withholding.awardId === quoted.awardId && s.withholding.workerRecordId === quoted.workerRecordPersonId &&
+    s.withholding.entitlementId === quoted.entitlementId && quoted.benefitKind !== "pension");
+  const identity = { householdId: c.householdId, recipientId: c.personId, workerRecordId: quoted.workerRecordPersonId,
+    awardId: quoted.awardId, entitlementId: quoted.entitlementId, paymentId: award.claimId, rightClaimId: claimId(award.claimId),
+    rightRecognitionId: `ssa-recognition:${award.claimId}`, paymentAt: c.eventAt };
+  return { ...identity, kind: "coordinated_ssa_payable", benefitKind: quoted.benefitKind,
+    eligibility: "eligible", grossPayable: award.grossAmount, source: s.payableSource,
+    taxWithholding: { status: "verified_zero", payable: identity, amount: s.withholding.amount, source: s.withholding.source } };
+}
+
+function originalDeductions(m: MedicareInstallmentOriginal, rows: readonly MedicareObligation[],
+  identity: SsaPayableEvidence, c: HouseholdBankEventContext) {
+  return rows.map((row): SsaMedicarePaymentFacts["deductions"][number] => {
+    const instructions = m.instructions.filter(item => item.part === row.part);
+    requireOriginal(instructions.length === 1);
+    const instruction = instructions[0]!;
+    const premiumScope = { evidenceId: instruction.premiumSource.scopeId, householdId: row.householdId,
+      beneficiaryId: row.personId, part: row.part, coverageId: row.coverageId, providerId: row.recipientId,
+      periodStart: row.period.start, periodEndExclusive: row.period.endExclusive };
+    const premium = { ...premiumScope, status: "complete" as const, base: row.memberBase, irmaa: row.surcharge, source: instruction.premiumSource };
+    return { draft: { id: settlementId(`medicare-settlement:${row.claimId}`), settledAt: c.eventAt },
+      terms: { authorizationId: instruction.authorizationSource.scopeId, receiptId: `medicare-receipt:${row.claimId}`,
+        traceId: premium.evidenceId, route: "ssa_payable_deduction", payable: payableIdentity(identity), premium, premiumScope,
+        obligationId: claimId(row.claimId), obligationRecognitionId: `medicare-recognition:${row.claimId}`,
+        amount: row.memberObligation, partialDeduction: "forbidden", source: instruction.authorizationSource } };
+  });
+}
+
+function payableIdentity({ householdId, recipientId, workerRecordId, awardId, entitlementId, paymentId,
+  rightClaimId, rightRecognitionId, paymentAt }: SsaPayableEvidence) {
+  return { householdId, recipientId, workerRecordId, awardId, entitlementId, paymentId, rightClaimId, rightRecognitionId, paymentAt };
+}
 
 export function qualifyNativeSsaMedicareInput(input: NativeSsaMedicareOriginalInput, observation?: Observation,
   retainSourceCheck?: (check: () => void) => void) {
@@ -156,34 +194,13 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
   const output = coordinateSocialSecurity(a1), award = output.proposals[0];
   requireOriginal(output.diagnostics.length === 0 && output.proposals.length === 1 && award !== undefined &&
     date === award.effectiveAt && c.eventId === `ssa-medicare:${award.claimId}` && award.recipientPersonId === c.personId);
-  const quoted = award.quotedAward;
-  requireOriginal(s.withholding.awardId === quoted.awardId && s.withholding.workerRecordId === quoted.workerRecordPersonId &&
-    s.withholding.entitlementId === quoted.entitlementId && quoted.benefitKind !== "pension");
-  const identity = { householdId: c.householdId, recipientId: c.personId, workerRecordId: quoted.workerRecordPersonId,
-    awardId: quoted.awardId, entitlementId: quoted.entitlementId, paymentId: award.claimId, rightClaimId: claimId(award.claimId),
-    rightRecognitionId: `ssa-recognition:${award.claimId}`, paymentAt: c.eventAt };
-  const payable: SsaPayableEvidence = { ...identity, kind: "coordinated_ssa_payable", benefitKind: quoted.benefitKind,
-    eligibility: "eligible", grossPayable: award.grossAmount, source: s.payableSource,
-    taxWithholding: { status: "verified_zero", payable: identity, amount: s.withholding.amount, source: s.withholding.source } };
+  const payable = originalPayable(s, award, c);
   const c2: MedicareCoordinationRequest = { premiums: m.premiums, inventories: m.inventories,
-    irmaa: m.irmaa, deductionTerms: m.deductionTerms, banks: [], awards: [quoted] };
+    irmaa: m.irmaa, deductionTerms: m.deductionTerms, banks: [], awards: [award.quotedAward] };
   const composed = composeMedicareObligations(c2);
   requireOriginal(m.instructions.length === composed.obligations.length &&
     m.deductionTerms.length === composed.obligations.length);
-  const deductions = composed.obligations.map((row): SsaMedicarePaymentFacts["deductions"][number] => {
-    const instructions = m.instructions.filter(item => item.part === row.part);
-    requireOriginal(instructions.length === 1);
-    const instruction = instructions[0]!;
-    const premiumScope = { evidenceId: instruction.premiumSource.scopeId, householdId: row.householdId,
-      beneficiaryId: row.personId, part: row.part, coverageId: row.coverageId, providerId: row.recipientId,
-      periodStart: row.period.start, periodEndExclusive: row.period.endExclusive };
-    const premium = { ...premiumScope, status: "complete" as const, base: row.memberBase, irmaa: row.surcharge, source: instruction.premiumSource };
-    return { draft: { id: settlementId(`medicare-settlement:${row.claimId}`), settledAt: c.eventAt },
-      terms: { authorizationId: instruction.authorizationSource.scopeId, receiptId: `medicare-receipt:${row.claimId}`,
-        traceId: premium.evidenceId, route: "ssa_payable_deduction", payable: identity, premium, premiumScope,
-        obligationId: claimId(row.claimId), obligationRecognitionId: `medicare-recognition:${row.claimId}`,
-        amount: row.memberObligation, partialDeduction: "forbidden", source: instruction.authorizationSource } };
-  });
+  const deductions = originalDeductions(m, composed.obligations, payable, c);
   const { publisherId, sourceId } = s.bank;
   const bankRoute = () => qualifyHouseholdBankRoute(publisherId, sourceId, c);
   const route = bankRoute();
@@ -230,4 +247,179 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
     });
   }
   return { payment, raw };
+}
+
+interface NativePublicationCommitment {
+  readonly publisherId: string;
+  readonly sourceId: string;
+  readonly revisionId: string;
+  readonly issuer: string;
+  readonly digest: string;
+  readonly historyDigest: string;
+}
+
+function exactRecord(value: object, names: string): void {
+  const keys = names.split(" ");
+  requireOriginal(value !== null && typeof value === "object" &&
+    (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null) &&
+    Reflect.ownKeys(value).length === keys.length && keys.every(key => {
+      const field = Object.getOwnPropertyDescriptor(value, key);
+      return field?.enumerable === true && Object.hasOwn(field, "value") && field.value !== undefined;
+    }));
+}
+
+const originalId = (id: unknown) => typeof id === "string" && id.trim() === id && id.length > 0 && id.length <= 256;
+
+/** Set comparison for source facts, retaining the distinction between typed values and wire records. */
+function originalFacts(value: unknown): string {
+  if (value === null || typeof value !== "object") return canonicalSerialize(value);
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype === Money.prototype || prototype === Ratio.prototype || prototype === RoundingPolicy.prototype ||
+      prototype === Currency.prototype || prototype === DecimalAmount.prototype) {
+    requireOriginal(Object.isFrozen(value));
+    return `domain:${canonicalSerialize(value)}`;
+  }
+  if (Array.isArray(value)) {
+    requireOriginal(prototype === Array.prototype && Reflect.ownKeys(value).length === value.length + 1);
+    return `[${Array.from({ length: value.length }, (_, index) => {
+      const slot = Object.getOwnPropertyDescriptor(value, index);
+      requireOriginal(slot?.enumerable === true && Object.hasOwn(slot, "value"));
+      return originalFacts(slot.value);
+    }).sort().join(",")}]`;
+  }
+  requireOriginal(prototype === Object.prototype || prototype === null);
+  const keys = Reflect.ownKeys(value).map(key => {
+    requireOriginal(typeof key === "string");
+    return key;
+  }).sort();
+  return `{${keys.map(key => {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    requireOriginal(field?.enumerable === true && Object.hasOwn(field, "value") && field.value !== undefined);
+    return `${JSON.stringify(key)}:${originalFacts(field.value)}`;
+  }).join(",")}}`;
+}
+
+function observeMixedPublication<T>(reader: Reader<T> | undefined, publisherId: string,
+  context: HouseholdBankEventContext, observed: HouseholdBankEventContext) {
+  requireOriginal(reader !== undefined);
+  const observe = (requested: HouseholdBankEventContext) => readCurrent(query => {
+    const raw = reader(query);
+    requireOriginal(raw !== undefined);
+    exactRecord(raw, "event checkedAt completeThrough completeness originals");
+    exactRecord(raw.event, "householdId personId eventId eventAt");
+    requireOriginal(Array.isArray(raw.originals) && Object.getPrototypeOf(raw.originals) === Array.prototype &&
+      raw.originals.length <= 1200 && Reflect.ownKeys(raw.originals).length === raw.originals.length + 1);
+    for (let index = 0; index < raw.originals.length; index++) {
+      const slot = Object.getOwnPropertyDescriptor(raw.originals, index);
+      requireOriginal(slot?.enumerable === true && Object.hasOwn(slot, "value"));
+      exactRecord(slot.value, "id revision issuer publishedAt knownAt status document");
+      const original = slot.value as Publication<T>;
+      requireOriginal([original.id, original.revision, original.issuer].every(originalId));
+      originalFacts(original.document);
+    }
+    requireOriginal(new Set(raw.originals.map(row => row.issuer)).size === 1 &&
+      new Set(raw.originals.map(row => row.publishedAt)).size === raw.originals.length);
+    return raw;
+  }, requested, raw => irmaaOriginalDigest(originalFacts(raw)));
+  const historical = observe(context);
+  const current = same(context, observed) ? historical : observe(observed);
+  const history = (visible: readonly Publication<T>[]) =>
+    irmaaOriginalDigest({ domain: "medicare-native-installment-history/v1", publisherId, context, visible: originalFacts(visible) });
+  const historyDigest = history(historical.visible);
+  requireOriginal(history(current.visible) === historyDigest && same(current.selected, historical.selected));
+  const selected = historical.selected;
+  const commitment: NativePublicationCommitment = { publisherId, sourceId: selected.id, revisionId: selected.revision,
+    issuer: selected.issuer, digest: irmaaOriginalDigest({ domain: "medicare-native-installment-original/v1",
+      publication: originalFacts(selected) }), historyDigest };
+  return { selected, commitment, verify: () => {
+    historical.unchanged();
+    if (current !== historical) current.unchanged();
+  } };
+}
+
+/** Authenticate the native event pair and prepare the source-owned batch without a writer input. */
+export function observeNativeMixedSsaEvent(input: {
+  readonly context: HouseholdBankEventContext;
+  readonly ssaPublisherId: string;
+  readonly medicarePublisherId: string;
+  readonly expected: CoordinatedPayableAward;
+  readonly ssaPin: SsaMedicareOriginalSources["ssa"];
+  readonly request: MedicareCoordinationRequest;
+  readonly rows: readonly MedicareObligation[];
+  readonly legal: readonly MedicareBankIrmaaObservation[];
+}, observation: Observation) {
+  const { context: c, ssaPublisherId, medicarePublisherId, expected, ssaPin, request, rows, legal } = input;
+  requireOriginal(c.direction === "credit" && c.personId === expected.recipientPersonId &&
+    c.eventId === `ssa-medicare:${expected.claimId}` && c.eventAt === at(expected.effectiveAt) &&
+    pairedPublishers.get(ssaPublisherId) === medicarePublisherId);
+  const observed = immutableConfiguration({ ...c, ...observation });
+  const ssa = observeMixedPublication(ssaReaders.get(ssaPublisherId), ssaPublisherId, c, observed);
+  const medicare = observeMixedPublication(medicareReaders.get(medicarePublisherId), medicarePublisherId, c, observed);
+  const s = ssa.selected.document, m = medicare.selected.document;
+  exactRecord(s, "recipient award payableSource withholding bank");
+  exactRecord(s.withholding, "awardId workerRecordId entitlementId amount source");
+  exactRecord(s.bank, "publisherId sourceId");
+  exactRecord(m, "premiums inventories irmaa surchargeOriginals deductionTerms instructions");
+  const personId = c.personId;
+  const knownAt = civilDate((c.dataCutoff < c.eventAt ? c.dataCutoff : c.eventAt).slice(0, 10));
+  const a1 = { householdId: c.householdId, horizon: request.premiums.period, knownAt, recipients: [s.recipient] };
+  const award = coordinateSocialSecurity(a1).proposals[0];
+  requireOriginal(award !== undefined && same(award, expected) && same(s.award, ssaPin) &&
+    knownBy(s, c.dataCutoff) && knownBy(m, c.dataCutoff));
+  const payable = originalPayable(s, award, c);
+  requireCoordinatedPayable({ a1, award, payable }, c.householdId, personId);
+
+  const premiums = { ...request.premiums, memberIds: [personId],
+    coverages: request.premiums.coverages.filter(coverage => coverage.memberIds.includes(personId)),
+    coordination: request.premiums.coordination.filter(entry => entry.memberId === personId) };
+  const inventories = request.inventories.filter(entry => entry.personId === personId);
+  const deductionTerms = request.deductionTerms.filter(entry => entry.personId === personId);
+  const union = <T>(facts: readonly T[]) => [...new Map(facts.map(fact => [irmaaOriginalDigest(fact), fact])).values()];
+  const irmaa = { ...request.irmaa, personIds: [personId],
+    deaths: request.irmaa.deaths.filter(entry => entry.personId === personId),
+    enrollments: union(legal.flatMap(entry => entry.observed.facts.enrollments)),
+    rules: union(legal.flatMap(entry => entry.observed.facts.rules)),
+    histories: union(legal.flatMap(entry => entry.observed.facts.histories)),
+    overrides: union(legal.flatMap(entry => entry.observed.facts.overrides)) };
+  const equalSet = (left: unknown, right: unknown) => originalFacts(left) === originalFacts(right);
+  requireOriginal(equalSet(m.premiums, premiums) && equalSet(m.inventories, inventories) &&
+    equalSet(m.irmaa, irmaa) && equalSet(m.deductionTerms, deductionTerms) &&
+    m.surchargeOriginals.length === legal.length);
+  const nativePins = m.surchargeOriginals;
+  const expectedByPart = new Map(legal.map(entry => [irmaaPinKey(entry.pin.query), entry]));
+  const matched = nativePins.map(pin => {
+    exactRecord(pin, "query candidateDigest");
+    const entry = expectedByPart.get(irmaaPinKey(pin.query));
+    requireOriginal(entry !== undefined &&
+      same(pin.query, { ...entry.pin.query, eventAt: c.eventAt, knownAt: c.dataCutoff }));
+    expectedByPart.delete(irmaaPinKey(pin.query));
+    return entry;
+  });
+  const native = observeMixedSsaLegalOriginals({ context: c, a1, award, ssa: s.award, irmaa: nativePins }, observation);
+  for (const [index, entry] of matched.entries()) {
+    const actual = native.legal[index]!;
+    requireOriginal(equalSet(actual.sources, entry.observed.sources) && equalSet(actual.facts, entry.observed.facts));
+    const row = rows.find(row => irmaaPinKey(row) === irmaaPinKey(entry.pin.query));
+    requireOriginal(row !== undefined);
+    requireIrmaaCandidate(row, nativePins[index]!.query, { ...actual.facts, enrollments: irmaa.enrollments });
+  }
+
+  const deductions = rows.filter(row => row.intendedRoute.kind === "ssa_benefit_deduction_pending" &&
+    row.intendedRoute.benefitId === award.quotedAward.awardId && row.memberObligation.isPositive());
+  requireOriginal(m.instructions.length === deductions.length);
+  for (const instruction of m.instructions) exactRecord(instruction, "part premiumSource authorizationSource");
+  const batch = prepareNativeDeductionBatch(payable, originalDeductions(m, deductions, payable, c), deductions, deductionTerms, true);
+  requireOriginal(originalId(s.bank.publisherId) && originalId(s.bank.sourceId));
+  const bankRead = (context: HouseholdBankEventContext) =>
+    qualifyHouseholdBankRoute(s.bank.publisherId, s.bank.sourceId, context);
+  const bankRoute = bankRead(c);
+  const moved = !same(c, observed);
+  requireOriginal(!moved || same(bankRead(observed), bankRoute));
+  return { candidate: { context: c, award, ssaPin: s.award, deductions }, conditional: batch.conditional,
+    ssa: ssa.commitment, medicare: medicare.commitment, bankRoute, verify: () => {
+      native.verify();
+      ssa.verify();
+      medicare.verify();
+      requireOriginal(same(bankRead(c), bankRoute) && (!moved || same(bankRead(observed), bankRoute)));
+    } };
 }

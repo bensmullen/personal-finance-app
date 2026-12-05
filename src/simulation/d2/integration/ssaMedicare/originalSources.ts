@@ -2,11 +2,12 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
-import { bindSsaOriginals, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
+import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
   type OriginalQuery, type SourcedIrmaaCandidate } from "../../health/medicare/originalBinding/index.js";
 import type { SsaMedicarePaymentFacts } from "./index.js";
 import type { composeMedicareObligations } from "../../health/medicare/coordination/index.js";
+import { observeIrmaaLegalOriginal } from "../medicareBank/originalSources.js";
 
 /** Change commitments only. Authentication belongs to registered source owners. */
 export interface SsaMedicareOriginalSources {
@@ -34,6 +35,80 @@ function need(ok: boolean): asserts ok {
   if (!ok) throw new ValidationError({ severity: "error", code: "SSA_MEDICARE_ORIGINAL_NOT_ADMITTED",
     entityType: "ssa_medicare_payment", message: "Independent original inventories must match the exact consumed A1/C2 event and cutoff" });
 }
+type OriginalObservation = Pick<RunContext, "asOf" | "dataCutoff">;
+type Capture = <T>(key: string, read: () => T) => T;
+
+function trackReads(sources: SsaMedicareOriginalAdapter) {
+  const reads = new Map<string, { read: () => unknown; digest: string }>();
+  const capture = <T>(key: string, read: () => T): T => {
+    const value = immutableConfiguration(read()), digest = irmaaOriginalDigest(value);
+    const prior = reads.get(key);
+    need(prior === undefined || prior.digest === digest);
+    reads.set(key, { read, digest });
+    return value;
+  };
+  return { capture, finish: () => {
+    need(adapter === sources);
+    for (const record of reads.values()) need(irmaaOriginalDigest(record.read()) === record.digest);
+  } };
+}
+
+function reviewAward(sources: SsaMedicareOriginalAdapter, capture: Capture,
+  pins: Pick<SsaMedicareOriginalSources, "ssa" | "dataCutoff">, native: boolean,
+  householdId: string, eventAt: Instant, period: SsaMedicarePaymentFacts["c2"]["premiums"]["period"],
+  a1: SsaMedicarePaymentFacts["a1"], award: SsaMedicarePaymentFacts["award"], observation?: OriginalObservation,
+  mixed = false) {
+  let recipient: unknown;
+  const providers = sources.ssa.map(p => ({ publisherId: p.publisherId, readOriginals: (query: Parameters<SsaOriginalProvider["readOriginals"]>[0]) => {
+    const h = capture(`ssa:${native ? p.publisherId : ""}:${canonicalSerialize(query)}`, () => p.readOriginals(query));
+    const original = h?.originals.find(o => o.originalId === pins.ssa.originalId && (!mixed ||
+      o.sourceId === pins.ssa.sourceId && o.version === pins.ssa.sourceVersion && ssaOriginalDigest(o) === pins.ssa.digest));
+    if (original) recipient = original.recipient;
+    return h;
+  } }));
+  const month = period;
+  const knownAt = civilDate((native && pins.dataCutoff > eventAt ? pins.dataCutoff : eventAt).slice(0, 10));
+  const bound = bindSsaOriginals({ householdId: householdId, knownAt,
+    dataCutoff: civilDate(pins.dataCutoff.slice(0, 10)), horizon: month, pins: [pins.ssa] }, providers);
+  need(a1.recipients.length === 1 && same(a1.recipients[0], recipient)
+    && same(a1.horizon, month) && a1.knownAt <= pins.ssa.dataCutoff
+    && bound.coverage.length === 1 && bound.coverage[0]!.coverage === "conditional"
+    && bound.installments.length === 1);
+  const installment = bound.installments[0]!;
+  need(installment.claimId === award.claimId && installment.recipientPersonId === award.recipientPersonId
+    && installment.effectiveAt === award.effectiveAt && installment.grossAmount.equals(award.grossAmount));
+  const currentCutoff = native ? observation?.dataCutoff ?? pins.dataCutoff : pins.dataCutoff;
+  if (currentCutoff !== pins.dataCutoff) {
+    const date = civilDate(currentCutoff.slice(0, 10));
+    const checkedAt = civilDate((observation!.asOf > eventAt ? observation!.asOf : eventAt).slice(0, 10));
+    need(currentCutoff >= pins.dataCutoff);
+    const current = bindSsaOriginals({ householdId: householdId, knownAt: checkedAt, dataCutoff: date,
+      horizon: month, pins: [{ ...pins.ssa, dataCutoff: date }] }, providers);
+    need(current.coverage.length === 1 && current.coverage[0]!.coverage === "conditional" &&
+      current.installments.length === 1 && same(current.installments[0], installment));
+  }
+  return currentCutoff;
+}
+
+/** Mixed events use the existing registered SSA adapter on their actual collection date. */
+export function observeMixedSsaLegalOriginals(input: {
+  readonly context: Pick<RunContext, "asOf" | "dataCutoff"> & {
+    readonly householdId: string; readonly eventAt: Instant;
+  };
+  readonly a1: SsaMedicarePaymentFacts["a1"];
+  readonly award: SsaMedicarePaymentFacts["award"];
+  readonly ssa: SsaOriginalPin;
+  readonly irmaa: SsaMedicareOriginalSources["irmaa"];
+}, observation: OriginalObservation) {
+  need(adapter !== undefined && input.ssa.dataCutoff === input.context.dataCutoff.slice(0, 10));
+  const { capture, finish } = trackReads(adapter!);
+  const { householdId, eventAt, dataCutoff } = input.context;
+  const cutoff = reviewAward(adapter!, capture, { ssa: input.ssa, dataCutoff }, true, householdId, eventAt,
+    input.a1.horizon, input.a1, input.award, observation, true);
+  const legal = input.irmaa.map(pin => observeIrmaaLegalOriginal(pin, cutoff, adapter!.irmaa));
+  return { legal, verify: () => { finish(); for (const entry of legal) entry.verify(); } };
+}
+
 /** Freeze every independent read, then re-read after BOTH source and financial
  * computations. Never cache source admission across events or replay imports. */
 export function reviewSsaMedicareOriginals(q: SsaMedicarePaymentFacts, cutoff?: string,
@@ -49,42 +124,11 @@ export function reviewSsaMedicareOriginals(q: SsaMedicarePaymentFacts, cutoff?: 
   const sources = adapter!;
   need(cutoff === undefined || pins.dataCutoff === cutoff);
   need((native || pins.dataCutoff <= q.payable.paymentAt) && pins.ssa.dataCutoff === pins.dataCutoff.slice(0, 10));
-  const reads = new Map<string, { read: () => unknown; digest: string }>();
-  const capture = <T>(key: string, read: () => T): T => {
-    const value = immutableConfiguration(read()), digest = irmaaOriginalDigest(value);
-    const prior = reads.get(key);
-    need(prior === undefined || prior.digest === digest);
-    reads.set(key, { read, digest });
-    return value;
-  };
-  let recipient: unknown;
-  const providers = sources.ssa.map(p => ({ publisherId: p.publisherId, readOriginals: (query: Parameters<SsaOriginalProvider["readOriginals"]>[0]) => {
-    const h = capture(`ssa:${native ? p.publisherId : ""}:${canonicalSerialize(query)}`, () => p.readOriginals(query));
-    const original = h?.originals.find(o => o.originalId === pins.ssa.originalId);
-    if (original) recipient = original.recipient;
-    return h;
-  } }));
+  const { capture, finish } = trackReads(sources);
   const month = q.c2.premiums.period;
-  const knownAt = civilDate((native && pins.dataCutoff > q.payable.paymentAt ? pins.dataCutoff : q.payable.paymentAt).slice(0, 10));
-  const bound = bindSsaOriginals({ householdId: q.payable.householdId, knownAt,
-    dataCutoff: civilDate(pins.dataCutoff.slice(0, 10)), horizon: month, pins: [pins.ssa] }, providers);
-  need(q.a1.recipients.length === 1 && same(q.a1.recipients[0], recipient)
-    && same(q.a1.horizon, month) && q.a1.knownAt <= pins.ssa.dataCutoff
-    && bound.coverage.length === 1 && bound.coverage[0]!.coverage === "conditional"
-    && bound.installments.length === 1);
-  const installment = bound.installments[0]!;
-  need(installment.claimId === q.award.claimId && installment.recipientPersonId === q.payable.recipientId
-    && installment.effectiveAt === q.award.effectiveAt && installment.grossAmount.equals(q.payable.grossPayable));
-  const currentCutoff = native ? observation?.dataCutoff ?? pins.dataCutoff : pins.dataCutoff;
-  if (currentCutoff !== pins.dataCutoff) {
-    const date = civilDate(currentCutoff.slice(0, 10));
-    const checkedAt = civilDate((observation!.asOf > q.payable.paymentAt ? observation!.asOf : q.payable.paymentAt).slice(0, 10));
-    need(currentCutoff >= pins.dataCutoff);
-    const current = bindSsaOriginals({ householdId: q.payable.householdId, knownAt: checkedAt, dataCutoff: date,
-      horizon: month, pins: [{ ...pins.ssa, dataCutoff: date }] }, providers);
-    need(current.coverage.length === 1 && current.coverage[0]!.coverage === "conditional" &&
-      current.installments.length === 1 && same(current.installments[0], installment));
-  }
+  const currentCutoff = reviewAward(sources, capture, pins, native, q.payable.householdId, q.payable.paymentAt, month,
+    q.a1, q.award, observation);
+  need(q.award.recipientPersonId === q.payable.recipientId && q.award.grossAmount.equals(q.payable.grossPayable));
   // Only independently used originals may supply the evaluator's raw inputs.
   // Reject same-dollar substitutions of filing status, MAGI or tier.
   const docs = new Map<string, Original<unknown>>();
@@ -177,9 +221,6 @@ export function reviewSsaMedicareOriginals(q: SsaMedicarePaymentFacts, cutoff?: 
           && effective!.ruleSnapshotId === c.tierRef.ruleSnapshotId);
       }
     },
-    finish: () => {
-      need(adapter === sources);
-      for (const record of reads.values()) need(irmaaOriginalDigest(record.read()) === record.digest);
-    },
+    finish,
   };
 }
