@@ -630,6 +630,42 @@ the audited ELF dependency closure. Both reviewed ELF interpreter paths
 resolve to the executable `/lib64/ld-linux-x86-64.so.2` through the fixed
 `/lib` alias or directly.
 
+Full-build run 47536042953 attempt 1, job 145723589061, passed real source
+admission and both four-applet BusyBox checks. It reached Python installation
+and Linux compilation, then exited 1 while compiling objtool because
+`libelf.h` and `gelf.h` were missing. It produced no candidate. The pinned
+kernel's default retpoline option can select objtool. The failed run did
+not retain a final kernel configuration, so the actual selecting setting
+remains unobserved. [Exact-run and upstream dependency audit](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7440651944)
+
+The recipe requires Buildroot's host libelf option in the resolved
+configuration. Linux then depends on host elfutils 0.193 and host pkgconf.
+The package-plan check verifies their Buildroot graph before package source
+admission, including host zlib's libzlib provider, bzip2, xz, zstd, the
+autoreconf tools, and m4. Each reviewed archive must appear with its pinned
+version, HTTPS source and authenticated hash metadata. Elfutils and bzip2 use
+the release's SHA512 entries. The final candidate audit resolves the package
+plan again and matches the host source closure to the admission receipts.
+
+After the existing BusyBox checks, the full recipe builds the guarded
+`host-elfutils` target. A bounded preflight checks the headers, pkg-config
+metadata and shared library under the private Buildroot host output. It uses
+Buildroot's host pkg-config environment and compiles and links a fixed
+witness. The linker trace must identify the private library. The recipe
+discards the witness without executing it, then runs `linux-configure` and
+checks the resolved kernel configuration before the full build. The final
+candidate audit repeats the kernel configuration check.
+
+Configuration-only run 47534980837 (dispatch 4) was accepted for the
+unchanged BusyBox component. Configuration-only admission remains limited
+to BusyBox and does not build host elfutils or configure the kernel. The
+prior full-build and configuration-only approvals were consumed. After
+independent review of the selected gates and plan integrity on the PR's
+exact head, PM merge, and independent acceptance of the exact protected
+`main` CI, ref and tree, obtain fresh PM approval for one full-build
+dispatch capped at 90 runner minutes. No automatic retry is authorized.
+#368 remains open and #369 remains blocked. D2 remains independent.
+
 On success, the three-day artifact is named for the exact commit, run and
 attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently
 inspect the manifest's commit, tree, runner, action revisions, source and
