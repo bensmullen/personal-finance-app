@@ -1,15 +1,22 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { ValidationError } from "../../../../src/diagnostics/index.js";
 import { domainId } from "../../../../src/identity/index.js";
-import { canonicalSerialize, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { calculationTraceId, calculationTraceRef, freezeTraceRefs, type CalculationTraceRef } from "../../../../src/lineage/index.js";
+import { claimId } from "../../../../src/semantics/identity.js";
+import { householdPaidExpenseBinding } from "../../../../src/state/index.js";
+import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { attachMedicareBank, type MedicareBankInput } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import {
   prepareMedicareRouteMonthDescriptor as prepare, qualifyMedicareRouteMonthDescriptor as qualify,
-  type MedicareRouteMonthDescriptor,
+  qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor,
 } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
-import { instant } from "../../../../src/time/index.js";
+import type { MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
+import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { bank, fixture, household, person, uuid } from "../medicareBank/scenario.js";
+import { nativeIrmaaFixture } from "../medicareBank/irmaaScenario.js";
 import { bankOnCollectionDay, nativeMonthBook } from "./nativeMonthScenario.js";
 import { legalPorts, observation } from "./scenario.js";
 
@@ -18,7 +25,26 @@ const first = book.author();
 const inverse = book.author("2026-06", [{ ssaParts: ["part_d"], bankPayer: 1 }, { grant: true }]);
 const none = book.author("2026-06", [{ elected: [] }]);
 const noEvents = book.author("2026-06", [{ elected: [], award: false }]);
+const excludedRoster = (memberId: string) => (r: MedicareCoordinationRequest): MedicareCoordinationRequest => ({
+  ...r, premiums: { ...r.premiums, memberIds: [memberId] }, irmaa: { ...r.irmaa, personIds: [memberId] },
+  inventories: r.inventories.map(row => ({ ...row, personId: memberId })),
+});
+const bankIdentity = (accountId: string) => (r: MedicareCoordinationRequest): MedicareCoordinationRequest => ({
+  ...r, premiums: { ...r.premiums, coverages: r.premiums.coverages.map(row => row.route.kind === "aftertax_bank"
+    ? { ...row, route: { ...row.route, sourceAccountId: accountId } } : row) },
+  banks: r.banks.map(row => ({ ...row, accountId })),
+});
+const zeroPartA = [{ elected: ["part_a"] as const, base: { part_a: "0" }, award: false, ssaParts: [] }];
+const zeroBankNoAward = book.author("2026-06", zeroPartA);
+const invalidCoverage = [
+  ...["abstract-person", person().toUpperCase()].map(id =>
+    book.author("2026-06", [{ elected: [], award: false }], excludedRoster(id))),
+  ...["abstract-account", bank().toUpperCase()].map(id => book.author("2026-06", zeroPartA, bankIdentity(id))),
+];
 const bankOnly = book.author("2026-06", [{ ssaParts: [] }]);
+const standaloneIrmaa = book.author("2026-06", [{ award: false, ssaParts: [],
+  base: { part_b: "80.11", part_d: "120.07" }, surcharge: { b: "23.47", d: "12.36" } }]);
+const standalonePartA = book.author("2026-06", [{ award: false, ssaParts: [], elected: ["part_a"], base: { part_a: "10.17" } }]);
 const zero = book.author("2026-06", [{ base: { part_b: "0", part_d: "0" }, surcharge: { b: "0", d: "0" } }]);
 const zeroPeer = book.author("2026-06", [{ base: { part_b: "0", part_d: "90" }, surcharge: { b: "0", d: "30" } }]);
 const exhausted = book.author("2026-06", [{ gross: "80" }]);
@@ -88,11 +114,38 @@ describe("native Medicare month observation", () => {
     expect(prepared.plan.bank.find(row => row.personId === person())).toMatchObject({
       payerId: person(1), bankAccountId: bank(1), amount: money("80"),
     });
+    const address = inverse.input.bank.find(row => row.source.beneficiary === person())!;
+    const original = book.expectedExpenses.get(address.source.original.sourceId)!.original;
+    expect(prepared.descriptor.bank.find(row => row.claimId === address.claimId)).toMatchObject({
+      personId: person(), payerId: person(1), bankAccountId: bank(1), physicalClaimId: original.claimId,
+    });
+    const reconstructed = qualify(cold(prepared.descriptor), observation);
+    expect(reconstructed.descriptor).toEqual(prepared.descriptor);
+    expect(reconstructed.plan).toEqual(prepared.plan);
     const reversed = prepare({ ...inverse.input, ssa: [...inverse.input.ssa].reverse(), bank: [...inverse.input.bank].reverse() });
     expect(reversed.descriptor).toEqual(prepared.descriptor);
     expect(reversed.plan).toEqual(prepared.plan);
     expect(prepare(nonIrmaa.input).plan.bank).toMatchObject([{ amount: money("10"), eventAt: "2026-06-15T00:00:00.000Z" }]);
     reject(() => prepare(contention.input));
+  });
+
+  it("requires canonical roster and BANK identities even without any physical event addresses", () => {
+    const excluded = prepare(noEvents.input);
+    expect(excluded.descriptor).toMatchObject({ ssa: [], bank: [] });
+    expect(excluded.plan.excluded).toHaveLength(6);
+    expect(excluded.plan.excluded.every(row => row.personId === person())).toBe(true);
+    const zeroBank = prepare(zeroBankNoAward.input);
+    expect(zeroBank.descriptor).toMatchObject({ ssa: [], bank: [] });
+    expect(zeroBank.plan.zero).toMatchObject([{ personId: person(), route: { kind: "BANK", accountId: bank() } }]);
+    expect(qualify(cold(zeroBank.descriptor)).plan).toEqual(zeroBank.plan);
+    for (const { input, meter } of invalidCoverage) {
+      expect(input).toMatchObject({ ssa: [], bank: [] });
+      const { inventory } = qualifyMedicareRouteOriginal(input.reference);
+      expect(inventory.ssaInstallments).toEqual([]);
+      expect(inventory.obligations.every(row => row.zero)).toBe(true);
+      reject(() => prepare(input));
+      expect(Object.values(meter).every(item => item.reads === 0)).toBe(true);
+    }
   });
 
   it("keeps no-election, BANK-only, sourced-zero and fully deducted installments conditional", () => {
@@ -155,6 +208,106 @@ describe("native Medicare month observation", () => {
       book.expectedExpenses.set(original.sourceId, doc);
     }
   });
+
+  it.each([
+    { label: "B/D", month: first, foreign: nonIrmaa },
+    { label: "non-B/D", month: nonIrmaa, foreign: first },
+  ])("checks $label writer lineage on a fresh preparation", ({ month, foreign }) => {
+    const { input } = month, address = input.bank[0]!;
+    const authored = book.expectedExpenses.get(address.source.original.sourceId)!;
+    const traces = authored.original.recognition.traceRefs!;
+    const trace = (id: string) => calculationTraceRef(calculationTraceId(id));
+    const editBoth = (change: (refs: readonly CalculationTraceRef[]) => readonly CalculationTraceRef[]) => {
+      book.controls.expense = doc => {
+        if (doc.original.expenseId !== address.expenseId) return doc;
+        const { original } = doc;
+        const traceRefs = change(original.recognition.traceRefs!);
+        const rewrite = (journal: typeof original.recognition) => ({
+          ...journal, traceRefs, legs: journal.legs.map(leg => ({ ...leg, traceRefs })),
+        });
+        return { ...doc, original: { ...original, recognition: rewrite(original.recognition),
+          settlement: rewrite(original.settlement) } };
+      };
+    };
+    expect(prepare(input).descriptor.bank).toHaveLength(1);
+    for (const missing of traces) {
+      editBoth(refs => refs.filter(ref => ref.traceId !== missing.traceId));
+      expect(() => prepare(input), missing.traceId).toThrow(/exact BANK writer and VS2 expense trace identities/);
+    }
+    const foreignAddress = foreign.input.bank[0]!;
+    const foreignTraces = [
+      `d2:medicare-bank-binding:${shaZero}`, `d2:medicare-bank-key:${foreignAddress.claimId}`,
+      `vs2:expense:${foreignAddress.expenseId}:base`,
+    ];
+    for (const foreignId of foreignTraces) {
+      editBoth(refs => freezeTraceRefs([...refs, trace(foreignId)])!);
+      expect(() => prepare(input), foreignId).toThrow(/exact BANK writer and VS2 expense trace identities/);
+    }
+    editBoth(refs => freezeTraceRefs([...refs.filter(ref => !ref.traceId.startsWith("d2:medicare-bank-binding:")),
+      trace(foreignTraces[0]!)])!);
+    expect(() => prepare(input)).toThrow(/exact BANK writer and VS2 expense trace identities/);
+    editBoth(refs => [...refs, refs[0]!]);
+    expect(() => prepare(input)).toThrow(/normalized calculation lineage/);
+    editBoth(refs => refs.map(ref => ({ ...ref, ruleIds: [] })));
+    expect(() => prepare(input)).toThrow(/normalized calculation lineage/);
+    book.controls.expense = doc => ({ ...doc, original: { ...doc.original,
+      recognition: { ...doc.original.recognition, legs: doc.original.recognition.legs.map((leg, index) =>
+        index === 0 ? { ...leg, traceRefs: traces.slice(1) } : leg) } } });
+    expect(() => prepare(input)).toThrow(/normalized calculation lineage/);
+    editBoth(refs => freezeTraceRefs([...refs, trace("vs2:event:independently-authored")])!);
+    expect(prepare(input).descriptor.bank).toHaveLength(1);
+  });
+
+  it.each([
+    { label: "B/D", month: standaloneIrmaa, amounts: new Map([["part_b", "103.58"], ["part_d", "132.43"]]), endingCash: "763.99" },
+    { label: "non-B/D", month: standalonePartA, amounts: new Map([["part_a", "10.17"]]), endingCash: "989.83" },
+  ])("matches independently published $label journals in the existing standalone BANK writer",
+    ({ month, amounts, endingCash }) => {
+      const { input, document } = month;
+      const { runId, scenarioId, reference: { query } } = input;
+      const { state, kernel, context } = nativeIrmaaFixture(1, "1000");
+      const runContext = createRunContext({ ...context, runId, scenarioId, asOf: query.asOf, dataCutoff: query.dataCutoff });
+      const before = canonicalSerialize(state);
+      const prepared = prepare(input);
+      expect(prepared.plan.ssa).toEqual([]);
+      expect(prepared.plan).toMatchObject({ committed: false, postable: false });
+      expect(canonicalSerialize(state)).toBe(before);
+      const published = input.bank.map(address => ({
+        ...book.expectedExpenses.get(address.source.original.sourceId)!, source: address.source,
+      }));
+      const writerInput: MedicareBankInput = { kernel, request: document.request, representations: [],
+        asOf: civilDate(query.asOf.slice(0, 10)),
+        confirmed: published.map(({ confirmation, source }) => ({ ...confirmation, householdExpenseSource: source })),
+        ...(document.irmaaPins.length > 0 ? { version: "medicare-bank/v2", irmaaPins: document.irmaaPins } : {}),
+      };
+      month.reset();
+      const attached = attachMedicareBank(writerInput);
+      expect(attached.diagnostics).toEqual([]);
+      const result = runHouseholdKernel({ kernel: attached.kernel, runContext, resultTier: "detail" });
+      expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+      expect(result.state.accounts[bank()]!.cash).toEqual(money(endingCash));
+      expect(result.state.ssaMedicarePayments).toBeUndefined();
+      expect(month.meter.expense.reads).toBeGreaterThan(published.length);
+      const proofs = Object.values(result.state.d2PostedTransactions ?? {});
+      expect(proofs).toHaveLength(published.length);
+      for (const { original, confirmation, source } of published) {
+        const amount = money(amounts.get(confirmation.obligation.part)!);
+        const proof = proofs.find(entry => entry.transaction.id === original.settlement.id)!;
+        const transactions = result.periods[0]!.transactions;
+        expect(transactions.find(tx => tx.id === original.recognition.id)).toEqual(original.recognition);
+        expect(transactions.find(tx => tx.id === original.settlement.id)).toEqual(original.settlement);
+        expect(proof.transaction).toEqual(original.settlement);
+        expect(proof.transaction.legs.every(leg => leg.amount.equals(amount))).toBe(true);
+        expect(result.state.identities.generatedOccurrenceKeys).toContain(original.occurrenceId);
+        expect(result.state.obligations[claimId(original.claimId)]).toMatchObject({
+          originalAmount: amount, settlementIds: [original.context.eventId],
+        });
+        expect(proof.registration).toMatchObject({ kind: "household_domain", operationId: original.context.eventId,
+          bankAccountId: bank(), personId: person(), evidence: { version: "household-domain-posting/v2",
+            paidExpenseBinding: householdPaidExpenseBinding(original), originals: [{ beneficiary: person(), original: source.original }] } });
+      }
+      expect(canonicalSerialize(state)).toBe(before);
+    });
 
   it("checks the actual SSA award, payable and zero-withholding, plus complete member inventory and instructions", () => {
     const { input } = first;

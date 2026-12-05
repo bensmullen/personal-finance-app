@@ -1,5 +1,6 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { generatedOccurrenceKey } from "../../../../identity/index.js";
+import { calculationTraceId, calculationTraceRef, freezeTraceRefs, type CalculationTraceRef } from "../../../../lineage/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import type { HouseholdBankEventContext, HouseholdEconomicOriginalReference } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
@@ -22,6 +23,28 @@ export interface MedicareBankIrmaaPin {
 }
 export type MedicareBankPremiumFacts = Omit<ConfirmedMedicareBankPremium, "householdExpenseSource">;
 export type MedicareBankExpenseAddress = Omit<HouseholdEconomicOriginalReference, "digest">;
+
+export const medicareBankKeyPrefix = "d2:medicare-bank-key:";
+export const medicareBankBindingPrefix = "d2:medicare-bank-binding:";
+
+// Domain input collections are sets of source facts, never execution priority.
+export const orderMedicareBankFacts = <T>(value: T): T => {
+  if (value === null || typeof value !== "object" || value instanceof Money) return value;
+  if (Array.isArray(value)) return value.map(v => orderMedicareBankFacts(v))
+    .sort((a, b) => canonicalSerialize(a).localeCompare(canonicalSerialize(b))) as T;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, orderMedicareBankFacts(v)])) as T;
+};
+
+/** The writer and native observer use the same ordered full confirmation. */
+export function medicareBankStreamLineage(ordered: ConfirmedMedicareBankPremium) {
+  const { obligation, bank, payable, householdExpenseSource } = ordered;
+  const serialized = canonicalSerialize(ordered);
+  const key = `${medicareBankKeyPrefix}${obligation.claimId}`;
+  const binding = `${medicareBankBindingPrefix}${householdExpenseSource ? `sha256:${sha256(serialized)}` : serialized}`;
+  const sourceTraceRefs = [...new Set([key, binding, ...obligation.traceRefs, obligation.claimId,
+    bank.evidence.ruleSnapshotId, payable.evidence.ruleSnapshotId])].sort().map(s => calculationTraceRef(calculationTraceId(s)));
+  return { key, binding, sourceTraceRefs };
+}
 export interface MedicareBankIrmaaExpenseOriginal {
   readonly original: HouseholdExpenseOriginal;
   readonly pin: MedicareBankIrmaaPin;
@@ -328,6 +351,14 @@ export function registerMedicareBankNonIrmaaExpensePublisher(publisher: Medicare
   nonIrmaaPublishers.set(publisherId, read);
 }
 
+const traceIds = (ids: unknown): boolean => Array.isArray(ids) && Array.from(ids).every(token);
+const normalizedTraces = (refs: readonly CalculationTraceRef[] | undefined): refs is readonly CalculationTraceRef[] =>
+  Array.isArray(refs) && Array.from(refs).every((ref: CalculationTraceRef) =>
+    ref !== null && typeof ref === "object" && token(ref.traceId) &&
+    Object.keys(ref).every(key => key === "traceId" ||
+      (key === "ruleIds" || key === "assumptionIds" || key === "eventIds") && traceIds(ref[key]))) &&
+  same(refs, freezeTraceRefs(refs));
+
 /** Read a registered expected occurrence, without using either journal as paid evidence. */
 export function observeNativeMixedBankEvent(input: {
   readonly context: HouseholdBankEventContext;
@@ -375,12 +406,23 @@ export function observeNativeMixedBankEvent(input: {
       original.witness.beneficiary === source.beneficiary && source.beneficiary === expected.personId,
     "Expected expense occurrence, scenario or beneficiary differs from the event address");
     const { recognition, settlement } = original;
-    const requiredTraces = [...expected.traceRefs, expected.claimId, confirmation.bank.evidence.ruleSnapshotId,
-      confirmation.payable.evidence.ruleSnapshotId];
-    requireIrmaa(same(recognition.traceRefs, settlement.traceRefs) &&
-      [...recognition.legs, ...settlement.legs].every(leg => same(leg.traceRefs, recognition.traceRefs)) &&
-      requiredTraces.every(id => recognition.traceRefs?.some(ref => ref.traceId === id)),
-    "Expected journals must agree on trace identity and carry the consumed Part and source traces");
+    const lineage = medicareBankStreamLineage(orderMedicareBankFacts({ ...confirmation, householdExpenseSource: source }));
+    const expenseTraces = new Set(["base", "inflation-assumption", "inflation-index:0", "inflation-linked", "recurrence"]
+      .map(suffix => `vs2:expense:${expenseId}:${suffix}`));
+    const traces = recognition.traceRefs;
+    const matches = (refs: typeof traces) => normalizedTraces(refs) && same(refs, traces);
+    requireIrmaa(normalizedTraces(traces) && matches(settlement.traceRefs) &&
+      [...recognition.legs, ...settlement.legs].every(leg => matches(leg.traceRefs)),
+    "Expected journals and legs must agree on normalized calculation lineage");
+    const identities = new Set<string>(traces.map(ref => ref.traceId));
+    requireIrmaa(
+      lineage.sourceTraceRefs.every(ref => identities.has(ref.traceId)) &&
+      [...expenseTraces].every(id => identities.has(id)) &&
+      traces.every(({ traceId }) =>
+        (!traceId.startsWith(medicareBankKeyPrefix) || traceId === lineage.key) &&
+        (!traceId.startsWith(medicareBankBindingPrefix) || traceId === lineage.binding) &&
+        (!traceId.startsWith("vs2:expense:") || expenseTraces.has(traceId))),
+    "Expected journals must carry the exact BANK writer and VS2 expense trace identities");
     return qualifyHouseholdBankRoute(bank.publisherId, bank.sourceId, requested);
   };
   const bankRoute = qualify(historical, context);

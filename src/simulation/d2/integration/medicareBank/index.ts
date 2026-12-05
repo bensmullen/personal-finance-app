@@ -3,7 +3,7 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import { registerHouseholdCallbackOwner, type AuthoritativeState } from "../../../../state/index.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../funding/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../identity/index.js";
-import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
+import { calculationTraceId } from "../../../../lineage/index.js";
 import { civilDate, instant, type CivilDate } from "../../../../time/index.js";
 import { Money, Rate, USD, rateConvention } from "../../../../values/index.js";
 import { applyHouseholdExecutionOverlay, householdPreparationAttempt, householdPreparedExpense, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
@@ -17,9 +17,9 @@ import type { EffectivePeriod, MedicareElection, PremiumSource } from "../../hea
 import type { PremiumRepresentation } from "../aftertaxPremiums/index.js";
 import type { SsaMedicareInput } from "../ssaMedicare/index.js";
 import type { HouseholdExpenseSourceRef } from "../householdBank/expenses.js";
-import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index.js";
-import { irmaaPinKey, isDedicatedMedicareExpense, readMedicareBankIrmaa, requireIrmaa, requireIrmaaCandidate,
+import { irmaaPinKey, isDedicatedMedicareExpense, medicareBankBindingPrefix as bindingPrefix, medicareBankKeyPrefix as prefix,
+  medicareBankStreamLineage, orderMedicareBankFacts as ordered, readMedicareBankIrmaa, requireIrmaa, requireIrmaaCandidate,
   requireIrmaaExpenseAddress, validateIrmaaPin, type ConsumedIrmaaFacts, type MedicareBankIrmaaPin } from "./originalSources.js";
 import { medicareBankCodecV2, medicareBankV2, registerMedicareBankInventoryReader } from "./routeInventory.js";
 export { medicareBankIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher, registerMedicareBankIrmaaOriginals,
@@ -57,8 +57,6 @@ export interface MedicareBankInput extends SourceBinding {
 const at = (s: string) => instant(`${s}T00:00:00.000Z`);
 const same = (a: unknown, b: unknown) => canonicalSerialize(a) === canonicalSerialize(b);
 const text = (s: string) => typeof s === "string" && s.trim().length > 0;
-const prefix = "d2:medicare-bank-key:";
-const bindingPrefix = "d2:medicare-bank-binding:";
 const participantPrefix = "d2_medicare_bank:";
 const memberMonth = (personId: string, start: CivilDate) => JSON.stringify([personId, start]);
 const householdMemberMonth = (householdId: string, personId: string, date: string) =>
@@ -109,12 +107,6 @@ const exact = (m: Money) => m instanceof Money && m.currency.equals(USD) && m.am
 function fail(code: string, message: string): never {
   throw new ValidationError({ severity: "error", code, message, entityType: "medicare_bank" });
 }
-// Domain input collections are sets of source facts, never execution priority.
-const ordered = <T>(value: T): T => {
-  if (value === null || typeof value !== "object" || value instanceof Money) return value;
-  if (Array.isArray(value)) return value.map(v => ordered(v)).sort((a, b) => canonicalSerialize(a).localeCompare(canonicalSerialize(b))) as T;
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, ordered(v)])) as T;
-};
 const knownBy = (value: unknown, date: string): boolean => {
   if (value === null || typeof value !== "object" || value instanceof Money) return true;
   return Object.entries(value).every(([key, v]) => key === "asOf" && typeof v === "string"
@@ -273,7 +265,7 @@ const guardId = (result: ReturnType<typeof qualify>, binding: SourceBinding) => 
     : result.obligations.map(o => o.claimId).sort())}`;
 
 function streamFor(b: ConfirmedMedicareBankPremium): RecurringExpenseStream {
-  const o = b.obligation, trace = `${bindingPrefix}${b.householdExpenseSource ? `sha256:${sha256(canonicalSerialize(b))}` : canonicalSerialize(b)}`;
+  const o = b.obligation, { binding, sourceTraceRefs } = medicareBankStreamLineage(b);
   return {
     id: b.expenseId, ownerId: domainId("person", b.householdExpenseSource ? o.payerId : o.personId), paymentAccountId: b.bank.accountId,
     ...(b.householdExpenseSource ? { householdExpenseSource: b.householdExpenseSource } : {}),
@@ -281,11 +273,10 @@ function streamFor(b: ConfirmedMedicareBankPremium): RecurringExpenseStream {
     start: at(o.period.start), end: at(o.period.endExclusive),
     recurrence: { kind: "utc_monthly", anchor: at(o.effectiveAt), invalidDayPolicy: "skip" },
     inflationRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()), inflationBaseAt: at(o.effectiveAt),
-    fundingPolicy: createFundingPolicy({ id: fundingPolicyId(trace), orderedSources: [{ kind: "cash_account", accountId: b.bank.accountId }],
+    fundingPolicy: createFundingPolicy({ id: fundingPolicyId(binding), orderedSources: [{ kind: "cash_account", accountId: b.bank.accountId }],
       allowPartial: false, insufficientFundsBehavior: "unfunded" }),
     primitiveIds: { ...b.primitiveIds }, settlementPriority: b.settlementPriority,
-    sourceTraceRefs: [...new Set([`${prefix}${o.claimId}`, trace, ...o.traceRefs, o.claimId,
-      b.bank.evidence.ruleSnapshotId, b.payable.evidence.ruleSnapshotId])].sort().map(s => calculationTraceRef(calculationTraceId(s))),
+    sourceTraceRefs,
   };
 }
 

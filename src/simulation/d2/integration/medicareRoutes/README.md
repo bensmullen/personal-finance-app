@@ -143,6 +143,9 @@ household Medicare document. The actual SSA instructions cover only positive
 SSA deductions. The member projection retains BANK and zero elections and
 their raw evidence. The whole household original retains the other payer
 and BANK facts.
+Native qualification requires canonical Person IDs for the full roster and
+canonical account IDs for every selected BANK route, including zero rows.
+Zeros and exclusions require no physical expense address.
 
 Each elected B/D candidate is evaluated against independent original
 inventories on its applicable premium and SSA collection dates. Qualification
@@ -154,7 +157,15 @@ zero or SSA siblings. A non-B/D original binds its confirmation through
 reader alone cannot supply that confirmation.
 
 The BANK publisher supplies the expected recognition and settlement journals
-and occurrence. The occurrence key binds the canonical scenario ID, actual
+and occurrence. Both journals and every leg must carry the same normalized
+lineage. Required traces include the canonical Part claim and BANK marker,
+the binding digest of the ordered full confirmation with its source address,
+the obligation and BANK/payable source traces, and the five VS2 expense traces
+for base, inflation assumption, inflation index zero, inflation link, and
+recurrence. Event-specific lineage may add traces. Conflicting BANK and VS2
+expense identities invalidate the original. The actual VS2 writer still
+requires exact journal equality at execution, including any runtime event
+lineage. The occurrence key binds the canonical scenario ID, actual
 instant, expense, and recurrence primitive. Both event types independently
 check the named BANK permission and selected source pin. The `verify()`
 closure repeats the captured source reads at the bound observation. Use

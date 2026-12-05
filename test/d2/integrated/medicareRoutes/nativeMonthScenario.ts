@@ -1,6 +1,7 @@
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction,
   type AccountingLegDraft } from "../../../../src/accounting/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
+import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 import type { SsaDeductionSource } from "../../../../src/semantics/settlement.js";
 import type { HouseholdBankEventContext } from "../../../../src/state/index.js";
 import { canonicalSerialize, runId, scenarioId } from "../../../../src/simulation/run.js";
@@ -45,14 +46,28 @@ function deductionSource(s: PremiumSource, ruleFamily: string, scopeId: string):
     publishedAt: at(s.asOf), knownAt: at(s.asOf), ruleFamily, scopeId };
 }
 
+// Independent journal oracle, following the standalone IRMAA fixture's ordering.
+const sortFacts = (value: unknown): unknown => {
+  if (Array.isArray(value)) return value.map(sortFacts).sort((a, b) => canonicalSerialize(a).localeCompare(canonicalSerialize(b)));
+  if (value && Object.getPrototypeOf(value) === Object.prototype)
+    return Object.fromEntries(Object.entries(value).map(([key, fact]) => [key, sortFacts(fact)]));
+  return value;
+};
+
 function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdExpenseSourceRef,
   context: HouseholdBankEventContext): HouseholdExpenseOriginal {
   const { expenseId, obligation, primitiveIds, payable } = facts;
   const { eventAt, eventId, asOf, dataCutoff } = context;
   const claimId = `obligation:recognition:expense:${expenseId}:${eventAt}`;
-  const traceRefs = freezeTraceRefs([...new Set([...obligation.traceRefs, obligation.claimId,
+  const ordered = sortFacts({ ...facts, householdExpenseSource: sourceRef });
+  const traceRefs = freezeTraceRefs([
+    `d2:medicare-bank-key:${obligation.claimId}`,
+    `d2:medicare-bank-binding:sha256:${sha256(canonicalSerialize(ordered))}`,
+    ...obligation.traceRefs, obligation.claimId,
     facts.bank.evidence.ruleSnapshotId, payable.evidence.ruleSnapshotId,
-    `vs2:expense:${expenseId}:base`, `vs2:expense:${expenseId}:recurrence`])]
+    `vs2:expense:${expenseId}:base`, `vs2:expense:${expenseId}:inflation-assumption`,
+    `vs2:expense:${expenseId}:inflation-index:0`, `vs2:expense:${expenseId}:inflation-linked`,
+    `vs2:expense:${expenseId}:recurrence`]
     .map(ref => calculationTraceRef(calculationTraceId(ref))))!;
   const tx = (id: string, type: string, legs: readonly AccountingLegDraft[]) => createAccountingTransaction({
     id: accountingTransactionId(id), date: eventAt, type, traceRefs,

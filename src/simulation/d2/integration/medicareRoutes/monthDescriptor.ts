@@ -189,6 +189,10 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
   observation?: Observation, claimed?: MedicareRouteMonthDescriptor): QualifiedMedicareRouteMonth {
   const { reference, runId, scenarioId } = input;
   const { householdId, asOf, dataCutoff, period } = reference.query;
+  for (const member of source.document.request.premiums.memberIds) id("person", member);
+  for (const row of source.inventory.obligations) {
+    if (row.route.kind === "BANK") id("account", row.route.accountId);
+  }
   const current = immutableConfiguration(observation ?? { asOf, dataCutoff });
   const context = (personId: string, bankAccountId: string, direction: HouseholdBankEventContext["direction"],
     eventId: string, date: string): HouseholdBankEventContext => immutableConfiguration({
@@ -235,7 +239,8 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     const c = context(row.payerId, row.route.accountId, "debit", `settlement:${physicalClaimId}`, row.collectionAt);
     const observed = observeNativeMixedBankEvent({ context: c, scenarioId, expenseId: address.expenseId, source: address.source,
       legal: memberLegal.get(row.personId) ?? [], expected }, current);
-    const descriptor: BankDescriptor = { ...address, eventId: c.eventId, eventAt: c.eventAt, personId: row.personId,
+    const descriptor: BankDescriptor = { ...address, eventId: c.eventId, eventAt: c.eventAt,
+      personId: observed.expectedExpense.witness.beneficiary,
       payerId: c.personId, bankAccountId: c.bankAccountId, physicalClaimId: observed.expectedExpense.claimId, expenseDigest: observed.expenseDigest,
       bankRoute: observed.bankRoute };
     return { candidate: { context: c, confirmation: observed.confirmation }, descriptor, verify: observed.verify };
