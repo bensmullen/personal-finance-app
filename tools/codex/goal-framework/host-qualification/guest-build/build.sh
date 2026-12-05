@@ -169,6 +169,14 @@ if [[ $mode == config-only ]]; then
   python3 "$recipe/config-evidence.py" publish "$work" "$evidence" "$destination" "$@"
   exit 0
 fi
+bounded "build private host elfutils" "${build[@]}" host-elfutils </dev/null
+bounded "check private host ELF readiness" python3 "$recipe/audit.py" host-elf "$work"
+cat -- "$work/phase.log"
+bounded "configure Linux kernel" "${build[@]}" linux-configure </dev/null
+bounded "check resolved Linux kernel configuration" python3 "$recipe/audit.py" kernel-config \
+  "$out/build/linux-6.12.117/.config"
 bounded "build pinned guest" "${build[@]}"
+bounded "record final source and license declarations" /bin/bash -c \
+  'dest=$1; shift; exec "$@" > "$dest"' bash "$work/packages.json" "${build[@]}" -s show-info
 bounded "audit and stage candidate artifacts" python3 "$recipe/audit.py" "$work" "$out" "$probe" "$@"
 mv -- "$work/publish" "$destination"

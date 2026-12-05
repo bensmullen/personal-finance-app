@@ -3,11 +3,16 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
+import shutil
+import signal
 import stat
 import subprocess
 import sys
+import tempfile
 
 from source import KEY_SHA, PINS, RELEASE, RELEASE_COMMIT, RELEASE_SHA, RELEASE_URL, SIGN_SHA
+from source import check_download_plan, check_host_admissions
 from source import SIGNER, digest, require
 
 LIMIT = 256 * 1024 * 1024
@@ -83,10 +88,11 @@ def check_buildroot_config(root):
                "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y", "BR2_SHARED_LIBS=y",
                'BR2_KERNEL_MIRROR="https://www.kernel.org/pub"', 'BR2_BACKUP_SITE=""',
                'BR2_PACKAGE_BUSYBOX_CONFIG="busybox.config"',
-               "BR2_LINUX_KERNEL_BZIMAGE=y", "BR2_PACKAGE_PYTHON3=y", "BR2_PACKAGE_BUSYBOX=y",
+               "BR2_LINUX_KERNEL_BZIMAGE=y", "BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y",
+               "BR2_PACKAGE_PYTHON3=y", "BR2_PACKAGE_BUSYBOX=y",
                'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.117"', "BR2_PACKAGE_PYTHON3_PY_ONLY=y")
     config_off(root, "BR2_TOOLCHAIN_BUILDROOT", "BR2_PACKAGE_DROPBEAR", "BR2_PACKAGE_OPENSSH",
-               "BR2_PACKAGE_DHCPCD", "BR2_PACKAGE_DHCP", "BR2_TARGET_ROOTFS_TAR")
+               "BR2_PACKAGE_DHCPCD", "BR2_PACKAGE_DHCP", "BR2_TARGET_ROOTFS_TAR", "BR2_PACKAGE_ELFUTILS")
 
 
 def busybox_values(config):
@@ -152,9 +158,7 @@ def check_busybox_resolution(resolved, fixed):
     check_busybox_transition(resolved, fixed, {"CONFIG_USE_BB_CRYPT_SHA": "y"})
 
 
-def check_configs(configs):
-    check_buildroot_config(configs["buildroot"])
-    kernel, busybox = (configs[name] for name in ("linux", "busybox"))
+def check_kernel_config(kernel):
     config_has(kernel, *(f"CONFIG_{name}=y" for name in (
         "64BIT", "X86_64", "GENERIC_CPU", "BINFMT_ELF", "BINFMT_SCRIPT", "BLK_DEV_INITRD", "DEVTMPFS", "PROC_FS",
         "TMPFS", "FUSE_FS", "VIRTIO_FS", "PCI", "ACPI", "VIRTIO", "VIRTIO_PCI", "VIRTIO_MMIO",
@@ -162,7 +166,99 @@ def check_configs(configs):
     require(not re.search(r"^CONFIG_[A-Z0-9_]+=m$", kernel, re.MULTILINE), "loadable kernel module")
     config_off(kernel, "CONFIG_MODULES", "CONFIG_IPV6", "CONFIG_IP_PNP", "CONFIG_VIRTIO_NET",
                "CONFIG_ETHERNET", "CONFIG_WLAN")
-    check_busybox(busybox)
+
+
+def check_configs(configs):
+    check_buildroot_config(configs["buildroot"])
+    check_kernel_config(configs["linux"])
+    check_busybox(configs["busybox"])
+
+
+def host_command(label, command, env, scratch):
+    def bound_files():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (128 * 1024, 128 * 1024))
+
+    with tempfile.TemporaryFile(dir=scratch) as output, tempfile.TemporaryFile(dir=scratch) as errors:
+        with subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL,
+                              stdout=output, stderr=errors, start_new_session=True,
+                              preexec_fn=bound_files) as process:
+            try:
+                status = process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise ValueError(f"host ELF {label} timed out") from None
+        errors.seek(0)
+        require(status == 0, f"host ELF {label} failed: {ascii(errors.read(512).decode('utf-8', 'replace'))}")
+        output.seek(0)
+        report = output.read(16385)
+        require(len(report) <= 16384, f"host ELF {label} output exceeds allowance")
+        return report.decode("ascii").strip()
+
+
+def check_host_elf(work):
+    host = work.resolve(strict=True) / "output/host"
+    require(host.is_dir() and host.resolve(strict=True) == host, "unsafe private host ELF tree")
+
+    def private_file(relative):
+        path = host / relative
+        require(path.is_file(), f"missing private host ELF file {relative}")
+        resolved = path.resolve(strict=True)
+        require(resolved.parent == path.parent, f"unsafe private host ELF file {relative}")
+        return resolved
+
+    private_file("include/libelf.h")
+    private_file("include/gelf.h")
+    pc = private_file("lib/pkgconfig/libelf.pc")
+    library = private_file("lib/libelf.so")
+    with library.open("rb") as contents:
+        require(contents.read(4) == b"\x7fELF", "private libelf.so is not ELF")
+    pkgconfig = private_file("bin/pkg-config")
+    private_file("bin/pkgconf")
+    include = host / "include"
+    lib = host / "lib"
+    # Match pinned Buildroot HOST_MAKE_ENV and Linux HOSTCC search flags.
+    # The wrapper otherwise defaults to the target staging directories.
+    host_path = os.environ["PATH"]
+    compiler = shutil.which("gcc", path=host_path)
+    require(compiler is not None, "missing Buildroot host compiler gcc")
+    env = {
+        "PATH": f"{host}/bin:{host}/sbin:{host_path}", "LANG": "C.UTF-8", "GIT_DIR": ".",
+        "PKG_CONFIG": str(host / "bin/pkg-config"), "PKG_CONFIG_SYSROOT_DIR": "/",
+        "PKG_CONFIG_ALLOW_SYSTEM_CFLAGS": "1", "PKG_CONFIG_ALLOW_SYSTEM_LIBS": "1",
+        "PKG_CONFIG_LIBDIR": f"{lib}/pkgconfig:{host}/share/pkgconfig",
+    }
+    # The pinned wrapper locates pkgconf relative to its invocation path.
+    require(pkgconfig == host / "bin/pkg-config", "misbound private host pkg-config wrapper")
+    with tempfile.TemporaryDirectory(prefix="host-elf-", dir=work) as directory:
+        scratch = Path(directory)
+        env["TMPDIR"] = directory
+
+        def pkg(option):
+            return host_command(f"pkg-config {option}", [pkgconfig, option, "libelf"], env, scratch)
+
+        require(pkg("--modversion") == "0.193", "unexpected private libelf version")
+        require(pkg("--path") == str(pc), "pkg-config selected mismatched libelf metadata")
+        cflags, libs = pkg("--cflags").split(), pkg("--libs").split()
+        require(cflags == [f"-I{include}"] and libs == [f"-L{lib}", "-lelf"],
+                "pkg-config returned nonprivate or unexpected libelf flags")
+        witness = scratch / "link.c"
+        witness.write_text(
+            "#include <libelf.h>\n#include <gelf.h>\n"
+            "int main(void) {\n"
+            "    GElf_Ehdr header;\n"
+            "    return elf_version(EV_CURRENT) == EV_NONE || gelf_getehdr((Elf *)0, &header) == 0;\n"
+            "}\n", encoding="ascii")
+        trace = host_command("compile/link", [compiler, "-O2", "-isystem", include,
+                             f"-L{lib}", f"-Wl,-rpath,{lib}", *cflags, witness,
+                             *libs, "-Wl,-t", "-o", scratch / "link"], env, scratch)
+        selected = [Path(line) for line in trace.splitlines() if re.search(r"/libelf\.(?:so|a)\b", line)]
+        require(selected and all(path.is_absolute() and path.is_file()
+                                 and path.resolve(strict=True) == library for path in selected),
+                "linker did not select the private libelf.so")
+    print("GF-06 host ELF ready: libelf 0.193, private headers and pkg-config, private libelf.so linked")
 
 
 def check_kernel(kernel):
@@ -407,31 +503,37 @@ def file_evidence(path):
     return {"bytes": path.stat().st_size, "sha256": digest(path)}
 
 
+def source_inventory(work):
+    paths = sorted((work / "admitted").iterdir())
+    require(0 < len(paths) <= 256, "incomplete source admission inventory")
+    records = [json.loads(bounded_bytes(path, 4096)) for path in paths]
+    require(PINS.keys() <= {record["name"] for record in records},
+            "incomplete source admission inventory")
+    cached = {(path.name, digest(path)) for path in (work / "dl").glob("*/*")
+              if path.is_file() and not path.name.startswith(".")}
+    require(cached == {(item["name"], item["sha256"]) for item in records},
+            "download inventory differs from admitted Buildroot source bytes")
+    package_info, host_sources = check_download_plan(work / RELEASE.removesuffix(".tar.xz"), work / "packages.json")
+    check_host_admissions(host_sources, records)
+    return package_info, records
+
+
 def publish(work, out, probe, commit, tree, run, attempt, image, image_version):
     from source import RECIPE
 
-    publish_dir = work / "publish"
-    publish_dir.mkdir()
     configs = configurations(out)
     check_configs(configs)
     check_busybox_resolution(read_busybox_config(work / "buildroot-2025.02.20/busybox.config"),
                              configs["busybox"])
+    package_info, records = source_inventory(work)
+    publish_dir = work / "publish"
+    publish_dir.mkdir()
     kernel = bounded_bytes(out / "images/bzImage")
     check_kernel(kernel)
     (publish_dir / "kernel").write_bytes(kernel)
     ramdisk = publish_dir / "initramfs"
     table = stage(out, probe, ramdisk)
     files = audit_archive(bounded_bytes(ramdisk), bounded_bytes(probe, 64 * 1024), work / "audit")
-    records = [json.loads(bounded_bytes(path, 4096)) for path in sorted((work / "admitted").iterdir())]
-    require(0 < len(records) <= 256 and PINS.keys() <= {record["name"] for record in records},
-            "incomplete source admission inventory")
-    cached = {(path.name, digest(path)) for path in (work / "dl").glob("*/*")
-              if path.is_file() and not path.name.startswith(".")}
-    require(cached == {(item["name"], item["sha256"]) for item in records},
-            "download inventory differs from admitted Buildroot source bytes")
-    package_info = json.loads(bounded_bytes(work / "packages.json", 512 * 1024))
-    require(isinstance(package_info, dict) and {"busybox", "linux", "python3"} <= package_info.keys(),
-            "missing package source and license metadata")
     require(all(package_info[name].get("licenses") for name in ("busybox", "linux", "python3")),
             "incomplete core license declarations")
     packages = {name: {key: value for key, value in info.items()
@@ -487,6 +589,10 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "configure":
             check_buildroot_config(bounded_bytes(Path(sys.argv[2]), 512 * 1024).decode("utf-8"))
+        elif len(sys.argv) == 3 and sys.argv[1] == "host-elf":
+            check_host_elf(Path(sys.argv[2]))
+        elif len(sys.argv) == 3 and sys.argv[1] == "kernel-config":
+            check_kernel_config(bounded_bytes(Path(sys.argv[2]), CONFIG_LIMIT).decode("utf-8"))
         else:
             work, out, probe, *binding = sys.argv[1:]
             publish(Path(work), Path(out), Path(probe), *binding)
