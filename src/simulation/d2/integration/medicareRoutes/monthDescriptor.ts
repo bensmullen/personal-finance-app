@@ -1,6 +1,8 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { domainId } from "../../../../identity/index.js";
-import type { HouseholdBankEventContext, HouseholdBankRoutePin } from "../../../../state/index.js";
+import { medicareRouteInventoryKey, type HouseholdBankEventContext, type HouseholdBankRoutePin,
+  type MedicareRouteDueExpectation } from "../../../../state/index.js";
+import { claimId } from "../../../../semantics/identity.js";
 import { instant } from "../../../../time/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
@@ -186,7 +188,7 @@ export function nativeMonthInput(input: MedicareRouteNativeMonthInput, observati
 }
 
 export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source: MonthSource,
-  observation?: Observation, claimed?: MedicareRouteMonthDescriptor): QualifiedMedicareRouteMonth {
+  observation?: Observation, claimed?: MedicareRouteMonthDescriptor) {
   const { reference, runId, scenarioId } = input;
   const { householdId, asOf, dataCutoff, period } = reference.query;
   for (const member of source.document.request.premiums.memberIds) id("person", member);
@@ -243,7 +245,7 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
       personId: observed.expectedExpense.witness.beneficiary,
       payerId: c.personId, bankAccountId: c.bankAccountId, physicalClaimId: observed.expectedExpense.claimId, expenseDigest: observed.expenseDigest,
       bankRoute: observed.bankRoute };
-    return { candidate: { context: c, confirmation: observed.confirmation }, descriptor, verify: observed.verify };
+    return { ...observed, candidate: { context: c, confirmation: observed.confirmation }, descriptor };
   });
   const plan: MedicareRouteEventPlan = bindMedicareRouteEvents({ reference, runId, request: source.document.request,
     ssa: ssa.map(entry => entry.candidate), bank: bank.map(entry => entry.candidate) }, source);
@@ -262,6 +264,37 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     digest: irmaaOriginalDigest({ domain: facts.version, orderedDescriptor: canonicalSerialize(facts) }) });
   need(claimed === undefined || canonicalSerialize(claimed) === canonicalSerialize(descriptor),
     "Historical native Medicare month descriptor differs from independent reconstruction");
+  const monthKey = descriptor.monthKey;
+  const due = { version: "medicare-route-due/v1", monthKey } as const;
+  const midnight = (date: string) => instant(`${date}T00:00:00.000Z`);
+  const exclusions = new Map<string, typeof plan.excluded[number][]>();
+  for (const row of plan.excluded) {
+    const member = exclusions.get(row.personId) ?? [];
+    member.push(row);
+    exclusions.set(row.personId, member);
+  }
+  const expected: MedicareRouteDueExpectation[] = [
+    ...source.document.request.inventories.map((inventory): MedicareRouteDueExpectation => ({
+      key: medicareRouteInventoryKey(householdId, inventory.personId, period.start),
+      record: { ...due, kind: "inventory", eventAt: midnight(inventory.eventAt),
+        personId: domainId("person", inventory.personId),
+        inventoryDigest: irmaaOriginalDigest({ domain: "medicare-route-member-inventory/v1", inventory }),
+        excluded: (exclusions.get(inventory.personId) ?? []).map(({ part, reason, sourceId }) => ({ part, reason, sourceId })) },
+    })),
+    ...plan.zero.map((row): MedicareRouteDueExpectation => ({
+      key: row.claimId, record: { ...due, kind: "zero", eventAt: midnight(row.collectionAt),
+        claimId: claimId(row.claimId), evidenceDigest: irmaaOriginalDigest({ domain: "medicare-route-zero/v1", row }) },
+    })),
+    ...ssa.map(({ descriptor: event, expectedPayment, conditional }): MedicareRouteDueExpectation => ({
+      key: event.paymentClaimId, kind: "ssa", eventAt: event.eventAt, payment: expectedPayment,
+      net: conditional.conditionalNetPayable, positivePartClaimIds: expectedPayment.requests.map(r => r.claim.id).sort(),
+    })),
+    ...bank.map(({ descriptor: event, expectedExpense, candidate, bankRoute }): MedicareRouteDueExpectation => ({
+      key: event.claimId, kind: "bank", eventAt: event.eventAt, expense: expectedExpense,
+      context: candidate.context, route: bankRoute, payableId: candidate.confirmation.payable.liabilityId,
+      amount: candidate.confirmation.obligation.memberObligation,
+    })),
+  ];
   const checks = [...ssa, ...bank].map(entry => entry.verify);
   const verifyRoute = source.verify;
   const verify = () => {
@@ -269,5 +302,5 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     verifyRoute();
   };
   verify();
-  return Object.freeze({ descriptor, plan, verify });
+  return Object.freeze({ descriptor, plan, verify, expected });
 }

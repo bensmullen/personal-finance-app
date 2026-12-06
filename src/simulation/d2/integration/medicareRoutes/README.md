@@ -204,3 +204,39 @@ qualifies its own event-specific instructions and independently reconciles raw
 legal facts and source identities for the actual date. Legal candidate digests
 can differ across SSA and premium event dates. #149 retains shared posting
 authority and final D2 acceptance.
+
+## Authoritative Medicare route archive
+
+An archive stores one `medicare-route-month/v1` descriptor per
+`["medicare-month", householdId, monthStart]` and an append-only
+`medicareRouteDueCoverage` map. Each `medicare-route-due/v1` record has a
+month key and an exact due instant. The record keys and evidence are:
+
+| Kind | Key | Evidence |
+| --- | --- | --- |
+| Inventory | `["medicare-inventory", householdId, personId, monthStart]` | Person ID, member inventory commitment, and exact ordered Part exclusions with their reasons and source IDs |
+| Zero | Canonical Part claim ID | Commitment to the independently sourced zero obligation, including its collection route and date |
+| SSA | Canonical payment claim ID | Existing payment key and posted transaction ID, plus the exact sorted positive Part claim IDs |
+| BANK paid | Canonical Part claim ID | Expense, occurrence and physical claim IDs, and both posted transaction IDs. The existing paid-v2 proof binds both journals |
+| BANK unfunded | Canonical Part claim ID | Expense, occurrence and physical claim IDs, and the actual recognition journal. The full claim remains outstanding |
+
+Both `medicareRouteMonths` and `medicareRouteDueCoverage` are absent on legacy state. Otherwise both are nonempty,
+each month has at least one due record, and every entry has its own state
+idempotency commitment. The commitment includes the exact map key and value
+and uses a distinct namespace for month and due records. Checkpoints share
+immutable indexed roots and encode appended entries. The descriptor holds
+source addresses once per month. Due records do not carry original
+publications, legal tables, event plans, or a second SSA journal.
+
+Archive admission reconstructs independent originals through the registered
+Medicare route history owner and compares the expected events with committed
+claims, identities, payment records and proofs. Source reads are rechecked
+after comparison. The configured frontier validator independently enumerates
+due events before its exclusive boundary and checks inherited coverage.
+Inventory and zero coverage have no monetary effect.
+
+This archive is inactive in household execution and portable replay. Existing
+SSA and BANK writers retain their exclusive-route and source admission rules.
+The archive neither schedules events nor confers posting authority. Mixed
+execution requires both writers and configured frontier admission to be
+integrated together.

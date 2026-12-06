@@ -1,4 +1,5 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
+import { registerMedicareRouteHistoryAuthority } from "../../../../state/index.js";
 import { civilDate, instant, type CivilDate, type Instant } from "../../../../time/index.js";
 import { Money, money } from "../../../../values/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
@@ -661,17 +662,19 @@ export function qualifyMedicareRouteEventPlan(input: MedicareRouteEventPlanInput
 /** Prepare a conditional month against the actual registered native event originals. */
 export function prepareMedicareRouteMonthDescriptor(input: MedicareRouteNativeMonthInput,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  return qualifyNativeMonth(input, observation);
+  const { descriptor, plan, verify } = qualifyNativeMonth(input, observation);
+  return Object.freeze({ descriptor, plan, verify });
 }
 
 /** Reconstruct the entire historical descriptor at the supplied observation. */
 export function qualifyMedicareRouteMonthDescriptor(descriptor: MedicareRouteMonthDescriptor,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  return qualifyNativeMonth(descriptor, observation, descriptor);
+  const { descriptor: reconstructed, plan, verify } = qualifyNativeMonth(descriptor, observation, descriptor);
+  return Object.freeze({ descriptor: reconstructed, plan, verify });
 }
 
 function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: Observation,
-  claimed?: MedicareRouteMonthDescriptor): QualifiedMedicareRouteMonth {
+  claimed?: MedicareRouteMonthDescriptor) {
   return qualified(() => {
     const address = nativeMonthInput(input, observation, claimed !== undefined);
     const observed = immutableConfiguration(observation);
@@ -680,3 +683,10 @@ function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: 
     return Object.freeze({ ...result, verify: () => qualified(result.verify) });
   });
 }
+
+registerMedicareRouteHistoryAuthority({
+  qualify(descriptor, observation) {
+    const { expected, verify } = qualifyNativeMonth(descriptor, observation, descriptor);
+    return Object.freeze({ expected, verify });
+  },
+});

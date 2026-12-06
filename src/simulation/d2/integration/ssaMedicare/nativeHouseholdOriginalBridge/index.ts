@@ -3,7 +3,8 @@ import { ValidationError } from "../../../../../diagnostics/index.js";
 import { claimId, settlementId } from "../../../../../semantics/identity.js";
 import type { SsaDeductionSource, SsaPayableEvidence } from "../../../../../semantics/settlement.js";
 import { registerHouseholdEconomicOriginalAuthority, ssaMedicarePaymentJournal,
-  type HouseholdBankEventContext, type HouseholdEconomicWitness } from "../../../../../state/index.js";
+  type HouseholdBankEventContext, type HouseholdBankRoutePin, type HouseholdEconomicWitness,
+  type NativeHouseholdPostingAttachment } from "../../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../../time/index.js";
 import { Currency, DecimalAmount, money, Money, Ratio, RoundingPolicy } from "../../../../../values/index.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
@@ -132,6 +133,21 @@ function readCurrent<T>(reader: Reader<T> | undefined, context: HouseholdBankEve
 
 type Observation = Pick<HouseholdBankEventContext, "asOf" | "dataCutoff">;
 
+function nativeSsaAttachment(c: HouseholdBankEventContext, route: HouseholdBankRoutePin,
+  ssaPublisherId: string, ssa: Publication<unknown>, medicarePublisherId: string,
+  medicare: Publication<unknown>): NativeHouseholdPostingAttachment {
+  const witness = (family: "ssa" | "medicare", publisherId: string, original: Publication<unknown>): HouseholdEconomicWitness => ({
+    original: { version: "household-economic-original/v1", family, publisherId, sourceId: original.id,
+      revisionId: original.revision, digest: irmaaOriginalDigest(original) },
+    source: { kind: "organization", id: original.issuer }, payer: family === "ssa"
+      ? { kind: "organization", id: original.issuer } : { kind: "person", id: c.personId },
+    beneficiary: c.personId,
+  });
+  return { version: "native-household-posting/v1", transactionId: accountingTransactionId(c.eventId),
+    family: "ssa", cashRole: "bank", context: c, route,
+    originals: [witness("ssa", ssaPublisherId, ssa), witness("medicare", medicarePublisherId, medicare)] };
+}
+
 function originalPayable(s: SsaInstallmentOriginal, award: CoordinatedPayableAward, c: HouseholdBankEventContext): SsaPayableEvidence {
   const quoted = award.quotedAward;
   requireOriginal(s.withholding.awardId === quoted.awardId && s.withholding.workerRecordId === quoted.workerRecordPersonId &&
@@ -204,21 +220,11 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
   const { publisherId, sourceId } = s.bank;
   const bankRoute = () => qualifyHouseholdBankRoute(publisherId, sourceId, c);
   const route = bankRoute();
-  const witness = (family: "ssa" | "medicare", publisherId: string, original: Publication<unknown>): HouseholdEconomicWitness => ({
-    original: { version: "household-economic-original/v1", family, publisherId, sourceId: original.id,
-      revisionId: original.revision, digest: irmaaOriginalDigest(original) },
-    source: { kind: "organization", id: original.issuer }, payer: family === "ssa"
-      ? { kind: "organization", id: original.issuer } : { kind: "person", id: c.personId },
-    beneficiary: c.personId,
-  });
   const raw: SsaMedicarePaymentFacts = { a1, award, c2, payable, deductions, bankCashBefore: input.bankCashBefore,
     rightSettlementId: `ssa-settlement:${award.claimId}`,
     bank: { classification: "BANK", accountId: c.bankAccountId, householdId: c.householdId, personId: c.personId },
     originalSources: { mode: input.mode, dataCutoff: c.dataCutoff, ssa: s.award, irmaa: m.surchargeOriginals },
-    nativeHousehold: { version: "native-household-posting/v1", transactionId: accountingTransactionId(c.eventId),
-      family: "ssa", cashRole: "bank", context: c, route, originals: [
-        witness("ssa", input.ssaPublisherId, ssa.selected), witness("medicare", input.medicarePublisherId, medicare.selected),
-      ] },
+    nativeHousehold: nativeSsaAttachment(c, route, input.ssaPublisherId, ssa.selected, input.medicarePublisherId, medicare.selected),
   };
   let checkDomainSources: (() => void) | undefined;
   const payment = qualifyRawPayment(raw, householdId, personId, dataCutoff, input, observation,
@@ -416,6 +422,9 @@ export function observeNativeMixedSsaEvent(input: {
   const moved = !same(c, observed);
   requireOriginal(!moved || same(bankRead(observed), bankRoute));
   return { candidate: { context: c, award, ssaPin: s.award, deductions }, conditional: batch.conditional,
+    expectedPayment: { payable, right: batch.right, requests: batch.requests, bankAccountId: c.bankAccountId,
+      rightSettlementId: settlementId(`ssa-settlement:${award.claimId}`),
+      nativeHousehold: nativeSsaAttachment(c, bankRoute, ssaPublisherId, ssa.selected, medicarePublisherId, medicare.selected) },
     ssa: ssa.commitment, medicare: medicare.commitment, bankRoute, verify: () => {
       native.verify();
       ssa.verify();
