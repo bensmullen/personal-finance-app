@@ -1,10 +1,13 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { claimId } from "../../../../src/semantics/identity.js";
+import { generatedOccurrenceKey } from "../../../../src/identity/index.js";
+import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
+import { claimId, idempotencyKey, recognitionId, settlementId } from "../../../../src/semantics/identity.js";
 import {
   applyAccountingTransactionAtomically, assertMedicareRouteHistoryFrontier, authoritativeCheckpointDelta,
   cloneAuthoritativeState, createAuthoritativeState, createIndexedExecutionState, materializeExecutionState,
   medicareRouteDueCommitmentKey, medicareRouteInventoryKey, medicareRouteMonthCommitmentKey,
-  observeMedicareRouteHistory, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint,
+  observeMedicareRouteHistory, registerAuthoritativeIdentity, restoreAuthoritativeCheckpointDelta,
+  snapshotAuthoritativeCheckpoint, validateMedicareRouteHistoryStructure,
   type AuthoritativeCheckpointDelta, type AuthoritativeState, type MedicareRouteDueRecord,
 } from "../../../../src/state/index.js";
 import { irmaaOriginalDigest } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
@@ -29,6 +32,7 @@ const bd = book.author("2026-06", [{ award: false, ssaParts: [], base: { part_b:
 const partA = book.author("2026-06", [{ award: false, elected: ["part_a"], base: { part_a: "10.17" } }]);
 const ssaBd = book.author("2026-06", [{ ssaParts: ["part_b", "part_d"] }]);
 const ssaNone = book.author("2026-06", [{ elected: [] }]);
+const otherMember = book.author("2026-06", [{ award: false, elected: [] }, { ssaParts: ["part_b", "part_d"] }]);
 const zero = book.author("2026-06", [{ award: false, elected: ["part_a"], base: { part_a: "0" } }]);
 const inventoryMonths = Array.from({ length: 24 }, (_, n) => book.author(
   `${2026 + Math.floor(n / 12)}-${String(1 + n % 12).padStart(2, "0")}`, [{ award: false, elected: [] }]));
@@ -43,7 +47,7 @@ const empty = () => createAuthoritativeState();
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
-  for (const month of [bd, partA, ssaBd, ssaNone, zero, ...inventoryMonths]) {
+  for (const month of [bd, partA, ssaBd, ssaNone, otherMember, zero, ...inventoryMonths]) {
     delete month.publishers.controls.route;
     month.reset();
   }
@@ -98,9 +102,14 @@ function runBank(month: Month, cash: string) {
     expect(recognition).toEqual(original.recognition);
     const proof = result.state.d2PostedTransactions?.[original.settlement.id];
     amounts.push(confirmation.obligation.memberObligation.amount.toString());
+    const occurrenceId = result.state.identities.generatedOccurrenceKeys.find(id => id === original.occurrenceId);
+    if (occurrenceId === undefined) throw new Error("BANK writer omitted the independent expense occurrence");
+    expect(occurrenceId).toBe(original.occurrenceId);
+    expect(occurrenceId).toBe(generatedOccurrenceKey({ scenarioId: runContext.scenarioId, scheduledAt: recognition.date,
+      primitiveInstanceId: confirmation.primitiveIds.recurrence, semanticEffectType: "expense-recognition", economicTargetId: address.expenseId }));
     const base = { version: "medicare-route-due/v1", monthKey: prepared.descriptor.monthKey,
       eventAt: recognition.date, claimId: claimId(address.claimId), expenseId: address.expenseId,
-      physicalClaimId: claimId(original.claimId), occurrenceId: original.occurrenceId } as const;
+      physicalClaimId: claimId(original.claimId), occurrenceId } as const;
     rows[address.claimId] = proof
       ? { ...base, kind: "bank_paid", recognitionTransactionId: recognition.id, settlementTransactionId: proof.transaction.id }
       : { ...base, kind: "bank_unfunded", recognition };
@@ -108,6 +117,64 @@ function runBank(month: Month, cash: string) {
       .toEqual(proof ? money("0") : confirmation.obligation.memberObligation);
   }
   return { ...prepared, rows, result, runContext, kernel, amounts };
+}
+
+function runSsa(month: Month) {
+  const prepared = prepare(month.input), { descriptor } = prepared;
+  const { query } = descriptor.reference;
+  const { kernel, context, state } = nativeIrmaaFixture(1, "1000");
+  const event = descriptor.ssa[0]!;
+  const opening = createAuthoritativeState({ ...state, accounts: { ...state.accounts,
+    [event.bankAccountId]: { id: event.bankAccountId, kind: "checking", ownerId: household, cash: money("1000") } } });
+  const base = applyHouseholdExecutionOverlay(kernel, { reconciledOpeningState: opening });
+  const runContext = createRunContext({ ...context, runId: descriptor.runId, scenarioId: descriptor.scenarioId,
+    asOf: query.asOf, dataCutoff: query.dataCutoff });
+  const { ssaPublisherId, medicarePublisherId, personId, bankAccountId, eventAt, eventId } = event;
+  const result = runHouseholdKernel({ runContext, resultTier: "detail", kernel: attachSsaMedicare(base, {
+    householdId: household, personId, payments: [], nativePayments: [{ ssaPublisherId, medicarePublisherId, personId, bankAccountId, eventAt, eventId }],
+  }) });
+  expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+  const [payment] = Object.values(result.state.ssaMedicarePayments ?? {});
+  if (payment === undefined) throw new Error("Expected the native SSA payment");
+  const rows = nonmonetaryRows(month, prepared);
+  rows[event.paymentClaimId] = { version: "medicare-route-due/v1", kind: "ssa", eventAt, monthKey: descriptor.monthKey,
+    paymentClaimId: claimId(event.paymentClaimId), paymentKey: payment.id, transactionId: payment.transaction.id,
+    positivePartClaimIds: payment.requests.map(request => request.claim.id).sort() };
+  return { descriptor, result, opening, runContext, rows, payment, event };
+}
+
+const inventoryOnly = (rows: Rows): Rows => Object.fromEntries(Object.entries(rows).filter(([, row]) => row.kind === "inventory"));
+
+// Delta the independently valid legacy roots and retain both archive maps.
+function actualChange(after: AuthoritativeState, before: AuthoritativeState): AuthoritativeCheckpointDelta {
+  const change = delta(after, before);
+  const unchanged = { present: true, set: {}, remove: [] };
+  return { ...change, records: { ...change.records, medicareRouteMonths: unchanged, medicareRouteDueCoverage: unchanged } };
+}
+
+function refuseActualChange(prior: AuthoritativeState, change: AuthoritativeCheckpointDelta, message: RegExp): void {
+  const priorBytes = canonicalSerialize(prior), deltaBytes = canonicalSerialize(change);
+  expect(() => restoreAuthoritativeCheckpointDelta(prior, change)).toThrow(message);
+  expect(canonicalSerialize(prior)).toBe(priorBytes);
+  expect(canonicalSerialize(change)).toBe(deltaBytes);
+}
+
+function combineStandaloneWriters(debit: AuthoritativeState, credit: AuthoritativeState): AuthoritativeState {
+  const a = debit.identities, b = credit.identities;
+  return createAuthoritativeState({ ...debit,
+    accounts: { ...credit.accounts, ...debit.accounts },
+    liabilities: { ...credit.liabilities, ...debit.liabilities },
+    obligations: { ...credit.obligations, ...debit.obligations },
+    ssaMedicarePayments: credit.ssaMedicarePayments!,
+    d2PostedTransactions: { ...credit.d2PostedTransactions, ...debit.d2PostedTransactions },
+    identities: {
+      postedTransactionIds: [...a.postedTransactionIds, ...b.postedTransactionIds],
+      recognitionIds: [...a.recognitionIds, ...b.recognitionIds],
+      settlementIds: [...a.settlementIds, ...b.settlementIds],
+      generatedOccurrenceKeys: [...a.generatedOccurrenceKeys, ...b.generatedOccurrenceKeys],
+      externalIdempotencyKeys: [...a.externalIdempotencyKeys, ...b.externalIdempotencyKeys],
+    },
+  });
 }
 
 describe("independently sourced Medicare route archive", () => {
@@ -156,6 +223,11 @@ describe("independently sourced Medicare route archive", () => {
       ...result.state.accounts, [bank()]: { ...bankAccount, ownerId: person() },
     } }, descriptor, rows))).toThrow();
     const draft = archiveDraft(result.state, descriptor, rows);
+    const claim = result.state.obligations[original.physicalClaimId]!;
+    const dated = createAuthoritativeState({ ...result.state,
+      obligations: { ...result.state.obligations, [claim.id]: { ...claim, dueAt: claim.recognizedAt } } });
+    expect(() => createAuthoritativeState(archiveDraft(dated, descriptor, rows))).toThrow(/committed recognition, claim or occurrence/);
+    refuseActualChange(restored, actualChange(dated, result.state), /committed recognition, claim or occurrence/);
     if (original.kind === "bank_paid") {
       expect(() => createAuthoritativeState({ ...draft, d2PostedTransactions: {} })).toThrow();
       expect(() => createAuthoritativeState({ ...draft, identities: { ...draft.identities, settlementIds: [] } })).toThrow();
@@ -169,30 +241,12 @@ describe("independently sourced Medicare route archive", () => {
 
   it.each([["B/D", ssaBd, "1300", 2], ["no election", ssaNone, "1500", 0]] as const)(
     "qualifies an actual native SSA installment with %s", (_, month, net, count) => {
-      const prepared = prepare(month.input), { descriptor } = prepared;
-      const { query } = descriptor.reference;
-      const { kernel, context, state } = nativeIrmaaFixture(1, "1000");
-      const event = descriptor.ssa[0]!;
-      const opening = createAuthoritativeState({ ...state, accounts: { ...state.accounts,
-        [event.bankAccountId]: { id: event.bankAccountId, kind: "checking", ownerId: household, cash: money("1000") } } });
-      const base = applyHouseholdExecutionOverlay(kernel, { reconciledOpeningState: opening });
-      const runContext = createRunContext({ ...context, runId: descriptor.runId, scenarioId: descriptor.scenarioId,
-        asOf: query.asOf, dataCutoff: query.dataCutoff });
-      const { ssaPublisherId, medicarePublisherId, personId, bankAccountId, eventAt, eventId } = event;
-      const result = runHouseholdKernel({ runContext, resultTier: "detail", kernel: attachSsaMedicare(base, {
-        householdId: household, personId, payments: [], nativePayments: [{ ssaPublisherId, medicarePublisherId, personId, bankAccountId, eventAt, eventId }],
-      }) });
-      expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
-      const [payment] = Object.values(result.state.ssaMedicarePayments ?? {});
-      expect(payment?.version).toBe("ssa-medicare-payment/v3");
-      expect(payment?.payable.grossPayable).toEqual(money("1500"));
-      expect(payment?.netBank).toEqual(money(net));
-      expect(payment?.requests).toHaveLength(count);
-      expect(result.state.accounts[bankAccountId]!.cash).toEqual(money("1000").plus(money(net)));
-      const rows = nonmonetaryRows(month, prepared);
-      rows[event.paymentClaimId] = { version: "medicare-route-due/v1", kind: "ssa", eventAt, monthKey: descriptor.monthKey,
-        paymentClaimId: claimId(event.paymentClaimId), paymentKey: payment!.id, transactionId: payment!.transaction.id,
-        positivePartClaimIds: payment!.requests.map(request => request.claim.id).sort() };
+      const { descriptor, event, payment, result, rows } = runSsa(month);
+      expect(payment.version).toBe("ssa-medicare-payment/v3");
+      expect(payment.payable.grossPayable).toEqual(money("1500"));
+      expect(payment.netBank).toEqual(money(net));
+      expect(payment.requests).toHaveLength(count);
+      expect(result.state.accounts[event.bankAccountId]!.cash).toEqual(money("1000").plus(money(net)));
       const draft = archiveDraft(result.state, descriptor, rows);
       const archived = createAuthoritativeState(draft);
       observeMedicareRouteHistory(archived, observation);
@@ -207,6 +261,215 @@ describe("independently sourced Medicare route archive", () => {
       const restored = restoreAuthoritativeCheckpointDelta(empty(), delta(copy, empty()));
       expect(equal(restored, archived)).toBe(true);
     });
+
+  it("source-admits a raw prior before applying empty and append deltas", () => {
+    const month = inventoryMonths[0]!;
+    const prepared = prepare(month.input);
+    const rows = nonmonetaryRows(month, prepared);
+    const raw = archiveDraft(empty(), prepared.descriptor, rows);
+    const unchanged = delta(raw, raw);
+    const second = inventoryMonths[1]!;
+    const next = prepare(second.input);
+    const append = delta(createAuthoritativeState(archiveDraft(empty(), next.descriptor, nonmonetaryRows(second, next))), empty());
+    const [id, row] = Object.entries(rows)[0]!;
+    if (row.kind !== "inventory") throw new Error("Expected an inventory row");
+    const forged = archiveDraft(empty(), prepared.descriptor, { [id]: { ...row, inventoryDigest: `sha256:${"0".repeat(64)}` } });
+    validateMedicareRouteHistoryStructure(forged);
+    refuseActualChange(forged, unchanged, /differs from its original/);
+    refuseActualChange(forged, append, /differs from its original/);
+
+    month.reset();
+    const admitted = restoreAuthoritativeCheckpointDelta(raw, unchanged);
+    expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(equal(admitted, raw)).toBe(true);
+    const fullReads = month.publishers.meter.route.reads;
+    month.reset();
+    month.publishers.controls.route = inv => month.publishers.meter.route.reads < fullReads ? inv : undefined;
+    refuseActualChange(raw, unchanged, /Medicare|source/i);
+    month.publishers.controls.route = () => undefined;
+    refuseActualChange(raw, append, /Medicare|source/i);
+
+    month.reset();
+    const extended = restoreAuthoritativeCheckpointDelta(admitted, append);
+    expect(extended.medicareRouteMonths?.[prepared.descriptor.monthKey]).toBe(admitted.medicareRouteMonths?.[prepared.descriptor.monthKey]);
+    expect(month.publishers.meter.route.reads).toBe(0);
+    expect(() => observeMedicareRouteHistory(extended, observation)).toThrow();
+    delete month.publishers.controls.route;
+    observeMedicareRouteHistory(extended, observation);
+  });
+
+  it("rejects changed sources and inexact inherited actual facts on a cold empty delta", () => {
+    const { descriptor, rows, result } = runBank(partA, "1");
+    const raw = archiveDraft(result.state, descriptor, rows);
+    const unchanged = delta(raw, raw);
+    const event = descriptor.bank[0]!;
+    const claim = raw.obligations[event.physicalClaimId]!;
+    const missing = { ...raw, identities: { ...raw.identities,
+      recognitionIds: raw.identities.recognitionIds.filter(id => id !== claim.originatingRecognitionId) } };
+    refuseActualChange(missing, unchanged, /committed recognition, claim or occurrence/);
+    partA.reset();
+    book.controls.expense = doc => ({ ...doc, original: { ...doc.original,
+      witness: { ...doc.original.witness, source: { kind: "organization", id: "changed source" } } } });
+    refuseActualChange(raw, unchanged, /Medicare|source/i);
+    expect(partA.meter.expense.reads).toBeGreaterThan(0);
+    delete book.controls.expense;
+    expect(equal(restoreAuthoritativeCheckpointDelta(raw, unchanged), raw)).toBe(true);
+  });
+
+  it.each([["paid", "1000"], ["unfunded", "1"]])("rejects uncovered %s BANK writer evidence", (_, cash) => {
+    const { descriptor, rows, result, runContext } = runBank(partA, cash);
+    const legacy = result.state, unexecuted = nativeIrmaaFixture(1, cash).state;
+    const missing = inventoryOnly(rows);
+    const forged = archiveDraft(legacy, descriptor, missing);
+    validateMedicareRouteHistoryStructure(forged);
+    expect(() => createAuthoritativeState(forged)).toThrow(/lacks canonical due coverage/);
+    const prefix = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(unexecuted, descriptor, missing)));
+    for (const committedThrough of [descriptor.bank[0]!.eventAt, runContext.simulationEnd]) {
+      const context = { ...runContext, committedThrough };
+      expect(() => assertMedicareRouteHistoryFrontier(forged, unexecuted, [descriptor], context)).toThrow(/lacks canonical due coverage/);
+      expect(() => assertMedicareRouteHistoryFrontier(legacy, unexecuted, [descriptor], context)).toThrow(/lacks canonical due coverage/);
+    }
+    assertMedicareRouteHistoryFrontier(prefix, unexecuted, [descriptor], { ...runContext, committedThrough: descriptor.bank[0]!.eventAt });
+    partA.reset();
+    refuseActualChange(prefix, actualChange(legacy, unexecuted), /lacks canonical due coverage/);
+    expect(partA.publishers.meter.route.reads).toBeGreaterThan(0);
+    const admitted = createAuthoritativeState(archiveDraft(legacy, descriptor, rows));
+    expect(equal(restoreAuthoritativeCheckpointDelta(prefix, delta(admitted, prefix)), admitted)).toBe(true);
+  });
+
+  it.each([["positive B/D", ssaBd], ["no deduction", ssaNone]] as const)("rejects uncovered SSA with %s", (_, month) => {
+    const { descriptor, rows, result, opening, runContext, event, payment } = runSsa(month);
+    const missing = inventoryOnly(rows);
+    const raw = archiveDraft(result.state, descriptor, missing);
+    expect(() => createAuthoritativeState(raw)).toThrow(/lacks canonical due coverage/);
+    const prior = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(opening, descriptor, missing)));
+    assertMedicareRouteHistoryFrontier(prior, opening, [descriptor], { ...runContext, committedThrough: event.eventAt });
+    for (const committedThrough of [event.eventAt, runContext.simulationEnd]) {
+      const context = { ...runContext, committedThrough };
+      expect(() => assertMedicareRouteHistoryFrontier(raw, opening, [descriptor], context)).toThrow(/lacks canonical due coverage/);
+      expect(() => assertMedicareRouteHistoryFrontier(result.state, opening, [descriptor], context)).toThrow(/lacks canonical due coverage/);
+    }
+    refuseActualChange(prior, actualChange(result.state, opening), /lacks canonical due coverage/);
+    const orphan = createAuthoritativeState({ ...opening, identities: { ...opening.identities,
+      externalIdempotencyKeys: [idempotencyKey("ssa-medicare:payment", payment.payable.paymentId)] } });
+    refuseActualChange(prior, actualChange(orphan, opening), /lacks canonical due coverage/);
+    expect(() => createAuthoritativeState(archiveDraft(orphan, descriptor, missing))).toThrow(/lacks canonical due coverage/);
+  });
+
+  it.each([["paid", "1000"], ["unfunded", "1"]])("refuses a canonical SSA claim beside a %s BANK claim", (_, cash) => {
+    const { descriptor, rows, result } = runBank(bd, cash);
+    const { payment, result: ssa } = runSsa(ssaBd);
+    expect(Object.keys(rows)).toEqual(expect.arrayContaining(payment.requests.map(request => request.claim.id)));
+    const combined = combineStandaloneWriters(result.state, ssa.state);
+    expect(combined.ssaMedicarePayments?.[payment.id]).toEqual(payment);
+    expect(Object.keys(combined.obligations)).toHaveLength(Object.keys(result.state.obligations).length + Object.keys(ssa.state.obligations).length);
+    const admitted = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(result.state, descriptor, rows)));
+    expect(() => createAuthoritativeState(archiveDraft(combined, descriptor, rows))).toThrow(/BANK Part also has a canonical SSA claim/);
+    expect(() => createAuthoritativeState(archiveDraft(ssa.state, descriptor, inventoryOnly(rows)))).toThrow(/lacks canonical due coverage/);
+    refuseActualChange(admitted, actualChange(combined, result.state), /BANK Part also has a canonical SSA claim/);
+
+    const other = combineStandaloneWriters(result.state, runSsa(otherMember).result.state);
+    const distinct = createAuthoritativeState(archiveDraft(other, descriptor, rows));
+    expect(equal(restoreAuthoritativeCheckpointDelta(admitted, actualChange(other, result.state)), distinct)).toBe(true);
+  });
+
+  it("rejects orphan BANK occurrence and journal identities and foreign physical claim markers", () => {
+    const { descriptor, rows, result } = runBank(partA, "1");
+    const baseline = empty();
+    const prefixRows = inventoryOnly(rows);
+    const prefix = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(baseline, descriptor, prefixRows)));
+    const event = descriptor.bank[0]!, original = result.state.obligations[event.physicalClaimId]!;
+    const orphanIdentities = [
+      { generatedOccurrenceKeys: result.state.identities.generatedOccurrenceKeys },
+      { recognitionIds: [original.originatingRecognitionId] },
+      { settlementIds: [settlementId(event.eventId)] },
+      { postedTransactionIds: result.state.identities.postedTransactionIds },
+    ];
+    for (const identities of orphanIdentities) {
+      const legacy = createAuthoritativeState({ identities });
+      expect(() => createAuthoritativeState(archiveDraft(legacy, descriptor, prefixRows))).toThrow(/lacks canonical due coverage/);
+      refuseActualChange(prefix, actualChange(legacy, baseline), /lacks canonical due coverage/);
+    }
+    const renamed = { ...original, id: claimId("foreign physical expense"), originatingRecognitionId: recognitionId("foreign recognition") };
+    const legacy = createAuthoritativeState({ liabilities: result.state.liabilities, obligations: { [renamed.id]: renamed } });
+    expect(() => createAuthoritativeState(archiveDraft(legacy, descriptor, prefixRows))).toThrow(/lacks canonical due coverage/);
+    refuseActualChange(prefix, actualChange(legacy, baseline), /lacks canonical due coverage/);
+
+    const duplicate = createAuthoritativeState({ ...result.state, obligations: { ...result.state.obligations, [renamed.id]: renamed } });
+    const admitted = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(result.state, descriptor, rows)));
+    expect(() => createAuthoritativeState(archiveDraft(duplicate, descriptor, rows))).toThrow(/exactly one committed physical claim/);
+    refuseActualChange(admitted, actualChange(duplicate, result.state), /exactly one committed physical claim/);
+  });
+
+  it.each([["zero", "part_a"], ["excluded", "part_b"]] as const)(
+    "requires actual claims and canonical identities to be absent for a %s Part", (_, part) => {
+      const prepared = prepare(zero.input), { descriptor } = prepared;
+      const rows = nonmonetaryRows(zero, prepared), prefixRows = inventoryOnly(rows);
+      const bankWriter = runBank(partA, "1");
+      const example = bankWriter.result.state.obligations[bankWriter.descriptor.bank[0]!.physicalClaimId]!;
+      const baseline = createAuthoritativeState({ liabilities: bankWriter.result.state.liabilities });
+      const archived = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(baseline, descriptor, rows)));
+      const prefix = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(baseline, descriptor, prefixRows)));
+      const { householdId, period } = descriptor.reference.query;
+      const scope = [householdId, person(), part, period.start];
+      const id = claimId(JSON.stringify(["medicare", ...scope]));
+      const recognition = recognitionId(`medicare-recognition:${id}`), settlement = settlementId(`medicare-settlement:${id}`);
+      const marker = idempotencyKey("ssa-medicare:part-month", JSON.stringify(scope));
+      const canonical = { ...example, id, originatingRecognitionId: recognition, traceRefs: [] };
+      const renamed = { ...example, id: claimId("renamed BANK claim"), originatingRecognitionId: recognitionId("renamed BANK recognition"),
+        traceRefs: freezeTraceRefs([calculationTraceRef(calculationTraceId(`d2:medicare-bank-key:${id}`))])! };
+      const additions: ((state: AuthoritativeState) => void)[] = [
+        state => registerAuthoritativeIdentity(state.identities, "recognitionIds", recognition),
+        state => registerAuthoritativeIdentity(state.identities, "settlementIds", settlement),
+        state => registerAuthoritativeIdentity(state.identities, "externalIdempotencyKeys", marker),
+        state => {
+          state.obligations[id] = canonical;
+          registerAuthoritativeIdentity(state.identities, "recognitionIds", recognition);
+        },
+        state => {
+          state.obligations[renamed.id] = renamed;
+          registerAuthoritativeIdentity(state.identities, "recognitionIds", renamed.originatingRecognitionId);
+        },
+      ];
+      const conflict = /physical obligation|nonmonetary Medicare coverage/;
+      for (const add of additions) {
+        const legacy = createIndexedExecutionState(baseline);
+        add(legacy);
+        expect(() => createAuthoritativeState(archiveDraft(legacy, descriptor, rows))).toThrow(conflict);
+        const candidate = cloneAuthoritativeState(archived);
+        add(candidate);
+        expect(() => validateMedicareRouteHistoryStructure(candidate)).toThrow(conflict);
+        const change = actualChange(legacy, baseline);
+        refuseActualChange(archived, change, conflict);
+        refuseActualChange(prefix, change, conflict);
+      }
+      observeMedicareRouteHistory(archived, observation);
+    });
+
+  it("compares inherited configured descriptors before the temporal skip and rejects raw accessors", () => {
+    const { descriptor, rows, result, runContext } = runBank(partA, "1000");
+    const opening = createAuthoritativeState(archiveDraft(result.state, descriptor, rows));
+    const conflicting = prepare(zero.input).descriptor;
+    expect(conflicting.monthKey).toBe(descriptor.monthKey);
+    const context = { ...runContext, simulationStart: at("2026-07-01"), committedThrough: at("2026-08-01") };
+    assertMedicareRouteHistoryFrontier(opening, opening, [descriptor], context);
+    expect(() => assertMedicareRouteHistoryFrontier(opening, opening, [conflicting], context)).toThrow(/conflicts with retained history/);
+    expect(() => assertMedicareRouteHistoryFrontier(opening, opening, [descriptor, descriptor], context)).toThrow(/Duplicate/);
+    const future = inventoryMonths[8]!;
+    const futureDescriptor = prepare(future.input).descriptor;
+    future.publishers.controls.route = () => undefined;
+    future.reset();
+    let invoked = false;
+    const malformed = Object.defineProperty({ ...futureDescriptor }, "reference", { enumerable: true, get() {
+      invoked = true;
+      return futureDescriptor.reference;
+    } });
+    expect(() => assertMedicareRouteHistoryFrontier(opening, opening, [malformed], context)).toThrow(/own archive data/);
+    expect(invoked).toBe(false);
+    expect(() => assertMedicareRouteHistoryFrontier(opening, opening, [{ ...futureDescriptor, monthKey: "invalid" }], context)).toThrow(/canonical Medicare month address/);
+    assertMedicareRouteHistoryFrontier(opening, opening, [descriptor, futureDescriptor], context);
+    expect(future.publishers.meter.route.reads).toBe(0);
+  });
 
   it("checks exact zero and exclusion rows, raw fields, and the configured committed prefix", () => {
     const prepared = prepare(zero.input), { descriptor } = prepared;
@@ -317,11 +580,11 @@ describe("independently sourced Medicare route archive", () => {
       const oneMonth = createAuthoritativeState(archiveDraft(empty(), descriptor, rows));
       const change = delta(oneMonth, empty());
       month.reset();
-      const priorMonth = inventoryMonths[index - 1];
-      const priorReads = priorMonth?.publishers.meter.route.reads;
+      const priorMonths = inventoryMonths.slice(0, index);
+      const priorReads = priorMonths.map(old => old.publishers.meter.route.reads);
       const next = restoreAuthoritativeCheckpointDelta(prior, change);
       expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
-      expect(priorMonth?.publishers.meter.route.reads).toBe(priorReads);
+      expect(priorMonths.map(old => old.publishers.meter.route.reads)).toEqual(priorReads);
       expect(Object.values(prior.medicareRouteMonths ?? {}).every(old => next.medicareRouteMonths?.[old.monthKey] === old)).toBe(true);
       const append = delta(next, prior);
       expect(Object.keys(append.records.medicareRouteMonths!.set)).toEqual([descriptor.monthKey]);

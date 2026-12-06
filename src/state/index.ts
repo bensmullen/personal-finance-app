@@ -1146,6 +1146,44 @@ function validateMedicareFields(value: object, names: string): void {
   const allowed = new Set(names.split(" "));
   requireMedicareHistory(fields.length === allowed.size && fields.every(([field]) => allowed.has(field)), "Unexpected Medicare route record fields");
 }
+function validateMedicareMonthEnvelope(month: MedicareRouteMonthDescriptor, key?: string): void {
+  validateMedicareFields(month, "version monthKey reference runId scenarioId eventPlanDigest ssa bank digest");
+  validateMedicareFields(month.reference, "version publisherId sourceId revisionId digest historyDigest query");
+  validateMedicareFields(month.reference.query, "householdId period asOf dataCutoff");
+  const { householdId, period, asOf, dataCutoff } = month.reference.query;
+  validateMedicareFields(period, "start endExclusive");
+  const start = civilDate(period.start), end = civilDate(period.endExclusive);
+  const next = new Date(`${start}T00:00:00.000Z`);
+  next.setUTCMonth(next.getUTCMonth() + 1);
+  requireMedicareHistory(month.version === medicareMonthNamespace && month.reference.version === "medicare-route-original/v1" &&
+    [month.reference.publisherId, month.reference.sourceId, month.reference.revisionId].every(medicareToken) &&
+    medicareDigest(month.reference.digest) && medicareDigest(month.reference.historyDigest) &&
+    Array.isArray(month.ssa) && Array.isArray(month.bank) &&
+    domainId("household", householdId) === householdId &&
+    domainId("run", month.runId) === month.runId && domainId("scenario", month.scenarioId) === month.scenarioId &&
+    start.endsWith("-01") && next.toISOString().slice(0, 10) === end && instant(dataCutoff) <= instant(asOf) &&
+    (key === undefined || key === month.monthKey) && month.monthKey === JSON.stringify(["medicare-month", householdId, period.start]) &&
+    medicareDigest(month.digest) && medicareDigest(month.eventPlanDigest), "Invalid canonical Medicare month address");
+  for (const event of month.ssa) {
+    validateMedicareFields(event, "paymentClaimId ssaPublisherId medicarePublisherId bankAccountId eventId eventAt personId ssaOriginal medicareOriginal bankRoute");
+    for (const original of [event.ssaOriginal, event.medicareOriginal]) {
+      validateMedicareFields(original, "publisherId sourceId revisionId issuer digest historyDigest");
+    }
+  }
+  for (const event of month.bank) {
+    validateMedicareFields(event, "claimId expenseId source bankAccountId eventId eventAt personId payerId physicalClaimId expenseDigest bankRoute");
+    validateMedicareFields(event.source, "version bank original beneficiary");
+    validateMedicareFields(event.source.bank, "publisherId sourceId");
+    validateMedicareFields(event.source.original, "version family publisherId sourceId revisionId digest");
+  }
+  for (const event of [...month.ssa, ...month.bank]) {
+    const ownerField = Object.hasOwn(event.bankRoute, "personOwnerId") ? " personOwnerId" : "";
+    validateMedicareFields(event.bankRoute, `version accountKind publisherId sourceId revisionId digest${ownerField}`);
+    requireMedicareHistory(medicareToken(event.eventId) && instant(event.eventAt) &&
+      domainId("person", event.personId) === event.personId &&
+      domainId("account", event.bankAccountId) === event.bankAccountId, "Invalid Medicare event envelope");
+  }
+}
 const medicareDueFields = {
   inventory: "personId inventoryDigest excluded",
   zero: "claimId evidenceDigest",
@@ -1177,7 +1215,7 @@ function checkBankDueState(state: AuthoritativeState, row: Extract<MedicareRoute
     amount.amount.fitsScale(2) && amount.isPositive() && claim?.kind === "obligation" &&
     claim.id === row.physicalClaimId && claim.category === "expense_payable" &&
     claim.economicOwnerId === context.personId && claim.balanceEntityId === payableId &&
-    claim.originatingRecognitionId === recognitionKey && claim.recognizedAt === context.eventAt &&
+    claim.originatingRecognitionId === recognitionKey && claim.recognizedAt === context.eventAt && claim.dueAt === undefined &&
     claim.originalAmount.equals(amount) && row.eventAt === context.eventAt &&
     row.physicalClaimId === `obligation:${recognitionKey}` && context.eventId === settlementKey &&
     samePaymentValue(claim.traceRefs, recognition.traceRefs) &&
@@ -1238,16 +1276,31 @@ interface MedicareHistoryStructure {
   readonly commitments: PersistentStringIndex<string>;
   readonly unique: PersistentStringIndex<string>;
   readonly bankPartClaims: PersistentStringIndex<PersistentStringIndex<string>>;
-  readonly dependencies: PersistentStringIndex<PersistentStringIndex<string>>;
+  readonly dependencies: MedicareDependencies;
   readonly references: readonly PersistentStringIndex<object>[];
   readonly identityReferences: readonly PersistentStringIndex<string>[];
 }
 const medicareStructures = new WeakMap<AuthoritativeState, MedicareHistoryStructure>();
 const medicareReferenceKeys = ["accounts", "liabilities", "obligations", "ssaMedicarePayments", "d2PostedTransactions"] as const;
+type MedicareDependencyScope = typeof medicareReferenceKeys[number] | keyof AuthoritativeIdentityRegistry | "bankPart";
+type MedicareDependency = readonly [MedicareDependencyScope, string];
+type MedicareDependencies = PersistentStringIndex<PersistentStringIndex<string>>;
+interface MedicareHistoryAdmission {
+  readonly structure: MedicareHistoryStructure;
+  readonly dependencies: MedicareDependencies;
+}
+const medicareAdmissions = new WeakMap<AuthoritativeState, MedicareHistoryAdmission>();
+
+function bindMedicareDependency(dependencies: MedicareDependencies, month: string, scope: MedicareDependencyScope, id: string): void {
+  const key = JSON.stringify([scope, id]);
+  const dependents = dependencies.get(key)?.fork() ?? new PersistentStringIndex<string>();
+  if (dependents.has(month)) return;
+  dependents.set(month, month);
+  dependencies.set(key, dependents);
+}
 
 function medicareReferenceChanged(key: typeof medicareReferenceKeys[number], before: object | undefined, after: object | undefined): boolean {
-  if (before === undefined) return false;
-  if (after === undefined) return true;
+  if (before === undefined || after === undefined) return true;
   if (key === "accounts") {
     const a = before as AccountState, b = after as AccountState;
     return a.id !== b.id || a.kind !== b.kind || a.ownerId !== b.ownerId || !a.cash.currency.equals(b.cash.currency);
@@ -1259,10 +1312,14 @@ function medicareReferenceChanged(key: typeof medicareReferenceKeys[number], bef
   return !samePaymentValue(before, after);
 }
 
-function medicareAffectedMonths(before: MedicareHistoryStructure, after: Pick<MedicareHistoryStructure, "references" | "identityReferences">): Set<string> {
+function medicareAffectedMonths(before: MedicareHistoryStructure,
+  after: Pick<MedicareHistoryStructure, "references" | "identityReferences" | "bankPartClaims">,
+  sourceDependencies?: MedicareDependencies): Set<string> {
   const affected = new Set<string>();
-  const include = (scope: string, id: string) => {
-    for (const [month] of before.dependencies.get(JSON.stringify([scope, id]))?.entries() ?? []) affected.add(month);
+  const include = (scope: MedicareDependencyScope, id: string) => {
+    const key = JSON.stringify([scope, id]);
+    for (const [month] of before.dependencies.get(key)?.entries() ?? []) affected.add(month);
+    for (const [month] of sourceDependencies?.get(key)?.entries() ?? []) affected.add(month);
   };
   after.references.forEach((root, i) => {
     const field = medicareReferenceKeys[i]!;
@@ -1271,10 +1328,11 @@ function medicareAffectedMonths(before: MedicareHistoryStructure, after: Pick<Me
     }
   });
   after.identityReferences.forEach((root, i) => {
-    for (const change of root.changesSince(before.identityReferences[i]!).changes) {
-      if (change.after === undefined) include(identityKinds[i]!, change.key);
-    }
+    for (const change of root.changesSince(before.identityReferences[i]!).changes) include(identityKinds[i]!, change.key);
   });
+  for (const change of after.bankPartClaims.changesSince(before.bankPartClaims).changes)
+    if (change.before === undefined || change.after === undefined || change.after.changesSince(change.before).changes.length !== 0)
+      include("bankPart", change.key);
   return affected;
 }
 
@@ -1282,6 +1340,64 @@ function medicareIdentityIndex(state: AuthoritativeState, kind: keyof Authoritat
   const ids = state.identities[kind];
   return identityArrays.get(ids)?.fork() ?? new PersistentStringIndex(ids.map(id => [id, id] as const));
 }
+
+// A structural validation can advance its own baseline. Source admission
+// stays bound to the exact roots that passed the independent final checks.
+function matchesMedicareAdmission(state: AuthoritativeState, { structure }: MedicareHistoryAdmission): boolean {
+  return structure.months.sharesRoot(checkpointIndex(state, "medicareRouteMonths") as typeof structure.months) &&
+      structure.rows.sharesRoot(checkpointIndex(state, "medicareRouteDueCoverage") as typeof structure.rows) &&
+      medicareReferenceKeys.every((key, i) => structure.references[i]!.sharesRoot(checkpointIndex(state, key))) &&
+      identityKinds.every((kind, i) => structure.identityReferences[i]!.sharesRoot(medicareIdentityIndex(state, kind)));
+}
+
+function exactMedicareAdmission(state: AuthoritativeState): MedicareHistoryAdmission | undefined {
+  const admission = medicareAdmissions.get(state);
+  return admission && matchesMedicareAdmission(state, admission) ? admission : undefined;
+}
+
+function medicarePartAbsence(month: MedicareRouteMonthDescriptor, part: string): readonly MedicareDependency[] {
+  const { householdId, period } = month.reference.query;
+  const [, , beneficiaryId, name] = JSON.parse(part) as [string, string, string, MedicareRoutePart];
+  return [
+    ["obligations", part],
+    ["recognitionIds", recognitionId(`medicare-recognition:${part}`)],
+    ["settlementIds", settlementId(`medicare-settlement:${part}`)],
+    ["externalIdempotencyKeys", ssaMedicarePartMonthKey(householdId, beneficiaryId, name, period.start)],
+  ];
+}
+
+function medicareActualContains(state: AuthoritativeState, bankPartClaims: MedicareHistoryStructure["bankPartClaims"],
+  [scope, id]: MedicareDependency): boolean {
+  switch (scope) {
+    case "bankPart": return bankPartClaims.has(id);
+    case "accounts": return state.accounts[id] !== undefined;
+    case "liabilities": return state.liabilities[id] !== undefined;
+    case "obligations": return state.obligations[id] !== undefined;
+    case "ssaMedicarePayments": return state.ssaMedicarePayments?.[id] !== undefined;
+    case "d2PostedTransactions": return state.d2PostedTransactions?.[id as AccountingTransactionId] !== undefined;
+    default: return (state.identities[scope] as readonly string[]).includes(id);
+  }
+}
+function updateMedicareBankParts(bankPartClaims: MedicareHistoryStructure["bankPartClaims"], key: string,
+  claim: ObligationOrRight | undefined, present: boolean): void {
+  const prefix = "d2:medicare-bank-key:";
+  for (const { traceId } of claim?.traceRefs ?? []) {
+    if (!traceId.startsWith(prefix)) continue;
+    const part = traceId.slice(prefix.length);
+    const claims = bankPartClaims.get(part)?.fork() ?? new PersistentStringIndex<string>();
+    if (present) claims.set(key, key);
+    else claims.delete(key);
+    if (claims.size > 0) bankPartClaims.set(part, claims);
+    else bankPartClaims.delete(part);
+  }
+}
+
+function medicareBankParts(state: AuthoritativeState): MedicareHistoryStructure["bankPartClaims"] {
+  const parts = new PersistentStringIndex<PersistentStringIndex<string>>();
+  for (const [key, claim] of Object.entries(state.obligations)) updateMedicareBankParts(parts, key, claim, true);
+  return parts;
+}
+
 function validateMedicareSsaStructure(state: AuthoritativeState, row: Extract<MedicareRouteDueRecord, { kind: "ssa" }>,
   event: MedicareRouteMonthDescriptor["ssa"][number]): void {
   const actual = state.ssaMedicarePayments?.[row.paymentKey];
@@ -1320,15 +1436,13 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   requireMedicareHistory(months.size > 0 && rows.size > 0, "Medicare archive maps must both be nonempty");
   const identities = medicareIdentityIndex(state, "externalIdempotencyKeys");
   const references = medicareReferenceKeys.map(key => checkpointIndex(state, key));
-  const identityReferences = identityKinds.filter(kind => kind !== "externalIdempotencyKeys")
-    .map(kind => medicareIdentityIndex(state, kind));
+  const identityReferences = identityKinds.map(kind => medicareIdentityIndex(state, kind));
   const monthChanges = months.changesSince(prior?.months ?? new PersistentStringIndex()).changes;
   const rowChanges = rows.changesSince(prior?.rows ?? new PersistentStringIndex()).changes;
   requireMedicareHistory(monthChanges.every(c => c.before === undefined) && rowChanges.every(c => c.before === undefined),
     "Committed Medicare archive rows were replaced or removed");
   const identitiesChanged = identities.changesSince(prior?.identities ?? new PersistentStringIndex()).changes
     .filter(c => isMedicareHistoryIdentity(c.key));
-  const affectedMonths = prior === undefined ? new Set<string>() : medicareAffectedMonths(prior, { references, identityReferences });
   const mutableReferences = medicareReferenceKeys.some(key => state[key] !== undefined && !indexedRecords.has(state[key]!));
   const commitments = prior?.commitments.fork() ?? new PersistentStringIndex<string>();
   const unique = prior?.unique.fork() ?? new PersistentStringIndex<string>();
@@ -1346,36 +1460,17 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   };
   const obligationChanges = references[2]!.changesSince(prior?.references[2] ?? new PersistentStringIndex()).changes;
   const nonmonetary = (id: string) => unique.has(JSON.stringify(["nonmonetary", id]));
+  const bankCanonicalPart = (id: string) => unique.has(JSON.stringify(["bankCanonicalPart", id]));
   for (const change of obligationChanges) {
     const old = change.before as ObligationOrRight | undefined, next = change.after as ObligationOrRight | undefined;
-    const bankParts = (claim: ObligationOrRight | undefined) => (claim?.traceRefs ?? []).flatMap(({ traceId }) => {
-      const prefix = "d2:medicare-bank-key:";
-      return traceId.startsWith(prefix) ? [traceId.slice(prefix.length)] : [];
-    });
-    for (const id of bankParts(old)) {
-      const claims = bankPartClaims.get(id)?.fork();
-      claims?.delete(change.key);
-      if (claims !== undefined && claims.size > 0) bankPartClaims.set(id, claims);
-      else bankPartClaims.delete(id);
-    }
-    for (const id of bankParts(next)) {
-      requireMedicareHistory(!nonmonetary(id), "Physical BANK claim contradicts nonmonetary Medicare coverage");
-      const claims = bankPartClaims.get(id)?.fork() ?? new PersistentStringIndex<string>();
-      claims.set(change.key, change.key);
-      bankPartClaims.set(id, claims);
-    }
+    updateMedicareBankParts(bankPartClaims, change.key, old, false);
+    updateMedicareBankParts(bankPartClaims, change.key, next, true);
     requireMedicareHistory(next === undefined || !nonmonetary(change.key), "Canonical claim contradicts nonmonetary Medicare coverage");
+    requireMedicareHistory(next === undefined || !bankCanonicalPart(change.key), "BANK Part also has a canonical SSA claim");
   }
   for (const { key, after: month } of monthChanges) {
-    requireMedicareHistory(month?.version === medicareMonthNamespace, "Invalid Medicare month descriptor version");
-    validateMedicareFields(month, "version monthKey reference runId scenarioId eventPlanDigest ssa bank digest");
-    const { householdId, period, asOf, dataCutoff } = month.reference.query;
-    requireMedicareHistory(domainId("household", householdId) === householdId &&
-      domainId("run", month.runId) === month.runId && domainId("scenario", month.scenarioId) === month.scenarioId &&
-      civilDate(period.start).endsWith("-01") && civilDate(period.endExclusive).endsWith("-01") &&
-      period.start < period.endExclusive && instant(dataCutoff) <= instant(asOf) &&
-      key === month.monthKey && key === JSON.stringify(["medicare-month", householdId, period.start]) &&
-      medicareDigest(month.digest) && medicareDigest(month.eventPlanDigest), "Invalid canonical Medicare month address");
+    requireMedicareHistory(month, "Missing Medicare month descriptor");
+    validateMedicareMonthEnvelope(month, key);
     bind(medicareRouteMonthCommitmentKey(key, month));
   }
   const projections = new Map<string, {
@@ -1395,13 +1490,16 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
         "SSA deduction also has a BANK claim");
     } else if (row.kind === "bank_paid" || row.kind === "bank_unfunded") {
       validateMedicareBankStructure(state, month, row, events.bank.get(row.claimId)!);
+      requireMedicareHistory(!medicarePartAbsence(month, row.claimId).some(key => medicareActualContains(state, bankPartClaims, key)),
+        "BANK Part also has a canonical SSA claim or identity");
       const claims = bankPartClaims.get(row.claimId);
       requireMedicareHistory(claims?.size === 1 && claims.has(row.physicalClaimId), "BANK Part requires exactly one committed physical claim");
     } else {
       const excluded = row.kind === "zero" ? [row.claimId] : row.excluded.map(entry => medicarePartKey(month, row.personId, entry.part));
       for (const part of excluded) {
-        requireMedicareHistory(state.obligations[part] === undefined && !events.bank.has(part) && !bankPartClaims.has(part),
-          "Excluded or zero Medicare Part has a physical obligation");
+        requireMedicareHistory(!events.bank.has(part) && !bankPartClaims.has(part) &&
+          !medicarePartAbsence(month, part).some(key => medicareActualContains(state, bankPartClaims, key)),
+          "Excluded or zero Medicare Part has a physical obligation or SSA identity");
       }
     }
   };
@@ -1441,21 +1539,17 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
         requireMedicareHistory(medicareDigest(row.evidenceDigest), "Invalid zero Medicare evidence commitment");
         claimExclusive("nonmonetary", key);
       } else {
+        claimExclusive("bankCanonicalPart", key);
         claimExclusive("expense", row.expenseId);
         claimExclusive("occurrence", row.occurrenceId);
         claimExclusive("physicalClaim", row.physicalClaimId);
         claimExclusive("transaction", row.kind === "bank_paid" ? row.recognitionTransactionId : row.recognition.id);
         if (row.kind === "bank_paid") claimExclusive("transaction", row.settlementTransactionId);
-        else claimExclusive("unfunded", `settlement:${row.physicalClaimId}`);
       }
     }
     checkActual(row, month);
-    const bindReference = (scope: CheckpointRecordKey | keyof AuthoritativeIdentityRegistry | "bankPart", id: string) => {
-      const key = JSON.stringify([scope, id]);
-      const dependents = dependencies.get(key)?.fork() ?? new PersistentStringIndex<string>();
-      dependents.set(row.monthKey, row.monthKey);
-      dependencies.set(key, dependents);
-    };
+    const bindReference = (scope: MedicareDependencyScope, id: string) =>
+      bindMedicareDependency(dependencies, row.monthKey, scope, id);
     if (row.kind === "ssa") {
       const payment = state.ssaMedicarePayments?.[row.paymentKey]!;
       bindReference("accounts", payment.bankAccountId);
@@ -1479,11 +1573,20 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
       bindReference("recognitionIds", claim.originatingRecognitionId);
       bindReference("generatedOccurrenceKeys", row.occurrenceId);
       bindReference("postedTransactionIds", row.kind === "bank_paid" ? row.recognitionTransactionId : row.recognition.id);
+      const settlement = settlementId(`settlement:${row.physicalClaimId}`);
+      const tx = accountingTransactionId(`tx:${settlement}`);
+      bindReference("postedTransactionIds", tx);
+      bindReference("d2PostedTransactions", tx);
+      bindReference("settlementIds", settlement);
+      for (const [scope, id] of medicarePartAbsence(month, row.claimId)) bindReference(scope, id);
       if (row.kind === "bank_paid") {
-        bindReference("postedTransactionIds", row.settlementTransactionId);
-        bindReference("d2PostedTransactions", row.settlementTransactionId);
-        bindReference("settlementIds", claim.settlementIds[0]!);
         bindReference("externalIdempotencyKeys", d2PostingKey(state.d2PostedTransactions![row.settlementTransactionId]!));
+      }
+    } else {
+      const parts = row.kind === "zero" ? [row.claimId] : row.excluded.map(entry => medicarePartKey(month, row.personId, entry.part));
+      for (const part of parts) {
+        bindReference("bankPart", part);
+        for (const [scope, id] of medicarePartAbsence(month, part)) bindReference(scope, id);
       }
     }
     bind(medicareRouteDueCommitmentKey(key, row));
@@ -1495,10 +1598,6 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   for (const change of identitiesChanged)
     requireMedicareHistory(change.after !== undefined && commitments.has(change.key), "Orphaned or removed Medicare archive identity");
   if (prior !== undefined) {
-    for (const change of bankPartClaims.changesSince(prior.bankPartClaims).changes) {
-      for (const [key] of dependencies.get(JSON.stringify(["bankPart", change.key]))?.entries() ?? [])
-        affectedMonths.add(key);
-    }
     for (const change of identities.changesSince(prior.identities).changes) {
       if (change.after !== undefined) continue;
       requireMedicareHistory(!dependencies.has(JSON.stringify(["externalIdempotencyKeys", change.key])),
@@ -1507,24 +1606,14 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   }
   if (prior !== undefined && mutableReferences) {
     for (const [, row] of rows.entries()) checkActual(row, months.get(row.monthKey)!);
-  } else {
-    for (const key of affectedMonths) {
+  } else if (prior !== undefined) {
+    for (const key of medicareAffectedMonths(prior, { references, identityReferences, bankPartClaims })) {
       for (const [, row] of byMonth.get(key)!.entries()) checkActual(row, months.get(key)!);
     }
   }
-  // Additions can invalidate an earlier absence even when its claim was untouched.
-  if (prior !== undefined) {
-    const posted = identityReferences[0]!.changesSince(prior.identityReferences[0]!).changes;
-    const settlements = identityReferences[2]!.changesSince(prior.identityReferences[2]!).changes;
-    const proofs = references[4]!.changesSince(prior.references[4]!).changes;
-    requireMedicareHistory(posted.every(c => c.after === undefined || !unique.has(JSON.stringify(["unfunded", c.key.slice(3)]))) &&
-      settlements.every(c => c.after === undefined || !unique.has(JSON.stringify(["unfunded", c.key]))) &&
-      proofs.every(c => c.after === undefined || !unique.has(JSON.stringify(["unfunded", c.key.slice(3)]))),
-    "Posted settlement contradicts unfunded Medicare coverage");
-  }
   const structure = { months, rows, byMonth, identities, commitments, unique, bankPartClaims, dependencies, references, identityReferences };
   // Only private immutable row roots can carry validation ancestry.
-  if (fields.every(field => medicareHistoryMaps.has(field!.value))) medicareStructures.set(state, structure);
+  if (!mutableReferences && fields.every(field => medicareHistoryMaps.has(field!.value))) medicareStructures.set(state, structure);
   return structure;
 }
 
@@ -1539,6 +1628,26 @@ function qualifyMedicareHistoryMonth(descriptor: MedicareRouteMonthDescriptor, o
   requireMedicareHistory(expected.size === qualified.expected.length, "Duplicate independently sourced Medicare due identity");
   return { expected, verify: qualified.verify };
 }
+
+function medicareMonthObservation(observation?: D2SettlementSourceContext) {
+  const qualified = new Map<string, { descriptor: MedicareRouteMonthDescriptor; result: ReturnType<typeof qualifyMedicareHistoryMonth> }>();
+  return {
+    qualify(descriptor: MedicareRouteMonthDescriptor) {
+      const prior = qualified.get(descriptor.monthKey);
+      if (prior !== undefined) {
+        requireMedicareHistory(samePaymentValue(prior.descriptor, descriptor), "Configured Medicare month conflicts with retained history");
+        return prior.result.expected;
+      }
+      const result = qualifyMedicareHistoryMonth(descriptor, observation);
+      qualified.set(descriptor.monthKey, { descriptor, result });
+      return result.expected;
+    },
+    verify() {
+      for (const { result } of qualified.values()) result.verify();
+    },
+  };
+}
+
 function checkMedicareDueExpectation(state: AuthoritativeState, row: MedicareRouteDueRecord, expected: MedicareRouteDueExpectation): void {
   if ("record" in expected) {
     requireMedicareHistory(samePaymentValue(row, expected.record), "Nonmonetary Medicare coverage differs from its original");
@@ -1575,19 +1684,89 @@ function checkMedicareDueExpectation(state: AuthoritativeState, row: MedicareRou
   }
 }
 
-function checkMedicareRouteMonths(state: AuthoritativeState, structure: MedicareHistoryStructure | undefined,
-  months: Iterable<string>, observation?: D2SettlementSourceContext): () => void {
-  const checks: (() => void)[] = [];
-  for (const key of months) {
-    const descriptor = structure!.months.get(key)!;
-    const { expected, verify } = qualifyMedicareHistoryMonth(descriptor, observation);
-    for (const [id, row] of structure!.byMonth.get(key)!.entries()) {
-      const due = expected.get(id) ?? medicareHistoryInvalid("Unexpected Medicare due identity");
-      checkMedicareDueExpectation(state, row, due);
-    }
-    checks.push(verify);
+function medicareSourceActualKeys(month: MedicareRouteMonthDescriptor, due: MedicareRouteDueExpectation): readonly MedicareDependency[] {
+  if ("record" in due) {
+    const row = due.record;
+    const parts = row.kind === "zero" ? [row.claimId] : row.excluded.map(entry => medicarePartKey(month, row.personId, entry.part));
+    return parts.flatMap((part): MedicareDependency[] => [["bankPart", part], ...medicarePartAbsence(month, part)]);
   }
-  return () => { for (const verify of checks) verify(); };
+  if (due.kind === "ssa") {
+    const { payable, nativeHousehold, rightSettlementId, requests } = due.payment;
+    return [
+      ["ssaMedicarePayments", paymentKey(payable)],
+      ["postedTransactionIds", nativeHousehold.transactionId],
+      ["d2PostedTransactions", nativeHousehold.transactionId],
+      ["settlementIds", rightSettlementId],
+      ...paymentClaims(due.payment).flatMap((claim): MedicareDependency[] => [
+        ["obligations", claim.id], ["recognitionIds", claim.originatingRecognitionId],
+      ]),
+      ...requests.map((request): MedicareDependency => ["settlementIds", request.draft.id]),
+      ...paymentEventConsumptionKeys(due.payment).map((key): MedicareDependency => ["externalIdempotencyKeys", key]),
+      ...due.positivePartClaimIds.map((part): MedicareDependency => ["bankPart", part]),
+    ];
+  }
+  const { expense, context } = due;
+  return [
+    ["bankPart", due.key],
+    ...medicarePartAbsence(month, due.key),
+    ["obligations", expense.claimId],
+    ["generatedOccurrenceKeys", expense.occurrenceId],
+    ["recognitionIds", recognitionId(`recognition:expense:${expense.expenseId}:${context.eventAt}`)],
+    ["settlementIds", settlementId(context.eventId)],
+    ["postedTransactionIds", expense.recognition.id],
+    ["postedTransactionIds", expense.settlement.id],
+    ["d2PostedTransactions", expense.recognition.id],
+    ["d2PostedTransactions", expense.settlement.id],
+  ];
+}
+
+function checkMedicareMonthActuals(state: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  bankPartClaims: MedicareHistoryStructure["bankPartClaims"], rows: PersistentStringIndex<MedicareRouteDueRecord> | undefined,
+  expected: ReadonlyMap<string, MedicareRouteDueExpectation>, dependencies?: MedicareDependencies): void {
+  for (const [id] of rows?.entries() ?? []) requireMedicareHistory(expected.has(id), "Unexpected Medicare due identity");
+  for (const [id, due] of expected) {
+    const row = rows?.get(id);
+    const keys = medicareSourceActualKeys(descriptor, due);
+    if (dependencies !== undefined) {
+      for (const [scope, key] of keys) bindMedicareDependency(dependencies, descriptor.monthKey, scope, key);
+    }
+    if ("record" in due) {
+      requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
+        "Excluded or zero Medicare Part has a physical obligation or SSA identity");
+    } else if (row === undefined) {
+      requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
+        "Actual Medicare event lacks canonical due coverage");
+    }
+    if (row !== undefined) checkMedicareDueExpectation(state, row, due);
+  }
+}
+
+function checkMedicareRouteMonths(state: AuthoritativeState, structure: MedicareHistoryStructure,
+  months: Iterable<string>, source: ReturnType<typeof medicareMonthObservation>, dependencies?: MedicareDependencies): void {
+  for (const key of months) {
+    const descriptor = structure.months.get(key)!;
+    checkMedicareMonthActuals(state, descriptor, structure.bankPartClaims, structure.byMonth.get(key), source.qualify(descriptor), dependencies);
+  }
+}
+
+function assertExactMedicareClaimHistory(state: AuthoritativeState): void {
+  for (const kind of identityKinds) {
+    const ids = state.identities[kind];
+    requireMedicareHistory(identityArrays.has(ids) || new Set(ids).size === ids.length, "Duplicate Medicare archive actual identity");
+  }
+  indexedIdentityRegistryMatches(state.identities);
+  const recognitions = medicareIdentityIndex(state, "recognitionIds"), settlements = medicareIdentityIndex(state, "settlementIds");
+  for (const claim of Object.values(state.obligations)) {
+    assertClaimInvariant(claim);
+    requireMedicareHistory(recognitions.has(claim.originatingRecognitionId) && claim.settlementIds.every(id => settlements.has(id)),
+      "Missing exact recognition or settlement identity in Medicare archive");
+  }
+}
+
+function indexedIdentityRegistryMatches(registry: AuthoritativeIdentityRegistry): void {
+  const indexes = identityIndexes.get(registry);
+  requireMedicareHistory(indexes === undefined || identityKinds.every(kind =>
+    identityArrays.get(registry[kind])?.sharesRoot(indexes[kind])), "Medicare archive identity roots changed outside the authoritative registry");
 }
 
 export function observeMedicareRouteHistory(state: AuthoritativeState, context: D2SettlementSourceContext): void {
@@ -1595,8 +1774,9 @@ export function observeMedicareRouteHistory(state: AuthoritativeState, context: 
   if (structure === undefined) return;
   validateSsaMedicarePayments(state);
   validateD2PostedTransactions(state);
-  checkMedicareRouteMonths(state, structure, Array.from(structure.months.entries(), ([key]) => key),
-    { asOf: context.asOf, dataCutoff: context.dataCutoff })();
+  const source = medicareMonthObservation({ asOf: context.asOf, dataCutoff: context.dataCutoff });
+  checkMedicareRouteMonths(state, structure, Array.from(structure.months.entries(), ([key]) => key), source);
+  source.verify();
 }
 
 interface MedicareRouteHistoryFrontier extends D2SettlementSourceContext {
@@ -1619,35 +1799,34 @@ export function assertMedicareRouteHistoryFrontier(state: AuthoritativeState, op
     validateD2PostedTransactions(boundary);
   }
   const configured = new Set<string>(), admitted = new Set<string>();
-  const checks: (() => void)[] = [];
-  const qualified = new Map<string, ReturnType<typeof qualifyMedicareHistoryMonth>>();
-  const qualify = (month: MedicareRouteMonthDescriptor) => {
-    const prior = qualified.get(month.monthKey);
-    if (prior) return prior;
-    const next = qualifyMedicareHistoryMonth(month, { asOf, dataCutoff });
-    qualified.set(month.monthKey, next);
-    checks.push(next.verify);
-    return next;
-  };
+  const source = medicareMonthObservation({ asOf, dataCutoff });
   for (const [key, descriptor] of inherited?.months.entries() ?? []) {
-    const { expected } = qualify(descriptor);
-    for (const [id, row] of inherited!.byMonth.get(key)!.entries()) {
+    const expected = source.qualify(descriptor);
+    checkMedicareMonthActuals(opening, descriptor, inherited!.bankPartClaims, inherited!.byMonth.get(key), expected);
+    checkMedicareMonthActuals(state, descriptor, history!.bankPartClaims, history!.byMonth.get(key), expected);
+    for (const [, row] of inherited!.byMonth.get(key)!.entries()) {
       requireMedicareHistory(row.eventAt < simulationStart, "Inherited Medicare due event crosses simulation start");
-      const due = expected.get(id) ?? medicareHistoryInvalid("Unexpected inherited Medicare due identity");
-      checkMedicareDueExpectation(opening, row, due);
-      checkMedicareDueExpectation(state, history!.rows.get(id)!, due);
     }
   }
+  let bankParts = history?.bankPartClaims, openingBankParts = inherited?.bankPartClaims;
+  validateRawMedicareValue(configuredDescriptors);
+  requireMedicareHistory(Array.isArray(configuredDescriptors), "Expected configured Medicare descriptors");
   for (const descriptor of configuredDescriptors) {
-    const { query } = descriptor.reference;
-    const key = JSON.stringify(["medicare-month", query.householdId, query.period.start]);
-    requireMedicareHistory(key === descriptor.monthKey && !configured.has(key), "Duplicate or malformed configured Medicare month");
+    validateMedicareMonthEnvelope(descriptor);
+    const { monthKey: key, reference: { query } } = descriptor;
+    requireMedicareHistory(!configured.has(key), "Duplicate or malformed configured Medicare month");
     configured.add(key);
-    if (instant(`${query.period.start}T00:00:00.000Z`) >= committedThrough ||
-        instant(`${query.period.endExclusive}T00:00:00.000Z`) <= simulationStart) continue;
     const existing = history?.months.get(key);
     requireMedicareHistory(existing === undefined || samePaymentValue(existing, descriptor), "Configured Medicare month conflicts with retained history");
-    const { expected } = qualify(descriptor);
+    if (instant(`${query.period.start}T00:00:00.000Z`) >= committedThrough ||
+        instant(`${query.period.endExclusive}T00:00:00.000Z`) <= simulationStart) continue;
+    const expected = source.qualify(descriptor);
+    bankParts ??= medicareBankParts(state);
+    if (!inherited?.months.has(key)) {
+      openingBankParts ??= medicareBankParts(opening);
+      checkMedicareMonthActuals(opening, descriptor, openingBankParts, undefined, expected);
+      checkMedicareMonthActuals(state, descriptor, bankParts, history?.byMonth.get(key), expected);
+    }
     for (const due of expected.values()) {
       const eventAt = "record" in due ? due.record.eventAt : due.eventAt;
       if (eventAt < simulationStart || eventAt >= committedThrough) continue;
@@ -1655,13 +1834,12 @@ export function assertMedicareRouteHistoryFrontier(state: AuthoritativeState, op
         query.asOf === asOf && query.dataCutoff === dataCutoff, "New Medicare history has a different run, scenario or clock");
       const row = history?.rows.get(due.key);
       requireMedicareHistory(row?.monthKey === key, "Missing independently sourced due coverage at the committed frontier");
-      checkMedicareDueExpectation(state, row, due);
       admitted.add(due.key);
     }
   }
   for (const [id] of history?.rows.entries() ?? [])
     requireMedicareHistory(inherited?.rows.has(id) || admitted.has(id), "Future or unconfigured Medicare due coverage");
-  for (const verify of checks) verify();
+  source.verify();
 }
 export const assertSsaMedicarePaymentHistoryPreserved = (before: AuthoritativeState, after: AuthoritativeState): void => {
   for (const c of checkpointIndex(after, "ssaMedicarePayments").changesSince(checkpointIndex(before, "ssaMedicarePayments")).changes)
@@ -1696,7 +1874,12 @@ const checkpointSnapshots = new WeakSet<AuthoritativeState>();
 const nativeCheckpointImports = new WeakSet<AuthoritativeState>();
 export const isAuthoritativeCheckpointSnapshot = (state: AuthoritativeState): boolean => checkpointSnapshots.has(state);
 export const snapshotAuthoritativeCheckpoint = (state: AuthoritativeState, before?: AuthoritativeState,
-  observe?: (visited: number, changed: number) => void, observeMaterialization?: () => void): AuthoritativeState => {
+  observe?: (visited: number, changed: number) => void, observeMaterialization?: () => void): AuthoritativeState =>
+  snapshotCheckpoint(state, before, observe, observeMaterialization);
+
+function snapshotCheckpoint(state: AuthoritativeState, before?: AuthoritativeState,
+  observe?: (visited: number, changed: number) => void, observeMaterialization?: () => void,
+  restored?: { readonly dependencies: MedicareDependencies; readonly verify: () => void }): AuthoritativeState {
   if (before !== undefined) assertMedicareRouteHistoryPreserved(before, state);
   if (checkpointSnapshots.has(state)) return state;
   const ids = identityIndexes.get(state.identities);
@@ -1704,13 +1887,17 @@ export const snapshotAuthoritativeCheckpoint = (state: AuthoritativeState, befor
     const exposed = identityArrays.get(state.identities[kind]);
     return exposed !== undefined && exposed.changesSince(ids[kind]).changes.length === 0;
   });
-  if (!indexed) {
+  const hasHistory = medicareHistoryKeys.some(key => key in state);
+  if (!indexed || hasHistory && restored === undefined && exactMedicareAdmission(state) === undefined) {
     observeMaterialization?.();
-    const exact = medicareStructures.has(state) ? state : createAuthoritativeState(state);
+    if (hasHistory) assertExactMedicareClaimHistory(state);
+    const exact = createAuthoritativeState(state);
     if (paymentValue(exact) !== paymentValue(state)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: checkpoint normalization changed history");
     state = forkIndexedExecutionState(exact);
   }
   validateAuthoritativeState(state);
+  const history = medicareStructures.get(state);
+  const admitted = restored ?? exactMedicareAdmission(state);
   const next = forkIndexedExecutionState(state);
   for (const key of checkpointRecordKeys) {
     if (next[key] === undefined) continue;
@@ -1735,9 +1922,16 @@ export const snapshotAuthoritativeCheckpoint = (state: AuthoritativeState, befor
   Object.freeze(next.identities);
   lockMedicareHistoryMaps(next);
   Object.freeze(next);
+  restored?.verify();
+  if (history !== undefined) {
+    requireMedicareHistory(admitted, "Snapshot lacks prior Medicare source admission");
+    const admission = { structure: history, dependencies: admitted.dependencies };
+    requireMedicareHistory(matchesMedicareAdmission(next, admission), "Snapshot changed source-admitted Medicare archive roots");
+    medicareAdmissions.set(next, admission);
+  }
   checkpointSnapshots.add(next);
   return next;
-};
+}
 
 /** Cold-only delta admission. Unlike the posting writer this may accept an
  * imported proof, but it cannot manufacture its commitment IDs or repair it.
@@ -1747,7 +1941,21 @@ export const restoreAuthoritativeCheckpointDelta = (before: AuthoritativeState, 
   const invalid = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid authoritative checkpoint delta"); };
   if (!input || !input.records || !input.identities) return invalid();
   const initialHistory = medicareHistoryStructure(before);
+  const initialAdmission = exactMedicareAdmission(before);
+  const dependencies = initialAdmission?.dependencies.fork() ?? new PersistentStringIndex<PersistentStringIndex<string>>();
+  const source = medicareMonthObservation();
+  const coldPrior = initialHistory !== undefined && initialAdmission === undefined;
+  if (coldPrior) {
+    assertExactMedicareClaimHistory(before);
+    validateAuthoritativeState(before);
+    checkMedicareRouteMonths(before, initialHistory, Array.from(initialHistory.months.entries(), ([key]) => key), source, dependencies);
+  }
   const state = forkIndexedExecutionState(before, undefined, false);
+  if (coldPrior) {
+    requireMedicareHistory(medicareReferenceKeys.every(key => samePaymentValue(before[key], state[key])) &&
+      identityKinds.every(kind => medicareIdentityIndex(state, kind).changesSince(medicareIdentityIndex(before, kind)).changes.length === 0),
+    "Checkpoint fork changed prior Medicare actual facts");
+  }
   const affectedMonths = new Set<string>();
   const immutable = new Set<CheckpointRecordKey>(["ssaMedicarePayments", "d2SettlementReceipts", "d2PostedTransactions",
     "retirementDistributionAllocations", ...medicareHistoryKeys]);
@@ -1840,15 +2048,13 @@ export const restoreAuthoritativeCheckpointDelta = (before: AuthoritativeState, 
   assertMedicareRouteHistoryPreserved(before, state);
   const history = medicareStructures.get(state);
   if (initialHistory && history) {
-    for (const key of medicareAffectedMonths(initialHistory, history)) affectedMonths.add(key);
+    for (const key of medicareAffectedMonths(initialHistory, history, dependencies)) affectedMonths.add(key);
   }
-  const verifyMedicareHistory = checkMedicareRouteMonths(state, history, affectedMonths);
+  if (history !== undefined) checkMedicareRouteMonths(state, history, affectedMonths, source, dependencies);
   lockMedicareHistoryMaps(state);
   executionStateIndexes.get(state)!.pendingClaimIds.clear();
   executionStateIndexes.get(state)!.pendingSettlementIds.clear();
-  const snapshot = snapshotAuthoritativeCheckpoint(state, before, observe);
-  verifyMedicareHistory();
-  return snapshot;
+  return snapshotCheckpoint(state, before, observe, undefined, { dependencies, verify: source.verify });
 };
 const identityArray = <T extends string>(index: PersistentStringIndex<string>): readonly T[] => {
   const ordinal = (property: PropertyKey): number | undefined => typeof property === "string" && /^(0|[1-9]\d*)$/.test(property)
@@ -2063,6 +2269,9 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
   };
   const medicareHistory = medicareStructures.get(opening);
   if (medicareHistory !== undefined) medicareStructures.set(state, medicareHistory);
+  const medicareAdmission = exactMedicareAdmission(opening);
+  if (medicareAdmission !== undefined && matchesMedicareAdmission(state, medicareAdmission))
+    medicareAdmissions.set(state, medicareAdmission);
   if (lockHistory) lockMedicareHistoryMaps(state);
   const receiptHistory = d2ReceiptHistories.get(opening);
   if (receiptHistory !== undefined) d2ReceiptHistories.set(state, receiptHistory);
@@ -2130,21 +2339,33 @@ const copyAuthoritativeState = (draft: AuthoritativeStateDraft): AuthoritativeSt
 });
 
 export const createAuthoritativeState = (draft: AuthoritativeStateDraft = {}): AuthoritativeState => {
-  const markers = draft.identities?.externalIdempotencyKeys?.filter(isMedicareHistoryIdentity) ?? [];
-  requireMedicareHistory(new Set(markers).size === markers.length, "Duplicate Medicare archive commitment identity");
+  if (medicareHistoryKeys.some(key => key in draft)) {
+    for (const kind of identityKinds) {
+      const ids = draft.identities?.[kind] ?? [];
+      requireMedicareHistory(identityArrays.has(ids) || new Set(ids).size === ids.length, "Duplicate Medicare archive actual identity");
+    }
+  }
   const state = copyAuthoritativeState(draft);
   // Receipt identities must already exist on import; reconciliation must not
   // manufacture missing posting authority for caller-supplied history.
   validateSsaMedicarePayments(state);
   validateD2PostedTransactions(state);
   validateD2SettlementReceipts(state);
-  const history = medicareHistoryStructure(state);
-  const verifyMedicareHistory = checkMedicareRouteMonths(state, history, Array.from(history?.months.entries() ?? [], ([key]) => key));
-  reconcileClaimIdentityHistory(state);
-  validateAuthoritativeState(state);
-  lockMedicareHistoryMaps(state);
-  verifyMedicareHistory();
-  return state;
+  if (medicareHistoryStructure(state) === undefined) {
+    reconcileClaimIdentityHistory(state);
+    validateAuthoritativeState(state);
+    return state;
+  }
+  assertExactMedicareClaimHistory(state);
+  const indexed = forkIndexedExecutionState(state);
+  validateAuthoritativeState(indexed);
+  const structure = medicareStructures.get(indexed)!;
+  const dependencies = new PersistentStringIndex<PersistentStringIndex<string>>();
+  const source = medicareMonthObservation();
+  checkMedicareRouteMonths(indexed, structure, Array.from(structure.months.entries(), ([key]) => key), source, dependencies);
+  source.verify();
+  medicareAdmissions.set(indexed, { structure, dependencies });
+  return indexed;
 };
 
 /** Materialize a live execution root for a caller that separately observes
@@ -4052,22 +4273,28 @@ const paymentSourceBinding = (input: SsaMedicarePaymentInput): string => payment
   requests: input.requests, bankAccountId: input.bankAccountId, bankCashBefore: input.bankCashBefore,
   rightSettlementId: input.rightSettlementId, sourceInputs: input.sourceInputs,
   ...(input.nativeHousehold === undefined ? {} : { nativeHousehold: input.nativeHousehold }) });
-const paymentConsumptionKeys = (input: SsaMedicarePaymentInput, version: SsaMedicarePaymentRecord["version"]): readonly IdempotencyKey[] => [
+const ssaMedicarePartMonthKey = (household: string, beneficiary: string, part: string, monthStart: string): IdempotencyKey =>
+  idempotencyKey("ssa-medicare:part-month", JSON.stringify([household, beneficiary, part, monthStart]));
+const paymentEventConsumptionKeys = (input: Pick<SsaMedicarePaymentInput, "payable" | "requests">): readonly IdempotencyKey[] => [
   idempotencyKey("ssa-medicare:payment", input.payable.paymentId),
-  // v1 retains its exact tuple and normalization. A v2 digest witnesses
-  // identity only; validatePaymentSources independently authenticates sources.
-  version === "ssa-medicare-payment/v1"
-    ? idempotencyKey("ssa-medicare:source-binding", paymentSourceBinding(input))
-    : idempotencyKey("ssa-medicare:source-binding/v2", `sha256:${sha256(paymentSourceBinding(input))}`),
   ...input.requests.flatMap(r => [
     idempotencyKey("ssa-medicare:receipt", r.terms.receiptId),
     idempotencyKey("ssa-medicare:authorization", r.terms.authorizationId),
     idempotencyKey("ssa-medicare:premium", r.terms.premium.evidenceId),
-    idempotencyKey("ssa-medicare:part-month", JSON.stringify([r.terms.premium.householdId,
-      r.terms.premium.beneficiaryId, r.terms.premium.part, r.terms.premium.periodStart])),
+    ssaMedicarePartMonthKey(r.terms.premium.householdId, r.terms.premium.beneficiaryId, r.terms.premium.part, r.terms.premium.periodStart),
   ]),
 ];
-const paymentClaims = (input: SsaMedicarePaymentInput): readonly ObligationOrRight[] => [input.right, ...input.requests.map(r => r.claim)];
+const paymentConsumptionKeys = (input: SsaMedicarePaymentInput, version: SsaMedicarePaymentRecord["version"]): readonly IdempotencyKey[] => {
+  const [payment, ...deductions] = paymentEventConsumptionKeys(input);
+  // v1 retains its exact tuple and normalization. A v2 digest witnesses
+  // identity only; validatePaymentSources independently authenticates sources.
+  const binding = version === "ssa-medicare-payment/v1"
+    ? idempotencyKey("ssa-medicare:source-binding", paymentSourceBinding(input))
+    : idempotencyKey("ssa-medicare:source-binding/v2", `sha256:${sha256(paymentSourceBinding(input))}`);
+  return [payment!, binding, ...deductions];
+};
+const paymentClaims = (input: Pick<SsaMedicarePaymentInput, "right" | "requests">): readonly ObligationOrRight[] =>
+  [input.right, ...input.requests.map(r => r.claim)];
 const paymentRecognitions = (input: SsaMedicarePaymentInput): readonly RecognitionFact[] => paymentClaims(input).map(c =>
   createRecognitionFactWithHistory({ id: c.originatingRecognitionId, category: c.kind === "right" ? "ssa_gross_income" : "medicare_expense",
     amount: c.originalAmount, recognizedAt: input.payable.paymentAt }));

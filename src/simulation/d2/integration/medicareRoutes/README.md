@@ -230,10 +230,26 @@ publications, legal tables, event plans, or a second SSA journal.
 
 Archive admission reconstructs independent originals through the registered
 Medicare route history owner and compares the expected events with committed
-claims, identities, payment records and proofs. Source reads are rechecked
-after comparison. The configured frontier validator independently enumerates
-due events before its exclusive boundary and checks inherited coverage.
-Inventory and zero coverage have no monetary effect.
+claims, identities, payment records and proofs. A monetary event without a
+due record must have no corresponding actual evidence, including when only
+inventory or a partial prefix has been admitted. Zero and excluded Parts
+must have no physical BANK claim or canonical SSA claim or consumption
+identity. A BANK Part with due coverage must have exactly its source-bound
+physical claim and no canonical SSA claim or identity.
+
+Cold restore independently checks all months in a caller-supplied prior
+archive, including for an empty delta. Completed admissions can share
+historical provenance through exact private checkpoint forks. Compact
+dependency keys identify months to requalify when actual evidence is added,
+changed or removed. Final source checks run before release. An outward
+observation independently requalifies every retained month at the supplied
+as-of and cutoff.
+
+The configured frontier checks retained descriptors for conflicts before
+applying its time window. It verifies inherited coverage and requires the
+exact source-selected due set before the exclusive boundary. Actual evidence
+for a future event in a relevant month cannot appear early. A wholly future
+unrelated descriptor requires no publisher reads.
 
 This archive is inactive in household execution and portable replay. Existing
 SSA and BANK writers retain their exclusive-route and source admission rules.
