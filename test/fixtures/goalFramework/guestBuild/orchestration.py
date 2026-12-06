@@ -130,7 +130,10 @@ def host_package_graph():
         "libtool": ("2.4.6", "libtool-2.4.6.tar.xz", "https://ftpmirror.gnu.org/libtool", ("m4",)),
         "m4": ("1.4.21", "m4-1.4.21.tar.xz", "https://ftpmirror.gnu.org/m4", ()),
     }
-    records = {"host-zlib": {"type": "host", "virtual": True, "dependencies": ["host-libzlib"]}}
+    records = {
+        "host-zlib": {"type": "host", "virtual": True, "dependencies": ["host-libzlib"], "downloads": []},
+        "host-skeleton": {"type": "host", "virtual": False, "dependencies": [], "downloads": []},
+    }
     hashes = {}
     for name, (version, archive, site, dependencies) in specifications.items():
         metadata = f"package/{name}/{name}.hash"
@@ -143,6 +146,14 @@ def host_package_graph():
             "downloads": [{"source": archive, "uris": [f"https+{site}"]}], "hashes": [metadata],
         }
     return records, hashes
+
+
+def finalize_package_dependencies(packages):
+    # pkg-generic.mk adds host-skeleton even for virtual packages. show-info
+    # reports the sorted FINAL_ALL_DEPENDENCIES, distinct from the phase-specific lists.
+    for name, record in packages.items():
+        if name != "host-skeleton":
+            record["dependencies"] = sorted({*record["dependencies"], "host-skeleton"})
 
 
 def source_bytes(name):
@@ -658,6 +669,7 @@ def prepare(root, recipe, case):
         ]}
     packages["host-python3"] = {**packages["python3"], "type": "host"}
     packages["linux"]["dependencies"] = ["host-kmod", "host-elfutils", "host-pkgconf"]
+    finalize_package_dependencies(packages)
     alter_host_plan(packages, files, case)
     (root / "packages.json").write_text(json.dumps(packages))
     blobs = {name: hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
@@ -691,13 +703,13 @@ def alter_host_plan(packages, files, case):
     elif case == "host-autoreconf-edge":
         elfutils["dependencies"].remove("host-automake")
     elif case == "host-provider":
-        packages["host-zlib"]["dependencies"] = ["host-bzip2"]
+        packages["host-zlib"]["dependencies"] = ["host-bzip2", "host-skeleton"]
     elif case == "host-package":
         del packages["host-bzip2"]
     elif case == "host-type":
         elfutils["type"] = "target"
     elif case == "host-cycle":
-        packages["host-m4"]["dependencies"] = ["host-elfutils"]
+        packages["host-m4"]["dependencies"].insert(0, "host-elfutils")
     elif case == "host-archive":
         elfutils["downloads"] = []
     elif case == "host-hash":
@@ -719,6 +731,8 @@ class OrchestrationTests(unittest.TestCase):
             self.check_full_mode(SCENARIO)
             case = "mixed-transition" if SCENARIO == "full-good" else "malformed-symbol"
             self.check_config_refusal(case, config_only=False)
+        elif SCENARIO == "host-provider-config-only":
+            self.check_host_refusal("host-provider", config_only=True)
         elif SCENARIO in PLAN_REFUSALS or SCENARIO in PREFLIGHT_REFUSALS or SCENARIO in {
             "kernel-config-refused", "host-inventory",
         }:
@@ -944,11 +958,11 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIn("fixture final candidate audit refused", run.stdout)
             self.assertFalse(files)
 
-    def check_host_refusal(self, case):
-        run, files, calls, stage = self.run_recipe(case, config_only=False)
+    def check_host_refusal(self, case, *, config_only=False):
+        run, files, calls, stage = self.run_recipe(case, config_only=config_only)
         self.assertNotIn(run.returncode, (0, 124, 137), run.stdout + run.stderr)
         self.assertFalse(files)
-        self.assertIsNone(stage)
+        self.assertEqual(stage, "check package download plan" if config_only else None)
         if case in PLAN_REFUSALS:
             last = "audit.py configure" if case == "host-flag" else "source.py plan"
             diagnostic = PLAN_REFUSALS[case]

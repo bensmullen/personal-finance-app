@@ -63,7 +63,6 @@ HOST_EDGES = {
     "linux": {"host-elfutils", "host-pkgconf"},
     "host-elfutils": {"host-pkgconf", "host-zlib", "host-bzip2", "host-xz", "host-zstd",
                      "host-automake", "host-autoconf", "host-libtool"},
-    "host-zlib": {"host-libzlib"},
     "host-automake": {"host-autoconf"},
     "host-autoconf": {"host-m4", "host-libtool"},
     "host-libtool": {"host-m4"},
@@ -303,12 +302,19 @@ def host_closure(packages):
     require("elfutils" not in packages, "target elfutils is forbidden")
     require(packages["linux"].get("type") == "target" and packages["linux"].get("virtual") is False,
             "invalid linux package record")
+    # Buildroot adds the selected provider in pkg-virtual.mk and host-skeleton in pkg-generic.mk.
+    host_zlib = packages.get("host-zlib", {})
+    require(host_zlib.get("type") == "host" and host_zlib.get("virtual") is True
+            and host_zlib.get("downloads", []) == []
+            and set(host_zlib["dependencies"]) == {"host-libzlib", "host-skeleton"},
+            "unexpected host-zlib provider or virtual package record")
+    host_skeleton = packages["host-skeleton"]
+    require(host_skeleton.get("type") == "host" and host_skeleton.get("virtual") is False
+            and host_skeleton.get("downloads", []) == [] and host_skeleton["dependencies"] == [],
+            "invalid host-skeleton package record")
     for name, edges in HOST_EDGES.items():
         require(name in packages and edges <= set(packages[name]["dependencies"]),
                 f"missing required host dependency edge for {name}")
-    provider = packages["host-zlib"]
-    require(provider.get("virtual") is True and provider["dependencies"] == ["host-libzlib"],
-            "unexpected host-zlib provider")
     graph = {}
     pending = HOST_EDGES["linux"].copy()
     while pending:

@@ -237,7 +237,8 @@ describe("GF-06 synthetic guest recipe", () => {
   it.skipIf(process.platform !== "linux").each([
     "config-only-good", "config-only-explicit-empty",
     "full-good", "final-audit",
-    "host-flag", "host-edge", "host-autoreconf-edge", "host-provider", "host-package", "host-type", "host-cycle",
+    "host-flag", "host-edge", "host-autoreconf-edge", "host-provider", "host-provider-config-only",
+    "host-package", "host-type", "host-cycle",
     "host-archive", "host-hash", "host-hash-substitution", "host-uri", "target-elfutils",
     "host-header-missing", "host-header-escaped", "host-pkgconf-missing", "host-pkgconf-escaped",
     "host-pkgconf-failure", "host-pc-escaped", "host-pc-wrong-root", "host-flags-wrong-root",
