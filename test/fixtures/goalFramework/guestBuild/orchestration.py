@@ -82,7 +82,140 @@ DRAIN_RESULTS = {
     "supervisor-drain-deadline": "live",
 }
 DRAIN_STOP_CASES = {"supervisor-drain-cancel", "supervisor-drain-deadline"}
-FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "all", "audit.py final"}
+FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "host-elfutils", "audit.py host-elf",
+             "linux-configure", "audit.py kernel-config", "all", "audit.py final"}
+PLAN_REFUSALS = {
+    "host-flag": "BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y",
+    "host-edge": "missing required host dependency edge for linux",
+    "host-autoreconf-edge": "missing required host dependency edge for host-elfutils",
+    "host-provider": "unexpected host-zlib provider",
+    "host-package": "unknown dependency for host-elfutils",
+    "host-type": "invalid host package host-elfutils",
+    "host-cycle": "cyclic host dependency graph",
+    "host-archive": "unexpected archive or URI for host-elfutils",
+    "host-hash": "no strong source pin",
+    "host-hash-substitution": "missing authenticated host hash",
+    "host-uri": "unexpected archive or URI for host-elfutils",
+    "target-elfutils": "target elfutils is forbidden",
+}
+PREFLIGHT_REFUSALS = {
+    "host-header-missing": "missing private host ELF file include/gelf.h",
+    "host-header-escaped": "unsafe private host ELF file include/libelf.h",
+    "host-pkgconf-missing": "missing private host ELF file bin/pkgconf",
+    "host-pkgconf-escaped": "unsafe private host ELF file bin/pkgconf",
+    "host-pkgconf-failure": "host ELF pkg-config --modversion failed",
+    "host-pc-escaped": "unsafe private host ELF file lib/pkgconfig/libelf.pc",
+    "host-pc-wrong-root": "pkg-config selected mismatched libelf metadata",
+    "host-flags-wrong-root": "pkg-config returned nonprivate or unexpected libelf flags",
+    "host-lib-missing": "missing private host ELF file lib/libelf.so",
+    "host-lib-escaped": "unsafe private host ELF file lib/libelf.so",
+    "host-lib-staging": "unsafe private host ELF file lib/libelf.so",
+    "host-link-failed": "host ELF compile/link failed",
+}
+
+
+def host_package_graph():
+    specifications = {
+        "elfutils": ("0.193", "elfutils-0.193.tar.bz2", "https://sourceware.org/elfutils/ftp/0.193",
+                     ("pkgconf", "zlib", "bzip2", "xz", "zstd", "automake", "autoconf", "libtool")),
+        "pkgconf": ("2.3.0", "pkgconf-2.3.0.tar.xz", "https://distfiles.ariadne.space/pkgconf", ()),
+        "libzlib": ("1.4", "zlib-1.4.tar.xz", "https://www.zlib.net", ()),
+        "bzip2": ("1.0.8", "bzip2-1.0.8.tar.gz", "https://sourceware.org/pub/bzip2", ()),
+        "xz": ("5.6.4", "xz-5.6.4.tar.bz2",
+               "https://github.com/tukaani-project/xz/releases/download/v5.6.4", ()),
+        "zstd": ("1.5.7", "zstd-1.5.7.tar.gz",
+                 "https://github.com/facebook/zstd/releases/download/v1.5.7", ()),
+        "automake": ("1.16.5", "automake-1.16.5.tar.xz", "https://ftpmirror.gnu.org/automake", ("autoconf",)),
+        "autoconf": ("2.72", "autoconf-2.72.tar.xz", "https://ftpmirror.gnu.org/autoconf", ("m4", "libtool")),
+        "libtool": ("2.4.6", "libtool-2.4.6.tar.xz", "https://ftpmirror.gnu.org/libtool", ("m4",)),
+        "m4": ("1.4.21", "m4-1.4.21.tar.xz", "https://ftpmirror.gnu.org/m4", ()),
+    }
+    records = {
+        "host-zlib": {"type": "host", "virtual": True, "dependencies": ["host-libzlib"], "downloads": []},
+        "host-skeleton": {"type": "host", "virtual": False, "dependencies": [], "downloads": []},
+    }
+    hashes = {}
+    for name, (version, archive, site, dependencies) in specifications.items():
+        metadata = f"package/{name}/{name}.hash"
+        algorithm = "sha512" if name in {"bzip2", "elfutils"} else "sha256"
+        digest = hashlib.new(algorithm, source_bytes(archive)).hexdigest()
+        hashes[metadata] = f"{algorithm} {digest} {archive}\n".encode("ascii")
+        records[f"host-{name}"] = {
+            "name": name, "type": "host", "version": version, "virtual": False,
+            "dependencies": [f"host-{dependency}" for dependency in dependencies],
+            "downloads": [{"source": archive, "uris": [f"https+{site}"]}], "hashes": [metadata],
+        }
+    return records, hashes
+
+
+def finalize_package_dependencies(packages):
+    # pkg-generic.mk adds host-skeleton even for virtual packages. show-info
+    # reports the sorted FINAL_ALL_DEPENDENCIES, distinct from the phase-specific lists.
+    for name, record in packages.items():
+        if name != "host-skeleton":
+            record["dependencies"] = sorted({*record["dependencies"], "host-skeleton"})
+
+
+def source_bytes(name):
+    return SOURCE_BYTES if name == BUSYBOX else f"bounded synthetic source {name}\n".encode("ascii")
+
+
+def stage_host_elf(work, case="good"):
+    host = work / "output/host"
+    for directory in ("bin", "include", "lib/pkgconfig", "share/pkgconfig"):
+        (host / directory).mkdir(parents=True)
+    (host / "include/libelf.h").write_text(
+        "#pragma once\n#define EV_CURRENT 1\n#define EV_NONE 0\ntypedef struct Elf Elf;\n"
+        "unsigned int elf_version(unsigned int);\n")
+    (host / "include/gelf.h").write_text(
+        "#include <libelf.h>\ntypedef struct { int field; } GElf_Ehdr;\n"
+        "GElf_Ehdr *gelf_getehdr(Elf *, GElf_Ehdr *);\n")
+    (host / "lib/pkgconfig/libelf.pc").write_text(
+        f"prefix={host}\nName: libelf\nDescription: synthetic link fixture\nVersion: 0.193\n"
+        "Cflags: -I${prefix}/include\nLibs: -L${prefix}/lib -lelf\n")
+    library = host / "lib/libelf.so.1"
+    unit = work / "libelf-fixture.c"
+    unit.write_text("#include <gelf.h>\nunsigned int elf_version(unsigned int version) { return version; }\n"
+                    + ("" if case == "host-link-failed" else
+                       "GElf_Ehdr *gelf_getehdr(Elf *elf, GElf_Ehdr *header) { return elf ? header : 0; }\n"))
+    subprocess.run(["/usr/bin/gcc", "-shared", "-fPIC", "-Wl,-soname,libelf.so.1",
+                    "-I", host / "include", unit, "-o", library], check=True, timeout=2)
+    (host / "lib/libelf.so").symlink_to(library.name)
+    wrapper = host / "bin/pkg-config"
+    wrapper.write_text('#!/bin/sh\nexec "${0%/*}/pkgconf" "$@"\n')
+    pkgconf = host / "bin/pkgconf"
+    pc_root = work if case == "host-pc-wrong-root" else host / "lib/pkgconfig"
+    flags_root = work if case == "host-flags-wrong-root" else host
+    pkgconf.write_text(
+        "#!/bin/sh\nset -eu\n"
+        'host=$(cd -- "${0%/*}/.." && pwd -P)\n'
+        + 'test "$PKG_CONFIG_SYSROOT_DIR" = /\n'
+        + 'test "$PKG_CONFIG_LIBDIR" = "$host/lib/pkgconfig:$host/share/pkgconfig"\n'
+        + 'test "$PKG_CONFIG_ALLOW_SYSTEM_CFLAGS:$PKG_CONFIG_ALLOW_SYSTEM_LIBS" = 1:1\n'
+        + 'test "${PKG_CONFIG_PATH-unset}" = unset\n'
+        + 'test "${PATH%%:*}" = "$host/bin"\ntest "$2" = libelf\n'
+        + 'test "$PKG_CONFIG" = "$host/bin/pkg-config"\n'
+        + ("exit 7\n" if case == "host-pkgconf-failure" else "")
+        + 'case "$1" in\n'
+        + f' --modversion) echo 0.193;;\n --path) echo "{pc_root}/libelf.pc";;\n'
+        + f' --cflags) echo "-I{flags_root}/include";;\n --libs) echo "-L{host}/lib -lelf";;\n'
+        + ' *) exit 1;;\nesac\n')
+    for program in (wrapper, pkgconf):
+        program.chmod(0o700)
+    if case in ("host-header-missing", "host-pkgconf-missing", "host-lib-missing"):
+        missing = {"host-header-missing": "include/gelf.h", "host-pkgconf-missing": "bin/pkgconf",
+                   "host-lib-missing": "lib/libelf.so"}
+        (host / missing[case]).unlink()
+    escaped = {"host-header-escaped": "include/libelf.h", "host-pkgconf-escaped": "bin/pkgconf",
+               "host-pc-escaped": "lib/pkgconfig/libelf.pc", "host-lib-escaped": "lib/libelf.so",
+               "host-lib-staging": "lib/libelf.so"}
+    if case in escaped:
+        path = host / escaped[case]
+        outside = (host / "synthetic-triplet/sysroot/usr/lib" if case == "host-lib-staging" else work) / path.name
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, outside)
+        path.unlink()
+        path.symlink_to(outside)
 
 
 def sha(data):
@@ -294,7 +427,8 @@ def resistant_descendant():
 def source_module(recipe):
     sys.path.insert(0, str(recipe))
     import source
-    source.PINS[BUSYBOX] = (source.PINS[BUSYBOX][0], sha(SOURCE_BYTES))
+    for basename, (metadata, _) in source.PINS.items():
+        source.PINS[basename] = (metadata, sha(source_bytes(basename)))
     return source
 
 
@@ -311,17 +445,29 @@ def make_stage(operation):
     trace(operation)
     if operation == "defconfig":
         (out / "build/buildroot-config").mkdir(parents=True)
-        (out / ".config").write_text((root / "guest.defconfig").read_text()
-                                   + "BR2_TOOLCHAIN_USES_GLIBC=y\nBR2_TOOLCHAIN_GCC_AT_LEAST_13=y\n")
+        config = (root / "guest.defconfig").read_text()
+        if mode() == "host-flag":
+            config = config.replace("BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y\n", "")
+        (out / ".config").write_text(config + "BR2_TOOLCHAIN_USES_GLIBC=y\nBR2_TOOLCHAIN_GCC_AT_LEAST_13=y\n")
     elif operation == "show-info":
         print((fixture_root() / "packages.json").read_text())
     elif operation in ("source", "busybox-source"):
         src = source_module(Path(os.environ["GF06_RECIPE"]))
-        archive.parent.mkdir()
-        archive.write_bytes(SOURCE_BYTES)
-        (work / "fetched" / sha(SOURCE_BYTES)).write_text(src.SOURCE_URLS[BUSYBOX])
-        src.check_download(archive, BUSYBOX, [root / src.PINS[BUSYBOX][0]], root,
-                           work / "fetched", work / "admitted", "")
+        packages = json.loads((fixture_root() / "packages.json").read_text())
+        selected = packages.items() if operation == "source" else [("busybox", packages["busybox"])]
+        for name, record in selected:
+            for download in record.get("downloads", []):
+                basename = download["source"]
+                if (work / "admitted" / basename).exists():
+                    continue
+                data = source_bytes(basename)
+                file = work / "dl" / name.removeprefix("host-") / basename
+                file.parent.mkdir(exist_ok=True)
+                file.write_bytes(data)
+                site = download["uris"][0].removeprefix("https+")
+                (work / "fetched" / sha(data)).write_text(f"{site}/{basename}")
+                src.check_download(file, basename, [root / path for path in record["hashes"]], root,
+                                   work / "fetched", work / "admitted", "")
         if mode() == "source-bytes":
             archive.write_bytes(b"substituted")
         if mode() == "no-admission":
@@ -381,10 +527,26 @@ def make_stage(operation):
             original = work / "witness/resolved-NUM_APPLETS.h"
             original.rename(work / "outside-count")
             original.symlink_to(work / "outside-count")
+    elif operation == "host-elfutils":
+        assert (tree / ".stamp_kconfig_fixup_done").is_file()
+        assert (tree / "calls").read_text().count("applet_tables\n") == 2
+        assert (work / "admitted/elfutils-0.193.tar.bz2").is_file()
+        stage_host_elf(work, mode())
+    elif operation == "linux-configure":
+        assert (out / "host/lib/libelf.so").is_file()
+        config = out / "build/linux-6.12.117/.config"
+        config.parent.mkdir()
+        value = (root / "kernel.config").read_text() + "CONFIG_VIRTIO=y\n"
+        if mode() == "kernel-config-refused":
+            value += "CONFIG_IPV6=y\n"
+        config.write_text(value)
     elif operation == "all":
         assert (tree / ".stamp_kconfig_fixup_done").is_file()
         assert (tree / "calls").read_text().count("applet_tables\n") == 2
         (tree / ".stamp_built").touch()
+        if mode() == "host-inventory":
+            (work / "admitted/elfutils-0.193.tar.bz2").unlink()
+            (work / "dl/elfutils/elfutils-0.193.tar.bz2").unlink()
 
 
 def python_fixture(args):
@@ -414,6 +576,9 @@ def python_fixture(args):
                 (Path(args[2]) / "package/pkg-kconfig.mk").write_text("# substituted")
         return
     if script.name == "audit.py":
+        if action in {"host-elf", "kernel-config"}:
+            trace(f"audit.py {action}")
+            os.execv("/usr/bin/python3", ["python3", *args])
         if action == "configure":
             trace("audit.py configure")
             from audit import bounded_bytes, check_buildroot_config
@@ -425,10 +590,14 @@ def python_fixture(args):
             assert (Path(out) / "build/busybox-1.37.0/.stamp_built").is_file()
             if mode() == "final-audit":
                 sys.exit("fixture final candidate audit refused")
-            from audit import check_busybox_resolution, read_busybox_config
+            from audit import check_busybox_resolution, check_configs, configurations, read_busybox_config
+            from audit import source_inventory
+            configs = configurations(Path(out))
+            check_configs(configs)
+            _, sources = source_inventory(Path(work))
+            assert any(record["name"] == "elfutils-0.193.tar.bz2" for record in sources)
             resolved = Path(work) / src.RELEASE.removesuffix(".tar.xz") / "busybox.config"
-            final = Path(out) / "build/busybox-1.37.0/.config"
-            final_config = read_busybox_config(final)
+            final_config = configs["busybox"]
             check_busybox_resolution(read_busybox_config(resolved), final_config)
             publish = Path(work) / "publish"
             publish.mkdir()
@@ -476,7 +645,7 @@ def host_fixture(script, args):
     config.main(args)
 
 
-def prepare(root, recipe):
+def prepare(root, recipe, case):
     src = source_module(recipe)
     release = root / src.RELEASE.removesuffix(".tar.xz")
     release.mkdir()
@@ -486,15 +655,22 @@ def prepare(root, recipe):
     )}
     files["Makefile"] = (FIXTURES / "config-target.mk").read_bytes()
     files.update({f"package/busybox/{name}": data for name, data in PATCHES.items()})
-    packages = {"libffi": {}, "host-kmod": {}}
+    packages, host_hashes = host_package_graph()
+    files.update(host_hashes)
+    packages["libffi"] = {"type": "target", "virtual": False, "dependencies": []}
+    packages["host-kmod"] = {"type": "host", "virtual": False, "dependencies": []}
     names = ("linux", "toolchain-external-bootlin", "python3", "busybox")
     for package, (basename, (metadata, pin)) in zip(names, src.PINS.items(), strict=True):
         files[metadata] = f"sha256 {pin} {basename}\n".encode()
         url = src.SOURCE_URLS[basename]
-        packages[package] = {"hashes": [metadata], "downloads": [
+        packages[package] = {"type": "target", "virtual": False, "dependencies": [],
+                             "hashes": [metadata], "downloads": [
             {"source": basename, "uris": ["https+" + url.rsplit("/", 1)[0]]},
         ]}
-    packages["host-python3"] = packages["python3"]
+    packages["host-python3"] = {**packages["python3"], "type": "host"}
+    packages["linux"]["dependencies"] = ["host-kmod", "host-elfutils", "host-pkgconf"]
+    finalize_package_dependencies(packages)
+    alter_host_plan(packages, files, case)
     (root / "packages.json").write_text(json.dumps(packages))
     blobs = {name: hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
              for name, data in files.items() if name.startswith("package/") and name.endswith(".mk")}
@@ -518,6 +694,35 @@ def prepare(root, recipe):
     return bin_dir
 
 
+def alter_host_plan(packages, files, case):
+    elfutils = packages["host-elfutils"]
+    metadata, = elfutils["hashes"]
+    archive, = elfutils["downloads"]
+    if case == "host-edge":
+        packages["linux"]["dependencies"].remove("host-pkgconf")
+    elif case == "host-autoreconf-edge":
+        elfutils["dependencies"].remove("host-automake")
+    elif case == "host-provider":
+        packages["host-zlib"]["dependencies"] = ["host-bzip2", "host-skeleton"]
+    elif case == "host-package":
+        del packages["host-bzip2"]
+    elif case == "host-type":
+        elfutils["type"] = "target"
+    elif case == "host-cycle":
+        packages["host-m4"]["dependencies"].insert(0, "host-elfutils")
+    elif case == "host-archive":
+        elfutils["downloads"] = []
+    elif case == "host-hash":
+        files[metadata] = b""
+    elif case == "host-hash-substitution":
+        files["package/substitute/substitute.hash"] = files[metadata]
+        elfutils["hashes"] = ["package/substitute/substitute.hash"]
+    elif case == "host-uri":
+        archive["uris"] = ["https+https://unreviewed.invalid/elfutils"]
+    elif case == "target-elfutils":
+        packages["elfutils"] = {**elfutils, "type": "target"}
+
+
 class OrchestrationTests(unittest.TestCase):
     def test_selected_scenario(self):
         if SCENARIO in ("config-only-good", "config-only-explicit-empty"):
@@ -526,6 +731,12 @@ class OrchestrationTests(unittest.TestCase):
             self.check_full_mode(SCENARIO)
             case = "mixed-transition" if SCENARIO == "full-good" else "malformed-symbol"
             self.check_config_refusal(case, config_only=False)
+        elif SCENARIO == "host-provider-config-only":
+            self.check_host_refusal("host-provider", config_only=True)
+        elif SCENARIO in PLAN_REFUSALS or SCENARIO in PREFLIGHT_REFUSALS or SCENARIO in {
+            "kernel-config-refused", "host-inventory",
+        }:
+            self.check_host_refusal(SCENARIO)
         elif SCENARIO in REFUSALS:
             self.check_refusal(SCENARIO, REFUSALS[SCENARIO])
             if SCENARIO == "extra-applet":
@@ -546,7 +757,7 @@ class OrchestrationTests(unittest.TestCase):
     def run_recipe(self, case="good", config_only=True, *, extra=(), requested_mode=None):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
-            bin_dir = prepare(root, RECIPE)
+            bin_dir = prepare(root, RECIPE, case)
             destination = root / "output"
             env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1",
                    "GF06_FIXTURE": str(root), "GF06_FIXTURE_CASE": case, "GF06_RECIPE": str(RECIPE),
@@ -726,7 +937,8 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(calls, [
             "source.py release", "source.py metadata", "source.py install", "defconfig",
             "audit.py configure", "dependencies", "show-info", "source.py plan", "source", "busybox-patch",
-            "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "all", "audit.py final",
+            "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "host-elfutils",
+            "audit.py host-elf", "linux-configure", "audit.py kernel-config", "all", "show-info", "audit.py final",
         ])
         self.assertIsNone(stage)
         if case == "full-good":
@@ -740,10 +952,34 @@ class OrchestrationTests(unittest.TestCase):
             published_config = manifest["configurations"]["busybox"].encode("ascii")
             self.assertIn(f"resolved: config_sha256={sha(resolved)}\n", run.stdout)
             self.assertIn(f"post-fixup: config_sha256={sha(published_config)}\n", run.stdout)
+            self.assertIn("host ELF ready: libelf 0.193", run.stdout)
         else:
             self.assertNotIn(run.returncode, (0, 124, 137))
             self.assertIn("fixture final candidate audit refused", run.stdout)
             self.assertFalse(files)
+
+    def check_host_refusal(self, case, *, config_only=False):
+        run, files, calls, stage = self.run_recipe(case, config_only=config_only)
+        self.assertNotIn(run.returncode, (0, 124, 137), run.stdout + run.stderr)
+        self.assertFalse(files)
+        self.assertEqual(stage, "check package download plan" if config_only else None)
+        if case in PLAN_REFUSALS:
+            last = "audit.py configure" if case == "host-flag" else "source.py plan"
+            diagnostic = PLAN_REFUSALS[case]
+            self.assertFalse({"source", "busybox-source", "busybox-patch"} & set(calls))
+        elif case in PREFLIGHT_REFUSALS:
+            last, diagnostic = "audit.py host-elf", PREFLIGHT_REFUSALS[case]
+            self.assertNotIn("linux-configure", calls)
+        elif case == "kernel-config-refused":
+            last, diagnostic = "audit.py kernel-config", "unexpected enabled config symbol CONFIG_IPV6"
+        else:
+            last = "audit.py final"
+            diagnostic = "host source admission differs from the plan for elfutils-0.193.tar.bz2"
+            self.assertIn("all", calls)
+        self.assertEqual(calls[-1], last, calls)
+        self.assertIn(diagnostic, run.stdout + run.stderr)
+        if case != "host-inventory":
+            self.assertFalse({"all", "audit.py final"} & set(calls))
 
     def check_config_refusal(self, case, *, config_only):
         with self.subTest(case=case, config_only=config_only):
@@ -753,7 +989,8 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIn(diagnostic, run.stdout if config_only else run.stderr)
             self.assertEqual(stage, expected_stage if config_only else None)
             self.assertFalse(files)
-            self.assertFalse({"all", "audit.py final", "config-evidence.py publish"}.intersection(calls))
+            self.assertFalse({"host-elfutils", "linux-configure", "all", "audit.py final",
+                              "config-evidence.py publish"}.intersection(calls))
             self.assertEqual("fixup" in calls, case == "mixed-transition")
 
     def check_timeout(self, case):

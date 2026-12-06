@@ -88,11 +88,13 @@ function usesPinnedSources(defconfig: string): boolean {
     "BR2_x86_x86_64=y",
     "BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_X86_64_GLIBC_STABLE=y",
     "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y",
+    "BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y",
     'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="6.12.117"',
     'BR2_KERNEL_MIRROR="https://www.kernel.org/pub"',
     'BR2_BACKUP_SITE=""',
   ].every((line) => defconfig.split("\n").includes(line))
-    && !defconfig.includes("BR2_TOOLCHAIN_BUILDROOT=y");
+    && !defconfig.includes("BR2_TOOLCHAIN_BUILDROOT=y")
+    && !defconfig.includes("BR2_PACKAGE_ELFUTILS=y");
 }
 
 describe("GF-06 synthetic guest recipe", () => {
@@ -184,6 +186,8 @@ describe("GF-06 synthetic guest recipe", () => {
     expect(usesPinnedSources(config)).toBe(true);
     for (const changed of [
       config.replace("BR2_DOWNLOAD_FORCE_CHECK_HASHES=y", "# BR2_DOWNLOAD_FORCE_CHECK_HASHES is not set"),
+      config.replace("BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y", "# BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF is not set"),
+      config + "BR2_PACKAGE_ELFUTILS=y\n",
       config.replace("6.12.117", "6.12"),
       config.replace("BOOTLIN_X86_64_GLIBC_STABLE", "BOOTLIN_X86_64_GLIBC_BLEEDING_EDGE"),
       config.replace("https://www.kernel.org", "http://www.kernel.org"),
@@ -219,7 +223,7 @@ describe("GF-06 synthetic guest recipe", () => {
     expect(build).not.toContain("KCONFIG_ALLCONFIG");
   });
 
-  it.skipIf(process.platform !== "linux")("exercises real GPG and readelf with bounded offline fixtures", () => {
+  it.skipIf(process.platform !== "linux")("exercises GPG, readelf and host linking with bounded offline fixtures", () => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/offline.py", import.meta.url));
     const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe)], {
       encoding: "utf8",
@@ -233,6 +237,13 @@ describe("GF-06 synthetic guest recipe", () => {
   it.skipIf(process.platform !== "linux").each([
     "config-only-good", "config-only-explicit-empty",
     "full-good", "final-audit",
+    "host-flag", "host-edge", "host-autoreconf-edge", "host-provider", "host-provider-config-only",
+    "host-package", "host-type", "host-cycle",
+    "host-archive", "host-hash", "host-hash-substitution", "host-uri", "target-elfutils",
+    "host-header-missing", "host-header-escaped", "host-pkgconf-missing", "host-pkgconf-escaped",
+    "host-pkgconf-failure", "host-pc-escaped", "host-pc-wrong-root", "host-flags-wrong-root",
+    "host-lib-missing", "host-lib-escaped", "host-lib-staging", "host-link-failed",
+    "kernel-config-refused", "host-inventory",
     "wrong-dir", "dependencies", "download-dependencies", "extract-dependencies", "patch-dependencies",
     "missing-dependency-record", "duplicate-dependency-record", "malformed-dependency-record",
     "unexpected-dependency-record",

@@ -18,6 +18,7 @@ sys.path.insert(0, str(recipe))
 
 import audit
 import source
+from orchestration import finalize_package_dependencies, host_package_graph, stage_host_elf
 
 PROBE = (recipe.parent / "guest-probe.sh").read_bytes()
 FIXTURES = Path(__file__).resolve().parent
@@ -189,7 +190,13 @@ class DownloadTests(unittest.TestCase):
     def test_exact_urls_and_release_metadata_plan(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)
-            packages = {"libffi": {}, "host-kmod": {}}
+            packages, host_hashes = host_package_graph()
+            for relative, data in host_hashes.items():
+                metadata = root / relative
+                metadata.parent.mkdir(parents=True, exist_ok=True)
+                metadata.write_bytes(data)
+            packages["libffi"] = {"type": "target", "virtual": False, "dependencies": []}
+            packages["host-kmod"] = {"type": "host", "virtual": False, "dependencies": []}
             core = {
                 "linux": "linux-6.12.117.tar.xz",
                 "toolchain-external-bootlin": "x86-64--glibc--stable-2024.05-1.tar.xz",
@@ -205,17 +212,69 @@ class DownloadTests(unittest.TestCase):
                 source.source_url(url, basename)
                 with self.assertRaisesRegex(ValueError, "reviewed URL mismatch"):
                     source.source_url(f"https://alternate.invalid/{basename}", basename)
-                packages[package] = {"hashes": [relative], "downloads": [
+                packages[package] = {"type": "target", "virtual": False, "dependencies": [],
+                                     "hashes": [relative], "downloads": [
                     {"source": basename, "uris": [f"https+{url.rsplit('/', 1)[0]}"]},
                 ]}
             # Buildroot lists host-python3 separately even though it shares the tarball.
-            packages["host-python3"] = packages["python3"]
+            packages["host-python3"] = {**packages["python3"], "type": "host"}
+            packages["linux"]["dependencies"] = ["host-elfutils", "host-pkgconf", "host-kmod"]
+            finalize_package_dependencies(packages)
             package_file = root / "packages.json"
             package_file.write_text(json.dumps(packages), encoding="ascii")
-            source.check_download_plan(root, package_file)
+            _, planned = source.check_download_plan(root, package_file)
+            self.assertEqual(len(planned), 10)
+            self.assertEqual(set(planned["elfutils-0.193.tar.bz2"]["releaseHashes"]), {"sha512"})
+            self.assertEqual(set(planned["bzip2-1.0.8.tar.gz"]["releaseHashes"]), {"sha512"})
+            records = [{"name": name, **evidence} for name, evidence in planned.items()]
+            source.check_host_admissions(planned, records)
+            record = next(item for item in records if item["name"] == "bzip2-1.0.8.tar.gz")
+            with self.assertRaisesRegex(ValueError, "host source admission differs from the plan for bzip2"):
+                source.check_host_admissions(
+                    planned, [item if item is not record else {**item, "releaseHashes": {}} for item in records])
+            self.check_host_zlib_plan(root, package_file, packages, planned)
             packages["busybox"]["downloads"][0]["uris"].append("ftp+ftp://fallback.invalid")
             package_file.write_text(json.dumps(packages), encoding="ascii")
             with self.assertRaisesRegex(ValueError, "fallback"):
+                source.check_download_plan(root, package_file)
+
+    def check_host_zlib_plan(self, root, package_file, packages, planned):
+        zlib, skeleton = "host-zlib", "host-skeleton"
+        self.assertEqual(packages[zlib]["dependencies"], ["host-libzlib", skeleton])
+        reversed_plan = {**packages, zlib: {**packages[zlib], "dependencies": [skeleton, "host-libzlib"]}}
+        package_file.write_text(json.dumps(reversed_plan), encoding="ascii")
+        self.assertEqual(source.check_download_plan(root, package_file)[1], planned)
+
+        archive = {key: packages["host-libzlib"][key] for key in ("downloads", "hashes")}
+        provider_error = "unexpected host-zlib provider"
+        skeleton_error = "invalid host-skeleton package record"
+        duplicate_error = "duplicate or unknown dependency for host-zlib"
+        cases = (
+            ("missing provider edge", zlib, {"dependencies": [skeleton]}, provider_error),
+            ("missing skeleton edge", zlib, {"dependencies": ["host-libzlib"]}, provider_error),
+            ("second provider", zlib, {"dependencies": ["host-bzip2", "host-libzlib", skeleton]}, provider_error),
+            ("extra infrastructure", zlib, {"dependencies": ["host-kmod", "host-libzlib", skeleton]}, provider_error),
+            ("nonvirtual zlib", zlib, {"virtual": False}, provider_error),
+            ("target zlib", zlib, {"type": "target"}, provider_error),
+            ("source-bearing zlib", zlib, archive, provider_error),
+            ("virtual skeleton", skeleton, {"virtual": True}, skeleton_error),
+            ("target skeleton", skeleton, {"type": "target"}, skeleton_error),
+            ("source-bearing skeleton", skeleton, archive, skeleton_error),
+            ("skeleton with dependencies", skeleton, {"dependencies": ["host-kmod"]}, skeleton_error),
+            ("duplicate provider edge", zlib, {"dependencies": ["host-libzlib", "host-libzlib", skeleton]},
+             duplicate_error),
+        )
+        for case, package, changes, diagnostic in cases:
+            with self.subTest(plan=case):
+                invalid = {**packages, package: {**packages[package], **changes}}
+                package_file.write_text(json.dumps(invalid), encoding="ascii")
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    source.check_download_plan(root, package_file)
+        with self.subTest(plan="missing skeleton record"):
+            invalid = dict(packages)
+            del invalid[skeleton]
+            package_file.write_text(json.dumps(invalid), encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "unknown dependency"):
                 source.check_download_plan(root, package_file)
 
     def test_generated_wrappers_via_recursive_make_and_buildroot_argv(self):
@@ -532,6 +591,26 @@ class ArchiveTests(unittest.TestCase):
                 audit.elf(file)
 
 
+class HostElfTests(unittest.TestCase):
+    def test_real_host_link_selects_the_private_library_and_discards_the_witness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            stage_host_elf(work)
+            with patch.dict(os.environ, {"PKG_CONFIG_PATH": "/outside/pkgconfig"}):
+                audit.check_host_elf(work)
+            self.assertEqual(list(work.glob("host-elf-*")), [])
+
+    def test_host_tree_cannot_resolve_outside_the_private_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            stage_host_elf(work)
+            host = work / "output/host"
+            host.rename(work / "other-host")
+            host.symlink_to(work / "other-host", target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "unsafe private host ELF tree"):
+                audit.check_host_elf(work)
+
+
 class ConfigTests(unittest.TestCase):
     def test_overlay_replaces_choice_and_adds_the_missing_dependency(self):
         baseline = (FIXTURES / "busybox-allno.config").read_text()
@@ -783,6 +862,12 @@ class ConfigTests(unittest.TestCase):
             "BR2_TOOLCHAIN_USES_GLIBC=y\nBR2_TOOLCHAIN_GCC_AT_LEAST_13=y\n",
         }
         audit.check_configs(configs)
+        for buildroot in (
+            configs["buildroot"].replace("BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y", ""),
+            configs["buildroot"] + "BR2_PACKAGE_ELFUTILS=y\n",
+        ):
+            with self.subTest(buildroot=buildroot), self.assertRaises(ValueError):
+                audit.check_configs({**configs, "buildroot": buildroot})
         for setting in ["CONFIG_IPV6=y", "CONFIG_MODULES=y", "CONFIG_VIRTIO_NET=y", "CONFIG_VIRTIO_FS=m"]:
             with self.subTest(setting=setting), self.assertRaises(ValueError):
                 audit.check_configs({**configs, "linux": configs["linux"] + setting + "\n"})

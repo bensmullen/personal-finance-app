@@ -1,4 +1,5 @@
 """Pinned release authentication and Buildroot download admission."""
+from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
 import os
@@ -41,6 +42,30 @@ SOURCE_URLS = {
     ),
     "Python-3.12.16.tar.xz": "https://python.org/ftp/python/3.12.16/Python-3.12.16.tar.xz",
     "busybox-1.37.0.tar.bz2": "https://www.busybox.net/downloads/busybox-1.37.0.tar.bz2",
+}
+# From the pinned Buildroot package definitions. Digest values come from
+# the authenticated release, including SHA512 for elfutils and bzip2.
+HOST_ARCHIVES = {
+    "host-elfutils": ("0.193", "elfutils-0.193.tar.bz2", "https://sourceware.org/elfutils/ftp/0.193", "sha512"),
+    "host-pkgconf": ("2.3.0", "pkgconf-2.3.0.tar.xz", "https://distfiles.ariadne.space/pkgconf", "sha256"),
+    "host-libzlib": ("1.4", "zlib-1.4.tar.xz", "https://www.zlib.net", "sha256"),
+    "host-bzip2": ("1.0.8", "bzip2-1.0.8.tar.gz", "https://sourceware.org/pub/bzip2", "sha512"),
+    "host-xz": ("5.6.4", "xz-5.6.4.tar.bz2", "https://github.com/tukaani-project/xz/releases/download/v5.6.4",
+                "sha256"),
+    "host-zstd": ("1.5.7", "zstd-1.5.7.tar.gz", "https://github.com/facebook/zstd/releases/download/v1.5.7",
+                  "sha256"),
+    "host-automake": ("1.16.5", "automake-1.16.5.tar.xz", "https://ftpmirror.gnu.org/automake", "sha256"),
+    "host-autoconf": ("2.72", "autoconf-2.72.tar.xz", "https://ftpmirror.gnu.org/autoconf", "sha256"),
+    "host-libtool": ("2.4.6", "libtool-2.4.6.tar.xz", "https://ftpmirror.gnu.org/libtool", "sha256"),
+    "host-m4": ("1.4.21", "m4-1.4.21.tar.xz", "https://ftpmirror.gnu.org/m4", "sha256"),
+}
+HOST_EDGES = {
+    "linux": {"host-elfutils", "host-pkgconf"},
+    "host-elfutils": {"host-pkgconf", "host-zlib", "host-bzip2", "host-xz", "host-zstd",
+                     "host-automake", "host-autoconf", "host-libtool"},
+    "host-automake": {"host-autoconf"},
+    "host-autoconf": {"host-m4", "host-libtool"},
+    "host-libtool": {"host-m4"},
 }
 MAX_SOURCE = 256 * 1024 * 1024
 BACKENDS_REFUSED = ("bzr", "cp", "curl", "cvs", "file", "git", "hg", "scp", "sftp", "svn")
@@ -263,24 +288,111 @@ def install_wrappers(root, wget):
         path.chmod(0o700)
 
 
+def unique_object(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), "duplicate Buildroot package metadata key")
+    return result
+
+
+def names_list(value):
+    return isinstance(value, list) and all(isinstance(item, str) and item for item in value)
+
+
+def host_closure(packages):
+    require("elfutils" not in packages, "target elfutils is forbidden")
+    require(packages["linux"].get("type") == "target" and packages["linux"].get("virtual") is False,
+            "invalid linux package record")
+    # Buildroot adds the selected provider in pkg-virtual.mk and host-skeleton in pkg-generic.mk.
+    host_zlib = packages.get("host-zlib", {})
+    require(host_zlib.get("type") == "host" and host_zlib.get("virtual") is True
+            and host_zlib.get("downloads", []) == []
+            and set(host_zlib["dependencies"]) == {"host-libzlib", "host-skeleton"},
+            "unexpected host-zlib provider or virtual package record")
+    host_skeleton = packages["host-skeleton"]
+    require(host_skeleton.get("type") == "host" and host_skeleton.get("virtual") is False
+            and host_skeleton.get("downloads", []) == [] and host_skeleton["dependencies"] == [],
+            "invalid host-skeleton package record")
+    for name, edges in HOST_EDGES.items():
+        require(name in packages and edges <= set(packages[name]["dependencies"]),
+                f"missing required host dependency edge for {name}")
+    graph = {}
+    pending = HOST_EDGES["linux"].copy()
+    while pending:
+        name = min(pending)
+        pending.remove(name)
+        info = packages.get(name)
+        require(info is not None and name.startswith("host-") and info.get("type") == "host"
+                and type(info.get("virtual")) is bool, f"missing or invalid host package {name}")
+        graph[name] = info["dependencies"]
+        pending.update(set(graph[name]) - graph.keys())
+    try:
+        tuple(TopologicalSorter(graph).static_order())
+    except CycleError:
+        raise ValueError("cyclic host dependency graph") from None
+    return graph.keys()
+
+
 def check_download_plan(root, package_file):
     require(0 < package_file.stat().st_size <= 512 * 1024, "invalid Buildroot package metadata size")
-    packages = json.loads(package_file.read_bytes())
-    require({"busybox", "linux", "python3", "host-python3", "libffi", "host-kmod"} <= packages.keys(),
+    packages = json.loads(package_file.read_bytes(), object_pairs_hook=unique_object)
+    require(isinstance(packages, dict) and len(packages) <= 256
+            and {"busybox", "linux", "python3", "host-python3", "libffi", "host-kmod"} <= packages.keys(),
             "incomplete guest package graph")
+    for name, info in packages.items():
+        require(re.fullmatch(r"[a-z0-9][a-z0-9_.+-]{0,127}", name) and isinstance(info, dict)
+                and names_list(info.get("dependencies")), "malformed Buildroot dependency record")
+        dependencies = info["dependencies"]
+        require(len(dependencies) == len(set(dependencies)) and set(dependencies) <= packages.keys(),
+                f"duplicate or unknown dependency for {name}")
+    host_packages = host_closure(packages)
+    for name, (version, basename, site, _) in HOST_ARCHIVES.items():
+        info = packages[name]
+        require(info.get("virtual") is False and info.get("version") == version,
+                f"invalid version or virtual host package {name}")
+        downloads = info.get("downloads")
+        require(isinstance(downloads, list) and len(downloads) == 1
+                and isinstance(downloads[0], dict) and downloads[0].get("source") == basename
+                and downloads[0].get("uris") == [f"https+{site}"], f"unexpected archive or URI for {name}")
+
     planned = set()
-    for info in packages.values():
-        for download in info.get("downloads", ()):
+    host_sources = {}
+    for name, info in packages.items():
+        downloads = info.get("downloads", [])
+        require(isinstance(downloads, list) and (not downloads or info.get("virtual") is False),
+                f"invalid download list for {name}")
+        for download in downloads:
+            require(isinstance(download, dict) and isinstance(download.get("source"), str)
+                    and names_list(info.get("hashes")) and names_list(download.get("uris")),
+                    f"malformed download metadata for {name}")
             basename = download["source"]
             source_basename(basename)
             paths = [root / path for path in info["hashes"]]
-            source_hashes(basename, paths, root)
+            strong, metadata = source_hashes(basename, paths, root)
             uris = download["uris"]
             require(len(uris) == 1 and uris[0].startswith("https+https://"),
                     f"unexpected Buildroot download backend or fallback for {basename}")
-            source_url(f"{uris[0].removeprefix('https+')}/{basename}", basename)
+            url = f"{uris[0].removeprefix('https+')}/{basename}"
+            source_url(url, basename)
             planned.add(basename)
+            if name in HOST_ARCHIVES:
+                raw_name = name.removeprefix("host-")
+                require(f"package/{raw_name}/{raw_name}.hash" in metadata
+                        and HOST_ARCHIVES[name][3] in strong, f"missing authenticated host hash for {name}")
+            if name in host_packages:
+                evidence = {"url": url, "releaseHashes": strong, "hashMetadata": metadata}
+                prior = host_sources.setdefault(basename, evidence)
+                require(prior == evidence, f"conflicting host source plan for {basename}")
     require(PINS.keys() <= planned, "reviewed sources missing from Buildroot package graph")
+    return packages, host_sources
+
+
+def check_host_admissions(host_sources, records):
+    by_name = {record["name"]: record for record in records}
+    require(len(by_name) == len(records), "duplicate source admission")
+    for basename, expected in sorted(host_sources.items()):
+        record = by_name.get(basename, {})
+        require(all(record.get(key) == value for key, value in expected.items()),
+                f"host source admission differs from the plan for {basename}")
 
 
 def main(action, *args):
