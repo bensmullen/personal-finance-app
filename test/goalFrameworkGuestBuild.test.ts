@@ -223,9 +223,12 @@ describe("GF-06 synthetic guest recipe", () => {
     expect(build).not.toContain("KCONFIG_ALLCONFIG");
   });
 
-  it.skipIf(process.platform !== "linux")("exercises GPG, readelf and host linking with bounded offline fixtures", () => {
+  it.skipIf(process.platform !== "linux").each([
+    ["GPG, readelf and host linking", []],
+    ["guest runtime ELF and import closure", ["RuntimeTests"]],
+  ] as const)("exercises %s with bounded offline fixtures", (_coverage, selection) => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/offline.py", import.meta.url));
-    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe)], {
+    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), ...selection], {
       encoding: "utf8",
       timeout: 20_000,
       maxBuffer: 64 * 1024,
@@ -243,7 +246,7 @@ describe("GF-06 synthetic guest recipe", () => {
     "host-header-missing", "host-header-escaped", "host-pkgconf-missing", "host-pkgconf-escaped",
     "host-pkgconf-failure", "host-pc-escaped", "host-pc-wrong-root", "host-flags-wrong-root",
     "host-lib-missing", "host-lib-escaped", "host-lib-staging", "host-link-failed",
-    "kernel-config-refused", "host-inventory",
+    "kernel-config-refused", "host-inventory", "toolchain-isa-refused", "publish-good", "publish-missing-license",
     "wrong-dir", "dependencies", "download-dependencies", "extract-dependencies", "patch-dependencies",
     "missing-dependency-record", "duplicate-dependency-record", "malformed-dependency-record",
     "unexpected-dependency-record",

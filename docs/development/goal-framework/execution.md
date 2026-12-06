@@ -669,21 +669,55 @@ virtual host record with exactly the two unique edges to `host-libzlib` and
 `host-skeleton` in either order. It verifies the skeleton record and retains
 the host closure, dependency and archive checks. The offline fixtures cover
 this graph through both recipe modes and retain the ten expected host
-archives. The repaired graph and host-libelf build path still await execution
-with the authenticated upstream release.
+archives.
 
-After the existing BusyBox checks, the full recipe builds the guarded
+Full-build dispatch 3, run 47709512081 attempt 1, passed authenticated
+source and host graph admission, the private host libelf compile and link
+witness, the kernel configuration check and the complete upstream build.
+The final runtime audit refused `ld-linux-x86-64.so.2` with
+`unsupported ELF`. The loader bytes and report were unavailable, so the
+exact failed predicate remains unknown. An independent inert ELF and
+`readelf` reproduction confirmed that the broad ISA text check could
+reject a baseline requirement when the object reported optional higher ISA
+usage. The glibc 2.39 property definitions distinguish required
+`GNU_PROPERTY_X86_ISA_1_NEEDED` from optional
+`GNU_PROPERTY_X86_ISA_1_USED`. The audit decodes the bounded GNU note
+records directly. A baseline requirement may coexist with optional
+v2, v3 or v4 usage. An absent ISA requirement follows the existing pinned
+baseline toolchain policy. Actual CPU compatibility remains pending
+native observation. [Exact-run and pinned source review](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7466553260)
+
+The review also traced CPython 3.12.16's `socket.py` import through
+`selectors.py` to `collections.abc`, which reexports the frozen
+`_collections_abc` module. CPython does not freeze `collections.abc`
+itself. The closed inventory now also requires `collections/abc.py` in
+the target and the archive. [CPython source evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7466553260)
+
+After BusyBox configuration and fixups, the full recipe checks the loader
+and libc already installed in the private Buildroot target. The same
+architecture, ELF role, ISA, interpreter and dependency checks apply at
+preflight, staging and archive inspection. Preflight reports RPATH and
+RUNPATH as pending checks because Buildroot target finalization can remove
+them. Final staging and archive inspection refuse either tag, as well as
+AUDIT, DEPAUDIT, FILTER and AUXILIARY. An early refusal leaves the later
+host, kernel, build and candidate checks unexecuted.
+
+After toolchain preflight, the full recipe builds the guarded
 `host-elfutils` target. A bounded preflight checks the headers, pkg-config
 metadata and shared library under the private Buildroot host output. It uses
 Buildroot's host pkg-config environment and compiles and links a fixed
 witness. The linker trace must identify the private library. The recipe
 discards the witness without executing it, then runs `linux-configure` and
 checks the resolved kernel configuration before the full build. The final
-candidate audit repeats the kernel configuration check.
+candidate audit repeats the configuration and source admission checks,
+checks the kernel header and closed runtime, and verifies the archive roundtrip,
+license evidence, compiler identity and manifest before publication. Offline
+fixtures exercise this path with inert ELF bytes and synthetic build artifacts.
+The repaired full build and native qualification remain pending.
 
 Configuration-only run 47534980837 (dispatch 4) was accepted for the
-unchanged BusyBox component. The graph repair requires no repeat of that
-witness. The full build repeats the BusyBox checks. Configuration-only
+unchanged BusyBox component. That witness remains accepted. The full build
+repeats the BusyBox checks. Configuration-only
 admission remains limited to BusyBox and ends after the post-fixup checks. The
 prior full-build and configuration-only approvals were consumed. After
 independent review of the selected gates and plan integrity on the PR's

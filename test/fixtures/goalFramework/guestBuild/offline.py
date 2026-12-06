@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import struct
@@ -19,6 +20,8 @@ sys.path.insert(0, str(recipe))
 import audit
 import source
 from orchestration import finalize_package_dependencies, host_package_graph, stage_host_elf
+from orchestration import elf_fixture, LOADER, PYTHON_FILES, PYTHON_EXTENSIONS, materialize_guest
+from orchestration import isa_property
 
 PROBE = (recipe.parent / "guest-probe.sh").read_bytes()
 FIXTURES = Path(__file__).resolve().parent
@@ -53,59 +56,6 @@ def complete_guest(changes=None):
     if changes:
         changes(files)
     return archive([(name, *entry) for name, entry in sorted(files.items())])
-
-
-def elf_fixture(*, interpreter=None, libraries=(), symbol=None, payload=b""):
-    """Create small ELF metadata for readelf. It contains no executable code."""
-    interpreter = interpreter.encode("ascii") + b"\0" if interpreter else b""
-    header_size, ph_size, sh_size = 64, 56, 64
-    ph_count = 2 + bool(interpreter)
-    image = bytearray(header_size + ph_size * ph_count)
-    strings = b"\0"
-    names = {}
-    for name in (*libraries, *((symbol,) if symbol else ())):
-        names[name] = len(strings)
-        strings += name.encode("ascii") + b"\0"
-
-    def append(data, align=8):
-        image.extend(b"\0" * (-len(image) % align))
-        offset = len(image)
-        image.extend(data)
-        return offset, len(data)
-
-    def section(name, kind, location, *, link=0, info=0, align=1, entsize=0):
-        return struct.pack("<IIQQQQIIQQ", name, kind, 2, location[0], *location, link, info, align, entsize)
-
-    def program(kind, flags, location, align):
-        offset, size = location
-        return struct.pack("<IIQQQQQQ", kind, flags, offset, offset, offset, size, size, align)
-
-    interp_location = append(interpreter)
-    str_location = append(strings)
-    dynamic = b"".join(struct.pack("<QQ", 1, names[name]) for name in libraries)
-    dynamic += struct.pack("<QQQQQQ", 5, str_location[0], 10, len(strings), 0, 0)
-    dyn_location = append(dynamic)
-    symbols = b"\0" * 24
-    if symbol:
-        symbols += struct.pack("<IBBHQQ", names[symbol], 0x12, 0, 1, 0, 0)
-    sym_location = append(symbols)
-    section_names = b"\0.dynstr\0.dynamic\0.dynsym\0.shstrtab\0"
-    name_location = append(section_names)
-    image.extend(payload)
-    sections = [b"\0" * sh_size,
-                section(1, 3, str_location),
-                section(9, 6, dyn_location, link=1, align=8, entsize=16),
-                section(18, 11, sym_location, link=1, info=1, align=8, entsize=24),
-                section(26, 3, name_location)]
-    sh_offset, _ = append(b"".join(sections))
-    ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
-    image[:header_size] = struct.pack("<16sHHIQQQIHHHHHH", ident, 3, 62, 1, 0, header_size,
-                                     sh_offset, 0, header_size, ph_size, ph_count, sh_size, len(sections), 4)
-    programs = [program(1, 4, (0, len(image)), 4096), program(2, 4, dyn_location, 8)]
-    if interpreter:
-        programs.insert(1, program(3, 4, interp_location, 1))
-    image[header_size:header_size + ph_size * ph_count] = b"".join(programs)
-    return bytes(image)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -518,32 +468,9 @@ class ArchiveTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             work = Path(work)
             target = work / "target"
-            table = work / "build/busybox-1.37.0/include/applet_tables.h"
-            table.parent.mkdir(parents=True)
-            table.write_text(r'const char applet_names[] ALIGN1 = "ash\0" "mount\0" "poweroff\0" "sh\0";',
-                             encoding="ascii")
+            materialize_guest(work)
             probe = work / "probe"
             probe.write_bytes(PROBE)
-            busybox = elf_fixture(interpreter=f"/lib/{audit.LOADER}", libraries=("libc.so.6",),
-                                  payload=b"BusyBox v1.37.0\0" + audit.APPLET_TABLE)
-            python = elf_fixture(interpreter=f"/{audit.LOADER_PATH}", libraries=("libpython3.12.so.1.0",))
-            files = {
-                "bin/busybox": busybox,
-                "usr/bin/python3": python,
-                "lib64/libc.so.6": elf_fixture(payload=b"GNU C Library stable release version 2.39."),
-                "usr/lib/libpython3.12.so.1.0": elf_fixture(
-                    payload=b"PYTHONSAFEPATH\0PyInit_errno\0PyInit_posix\0" + b"3.12.16"),
-                audit.LOADER_PATH: elf_fixture(),
-            }
-            for name in audit.PYTHON_FILES:
-                files[f"{audit.PYTHON_ROOT}/{name}"] = b"# module fixture\n"
-            for name in audit.EXTENSIONS:
-                files[f"{audit.PYTHON_ROOT}/lib-dynload/{name}.cpython-312-x86_64-linux-gnu.so"] = (
-                    elf_fixture(symbol=f"PyInit_{name}"))
-            for name, data in files.items():
-                path = target / name
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
             candidate = work / "candidate"
             audit.stage(work, probe, candidate)
             ramdisk = candidate.read_bytes()
@@ -557,7 +484,8 @@ class ArchiveTests(unittest.TestCase):
             invalid = {
                 "non-executable interpreter": {audit.LOADER_PATH: (stat.S_IFREG | 0o644, loader)},
                 "inconsistent alias": {"lib": (stat.S_IFLNK | 0o777, b"usr/lib")},
-                "unexpected executable library": {"lib64/libc.so.6": (stat.S_IFREG | 0o755, files["lib64/libc.so.6"])},
+                "unexpected executable library": {"lib64/libc.so.6": (
+                    stat.S_IFREG | 0o755, entries["lib64/libc.so.6"][1])},
                 "misplaced interpreter": {audit.LOADER_PATH: None, f"usr/lib/{audit.LOADER}": (
                     stat.S_IFREG | 0o755, loader)},
                 "missing interpreter": {audit.LOADER_PATH: None},
@@ -589,6 +517,179 @@ class ArchiveTests(unittest.TestCase):
             file.write_bytes(elf_header(183))
             with self.assertRaisesRegex(ValueError, "unsupported ELF"):
                 audit.elf(file)
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_required_isa_is_distinct_from_optional_isa_and_report_text(self):
+        needed, used = 0xc0008002, 0xc0010002
+        baseline = isa_property(needed, 1)
+        optional = isa_property(used, 15)
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "inert.so"
+            path.write_bytes(elf_fixture(properties=baseline + optional, soname="RPATH"))
+            for flags in ("-nd", "-Wnd"):
+                report = subprocess.check_output(["readelf", flags, path], text=True, timeout=2)
+                self.assertIn("x86-64-baseline", report)
+                self.assertIn("x86-64-v4", report)
+                self.assertIn("[RPATH]", report)
+            self.assertEqual(audit.elf(path), set())
+            for case, properties, error in (
+                ("v2 required", isa_property(needed, 3) + optional, "unsupported GNU ISA NEEDED mask"),
+                ("v3 required", isa_property(needed, 5), "unsupported GNU ISA NEEDED mask"),
+                ("v4 required", isa_property(needed, 9), "unsupported GNU ISA NEEDED mask"),
+                ("unknown required", isa_property(needed, 17), "unsupported GNU ISA NEEDED mask"),
+                ("empty mask", isa_property(needed, 0), "unsupported GNU ISA NEEDED mask"),
+                ("wrong length", struct.pack("<IIQ", needed, 8, 1), "malformed GNU ISA NEEDED record"),
+                ("truncated record", struct.pack("<II", needed, 4), "truncated GNU property record"),
+                ("conflict", baseline + optional + isa_property(needed, 2), "conflicting GNU ISA NEEDED"),
+            ):
+                with self.subTest(case=case):
+                    path.write_bytes(elf_fixture(properties=properties))
+                    with self.assertRaisesRegex(ValueError, error) as refusal:
+                        audit.elf(path, logical="canonical.so")
+                    self.assertIn("canonical.so", str(refusal.exception))
+                    self.assertIn(hashlib.sha256(path.read_bytes()).hexdigest(), str(refusal.exception))
+            path.write_bytes(elf_fixture(properties=optional))
+            self.assertEqual(audit.elf(path), set())
+
+    def test_actual_dynamic_tags_have_only_the_prefinal_path_exception(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "inert.so"
+            for tag, name in ((15, "RPATH"), (29, "RUNPATH"), (0x6ffffefc, "AUDIT"),
+                              (0x6ffffefb, "DEPAUDIT"), (0x7fffffff, "FILTER"), (0x7ffffffd, "AUXILIARY")):
+                with self.subTest(tag=name):
+                    path.write_bytes(elf_fixture(soname=LOADER, tags=((tag, "fixture"),)))
+                    report = subprocess.check_output(["readelf", "-Wd", path], text=True, timeout=2)
+                    self.assertIn(f"({name})", report)
+                    with self.assertRaisesRegex(ValueError, rf"forbidden ELF dynamic tag.*{name}"):
+                        audit.elf(path, library=LOADER)
+                    if name in {"RPATH", "RUNPATH"}:
+                        self.assertEqual(audit.elf(path, library=LOADER, prefinal=True), set())
+                    else:
+                        with self.assertRaisesRegex(ValueError, "forbidden ELF dynamic tag"):
+                            audit.elf(path, library=LOADER, prefinal=True)
+
+    def test_elf_header_entry_symbols_interpreter_and_library_roles(self):
+        interp = f"/lib/{LOADER}"
+        image = elf_fixture(interpreter=interp, libraries=("libc.so.6",), elf_type=2)
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "libc.so.6"
+            path.write_bytes(image)
+            self.assertEqual(audit.elf(path, executable=True), {"libc.so.6", LOADER})
+            path.write_bytes(elf_fixture(symbol="PyInit_select"))
+            self.assertEqual(audit.elf(path, symbol="PyInit_select"), set())
+            cases = (
+                (image[:4] + b"\1" + image[5:], {}, "class, data or machine"),
+                (image[:5] + b"\2" + image[6:], {}, "class, data or machine"),
+                (image, {"library": "libc.so.6"}, "type for role"),
+                (elf_fixture(elf_type=1), {"executable": True}, "type for role"),
+                (elf_fixture(interpreter=interp, libraries=("libc.so.6",), interpreter_count=2),
+                 {"executable": True}, "interpreter count"),
+                (elf_fixture(interpreter=interp, soname=LOADER), {"library": LOADER}, "interpreter for ELF role"),
+                (elf_fixture(libraries=("libalien.so",)), {}, "unexpected dynamic dependency"),
+                (elf_fixture(soname=LOADER), {"library": "libc.so.6"}, "unexpected SONAME"),
+                (elf_fixture(symbol="PyInit_struc"), {"symbol": "PyInit__struct"}, "module entry point missing"),
+            )
+            for data, role, error in cases:
+                with self.subTest(role=role, predicate=error), self.assertRaisesRegex(ValueError, error):
+                    path.write_bytes(data)
+                    audit.elf(path, **role)
+
+    def test_probe_inventory_is_independent_of_production_allowlists(self):
+        # CPython 3.12.16 Lib/socket.py -> Lib/selectors.py ->
+        # Lib/collections/abc.py -> Lib/_collections_abc.py. Python/frozen.c
+        # freezes _collections_abc, but has no frozen collections.abc.
+        # The POSIX build has errno and posix built in, and the selected
+        # modules below use separate extension objects.
+        roots = {"errno", "fcntl", "os", "re", "socket", "struct", "tty"}
+        imports = {
+            "os": {"posix", "posixpath", "_collections_abc"},
+            "re": {"re._compiler", "re._parser"},
+            "re._compiler": {"_sre"},
+            "socket": {"_socket", "selectors", "array"},
+            "selectors": {"collections", "collections.abc", "math", "select", "abc"},
+            "collections.abc": {"_collections_abc"},
+            "struct": {"_struct"},
+            "tty": {"termios"},
+        }
+        builtin = {"errno", "posix", "_sre"}
+        frozen = {"abc", "os", "posixpath", "_collections_abc"}
+        self.assertEqual(set(re.findall(r"^import (\w+)$", PROBE.decode("ascii"), re.MULTILINE)), roots)
+        reachable = set(roots)
+        pending = list(roots)
+        while pending:
+            children = imports.get(pending.pop(), set()) - reachable
+            reachable.update(children)
+            pending.extend(children)
+        self.assertEqual(reachable & PYTHON_EXTENSIONS, PYTHON_EXTENSIONS)
+        self.assertEqual(reachable & builtin, builtin)
+        self.assertEqual(reachable & frozen, frozen)
+        self.assertNotIn("collections.abc", frozen | builtin)
+        for module in reachable - builtin - frozen - PYTHON_EXTENSIONS:
+            relative = module.replace(".", "/")
+            self.assertTrue({relative + ".py", relative + "/__init__.py"} & PYTHON_FILES, module)
+        self.assertEqual(audit.PYTHON_FILES, PYTHON_FILES)
+        self.assertEqual(audit.EXTENSIONS, PYTHON_EXTENSIONS)
+
+    def test_stage_and_archive_refuse_missing_module_and_substituted_libraries(self):
+        with tempfile.TemporaryDirectory() as work:
+            work = Path(work)
+            materialize_guest(work)
+            probe = work / "probe"
+            probe.write_bytes(PROBE)
+            candidate = work / "candidate"
+            audit.stage(work, probe, candidate)
+            data = candidate.read_bytes()
+            inspected = audit.audit_archive(data, PROBE, work / "inspect")
+            self.assertIn("lib64/libc.so.6", {item["path"] for item in inspected})
+            entries = audit.parse_newc(data, PROBE)
+            del entries["init"]
+            module = "usr/lib/python3.12/collections/abc.py"
+            libc = "lib64/libc.so.6"
+            for name, change, predicate in (
+                (module, None, "closed guest inventory"),
+                (libc, None, "archive dependency missing"),
+                (libc, (stat.S_IFREG | 0o644, elf_fixture(soname=LOADER)), "unexpected SONAME"),
+                (f"lib64/{LOADER}", (stat.S_IFREG | 0o755, elf_fixture(soname=LOADER, tags=((15, "fixture"),))),
+                 "forbidden ELF dynamic tag"),
+            ):
+                changed = entries | {name: change}
+                candidate_bytes = archive([(path, *entry) for path, entry in sorted(changed.items()) if entry])
+                with self.subTest(name=name, predicate=predicate), self.assertRaisesRegex(ValueError, predicate):
+                    audit.audit_archive(candidate_bytes, PROBE, work / "inspect")
+            target = work / "target"
+            (target / module).unlink()
+            with self.assertRaisesRegex(ValueError, "collections/abc.py"):
+                audit.stage(work, probe, work / "unpublished")
+            (target / module).write_bytes(b"# restored fixture\n")
+            loader = target / "lib64/loader-real.so"
+            original_loader = loader.read_bytes()
+            loader.write_bytes(elf_fixture(soname=LOADER, tags=((29, "fixture"),)))
+            with self.assertRaisesRegex(ValueError, "forbidden ELF dynamic tag"):
+                audit.stage(work, probe, work / "unpublished")
+            loader.write_bytes(original_loader)
+            alias = target / libc
+            alias.unlink()
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous target library libc.so.6"):
+                audit.stage(work, probe, work / "unpublished")
+            alias.symlink_to("loader-real.so")
+            with self.assertRaisesRegex(ValueError, "unexpected SONAME"):
+                audit.stage(work, probe, work / "unpublished")
+            alias.unlink()
+            alias.symlink_to("libc-real.so")
+            (target / "lib").symlink_to("lib64")
+            audit.stage(work, probe, work / "duplicate-alias-same-object")
+            duplicate = target / "usr/lib/libc.so.6"
+            duplicate.write_bytes(alias.read_bytes())
+            with self.assertRaisesRegex(ValueError, "missing or ambiguous target library"):
+                audit.stage(work, probe, work / "unpublished")
+            duplicate.unlink()
+            external = work / "outside.so"
+            external.write_bytes(alias.read_bytes())
+            duplicate.symlink_to(external)
+            with self.assertRaisesRegex(ValueError, "unsafe staged source for usr/lib/libc.so.6"):
+                audit.stage(work, probe, work / "unpublished")
+            self.assertFalse((work / "unpublished").exists())
 
 
 class HostElfTests(unittest.TestCase):
@@ -896,4 +997,4 @@ class ConfigTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(defaultTest=["ReleaseTests", "DownloadTests", "ArchiveTests", "HostElfTests", "ConfigTests"])
