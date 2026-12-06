@@ -7,6 +7,7 @@ import resource
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -24,7 +25,7 @@ PYTHON_ROOT = "usr/lib/python3.12"
 SOABI = r"cpython-312(?:-x86_64-linux-gnu)?"
 PYTHON_FILES = {
     "_collections_abc.py", "_sitebuiltins.py", "_weakrefset.py", "abc.py", "codecs.py",
-    "collections/__init__.py", "copyreg.py", "encodings/__init__.py", "encodings/aliases.py",
+    "collections/__init__.py", "collections/abc.py", "copyreg.py", "encodings/__init__.py", "encodings/aliases.py",
     "encodings/ascii.py", "encodings/latin_1.py", "encodings/utf_8.py", "enum.py", "functools.py",
     "genericpath.py", "io.py", "keyword.py", "operator.py", "os.py", "posixpath.py",
     "re/__init__.py", "re/_casefix.py", "re/_compiler.py", "re/_constants.py", "re/_parser.py",
@@ -52,6 +53,11 @@ LOADER = "ld-linux-x86-64.so.2"
 LOADER_PATH = f"lib64/{LOADER}"
 EXECUTABLES = ENTRY_POINTS | {LOADER_PATH}
 INTERPRETERS = {f"/lib/{LOADER}", f"/{LOADER_PATH}"}
+LIBC = "libc.so.6"
+ELF_REPORT_LIMIT = 4 * 1024 * 1024
+GNU_ISA_1_NEEDED = 0xc0008002
+FORBIDDEN_DYNAMIC = {15: "RPATH", 29: "RUNPATH", 0x6ffffefb: "DEPAUDIT", 0x6ffffefc: "AUDIT",
+                     0x7ffffffd: "AUXILIARY", 0x7fffffff: "FILTER"}
 
 
 def bounded_bytes(path, limit=LIMIT):
@@ -266,37 +272,195 @@ def check_kernel(kernel):
             and kernel[0x236] & 1, "expected x86-64 Linux bzImage")
 
 
-def elf(path, *, executable=False, symbol=None):
-    flags = "-Whlnd"
+def readelf_report(path, symbol):
+    def bound_output():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (ELF_REPORT_LIMIT, ELF_REPORT_LIMIT))
+
+    command = ["readelf", "-Wh"]
     if symbol:
-        flags += "s"
-    report = subprocess.run(["readelf", flags, str(path)], check=True, text=True,
-                            capture_output=True, timeout=10).stdout
-    accepted_type = r"(?:DYN|EXEC)" if executable else "DYN"
-    require(re.search(r"^\s*Class:\s+ELF64$", report, re.MULTILINE)
-            and re.search(r"^\s*Data:.*little endian$", report, re.MULTILINE)
-            and re.search(r"^\s*Machine:\s+Advanced Micro Devices X86-64$", report, re.MULTILINE)
-            and re.search(rf"^\s*Type:\s+{accepted_type}\b", report, re.MULTILINE)
-            and not re.search(r"\b(?:RUNPATH|RPATH|AUDIT|DEPAUDIT|FILTER|AUXILIARY)\b", report)
-            and not re.search(r"x86-64-v[234]", report), f"unsupported ELF in {path.name}")
-    interpreters = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", report)
-    needed = set(re.findall(r"\(NEEDED\).*\[([^\]]+)\]", report))
-    require(len(re.findall(r"^[ \t]*INTERP[ \t]", report, re.MULTILINE)) == len(interpreters),
-            f"unreadable ELF interpreter in {path.name}")
-    # Both admitted paths reach LOADER_PATH through the fixed archive layout:
-    # /lib64 is a directory and /lib is exactly its only alias.
-    if executable:
-        require(len(interpreters) == 1 and interpreters[0] in INTERPRETERS and needed,
-                f"missing pinned dynamic interpreter for {path.name}")
-    else:
-        require(not interpreters or (path.name == "libc.so.6" and len(interpreters) == 1
-                                     and interpreters[0] in INTERPRETERS),
-                f"unexpected interpreter in {path.name}")
-    require(needed <= LIBRARIES, f"unexpected dynamic dependency in {path.name}")
-    if symbol:
-        require(re.search(rf"^\s*\d+:.*\sFUNC\s+GLOBAL\s+\S+\s+\d+\s+{symbol}$",
-                          report, re.MULTILINE), f"module entry point missing from {path.name}")
-    return needed | {Path(item).name for item in interpreters}
+        command.append("--dyn-syms")
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run([*command, "--", path.absolute()], stdin=subprocess.DEVNULL,
+                                stdout=output, stderr=subprocess.DEVNULL, timeout=10,
+                                env={**os.environ, "LC_ALL": "C"}, preexec_fn=bound_output)
+        require(result.returncode == 0, f"bounded readelf refused object (status {result.returncode})")
+        output.seek(0)
+        report = output.read(ELF_REPORT_LIMIT)
+        require(len(report) < ELF_REPORT_LIMIT, "readelf output exceeds allowance")
+        return report.decode("ascii", "replace")
+
+
+def required_isa(read, ranges):
+    values = set()
+    seen = set()
+    for offset, size, alignment in sorted(ranges):
+        require(size <= 64 * 1024, "ELF note range exceeds allowance")
+        notes = read(offset, size)
+        pos = 0
+        while pos < len(notes):
+            require(len(notes) - pos >= 12, "truncated ELF note header")
+            namesz, descsz, kind = struct.unpack_from("<III", notes, pos)
+            start = pos + 12
+            desc = (start + namesz + alignment - 1) & -alignment
+            pos = (desc + descsz + alignment - 1) & -alignment
+            require(pos <= len(notes), "truncated ELF note")
+            if kind != 5 or notes[start:start + namesz] != b"GNU\0":
+                continue
+            if offset + desc in seen:
+                continue
+            seen.add(offset + desc)
+            end = desc + descsz
+            require(descsz >= 8 and descsz % 8 == 0, "malformed GNU property descriptor")
+            while desc < end:
+                key, length = struct.unpack_from("<II", notes, desc)
+                data = desc + 8
+                desc = (data + length + 7) & -8
+                require(desc <= end, "truncated GNU property record")
+                if key == GNU_ISA_1_NEEDED:
+                    require(length == 4, "malformed GNU ISA NEEDED record")
+                    value, = struct.unpack_from("<I", notes, data)
+                    if len(values) < 2:
+                        values.add(value)
+    return sorted(values)
+
+
+def dynamic_string(read, loads, table, size, index):
+    require(index < size, "invalid ELF dynamic string index")
+    matches = [offset + table - address for offset, address, length in loads
+               if address <= table and table + size <= address + length]
+    require(len(set(matches)) == 1, "unmapped or ambiguous ELF dynamic string table")
+    value, terminator, _ = read(matches[0] + index, min(129, size - index)).partition(b"\0")
+    require(terminator and re.fullmatch(rb"[a-zA-Z0-9_.+-]{1,128}", value),
+            "invalid ELF dynamic name")
+    return value.decode("ascii")
+
+
+def elf_fields(path, size, facts):
+    with path.open("rb") as stream:
+        def read(offset, length):
+            require(offset + length <= size, "ELF field outside file")
+            stream.seek(offset)
+            data = stream.read(length)
+            require(len(data) == length, "truncated ELF field")
+            return data
+
+        ident, kind, machine, version, _, phoff, shoff, _, ehsize, phsize, phnum, shsize, shnum, _ = (
+            struct.unpack("<16sHHIQQQIHHHHHH", read(0, 64)))
+        facts.update(elfClass=ident[4], data=ident[5], machine=machine, type=kind)
+        require(ident[:7] == b"\x7fELF\x02\x01\x01" and machine == 62,
+                "unsupported ELF class, data or machine")
+        require(version == 1 and ehsize == 64
+                and (phnum == 0 and phoff == 0 or phoff >= ehsize and phsize == 56 and 0 < phnum <= 256)
+                and (shnum == 0 and shoff == 0 or shoff >= ehsize and shsize == 64 and 0 < shnum <= 1024),
+                "unsupported ELF header table")
+        loads, interpreters, dynamic, notes = [], [], [], set()
+        for number in range(phnum):
+            tag, _, offset, address, _, length, _, alignment = struct.unpack(
+                "<IIQQQQQQ", read(phoff + number * phsize, phsize))
+            if tag == 1:
+                loads.append((offset, address, length))
+            elif tag == 2:
+                dynamic.append((offset, length))
+            elif tag == 3:
+                interpreters.append((offset, length))
+            elif tag in {4, 0x6474e553}:  # PT_NOTE and PT_GNU_PROPERTY
+                if tag == 0x6474e553:
+                    require(alignment == 8 and length >= 16, "malformed PT_GNU_PROPERTY range")
+                    namesz, _, kind_id, owner = struct.unpack("<III4s", read(offset, 16))
+                    require((namesz, kind_id, owner) == (4, 5, b"GNU\0"),
+                            "malformed PT_GNU_PROPERTY note")
+                notes.add((offset, length, 8 if alignment == 8 else 4))
+        for number in range(shnum):
+            _, tag, _, _, offset, length, _, _, alignment, _ = struct.unpack(
+                "<IIQQQQIIQQ", read(shoff + number * shsize, shsize))
+            if tag == 7:
+                notes.add((offset, length, 8 if alignment == 8 else 4))
+            elif tag == 6:
+                require((offset, length) in dynamic, "ELF dynamic section differs from program header")
+        require(len(notes) <= 32, "too many ELF note ranges")
+        facts["requiredIsa"] = required_isa(read, notes)
+        require(len(facts["requiredIsa"]) <= 1, "conflicting GNU ISA NEEDED records")
+        require(not facts["requiredIsa"] or facts["requiredIsa"] == [1],
+                "unsupported GNU ISA NEEDED mask")
+
+        facts["interpreterCount"] = len(interpreters)
+        require(len(interpreters) <= 1, "unexpected ELF interpreter count")
+        interpreter = None
+        if interpreters:
+            offset, length = interpreters[0]
+            require(1 < length <= 128, "unreadable ELF interpreter")
+            raw = read(offset, length)
+            require(raw.endswith(b"\0") and b"\0" not in raw[:-1], "unreadable ELF interpreter")
+            interpreter = raw[:-1].decode("ascii", "replace")
+            facts["interpreter"] = interpreter
+
+        require(len(dynamic) <= 1, "multiple ELF dynamic segments")
+        records = {}
+        if dynamic:
+            offset, length = dynamic[0]
+            require(0 < length <= 64 * 1024 and length % 16 == 0, "invalid ELF dynamic segment size")
+            for tag, value in struct.iter_unpack("<QQ", read(offset, length)):
+                if tag == 0:
+                    break
+                records.setdefault(tag, []).append(value)
+            else:
+                raise ValueError("unterminated ELF dynamic segment")
+        facts["pathTags"] = sorted(FORBIDDEN_DYNAMIC[tag] for tag in records.keys() & FORBIDDEN_DYNAMIC.keys())
+        names = records.get(1, []) + records.get(14, [])
+        require(len(names) <= 32 and len(records.get(14, [])) <= 1, "invalid ELF dynamic name count")
+        needed, soname = set(), None
+        if names:
+            require(len(records.get(5, [])) == len(records.get(10, [])) == 1,
+                    "invalid ELF dynamic string table fields")
+            table, = records[5]
+            length, = records[10]
+            decoded = [dynamic_string(read, loads, table, length, index) for index in names]
+            needed = set(decoded[:len(records.get(1, []))])
+            if 14 in records:
+                soname = decoded[-1]
+        facts.update(neededCount=len(needed), needed=sorted(needed)[:8], soname=soname)
+        return kind, interpreter, needed, soname
+
+
+def elf(path, *, logical=None, executable=False, library=None, symbol=None, prefinal=False):
+    logical = logical or library or path.name
+    facts = {}
+    try:
+        size = path.stat().st_size
+        facts["bytes"] = size
+        require(path.is_file() and 0 < size <= LIMIT, "invalid ELF input size")
+        kind, interpreter, needed, soname = elf_fields(path, size, facts)
+        require(kind == 3 or executable and kind == 2, "unsupported ELF type for role")
+        forbidden = set(facts["pathTags"]) - ({"RPATH", "RUNPATH"} if prefinal else set())
+        require(not forbidden, "forbidden ELF dynamic tag")
+        # /lib is exactly the archive alias for /lib64.
+        if executable:
+            require(interpreter in INTERPRETERS and needed, "missing pinned dynamic interpreter or dependencies")
+        else:
+            require(interpreter is None or library == LIBC and interpreter in INTERPRETERS,
+                    "unexpected interpreter for ELF role")
+        require(needed <= LIBRARIES, "unexpected dynamic dependency")
+        require(library is None or library in LIBRARIES and soname == library,
+                "unexpected SONAME for ELF library role")
+        report = readelf_report(path, symbol)
+        require(re.search(r"^  Class:[ \t]+ELF64$", report, re.MULTILINE),
+                "readelf header differs from ELF class")
+        if symbol:
+            require(re.search(rf"^ *\d+:[^\n]*\sFUNC\s+GLOBAL\s+\S+\s+\d+\s+{re.escape(symbol)}$",
+                              report, re.MULTILINE), "module entry point missing")
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+        if path.is_file() and 0 < facts.get("bytes", 0) <= LIMIT:
+            try:
+                facts["sha256"] = digest(path)
+            except OSError:
+                facts["sha256"] = None
+        reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+        raise ValueError(f"{reason} for {ascii(logical[:160])}: {json.dumps(facts, sort_keys=True)}") from None
+    if prefinal:
+        facts["sha256"] = digest(path)
+        facts["finalPathCheckPending"] = bool(facts["pathTags"])
+        print(f"GF-06 toolchain runtime {logical}: {json.dumps(facts, sort_keys=True)}")
+    return needed | ({LOADER} if interpreter else set())
 
 
 def newc_record(stream, name, mode, data, index):
@@ -377,19 +541,34 @@ def classify(entries):
 
 
 def guest_file(target, name):
-    file = (target / name).resolve(strict=True)
+    try:
+        file = (target / name).resolve(strict=True)
+    except FileNotFoundError:
+        raise ValueError(f"missing staged source for {name}") from None
     require(file.is_relative_to(target) and file.is_file(), f"unsafe staged source for {name}")
     return file
+
+
+def private_target(out):
+    target = out.resolve(strict=True) / "target"
+    require(target.is_dir() and target.resolve(strict=True) == target, "unsafe private target tree")
+    return target
 
 
 def find_library(target, name):
     candidates = {}
     for folder in ("lib", "lib64", "usr/lib", "usr/lib64"):
         path = target / folder / name
-        if path.exists():
+        if path.exists() or path.is_symlink():
             candidates[guest_file(target, f"{folder}/{name}")] = path
     require(len(candidates) == 1, f"missing or ambiguous target library {name}")
     return next(iter(candidates.values()))
+
+
+def check_toolchain_runtime(out):
+    target = private_target(out)
+    for name in (LOADER, LIBC):
+        elf(find_library(target, name), library=name, prefinal=True)
 
 
 def check_applet_table(table):
@@ -407,11 +586,11 @@ def verify_applets(binary, table):
 
 
 def stage(out, probe, dest):
-    target = (out / "target").resolve(strict=True)
+    target = private_target(out)
     files = {name: guest_file(target, name) for name in ENTRY_POINTS - {"init"}}
     files["init"] = probe
     files.update({f"{PYTHON_ROOT}/{name}": guest_file(target, f"{PYTHON_ROOT}/{name}")
-                  for name in PYTHON_FILES})
+                  for name in sorted(PYTHON_FILES)})
     dependencies = set()
     for name in sorted(EXTENSIONS):
         directory = target / PYTHON_ROOT / "lib-dynload"
@@ -420,14 +599,14 @@ def stage(out, probe, dest):
         require(len(matches) == 1, f"missing expected Python 3.12 module {name}")
         relative = str(matches[0].relative_to(target))
         files[relative] = guest_file(target, relative)
-        dependencies |= elf(files[relative], symbol=f"PyInit_{name}")
+        dependencies |= elf(files[relative], logical=relative, symbol=f"PyInit_{name}")
     for name in sorted(ENTRY_POINTS - {"init"}):
-        dependencies |= elf(files[name], executable=True)
+        dependencies |= elf(files[name], logical=name, executable=True)
     libraries = set()
     while dependencies - libraries:
         name = min(dependencies - libraries)
         source = find_library(target, name)
-        dependencies |= elf(source)
+        dependencies |= elf(source, library=name)
         files[f"lib64/{name}"] = source
         libraries.add(name)
     table_path = out / "build/busybox-1.37.0/include/applet_tables.h"
@@ -480,13 +659,16 @@ def audit_archive(archive, probe, scratch):
     extensions, libraries = classify(entries)
     binaries = ENTRY_POINTS - {"init"}
     paths = binaries | set(extensions.values()) | set(libraries.values())
+    library_roles = {path: name for name, path in libraries.items()}
     depends = {}
     for name in sorted(paths):
         path = scratch / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(entries[name][1])
         ext = next((key for key, value in extensions.items() if value == name), None)
-        depends[name] = elf(path, executable=name in binaries, symbol=f"PyInit_{ext}" if ext else None)
+        library = library_roles.get(name)
+        depends[name] = elf(path, logical=library or name, library=library,
+                            executable=name in binaries, symbol=f"PyInit_{ext}" if ext else None)
     pending = set().union(*(depends[name] for name in binaries | set(extensions.values())))
     resolved = set()
     while pending - resolved:
@@ -591,6 +773,8 @@ if __name__ == "__main__":
             check_buildroot_config(bounded_bytes(Path(sys.argv[2]), 512 * 1024).decode("utf-8"))
         elif len(sys.argv) == 3 and sys.argv[1] == "host-elf":
             check_host_elf(Path(sys.argv[2]))
+        elif len(sys.argv) == 3 and sys.argv[1] == "toolchain-runtime":
+            check_toolchain_runtime(Path(sys.argv[2]))
         elif len(sys.argv) == 3 and sys.argv[1] == "kernel-config":
             check_kernel_config(bounded_bytes(Path(sys.argv[2]), CONFIG_LIMIT).decode("utf-8"))
         else:
