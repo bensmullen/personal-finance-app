@@ -630,6 +630,68 @@ the audited ELF dependency closure. Both reviewed ELF interpreter paths
 resolve to the executable `/lib64/ld-linux-x86-64.so.2` through the fixed
 `/lib` alias or directly.
 
+Full-build run 47536042953 attempt 1, job 145723589061, passed real source
+admission and both four-applet BusyBox checks. It reached Python installation
+and Linux compilation, then exited 1 while compiling objtool because
+`libelf.h` and `gelf.h` were missing. It produced no candidate. The pinned
+kernel's default retpoline option can select objtool. The failed run did
+not retain a final kernel configuration, so the actual selecting setting
+remains unobserved. [Exact-run and upstream dependency audit](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7440651944)
+
+The recipe requires Buildroot's host libelf option in the resolved
+configuration. Linux then depends on host elfutils 0.193 and host pkgconf.
+The package-plan check verifies their Buildroot graph before package source
+admission, including host zlib's libzlib provider, bzip2, xz, zstd, the
+autoreconf tools, and m4. Each reviewed archive must appear with its pinned
+version, HTTPS source and authenticated hash metadata. Elfutils and bzip2 use
+the release's SHA512 entries. The final candidate audit resolves the package
+plan again and matches the host source closure to the admission receipts.
+
+In Buildroot 2025.02.20, `pkg-virtual.mk` (blob
+`05bd63eb18c0d44509e28bdb99132400f4b87153`) adds the selected provider before
+calling the generic package code. `zlib/Config.in` (blob
+`3a486376ac9789ce373b92e47680aa234830deb1`) fixes the host provider to
+`host-libzlib`. `pkg-generic.mk` (blob `e6116df39724d4910ac9e44a4982dd2e125fe590`,
+line 777) adds `host-skeleton`, and `pkg-utils.mk` (blob
+`17b0aa176045c91343b1d6104071da4f4d94e0cb`) reports the sorted
+`FINAL_ALL_DEPENDENCIES` in `show-info`. For this profile, `host-skeleton`
+is a nonvirtual host package with no downloads or dependencies
+(`skeleton.mk` blob `fd606c8085fe31d553d2c3afc60659b221239f10`). The reviewed
+profile uses the runner's suitable host tar and has ccache and reproducibility
+disabled. [Upstream producer review](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7461451880)
+
+The initial synthetic graph omitted the generic skeleton edge, and the
+plan checker required only the provider edge on virtual `host-zlib`. In
+ordinary CI run 47543071829, the substituted-provider fixture was refused
+before admission, but the generic required-edge error masked the expected
+provider diagnostic. The shared plan checker now requires a source-free,
+virtual host record with exactly the two unique edges to `host-libzlib` and
+`host-skeleton` in either order. It verifies the skeleton record and retains
+the host closure, dependency and archive checks. The offline fixtures cover
+this graph through both recipe modes and retain the ten expected host
+archives. The repaired graph and host-libelf build path still await execution
+with the authenticated upstream release.
+
+After the existing BusyBox checks, the full recipe builds the guarded
+`host-elfutils` target. A bounded preflight checks the headers, pkg-config
+metadata and shared library under the private Buildroot host output. It uses
+Buildroot's host pkg-config environment and compiles and links a fixed
+witness. The linker trace must identify the private library. The recipe
+discards the witness without executing it, then runs `linux-configure` and
+checks the resolved kernel configuration before the full build. The final
+candidate audit repeats the kernel configuration check.
+
+Configuration-only run 47534980837 (dispatch 4) was accepted for the
+unchanged BusyBox component. The graph repair requires no repeat of that
+witness. The full build repeats the BusyBox checks. Configuration-only
+admission remains limited to BusyBox and ends after the post-fixup checks. The
+prior full-build and configuration-only approvals were consumed. After
+independent review of the selected gates and plan integrity on the PR's
+exact head, PM merge, and independent acceptance of the exact protected
+`main` CI, ref and tree, obtain fresh PM approval for one full-build
+dispatch capped at 90 runner minutes. No automatic retry is authorized.
+#368 remains open and #369 remains blocked. D2 remains independent.
+
 On success, the three-day artifact is named for the exact commit, run and
 attempt. It contains `kernel`, `initramfs` and `manifest.json`. Independently
 inspect the manifest's commit, tree, runner, action revisions, source and
@@ -739,11 +801,10 @@ both stamps and the absence of guest build effects. An incomplete attempt can re
 `gf06-config-incomplete-<commit>-<run>-<attempt>` with its stage and refusal
 or timeout status.
 
-Ordinary CI uses bounded synthetic fixtures. The first complete upstream
-witness is pending the separately approved dispatch. After independently
-accepting the actual configuration evidence, the reviewer requests fresh PM
-approval for a full guest build. Candidate
-artifact audit, Mac configuration and VM probing, and local then cloud
+Ordinary CI uses bounded synthetic fixtures. Dispatch 4 supplied the accepted
+upstream configuration witness for the BusyBox component. The full-build
+approval follows the exact-head and protected-main reviews described above.
+Candidate artifact audit, Mac configuration and VM probing, and local then cloud
 qualification retain their separate review and authorization gates.
 #368 stays open and GF-07 #369 stays blocked. D2 remains independent.
 

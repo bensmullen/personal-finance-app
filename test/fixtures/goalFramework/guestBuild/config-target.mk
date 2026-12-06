@@ -1,6 +1,7 @@
 # Synthetic Buildroot-shaped rules. All actions are bounded fixture writes.
 .DEFAULT_GOAL := all
 .PHONY: all defconfig dependencies printvars show-info source busybox-source busybox-extract busybox-patch busybox-configure guest-dependencies
+.PHONY: host-elfutils linux-configure
 
 BUSYBOX_DIR := $(O)/build/busybox-1.37.0
 ifeq ($(GF06_FIXTURE_CASE),wrong-dir)
@@ -67,5 +68,9 @@ busybox-configure: $(FINAL_DEPENDENCIES) $(BUSYBOX_DIR)/.stamp_kconfig_fixup_don
 	@$(fixture) busybox-configure
 guest-dependencies:
 	@$(fixture) guest-dependencies
+host-elfutils:
+	@$(fixture) host-elfutils
+linux-configure:
+	@$(fixture) linux-configure
 all:
 	@$(fixture) all
