@@ -18,6 +18,9 @@ FIXTURES = Path(__file__).resolve().parent
 RECIPE = None
 SOURCE_BYTES = b"bounded synthetic BusyBox archive\n"
 BUSYBOX = "busybox-1.37.0.tar.bz2"
+MIXED_CASE_SYMBOL = "CONFIG_INCLUDE_SUSv2"
+MIXED_CASE_RECORD = f"# {MIXED_CASE_SYMBOL} is not set".encode("ascii")
+SHA_CRYPT_RECORD = b"CONFIG_USE_BB_CRYPT_SHA=y\n"
 PATCHES = {"0002-second.patch": b"second in filename, first applied\n",
            "0001-first.patch": b"first in filename, second applied\n"}
 IDENTITY = ["a" * 40, "b" * 40, "123456", "1", "ubuntu24", "20261203.1"]
@@ -46,6 +49,12 @@ HOST_TIMEOUTS = {
     "host-outer-timeout": (124, None),
     "host-startup-cancel": (124, "host tool cancelled"),
     "host-kill-escalation": (137, None),
+}
+CONFIG_REFUSALS = {
+    "malformed-symbol": ("resolve BusyBox host configuration",
+                         "malformed BusyBox record on line 13: '# CONFIG_INCLUDE_SUS-v2 is not set'"),
+    "mixed-transition": ("witness post-fixup BusyBox configuration",
+                         f"unexpected BusyBox value changes: {MIXED_CASE_SYMBOL}"),
 }
 SUPERVISOR_CASES = {
     "supervisor-startup-cancel": (124, "cancelled"),
@@ -347,10 +356,13 @@ def make_stage(operation):
             sys.exit("fixture Kconfig failure")
         if mode() == "prompt-fixup":
             print("Error in reading or end of file.")
-        with (tree / ".config").open("a") as config:
-            config.write("CONFIG_USE_BB_CRYPT_SHA=y\n")
-            if mode() == "transition":
-                config.write("CONFIG_HTTPD=y\n")
+        config = tree / ".config"
+        fixed = config.read_bytes() + SHA_CRYPT_RECORD
+        if mode() == "transition":
+            fixed += b"CONFIG_HTTPD=y\n"
+        if mode() == "mixed-transition":
+            fixed = fixed.replace(MIXED_CASE_RECORD + b"\n", f"{MIXED_CASE_SYMBOL}=y\n".encode("ascii"))
+        config.write_bytes(fixed)
         if mode() != "missing-stamp":
             (tree / ".stamp_kconfig_fixup_done").touch()
         if mode() == "build-stamp":
@@ -413,9 +425,16 @@ def python_fixture(args):
             assert (Path(out) / "build/busybox-1.37.0/.stamp_built").is_file()
             if mode() == "final-audit":
                 sys.exit("fixture final candidate audit refused")
+            from audit import check_busybox_resolution, read_busybox_config
+            resolved = Path(work) / src.RELEASE.removesuffix(".tar.xz") / "busybox.config"
+            final = Path(out) / "build/busybox-1.37.0/.config"
+            final_config = read_busybox_config(final)
+            check_busybox_resolution(read_busybox_config(resolved), final_config)
             publish = Path(work) / "publish"
             publish.mkdir()
-            (publish / "manifest.json").write_text('{"synthetic":true}')
+            (publish / "manifest.json").write_text(json.dumps({
+                "synthetic": True, "configurations": {"busybox": final_config},
+            }))
         return
     spec = importlib.util.spec_from_file_location("configuration_evidence", script)
     witness = importlib.util.module_from_spec(spec)
@@ -505,8 +524,14 @@ class OrchestrationTests(unittest.TestCase):
             self.check_config_only_product(SCENARIO)
         elif SCENARIO in ("full-good", "final-audit"):
             self.check_full_mode(SCENARIO)
+            case = "mixed-transition" if SCENARIO == "full-good" else "malformed-symbol"
+            self.check_config_refusal(case, config_only=False)
         elif SCENARIO in REFUSALS:
             self.check_refusal(SCENARIO, REFUSALS[SCENARIO])
+            if SCENARIO == "extra-applet":
+                self.check_config_refusal("malformed-symbol", config_only=True)
+            if SCENARIO == "transition":
+                self.check_config_refusal("mixed-transition", config_only=True)
         elif SCENARIO == "timeout" or SCENARIO in HOST_TIMEOUTS:
             self.check_timeout(SCENARIO)
         elif SCENARIO == "invalid-mode":
@@ -573,6 +598,8 @@ class OrchestrationTests(unittest.TestCase):
                 unrelated.kill()
                 unrelated.wait()
             calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
+            if case in CONFIG_REFUSALS:
+                self.assertFalse(destination.exists(), run.stdout + run.stderr)
             files = {path.name: path.read_bytes() for path in destination.iterdir()} if destination.exists() else {}
             progress = destination.with_suffix(".stage")
             stage = progress.read_text().strip() if progress.exists() else None
@@ -684,6 +711,12 @@ class OrchestrationTests(unittest.TestCase):
                             for name in ("applet_tables", "NUM_APPLETS")})
         self.assertEqual(witness["files"], {name: {"sha256": sha(data), "bytes": len(data)}
                                             for name, data in files.items()})
+        self.assertEqual(files["baseline.config"], (FIXTURES / "busybox-allno.config").read_bytes())
+        self.assertEqual(files["baseline.config"].splitlines()[12], MIXED_CASE_RECORD)
+        self.assertEqual(files["resolved.config"], (FIXTURES / "busybox-resolved.config").read_bytes())
+        self.assertEqual(files["post-fixup.config"], files["resolved.config"] + SHA_CRYPT_RECORD)
+        for stage in ("baseline", "overlay", "resolved", "post-fixup"):
+            self.assertEqual(files[f"{stage}.config"].splitlines().count(MIXED_CASE_RECORD), 1)
         for stage in ("resolved", "post-fixup"):
             self.assertEqual(witness["applets"][stage], ["ash", "mount", "poweroff", "sh"])
             self.assertEqual(files[f"{stage}-NUM_APPLETS.h"], b"#define NUM_APPLETS 4\n")
@@ -698,11 +731,30 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIsNone(stage)
         if case == "full-good":
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertEqual(files, {"manifest.json": b'{"synthetic":true}'})
+            self.assertEqual(set(files), {"manifest.json"})
+            resolved = (FIXTURES / "busybox-resolved.config").read_bytes()
+            fixed = resolved + SHA_CRYPT_RECORD
+            self.assertEqual(fixed.splitlines().count(MIXED_CASE_RECORD), 1)
+            manifest = json.loads(files["manifest.json"])
+            self.assertEqual(manifest, {"synthetic": True, "configurations": {"busybox": fixed.decode("ascii")}})
+            published_config = manifest["configurations"]["busybox"].encode("ascii")
+            self.assertIn(f"resolved: config_sha256={sha(resolved)}\n", run.stdout)
+            self.assertIn(f"post-fixup: config_sha256={sha(published_config)}\n", run.stdout)
         else:
             self.assertNotIn(run.returncode, (0, 124, 137))
             self.assertIn("fixture final candidate audit refused", run.stdout)
             self.assertFalse(files)
+
+    def check_config_refusal(self, case, *, config_only):
+        with self.subTest(case=case, config_only=config_only):
+            expected_stage, diagnostic = CONFIG_REFUSALS[case]
+            run, files, calls, stage = self.run_recipe(case, config_only=config_only)
+            self.assertNotIn(run.returncode, (0, 124, 137))
+            self.assertIn(diagnostic, run.stdout if config_only else run.stderr)
+            self.assertEqual(stage, expected_stage if config_only else None)
+            self.assertFalse(files)
+            self.assertFalse({"all", "audit.py final", "config-evidence.py publish"}.intersection(calls))
+            self.assertEqual("fixup" in calls, case == "mixed-transition")
 
     def check_timeout(self, case):
         run, files, calls, stage = self.run_recipe(case)
