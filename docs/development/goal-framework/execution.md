@@ -584,6 +584,115 @@ and the bounded synthetic probe on approved inputs. Full GF-06/P3 stays open
 on #368. Separately approved local then cloud native qualification precedes
 #369. Native or paid execution each requires its own authorization.
 
+### Intel Mac admission repair and native path regression for #368
+
+On the reviewed Intel Mac (macOS 13.7.8 build 22H730, SDK 13.3, Swift
+5.8.1), the configuration-only invocation exited 2 before creating an
+output root or report. Foundation returned `/tmp` for
+`URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().path`.
+POSIX `realpath("/private/tmp", nil)` returned exactly `/private/tmp`.
+The private input directory, signed helper and request path showed the same
+prefix discrepancy. The operator checked the canonical request bytes and
+digest, request fields, historical 300-second window and IOKit host digest.
+The initial Foundation equality was the first failing predicate. That
+invocation consumed its request and nonce, even with no output root. Retain
+its signed helper and request privately for review and leave the retained
+invocation untouched. [Operator evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7493765426)
+
+The accepted x86-64 guest candidate remains build #4, run `47720372063`,
+artifact `16017876953`. The reviewed base was protected main
+`f312df9c604845faa18c9d6bd3ca7abd8787b3fb`, tree
+`b60eef3278b6de2c2bd5b7bc6c32032b36621b4a`. Ordinary CI
+`47719055835` passed 4563/4563 unit tests and the guest build passed
+87/87 checks. Reuse the accepted candidate and its pins for the later
+native check. A new guest build is outside this repair.
+[Independent acceptance](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7493354028)
+
+With all standard streams directed to the local null device, record the
+process exit status immediately. Codes 10–16 are redacted exceptional
+failures. Inspect the indicated stage offline with the retained evidence.
+
+| Exit | Stage to inspect |
+| --- | --- |
+| 10 | Argument count, purpose and hex arguments, or non-root matching real/effective user IDs |
+| 11 | Root-owned sticky `/private/tmp` directory metadata and exact POSIX spelling |
+| 12 | Fixed private input directory type, owner, 0700 mode and exact POSIX spelling |
+| 13 | Request read, file metadata and stable identity, size, digest, JSON decode or canonical JSON bytes |
+| 14 | Request schema, field bindings and bounds, UTC window or host digest |
+| 15 | Exclusive creation of the output directory or run-only serial capture |
+| 16 | Preboot report encoding, bounded size, exclusive `report.next` creation and sync, rename or output-directory sync |
+
+An exit 16 can leave `report.next` or `report.json` depending on the
+publication step reached. Preserve every partial file and the signed helper,
+request, report and capture when present. Inspect them in place after the
+attempt ends. A published normal unsupported or refused report still exits
+2, except the configuration-only result which exits 0 with
+`refused` / `configuration-only` / `not-started`. Its success condition
+includes the inspected inventory and the absence of a serial capture.
+The existing terminal uncertainty and cleanup rules still apply to runs.
+
+After PM merge, independently accept ordinary CI for the exact protected-main
+commit and tree. The independent reviewer then obtains separate approval for
+the native regression and helper compile/sign procedure. For the standalone
+regression, set `reviewed_checkout` to the verified absolute checkout path
+for that commit. On the reviewed Mac as the non-root operator, extract only
+the two marked sections from the committed Swift source and append the fixture
+in a fresh private build directory. Use the same installed SDK and Swift
+version as the helper. The fixture links no Virtualization framework,
+requires no entitlement, and exercises no helper or VM.
+
+```bash
+cd -- "${reviewed_checkout:?Set the verified absolute checkout path}" && (
+  set -eu
+  umask 077
+  scratch=$(mktemp -d /private/tmp/pfm-native-path-build.XXXXXXXX)
+  trap 'rm -f -- "$scratch/main.swift" "$scratch/native-paths"; rmdir -- "$scratch"' EXIT
+  source=tools/codex/goal-framework/host-qualification/darwin-isolation.swift
+  fixture=test/fixtures/goalFramework/hostIsolation/native-paths.swift
+  printf 'import Darwin\nimport Foundation\nimport CryptoKit\n' > "$scratch/main.swift"
+  awk '
+    $0 == "// BEGIN HOST ISOLATION NATIVE PATH FIXTURE" {
+      if (inside || ++begins > 2) { bad = 1; exit }
+      inside = 1; next
+    }
+    $0 == "// END HOST ISOLATION NATIVE PATH FIXTURE" {
+      if (!inside) { bad = 1; exit }
+      inside = 0; ++ends; next
+    }
+    inside {
+      if (++lines > 110) { bad = 1; exit }
+      print
+    }
+    END { if (bad || inside || begins != 2 || ends != 2) exit 1 }
+  ' "$source" >> "$scratch/main.swift"
+  cat "$fixture" >> "$scratch/main.swift"
+  xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
+    -o "$scratch/native-paths" "$scratch/main.swift"
+  "$scratch/native-paths"
+)
+```
+
+Require exit 0 and `native path fixture passed`. The fixture checks the
+same production predicate on `/private/tmp` and on fresh private input and
+share directories and an executable-shaped file. It rejects alias spellings,
+parent and final symlinks, a wrong expected executable path, and missing,
+relative, oversized and embedded-NUL paths. It exercises production
+directory and file metadata and pin checks with wrong modes, wrong types,
+a hardlink, a wrong pin and a root-owned sticky directory that fails both
+private ownership and mode. Ordinary Linux CI asserts the production call
+sites and control flow and exercises the authenticated reader. The native
+fixture does not induce invalid UTF-8 from the OS, race file identity, change
+ownership on private files, or exercise Mach-O, IOKit, VZ or the report writer.
+
+After the native regression passes, use the compile/sign procedure above
+and retain the newly signed helper and its signed-byte pin. Obtain fresh
+approval for one configuration-only attempt with the exact reviewed host,
+control and unchanged guest candidate, then create a fresh nonce and private
+request and invoke `check` once as specified above. Retain the helper,
+request, report and any partial files even on refusal. Record the exit
+status and independently review the report and actual VZ inventory. #368
+remains open and #369 remains blocked. Boot requires separate authorization.
+
 ### Manual x86-64 guest candidate build for #368
 
 The [manual workflow](../../../.github/workflows/gf06-synthetic-guest.yml)
