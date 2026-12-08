@@ -1752,7 +1752,7 @@ function checkMedicareRouteMonths(state: AuthoritativeState, structure: Medicare
 function assertExactMedicareClaimHistory(state: AuthoritativeState): void {
   for (const kind of identityKinds) {
     const ids = state.identities[kind];
-    requireMedicareHistory(identityArrays.has(ids) || new Set(ids).size === ids.length, "Duplicate Medicare archive actual identity");
+    requireMedicareHistory(identityArrays.has(ids) || new Set<string>(ids).size === ids.length, "Duplicate Medicare archive actual identity");
   }
   indexedIdentityRegistryMatches(state.identities);
   const recognitions = medicareIdentityIndex(state, "recognitionIds"), settlements = medicareIdentityIndex(state, "settlementIds");
@@ -1948,13 +1948,13 @@ export const restoreAuthoritativeCheckpointDelta = (before: AuthoritativeState, 
   if (coldPrior) {
     assertExactMedicareClaimHistory(before);
     validateAuthoritativeState(before);
-    checkMedicareRouteMonths(before, initialHistory, Array.from(initialHistory.months.entries(), ([key]) => key), source, dependencies);
   }
   const state = forkIndexedExecutionState(before, undefined, false);
   if (coldPrior) {
-    requireMedicareHistory(medicareReferenceKeys.every(key => samePaymentValue(before[key], state[key])) &&
-      identityKinds.every(kind => medicareIdentityIndex(state, kind).changesSince(medicareIdentityIndex(before, kind)).changes.length === 0),
-    "Checkpoint fork changed prior Medicare actual facts");
+    // Compare the complete checkpoint, including identity sequence order,
+    // before the delta can hide a normalization of the prior boundary.
+    requireMedicareHistory(paymentValue(before) === paymentValue(state), "Checkpoint fork changed prior Medicare actual facts");
+    checkMedicareRouteMonths(state, initialHistory, Array.from(initialHistory.months.entries(), ([key]) => key), source, dependencies);
   }
   const affectedMonths = new Set<string>();
   const immutable = new Set<CheckpointRecordKey>(["ssaMedicarePayments", "d2SettlementReceipts", "d2PostedTransactions",
@@ -2342,7 +2342,7 @@ export const createAuthoritativeState = (draft: AuthoritativeStateDraft = {}): A
   if (medicareHistoryKeys.some(key => key in draft)) {
     for (const kind of identityKinds) {
       const ids = draft.identities?.[kind] ?? [];
-      requireMedicareHistory(identityArrays.has(ids) || new Set(ids).size === ids.length, "Duplicate Medicare archive actual identity");
+      requireMedicareHistory(identityArrays.has(ids) || new Set<string>(ids).size === ids.length, "Duplicate Medicare archive actual identity");
     }
   }
   const state = copyAuthoritativeState(draft);

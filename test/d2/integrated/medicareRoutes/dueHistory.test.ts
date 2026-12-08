@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { generatedOccurrenceKey } from "../../../../src/identity/index.js";
+import { generatedOccurrenceKey, idempotencyKey } from "../../../../src/identity/index.js";
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
-import { claimId, idempotencyKey, recognitionId, settlementId } from "../../../../src/semantics/identity.js";
+import { claimId, recognitionId, settlementId } from "../../../../src/semantics/identity.js";
 import {
   applyAccountingTransactionAtomically, assertMedicareRouteHistoryFrontier, authoritativeCheckpointDelta,
   cloneAuthoritativeState, createAuthoritativeState, createIndexedExecutionState, materializeExecutionState,
@@ -77,7 +77,7 @@ function archiveDraft(state: AuthoritativeState, descriptor: QualifiedMedicareRo
   return { ...state, medicareRouteMonths: { [descriptor.monthKey]: descriptor }, medicareRouteDueCoverage: rows,
     identities: { ...state.identities, externalIdempotencyKeys: [...state.identities.externalIdempotencyKeys,
       medicareRouteMonthCommitmentKey(descriptor.monthKey, descriptor),
-      ...Object.entries(rows).map(([key, record]) => medicareRouteDueCommitmentKey(key, record))] } };
+      ...Object.entries(rows).map(([key, record]) => medicareRouteDueCommitmentKey(key, record))].sort() } };
 }
 
 function runBank(month: Month, cash: string) {
@@ -270,7 +270,8 @@ describe("independently sourced Medicare route archive", () => {
     const unchanged = delta(raw, raw);
     const second = inventoryMonths[1]!;
     const next = prepare(second.input);
-    const append = delta(createAuthoritativeState(archiveDraft(empty(), next.descriptor, nonmonetaryRows(second, next))), empty());
+    const nextRaw = archiveDraft(empty(), next.descriptor, nonmonetaryRows(second, next));
+    const append = delta(createAuthoritativeState(nextRaw), empty());
     const [id, row] = Object.entries(rows)[0]!;
     if (row.kind !== "inventory") throw new Error("Expected an inventory row");
     const forged = archiveDraft(empty(), prepared.descriptor, { [id]: { ...row, inventoryDigest: `sha256:${"0".repeat(64)}` } });
@@ -283,6 +284,32 @@ describe("independently sourced Medicare route archive", () => {
     expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
     expect(equal(admitted, raw)).toBe(true);
     const fullReads = month.publishers.meter.route.reads;
+
+    const ids = raw.identities.externalIdempotencyKeys;
+    expect(ids).toHaveLength(2);
+    const reordered = { ...raw, identities: { ...raw.identities, externalIdempotencyKeys: [...ids].reverse() } };
+    const duplicate = { ...raw, identities: { ...raw.identities, externalIdempotencyKeys: [...ids, ids[0]!] } };
+    const missing = { ...raw, identities: { ...raw.identities, externalIdempotencyKeys: ids.slice(1) } };
+    const changed = { ...raw, identities: { ...raw.identities,
+      externalIdempotencyKeys: [...missing.identities.externalIdempotencyKeys, idempotencyKey("test", "unrelated identity")].sort() } };
+    for (const change of [unchanged, append]) {
+      refuseActualChange(reordered, change, /fork changed prior Medicare actual facts/);
+      refuseActualChange(duplicate, change, /Duplicate Medicare archive actual identity/);
+      refuseActualChange(missing, change, /Missing or duplicate Medicare archive commitment/);
+      refuseActualChange(changed, change, /Missing or duplicate Medicare archive commitment/);
+    }
+    expect(delta(admitted, raw)).toEqual(unchanged);
+
+    month.reset();
+    const appendedFromRaw = restoreAuthoritativeCheckpointDelta(raw, append);
+    expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(equal(appendedFromRaw, {
+      ...raw,
+      medicareRouteMonths: { ...raw.medicareRouteMonths, ...nextRaw.medicareRouteMonths },
+      medicareRouteDueCoverage: { ...raw.medicareRouteDueCoverage, ...nextRaw.medicareRouteDueCoverage },
+      identities: { ...raw.identities, externalIdempotencyKeys: [...ids, ...nextRaw.identities.externalIdempotencyKeys].sort() },
+    })).toBe(true);
+
     month.reset();
     month.publishers.controls.route = inv => month.publishers.meter.route.reads < fullReads ? inv : undefined;
     refuseActualChange(raw, unchanged, /Medicare|source/i);
@@ -314,6 +341,40 @@ describe("independently sourced Medicare route archive", () => {
     expect(partA.meter.expense.reads).toBeGreaterThan(0);
     delete book.controls.expense;
     expect(equal(restoreAuthoritativeCheckpointDelta(raw, unchanged), raw)).toBe(true);
+  });
+
+  it("preserves an admitted monetary prior across a disjoint append and reobserves it on release", () => {
+    const { descriptor, rows, result } = runBank(partA, "1");
+    const raw = archiveDraft(result.state, descriptor, rows);
+    const prior = restoreAuthoritativeCheckpointDelta(raw, delta(raw, raw));
+    const previous = canonicalSerialize(prior);
+    const month = inventoryMonths[6]!;
+    const prepared = prepare(month.input);
+    const nextRaw = archiveDraft(result.state, prepared.descriptor, nonmonetaryRows(month, prepared));
+    const nextMonth = createAuthoritativeState(nextRaw);
+    const append = delta(nextMonth, result.state);
+    const claim = result.state.obligations[descriptor.bank[0]!.physicalClaimId]!;
+    expect(claim.traceRefs!.length).toBeGreaterThan(1);
+    const reorderedTrace = { ...nextRaw, obligations: { ...nextRaw.obligations,
+      [claim.id]: { ...claim, traceRefs: [...claim.traceRefs!].reverse() } } };
+    refuseActualChange(reorderedTrace, delta(nextRaw, nextRaw), /fork changed prior Medicare actual facts/);
+    partA.reset();
+    month.reset();
+
+    const extended = restoreAuthoritativeCheckpointDelta(prior, append);
+    expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(partA.publishers.meter.route.reads).toBe(0);
+    expect(partA.meter.expense.reads).toBe(0);
+    expect(extended.medicareRouteMonths?.[descriptor.monthKey]).toBe(prior.medicareRouteMonths?.[descriptor.monthKey]);
+    for (const id of Object.keys(rows)) expect(extended.medicareRouteDueCoverage?.[id]).toBe(prior.medicareRouteDueCoverage?.[id]);
+    expect(extended.obligations[descriptor.bank[0]!.physicalClaimId]).toBe(prior.obligations[descriptor.bank[0]!.physicalClaimId]);
+    expect(delta(extended, prior)).toEqual(append);
+    expect(canonicalSerialize(prior)).toBe(previous);
+
+    observeMedicareRouteHistory(extended, observation);
+    expect(partA.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(partA.meter.expense.reads).toBeGreaterThan(0);
+    expect(canonicalSerialize(prior)).toBe(previous);
   });
 
   it.each([["paid", "1000"], ["unfunded", "1"]])("rejects uncovered %s BANK writer evidence", (_, cash) => {
@@ -350,10 +411,37 @@ describe("independently sourced Medicare route archive", () => {
       expect(() => assertMedicareRouteHistoryFrontier(result.state, opening, [descriptor], context)).toThrow(/lacks canonical due coverage/);
     }
     refuseActualChange(prior, actualChange(result.state, opening), /lacks canonical due coverage/);
-    const orphan = createAuthoritativeState({ ...opening, identities: { ...opening.identities,
-      externalIdempotencyKeys: [idempotencyKey("ssa-medicare:payment", payment.payable.paymentId)] } });
-    refuseActualChange(prior, actualChange(orphan, opening), /lacks canonical due coverage/);
-    expect(() => createAuthoritativeState(archiveDraft(orphan, descriptor, missing))).toThrow(/lacks canonical due coverage/);
+    const markers = [idempotencyKey("ssa-medicare:payment", payment.payable.paymentId)];
+    for (const { terms } of payment.requests) {
+      const { premium } = terms;
+      markers.push(
+        idempotencyKey("ssa-medicare:receipt", terms.receiptId),
+        idempotencyKey("ssa-medicare:authorization", terms.authorizationId),
+        idempotencyKey("ssa-medicare:premium", premium.evidenceId),
+        idempotencyKey("ssa-medicare:part-month", JSON.stringify([premium.householdId, premium.beneficiaryId, premium.part, premium.periodStart])),
+      );
+    }
+    const writerIds = result.state.identities;
+    const orphans: Partial<AuthoritativeState["identities"]>[] = [
+      { postedTransactionIds: [payment.transaction.id] },
+      { recognitionIds: [payment.right.originatingRecognitionId] },
+      { settlementIds: [payment.rightSettlementId] },
+      ...payment.requests.flatMap(({ claim, draft }) => [
+        { recognitionIds: [claim.originatingRecognitionId] },
+        { settlementIds: [draft.id] },
+      ]),
+      ...markers.map(marker => ({ externalIdempotencyKeys: [marker] })),
+    ];
+    for (const identities of orphans) {
+      for (const [kind, ids] of Object.entries(identities)) {
+        expect(writerIds).toHaveProperty(kind, expect.arrayContaining([...ids]));
+      }
+      const orphan = createAuthoritativeState({ ...opening, identities: { ...opening.identities, ...identities } });
+      const draft = archiveDraft(orphan, descriptor, missing);
+      expect(() => createAuthoritativeState(draft)).toThrow(/lacks canonical due coverage/);
+      refuseActualChange(draft, delta(draft, draft), /lacks canonical due coverage/);
+      refuseActualChange(prior, actualChange(orphan, opening), /lacks canonical due coverage/);
+    }
   });
 
   it.each([["paid", "1000"], ["unfunded", "1"]])("refuses a canonical SSA claim beside a %s BANK claim", (_, cash) => {
