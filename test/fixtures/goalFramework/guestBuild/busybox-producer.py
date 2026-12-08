@@ -1,12 +1,8 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -S
 """Synthetic executables with the host producer command line and file handoffs."""
 import os
 from pathlib import Path
-import shutil
-import signal
-import subprocess
 import sys
-import time
 
 tool = Path(sys.argv[0]).name
 args = sys.argv[1:]
@@ -63,6 +59,8 @@ if tool == "make":
         if mode == "header-loss":
             config.write_text(config.read_text().replace("CONFIG_ASH=y\n", ""))
 elif tool == "cc":
+    import shutil
+
     assert len(args) == 4
     assert args[:3] == ["-Iinclude", "applets/applet_tables.c", "-o"]
     assert Path("headers.config").read_bytes() == config.read_bytes()
@@ -71,13 +69,17 @@ elif tool == "cc":
 else:
     assert tool == "applet_tables" and len(args) == 2
     if mode in {"host-timeout", "host-outer-timeout", "host-startup-cancel", "host-kill-escalation"}:
+        import signal
+        import subprocess
+        import time
+
         status = Path(Path("fixture-status").read_text())
 
         def record_term(_sig, _frame):
             status.with_suffix(".producer-term").touch()
 
         signal.signal(signal.SIGTERM, record_term)
-        child = subprocess.Popen([sys.executable, "-c", """
+        child = subprocess.Popen([sys.executable, "-S", "-c", """
 from pathlib import Path
 import signal, sys, time
 status = Path(sys.argv[1])
