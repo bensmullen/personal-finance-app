@@ -472,7 +472,7 @@ private func main() throws {
         && ["arm64", "x86_64"].contains(request.arch)
         && (1...60_000).contains(request.boot_ms) && (1...30_000).contains(request.cleanup_ms)
         && [request.host, request.kernel, request.initramfs, request.probe, request.helper, request.control]
-            .allSatisfy { hex($0, 64) }
+            .allSatisfy({ hex($0, 64) })
         && request.windowAllows(Date()) && request.host == hostIdentity()
     else { throw AdmissionFailure.requestBinding }
     let root = "/private/tmp/pfm-host-run-" + request.id

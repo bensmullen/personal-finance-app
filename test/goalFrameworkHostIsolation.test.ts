@@ -72,7 +72,22 @@ describe("Darwin admission source contract (no native execution)", () => {
     expect(main).toContain('let input = "/private/tmp/pfm-host-input-" + args[2]');
     expect(main).toContain('let root = "/private/tmp/pfm-host-run-" + request.id');
     expect(main).toContain('try pinned(input + "/request.json", requestLimit, args[3])');
-    expect(main).toContain("try require(encoder.encode(request) == bytes)");
+    expect(main).toContain([
+      "        try require(encoder.encode(request) == bytes)",
+      "    } catch {",
+      "        throw AdmissionFailure.requestBytes",
+      "    }",
+      '    guard request.schema == "PFM_HOST_ISOLATION_REQUEST_V1"',
+      "        && request.id == args[2] && request.purpose == args[1]",
+      '        && ["arm64", "x86_64"].contains(request.arch)',
+      "        && (1...60_000).contains(request.boot_ms) && (1...30_000).contains(request.cleanup_ms)",
+      "        && [request.host, request.kernel, request.initramfs, request.probe, request.helper, request.control]",
+      "            .allSatisfy({ hex($0, 64) })",
+      "        && request.windowAllows(Date()) && request.host == hostIdentity()",
+      "    else { throw AdmissionFailure.requestBinding }",
+      '    let root = "/private/tmp/pfm-host-run-" + request.id',
+      "    guard mkdir(root, 0o700) == 0 else { throw AdmissionFailure.exclusiveOutput }",
+    ].join("\n"));
     expect(main).toContain('try run.report(status, reason, "not-started"');
     expect(main).toContain("catch let failure as AdmissionFailure {\n    exit(failure.rawValue)");
     expect(main).not.toMatch(/\b(print|debugPrint|fputs|perror)\(/);
