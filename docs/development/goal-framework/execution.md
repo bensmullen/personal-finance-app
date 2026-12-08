@@ -566,8 +566,9 @@ environment, and standard streams directed to the local null device.
    `check <id> <request-sha256>`. Review its private `report.json` for the
    inspected device inventory and `configuration-only` refusal. This path
    calls framework validation and exits before constructing a VM. Record
-   any unsupported result and stop. For a separately authorized probe use a
-   **new** ID, fresh request and `purpose` set to `run`. Invoke the absolute
+   any unsupported result and stop. Follow the additional review and
+   authorization steps below for the boot diagnostic variant. For a separately
+   authorized probe use a **new** ID, fresh request and `purpose` set to `run`. Invoke the absolute
    helper path once with `run <id> <request-sha256>`. The single-use output
    root `/private/tmp/pfm-host-run-<id>` must be absent before invocation.
 5. Independently record the host and reviewed pins, inspected configuration,
@@ -703,9 +704,9 @@ platform-neutral source-contract test checks that syntax and ordering.
 
 ### Full native helper compile-only merge gate
 
-For this repair and future changes to the Swift helper, the independent
-operator must record a full native compile-only PASS at the exact reviewed
-PR head before the PM merge verdict. The reviewer independently audits the
+For changes to the Swift helper, the independent operator must record a full
+native compile-only PASS for both the normal and `PFM_BOOT_DIAGNOSTIC`
+builds at the exact reviewed PR head before the PM merge verdict. The reviewer independently audits the
 full diff, exact-head ordinary selected CI, all unit shards and aggregate,
 and plan integrity. The native path fixture and Linux source checks cover
 their respective source contracts. The compile-only gate covers the entire
@@ -734,15 +735,24 @@ cd -- "${reviewed_checkout:?Set the verified absolute repository checkout path}"
   printf 'Private compile evidence directory: %s\n' "$scratch"
   git cat-file blob "$blob" > "$scratch/darwin-isolation.swift"
   test "$(git hash-object "$scratch/darwin-isolation.swift")" = "$blob"
-  status=0
-  xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
-    -o "$scratch/darwin-isolation" "$scratch/darwin-isolation.swift" \
-    > "$scratch/compile.log" 2>&1 || status=$?
-  printf '%s\n' "$status" > "$scratch/compile.status"
-  if [ "$status" -eq 0 ]; then
-    shasum -a 256 "$scratch/darwin-isolation" > "$scratch/output.sha256"
-  fi
-  exit "$status"
+  failed=0
+  for variant in normal diagnostic; do
+    out="$scratch/$variant"
+    mkdir "$out"
+    flags=()
+    if [ "$variant" = diagnostic ]; then flags=(-D PFM_BOOT_DIAGNOSTIC); fi
+    status=0
+    xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
+      "${flags[@]}" -o "$out/darwin-isolation" "$scratch/darwin-isolation.swift" \
+      > "$out/compile.log" 2>&1 || status=$?
+    printf '%s\n' "$status" > "$out/compile.status"
+    if [ "$status" -eq 0 ]; then
+      shasum -a 256 "$out/darwin-isolation" > "$out/output.sha256"
+    else
+      failed=1
+    fi
+  done
+  exit "$failed"
 )
 ```
 
@@ -758,15 +768,84 @@ requires explicit review of the retained output SHA-256 and exact source,
 host and toolchain evidence. Verify the signature and pin the signed bytes
 before preparing the request.
 
-The PM conditionally authorized one configuration-only invocation after
-acceptance of the new signed binary and exact request binding. Reuse the
-accepted guest #4 and its pins. Generate a fresh nonce and private request,
-then invoke `check` once with the exact reviewed host, control and artifacts.
-The old nonce is consumed and the obsolete signed helper is retired from
-invocation. Retain the helper, request, report and any partial files even on
-refusal. Record the exit status and independently review the report and VZ
-inventory. #368 remains open and #369 remains blocked. D2 is independent.
-Boot requires separate authorization.
+### First actual boot and diagnostic-only follow-up for #368
+
+Independent review accepted the actual configuration-only result for the
+signed #409 helper with original guest candidate #4. The first authorized
+actual boot ended at 60,013 ms with exit 2, `refused` / `probe-failed` /
+`stopped`. Serial capture was zero bytes and independent inspection found the
+synthetic sentinel unchanged. There was no external timeout or meaningful
+unified-log phase evidence. Preserve the original results and both consumed
+nonces. The silent kernel command line and redirected guest output left no
+evidence to distinguish kernel startup, `/init`, mounts, Python or a later
+probe phase. The cause remains unlocalized.
+[Configuration and run evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7508177743)
+[Independent follow-up](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7508412013)
+
+The diagnostic helper uses the existing output-only `hvc0` port with fixed
+`loglevel=5`. It keeps the existing device inventory, request/report formats,
+60-second boot ceiling, 30-second cleanup ceiling and 16 KiB capture cap. The
+start callback describes the framework start request. Guest execution needs
+separate phase evidence. The diagnostic run always refuses a positively
+stopped result with exit 2, including when the capture happens to match the
+normal success frame. A framework error or a process exit provides no stop
+witness. Where the existing stop predicate remains unproved, retain the
+provisional `cleanup_uncertain` report and reconcile the host independently.
+[Apple Linux VM configuration](https://developer.apple.com/documentation/virtualization/running-linux-in-a-virtual-machine)
+[Apple VM delegate](https://developer.apple.com/documentation/virtualization/vzvirtualmachinedelegate)
+
+Keep `boot-diagnostic.jsonl`, `serial.capture`, the exact request and the
+report private, even if incomplete. The diagnostic sidecar binds its fixed
+variant, nonce and request digest to bounded host lifecycle events with
+monotonic elapsed milliseconds. The header records provisional terminal
+uncertainty. An independent watchdog exit can leave only that header and
+a durable event prefix. A partial final line, missing event or absent
+phase marker cannot establish what happened. Share only reviewed, redacted
+stage and outcome summaries. The sidecar and guest phase markers carry no
+admission or certification authority.
+
+1. Open the diagnostic PR as a draft and end implementation without polling
+   CI (AL-003). Independently review the exact-head selected jobs, every unit
+   shard and aggregate, plan integrity and the semantic diff. Require both
+   full native compile-only witnesses above before PM merge. Accept the exact
+   protected-main ref, CI and reviewed tree before derivation, signing or
+   configuration checks. Use the independent operator for those actions.
+2. Use the retained original #4 GitHub artifact ZIP from build `47720372063`,
+   artifact `16017876953`, and a private byte-for-byte copy of the committed
+   original `guest-probe.sh`. With POSIX Python 3.10 or later, run
+   `python3 -IB tools/codex/goal-framework/host-qualification/diagnostic-candidate.py ORIGINAL_ZIP PRIVATE_ORIGINAL_PROBE NEW_DIRECTORY`
+   from the accepted checkout. Supply canonical absolute paths under
+   owner-owned mode-0700 parents and owner-only regular input files. The
+   destination must be absent. Retain the original ZIP and any partial output
+   privately. The builder verifies the exact original ZIP, kernel, initramfs,
+   manifest and probe hashes and writes a separate diagnostic-only manifest.
+   No kernel rebuild, package installation or guest execution is involved.
+3. Independently recalculate all pins and review the transformation source
+   identities and strict phase edits. Reparse both archives and verify the
+   complete ordered inventory, including unchanged non-init raw records and
+   trailer, unchanged `/init` metadata other than size, and unchanged kernel.
+   Check that the original isolation and shutdown checks are preserved and
+   that the derived probe can emit only its diagnostic nonce-bound completion
+   marker. Keep the derivative outside the standard candidate channel.
+4. Use a separately authorized build of the accepted Swift source with
+   `-D PFM_BOOT_DIAGNOSTIC`. Review the exact binary and sign it with the
+   existing entitlement under separate operator authorization. Pin the
+   signed diagnostic binary and the exact derived probe and initramfs. Use
+   a fresh nonce for the separately authorized configuration-only request
+   and independently accept the exact configuration report and its binding
+   to the reviewed host, signed helper, control and derived artifact pins.
+5. Record the accepted configuration digest and the explicit PM approval
+   for one diagnostic boot outside the worker and session. Obtain fresh
+   independent review of the exact boot request against that accepted
+   configuration, including unchanged host/helper/control/artifact pins,
+   finite budgets and a fresh, unused nonce. Issue the single bound
+   invocation only after the external approval and review have been recorded.
+   A command or session cannot attest its own acceptance. Preserve the
+   outcome and stop without retry.
+
+GF-06 remains open on #368 and #369 remains blocked. A later normal boot
+requires a separately reviewed corrected original-path candidate and the
+exact normal witness under fresh authorization. D2 remains independent.
 
 ### Manual x86-64 guest candidate build for #368
 
@@ -897,7 +976,8 @@ candidate audit repeats the configuration and source admission checks,
 checks the kernel header and closed runtime, and verifies the archive roundtrip,
 license evidence, compiler identity and manifest before publication. Offline
 fixtures exercise this path with inert ELF bytes and synthetic build artifacts.
-The repaired full build and native qualification remain pending.
+The later #4 full-build result supplied the original candidate for the
+accepted configuration check and first actual boot described above.
 
 Configuration-only run 47534980837 (dispatch 4) was accepted for the
 unchanged BusyBox component. That witness remains accepted. The full build

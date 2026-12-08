@@ -1,5 +1,7 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
 const load = (name: string) => import(new URL(`../tools/codex/goal-framework/${name}.mjs`, import.meta.url).href);
@@ -123,6 +125,93 @@ describe("Darwin admission source contract (no native execution)", () => {
   });
 });
 
+describe("boot diagnostic variant (offline contracts only)", () => {
+  const directory = new URL("../tools/codex/goal-framework/host-qualification/", import.meta.url);
+  const source = readFileSync(new URL("darwin-isolation.swift", directory), "utf8");
+  const variant = (diagnostic: boolean) => source.replace(
+    /^ *#if PFM_BOOT_DIAGNOSTIC\n([\s\S]*?)^ *#endif\n/gm, (_match, body: string) => {
+      const [enabled, disabled = ""] = body.split(/^ *#else\n/m);
+      return diagnostic ? enabled : disabled;
+    },
+  );
+  const normal = variant(false);
+  const diagnostic = variant(true);
+
+  it("keeps the original witness exclusive to the normal build", () => {
+    expect(normal).toContain("console=ttynull quiet loglevel=0 rdinit=/init ipv6.disable=1 pfm_run=");
+    expect(normal).toContain('try run.report(pass ? "observed" : "refused", pass ? nil : "probe-failed", "stopped",');
+    expect(normal).toContain("let pass = startedVM && guestStopped && !forcedStop && !failedCapture && eof");
+    expect(normal).toContain("&& before == after && capture == frame(run.request.id)");
+    expect(normal).toContain("_exit(pass ? 0 : 2)");
+    expect(diagnostic).toContain("console=hvc0 loglevel=5 rdinit=/init ipv6.disable=1 pfm_run=");
+    expect(diagnostic).not.toMatch(/console=ttynull|PFM_HOST_ISOLATION_GUEST_V1|capture == frame|"observed"|_?exit\(0\)/);
+    expect(diagnostic).toMatch(/try run\.report\("refused", "probe-failed", "stopped",[\s\S]*?_exit\(2\)/);
+    expect(diagnostic).not.toMatch(/\b(print|debugPrint|fputs|perror)\(/);
+    for (const build of [normal, diagnostic]) {
+      const check = build.indexOf('if request.purpose == "check" {');
+      const capture = build.indexOf('open(root + "/serial.capture"');
+      expect(check).toBeGreaterThan(build.indexOf("try config.validate()"));
+      expect(capture).toBeGreaterThan(check);
+      expect(build.indexOf("let vm = VZVirtualMachine(configuration:")).toBeGreaterThan(capture);
+      expect(build.slice(check, capture)).toMatch(/"configuration-only"[\s\S]*return/);
+      expect(build).toContain("fileHandleForReading: nil, fileHandleForWriting: pipe.fileHandleForWriting");
+      expect(build).toContain('try require(rename(root + "/report.next", root + "/report.json") == 0)');
+    }
+  });
+
+  it("binds a finite redacted sidecar to the run and preserves the stop boundary", () => {
+    expect(normal).not.toContain("boot-diagnostic.jsonl");
+    const sidecar = diagnostic.slice(diagnostic.indexOf("private final class Lifecycle"), diagnostic.indexOf("private final class Probe"));
+    const cases = [...sidecar.matchAll(/^ +case ([A-Za-z, ]+)$/gm)].flatMap((match) => match[1].split(", "));
+    expect(cases).toEqual([
+      "startRequested", "startSucceeded", "startFailed", "running", "guestDidStop", "stoppedWithError",
+      "firstSerialByte", "serialReadFailed", "serialWriteFailed", "serialOverflow", "serialEOF",
+      "bootDeadline", "forceStopRequested", "forceStopSucceeded", "forceStopFailed",
+      "terminalStopped", "terminalUnknown",
+    ]);
+    for (const event of cases) expect(diagnostic).toContain(`.${event}`);
+    expect(sidecar).toContain("seen.count < 32 && !seen.contains(event)");
+    expect(sidecar).toContain("bytesWritten + data.count <= outputLimit");
+    expect(sidecar).toContain("DispatchTime.now().uptimeNanoseconds - clock.uptimeNanoseconds");
+    expect(sidecar).toContain('"authority": "none", "id": run.request.id, "digest": run.requestDigest');
+    expect(sidecar).toContain('"variant": "PFM_BOOT_DIAGNOSTIC"');
+    expect(sidecar).toContain('"terminal": "unknown"');
+    expect(sidecar).toContain("O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600");
+    expect(sidecar).toContain("try file.synchronize()");
+    expect(sidecar).toContain("catch { failed = true }");
+    expect(sidecar).not.toMatch(/localizedDescription|userInfo|request\.host|serial\.capture|UUID/);
+    expect(diagnostic).toMatch(/try Lifecycle\(run\) } catch \{\s+try run\.report\("refused", "preboot", "not-started"/);
+    expect(diagnostic.indexOf("try Lifecycle(run)")).toBeLessThan(diagnostic.indexOf("vm.start { result"));
+    expect(diagnostic).toMatch(/didStopWithError error: Error\) \{\s+lifecycle\?\.record\(\.stoppedWithError, clock\)\s+}/);
+    expect(diagnostic).toContain("vm.state == .stopped && (guestStopped || forcedStopConfirmed)");
+    expect(diagnostic).toContain("self.forcedStopConfirmed = error == nil");
+    expect(diagnostic).toContain("watchdog.setEventHandler { _exit(3) }");
+    expect(diagnostic).toContain("watchdog.schedule(deadline: clock + .milliseconds(run.request.total)");
+    expect(diagnostic).toContain('(1...60_000).contains(request.boot_ms) && (1...30_000).contains(request.cleanup_ms)');
+    expect(diagnostic).toContain("private let outputLimit = 16 * 1024");
+    expect(diagnostic).toContain("min(buffer.count, remaining + 1)");
+    expect(diagnostic).toContain("if count > remaining { failedCapture = true }");
+    expect(diagnostic).toContain("|| failedCapture) && !forcedStop && vm.canStop");
+    expect(diagnostic).toContain("capture.append(contentsOf: buffer[written..<(written + size)])");
+    expect(diagnostic).toContain("try captureFile.synchronize()");
+    expect(diagnostic).toContain('try run.report("cleanup_uncertain", "terminal-unproven", "unknown"');
+    expect(diagnostic).not.toMatch(/\b(unlink|removeItem)\b/);
+  });
+
+  it.skipIf(process.platform !== "linux").each(["Derivation", "Refusals"])(
+    "exercises diagnostic candidate %s against inert inputs",
+    (selection) => {
+      const script = fileURLToPath(new URL("./fixtures/goalFramework/hostIsolation/diagnostic_candidate.py", import.meta.url));
+      const builder = fileURLToPath(new URL("diagnostic-candidate.py", directory));
+      const result = spawnSync("python3", ["-IB", script, builder, selection], {
+        encoding: "utf8", timeout: 5_000, maxBuffer: 64 * 1024,
+      });
+      expect(result.error?.message, result.stderr).toBeUndefined();
+      expect(result.status, result.stderr + result.stdout).toBe(0);
+    },
+  );
+});
+
 function fixture(overrides: { request?: object; report?: object; capture?: Buffer } = {}) {
   const request = {
     schema: "PFM_HOST_ISOLATION_REQUEST_V1", id, host, arch: "arm64", purpose: "run",
@@ -153,6 +242,16 @@ function fixture(overrides: { request?: object; report?: object; capture?: Buffe
 }
 
 describe("bounded host isolation evidence", () => {
+  it("keeps a diagnostic refusal advisory even with the exact original frame", () => {
+    const { input, authority } = fixture({ report: { mode: "darwin", status: "refused", reason: "probe-failed" } });
+    expect(reviewHostIsolation(input, authority)).toEqual({
+      disposition: "refused", reference: authority.expectedReport, authority: "none",
+    });
+    const diagnostic = fixture({ capture: Buffer.from(`PFM_BOOT_DIAGNOSTIC_COMPLETE_V1 ${id}\n`) });
+    expect(() => reviewHostIsolation(diagnostic.input, diagnostic.authority)).toThrow("HOST_ISOLATION_GUEST_WITNESS");
+    expect(diagnostic.authority.verify).not.toHaveBeenCalled();
+  });
+
   it.each([
     ["fixture", "synthetic_observed"], ["darwin", "actual_advisory"],
   ])("keeps %s evidence advisory in composition", (mode, disposition) => {
