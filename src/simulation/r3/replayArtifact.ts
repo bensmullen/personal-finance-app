@@ -3,6 +3,7 @@ import { observeHouseholdForecastSources, assertHouseholdReplayRegenerates, expo
 import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHistoryPreserved, createAuthoritativeState, observeAuthoritativeSourceHistory,
   authoritativeCheckpointDelta, restoreAuthoritativeCheckpointDelta,
   assertSsaMedicarePaymentHistoryPreserved,
+  assertMedicareRouteHistoryRuntimeInactive,
   assertRetirementDistributionHistoryPreserved,
   type AuthoritativeCheckpointDelta, type AuthoritativeState } from "../../state/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../run.js";
@@ -217,10 +218,16 @@ const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], 
 };
 
 /** Sparse state changes, never transaction history or repeated identity prefixes. */
+const assertLegacyMedicareDelta = ({ records }: AuthoritativeCheckpointDelta): void => {
+  if ("medicareRouteMonths" in records || "medicareRouteDueCoverage" in records)
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: Medicare route archive history is inactive");
+  // Commitment markers are checked by state delta admission even when the maps are absent.
+};
 const checkpointDeltas = (checkpoints: readonly HouseholdReplayCheckpoint[], observe?: (visited: number, changed: number) => void,
   observeEquality?: () => void): readonly CheckpointDelta[] => {
   let before = createAuthoritativeState();
   return checkpoints.map(({ state, ...checkpoint }) => {
+    assertMedicareRouteHistoryRuntimeInactive(state);
     const delta = encodeStateDelta(state, before, observe, observeEquality);
     before = state;
     return { ...checkpoint, ...delta };
@@ -233,6 +240,7 @@ const restoreCheckpointDeltas = (deltas: readonly CheckpointDelta[], opening: Au
   let receiptHistory = opening;
   const checkpoints = deltas.map(({ records, identities, ...checkpoint }) => {
     if (!records || !identities) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: malformed checkpoint");
+    assertLegacyMedicareDelta({ records, identities });
     before = restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe);
     assertSourceHistoryPreserved(receiptHistory, before);
     // The first delta is relative to an empty state and includes opening
@@ -303,6 +311,8 @@ const elapsed = (before: number | undefined, after: number | undefined): number 
 export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecastSummaryResult, retainPrivateBasis = false,
   observe?: (measurement: ReplayExportMeasurement) => void, modeledPayroll?: ModeledPayrollReplayBasis,
   independentSource?: unknown): PortableHouseholdReplayArtifact => {
+  assertMedicareRouteHistoryRuntimeInactive(forecast.state);
+  assertMedicareRouteHistoryRuntimeInactive(forecast.replay.kernel.executable.reconciledOpeningState);
   qualifyModelBasis(modeledPayroll, forecast.replay.kernel.executable, forecast.replay.runContext, independentSource);
   const { executionKernel: _kernel, participants, ...base } = forecast.replay.kernel.executable;
   const executable = { ...base, ...(participants === undefined ? {} : { participants: participants.map(portableHouseholdParticipant) }) };
@@ -312,6 +322,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   const roots = exportHouseholdReplayCheckpointRoots(forecast, work, () => { materialized++; });
   const checkpoints = checkpointDeltas(roots, work, () => { comparisons++; });
   const terminal = householdReplayTerminalRoot(forecast);
+  assertMedicareRouteHistoryRuntimeInactive(terminal);
   const terminalDelta = encodeStateDelta(terminal,
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
@@ -392,6 +403,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   });
   try { observer?.phase?.("integrity_validated"); } catch { /* Observation is optional. */ }
   const { participants, ...base } = restored.executable;
+  assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
   const executable = measure("participantRestoreMs", () => ({ ...base, ...(participants === undefined ? {} : { participants: participants.map(restoreHouseholdParticipant) }) }));
   if (restored.modeledPayroll !== undefined && supplied.version !== "household-replay/v3")
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled payroll requires the v3 extension");
@@ -420,6 +432,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     if (terminalDelta === undefined)
       throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: terminal source history missing");
     sourceHistoryState = measure("checkpointRestoreValidationMs", () => {
+      assertLegacyMedicareDelta(terminalDelta);
       const boundary = checkpoints.at(-1)?.state ?? sourceHistoryState;
       const terminal = restoreAuthoritativeCheckpointDelta(boundary, terminalDelta, observeChanges);
       assertSourceHistoryPreserved(boundary, terminal);
@@ -478,7 +491,7 @@ const restoredArtifacts = new WeakMap<object, {
   readonly version: PortableHouseholdReplayArtifact["version"];
   readonly encoded: string;
   readonly integrity: string | undefined;
-  readonly forecast: Pick<HouseholdForecastSummaryResult, "replay" | "runMetadata" | "periods">;
+  readonly forecast: Pick<HouseholdForecastSummaryResult, "replay" | "runMetadata" | "periods"> & { readonly state?: AuthoritativeState };
   readonly sourceHistoryState: AuthoritativeState;
   readonly checkpoints: readonly HouseholdReplayCheckpoint[];
   readonly modeledPayroll?: ModeledPayrollReplayBasis | undefined;
@@ -523,6 +536,10 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       try { observer?.phase?.("restore_warm"); } catch { /* Observation is optional. */ }
       report("warm", cached.forecast);
       const { kernel, runContext } = cached.forecast.replay;
+      if (cached.forecast.state !== undefined) assertMedicareRouteHistoryRuntimeInactive(cached.forecast.state);
+      assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
+      assertMedicareRouteHistoryRuntimeInactive(cached.sourceHistoryState);
+      for (const checkpoint of cached.checkpoints) assertMedicareRouteHistoryRuntimeInactive(checkpoint.state);
       qualifyModelBasis(cached.modeledPayroll, kernel.executable, runContext, independentSource);
       const recheckSsa = cached.recheckSsa ?? (() => { validateReplaySsaOccurrences(cached.forecast, cached.sourceHistoryState, cached.checkpoints); });
       recheckSsa();

@@ -1,6 +1,6 @@
 import type { ExecutableHouseholdProjection } from "../householdExecution.js";
 import { canonicalSerialize } from "../run.js";
-import { cloneAuthoritativeState } from "../../state/index.js";
+import { assertMedicareRouteHistoryRuntimeInactive, cloneAuthoritativeState } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
@@ -105,6 +105,7 @@ const assemble = (
   investments: CompiledHouseholdKernel["investments"],
   liabilities: CompiledHouseholdKernel["liabilities"],
 ): CompiledHouseholdKernel => {
+  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
   const { executionKernel: _executionKernel, ...economic } = executable;
   const snapshot = Object.freeze({
     ...economic,
@@ -128,20 +129,25 @@ const assemble = (
 /** Reusable engine seam. No browser, sampling, planning, or tax execution assumptions. */
 export const compileHouseholdKernel = (
   executable: ExecutableHouseholdProjection, start: Instant,
-): CompiledHouseholdKernel => assemble({
-  ...executable,
-  reconciledOpeningState: immutableConfiguration(cloneAuthoritativeState(executable.reconciledOpeningState)),
-  reconciledPrimitiveState: createPrimitiveRuntimeStateStore(executable.reconciledPrimitiveState),
-}, Object.freeze({ start, months: executable.executionMonths,
-  periods: Object.freeze(utcMonthlyPeriods(start, executable.executionMonths).map(period => Object.freeze({ ...period }))),
-}), executable.cashFlowInput === undefined ? undefined : cashDomain(executable.cashFlowInput),
-executable.investmentInput === undefined ? undefined : investmentDomain(executable.investmentInput),
-executable.liabilityInput === undefined ? undefined : liabilityDomain(executable.liabilityInput));
+): CompiledHouseholdKernel => {
+  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
+  return assemble({
+    ...executable,
+    reconciledOpeningState: immutableConfiguration(cloneAuthoritativeState(executable.reconciledOpeningState)),
+    reconciledPrimitiveState: createPrimitiveRuntimeStateStore(executable.reconciledPrimitiveState),
+  }, Object.freeze({ start, months: executable.executionMonths,
+    periods: Object.freeze(utcMonthlyPeriods(start, executable.executionMonths).map(period => Object.freeze({ ...period }))),
+  }), executable.cashFlowInput === undefined ? undefined : cashDomain(executable.cashFlowInput),
+  executable.investmentInput === undefined ? undefined : investmentDomain(executable.investmentInput),
+  executable.liabilityInput === undefined ? undefined : liabilityDomain(executable.liabilityInput));
+};
 
 export const applyHouseholdExecutionOverlay = (
   kernel: CompiledHouseholdKernel, overlay: HouseholdExecutionOverlay,
 ): CompiledHouseholdKernel => {
   const next = { ...kernel.executable, ...overlay };
+  assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
+  assertMedicareRouteHistoryRuntimeInactive(next.reconciledOpeningState);
   if (next.cashFlowInput === kernel.cash?.input && next.investmentInput === kernel.investments?.input &&
       next.liabilityInput === kernel.liabilities?.input && next.executionMonths === kernel.horizon.months &&
       next.reconciledOpeningState === kernel.executable.reconciledOpeningState &&
