@@ -199,7 +199,10 @@ account. The canonical SSA writer reads the account's opening cash and posts
 the gross income, any same-event Medicare expense and any net BANK credit
 to an isolated candidate. The native proof, settled claims and canonical SSA
 due row enter a single immutable archive checkpoint. A first due row also
-commits its descriptor.
+commits its descriptor. A second independently selected recipient in the
+same month reuses that descriptor and adds its own receipt, proof, and due
+row. The registered BANK owner may authorize credit to the recipient's own
+checking or savings account.
 
 The `ssa-medicare-payment/v4` source input is
 `{ mode: "ssa-medicare-route-originals/v1", monthKey, monthDigest, paymentClaimId }`.
@@ -207,6 +210,10 @@ The existing source-binding commitment includes this reference and the exact
 observed opening cash. Archive admission and outward observation resolve the
 reference through the retained descriptor and due row and re-read their
 independent sources. Disjoint private appends share the prior archive roots.
+The fixed-size 1/12/24-month test checks that warm appends leave prior source
+owners unread and share prior descriptors, rows, receipts, and proofs. A
+later outward observation re-reads the route, SSA, Medicare, BANK, and
+expense owners for the retained months, including expected BANK evidence.
 The conditional plan and its expected events supply source evidence for these
 checks, while the canonical writer supplies the actual journal and proof.
 

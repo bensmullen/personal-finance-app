@@ -179,7 +179,7 @@ export function nativeMonthBook() {
   }
 
   function author(month = "2026-06", settings?: Options, modify?: (request: MedicareCoordinationRequest) => MedicareCoordinationRequest,
-    creditAccount = (n: number) => bank(n + 4)) {
+    creditAccount = (n: number) => bank(n + 4), personOwnedCredits: readonly number[] = []) {
     const p = publishers({ namespaceCoverages: true });
     routePublishers.push(p);
     const f = p.author(month, settings);
@@ -190,27 +190,32 @@ export function nativeMonthBook() {
     const r = runId(uuid(700 + routePublishers.length));
     const meter = Object.fromEntries((["ssa", "medicare", "expense", "bank"] as const)
       .map(k => [k, { reads: 0, bytes: 0 }])) as Record<MeterKey, { reads: number; bytes: number }>;
-    const counter = { count: (k: MeterKey, response: unknown) => {
-      meter[k].bytes += bytes(response);
-      return ++meter[k].reads;
-    } };
+    const eventReads = new Map<string, Record<MeterKey, number>>();
     const makeContext = (personId: HouseholdBankEventContext["personId"], bankAccountId: HouseholdBankEventContext["bankAccountId"],
       direction: HouseholdBankEventContext["direction"], eventId: string, eventAt: HouseholdBankEventContext["eventAt"]): HouseholdBankEventContext => ({
       runId: r, householdId: household, personId, bankAccountId, direction, eventId, eventAt, asOf: cutoff, dataCutoff: cutoff,
     });
     const authorBank = (c: HouseholdBankEventContext) => {
       const id = key(c), sourceId = `permission:${id}`;
+      const reads: Record<MeterKey, number> = { ssa: 0, medicare: 0, expense: 0, bank: 0 };
+      eventReads.set(c.eventId, reads);
+      const owner = c.direction === "credit" && personOwnedCredits.includes(memberIndex(c.personId))
+        ? { kind: "person" as const, id: c.personId } : { kind: "household" as const, id: household };
       const common = { revisionId: "v1", knownAt: published, publishedAt: published, status: "active" as const,
         effectiveFrom: at("2026-01-01"), effectiveUntil: at("2030-01-01") };
       bankEvents.set(id, { context: c, originals: [
         { ...common, kind: "account", sourceId: `account:${c.bankAccountId}`, bankAccountId: c.bankAccountId,
-          owner: { kind: "household", id: household }, accountKind: "checking" },
+          owner, accountKind: "checking" },
         { ...common, kind: "household", sourceId: "household", householdId: household },
         { ...common, kind: "membership", sourceId: `member:${c.personId}`, personId: c.personId, householdId: household },
         { ...common, kind: "permission", sourceId, personId: c.personId, bankAccountId: c.bankAccountId,
           direction: c.direction, householdId: household },
       ] });
-      monthForEvent.set(id, counter);
+      monthForEvent.set(id, { count: (kind, response) => {
+        reads[kind]++;
+        meter[kind].bytes += bytes(response);
+        return ++meter[kind].reads;
+      } });
       return { publisherId: bankPublisherId, sourceId };
     };
     const { request, ssaPins, irmaaPins } = document;
@@ -285,9 +290,10 @@ export function nativeMonthBook() {
       return [{ claimId: obligation.claimId, expenseId, source: ref }];
     });
     const input: MedicareRouteNativeMonthInput = { reference, runId: r, scenarioId: monthScenario, ssa, bank: bankAddresses };
-    return { input, document, publishers: p, meter, reset() {
+    return { input, document, publishers: p, meter, eventReads, reset() {
       p.resetMeter();
       for (const item of Object.values(meter)) { item.bytes = 0; item.reads = 0; }
+      for (const reads of eventReads.values()) Object.assign(reads, { ssa: 0, medicare: 0, expense: 0, bank: 0 });
     } };
   }
   return { author, install, controls, expectedExpenses, genericPublisher };
