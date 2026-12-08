@@ -12,7 +12,7 @@ import { domainId, idempotencyKey, type DomainId, type GeneratedOccurrenceKey, t
 import { assertClaimInvariant, normalizeExecutionClaim, materializeClaimLifecycle, settlementIdentityAppendsSince, type SettlementHistoryMeter, type ObligationOrRight } from "../semantics/claim.js";
 import { prepareSsaMedicareDeductionProposals, prepareSourcedSsaWithoutMedicare,
   type SsaPayableEvidence, type SsaDeductionRequest } from "../semantics/settlement.js";
-import { recognitionId, settlementId, type ClaimId, type RecognitionId, type SettlementId } from "../semantics/identity.js";
+import { claimId, recognitionId, settlementId, type ClaimId, type RecognitionId, type SettlementId } from "../semantics/identity.js";
 import type { CalculationTraceId } from "../lineage/index.js";
 import { createRecognitionFact as createRecognitionFactWithHistory, type RecognitionFactDraft, type RecognitionFact } from "../semantics/recognition.js";
 import { Currency, DecimalAmount, Money, Quantity, USD, decimal, type Rate } from "../values/index.js";
@@ -518,7 +518,7 @@ export interface SsaMedicarePaymentInput {
   readonly sourceInputs: unknown;
 }
 export interface SsaMedicarePaymentRecord extends SsaMedicarePaymentInput {
-  readonly version: "ssa-medicare-payment/v1" | "ssa-medicare-payment/v2" | "ssa-medicare-payment/v3";
+  readonly version: "ssa-medicare-payment/v1" | "ssa-medicare-payment/v2" | "ssa-medicare-payment/v3" | "ssa-medicare-payment/v4";
   readonly id: string;
   readonly netBank: Money;
   readonly transaction: AccountingTransaction;
@@ -680,8 +680,18 @@ const validatePaymentSources = (input: SsaMedicarePaymentInput, observation?: D2
 };
 export const isNativeSsaMedicareOriginalInput = (input: unknown): boolean =>
   (input as { readonly mode?: unknown } | null)?.mode === "ssa-medicare-originals/v2";
+const mixedSsaSourceMode = "ssa-medicare-route-originals/v1";
+interface MixedSsaSourceRef {
+  readonly mode: typeof mixedSsaSourceMode;
+  readonly monthKey: string;
+  readonly monthDigest: string;
+  readonly paymentClaimId: string;
+}
+const isMixedSsaSource = (input: unknown): input is MixedSsaSourceRef =>
+  (input as { readonly mode?: unknown } | null)?.mode === mixedSsaSourceMode;
 const paymentBatch = (input: SsaMedicarePaymentInput) =>
-  input.requests.length === 0 && input.nativeHousehold !== undefined && isNativeSsaMedicareOriginalInput(input.sourceInputs)
+  input.requests.length === 0 && input.nativeHousehold !== undefined &&
+    (isNativeSsaMedicareOriginalInput(input.sourceInputs) || isMixedSsaSource(input.sourceInputs))
     ? prepareSourcedSsaWithoutMedicare(input.payable, input.right)
     : prepareSsaMedicareDeductionProposals(input.payable, input.right, input.requests);
 
@@ -1403,7 +1413,8 @@ function validateMedicareSsaStructure(state: AuthoritativeState, row: Extract<Me
   const actual = state.ssaMedicarePayments?.[row.paymentKey];
   const proof = state.d2PostedTransactions?.[row.transactionId];
   const a = actual?.nativeHousehold;
-  requireMedicareHistory(event && actual && a && isNativeSsaMedicareOriginalInput(actual.sourceInputs) &&
+  requireMedicareHistory(event && actual && a &&
+    (actual.version === "ssa-medicare-payment/v4" ? isMixedSsaSource(actual.sourceInputs) : isNativeSsaMedicareOriginalInput(actual.sourceInputs)) &&
     event.eventAt === row.eventAt && event.eventId === row.transactionId &&
     actual.payable.paymentAt === row.eventAt && actual.payable.recipientId === event.personId &&
     actual.payable.paymentId === row.paymentClaimId && paymentKey(actual.payable) === row.paymentKey &&
@@ -1648,7 +1659,61 @@ function medicareMonthObservation(observation?: D2SettlementSourceContext) {
   };
 }
 
-function checkMedicareDueExpectation(state: AuthoritativeState, row: MedicareRouteDueRecord, expected: MedicareRouteDueExpectation): void {
+type ExpectedMedicareSsa = Extract<MedicareRouteDueExpectation, { kind: "ssa" }>;
+
+function mixedSsaSourceRef(month: MedicareRouteMonthDescriptor, expected: ExpectedMedicareSsa): MixedSsaSourceRef {
+  return { mode: mixedSsaSourceMode, monthKey: month.monthKey, monthDigest: month.digest, paymentClaimId: expected.key };
+}
+
+function checkMixedSsaReceipt(state: AuthoritativeState, month: MedicareRouteMonthDescriptor, expected: ExpectedMedicareSsa,
+  receipt: SsaMedicarePaymentRecord): void {
+  const row = state.medicareRouteDueCoverage?.[expected.key];
+  const event = month.ssa.find(item => item.paymentClaimId === expected.key);
+  const input = { ...expected.payment, bankCashBefore: receipt.bankCashBefore, sourceInputs: mixedSsaSourceRef(month, expected) };
+  requireMedicareHistory(receipt.version === "ssa-medicare-payment/v4" && event &&
+    samePaymentValue(row, {
+      version: medicareDueNamespace, kind: "ssa", monthKey: month.monthKey, eventAt: expected.eventAt,
+      paymentClaimId: expected.key, paymentKey: paymentKey(input.payable), transactionId: input.nativeHousehold.transactionId,
+      positivePartClaimIds: expected.positivePartClaimIds,
+    }) && row?.kind === "ssa" && state.ssaMedicarePayments?.[row.paymentKey] === receipt &&
+    samePaymentValue(receipt, {
+      ...input, version: receipt.version, id: row.paymentKey, netBank: expected.net,
+      transaction: ssaMedicarePaymentJournal(input), recognitions: paymentRecognitions(input),
+    }) && state.identities.externalIdempotencyKeys.includes(medicareRouteMonthCommitmentKey(month.monthKey, month)) &&
+    state.identities.externalIdempotencyKeys.includes(medicareRouteDueCommitmentKey(expected.key, row)) &&
+    paymentConsumptionKeys(receipt, receipt.version).every(id => state.identities.externalIdempotencyKeys.includes(id)),
+  "Mixed SSA receipt differs from its source, canonical due row or commitments");
+  validateMedicareSsaStructure(state, row, event);
+}
+
+function qualifySsaReceiptSources(state: AuthoritativeState, receipt: SsaMedicarePaymentRecord,
+  observation?: D2SettlementSourceContext): boolean {
+  const ref = receipt.sourceInputs;
+  if (receipt.version !== "ssa-medicare-payment/v4" && !isMixedSsaSource(ref)) {
+    if (stagingNativeSsaReceipt.get(state) !== receipt) validatePaymentSources(receipt, observation);
+    return isNativeSsaMedicareOriginalInput(ref);
+  }
+  requireMedicareHistory(receipt.version === "ssa-medicare-payment/v4" && isMixedSsaSource(ref), "Invalid mixed SSA receipt version");
+  validateRawMedicareValue(ref);
+  validateMedicareFields(ref, "mode monthKey monthDigest paymentClaimId");
+  requireMedicareHistory(medicareToken(ref.monthKey) && medicareDigest(ref.monthDigest) && medicareToken(ref.paymentClaimId),
+    "Invalid mixed SSA source reference");
+  const month = state.medicareRouteMonths?.[ref.monthKey];
+  const row = state.medicareRouteDueCoverage?.[ref.paymentClaimId];
+  requireMedicareHistory(month && row?.kind === "ssa", "Mixed SSA requires its retained month and canonical due row");
+  validateRawMedicareValue(month);
+  validateRawMedicareValue(row);
+  validateMedicareMonthEnvelope(month, ref.monthKey);
+  const qualified = qualifyMedicareHistoryMonth(month, observation);
+  const expected = qualified.expected.get(ref.paymentClaimId);
+  requireMedicareHistory(expected && !("record" in expected) && expected.kind === "ssa", "No independently sourced mixed SSA event");
+  checkMixedSsaReceipt(state, month, expected, receipt);
+  qualified.verify();
+  return true;
+}
+
+function checkMedicareDueExpectation(state: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  row: MedicareRouteDueRecord, expected: MedicareRouteDueExpectation): void {
   if ("record" in expected) {
     requireMedicareHistory(samePaymentValue(row, expected.record), "Nonmonetary Medicare coverage differs from its original");
     return;
@@ -1658,6 +1723,7 @@ function checkMedicareDueExpectation(state: AuthoritativeState, row: MedicareRou
     requireMedicareHistory(row.kind === "ssa", "Native SSA due coverage requires the canonical installment");
     const { payable, right, requests, bankAccountId, rightSettlementId, nativeHousehold } = expected.payment;
     const payment = state.ssaMedicarePayments?.[row.paymentKey];
+    if (payment?.version === "ssa-medicare-payment/v4") return checkMixedSsaReceipt(state, descriptor, expected, payment);
     requireMedicareHistory(payment && paymentKey(payable) === row.paymentKey && row.transactionId === nativeHousehold.transactionId &&
       samePaymentValue(row.positivePartClaimIds, expected.positivePartClaimIds) &&
       samePaymentValue(payment.payable, payable) && samePaymentValue(payment.right, right) &&
@@ -1737,7 +1803,7 @@ function checkMedicareMonthActuals(state: AuthoritativeState, descriptor: Medica
       requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
         "Actual Medicare event lacks canonical due coverage");
     }
-    if (row !== undefined) checkMedicareDueExpectation(state, row, due);
+    if (row !== undefined) checkMedicareDueExpectation(state, descriptor, row, due);
   }
 }
 
@@ -3489,14 +3555,15 @@ export function applyFixedLoanOriginalPosting(state: AuthoritativeState, tx: Acc
   applyAccountingTransactionAtomically(state, tx, r);
 }
 
-const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2PostedTransactionProof): void => {
+const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2PostedTransactionProof): boolean => {
   const { registration: r, transaction: tx } = proof;
   if (proof.schemaVersion !== "d2-shared/posted-transaction/v1" || proof.writer !== "applyAccountingTransactionAtomically/v1" ||
       key !== tx.id || !["original", "settlement"].includes(r.role) ||
       !["fsa_paid_reimbursement", "card_interest_payment", "retirement_cash_distribution", "heloc_phase_service", "payroll_health_deduction", "household_domain", "ssa_medicare_payment", "fixed_loan_original"].includes(r.kind)) d2Invalid("Invalid posting proof schema, writer or identity");
   if (r.kind === "fixed_loan_original") {
     assertBalanced(tx);
-    return validateFixedLoanPosting(state, tx, r);
+    validateFixedLoanPosting(state, tx, r);
+    return false;
   }
   const strings = [r.operationId, r.householdId, r.personId, r.bankAccountId, tx.id, tx.type,
     ...(r.kind === "fsa_paid_reimbursement" ? [r.planId, r.planYearId, r.memberId, r.payeeId, r.medicalReceiptId, r.expensePaymentId]
@@ -3508,13 +3575,23 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
       : [r.deduction.source.incomeId, r.deduction.source.occurrenceId, r.deduction.source.claimId])];
   if (strings.some(s => typeof s !== "string" || !s.trim())) d2Invalid("Missing posting proof source/operation identity");
   instant(tx.date); assertBalanced(tx);
+  let sourceQualifiedSsa = false;
+  if (r.kind === "ssa_medicare_payment") {
+    const payment = state.ssaMedicarePayments?.[r.paymentKey];
+    if (!r.nativeHousehold || r.role !== "original" || r.operationId !== r.nativeHousehold.context.eventId ||
+        !payment || (payment.version !== "ssa-medicare-payment/v3" && payment.version !== "ssa-medicare-payment/v4") ||
+        paymentKey(payment.payable) !== r.paymentKey || paymentValue(payment.nativeHousehold) !== paymentValue(r.nativeHousehold) ||
+        paymentValue(payment.transaction) !== paymentValue(tx) || tx.type !== "ssa_medicare_same_event")
+      return d2Invalid("Native SSA posting must bind its actual payment");
+    if (payment.version === "ssa-medicare-payment/v4" || isMixedSsaSource(payment.sourceInputs) ||
+        isNativeSsaMedicareOriginalInput(payment.sourceInputs)) sourceQualifiedSsa = qualifySsaReceiptSources(state, payment);
+  }
   const bank = state.accounts[r.bankAccountId];
   if (!bank) return d2Invalid("Posting proof BANK/owner missing");
   if (bank.ownerId !== postingBankOwnerId(r) || !["checking", "savings"].includes(bank.kind)) d2Invalid("Posting proof BANK/owner missing");
   if (r.nativeHousehold) {
     if (bank.id !== r.bankAccountId || (bankRouteKind(r) !== undefined && bank.kind !== bankRouteKind(r))) d2Invalid("Native BANK identity/kind changed");
-    qualifyNativeRegistration(tx, r, undefined, r.kind === "ssa_medicare_payment" &&
-      isNativeSsaMedicareOriginalInput(state.ssaMedicarePayments?.[r.paymentKey]?.sourceInputs));
+    qualifyNativeRegistration(tx, r, undefined, sourceQualifiedSsa);
   }
   if (tx.legs.some(leg => !leg.amount.currency.equals(bank.cash.currency))) d2Invalid("Posting proof currency mismatch");
   const amount = tx.legs[0]!.amount;
@@ -3539,14 +3616,6 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
       d2Invalid("Household route does not match actual BANK direction");
     expected = tx.legs.map(({ traceRefs: _trace, ...leg }) => leg) as AccountingTransaction["legs"];
   } else if (r.kind === "ssa_medicare_payment") {
-    const payment = state.ssaMedicarePayments?.[r.paymentKey];
-    if (!r.nativeHousehold || r.role !== "original" || r.operationId !== r.nativeHousehold.context.eventId ||
-        !payment || payment.version !== "ssa-medicare-payment/v3" || paymentKey(payment.payable) !== r.paymentKey ||
-        paymentValue(payment.nativeHousehold) !== paymentValue(r.nativeHousehold) ||
-        paymentValue(payment.transaction) !== paymentValue(tx) || tx.type !== "ssa_medicare_same_event")
-      d2Invalid("Native SSA posting must bind its actual payment");
-    if (isNativeSsaMedicareOriginalInput(payment!.sourceInputs) && stagingNativeSsaReceipt.get(state) !== payment)
-      validatePaymentSources(payment!);
     expected = tx.legs.map(({ traceRefs: _trace, ...leg }) => leg) as AccountingTransaction["legs"];
   } else if (r.kind === "fsa_paid_reimbursement") expected = r.role === "original"
     ? [createAccountingLeg({ type: "expense", posting: "debit", amount }), cash("credit")]
@@ -3578,6 +3647,7 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
   }
   if (paymentValue(tx.legs.map(({ traceRefs: _trace, ...leg }) => leg)) !== paymentValue(expected))
     d2Invalid("Posting proof is outside the registered D2 signed economic shape");
+  return sourceQualifiedSsa;
 };
 /** Cold imports validate the whole proof once; candidates check only appended
  * AVL paths and changed identity/resource paths. No forecast-month ledger scan. */
@@ -3605,13 +3675,12 @@ export const validateD2PostedTransactions = (state: AuthoritativeState): void =>
     // before accepting its first roots; warm appends use the writer's final
     // source check instead of scanning previously committed events.
     const cold = previous === undefined || nativeCheckpointImports.has(state);
-    validateD2Posting(state, change.key, proof);
+    const sourceQualifiedSsa = validateD2Posting(state, change.key, proof);
     const commitment = d2PostingKey(proof);
     checkIds(proof, commitment);
     if (cold) {
       // The SSA proof just requalified both original owners above.
-      if (proof.registration.nativeHousehold && !(proof.registration.kind === "ssa_medicare_payment" &&
-          isNativeSsaMedicareOriginalInput(state.ssaMedicarePayments?.[proof.registration.paymentKey]?.sourceInputs))) {
+      if (proof.registration.nativeHousehold && !sourceQualifiedSsa) {
         if (proof.registration.kind === "retirement_cash_distribution" &&
             qualifyRetirement(proof.registration.distribution, proof.registration.nativeHousehold.context).status !== "qualified")
           d2Invalid("Native retirement source unavailable on cold import");
@@ -4123,17 +4192,16 @@ const observeD2SettlementReceiptHistory = (state: AuthoritativeState, context: D
       continue;
     }
     if (proof.registration.nativeHousehold) {
-      const requalifyNativeRecord = (): void => {
+      const requalifyNativeRecord = (): boolean => {
         const r = proof.registration;
-        if (r.kind === "ssa_medicare_payment") validatePaymentSources(state.ssaMedicarePayments?.[r.paymentKey]
+        if (r.kind === "ssa_medicare_payment") return qualifySsaReceiptSources(state, state.ssaMedicarePayments?.[r.paymentKey]
           ?? d2Invalid("Native SSA posting lost its payment record"), context);
         if (r.kind === "retirement_cash_distribution" && qualifyRetirement(r.distribution, context).status !== "qualified")
           d2Invalid("Native retirement original unavailable on replay");
+        return false;
       };
-      requalifyNativeRecord();
+      const sourceQualifiedSsa = requalifyNativeRecord();
       const a = proof.registration.nativeHousehold;
-      const sourceQualifiedSsa = proof.registration.kind === "ssa_medicare_payment" &&
-        isNativeSsaMedicareOriginalInput(state.ssaMedicarePayments?.[proof.registration.paymentKey]?.sourceInputs);
       qualifyNativeRegistration(proof.transaction, sourceQualifiedSsa ? proof.registration : { ...proof.registration,
         nativeHousehold: { ...a, context: { ...a.context, asOf: context.asOf, dataCutoff: context.dataCutoff } } },
       undefined, sourceQualifiedSsa);
@@ -4267,6 +4335,7 @@ export const applyD2SettlementAtomically = (state: AuthoritativeState, input: D2
 };
 
 const newPaymentVersion = (input: SsaMedicarePaymentInput): SsaMedicarePaymentRecord["version"] =>
+  isMixedSsaSource(input.sourceInputs) ? "ssa-medicare-payment/v4" :
   input.nativeHousehold !== undefined ? "ssa-medicare-payment/v3" : (input.sourceInputs as { readonly originalSources?: unknown } | null)?.originalSources === undefined
     ? "ssa-medicare-payment/v1" : "ssa-medicare-payment/v2";
 const paymentSourceBinding = (input: SsaMedicarePaymentInput): string => paymentValue({ payable: input.payable, right: input.right,
@@ -4333,17 +4402,16 @@ const validateSsaMedicarePayments = (state: AuthoritativeState): ExecutionStateI
   let nativeOriginalsOnly = !appendOnly || prior!.nativeOriginalsOnly;
   for (const [key, record] of entries) {
     immutable = immutable && frozenPaymentValues.has(record);
-    if (!record || !["ssa-medicare-payment/v1", "ssa-medicare-payment/v2", "ssa-medicare-payment/v3"].includes(record.version)
+    if (!record || !["ssa-medicare-payment/v1", "ssa-medicare-payment/v2", "ssa-medicare-payment/v3", "ssa-medicare-payment/v4"].includes(record.version)
       || (record.nativeHousehold !== undefined || record.version !== "ssa-medicare-payment/v1") && newPaymentVersion(record) !== record.version
       || key !== record.id || key !== paymentKey(record.payable)
       || record.sourceInputs === undefined || !(record.bankCashBefore instanceof Money)
       || record.bankCashBefore.currency.code !== "USD" || !record.bankCashBefore.amount.fitsScale(2) || record.bankCashBefore.isNegative())
       paymentInvalid("Malformed versioned payment receipt");
-    if (stagingNativeSsaReceipt.get(state) !== record) validatePaymentSources(record);
+    const sourceQualifiedSsa = qualifySsaReceiptSources(state, record);
     const batch = paymentBatch(record);
     const bank = state.accounts[record.bankAccountId];
     const expected = ssaMedicarePaymentJournal(record);
-    const sourceQualifiedSsa = isNativeSsaMedicareOriginalInput(record.sourceInputs);
     nativeOriginalsOnly = nativeOriginalsOnly && sourceQualifiedSsa;
     const bankOwner = record.nativeHousehold
       ? (sourceQualifiedSsa ? record.nativeHousehold.route?.personOwnerId : undefined) ?? record.payable.householdId
@@ -4407,6 +4475,7 @@ export const applySsaMedicarePaymentAtomically = (state: AuthoritativeState, inp
   run?: Pick<HouseholdBankEventContext, "runId" | "asOf" | "dataCutoff">): SsaMedicarePaymentRecord => {
   assertMedicareRouteHistoryRuntimeInactive(state);
   input = freezePayment(input);
+  if (isMixedSsaSource(input.sourceInputs)) paymentInvalid("Mixed SSA requires the isolated Medicare archive writer");
   const sourceQualifiedSsa = isNativeSsaMedicareOriginalInput(input.sourceInputs);
   if (sourceQualifiedSsa) {
     const context = input.nativeHousehold?.context;
@@ -4417,7 +4486,72 @@ export const applySsaMedicarePaymentAtomically = (state: AuthoritativeState, inp
   const transaction = ssaMedicarePaymentJournal(input);
   if (input.nativeHousehold && !sourceQualifiedSsa) qualifyNativePosting(transaction, input.nativeHousehold, "ssa", input.payable.householdId,
     input.payable.recipientId, input.bankAccountId, "credit");
-  const candidate = cloneAuthoritativeState(state);
+  const { candidate, record } = stageSsaMedicarePayment(state, input, transaction);
+  if (input.nativeHousehold) {
+    validatePaymentSources(input);
+    qualifyNativePosting(transaction, input.nativeHousehold, "ssa", input.payable.householdId, input.payable.recipientId,
+      input.bankAccountId, "credit", false, undefined, undefined, sourceQualifiedSsa);
+  }
+  commitCandidate(state, candidate);
+  return record;
+};
+
+interface MixedSsaStage {
+  readonly descriptor: MedicareRouteMonthDescriptor;
+  readonly expected: ExpectedMedicareSsa;
+  readonly input: SsaMedicarePaymentInput;
+}
+
+/** Post one independently selected SSA event, returning only an immutable archive checkpoint. */
+export function stageMixedSsaMedicarePayment(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  event: D2SettlementSourceContext & {
+    readonly runId: string; readonly scenarioId: string; readonly eventId: string;
+    readonly eventAt: Instant; readonly paymentClaimId: string;
+  }): AuthoritativeState {
+  validateRawMedicareValue(descriptor);
+  validateMedicareMonthEnvelope(descriptor);
+  descriptor = freezePayment(descriptor);
+  const { asOf, dataCutoff } = descriptor.reference.query;
+  requireMedicareHistory(event.runId === descriptor.runId && event.scenarioId === descriptor.scenarioId &&
+    event.asOf === asOf && event.dataCutoff === dataCutoff, "Mixed SSA execution requires the exact run, scenario and observation");
+  const source = medicareMonthObservation({ asOf, dataCutoff });
+  const expectedByKey = source.qualify(descriptor);
+  const expected = expectedByKey.get(event.paymentClaimId);
+  requireMedicareHistory(expected && !("record" in expected) && expected.kind === "ssa" &&
+    expected.payment.nativeHousehold.context.eventId === event.eventId && expected.eventAt === event.eventAt,
+  "Mixed SSA execution requires the exact independently selected payment event");
+
+  const before = snapshotAuthoritativeCheckpoint(opening);
+  const history = medicareStructures.get(before);
+  const priorDescriptor = history?.months.get(descriptor.monthKey);
+  requireMedicareHistory(priorDescriptor === undefined || samePaymentValue(priorDescriptor, descriptor),
+    "Mixed SSA execution conflicts with a retained month");
+  requireMedicareHistory(!history?.rows.has(expected.key), "Mixed SSA payment already has due coverage");
+  checkMedicareMonthActuals(before, descriptor, history?.bankPartClaims ?? medicareBankParts(before),
+    history?.byMonth.get(descriptor.monthKey), expectedByKey);
+
+  const bank = before.accounts[expected.payment.bankAccountId];
+  const { route, context } = expected.payment.nativeHousehold;
+  requireMedicareHistory(bank && route && bank.id === expected.payment.bankAccountId && bank.kind === route.accountKind &&
+    bank.ownerId === (route.personOwnerId ?? context.householdId), "Mixed SSA requires the independently qualified owned BANK");
+  validateRawMedicareValue(bank.cash);
+  const input = freezePayment({ ...expected.payment, bankCashBefore: bank.cash, sourceInputs: mixedSsaSourceRef(descriptor, expected) });
+  const { candidate } = stageSsaMedicarePayment(before, input, ssaMedicarePaymentJournal(input), { descriptor, expected, input });
+  const structure = medicareStructures.get(candidate)!;
+  const dependencies = exactMedicareAdmission(before)?.dependencies.fork() ?? new PersistentStringIndex<PersistentStringIndex<string>>();
+  const affected = history === undefined ? new Set<string>() : medicareAffectedMonths(history, structure, dependencies);
+  affected.add(descriptor.monthKey);
+  checkMedicareRouteMonths(candidate, structure, affected, source, dependencies);
+  const execution = executionStateIndexes.get(candidate)!;
+  execution.pendingClaimIds.clear();
+  execution.pendingSettlementIds.clear();
+  lockMedicareHistoryMaps(candidate);
+  return snapshotCheckpoint(candidate, before, undefined, undefined, { dependencies, verify: source.verify });
+}
+
+function stageSsaMedicarePayment(state: AuthoritativeState, input: SsaMedicarePaymentInput,
+  transaction: AccountingTransaction, mixed?: MixedSsaStage): { candidate: AuthoritativeState; record: SsaMedicarePaymentRecord } {
+  const candidate = mixed === undefined ? cloneAuthoritativeState(state) : forkIndexedExecutionState(state);
   const key = paymentKey(input.payable);
   if (candidate.ssaMedicarePayments?.[key]) paymentInvalid("Payment already committed; duplicate execution rejected");
   const claims = paymentClaims(input), ids = [input.rightSettlementId, ...input.requests.map(r => r.draft.id)];
@@ -4445,16 +4579,12 @@ export const applySsaMedicarePaymentAtomically = (state: AuthoritativeState, inp
       paymentKey: key, nativeHousehold: a };
     approvedNativeRegistrations.add(r);
     stagedNativeSsaPayments.set(r, record);
-    const posted = stageAccountingTransaction(candidate, transaction, r);
+    const posted = stageAccountingTransaction(candidate, transaction, r, mixed);
     if (!executionStateIndexes.has(posted)) {
       reconcileClaimIdentityHistory(posted);
       validateAuthoritativeState(posted);
     }
-    validatePaymentSources(input);
-    qualifyNativePosting(transaction, a, "ssa", input.payable.householdId, input.payable.recipientId, input.bankAccountId,
-      "credit", false, undefined, undefined, sourceQualifiedSsa);
-    commitCandidate(state, posted);
-    return record;
+    return { candidate: posted, record };
   }
   applyAccountingTransactionAtomically(candidate, transaction);
   const receipts = candidate.ssaMedicarePayments ?? indexedRecord(new PersistentStringIndex<SsaMedicarePaymentRecord>(), false, undefined, freezePayment).record;
@@ -4464,9 +4594,8 @@ export const applySsaMedicarePaymentAtomically = (state: AuthoritativeState, inp
   // Rebuilding the registry here discards its persistent append-only proof.
   if (!executionStateIndexes.has(candidate)) reconcileClaimIdentityHistory(candidate);
   validateAuthoritativeState(candidate);
-  commitCandidate(state, candidate);
-  return record;
-};
+  return { candidate, record };
+}
 
 export interface PositionValuationInput {
   readonly positionId: PositionId;
@@ -4519,8 +4648,16 @@ const stageAccountingTransaction = (
   state: AuthoritativeState,
   transaction: AccountingTransaction,
   proofRegistration?: D2PostingRegistration,
+  mixed?: MixedSsaStage,
 ): AuthoritativeState => {
-  assertMedicareRouteHistoryRuntimeInactive(state);
+  if (mixed === undefined) assertMedicareRouteHistoryRuntimeInactive(state);
+  else {
+    const record = proofRegistration?.kind === "ssa_medicare_payment" ? stagedNativeSsaPayments.get(proofRegistration) : undefined;
+    requireMedicareHistory(record?.version === "ssa-medicare-payment/v4" &&
+      record.id === paymentKey(mixed.input.payable) && record.sourceInputs === mixed.input.sourceInputs &&
+      samePaymentValue(record.transaction, transaction) && transaction.id === mixed.expected.payment.nativeHousehold.transactionId,
+    "Archive staging is limited to the selected native SSA payment and journal");
+  }
   if (proofRegistration?.nativeHousehold && !approvedNativeRegistrations.delete(proofRegistration))
     d2Invalid("Native posting requires the independently qualified native transition");
   if (proofRegistration?.kind === "ssa_medicare_payment" && !proofRegistration.nativeHousehold)
@@ -4536,7 +4673,7 @@ const stageAccountingTransaction = (
   if (proofRegistration?.kind === "fixed_loan_original" && !approvedFixedLoanRegistrations.delete(proofRegistration))
     d2Invalid("Fixed loan posting requires independently qualified original evidence");
   assertBalanced(transaction);
-  const candidate = cloneAuthoritativeState(state);
+  const candidate = mixed === undefined ? cloneAuthoritativeState(state) : forkIndexedExecutionState(state, undefined, false);
   registerAuthoritativeIdentity(candidate.identities, "postedTransactionIds", transaction.id);
 
   for (const leg of transaction.legs) {
@@ -4600,6 +4737,10 @@ const stageAccountingTransaction = (
   }
   const staged = proofRegistration?.kind === "ssa_medicare_payment"
     ? candidate.ssaMedicarePayments?.[proofRegistration.paymentKey] : undefined;
+  if (mixed !== undefined) {
+    requireMedicareHistory(staged && candidate.d2PostedTransactions?.[transaction.id], "Mixed SSA must post before due coverage");
+    appendMixedSsaCoverage(candidate, mixed, staged);
+  }
   if (staged !== undefined && isNativeSsaMedicareOriginalInput(staged.sourceInputs)) {
     stagingNativeSsaReceipt.set(candidate, staged);
     try { validateAuthoritativeState(candidate, transaction.id); }
@@ -4607,6 +4748,25 @@ const stageAccountingTransaction = (
   } else validateAuthoritativeState(candidate, transaction.id);
   return candidate;
 };
+
+function appendMixedSsaCoverage(state: AuthoritativeState, { descriptor, expected }: MixedSsaStage,
+  payment: SsaMedicarePaymentRecord): void {
+  const months = checkpointIndex(state, "medicareRouteMonths") as PersistentStringIndex<MedicareRouteMonthDescriptor>;
+  const rows = checkpointIndex(state, "medicareRouteDueCoverage") as PersistentStringIndex<MedicareRouteDueRecord>;
+  requireMedicareHistory(!rows.has(expected.key), "Mixed SSA due coverage already exists");
+  if (!months.has(descriptor.monthKey)) {
+    months.set(descriptor.monthKey, descriptor);
+    registerAuthoritativeIdentity(state.identities, "externalIdempotencyKeys", medicareRouteMonthCommitmentKey(descriptor.monthKey, descriptor));
+  }
+  const row = freezePayment<MedicareRouteDueRecord>({
+    version: medicareDueNamespace, monthKey: descriptor.monthKey, eventAt: payment.transaction.date, kind: "ssa",
+    paymentClaimId: claimId(payment.payable.paymentId), paymentKey: payment.id, transactionId: payment.transaction.id,
+    positivePartClaimIds: payment.requests.map(request => request.claim.id).sort(),
+  });
+  rows.set(expected.key, row);
+  registerAuthoritativeIdentity(state.identities, "externalIdempotencyKeys", medicareRouteDueCommitmentKey(expected.key, row));
+  Object.assign(state, { medicareRouteMonths: readOnlyMedicareIndex(months), medicareRouteDueCoverage: readOnlyMedicareIndex(rows) });
+}
 
 export const serializeAuthoritativeIdentityRegistry = (
   registry: AuthoritativeIdentityRegistry,
