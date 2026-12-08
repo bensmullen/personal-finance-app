@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { ValidationError } from "../../../../src/diagnostics/index.js";
 import { generatedOccurrenceKey, idempotencyKey } from "../../../../src/identity/index.js";
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
 import { claimId, recognitionId, settlementId } from "../../../../src/semantics/identity.js";
@@ -44,6 +45,11 @@ const at = (date: string) => instant(`${date}T00:00:00.000Z`);
 const equal = (a: unknown, b: unknown) => canonicalSerialize(a) === canonicalSerialize(b);
 const delta = (after: AuthoritativeState, before: AuthoritativeState) => authoritativeCheckpointDelta(after, before, equal);
 const empty = () => createAuthoritativeState();
+
+function expectExact(actual: unknown, expected: unknown): void {
+  expect(actual).toEqual(expected);
+  expect(canonicalSerialize(actual)).toBe(canonicalSerialize(expected));
+}
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
@@ -99,7 +105,7 @@ function runBank(month: Month, cash: string) {
   for (const address of input.bank) {
     const { original, confirmation } = book.expectedExpenses.get(address.source.original.sourceId)!;
     const recognition = result.periods[0]!.transactions.find(tx => tx.id === original.recognition.id)!;
-    expect(recognition).toEqual(original.recognition);
+    expectExact(recognition, original.recognition);
     const proof = result.state.d2PostedTransactions?.[original.settlement.id];
     amounts.push(confirmation.obligation.memberObligation.amount.toString());
     const occurrenceId = result.state.identities.generatedOccurrenceKeys.find(id => id === original.occurrenceId);
@@ -113,8 +119,8 @@ function runBank(month: Month, cash: string) {
     rows[address.claimId] = proof
       ? { ...base, kind: "bank_paid", recognitionTransactionId: recognition.id, settlementTransactionId: proof.transaction.id }
       : { ...base, kind: "bank_unfunded", recognition };
-    expect(result.state.obligations[original.claimId]!.outstandingAmount)
-      .toEqual(proof ? money("0") : confirmation.obligation.memberObligation);
+    expectExact(result.state.obligations[original.claimId]!.outstandingAmount,
+      proof ? money("0") : confirmation.obligation.memberObligation);
   }
   return { ...prepared, rows, result, runContext, kernel, amounts };
 }
@@ -152,11 +158,46 @@ function actualChange(after: AuthoritativeState, before: AuthoritativeState): Au
   return { ...change, records: { ...change.records, medicareRouteMonths: unchanged, medicareRouteDueCoverage: unchanged } };
 }
 
-function refuseActualChange(prior: AuthoritativeState, change: AuthoritativeCheckpointDelta, message: RegExp): void {
+function expectUnavailableRouteInventory(action: () => unknown): void {
+  let thrown: unknown;
+  try {
+    action();
+  } catch (error) {
+    thrown = error;
+  }
+  if (!(thrown instanceof ValidationError)) {
+    throw new Error("Expected a route inventory ValidationError", { cause: thrown });
+  }
+  expect(thrown.issues).toStrictEqual([{
+    severity: "error",
+    code: "MEDICARE_ROUTE_ORIGINAL_NOT_ADMITTED",
+    entityType: "medicare_route",
+    message: "Complete route publisher inventory required",
+  }]);
+}
+
+function refuseActualChange(prior: AuthoritativeState, change: AuthoritativeCheckpointDelta, message?: RegExp): void {
   const priorBytes = canonicalSerialize(prior), deltaBytes = canonicalSerialize(change);
-  expect(() => restoreAuthoritativeCheckpointDelta(prior, change)).toThrow(message);
+  const restore = () => restoreAuthoritativeCheckpointDelta(prior, change);
+  if (message === undefined) expectUnavailableRouteInventory(restore);
+  else expect(restore).toThrow(message);
   expect(canonicalSerialize(prior)).toBe(priorBytes);
   expect(canonicalSerialize(change)).toBe(deltaBytes);
+}
+
+function rawInventoryHistory() {
+  const month = inventoryMonths[0]!;
+  const prepared = prepare(month.input);
+  const rows = nonmonetaryRows(month, prepared);
+  const raw = archiveDraft(empty(), prepared.descriptor, rows);
+  return { month, descriptor: prepared.descriptor, rows, raw, unchanged: delta(raw, raw) };
+}
+
+function disjointInventoryAppend() {
+  const month = inventoryMonths[1]!;
+  const prepared = prepare(month.input);
+  const raw = archiveDraft(empty(), prepared.descriptor, nonmonetaryRows(month, prepared));
+  return { month, raw, append: delta(createAuthoritativeState(raw), empty()) };
 }
 
 function combineStandaloneWriters(debit: AuthoritativeState, credit: AuthoritativeState): AuthoritativeState {
@@ -186,7 +227,7 @@ describe("independently sourced Medicare route archive", () => {
   ] as const)("qualifies %s BANK writer journals and archive evidence", (_, month, cash, closing, amounts, kind) => {
     const { descriptor, rows, result, amounts: actualAmounts, runContext } = runBank(month, cash);
     expect(actualAmounts).toEqual(amounts);
-    expect(result.state.accounts[bank()]!.cash).toEqual(money(closing));
+    expectExact(result.state.accounts[bank()]!.cash, money(closing));
     expect(Object.values(rows).filter(row => row.kind === kind)).toHaveLength(amounts.length);
     expect(Object.values(result.state.d2PostedTransactions ?? {})).toHaveLength(kind === "bank_paid" ? amounts.length : 0);
     const state = createAuthoritativeState(archiveDraft(result.state, descriptor, rows));
@@ -197,7 +238,7 @@ describe("independently sourced Medicare route archive", () => {
     const change = delta(snapshot, baseline);
     const restored = restoreAuthoritativeCheckpointDelta(baseline, change);
     expect(equal(materializeExecutionState(restored), state)).toBe(true);
-    expect(delta(restored, baseline)).toEqual(change);
+    expectExact(delta(restored, baseline), change);
 
     const before = canonicalSerialize(restored);
     const [key, original] = Object.entries(rows).find(([, row]) => row.kind === kind)!;
@@ -236,17 +277,17 @@ describe("independently sourced Medicare route archive", () => {
       medicareRouteDueCoverage: { present: false, set: {}, remove: [key] } } };
     expect(() => restoreAuthoritativeCheckpointDelta(restored, tampered)).toThrow();
     expect(canonicalSerialize(restored)).toBe(before);
-    expect(delta(restored, baseline)).toEqual(change);
+    expectExact(delta(restored, baseline), change);
   });
 
   it.each([["B/D", ssaBd, "1300", 2], ["no election", ssaNone, "1500", 0]] as const)(
     "qualifies an actual native SSA installment with %s", (_, month, net, count) => {
       const { descriptor, event, payment, result, rows } = runSsa(month);
       expect(payment.version).toBe("ssa-medicare-payment/v3");
-      expect(payment.payable.grossPayable).toEqual(money("1500"));
-      expect(payment.netBank).toEqual(money(net));
+      expectExact(payment.payable.grossPayable, money("1500"));
+      expectExact(payment.netBank, money(net));
       expect(payment.requests).toHaveLength(count);
-      expect(result.state.accounts[event.bankAccountId]!.cash).toEqual(money("1000").plus(money(net)));
+      expectExact(result.state.accounts[event.bankAccountId]!.cash, money("1000").plus(money(net)));
       const draft = archiveDraft(result.state, descriptor, rows);
       const archived = createAuthoritativeState(draft);
       observeMedicareRouteHistory(archived, observation);
@@ -263,18 +304,11 @@ describe("independently sourced Medicare route archive", () => {
     });
 
   it("source-admits a raw prior before applying empty and append deltas", () => {
-    const month = inventoryMonths[0]!;
-    const prepared = prepare(month.input);
-    const rows = nonmonetaryRows(month, prepared);
-    const raw = archiveDraft(empty(), prepared.descriptor, rows);
-    const unchanged = delta(raw, raw);
-    const second = inventoryMonths[1]!;
-    const next = prepare(second.input);
-    const nextRaw = archiveDraft(empty(), next.descriptor, nonmonetaryRows(second, next));
-    const append = delta(createAuthoritativeState(nextRaw), empty());
+    const { month, descriptor, rows, raw, unchanged } = rawInventoryHistory();
+    const { month: second, raw: nextRaw, append } = disjointInventoryAppend();
     const [id, row] = Object.entries(rows)[0]!;
     if (row.kind !== "inventory") throw new Error("Expected an inventory row");
-    const forged = archiveDraft(empty(), prepared.descriptor, { [id]: { ...row, inventoryDigest: `sha256:${"0".repeat(64)}` } });
+    const forged = archiveDraft(empty(), descriptor, { [id]: { ...row, inventoryDigest: `sha256:${"0".repeat(64)}` } });
     validateMedicareRouteHistoryStructure(forged);
     refuseActualChange(forged, unchanged, /differs from its original/);
     refuseActualChange(forged, append, /differs from its original/);
@@ -283,7 +317,6 @@ describe("independently sourced Medicare route archive", () => {
     const admitted = restoreAuthoritativeCheckpointDelta(raw, unchanged);
     expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
     expect(equal(admitted, raw)).toBe(true);
-    const fullReads = month.publishers.meter.route.reads;
 
     const ids = raw.identities.externalIdempotencyKeys;
     expect(ids).toHaveLength(2);
@@ -298,31 +331,74 @@ describe("independently sourced Medicare route archive", () => {
       refuseActualChange(missing, change, /Missing or duplicate Medicare archive commitment/);
       refuseActualChange(changed, change, /Missing or duplicate Medicare archive commitment/);
     }
-    expect(delta(admitted, raw)).toEqual(unchanged);
+    expectExact(delta(admitted, raw), unchanged);
 
     month.reset();
+    second.reset();
     const appendedFromRaw = restoreAuthoritativeCheckpointDelta(raw, append);
     expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(second.publishers.meter.route.reads).toBeGreaterThan(0);
     expect(equal(appendedFromRaw, {
       ...raw,
       medicareRouteMonths: { ...raw.medicareRouteMonths, ...nextRaw.medicareRouteMonths },
       medicareRouteDueCoverage: { ...raw.medicareRouteDueCoverage, ...nextRaw.medicareRouteDueCoverage },
       identities: { ...raw.identities, externalIdempotencyKeys: [...ids, ...nextRaw.identities.externalIdempotencyKeys].sort() },
     })).toBe(true);
+  });
+
+  it("refuses a cold empty delta when the prior route inventory is withdrawn at release", () => {
+    const { month, raw, unchanged } = rawInventoryHistory();
+    month.reset();
+    const admitted = restoreAuthoritativeCheckpointDelta(raw, unchanged);
+    expect(equal(admitted, raw)).toBe(true);
+    const fullReads = month.publishers.meter.route.reads;
+    expect(fullReads).toBeGreaterThan(2);
 
     month.reset();
-    month.publishers.controls.route = inv => month.publishers.meter.route.reads < fullReads ? inv : undefined;
-    refuseActualChange(raw, unchanged, /Medicare|source/i);
+    month.publishers.controls.route = (inv, read) => read < fullReads ? inv : undefined;
+    refuseActualChange(raw, unchanged);
+    expect(month.publishers.meter.route.reads).toBe(fullReads);
+  });
+
+  it("refuses a cold append at the first read of an unavailable prior route inventory", () => {
+    const { month, raw } = rawInventoryHistory();
+    const { month: second, append } = disjointInventoryAppend();
+    month.reset();
+    second.reset();
     month.publishers.controls.route = () => undefined;
-    refuseActualChange(raw, append, /Medicare|source/i);
+    refuseActualChange(raw, append);
+    expect(month.publishers.meter.route.reads).toBe(1);
+    expect(second.publishers.meter.route.reads).toBe(0);
+  });
 
+  it("extends private archive ancestry and independently reobserves it on release", () => {
+    const { month, descriptor, rows, raw, unchanged } = rawInventoryHistory();
+    const { month: second, append } = disjointInventoryAppend();
+    const admitted = restoreAuthoritativeCheckpointDelta(raw, unchanged);
+    const priorBytes = canonicalSerialize(admitted), appendBytes = canonicalSerialize(append);
     month.reset();
+    second.reset();
+    month.publishers.controls.route = () => undefined;
     const extended = restoreAuthoritativeCheckpointDelta(admitted, append);
-    expect(extended.medicareRouteMonths?.[prepared.descriptor.monthKey]).toBe(admitted.medicareRouteMonths?.[prepared.descriptor.monthKey]);
     expect(month.publishers.meter.route.reads).toBe(0);
-    expect(() => observeMedicareRouteHistory(extended, observation)).toThrow();
+    expect(second.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(extended.medicareRouteMonths?.[descriptor.monthKey]).toBe(admitted.medicareRouteMonths?.[descriptor.monthKey]);
+    for (const id of Object.keys(rows)) expect(extended.medicareRouteDueCoverage?.[id]).toBe(admitted.medicareRouteDueCoverage?.[id]);
+    expectExact(delta(extended, admitted), append);
+    expect(canonicalSerialize(admitted)).toBe(priorBytes);
+    expect(canonicalSerialize(append)).toBe(appendBytes);
+
+    const extendedBytes = canonicalSerialize(extended);
+    expectUnavailableRouteInventory(() => observeMedicareRouteHistory(extended, observation));
+    expect(month.publishers.meter.route.reads).toBe(1);
+    expect(canonicalSerialize(extended)).toBe(extendedBytes);
+
     delete month.publishers.controls.route;
+    month.reset();
+    second.reset();
     observeMedicareRouteHistory(extended, observation);
+    expect(month.publishers.meter.route.reads).toBeGreaterThan(0);
+    expect(second.publishers.meter.route.reads).toBeGreaterThan(0);
   });
 
   it("rejects changed sources and inexact inherited actual facts on a cold empty delta", () => {
@@ -368,7 +444,7 @@ describe("independently sourced Medicare route archive", () => {
     expect(extended.medicareRouteMonths?.[descriptor.monthKey]).toBe(prior.medicareRouteMonths?.[descriptor.monthKey]);
     for (const id of Object.keys(rows)) expect(extended.medicareRouteDueCoverage?.[id]).toBe(prior.medicareRouteDueCoverage?.[id]);
     expect(extended.obligations[descriptor.bank[0]!.physicalClaimId]).toBe(prior.obligations[descriptor.bank[0]!.physicalClaimId]);
-    expect(delta(extended, prior)).toEqual(append);
+    expectExact(delta(extended, prior), append);
     expect(canonicalSerialize(prior)).toBe(previous);
 
     observeMedicareRouteHistory(extended, observation);
@@ -449,7 +525,7 @@ describe("independently sourced Medicare route archive", () => {
     const { payment, result: ssa } = runSsa(ssaBd);
     expect(Object.keys(rows)).toEqual(expect.arrayContaining(payment.requests.map(request => request.claim.id)));
     const combined = combineStandaloneWriters(result.state, ssa.state);
-    expect(combined.ssaMedicarePayments?.[payment.id]).toEqual(payment);
+    expectExact(combined.ssaMedicarePayments?.[payment.id], payment);
     expect(Object.keys(combined.obligations)).toHaveLength(Object.keys(result.state.obligations).length + Object.keys(ssa.state.obligations).length);
     const admitted = snapshotAuthoritativeCheckpoint(createAuthoritativeState(archiveDraft(result.state, descriptor, rows)));
     expect(() => createAuthoritativeState(archiveDraft(combined, descriptor, rows))).toThrow(/BANK Part also has a canonical SSA claim/);
@@ -631,8 +707,8 @@ describe("independently sourced Medicare route archive", () => {
     const { kernel, context: runContext } = nativeIrmaaFixture(13, "1000");
     const summary = runHouseholdKernel({ kernel, runContext });
     const artifact = createPortableHouseholdReplayArtifact(summary, true);
-    expect(restorePortableHouseholdReplayArtifact(artifact).periods).toEqual(summary.periods);
-    expect(restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact))).periods).toEqual(summary.periods);
+    expectExact(restorePortableHouseholdReplayArtifact(artifact).periods, summary.periods);
+    expectExact(restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact))).periods, summary.periods);
     expect(() => createIndexedExecutionState(archived)).toThrow(/future execution mode/);
     expect(() => compileHouseholdKernel({ ...kernel.executable, reconciledOpeningState: archived }, runContext.simulationStart)).toThrow();
     expect(() => applyHouseholdExecutionOverlay(kernel, { reconciledOpeningState: archived })).toThrow();
