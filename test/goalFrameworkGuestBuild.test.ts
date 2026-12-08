@@ -263,7 +263,7 @@ describe("GF-06 synthetic guest recipe", () => {
     "supervisor-drain-cancel", "supervisor-drain-deadline",
   ])("exercises the guest recipe or production supervisor with synthetic inputs (%s)", (scenario) => {
     const script = fileURLToPath(new URL("./fixtures/goalFramework/guestBuild/orchestration.py", import.meta.url));
-    const result = spawnSync("python3", ["-B", script, fileURLToPath(recipe), scenario], {
+    const result = spawnSync("python3", ["-SB", script, fileURLToPath(recipe), scenario], {
       encoding: "utf8",
       timeout: 20_000,
       maxBuffer: 64 * 1024,

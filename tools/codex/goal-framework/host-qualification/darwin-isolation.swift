@@ -203,7 +203,13 @@ private struct Run {
     var share: String { root + "/share" }
     var kernel: URL { URL(fileURLWithPath: root + "/kernel") }
     var ramdisk: URL { URL(fileURLWithPath: root + "/initramfs") }
-    var commandLine: String { "console=ttynull quiet loglevel=0 rdinit=/init ipv6.disable=1 pfm_run=" + request.id }
+    var commandLine: String {
+        #if PFM_BOOT_DIAGNOSTIC
+        return "console=hvc0 loglevel=5 rdinit=/init ipv6.disable=1 pfm_run=" + request.id
+        #else
+        return "console=ttynull quiet loglevel=0 rdinit=/init ipv6.disable=1 pfm_run=" + request.id
+        #endif
+    }
 
     func stageArtifacts() throws {
         let binary = input + "/darwin-isolation"
@@ -323,6 +329,60 @@ private func inspect(_ config: VZVirtualMachineConfiguration, _ run: Run, _ outp
     return result
 }
 
+#if PFM_BOOT_DIAGNOSTIC
+// Private append-only JSON lines. A torn final line has no evidentiary value.
+private final class Lifecycle {
+    enum Event: String {
+        case startRequested, startSucceeded, startFailed, running, guestDidStop, stoppedWithError
+        case firstSerialByte, serialReadFailed, serialWriteFailed, serialOverflow, serialEOF
+        case bootDeadline, forceStopRequested, forceStopSucceeded, forceStopFailed
+        case terminalStopped, terminalUnknown
+    }
+
+    private let file: FileHandle
+    private var seen = Set<Event>()
+    private var bytesWritten = 0
+    private var failed = false
+
+    init(_ run: Run) throws {
+        let fd = open(run.root + "/boot-diagnostic.jsonl",
+                      O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        try require(fd >= 0)
+        file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try append([
+            "schema": "PFM_BOOT_DIAGNOSTIC_V1", "variant": "PFM_BOOT_DIAGNOSTIC",
+            "authority": "none", "id": run.request.id, "digest": run.requestDigest,
+            "terminal": "unknown",
+        ])
+        let directory = open(run.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        try require(directory >= 0)
+        defer { close(directory) }
+        try require(fsync(directory) == 0)
+    }
+
+    private func append(_ row: [String: Any]) throws {
+        var data = try JSONSerialization.data(withJSONObject: row, options: [.sortedKeys])
+        data.append(10)
+        try require(bytesWritten + data.count <= outputLimit)
+        try file.write(contentsOf: data)
+        try file.synchronize()
+        bytesWritten += data.count
+    }
+
+    func recordRequired(_ event: Event, _ clock: DispatchTime) throws {
+        try append(["event": event.rawValue,
+                    "elapsed_ms": (DispatchTime.now().uptimeNanoseconds - clock.uptimeNanoseconds) / 1_000_000])
+        seen.insert(event)
+    }
+
+    // The delegate, timer and framework completions share the VM's main queue.
+    // A sidecar failure leaves its durable prefix and cannot throw out of cleanup.
+    func record(_ event: Event, _ clock: DispatchTime) {
+        guard !failed && seen.count < 32 && !seen.contains(event) else { return }
+        do { try recordRequired(event, clock) } catch { failed = true }
+    }
+}
+#else
 private func frame(_ id: String) -> Data {
     Data(([
         "PFM_HOST_ISOLATION_GUEST_V1 " + id,
@@ -332,6 +392,7 @@ private func frame(_ id: String) -> Data {
         "udp 198.51.100.1:9 ENETUNREACH", "END " + id, "",
     ].joined(separator: "\n")).utf8)
 }
+#endif
 
 @available(macOS 13.0, *)
 private final class Probe: NSObject, VZVirtualMachineDelegate {
@@ -353,6 +414,9 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
     var forcedStopConfirmed = false
     var closedWriter = false
     var eof = false
+    #if PFM_BOOT_DIAGNOSTIC
+    private var lifecycle: Lifecycle?
+    #endif
 
     init(_ run: Run, _ vm: VZVirtualMachine, _ pipe: Pipe, _ file: FileHandle,
          _ inventory: [String: Any], _ before: String) {
@@ -365,6 +429,14 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
     }
 
     func start() throws -> Never {
+        #if PFM_BOOT_DIAGNOSTIC
+        let lifecycle: Lifecycle
+        do { lifecycle = try Lifecycle(run) } catch {
+            try run.report("refused", "preboot", "not-started", (started, started), 0)
+            _exit(2)
+        }
+        self.lifecycle = lifecycle
+        #endif
         try run.report("cleanup_uncertain", "terminal-unproven", "unknown", (started, started), 0,
                        configuration: inventory, before: before)
         try require(run.request.windowAllows(Date()) && DispatchTime.now() < clock + .milliseconds(run.request.boot_ms)
@@ -376,13 +448,38 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
         timer.schedule(deadline: .now(), repeating: .milliseconds(10), leeway: .milliseconds(1))
         timer.setEventHandler { self.tick() }
         timer.resume()
+        #if PFM_BOOT_DIAGNOSTIC
+        // Propagate write or sync failure before start and retain the provisional report.
+        try lifecycle.recordRequired(.startRequested, clock)
+        try require(run.request.windowAllows(Date())
+            && DispatchTime.now() < clock + .milliseconds(run.request.boot_ms))
+        #endif
         vm.start { result in
+            #if PFM_BOOT_DIAGNOSTIC
+            switch result {
+            case .success: self.lifecycle?.record(.startSucceeded, self.clock)
+            case .failure: self.lifecycle?.record(.startFailed, self.clock)
+            }
+            #else
             if case .success = result { self.startedVM = true }
+            #endif
         }
         dispatchMain()
     }
 
-    func guestDidStop(_ virtualMachine: VZVirtualMachine) { guestStopped = true }
+    func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+        guestStopped = true
+        #if PFM_BOOT_DIAGNOSTIC
+        lifecycle?.record(.guestDidStop, clock)
+        #endif
+    }
+
+    #if PFM_BOOT_DIAGNOSTIC
+    // This delegate observation alone cannot satisfy the normal stop predicate.
+    func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+        lifecycle?.record(.stoppedWithError, clock)
+    }
+    #endif
 
     private func drain() throws {
         // Read a bounded amount per tick, keeping stop checks independent of guest output rate.
@@ -390,21 +487,63 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
         let remaining = outputLimit - capture.count
         let count = read(pipe.fileHandleForReading.fileDescriptor, &buffer, min(buffer.count, remaining + 1))
         if count < 0 && (errno == EAGAIN || errno == EINTR) { return }
+        #if PFM_BOOT_DIAGNOSTIC
+        if count < 0 { lifecycle?.record(.serialReadFailed, clock) }
+        if count == 0 { lifecycle?.record(.serialEOF, clock) }
+        if count > 0 { lifecycle?.record(.firstSerialByte, clock) }
+        #endif
         try require(count >= 0)
         if count == 0 { eof = true; return }
-        let bytes = Data(buffer.prefix(min(count, remaining)))
+        let kept = min(count, remaining)
+        #if PFM_BOOT_DIAGNOSTIC
+        if count > remaining { lifecycle?.record(.serialOverflow, clock) }
+        if kept > 0 {
+            do {
+                // Account for each short write so the stopped report still binds
+                // the retained prefix if a later write fails.
+                var written = 0
+                while written < kept {
+                    let size = buffer.withUnsafeBytes { bytes in
+                        write(captureFile.fileDescriptor, bytes.baseAddress!.advanced(by: written), kept - written)
+                    }
+                    try require(size > 0)
+                    capture.append(contentsOf: buffer[written..<(written + size)])
+                    written += size
+                }
+                try captureFile.synchronize()
+            } catch {
+                lifecycle?.record(.serialWriteFailed, clock)
+                throw error
+            }
+        }
+        #else
+        let bytes = Data(buffer.prefix(kept))
         if !bytes.isEmpty {
             try captureFile.write(contentsOf: bytes)
             capture.append(bytes)
         }
+        #endif
         if count > remaining { failedCapture = true }
     }
 
     private func tick() {
         let bootDeadline = clock + .milliseconds(run.request.boot_ms)
         let hardDeadline = clock + .milliseconds(run.request.total)
-        guard DispatchTime.now() < hardDeadline else { _exit(3) }
-        if vm.state == .running { startedVM = true }
+        guard DispatchTime.now() < hardDeadline else {
+            #if PFM_BOOT_DIAGNOSTIC
+            lifecycle?.record(.terminalUnknown, clock)
+            #endif
+            _exit(3)
+        }
+        if vm.state == .running {
+            startedVM = true
+            #if PFM_BOOT_DIAGNOSTIC
+            lifecycle?.record(.running, clock)
+            #endif
+        }
+        #if PFM_BOOT_DIAGNOSTIC
+        if DispatchTime.now() >= bootDeadline { lifecycle?.record(.bootDeadline, clock) }
+        #endif
         if !failedCapture {
             do { try drain() } catch { failedCapture = true }
         }
@@ -415,14 +554,34 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
                     try pipe.fileHandleForWriting.close()
                     closedWriter = true
                 }
-                if !failedCapture && !eof { try drain() }
+                if !failedCapture && !eof {
+                    #if PFM_BOOT_DIAGNOSTIC
+                    do { try drain() } catch { failedCapture = true }
+                    #else
+                    try drain()
+                    #endif
+                }
                 if !eof && !failedCapture { return }
+                #if PFM_BOOT_DIAGNOSTIC
+                lifecycle?.record(.terminalStopped, clock)
+                do { try captureFile.synchronize() } catch {
+                    lifecycle?.record(.serialWriteFailed, clock)
+                    throw error
+                }
+                #else
                 try captureFile.synchronize()
+                #endif
                 let after = try? run.canary()
                 let observed = Date()
                 let now = DispatchTime.now()
                 try require(now < hardDeadline)
                 let elapsed = Int((now.uptimeNanoseconds - clock.uptimeNanoseconds) / 1_000_000)
+                #if PFM_BOOT_DIAGNOSTIC
+                try run.report("refused", "probe-failed", "stopped",
+                               (started, observed), elapsed, configuration: inventory,
+                               capture: capture, before: before, after: after)
+                _exit(2)
+                #else
                 let pass = startedVM && guestStopped && !forcedStop && !failedCapture && eof
                     && now < bootDeadline && observed >= started
                     && observed.timeIntervalSince(started) <= Double(run.request.boot_ms) / 1000
@@ -432,13 +591,22 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
                                (started, observed), elapsed, configuration: inventory, capture: capture,
                                before: before, after: after)
                 _exit(pass ? 0 : 2)
+                #endif
             } catch {
                 _exit(3)
             }
         }
         if (DispatchTime.now() >= bootDeadline || failedCapture) && !forcedStop && vm.canStop {
             forcedStop = true
-            vm.stop { error in self.forcedStopConfirmed = error == nil }
+            #if PFM_BOOT_DIAGNOSTIC
+            lifecycle?.record(.forceStopRequested, clock)
+            #endif
+            vm.stop { error in
+                self.forcedStopConfirmed = error == nil
+                #if PFM_BOOT_DIAGNOSTIC
+                self.lifecycle?.record(error == nil ? .forceStopSucceeded : .forceStopFailed, self.clock)
+                #endif
+            }
         }
     }
 }
