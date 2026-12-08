@@ -14,6 +14,7 @@ private let missing = NSNull()
 private let memoryBytes: UInt64 = 2 * 1024 * 1024 * 1024
 private let timestamp = ISO8601DateFormatter()
 
+// BEGIN HOST ISOLATION NATIVE PATH FIXTURE
 private enum Refusal: Error {
     case invalid
 }
@@ -24,6 +25,17 @@ private func require(_ condition: Bool) throws {
 
 private func sha(_ bytes: Data) -> String {
     SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+}
+// END HOST ISOLATION NATIVE PATH FIXTURE
+
+private enum AdmissionFailure: Int32, Error {
+    case argumentsOrIdentity = 10
+    case temporaryDirectory = 11
+    case inputDirectory = 12
+    case requestBytes = 13
+    case requestBinding = 14
+    case exclusiveOutput = 15
+    case prebootReport = 16
 }
 
 private func hex(_ value: String, _ count: Int) -> Bool {
@@ -47,11 +59,25 @@ private struct Request: Codable {
     }
 }
 
+// BEGIN HOST ISOLATION NATIVE PATH FIXTURE
+private func isExactCanonicalPath(_ path: String, expected: String) -> Bool {
+    // Reject alternate spellings before resolving, then reject symlink
+    // substitution even when the caller supplied the expected spelling.
+    let limit = Int(PATH_MAX)
+    guard path.utf8.first == 47, path.utf8.count < limit, !path.utf8.contains(0),
+          path.utf8.elementsEqual(expected.utf8),
+          let resolved = realpath(path, nil) else { return false }
+    defer { free(resolved) }
+    guard strnlen(resolved, limit) < limit,
+          let canonical = String(validatingUTF8: resolved) else { return false }
+    return canonical.utf8.elementsEqual(expected.utf8)
+}
+
 private func privateDirectory(_ path: String) throws {
     var info = stat()
     try require(lstat(path, &info) == 0 && info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
         && info.st_uid == geteuid() && info.st_mode & 0o7777 == 0o700
-        && URL(fileURLWithPath: path).resolvingSymlinksInPath().path == path)
+        && isExactCanonicalPath(path, expected: path))
 }
 
 private func readPrivate(_ path: String, _ limit: Int) throws -> (Data, stat) {
@@ -92,12 +118,14 @@ private func pinned(_ path: String, _ limit: Int, _ pin: String) throws -> Data 
     try require(sha(bytes) == pin)
     return bytes
 }
+// END HOST ISOLATION NATIVE PATH FIXTURE
 
 private func selfPath() throws -> String {
     var capacity: UInt32 = UInt32(PATH_MAX)
     var bytes = [CChar](repeating: 0, count: Int(capacity))
-    try require(_NSGetExecutablePath(&bytes, &capacity) == 0)
-    return String(cString: bytes)
+    guard _NSGetExecutablePath(&bytes, &capacity) == 0, bytes.contains(0),
+          let path = String(validatingUTF8: bytes) else { throw Refusal.invalid }
+    return path
 }
 
 private func hostIdentity() -> String? {
@@ -179,7 +207,7 @@ private struct Run {
 
     func stageArtifacts() throws {
         let binary = input + "/darwin-isolation"
-        try require(URL(fileURLWithPath: selfPath()).resolvingSymlinksInPath().path == binary)
+        try require(isExactCanonicalPath(selfPath(), expected: binary))
         _ = try pinned(binary, bootArtifactLimit, request.helper)
         _ = try pinned(input + "/darwin-isolation.entitlements", requestLimit, request.control)
         let probe = try pinned(input + "/guest-probe.sh", outputLimit, request.probe)
@@ -418,33 +446,46 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
 private func main() throws {
     timestamp.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     let args = CommandLine.arguments
-    try require(getuid() == geteuid() && geteuid() != 0 && args.count == 4
-        && ["check", "run"].contains(args[1]) && hex(args[2], 32) && hex(args[3], 64))
+    guard getuid() == geteuid(), geteuid() != 0, args.count == 4,
+          ["check", "run"].contains(args[1]), hex(args[2], 32), hex(args[3], 64)
+    else { throw AdmissionFailure.argumentsOrIdentity }
     var tmp = stat()
-    try require(lstat("/private/tmp", &tmp) == 0 && tmp.st_uid == 0
-        && tmp.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) && tmp.st_mode & mode_t(S_ISVTX) != 0
-        && URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().path == "/private/tmp")
+    guard lstat("/private/tmp", &tmp) == 0, tmp.st_uid == 0,
+          tmp.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR), tmp.st_mode & mode_t(S_ISVTX) != 0,
+          isExactCanonicalPath("/private/tmp", expected: "/private/tmp")
+    else { throw AdmissionFailure.temporaryDirectory }
     umask(0o077)
     let input = "/private/tmp/pfm-host-input-" + args[2]
-    try privateDirectory(input)
-    let bytes = try pinned(input + "/request.json", requestLimit, args[3])
-    let request = try JSONDecoder().decode(Request.self, from: bytes)
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    try require(encoder.encode(request) == bytes && request.schema == "PFM_HOST_ISOLATION_REQUEST_V1"
+    do { try privateDirectory(input) } catch { throw AdmissionFailure.inputDirectory }
+    let request: Request
+    do {
+        let bytes = try pinned(input + "/request.json", requestLimit, args[3])
+        request = try JSONDecoder().decode(Request.self, from: bytes)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        try require(encoder.encode(request) == bytes)
+    } catch {
+        throw AdmissionFailure.requestBytes
+    }
+    guard request.schema == "PFM_HOST_ISOLATION_REQUEST_V1"
         && request.id == args[2] && request.purpose == args[1]
         && ["arm64", "x86_64"].contains(request.arch)
         && (1...60_000).contains(request.boot_ms) && (1...30_000).contains(request.cleanup_ms)
         && [request.host, request.kernel, request.initramfs, request.probe, request.helper, request.control]
-            .allSatisfy { hex($0, 64) }
-        && request.windowAllows(Date()) && request.host == hostIdentity())
+            .allSatisfy({ hex($0, 64) })
+        && request.windowAllows(Date()) && request.host == hostIdentity()
+    else { throw AdmissionFailure.requestBinding }
     let root = "/private/tmp/pfm-host-run-" + request.id
-    try require(mkdir(root, 0o700) == 0)
+    guard mkdir(root, 0o700) == 0 else { throw AdmissionFailure.exclusiveOutput }
     let run = Run(request: request, requestDigest: args[3], input: input, root: root)
 
     func preboot(_ status: String, _ reason: String, _ inventory: [String: Any]? = nil) throws {
         let now = Date()
-        try run.report(status, reason, "not-started", (now, now), 0, configuration: inventory)
+        do {
+            try run.report(status, reason, "not-started", (now, now), 0, configuration: inventory)
+        } catch {
+            throw AdmissionFailure.prebootReport
+        }
     }
 
     // Refuse OS versions outside the reviewed device inventory, including USB-capable APIs.
@@ -487,7 +528,7 @@ private func main() throws {
         return
     }
     let fd = open(root + "/serial.capture", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-    try require(fd >= 0)
+    guard fd >= 0 else { throw AdmissionFailure.exclusiveOutput }
     let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     // Recheck the private staged files and actual configuration immediately before
     // the framework copies the configuration. Guest receives only the share and pipe.
@@ -510,6 +551,8 @@ private func main() throws {
 
 do {
     try main()
+} catch let failure as AdmissionFailure {
+    exit(failure.rawValue)
 } catch {
     // Preserve any capture and provisional uncertainty report. Never retry.
     exit(2)

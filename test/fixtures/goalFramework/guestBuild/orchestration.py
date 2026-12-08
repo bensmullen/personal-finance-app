@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tarfile
@@ -24,6 +25,19 @@ SHA_CRYPT_RECORD = b"CONFIG_USE_BB_CRYPT_SHA=y\n"
 PATCHES = {"0002-second.patch": b"second in filename, first applied\n",
            "0001-first.patch": b"first in filename, second applied\n"}
 IDENTITY = ["a" * 40, "b" * 40, "123456", "1", "ubuntu24", "20261203.1"]
+LOADER = "ld-linux-x86-64.so.2"
+# Reviewed CPython 3.12.16 probe import and startup closure. Keep independent
+# of the production allowlist so an omission cannot shrink both sides.
+PYTHON_FILES = frozenset("""
+    _collections_abc.py _sitebuiltins.py _weakrefset.py abc.py codecs.py
+    collections/__init__.py collections/abc.py copyreg.py encodings/__init__.py
+    encodings/aliases.py encodings/ascii.py encodings/latin_1.py encodings/utf_8.py
+    enum.py functools.py genericpath.py io.py keyword.py operator.py os.py posixpath.py
+    re/__init__.py re/_casefix.py re/_compiler.py re/_constants.py re/_parser.py
+    reprlib.py selectors.py socket.py stat.py struct.py tty.py types.py warnings.py weakref.py
+""".split())
+PYTHON_EXTENSIONS = frozenset({"_socket", "_struct", "array", "fcntl", "math", "select", "termios"})
+PUBLISH_CASES = {"publish-good", "publish-missing-license"}
 TARGET_STAGE = "verify BusyBox Kconfig target"
 REFUSALS = {
     **dict.fromkeys(("wrong-dir", "dependencies", "download-dependencies", "extract-dependencies",
@@ -82,7 +96,8 @@ DRAIN_RESULTS = {
     "supervisor-drain-deadline": "live",
 }
 DRAIN_STOP_CASES = {"supervisor-drain-cancel", "supervisor-drain-deadline"}
-FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "host-elfutils", "audit.py host-elf",
+FORBIDDEN = {"source", "guest-dependencies", "busybox-configure", "audit.py toolchain-runtime",
+             "host-elfutils", "audit.py host-elf",
              "linux-configure", "audit.py kernel-config", "all", "audit.py final"}
 PLAN_REFUSALS = {
     "host-flag": "BR2_LINUX_KERNEL_NEEDS_HOST_LIBELF=y",
@@ -216,6 +231,130 @@ def stage_host_elf(work, case="good"):
         shutil.copyfile(path, outside)
         path.unlink()
         path.symlink_to(outside)
+
+
+def elf_fixture(*, interpreter=None, libraries=(), symbol=None, soname=None, properties=b"", tags=(), elf_type=3,
+                interpreter_count=1, payload=b""):
+    """Create small ELF metadata for readelf. It contains no executable code."""
+    interpreter = interpreter.encode("ascii") + b"\0" if interpreter else b""
+    header_size, ph_size, sh_size = 64, 56, 64
+    ph_count = 2 + (interpreter_count if interpreter else 0) + bool(properties)
+    image = bytearray(header_size + ph_size * ph_count)
+    strings = b"\0"
+    names = {}
+    for name in (*libraries, *(name for name in (symbol, soname) if name), *(value for _, value in tags)):
+        names[name] = len(strings)
+        strings += name.encode("ascii") + b"\0"
+
+    def append(data, align=8):
+        image.extend(b"\0" * (-len(image) % align))
+        offset = len(image)
+        image.extend(data)
+        return offset, len(data)
+
+    def section(name, kind, location, *, link=0, info=0, align=1, entsize=0):
+        return struct.pack("<IIQQQQIIQQ", name, kind, 2, location[0], *location, link, info, align, entsize)
+
+    def program(kind, flags, location, align):
+        offset, size = location
+        return struct.pack("<IIQQQQQQ", kind, flags, offset, offset, offset, size, size, align)
+
+    interp_location = append(interpreter)
+    str_location = append(strings)
+    dynamic = b"".join(struct.pack("<QQ", 1, names[name]) for name in libraries)
+    if soname:
+        dynamic += struct.pack("<QQ", 14, names[soname])
+    dynamic += b"".join(struct.pack("<QQ", tag, names[value]) for tag, value in tags)
+    dynamic += struct.pack("<QQQQQQ", 5, str_location[0], 10, len(strings), 0, 0)
+    dyn_location = append(dynamic)
+    symbols = b"\0" * 24
+    if symbol:
+        symbols += struct.pack("<IBBHQQ", names[symbol], 0x12, 0, 1, 0, 0)
+    sym_location = append(symbols)
+    section_names = b"\0.dynstr\0.dynamic\0.dynsym\0.shstrtab\0.note.gnu.property\0"
+    note_location = append(struct.pack("<III", 4, len(properties), 5) + b"GNU\0" + properties) if properties else None
+    name_location = append(section_names)
+    image.extend(payload)
+    sections = [b"\0" * sh_size,
+                section(1, 3, str_location),
+                section(9, 6, dyn_location, link=1, align=8, entsize=16),
+                section(18, 11, sym_location, link=1, info=1, align=8, entsize=24),
+                section(26, 3, name_location)]
+    if note_location:
+        sections.append(section(36, 7, note_location, align=8))
+    sh_offset, _ = append(b"".join(sections))
+    ident = b"\x7fELF\x02\x01\x01" + b"\0" * 9
+    image[:header_size] = struct.pack("<16sHHIQQQIHHHHHH", ident, elf_type, 62, 1, 0, header_size,
+                                     sh_offset, 0, header_size, ph_size, ph_count, sh_size, len(sections), 4)
+    programs = [program(1, 4, (0, len(image)), 4096), program(2, 4, dyn_location, 8)]
+    if interpreter:
+        programs[1:1] = [program(3, 4, interp_location, 1)] * interpreter_count
+    if note_location:
+        programs.append(program(0x6474e553, 4, note_location, 8))
+    image[header_size:header_size + ph_size * ph_count] = b"".join(programs)
+    return bytes(image)
+
+
+def isa_property(kind, bits):
+    return struct.pack("<III4x", kind, 4, bits)
+
+
+def materialize_toolchain(out, *, required=1, pending=False):
+    baseline = isa_property(0xc0008002, required) + isa_property(0xc0010002, 15)
+    libraries = out / "target/lib64"
+    libraries.mkdir(parents=True, exist_ok=True)
+    (libraries / "loader-real.so").write_bytes(elf_fixture(
+        soname=LOADER, properties=baseline, tags=((29, "build-path"),) if pending else ()))
+    (libraries / "libc-real.so").write_bytes(elf_fixture(
+        soname="libc.so.6", interpreter=f"/lib64/{LOADER}", libraries=(LOADER,),
+        payload=b"GNU C Library stable release version 2.39."))
+    for alias, source in ((LOADER, "loader-real.so"), ("libc.so.6", "libc-real.so")):
+        path = libraries / alias
+        if not path.is_symlink():
+            path.symlink_to(source)
+
+
+def materialize_guest(out):
+    materialize_toolchain(out)
+    python_root = "usr/lib/python3.12"
+    files = {
+        "bin/busybox": elf_fixture(interpreter=f"/lib/{LOADER}", libraries=("libc.so.6",),
+                                   payload=b"BusyBox v1.37.0\0ash\0mount\0poweroff\0sh\0"),
+        "usr/bin/python3": elf_fixture(interpreter=f"/lib64/{LOADER}", libraries=("libpython3.12.so.1.0",)),
+        "usr/lib/libpython3.12.so.1.0": elf_fixture(
+            soname="libpython3.12.so.1.0", libraries=("libc.so.6",),
+            payload=b"PYTHONSAFEPATH\0PyInit_errno\0PyInit_posix\0" + b"3.12.16"),
+    }
+    files.update({f"{python_root}/{name}": b"# module fixture\n" for name in PYTHON_FILES})
+    files.update({
+        f"{python_root}/lib-dynload/{name}.cpython-312-x86_64-linux-gnu.so": elf_fixture(symbol=f"PyInit_{name}")
+        for name in PYTHON_EXTENSIONS
+    })
+    for name, data in files.items():
+        path = out / "target" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    table = out / "build/busybox-1.37.0/include/applet_tables.h"
+    table.parent.mkdir(parents=True, exist_ok=True)
+    table.write_text(r'const char applet_names[] ALIGN1 = "ash\0" "mount\0" "poweroff\0" "sh\0";', encoding="ascii")
+
+
+def materialize_publish_inputs(out, root, case):
+    materialize_guest(out)
+    kernel = bytearray(0x238)
+    kernel[0x202:0x206] = b"HdrS"
+    kernel[0x236] = 1
+    (out / "images").mkdir()
+    (out / "images/bzImage").write_bytes(kernel)
+    for path in (root / "COPYING", out / "build/linux-6.12.117/COPYING",
+                 out / "build/busybox-1.37.0/LICENSE", out / "build/python3-3.12.16/LICENSE"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if case != "publish-missing-license" or path.parent.name != "python3-3.12.16":
+            path.write_bytes(b"synthetic source license evidence\n")
+    compiler = out / "host/bin/x86_64-buildroot-linux-gnu-gcc"
+    compiler.write_text('#!/bin/sh\ncase "$1" in\n-dumpfullversion) echo 13.3.0 ;;\n'
+                        '-dumpmachine) echo x86_64-buildroot-linux-gnu ;;\n*) exit 1 ;;\nesac\n')
+    compiler.chmod(0o700)
 
 
 def sha(data):
@@ -527,6 +666,9 @@ def make_stage(operation):
             original = work / "witness/resolved-NUM_APPLETS.h"
             original.rename(work / "outside-count")
             original.symlink_to(work / "outside-count")
+    elif operation == "busybox-configure":
+        materialize_toolchain(out, required=3 if mode() == "toolchain-isa-refused" else 1,
+                              pending=mode() in PUBLISH_CASES)
     elif operation == "host-elfutils":
         assert (tree / ".stamp_kconfig_fixup_done").is_file()
         assert (tree / "calls").read_text().count("applet_tables\n") == 2
@@ -547,6 +689,8 @@ def make_stage(operation):
         if mode() == "host-inventory":
             (work / "admitted/elfutils-0.193.tar.bz2").unlink()
             (work / "dl/elfutils/elfutils-0.193.tar.bz2").unlink()
+        if mode() in PUBLISH_CASES:
+            materialize_publish_inputs(out, root, mode())
 
 
 def python_fixture(args):
@@ -576,7 +720,7 @@ def python_fixture(args):
                 (Path(args[2]) / "package/pkg-kconfig.mk").write_text("# substituted")
         return
     if script.name == "audit.py":
-        if action in {"host-elf", "kernel-config"}:
+        if action in {"toolchain-runtime", "host-elf", "kernel-config"}:
             trace(f"audit.py {action}")
             os.execv("/usr/bin/python3", ["python3", *args])
         if action == "configure":
@@ -590,6 +734,13 @@ def python_fixture(args):
             assert (Path(out) / "build/busybox-1.37.0/.stamp_built").is_file()
             if mode() == "final-audit":
                 sys.exit("fixture final candidate audit refused")
+            if mode() in PUBLISH_CASES:
+                from audit import publish
+                try:
+                    publish(Path(work), Path(out), Path(probe), *identity)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    sys.exit(f"candidate audit refused: {error}")
+                return
             from audit import check_busybox_resolution, check_configs, configurations, read_busybox_config
             from audit import source_inventory
             configs = configurations(Path(out))
@@ -668,6 +819,8 @@ def prepare(root, recipe, case):
             {"source": basename, "uris": ["https+" + url.rsplit("/", 1)[0]]},
         ]}
     packages["host-python3"] = {**packages["python3"], "type": "host"}
+    for name in ("busybox", "linux", "python3"):
+        packages[name]["licenses"] = "Synthetic fixture license"
     packages["linux"]["dependencies"] = ["host-kmod", "host-elfutils", "host-pkgconf"]
     finalize_package_dependencies(packages)
     alter_host_plan(packages, files, case)
@@ -731,6 +884,10 @@ class OrchestrationTests(unittest.TestCase):
             self.check_full_mode(SCENARIO)
             case = "mixed-transition" if SCENARIO == "full-good" else "malformed-symbol"
             self.check_config_refusal(case, config_only=False)
+        elif SCENARIO in PUBLISH_CASES:
+            self.check_production_publication(SCENARIO)
+        elif SCENARIO == "toolchain-isa-refused":
+            self.check_toolchain_refusal()
         elif SCENARIO == "host-provider-config-only":
             self.check_host_refusal("host-provider", config_only=True)
         elif SCENARIO in PLAN_REFUSALS or SCENARIO in PREFLIGHT_REFUSALS or SCENARIO in {
@@ -937,7 +1094,8 @@ class OrchestrationTests(unittest.TestCase):
         self.assertEqual(calls, [
             "source.py release", "source.py metadata", "source.py install", "defconfig",
             "audit.py configure", "dependencies", "show-info", "source.py plan", "source", "busybox-patch",
-            "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "host-elfutils",
+            "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "audit.py toolchain-runtime",
+            "host-elfutils",
             "audit.py host-elf", "linux-configure", "audit.py kernel-config", "all", "show-info", "audit.py final",
         ])
         self.assertIsNone(stage)
@@ -957,6 +1115,51 @@ class OrchestrationTests(unittest.TestCase):
             self.assertNotIn(run.returncode, (0, 124, 137))
             self.assertIn("fixture final candidate audit refused", run.stdout)
             self.assertFalse(files)
+
+    def check_toolchain_refusal(self):
+        run, files, calls, stage = self.run_recipe("toolchain-isa-refused", config_only=False)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertFalse(files or stage)
+        self.assertEqual(calls[-2:], ["busybox-configure", "audit.py toolchain-runtime"])
+        self.assertFalse({"host-elfutils", "linux-configure", "all", "audit.py final"} & set(calls))
+        self.assertIn(f"unsupported GNU ISA NEEDED mask for '{LOADER}'", run.stdout)
+        self.assertIn("sha256", run.stdout)
+
+    def check_production_publication(self, case):
+        run, files, calls, stage = self.run_recipe(case, config_only=False)
+        self.assertIsNone(stage)
+        self.assertEqual(calls[-3:], ["all", "show-info", "audit.py final"])
+        self.assertLess(calls.index("audit.py toolchain-runtime"), calls.index("host-elfutils"))
+        self.assertIn('"finalPathCheckPending": true', run.stdout)
+        if case == "publish-missing-license":
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn("core source license text missing or oversized: python3/LICENSE", run.stdout)
+            self.assertFalse(files)
+            return
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(set(files), {"kernel", "initramfs", "manifest.json"})
+        manifest = json.loads(files["manifest.json"])
+        self.assertEqual(manifest["status"], "candidate-only-offline-audited")
+        self.assertEqual([manifest["commit"], manifest["tree"], manifest["runId"], manifest["attempt"],
+                          manifest["runner"]["image"], manifest["runner"]["imageVersion"]],
+                         [*IDENTITY[:3], int(IDENTITY[3]), *IDENTITY[4:]])
+        self.assertEqual(manifest["toolchain"]["gcc"], "13.3.0")
+        self.assertEqual(manifest["toolchain"]["target"], "x86_64-buildroot-linux-gnu")
+        for name in ("kernel", "initramfs"):
+            self.assertEqual(manifest["artifacts"][name], {"bytes": len(files[name]), "sha256": sha(files[name])})
+        self.assertEqual(set(manifest["coreLicenseTexts"]),
+                         {"buildroot/COPYING", "linux/COPYING", "busybox/LICENSE", "python3/LICENSE"})
+        self.assertEqual(len(manifest["admittedSources"]), 14)
+        inventory = {item["path"]: item for item in manifest["initramfsInventory"]}
+        root = "usr/lib/python3.12/"
+        self.assertEqual({path.removeprefix(root) for path in inventory if path.endswith(".py")}, PYTHON_FILES)
+        self.assertEqual({path for path, item in inventory.items() if item.get("elf")}, {
+            "bin/busybox", "usr/bin/python3", f"lib64/{LOADER}", "lib64/libc.so.6", "lib64/libpython3.12.so.1.0",
+            *(f"{root}lib-dynload/{name}.cpython-312-x86_64-linux-gnu.so" for name in PYTHON_EXTENSIONS),
+        })
+        probe = (RECIPE.parent / "guest-probe.sh").read_bytes()
+        self.assertEqual(inventory["init"]["sha256"], sha(probe))
+        self.assertEqual(inventory["lib"]["target"], "lib64")
 
     def check_host_refusal(self, case, *, config_only=False):
         run, files, calls, stage = self.run_recipe(case, config_only=config_only)
@@ -989,7 +1192,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertIn(diagnostic, run.stdout if config_only else run.stderr)
             self.assertEqual(stage, expected_stage if config_only else None)
             self.assertFalse(files)
-            self.assertFalse({"host-elfutils", "linux-configure", "all", "audit.py final",
+            self.assertFalse({"audit.py toolchain-runtime", "host-elfutils", "linux-configure", "all", "audit.py final",
                               "config-evidence.py publish"}.intersection(calls))
             self.assertEqual("fixup" in calls, case == "mixed-transition")
 

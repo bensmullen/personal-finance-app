@@ -22,6 +22,107 @@ const configuration = {
   serial: "output-only", share: "pfm-canary:single-directory:read-only",
 };
 
+describe("Darwin admission source contract (no native execution)", () => {
+  const source = readFileSync(new URL(
+    "../tools/codex/goal-framework/host-qualification/darwin-isolation.swift", import.meta.url,
+  ), "utf8");
+  const main = source.slice(source.indexOf("private func main()"));
+
+  it("binds each admission seam to the extracted POSIX predicate", () => {
+    const sections = [...source.matchAll(
+      /^\/\/ BEGIN HOST ISOLATION NATIVE PATH FIXTURE\n([\s\S]*?)^\/\/ END HOST ISOLATION NATIVE PATH FIXTURE$/gm,
+    )].map((match) => match[1]);
+    expect(sections).toHaveLength(2);
+    const extracted = sections.join("");
+    expect(extracted.split("\n").length).toBeLessThanOrEqual(110);
+    expect(extracted).not.toMatch(/\b(import|Virtualization|_NSGetExecutablePath)\b/);
+    expect(extracted).toContain("let resolved = realpath(path, nil)");
+    expect(extracted).toContain("defer { free(resolved) }");
+    expect(extracted).toContain("path.utf8.elementsEqual(expected.utf8)");
+    expect(extracted).toContain("String(validatingUTF8: resolved)");
+    expect(extracted).toContain("return canonical.utf8.elementsEqual(expected.utf8)");
+    expect(source).not.toMatch(/resolvingSymlinksInPath|standardizedFileURL/);
+    expect(source).toContain('isExactCanonicalPath("/private/tmp", expected: "/private/tmp")');
+    expect(extracted).toContain("isExactCanonicalPath(path, expected: path)");
+    expect(source).toContain("try privateDirectory(share)");
+    expect(source).toContain("_NSGetExecutablePath(&bytes, &capacity) == 0");
+    expect(source).toContain("String(validatingUTF8: bytes)");
+    expect(source).toContain('let binary = input + "/darwin-isolation"');
+    expect(source).toContain("try require(isExactCanonicalPath(selfPath(), expected: binary))\n"
+      + "        _ = try pinned(binary, bootArtifactLimit, request.helper)");
+    expect(extracted).toContain("entry.st_uid == geteuid()");
+    expect(extracted).toContain("entry.st_nlink == 1");
+    expect(extracted).toContain("O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK");
+    expect(extracted).toContain("identity(entry) == identity(info)");
+    expect(extracted).toContain("identity(info) == identity(after)");
+  });
+
+  it("reports ordered redacted admission failures without changing normal report outcomes", () => {
+    const failures = [
+      ["argumentsOrIdentity", 10], ["temporaryDirectory", 11], ["inputDirectory", 12],
+      ["requestBytes", 13], ["requestBinding", 14], ["exclusiveOutput", 15], ["prebootReport", 16],
+    ] as const;
+    let previous = -1;
+    for (const [name, code] of failures) {
+      expect(source).toContain(`case ${name} = ${code}\n`);
+      const position = main.indexOf(`throw AdmissionFailure.${name}`);
+      expect(position).toBeGreaterThan(previous);
+      previous = position;
+    }
+    expect(main).toContain('let input = "/private/tmp/pfm-host-input-" + args[2]');
+    expect(main).toContain('let root = "/private/tmp/pfm-host-run-" + request.id');
+    expect(main).toContain('try pinned(input + "/request.json", requestLimit, args[3])');
+    expect(main).toContain([
+      "        try require(encoder.encode(request) == bytes)",
+      "    } catch {",
+      "        throw AdmissionFailure.requestBytes",
+      "    }",
+      '    guard request.schema == "PFM_HOST_ISOLATION_REQUEST_V1"',
+      "        && request.id == args[2] && request.purpose == args[1]",
+      '        && ["arm64", "x86_64"].contains(request.arch)',
+      "        && (1...60_000).contains(request.boot_ms) && (1...30_000).contains(request.cleanup_ms)",
+      "        && [request.host, request.kernel, request.initramfs, request.probe, request.helper, request.control]",
+      "            .allSatisfy({ hex($0, 64) })",
+      "        && request.windowAllows(Date()) && request.host == hostIdentity()",
+      "    else { throw AdmissionFailure.requestBinding }",
+      '    let root = "/private/tmp/pfm-host-run-" + request.id',
+      "    guard mkdir(root, 0o700) == 0 else { throw AdmissionFailure.exclusiveOutput }",
+    ].join("\n"));
+    expect(main).toContain('try run.report(status, reason, "not-started"');
+    expect(main).toContain("catch let failure as AdmissionFailure {\n    exit(failure.rawValue)");
+    expect(main).not.toMatch(/\b(print|debugPrint|fputs|perror)\(/);
+    for (const [status, reason] of [
+      ["unsupported", "platform"], ["unsupported", "entitlement"],
+      ["refused", "preboot"], ["unsupported", "framework-configuration"],
+    ]) {
+      expect(main).toContain(`try preboot("${status}", "${reason}")\n        exit(2)`);
+    }
+    expect(source).toContain('try createFile(root + "/report.next", data)\n'
+      + '        try require(rename(root + "/report.next", root + "/report.json") == 0)');
+    expect(source).not.toMatch(/\b(unlink|removeItem)\b/);
+  });
+
+  it("checks the actual framework configuration and returns before capture or VM creation", () => {
+    expect(source).toContain("boot.kernelURL == run.kernel && boot.initialRamdiskURL == run.ramdisk");
+    expect(source).toContain("single.directory.url.path == run.share && single.directory.isReadOnly");
+    expect(source).toContain("attachment.fileHandleForReading == nil && attachment.fileHandleForWriting === output");
+    const check = 'if request.purpose == "check" {\n'
+      + '        try preboot("refused", "configuration-only", inventory)\n        return\n    }';
+    expect(main).toContain(check);
+    const stages = [
+      "inventory = try inspect(", "try config.validate()", check, 'open(root + "/serial.capture"',
+      "_ = try pinned(run.kernel.path", "_ = try pinned(run.ramdisk.path", "run.canary() == before",
+      "_ = try inspect(", "try config.validate()", "let vm = VZVirtualMachine(configuration:", ".start()",
+    ];
+    let previous = -1;
+    for (const stage of stages) {
+      const position = main.indexOf(stage, previous + 1);
+      expect(position).toBeGreaterThan(previous);
+      previous = position;
+    }
+  });
+});
+
 function fixture(overrides: { request?: object; report?: object; capture?: Buffer } = {}) {
   const request = {
     schema: "PFM_HOST_ISOLATION_REQUEST_V1", id, host, arch: "arm64", purpose: "run",

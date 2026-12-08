@@ -169,6 +169,8 @@ if [[ $mode == config-only ]]; then
   python3 "$recipe/config-evidence.py" publish "$work" "$evidence" "$destination" "$@"
   exit 0
 fi
+bounded "check private toolchain runtime before target finalize" python3 "$recipe/audit.py" toolchain-runtime "$out"
+cat -- "$work/phase.log"
 bounded "build private host elfutils" "${build[@]}" host-elfutils </dev/null
 bounded "check private host ELF readiness" python3 "$recipe/audit.py" host-elf "$work"
 cat -- "$work/phase.log"

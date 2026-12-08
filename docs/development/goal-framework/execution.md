@@ -516,7 +516,12 @@ credentials, user data, the repository, active automation and network-connected
 inherited descriptors out of the invocation. Use a local terminal, a clean
 environment, and standard streams directed to the local null device.
 
-1. From the reviewed checkout, use the installed native SDK and Swift compiler
+1. For any PR that changes the Swift helper, require the independent
+   [exact-head full native compile-only check](#full-native-helper-compile-only-merge-gate)
+   before the PM merge verdict. After merge and independent acceptance of
+   exact-main CI and tree identity, obtain separate operator authorization to
+   compile/sign from accepted main or explicitly review reuse as described below.
+   From the accepted main source, use the installed native SDK and Swift compiler
    to build only `tools/codex/goal-framework/host-qualification/darwin-isolation.swift`
    into a private absolute output path named `darwin-isolation`.
    Use `xcrun --sdk macosx swiftc -swift-version 5 -target <arch>-apple-macos12.0 -o <private-output> <swift-source>`
@@ -583,6 +588,185 @@ any CI host. The reviewer separately verifies native compile, configuration
 and the bounded synthetic probe on approved inputs. Full GF-06/P3 stays open
 on #368. Separately approved local then cloud native qualification precedes
 #369. Native or paid execution each requires its own authorization.
+
+### Intel Mac admission repair and native path regression for #368
+
+On the reviewed Intel Mac (macOS 13.7.8 build 22H730, SDK 13.3, Swift
+5.8.1), the configuration-only invocation exited 2 before creating an
+output root or report. Foundation returned `/tmp` for
+`URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath().path`.
+POSIX `realpath("/private/tmp", nil)` returned exactly `/private/tmp`.
+The private input directory, signed helper and request path showed the same
+prefix discrepancy. The operator checked the canonical request bytes and
+digest, request fields, historical 300-second window and IOKit host digest.
+The initial Foundation equality was the first failing predicate. That
+invocation consumed its request and nonce, even with no output root. Retain
+its signed helper and request privately for review and leave the retained
+invocation untouched. [Operator evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7493765426)
+
+The accepted x86-64 guest candidate remains build #4, run `47720372063`,
+artifact `16017876953`. The reviewed base was protected main
+`f312df9c604845faa18c9d6bd3ca7abd8787b3fb`, tree
+`b60eef3278b6de2c2bd5b7bc6c32032b36621b4a`. Ordinary CI
+`47719055835` passed 4563/4563 unit tests and the guest build passed
+87/87 checks. Reuse the accepted candidate and its pins for the later
+native check. A new guest build is outside this repair.
+[Independent acceptance](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7493354028)
+
+With all standard streams directed to the local null device, record the
+process exit status immediately. Codes 10–16 are redacted exceptional
+failures. Inspect the indicated stage offline with the retained evidence.
+
+| Exit | Stage to inspect |
+| --- | --- |
+| 10 | Argument count, purpose and hex arguments, or non-root matching real/effective user IDs |
+| 11 | Root-owned sticky `/private/tmp` directory metadata and exact POSIX spelling |
+| 12 | Fixed private input directory type, owner, 0700 mode and exact POSIX spelling |
+| 13 | Request read, file metadata and stable identity, size, digest, JSON decode or canonical JSON bytes |
+| 14 | Request schema, field bindings and bounds, UTC window or host digest |
+| 15 | Exclusive creation of the output directory or run-only serial capture |
+| 16 | Preboot report encoding, bounded size, exclusive `report.next` creation and sync, rename or output-directory sync |
+
+An exit 16 can leave `report.next` or `report.json` depending on the
+publication step reached. Preserve every partial file and the signed helper,
+request, report and capture when present. Inspect them in place after the
+attempt ends. A published normal unsupported or refused report still exits
+2, except the configuration-only result which exits 0 with
+`refused` / `configuration-only` / `not-started`. Its success condition
+includes the inspected inventory and the absence of a serial capture.
+The existing terminal uncertainty and cleanup rules still apply to runs.
+
+The operator ran the standalone regression against merged PR #407 on the
+reviewed Intel Mac and recorded exit 0 and `native path fixture passed`.
+That evidence still applies to the unchanged extracted functions and fixture.
+For the standalone regression, set `reviewed_checkout` to the verified
+absolute checkout path for that commit. On the reviewed Mac as the non-root
+operator, extract only the two marked sections from the committed Swift source
+and append the fixture in a fresh private build directory. Use the same
+installed SDK and Swift version as the helper. The fixture links no
+Virtualization framework, requires no entitlement, and exercises no helper or VM.
+
+```bash
+cd -- "${reviewed_checkout:?Set the verified absolute checkout path}" && (
+  set -eu
+  umask 077
+  scratch=$(mktemp -d /private/tmp/pfm-native-path-build.XXXXXXXX)
+  trap 'rm -f -- "$scratch/main.swift" "$scratch/native-paths"; rmdir -- "$scratch"' EXIT
+  source=tools/codex/goal-framework/host-qualification/darwin-isolation.swift
+  fixture=test/fixtures/goalFramework/hostIsolation/native-paths.swift
+  printf 'import Darwin\nimport Foundation\nimport CryptoKit\n' > "$scratch/main.swift"
+  awk '
+    $0 == "// BEGIN HOST ISOLATION NATIVE PATH FIXTURE" {
+      if (inside || ++begins > 2) { bad = 1; exit }
+      inside = 1; next
+    }
+    $0 == "// END HOST ISOLATION NATIVE PATH FIXTURE" {
+      if (!inside) { bad = 1; exit }
+      inside = 0; ++ends; next
+    }
+    inside {
+      if (++lines > 110) { bad = 1; exit }
+      print
+    }
+    END { if (bad || inside || begins != 2 || ends != 2) exit 1 }
+  ' "$source" >> "$scratch/main.swift"
+  cat "$fixture" >> "$scratch/main.swift"
+  xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
+    -o "$scratch/native-paths" "$scratch/main.swift"
+  "$scratch/native-paths"
+)
+```
+
+Require exit 0 and `native path fixture passed`. The fixture checks the
+same production predicate on `/private/tmp` and on fresh private input and
+share directories and an executable-shaped file. It rejects alias spellings,
+parent and final symlinks, a wrong expected executable path, and missing,
+relative, oversized and embedded-NUL paths. It exercises production
+directory and file metadata and pin checks with wrong modes, wrong types,
+a hardlink, a wrong pin and a root-owned sticky directory that fails both
+private ownership and mode. Ordinary Linux CI asserts the production call
+sites and control flow and exercises the authenticated reader. The native
+fixture does not induce invalid UTF-8 from the OS, race file identity, change
+ownership on private files, or exercise Mach-O, IOKit, VZ or the report writer.
+
+On protected main `b04b7e1abf95cdc23c8e6f8fca7fe210baca09d8`, tree
+`ed78c7286cb94657902b6ef8b78ed5a5c0c70925`, independent review accepted CI
+`47913306851` (4566/4566 unit tests across 207 files, including 48 host
+isolation tests, and 87 guest build checks). On the same reviewed Mac, the
+full helper compile failed at the request-binding guard's trailing closure on
+line 475, with six cascading parser errors. The attempt produced no new
+signed binary and made no configuration invocation. The correction passes
+the predicate as `.allSatisfy({ hex($0, 64) })` inside the guard, preserving
+the request checks, their short-circuit order and redacted exit 14. The
+platform-neutral source-contract test checks that syntax and ordering.
+[Independent review and operator evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7502597480)
+
+### Full native helper compile-only merge gate
+
+For this repair and future changes to the Swift helper, the independent
+operator must record a full native compile-only PASS at the exact reviewed
+PR head before the PM merge verdict. The reviewer independently audits the
+full diff, exact-head ordinary selected CI, all unit shards and aggregate,
+and plan integrity. The native path fixture and Linux source checks cover
+their respective source contracts. The compile-only gate covers the entire
+production file with the installed native SDK and compiler.
+
+On the reviewed non-root Mac, use the verified absolute repository checkout
+with the reviewed PR commit object available locally. Set `reviewed_pr_head`
+and `reviewed_swift_blob` to the independently pinned full PR commit and Git
+blob IDs. For this Intel repair, confirm macOS 13.7.8 build 22H730, SDK 13.3
+and Swift 5.8.1 on x86_64. Use the reviewed host, SDK, compiler and architecture
+target for future changes. Compile the pinned blob into a fresh private
+directory and retain the log, exact compiler status and output SHA-256 on
+success. Keep the evidence private and record its association with the PR
+head, source blob, host, toolchain and command.
+
+```bash
+cd -- "${reviewed_checkout:?Set the verified absolute repository checkout path}" && (
+  set -eu
+  umask 077
+  source=tools/codex/goal-framework/host-qualification/darwin-isolation.swift
+  head=${reviewed_pr_head:?Set the independently reviewed full PR head SHA}
+  blob=${reviewed_swift_blob:?Set the independently reviewed full Swift blob ID}
+  test "$(git rev-parse --verify "${head}^{commit}")" = "$head"
+  test "$(git rev-parse --verify "$head:$source")" = "$blob"
+  scratch=$(mktemp -d /private/tmp/pfm-native-helper-build.XXXXXXXX)
+  printf 'Private compile evidence directory: %s\n' "$scratch"
+  git cat-file blob "$blob" > "$scratch/darwin-isolation.swift"
+  test "$(git hash-object "$scratch/darwin-isolation.swift")" = "$blob"
+  status=0
+  xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
+    -o "$scratch/darwin-isolation" "$scratch/darwin-isolation.swift" \
+    > "$scratch/compile.log" 2>&1 || status=$?
+  printf '%s\n' "$status" > "$scratch/compile.status"
+  if [ "$status" -eq 0 ]; then
+    shasum -a 256 "$scratch/darwin-isolation" > "$scratch/output.sha256"
+  fi
+  exit "$status"
+)
+```
+
+End the premerge check at compilation and evidence capture. Signing, helper
+execution, guest builds, VM activity, provider activity and certification are
+outside that check. A compiler failure blocks the merge verdict.
+
+After PM merge, independently accept ordinary CI for the exact protected-main
+commit and confirm its tree is identical to the reviewed PR tree. Only then
+may the operator, under separate authorization, compile and sign the exact
+accepted main source. Reuse of the exact premerge compiled bytes for signing
+requires explicit review of the retained output SHA-256 and exact source,
+host and toolchain evidence. Verify the signature and pin the signed bytes
+before preparing the request.
+
+The PM conditionally authorized one configuration-only invocation after
+acceptance of the new signed binary and exact request binding. Reuse the
+accepted guest #4 and its pins. Generate a fresh nonce and private request,
+then invoke `check` once with the exact reviewed host, control and artifacts.
+The old nonce is consumed and the obsolete signed helper is retired from
+invocation. Retain the helper, request, report and any partial files even on
+refusal. Record the exit status and independently review the report and VZ
+inventory. #368 remains open and #369 remains blocked. D2 is independent.
+Boot requires separate authorization.
 
 ### Manual x86-64 guest candidate build for #368
 
@@ -669,21 +853,55 @@ virtual host record with exactly the two unique edges to `host-libzlib` and
 `host-skeleton` in either order. It verifies the skeleton record and retains
 the host closure, dependency and archive checks. The offline fixtures cover
 this graph through both recipe modes and retain the ten expected host
-archives. The repaired graph and host-libelf build path still await execution
-with the authenticated upstream release.
+archives.
 
-After the existing BusyBox checks, the full recipe builds the guarded
+Full-build dispatch 3, run 47709512081 attempt 1, passed authenticated
+source and host graph admission, the private host libelf compile and link
+witness, the kernel configuration check and the complete upstream build.
+The final runtime audit refused `ld-linux-x86-64.so.2` with
+`unsupported ELF`. The loader bytes and report were unavailable, so the
+exact failed predicate remains unknown. An independent inert ELF and
+`readelf` reproduction confirmed that the broad ISA text check could
+reject a baseline requirement when the object reported optional higher ISA
+usage. The glibc 2.39 property definitions distinguish required
+`GNU_PROPERTY_X86_ISA_1_NEEDED` from optional
+`GNU_PROPERTY_X86_ISA_1_USED`. The audit decodes the bounded GNU note
+records directly. A baseline requirement may coexist with optional
+v2, v3 or v4 usage. An absent ISA requirement follows the existing pinned
+baseline toolchain policy. Actual CPU compatibility remains pending
+native observation. [Exact-run and pinned source review](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7466553260)
+
+The review also traced CPython 3.12.16's `socket.py` import through
+`selectors.py` to `collections.abc`, which reexports the frozen
+`_collections_abc` module. CPython does not freeze `collections.abc`
+itself. The closed inventory now also requires `collections/abc.py` in
+the target and the archive. [CPython source evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7466553260)
+
+After BusyBox configuration and fixups, the full recipe checks the loader
+and libc already installed in the private Buildroot target. The same
+architecture, ELF role, ISA, interpreter and dependency checks apply at
+preflight, staging and archive inspection. Preflight reports RPATH and
+RUNPATH as pending checks because Buildroot target finalization can remove
+them. Final staging and archive inspection refuse either tag, as well as
+AUDIT, DEPAUDIT, FILTER and AUXILIARY. An early refusal leaves the later
+host, kernel, build and candidate checks unexecuted.
+
+After toolchain preflight, the full recipe builds the guarded
 `host-elfutils` target. A bounded preflight checks the headers, pkg-config
 metadata and shared library under the private Buildroot host output. It uses
 Buildroot's host pkg-config environment and compiles and links a fixed
 witness. The linker trace must identify the private library. The recipe
 discards the witness without executing it, then runs `linux-configure` and
 checks the resolved kernel configuration before the full build. The final
-candidate audit repeats the kernel configuration check.
+candidate audit repeats the configuration and source admission checks,
+checks the kernel header and closed runtime, and verifies the archive roundtrip,
+license evidence, compiler identity and manifest before publication. Offline
+fixtures exercise this path with inert ELF bytes and synthetic build artifacts.
+The repaired full build and native qualification remain pending.
 
 Configuration-only run 47534980837 (dispatch 4) was accepted for the
-unchanged BusyBox component. The graph repair requires no repeat of that
-witness. The full build repeats the BusyBox checks. Configuration-only
+unchanged BusyBox component. That witness remains accepted. The full build
+repeats the BusyBox checks. Configuration-only
 admission remains limited to BusyBox and ends after the post-fixup checks. The
 prior full-build and configuration-only approvals were consumed. After
 independent review of the selected gates and plan integrity on the PR's
