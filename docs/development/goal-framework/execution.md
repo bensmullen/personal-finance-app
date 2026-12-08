@@ -516,7 +516,12 @@ credentials, user data, the repository, active automation and network-connected
 inherited descriptors out of the invocation. Use a local terminal, a clean
 environment, and standard streams directed to the local null device.
 
-1. From the reviewed checkout, use the installed native SDK and Swift compiler
+1. For any PR that changes the Swift helper, require the independent
+   [exact-head full native compile-only check](#full-native-helper-compile-only-merge-gate)
+   before the PM merge verdict. After merge and independent acceptance of
+   exact-main CI and tree identity, obtain separate operator authorization to
+   compile/sign from accepted main or explicitly review reuse as described below.
+   From the accepted main source, use the installed native SDK and Swift compiler
    to build only `tools/codex/goal-framework/host-qualification/darwin-isolation.swift`
    into a private absolute output path named `darwin-isolation`.
    Use `xcrun --sdk macosx swiftc -swift-version 5 -target <arch>-apple-macos12.0 -o <private-output> <swift-source>`
@@ -631,15 +636,15 @@ attempt ends. A published normal unsupported or refused report still exits
 includes the inspected inventory and the absence of a serial capture.
 The existing terminal uncertainty and cleanup rules still apply to runs.
 
-After PM merge, independently accept ordinary CI for the exact protected-main
-commit and tree. The independent reviewer then obtains separate approval for
-the native regression and helper compile/sign procedure. For the standalone
-regression, set `reviewed_checkout` to the verified absolute checkout path
-for that commit. On the reviewed Mac as the non-root operator, extract only
-the two marked sections from the committed Swift source and append the fixture
-in a fresh private build directory. Use the same installed SDK and Swift
-version as the helper. The fixture links no Virtualization framework,
-requires no entitlement, and exercises no helper or VM.
+The operator ran the standalone regression against merged PR #407 on the
+reviewed Intel Mac and recorded exit 0 and `native path fixture passed`.
+That evidence still applies to the unchanged extracted functions and fixture.
+For the standalone regression, set `reviewed_checkout` to the verified
+absolute checkout path for that commit. On the reviewed Mac as the non-root
+operator, extract only the two marked sections from the committed Swift source
+and append the fixture in a fresh private build directory. Use the same
+installed SDK and Swift version as the helper. The fixture links no
+Virtualization framework, requires no entitlement, and exercises no helper or VM.
 
 ```bash
 cd -- "${reviewed_checkout:?Set the verified absolute checkout path}" && (
@@ -684,14 +689,84 @@ sites and control flow and exercises the authenticated reader. The native
 fixture does not induce invalid UTF-8 from the OS, race file identity, change
 ownership on private files, or exercise Mach-O, IOKit, VZ or the report writer.
 
-After the native regression passes, use the compile/sign procedure above
-and retain the newly signed helper and its signed-byte pin. Obtain fresh
-approval for one configuration-only attempt with the exact reviewed host,
-control and unchanged guest candidate, then create a fresh nonce and private
-request and invoke `check` once as specified above. Retain the helper,
-request, report and any partial files even on refusal. Record the exit
-status and independently review the report and actual VZ inventory. #368
-remains open and #369 remains blocked. Boot requires separate authorization.
+On protected main `b04b7e1abf95cdc23c8e6f8fca7fe210baca09d8`, tree
+`ed78c7286cb94657902b6ef8b78ed5a5c0c70925`, independent review accepted CI
+`47913306851` (4566/4566 unit tests across 207 files, including 48 host
+isolation tests, and 87 guest build checks). On the same reviewed Mac, the
+full helper compile failed at the request-binding guard's trailing closure on
+line 475, with six cascading parser errors. The attempt produced no new
+signed binary and made no configuration invocation. The correction passes
+the predicate as `.allSatisfy({ hex($0, 64) })` inside the guard, preserving
+the request checks, their short-circuit order and redacted exit 14. The
+platform-neutral source-contract test checks that syntax and ordering.
+[Independent review and operator evidence](https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7502597480)
+
+### Full native helper compile-only merge gate
+
+For this repair and future changes to the Swift helper, the independent
+operator must record a full native compile-only PASS at the exact reviewed
+PR head before the PM merge verdict. The reviewer independently audits the
+full diff, exact-head ordinary selected CI, all unit shards and aggregate,
+and plan integrity. The native path fixture and Linux source checks cover
+their respective source contracts. The compile-only gate covers the entire
+production file with the installed native SDK and compiler.
+
+On the reviewed non-root Mac, use the verified absolute repository checkout
+with the reviewed PR commit object available locally. Set `reviewed_pr_head`
+and `reviewed_swift_blob` to the independently pinned full PR commit and Git
+blob IDs. For this Intel repair, confirm macOS 13.7.8 build 22H730, SDK 13.3
+and Swift 5.8.1 on x86_64. Use the reviewed host, SDK, compiler and architecture
+target for future changes. Compile the pinned blob into a fresh private
+directory and retain the log, exact compiler status and output SHA-256 on
+success. Keep the evidence private and record its association with the PR
+head, source blob, host, toolchain and command.
+
+```bash
+cd -- "${reviewed_checkout:?Set the verified absolute repository checkout path}" && (
+  set -eu
+  umask 077
+  source=tools/codex/goal-framework/host-qualification/darwin-isolation.swift
+  head=${reviewed_pr_head:?Set the independently reviewed full PR head SHA}
+  blob=${reviewed_swift_blob:?Set the independently reviewed full Swift blob ID}
+  test "$(git rev-parse --verify "${head}^{commit}")" = "$head"
+  test "$(git rev-parse --verify "$head:$source")" = "$blob"
+  scratch=$(mktemp -d /private/tmp/pfm-native-helper-build.XXXXXXXX)
+  printf 'Private compile evidence directory: %s\n' "$scratch"
+  git cat-file blob "$blob" > "$scratch/darwin-isolation.swift"
+  test "$(git hash-object "$scratch/darwin-isolation.swift")" = "$blob"
+  status=0
+  xcrun --sdk macosx swiftc -swift-version 5 -target x86_64-apple-macos12.0 \
+    -o "$scratch/darwin-isolation" "$scratch/darwin-isolation.swift" \
+    > "$scratch/compile.log" 2>&1 || status=$?
+  printf '%s\n' "$status" > "$scratch/compile.status"
+  if [ "$status" -eq 0 ]; then
+    shasum -a 256 "$scratch/darwin-isolation" > "$scratch/output.sha256"
+  fi
+  exit "$status"
+)
+```
+
+End the premerge check at compilation and evidence capture. Signing, helper
+execution, guest builds, VM activity, provider activity and certification are
+outside that check. A compiler failure blocks the merge verdict.
+
+After PM merge, independently accept ordinary CI for the exact protected-main
+commit and confirm its tree is identical to the reviewed PR tree. Only then
+may the operator, under separate authorization, compile and sign the exact
+accepted main source. Reuse of the exact premerge compiled bytes for signing
+requires explicit review of the retained output SHA-256 and exact source,
+host and toolchain evidence. Verify the signature and pin the signed bytes
+before preparing the request.
+
+The PM conditionally authorized one configuration-only invocation after
+acceptance of the new signed binary and exact request binding. Reuse the
+accepted guest #4 and its pins. Generate a fresh nonce and private request,
+then invoke `check` once with the exact reviewed host, control and artifacts.
+The old nonce is consumed and the obsolete signed helper is retired from
+invocation. Retain the helper, request, report and any partial files even on
+refusal. Record the exit status and independently review the report and VZ
+inventory. #368 remains open and #369 remains blocked. D2 is independent.
+Boot requires separate authorization.
 
 ### Manual x86-64 guest candidate build for #368
 
