@@ -369,7 +369,7 @@ private final class Lifecycle {
         bytesWritten += data.count
     }
 
-    private func recordRequired(_ event: Event, _ clock: DispatchTime) throws {
+    func recordRequired(_ event: Event, _ clock: DispatchTime) throws {
         try append(["event": event.rawValue,
                     "elapsed_ms": (DispatchTime.now().uptimeNanoseconds - clock.uptimeNanoseconds) / 1_000_000])
         seen.insert(event)
@@ -430,10 +430,12 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
 
     func start() throws -> Never {
         #if PFM_BOOT_DIAGNOSTIC
+        let lifecycle: Lifecycle
         do { lifecycle = try Lifecycle(run) } catch {
             try run.report("refused", "preboot", "not-started", (started, started), 0)
             _exit(2)
         }
+        self.lifecycle = lifecycle
         #endif
         try run.report("cleanup_uncertain", "terminal-unproven", "unknown", (started, started), 0,
                        configuration: inventory, before: before)
@@ -447,7 +449,8 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
         timer.setEventHandler { self.tick() }
         timer.resume()
         #if PFM_BOOT_DIAGNOSTIC
-        lifecycle?.record(.startRequested, clock)
+        // Propagate write or sync failure before start and retain the provisional report.
+        try lifecycle.recordRequired(.startRequested, clock)
         try require(run.request.windowAllows(Date())
             && DispatchTime.now() < clock + .milliseconds(run.request.boot_ms))
         #endif
@@ -472,6 +475,7 @@ private final class Probe: NSObject, VZVirtualMachineDelegate {
     }
 
     #if PFM_BOOT_DIAGNOSTIC
+    // This delegate observation alone cannot satisfy the normal stop predicate.
     func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
         lifecycle?.record(.stoppedWithError, clock)
     }

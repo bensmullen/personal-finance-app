@@ -770,11 +770,12 @@ before preparing the request.
 
 ### First actual boot and diagnostic-only follow-up for #368
 
-Independent review accepted the actual configuration-only result for the
-signed #409 helper with original guest candidate #4. The first authorized
-actual boot ended at 60,013 ms with exit 2, `refused` / `probe-failed` /
-`stopped`. Serial capture was zero bytes and independent inspection found the
-synthetic sentinel unchanged. There was no external timeout or meaningful
+The operator invoked the first actual boot of the signed #409 helper with
+original guest candidate #4 before independent configuration acceptance and
+fresh boot authorization were recorded. Independent review later accepted the
+configuration-only result. The boot ended at 60,013 ms with exit 2,
+`refused` / `probe-failed` / `stopped`. Serial capture was zero bytes and
+independent inspection found the synthetic sentinel unchanged. There was no external timeout or meaningful
 unified-log phase evidence. Preserve the original results and both consumed
 nonces. The silent kernel command line and redirected guest output left no
 evidence to distinguish kernel startup, `/init`, mounts, Python or a later
@@ -798,7 +799,12 @@ Keep `boot-diagnostic.jsonl`, `serial.capture`, the exact request and the
 report private, even if incomplete. The diagnostic sidecar binds its fixed
 variant, nonce and request digest to bounded host lifecycle events with
 monotonic elapsed milliseconds. The header records provisional terminal
-uncertainty. An independent watchdog exit can leave only that header and
+uncertainty. The helper requires a synchronized `startRequested` record before
+calling the framework. If the write or sync fails, it exits with the
+provisional report. Later sidecar write failures leave cleanup and the
+watchdog in effect. `stoppedWithError` records the framework delegate error
+callback. Terminal proof still requires the existing stop predicate.
+An independent watchdog exit can leave only that header and
 a durable event prefix. A partial final line, missing event or absent
 phase marker cannot establish what happened. Share only reviewed, redacted
 stage and outcome summaries. The sidecar and guest phase markers carry no

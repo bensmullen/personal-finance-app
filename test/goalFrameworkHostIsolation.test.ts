@@ -24,6 +24,13 @@ const configuration = {
   serial: "output-only", share: "pfm-canary:single-directory:read-only",
 };
 
+function requiredCapture(value: unknown): string {
+  if (typeof value !== "string" || value.trim() === "") {
+    throw new Error("Missing required Swift source capture");
+  }
+  return value;
+}
+
 describe("Darwin admission source contract (no native execution)", () => {
   const source = readFileSync(new URL(
     "../tools/codex/goal-framework/host-qualification/darwin-isolation.swift", import.meta.url,
@@ -33,7 +40,7 @@ describe("Darwin admission source contract (no native execution)", () => {
   it("binds each admission seam to the extracted POSIX predicate", () => {
     const sections = [...source.matchAll(
       /^\/\/ BEGIN HOST ISOLATION NATIVE PATH FIXTURE\n([\s\S]*?)^\/\/ END HOST ISOLATION NATIVE PATH FIXTURE$/gm,
-    )].map((match) => match[1]);
+    )].map((match) => requiredCapture(match[1]));
     expect(sections).toHaveLength(2);
     const extracted = sections.join("");
     expect(extracted.split("\n").length).toBeLessThanOrEqual(110);
@@ -128,12 +135,24 @@ describe("Darwin admission source contract (no native execution)", () => {
 describe("boot diagnostic variant (offline contracts only)", () => {
   const directory = new URL("../tools/codex/goal-framework/host-qualification/", import.meta.url);
   const source = readFileSync(new URL("darwin-isolation.swift", directory), "utf8");
-  const variant = (diagnostic: boolean) => source.replace(
-    /^ *#if PFM_BOOT_DIAGNOSTIC\n([\s\S]*?)^ *#endif\n/gm, (_match, body: string) => {
-      const [enabled, disabled = ""] = body.split(/^ *#else\n/m);
-      return diagnostic ? enabled : disabled;
-    },
-  );
+  const variant = (diagnostic: boolean) => {
+    const extracted = source.replace(
+      /^ *#if PFM_BOOT_DIAGNOSTIC\n([\s\S]*?)^ *#endif\n/gm, (_match, capture: unknown) => {
+        const branches = requiredCapture(capture).split(/^ *#else\n/m);
+        if (branches.length > 2 || branches.some((branch) =>
+          branch.trim() === "" || /^\s*#(?:if|elseif|else|endif)\b/m.test(branch))) {
+          throw new Error("Malformed PFM_BOOT_DIAGNOSTIC branches");
+        }
+        const enabled = requiredCapture(branches[0]);
+        const disabled = branches.length === 2 ? requiredCapture(branches[1]) : "";
+        return diagnostic ? enabled : disabled;
+      },
+    );
+    if (extracted === source || /^\s*#if\b[^\n]*\bPFM_BOOT_DIAGNOSTIC\b/m.test(extracted)) {
+      throw new Error("Incomplete PFM_BOOT_DIAGNOSTIC extraction");
+    }
+    return extracted;
+  };
   const normal = variant(false);
   const diagnostic = variant(true);
 
@@ -162,7 +181,8 @@ describe("boot diagnostic variant (offline contracts only)", () => {
   it("binds a finite redacted sidecar to the run and preserves the stop boundary", () => {
     expect(normal).not.toContain("boot-diagnostic.jsonl");
     const sidecar = diagnostic.slice(diagnostic.indexOf("private final class Lifecycle"), diagnostic.indexOf("private final class Probe"));
-    const cases = [...sidecar.matchAll(/^ +case ([A-Za-z, ]+)$/gm)].flatMap((match) => match[1].split(", "));
+    const cases = [...sidecar.matchAll(/^ +case ([A-Za-z, ]+)$/gm)]
+      .flatMap((match) => requiredCapture(match[1]).split(", "));
     expect(cases).toEqual([
       "startRequested", "startSucceeded", "startFailed", "running", "guestDidStop", "stoppedWithError",
       "firstSerialByte", "serialReadFailed", "serialWriteFailed", "serialOverflow", "serialEOF",
@@ -182,6 +202,27 @@ describe("boot diagnostic variant (offline contracts only)", () => {
     expect(sidecar).not.toMatch(/localizedDescription|userInfo|request\.host|serial\.capture|UUID/);
     expect(diagnostic).toMatch(/try Lifecycle\(run\) } catch \{\s+try run\.report\("refused", "preboot", "not-started"/);
     expect(diagnostic.indexOf("try Lifecycle(run)")).toBeLessThan(diagnostic.indexOf("vm.start { result"));
+    const start = diagnostic.slice(diagnostic.indexOf("func start() throws -> Never"), diagnostic.indexOf("func guestDidStop"));
+    const provisional = start.indexOf('try run.report("cleanup_uncertain", "terminal-unproven", "unknown"');
+    const watchdog = start.indexOf("watchdog.resume()");
+    const request = start.indexOf("try lifecycle.recordRequired(.startRequested, clock)");
+    const launch = start.indexOf("vm.start { result");
+    expect(provisional).toBeGreaterThanOrEqual(0);
+    expect(watchdog).toBeGreaterThan(provisional);
+    expect(request).toBeGreaterThan(watchdog);
+    expect(launch).toBeGreaterThan(request);
+    expect(start.slice(request, launch).trimEnd()).toBe([
+      "try lifecycle.recordRequired(.startRequested, clock)",
+      "        try require(run.request.windowAllows(Date())",
+      "            && DispatchTime.now() < clock + .milliseconds(run.request.boot_ms))",
+    ].join("\n"));
+    expect(sidecar).toMatch(/func recordRequired\(_ event: Event, _ clock: DispatchTime\) throws \{\s+try append\(/);
+    expect(start).not.toMatch(/try\?|\.record\(\.startRequested/);
+    expect(start.slice(launch)).not.toMatch(/\btry\b|recordRequired/);
+    expect(sidecar).toContain("func record(_ event: Event, _ clock: DispatchTime) {");
+    expect(sidecar).toContain("do { try recordRequired(event, clock) } catch { failed = true }");
+    expect(diagnostic).toContain("try Probe(run, vm, pipe, file, inventory, before).start()\n}");
+    expect(diagnostic).toContain("catch {\n    // Preserve any capture and provisional uncertainty report. Never retry.\n    exit(2)\n}");
     expect(diagnostic).toMatch(/didStopWithError error: Error\) \{\s+lifecycle\?\.record\(\.stoppedWithError, clock\)\s+}/);
     expect(diagnostic).toContain("vm.state == .stopped && (guestStopped || forcedStopConfirmed)");
     expect(diagnostic).toContain("self.forcedStopConfirmed = error == nil");

@@ -41,7 +41,7 @@ EXTRA_RECORD := BUSYBOX_FINAL_DEPENDENCIES=
 endif
 
 -include $(O)/.config
-fixture = /usr/bin/python3 -B "$(GF06_DRIVER)" stage
+fixture = /usr/bin/python3 -SB "$(GF06_DRIVER)" stage
 
 defconfig:
 	@$(fixture) defconfig
@@ -54,11 +54,12 @@ printvars:
 	@$(if $(and $(filter BUSYBOX_DIR,$(VARS)),$(EXTRA_RECORD)),printf '%s\n' '$(EXTRA_RECORD)',:)
 source:
 	@$(fixture) source
+# Keep the fixture's existing no-op checks in Make to avoid Python startup.
 busybox-source: $(BUSYBOX_FINAL_DOWNLOAD_DEPENDENCIES)
-	@$(fixture) busybox-source
+	@test -f "$(BR2_DL_DIR)/busybox/busybox-1.37.0.tar.bz2" || $(fixture) busybox-source
 busybox-extract: busybox-source $(BUSYBOX_FINAL_EXTRACT_DEPENDENCIES)
 busybox-patch: busybox-extract $(BUSYBOX_FINAL_PATCH_DEPENDENCIES)
-	@$(fixture) busybox-patch
+	@test -e "$(O)/build/busybox-1.37.0/.stamp_patched" || $(fixture) busybox-patch
 
 $(BUSYBOX_DIR)/.stamp_dotconfig: busybox-patch
 	@$(fixture) dotconfig

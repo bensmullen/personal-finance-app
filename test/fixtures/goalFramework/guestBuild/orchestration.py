@@ -1,19 +1,9 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -S
 """Exercise build.sh with synthetic Make, download, and host producer inputs."""
-import hashlib
-import importlib.util
-import json
 import os
 from pathlib import Path
-import shutil
-import signal
-import struct
-import subprocess
 import sys
-import tarfile
-import tempfile
 import time
-import unittest
 
 FIXTURES = Path(__file__).resolve().parent
 RECIPE = None
@@ -130,6 +120,8 @@ PREFLIGHT_REFUSALS = {
 
 
 def host_package_graph():
+    import hashlib
+
     specifications = {
         "elfutils": ("0.193", "elfutils-0.193.tar.bz2", "https://sourceware.org/elfutils/ftp/0.193",
                      ("pkgconf", "zlib", "bzip2", "xz", "zstd", "automake", "autoconf", "libtool")),
@@ -176,6 +168,9 @@ def source_bytes(name):
 
 
 def stage_host_elf(work, case="good"):
+    import shutil
+    import subprocess
+
     host = work / "output/host"
     for directory in ("bin", "include", "lib/pkgconfig", "share/pkgconfig"):
         (host / directory).mkdir(parents=True)
@@ -236,6 +231,8 @@ def stage_host_elf(work, case="good"):
 def elf_fixture(*, interpreter=None, libraries=(), symbol=None, soname=None, properties=b"", tags=(), elf_type=3,
                 interpreter_count=1, payload=b""):
     """Create small ELF metadata for readelf. It contains no executable code."""
+    import struct
+
     interpreter = interpreter.encode("ascii") + b"\0" if interpreter else b""
     header_size, ph_size, sh_size = 64, 56, 64
     ph_count = 2 + (interpreter_count if interpreter else 0) + bool(properties)
@@ -296,6 +293,8 @@ def elf_fixture(*, interpreter=None, libraries=(), symbol=None, soname=None, pro
 
 
 def isa_property(kind, bits):
+    import struct
+
     return struct.pack("<III4x", kind, 4, bits)
 
 
@@ -358,6 +357,8 @@ def materialize_publish_inputs(out, root, case):
 
 
 def sha(data):
+    import hashlib
+
     return hashlib.sha256(data).hexdigest()
 
 
@@ -371,7 +372,21 @@ def mode():
 
 def trace(entry):
     with (fixture_root() / "calls").open("a", encoding="ascii") as output:
-        print(entry, file=output)
+        print(f"{time.monotonic_ns()} {entry}", file=output)
+
+
+def read_trace(root):
+    path = root / "calls"
+    return [line.split(" ", 1) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+def deadline_context(root, case, started, stdout, outcome):
+    phases = [line[6:] for line in stdout.splitlines() if line.startswith("GF-06 ")]
+    recent = [f"+{(int(stamp) - started) // 1_000_000}ms {entry}" for stamp, entry in read_trace(root)[-8:]]
+    elapsed = (time.monotonic_ns() - started) // 1_000_000
+    return (f"fixture {case}: {outcome} after {elapsed}ms; last recipe phase: "
+            f"{phases[-1][:120] if phases else 'none'}; recent fixture stage starts: "
+            f"{', '.join(recent) or 'none'}\n")
 
 
 def proc_fields(pid):
@@ -390,6 +405,9 @@ def write_identity(path):
 
 
 def run_supervisor(argv):
+    import importlib.util
+    import signal
+
     recipe, *arguments = argv
     spec = importlib.util.spec_from_file_location("config_supervisor", Path(recipe) / "config-supervisor.py")
     supervisor = importlib.util.module_from_spec(spec)
@@ -502,6 +520,10 @@ def run_supervisor(argv):
 
 
 def short_recipe(argv):
+    import json
+    import signal
+    import subprocess
+
     config_only, destination, *identity = argv
     assert config_only == "--config-only" and identity == IDENTITY
     root = fixture_root()
@@ -529,7 +551,7 @@ def short_recipe(argv):
         (root / "private-publication").touch()
         if mode() in PUBLICATION_CASES or mode() == "supervisor-drain-empty":
             return
-    subprocess.Popen([sys.executable, "-B", __file__, "resistant-descendant"])
+    subprocess.Popen([sys.executable, "-SB", __file__, "resistant-descendant"])
     deadline = time.monotonic() + 1
     while not (root / "descendant-pid").is_file():
         assert time.monotonic() < deadline, "resistant descendant failed to start"
@@ -548,6 +570,8 @@ def short_recipe(argv):
 
 
 def resistant_descendant():
+    import signal
+
     root = fixture_root()
 
     def record_term(_sig, _frame):
@@ -576,11 +600,7 @@ def make_stage(operation):
     work = root.parent
     out = work / "output"
     tree = out / "build/busybox-1.37.0"
-    if operation == "busybox-patch" and (tree / ".stamp_patched").exists():
-        return
     archive = work / "dl/busybox" / BUSYBOX
-    if operation == "busybox-source" and archive.is_file():
-        return
     trace(operation)
     if operation == "defconfig":
         (out / "build/buildroot-config").mkdir(parents=True)
@@ -591,6 +611,8 @@ def make_stage(operation):
     elif operation == "show-info":
         print((fixture_root() / "packages.json").read_text())
     elif operation in ("source", "busybox-source"):
+        import json
+
         src = source_module(Path(os.environ["GF06_RECIPE"]))
         packages = json.loads((fixture_root() / "packages.json").read_text())
         selected = packages.items() if operation == "source" else [("busybox", packages["busybox"])]
@@ -612,6 +634,8 @@ def make_stage(operation):
         if mode() == "no-admission":
             (work / "admitted" / BUSYBOX).unlink()
     elif operation == "busybox-patch":
+        import shutil
+
         assert (work / "admitted" / BUSYBOX).is_file()
         tree.mkdir()
         with (tree / ".applied_patches_list").open("w") as applied:
@@ -699,13 +723,14 @@ def python_fixture(args):
         host_fixture(script, args[1:])
         return
     if script.name not in ("source.py", "config-evidence.py", "audit.py"):
-        os.execv("/usr/bin/python3", ["python3", *args])
+        os.execv("/usr/bin/python3", ["python3", "-S", *args])
     action = args[1]
-    src = source_module(script.parent)
-    fixture = fixture_root()
     if script.name == "source.py":
         trace(f"source.py {action}")
+        src = source_module(script.parent)
         if action == "release":
+            import shutil
+
             if mode() == "config-only-good":
                 # Cover public-key verification with the recipe's no-autostart
                 # GPG wrapper using the existing offline signature.
@@ -713,7 +738,7 @@ def python_fixture(args):
                 cleartext = src.verify_signature(reviewed / "buildroot-release-key.asc",
                                                  reviewed / f"{src.RELEASE}.sign")
                 src.signed_checksum(cleartext, src.RELEASE, src.RELEASE_SHA)
-            shutil.copyfile(fixture / src.RELEASE, Path(args[2]) / src.RELEASE)
+            shutil.copyfile(fixture_root() / src.RELEASE, Path(args[2]) / src.RELEASE)
         else:
             src.main(action, *args[2:])
             if action == "metadata" and mode() == "infrastructure":
@@ -722,9 +747,10 @@ def python_fixture(args):
     if script.name == "audit.py":
         if action in {"toolchain-runtime", "host-elf", "kernel-config"}:
             trace(f"audit.py {action}")
-            os.execv("/usr/bin/python3", ["python3", *args])
+            os.execv("/usr/bin/python3", ["python3", "-S", *args])
         if action == "configure":
             trace("audit.py configure")
+            sys.path.insert(0, str(script.parent))
             from audit import bounded_bytes, check_buildroot_config
             check_buildroot_config(bounded_bytes(Path(args[2])).decode())
         else:
@@ -734,13 +760,16 @@ def python_fixture(args):
             assert (Path(out) / "build/busybox-1.37.0/.stamp_built").is_file()
             if mode() == "final-audit":
                 sys.exit("fixture final candidate audit refused")
+            src = source_module(script.parent)
             if mode() in PUBLISH_CASES:
+                import subprocess
                 from audit import publish
                 try:
                     publish(Path(work), Path(out), Path(probe), *identity)
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     sys.exit(f"candidate audit refused: {error}")
                 return
+            import json
             from audit import check_busybox_resolution, check_configs, configurations, read_busybox_config
             from audit import source_inventory
             configs = configurations(Path(out))
@@ -756,6 +785,11 @@ def python_fixture(args):
                 "synthetic": True, "configurations": {"busybox": final_config},
             }))
         return
+    import importlib.util
+    import json
+
+    src = source_module(script.parent)
+    fixture = fixture_root()
     spec = importlib.util.spec_from_file_location("configuration_evidence", script)
     witness = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(witness)
@@ -767,6 +801,10 @@ def python_fixture(args):
 
 
 def host_fixture(script, args):
+    import importlib.util
+    import signal
+    import subprocess
+
     sys.path.insert(0, str(script.parent))
     spec = importlib.util.spec_from_file_location("busybox_config", script)
     config = importlib.util.module_from_spec(spec)
@@ -797,6 +835,11 @@ def host_fixture(script, args):
 
 
 def prepare(root, recipe, case):
+    import hashlib
+    import json
+    import shutil
+    import tarfile
+
     src = source_module(recipe)
     release = root / src.RELEASE.removesuffix(".tar.xz")
     release.mkdir()
@@ -837,9 +880,16 @@ def prepare(root, recipe, case):
     bin_dir = root / "bin"
     host_dir = bin_dir / "host"
     host_dir.mkdir(parents=True)
-    for program in ("python3", "make"):
+    # The recipe's many stdlib output filters need no fixture Python dispatch.
+    launchers = {
+        "python3": '#!/bin/sh\nif [ "$1" = -c ]; then exec /usr/bin/python3 -S "$@"; fi\n'
+                   'exec /usr/bin/python3 -SB "$GF06_DRIVER" python-fixture "$@"\n',
+        "make": '#!/bin/sh\nif [ "${1-}" = HOSTCC=cc ]; then exec "${0%/*}/host/make" "$@"; fi\n'
+                'exec /usr/bin/make "$@"\n',
+    }
+    for program, launcher in launchers.items():
         stub = bin_dir / program
-        shutil.copyfile(FIXTURES / "orchestration.py", stub)
+        stub.write_text(launcher)
         stub.chmod(0o700)
     for program in (bin_dir / "cc", host_dir / "make"):
         shutil.copyfile(FIXTURES / "busybox-producer.py", program)
@@ -874,6 +924,31 @@ def alter_host_plan(packages, files, case):
         archive["uris"] = ["https+https://unreviewed.invalid/elfutils"]
     elif case == "target-elfutils":
         packages["elfutils"] = {**elfutils, "type": "target"}
+
+
+if __name__ == "__main__":
+    operation = sys.argv[1] if len(sys.argv) > 1 else ""
+    if operation == "python-fixture":
+        python_fixture(sys.argv[2:])
+        sys.exit(0)
+    if operation == "stage":
+        make_stage(sys.argv[2])
+        sys.exit(0)
+    if operation == "supervise":
+        run_supervisor(sys.argv[2:])
+    if operation == "short-recipe":
+        short_recipe(sys.argv[2:])
+        sys.exit(0)
+    if operation == "resistant-descendant":
+        resistant_descendant()
+
+
+# Test-runner imports stay off the recipe's per-stage and producer paths.
+import json
+import signal
+import subprocess
+import tempfile
+import unittest
 
 
 class OrchestrationTests(unittest.TestCase):
@@ -921,24 +996,31 @@ class OrchestrationTests(unittest.TestCase):
                    "GF06_DRIVER": str(FIXTURES / "orchestration.py")}
             mode_flags = [requested_mode or "--config-only"] if config_only else []
             if config_only:
-                command = [sys.executable, "-B", __file__, "supervise", RECIPE,
+                command = [sys.executable, "-SB", __file__, "supervise", RECIPE,
                            *mode_flags, destination, *IDENTITY, *extra]
             else:
                 command = ["/usr/bin/timeout", "--kill-after=1s", "5s", "/bin/bash", RECIPE / "build.sh",
                            destination, *IDENTITY, *extra]
             if case in SUPERVISOR_CASES:
                 stub = root / "build.sh"
-                stub.write_text('#!/bin/bash\nexec /usr/bin/python3 -B "$GF06_DRIVER" short-recipe "$@"\n')
+                stub.write_text('#!/bin/bash\nexec /usr/bin/python3 -SB "$GF06_DRIVER" short-recipe "$@"\n')
             unrelated = subprocess.Popen(["/bin/sleep", "30"])
             unrelated_before = proc_fields(unrelated.pid)
             try:
                 # Spool output so a leaked descendant cannot keep a pipe open
                 # and delay the first post-return process observation.
                 with (root / "stdout").open("w+") as out, (root / "stderr").open("w+") as err:
-                    run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=7)
+                    started = time.monotonic_ns()
+                    try:
+                        run = subprocess.run(command, env=env, stdout=out, stderr=err, timeout=7)
+                    except subprocess.TimeoutExpired:
+                        out.seek(0)
+                        self.fail(deadline_context(root, case, started, out.read(), "7s fixture process ceiling"))
                     out.seek(0)
                     err.seek(0)
                     run.stdout, run.stderr = out.read(), err.read()
+                    if not config_only and run.returncode in (124, 137):
+                        run.stderr += deadline_context(root, case, started, run.stdout, f"exit {run.returncode}")
                 if case in HOST_TIMEOUTS:
                     self.check_reaped(root, "host-pids", 2)
                 if case == "host-kill-escalation":
@@ -965,7 +1047,7 @@ class OrchestrationTests(unittest.TestCase):
                         pass
                 unrelated.kill()
                 unrelated.wait()
-            calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
+            calls = [entry for _, entry in read_trace(root)]
             if case in CONFIG_REFUSALS:
                 self.assertFalse(destination.exists(), run.stdout + run.stderr)
             files = {path.name: path.read_bytes() for path in destination.iterdir()} if destination.exists() else {}
@@ -1097,7 +1179,7 @@ class OrchestrationTests(unittest.TestCase):
             "guest-dependencies", "dotconfig", "fixup", "busybox-configure", "audit.py toolchain-runtime",
             "host-elfutils",
             "audit.py host-elf", "linux-configure", "audit.py kernel-config", "all", "show-info", "audit.py final",
-        ])
+        ], run.stdout + run.stderr)
         self.assertIsNone(stage)
         if case == "full-good":
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -1128,7 +1210,7 @@ class OrchestrationTests(unittest.TestCase):
     def check_production_publication(self, case):
         run, files, calls, stage = self.run_recipe(case, config_only=False)
         self.assertIsNone(stage)
-        self.assertEqual(calls[-3:], ["all", "show-info", "audit.py final"])
+        self.assertEqual(calls[-3:], ["all", "show-info", "audit.py final"], run.stdout + run.stderr)
         self.assertLess(calls.index("audit.py toolchain-runtime"), calls.index("host-elfutils"))
         self.assertIn('"finalPathCheckPending": true', run.stdout)
         if case == "publish-missing-license":
@@ -1235,25 +1317,8 @@ class OrchestrationTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    tool = Path(sys.argv[0]).name
-    if tool == "make":
-        if sys.argv[1:] and sys.argv[1] == "HOSTCC=cc":
-            host_make = Path(sys.argv[0]).parent / "host/make"
-            os.execv(host_make, [str(host_make), *sys.argv[1:]])
-        os.execv("/usr/bin/make", ["make", *sys.argv[1:]])
-    elif tool == "python3":
-        python_fixture(sys.argv[1:])
-    elif sys.argv[1] == "stage":
-        make_stage(sys.argv[2])
-    elif sys.argv[1] == "supervise":
-        run_supervisor(sys.argv[2:])
-    elif sys.argv[1] == "short-recipe":
-        short_recipe(sys.argv[2:])
-    elif sys.argv[1] == "resistant-descendant":
-        resistant_descendant()
-    else:
-        if len(sys.argv) != 3:
-            sys.exit("expected a recipe directory and one orchestration scenario")
-        RECIPE = Path(sys.argv[1]).resolve(strict=True)
-        SCENARIO = sys.argv[2]
-        unittest.main(argv=[sys.argv[0], "OrchestrationTests.test_selected_scenario"])
+    if len(sys.argv) != 3:
+        sys.exit("expected a recipe directory and one orchestration scenario")
+    RECIPE = Path(sys.argv[1]).resolve(strict=True)
+    SCENARIO = sys.argv[2]
+    unittest.main(argv=[sys.argv[0], "OrchestrationTests.test_selected_scenario"])
