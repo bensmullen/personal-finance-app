@@ -189,21 +189,38 @@ nor a descriptor establishes actual posting, funding, settlement, or durable
 due coverage. Independent publisher reads lack a common atomic snapshot.
 The scaling claim covers fixed-size independent months only.
 
-## Subsequent writer integration
+## Isolated SSA writer
 
-The plan is conditional, with `committed: false`, `postable: false` and
-incomplete cash and tax coverage. Both existing writers keep their exclusive
-route locks, receipts and replay behavior. The BANK writer retains the
-paid-v2 floor. The helper produces no settlement, journal, funding, persisted
-zero or unfunded coverage, or posting permission.
+`stageMixedSsaMedicarePayment` takes an opening state, a native month
+descriptor, and the actual run, scenario, observation clocks, event instant,
+event ID and payment claim ID. State independently qualifies the descriptor
+and resolves the selected installment, positive deductions and credit
+account. The canonical SSA writer reads the account's opening cash and posts
+the gross income, any same-event Medicare expense and any net BANK credit
+to an isolated candidate. The native proof, settled claims and canonical SSA
+due row enter a single immutable archive checkpoint. A first due row also
+commits its descriptor. A second independently selected recipient in the
+same month reuses that descriptor and adds its own receipt, proof, and due
+row. The registered BANK owner may authorize credit to the recipient's own
+checking or savings account.
 
-The next physical grant must reconcile the shared receipt and state version,
-bind both actual source-owned writers at precommit, and check direct and
-archived duplicates and outward releases under ADR-023. Each writer still
-qualifies its own event-specific instructions and independently reconciles raw
-legal facts and source identities for the actual date. Legal candidate digests
-can differ across SSA and premium event dates. #149 retains shared posting
-authority and final D2 acceptance.
+The `ssa-medicare-payment/v4` source input is
+`{ mode: "ssa-medicare-route-originals/v1", monthKey, monthDigest, paymentClaimId }`.
+The existing source-binding commitment includes this reference and the exact
+observed opening cash. Archive admission and outward observation resolve the
+reference through the retained descriptor and due row and re-read their
+independent sources. Disjoint private appends share the prior archive roots.
+The fixed-size 1/12/24-month test checks that warm appends leave prior source
+owners unread and share prior descriptors, rows, receipts, and proofs. A
+later outward observation re-reads the route, SSA, Medicare, BANK, and
+expense owners for the retained months, including expected BANK evidence.
+The conditional plan and its expected events supply source evidence for these
+checks, while the canonical writer supplies the actual journal and proof.
+
+The remaining #148 work covers the VS2 BANK writer and its paid-v2 or
+unfunded evidence, scheduler admission for inventory and zero rows, joint
+household execution with complete frontier checks, and portable replay.
+#149 retains shared posting coordination and final D2 acceptance.
 
 ## Authoritative Medicare route archive
 
@@ -254,8 +271,7 @@ exact source-selected due set before the exclusive boundary. Actual evidence
 for a future event in a relevant month cannot appear early. A wholly future
 unrelated descriptor requires no publisher reads.
 
-This archive is inactive in household execution and portable replay. Existing
-SSA and BANK writers retain their exclusive-route and source admission rules.
-The archive neither schedules events nor confers posting authority. Mixed
-execution requires both writers and configured frontier admission to be
-integrated together.
+Household execution and portable replay refuse this archive. The existing
+public SSA and BANK writers continue to enforce their exclusive-route and
+source admission rules. The isolated checkpoint can hold actual SSA evidence
+while the configured frontier still rejects omitted due coverage.
