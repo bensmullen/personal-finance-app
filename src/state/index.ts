@@ -593,10 +593,10 @@ export const registerSsaMedicareSourceAuthority = (qualify: NonNullable<typeof s
 export const isSsaMedicareAuthorityParticipant = (participant: object): boolean => ownsSsaMedicareParticipant?.(participant) === true;
 /** Bounded composition-root ports. Factories install private identity
  * predicates once, never a participant ID or codec declaration. */
-type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "tax";
+type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "tax";
 const householdCallbackOwners = new Map<HouseholdCallbackOwner, (participant: object) => boolean>();
 const callbackOwnerNames: readonly HouseholdCallbackOwner[] = Object.freeze([
-  "fsa", "card", "heloc_servicing", "medicare_bank", "aftertax_premiums", "retirement_cash", "heloc_draws", "tax",
+  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "tax",
 ]);
 export const registerHouseholdCallbackOwner = (owner: HouseholdCallbackOwner, owns: (participant: object) => boolean): void => {
   if (!callbackOwnerNames.includes(owner) || householdCallbackOwners.has(owner))
@@ -605,6 +605,8 @@ export const registerHouseholdCallbackOwner = (owner: HouseholdCallbackOwner, ow
 };
 export const isOwnedHouseholdCallbackParticipant = (participant: object): boolean =>
   isSsaMedicareAuthorityParticipant(participant) || [...householdCallbackOwners.values()].some(owns => owns(participant));
+export const isMixedMedicareAuthorityParticipant = (participant: object): boolean =>
+  householdCallbackOwners.get("medicare_routes")?.(participant) === true;
 const paymentKey = (p: SsaPayableEvidence): string => JSON.stringify([p.householdId, p.recipientId, p.paymentId]);
 // Only the canonical SSA writer can stage this exact receipt in its private
 // accounting candidate. It observes the sources before staging and again

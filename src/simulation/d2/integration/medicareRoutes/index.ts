@@ -23,6 +23,7 @@ export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEven
   QualifiedMedicareRouteEventPlan, SsaRouteEventCandidate } from "./eventBinding.js";
 export type { MedicareRouteMonthDescriptor, MedicareRouteNativeMonthInput, NativeMixedBankEventAddress,
   NativeMixedSsaEventAddress, QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
+export { createMixedMedicareRouteParticipant, type MixedMedicareRouteConfiguration } from "./execution.js";
 
 export const medicareRouteOriginalVersion = "medicare-route-original/v1";
 type Version = typeof medicareRouteOriginalVersion;

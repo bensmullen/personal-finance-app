@@ -15,7 +15,7 @@ import type { HouseholdForecastSummaryPeriod } from "./forecastSummary.js";
 import { compileHouseholdKernel } from "./compiledHousehold.js";
 import { householdExecutionMetrics } from "./metrics.js";
 import type { Instant } from "../../time/index.js";
-import { portableHouseholdParticipant, restoreHouseholdParticipant, type PortableHouseholdParticipant } from "./participantCodec.js";
+import { mixedMedicareRouteCodec, portableHouseholdParticipant, restoreHouseholdParticipant, type PortableHouseholdParticipant } from "./participantCodec.js";
 // Composition boundary: domain codecs register factories; replay dispatch stays generic.
 import "../tax/replayCodec.js";
 import "../workplaceEvents.js";
@@ -315,6 +315,8 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   assertMedicareRouteHistoryRuntimeInactive(forecast.replay.kernel.executable.reconciledOpeningState);
   qualifyModelBasis(modeledPayroll, forecast.replay.kernel.executable, forecast.replay.runContext, independentSource);
   const { executionKernel: _kernel, participants, ...base } = forecast.replay.kernel.executable;
+  if (participants?.some(participant => participant.portableCodec === mixedMedicareRouteCodec))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: mixed Medicare requires independently admitted v4 scope");
   const executable = { ...base, ...(participants === undefined ? {} : { participants: participants.map(portableHouseholdParticipant) }) };
   const graph: EncodingGraph = { identities: new Map<object, Wire>(), content: new Map<string, Wire>(), active: new Set<object>(), encodedValues: 0 };
   let visited = 0, changed = 0, comparisons = 0, materialized = 0;
@@ -403,6 +405,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   });
   try { observer?.phase?.("integrity_validated"); } catch { /* Observation is optional. */ }
   const { participants, ...base } = restored.executable;
+  if (participants?.some(participant => participant.codec === mixedMedicareRouteCodec))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: legacy artifacts cannot restore the mixed Medicare codec");
   assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
   const executable = measure("participantRestoreMs", () => ({ ...base, ...(participants === undefined ? {} : { participants: participants.map(restoreHouseholdParticipant) }) }));
   if (restored.modeledPayroll !== undefined && supplied.version !== "household-replay/v3")
