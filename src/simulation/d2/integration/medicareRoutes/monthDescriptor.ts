@@ -1,4 +1,5 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
+import { createFundingPolicy, fundingPolicyId } from "../../../../funding/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { medicareRouteInventoryKey, type HouseholdBankEventContext, type HouseholdBankRoutePin,
   type MedicareRouteDueExpectation } from "../../../../state/index.js";
@@ -12,7 +13,8 @@ import type { CoordinatedPayableAward } from "../../retirement/benefits/coordina
 import type { SsaOriginalPin } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import type { HouseholdExpenseSourceRef } from "../householdBank/expenses.js";
 import type { ConfirmedMedicareBankPremium } from "../medicareBank/index.js";
-import { observeNativeMixedBankEvent, type MedicareBankIrmaaObservation } from "../medicareBank/originalSources.js";
+import { medicareBankStreamLineage, observeNativeMixedBankEvent, orderMedicareBankFacts,
+  type MedicareBankIrmaaObservation } from "../medicareBank/originalSources.js";
 import { observeNativeMixedSsaEvent } from "../ssaMedicare/nativeHouseholdOriginalBridge/index.js";
 import { bindMedicareRouteEvents, type MedicareRouteEventPlan, type QualifiedMedicareRouteEventPlan } from "./eventBinding.js";
 import type { MedicareRouteOriginalDocument, MedicareRouteOriginalReference, MedicareRoutePartition } from "./index.js";
@@ -289,11 +291,18 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
       key: event.paymentClaimId, kind: "ssa", eventAt: event.eventAt, payment: expectedPayment,
       net: conditional.conditionalNetPayable, positivePartClaimIds: expectedPayment.requests.map(r => r.claim.id).sort(),
     })),
-    ...bank.map(({ descriptor: event, expectedExpense, candidate, bankRoute }): MedicareRouteDueExpectation => ({
-      key: event.claimId, kind: "bank", eventAt: event.eventAt, expense: expectedExpense,
-      context: candidate.context, route: bankRoute, payableId: candidate.confirmation.payable.liabilityId,
-      amount: candidate.confirmation.obligation.memberObligation,
-    })),
+    ...bank.map(({ descriptor: event, expectedExpense, candidate, bankRoute }): MedicareRouteDueExpectation => {
+      const { confirmation, context } = candidate;
+      const { binding } = medicareBankStreamLineage(orderMedicareBankFacts(confirmation));
+      return {
+        key: event.claimId, kind: "bank", eventAt: event.eventAt, expense: expectedExpense,
+        context, route: bankRoute, payableId: confirmation.payable.liabilityId,
+        amount: confirmation.obligation.memberObligation, recurrenceId: confirmation.primitiveIds.recurrence,
+        fundingPolicy: createFundingPolicy({ id: fundingPolicyId(binding),
+          orderedSources: [{ kind: "cash_account", accountId: context.bankAccountId }],
+          allowPartial: false, insufficientFundsBehavior: "unfunded" }),
+      };
+    }),
   ];
   const checks = [...ssa, ...bank].map(entry => entry.verify);
   const verifyRoute = source.verify;

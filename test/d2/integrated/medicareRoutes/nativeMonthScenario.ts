@@ -1,3 +1,4 @@
+import { vi } from "vitest";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction,
   type AccountingLegDraft } from "../../../../src/accounting/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
@@ -9,7 +10,8 @@ import { composeMedicareObligations, type MedicareCoordinationRequest } from "..
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type OriginalQuery } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
 import type { PremiumSource } from "../../../../src/simulation/d2/health/premiums/index.js";
 import { registerHouseholdBankOriginalProvider, type HouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
-import { registerHouseholdExpenseOriginalProvider, type HouseholdExpenseOriginal, type HouseholdExpenseSourceRef } from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
+import type { HouseholdExpenseOriginal, HouseholdExpenseSourceRef } from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
+import * as expensePort from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
 import { irmaaPinKey, medicareBankIrmaaExpenseDigest, medicareBankNonIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher,
   registerMedicareBankNonIrmaaExpensePublisher, type MedicareBankIrmaaExpenseOriginal, type MedicareBankNonIrmaaExpenseOriginal,
   type MedicareBankPremiumFacts } from "../../../../src/simulation/d2/integration/medicareBank/originalSources.js";
@@ -103,6 +105,7 @@ export function nativeMonthBook() {
     ssa?: (inv: Inventory<"ssa">, count: number) => Inventory<"ssa"> | undefined;
     medicare?: (inv: Inventory<"medicare">, count: number) => Inventory<"medicare"> | undefined;
     expense?: (doc: Expense, count: number) => Expense | undefined;
+    paidExpense?: (original: HouseholdExpenseOriginal) => HouseholdExpenseOriginal | undefined;
     bank?: (inv: BankInventory, count: number) => BankInventory | undefined;
     nativeLegal?: (query: OriginalQuery, registered: IrmaaOriginals) => IrmaaOriginals | undefined;
   } = {};
@@ -132,7 +135,7 @@ export function nativeMonthBook() {
   const counted = (c: HouseholdBankEventContext, kind: MeterKey, response: unknown) =>
     monthForEvent.get(key(c))!.count(kind, response);
 
-  function install() {
+  function install({ controlPaidExpense = false } = {}) {
     registerSsaMedicareOriginalSources({ ssa: routePublishers.map(p => p.a1), irmaa: legal });
     registerNativeSsaMedicareOriginalProviders({
       ssa: { publisherId: ssaPublisherId, readOriginals: c => {
@@ -166,15 +169,27 @@ export function nativeMonthBook() {
       const count = counted(c, "expense", observed);
       return controls.expense ? controls.expense(observed, count) : observed;
     };
-    registerMedicareBankIrmaaExpensePublisher({ publisherId: irmaaExpensePublisher, readOriginal: (ref, c) => {
-      const doc = readExpense(ref, c);
-      return doc && "pin" in doc ? doc : undefined;
-    } });
-    registerMedicareBankNonIrmaaExpensePublisher({ publisherId: otherExpensePublisher, readOriginal: (ref, c) => {
-      const doc = readExpense(ref, c);
-      return doc && "version" in doc ? doc : undefined;
-    } });
-    registerHouseholdExpenseOriginalProvider({ family: "medicare", publisherId: genericPublisher, requiresPaidExpenseBinding: true,
+    // Intercept registration only. The dedicated readers keep their original
+    // closures while the generic expense port can independently refuse a read.
+    const register = expensePort.registerHouseholdExpenseOriginalProvider;
+    const registration = controlPaidExpense ? vi.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider")
+      .mockImplementation(provider => register({ ...provider, readOriginal: (ref, c) => {
+        const original = provider.readOriginal(ref, c);
+        return original && controls.paidExpense ? controls.paidExpense(original) : original;
+      } })) : undefined;
+    try {
+      registerMedicareBankIrmaaExpensePublisher({ publisherId: irmaaExpensePublisher, readOriginal: (ref, c) => {
+        const doc = readExpense(ref, c);
+        return doc && "pin" in doc ? doc : undefined;
+      } });
+      registerMedicareBankNonIrmaaExpensePublisher({ publisherId: otherExpensePublisher, readOriginal: (ref, c) => {
+        const doc = readExpense(ref, c);
+        return doc && "version" in doc ? doc : undefined;
+      } });
+    } finally {
+      registration?.mockRestore();
+    }
+    register({ family: "medicare", publisherId: genericPublisher, requiresPaidExpenseBinding: true,
       readOriginal: (ref, c) => readExpense(ref, c)?.original });
   }
 
