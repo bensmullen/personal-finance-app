@@ -1,0 +1,620 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+
+const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
+const { createScopeDiscovery, discoveryLimits, queryScope } = await import(new URL("scope-discovery.mjs", tools).href);
+const { decisionInvariants, decisionRecordId, routeDecision } = await import(new URL("decision-routing.mjs", tools).href);
+const { materializeAmendment, planScope, proposeAmendment } = await import(new URL("scope-coordinator.mjs", tools).href);
+const { digest, goalControlDigest } = await import(new URL("contracts.mjs", tools).href);
+const { mergedV3Parser, sha256 } = await import(new URL("authorization.mjs", tools).href);
+const { censusBoundaries } = await import(new URL("schemas/v1.mjs", tools).href);
+const { buildSnapshot } = await import(new URL("snapshot-builder.mjs", tools).href);
+const { schedule } = await import(new URL("scheduler.mjs", tools).href);
+const { observeCI, validateObservation } = await import(new URL("events.mjs", tools).href);
+const checkout = fileURLToPath(new URL("../", import.meta.url));
+const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
+const repository = "bensmullen/personal-finance-app";
+const branch = "codex/fixture-coordinator";
+const created = "2026-12-09T21:00:00Z";
+const now = "2026-12-09T22:00:00Z";
+const base = "a".repeat(40);
+const head = "b".repeat(40);
+const ref = (id: string) => ({ id, digest: digest(id) as string });
+const reference = (record: { id: string }) => ({ id: record.id, digest: digest(record) as string });
+const owner = ref("designated-publisher");
+const writer = "src/model/producer.ts";
+const cold = "src/model/archive.ts";
+const late = "src/model/private/release.ts";
+const reader = "src/model/observer.ts";
+
+function git(directory: string, ...args: string[]) {
+  return execFileSync("/usr/bin/git", ["-C", directory, ...args], { encoding: "utf8", env: {
+    PATH: "/usr/bin:/bin", LC_ALL: "C", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+  } }).trim();
+}
+
+function pin(directory: string) {
+  return { directory, commit: git(directory, "rev-parse", "HEAD"), tree: git(directory, "rev-parse", "HEAD^{tree}") };
+}
+
+async function synthetic(callback: (directory: string, write: (path: string, data: string) => void) => Promise<void>) {
+  const directory = mkdtempSync(join(tmpdir(), "gf07-scope-"));
+  try {
+    git(directory, "init", "-q");
+    const write = (path: string, data: string) => {
+      const destination = join(directory, path);
+      mkdirSync(dirname(destination), { recursive: true });
+      writeFileSync(destination, data);
+    };
+    await callback(directory, write);
+  } finally { rmSync(directory, { force: true, recursive: true }); }
+}
+
+type Edge = { from: string; to?: string; kind: string; gap?: string; symbols: string[]; line: number; blob: string };
+const indexAuthority = { verify(boundary: string) { return boundary === "reviewed_discovery_tree"; } };
+
+it("indexes only pinned regular blobs and resolves NodeNext, barrels, types, worker URLs and cycles", async () => {
+  await synthetic(async (directory, write) => {
+    write("tsconfig.json", '{"compilerOptions":{"module":"NodeNext","moduleResolution":"NodeNext"}}');
+    write(".gitignore", "src/model/ignored.ts\n");
+    write(writer, 'export type Spec = string; export const producer = 1; import "./observer.js";');
+    write(reader, 'import { producer, type Spec } from "./producer.js"; export {producer};\n' +
+      'export type T = import("./producer.js").Spec;\nconst dynamic = import("./archive.js");\n' +
+      'new URL("./private/release.ts", import.meta.url); require("./archive.js");\nexport * from "./barrel.js";\n' +
+      'import(name); import("./untracked.js"); import("./ignored.js"); import "./link.js"; import "external";');
+    write("src/model/barrel.ts", 'export type { Spec as Report } from "./producer.js"; export * from "./producer.js";');
+    write(cold, "export const archive = 0;");
+    write(late, 'import { producer } from "../producer.js";');
+    write("Project Notes/Project Plan.md", "Not a module.");
+    write("src/model/broken.ts", "const broken = ;");
+    symlinkSync("producer.ts", join(directory, "src/model/link.js"));
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "tracked sources");
+    const first = pin(directory);
+    git(directory, "update-index", "--add", "--cacheinfo", `160000,${first.commit},src/module`);
+    git(directory, "commit", "-qm", "tracked gitlink");
+    const pinned = pin(directory);
+    write("src/model/untracked.ts", "export const untracked = 0;");
+    write("src/model/ignored.ts", "export const ignored = 0;");
+    write(writer, "export const poisonMutableCheckout = 1;");
+    const discover = createScopeDiscovery();
+    const result = await discover(pinned, indexAuthority);
+    expect(result).toMatchObject({ status: "PARTIAL", graph: { gaps: expect.arrayContaining([
+      "nonliteral", "unresolved_internal", "nonregular_reference", "nonregular_entry", "external_or_alias", "parse",
+    ]) } });
+    expect(result.graph.path("src/model/ignored.ts")).toBeNull();
+    expect(result.graph.path("src/model/untracked.ts")).toBeNull();
+    expect(result.graph.path("src/module")).toMatchObject({ regular: false });
+    expect(result.graph.path("src/model/link.js")).toMatchObject({ regular: false });
+    expect(result.graph.descendants("Project Notes")).toEqual(["Project Notes/Project Plan.md"]);
+    expect(result.graph.path("Project Notes/Project Plan.md")).toMatchObject({ regular: true, addressable: false });
+    expect(result.graph.edgesAt("Project Notes/Project Plan.md", "forward")).toEqual([]);
+    expect(() => queryScope(result, { ...pinned, roots: [{ path: "Project Notes/Project Plan.md", kind: "entry" }],
+      direction: "forward" })).toThrow("DISCOVERY_QUERY_INPUT");
+    const edges = result.graph.edgesAt(reader, "forward") as Edge[];
+    for (const [kind, to, symbols] of [["import", writer, ["producer"]], ["type_import", writer, ["Spec"]],
+      ["import_type_expression", writer, ["Spec"]], ["dynamic_import", cold, []], ["require", cold, []], ["url", late, []]]) {
+      expect(edges).toContainEqual(expect.objectContaining({ from: reader, kind, to, symbols, line: expect.any(Number), blob: result.graph.path(reader).blob }));
+    }
+    const report = queryScope(result, { ...pinned, roots: [{ path: writer, kind: "registry" }], direction: "reverse" });
+    expect(report.paths).toEqual(expect.arrayContaining([reader, writer, late, "src/model/barrel.ts"]));
+    expect(report.paths).toHaveLength(new Set(report.paths).size);
+    expect(report.edges).toContainEqual(expect.objectContaining({ kind: "type_export", to: writer, symbols: ["Spec"] }));
+    expect(queryScope(result, { ...pinned, roots: [{ path: writer, kind: "entry" }], direction: "reverse", maxEdges: 1 }))
+      .toMatchObject({ status: "PARTIAL", gaps: expect.arrayContaining(["query_limit"]) });
+    expect((await discover(pinned, indexAuthority)).graph).toBe(result.graph);
+    const limited = await discover(pinned, { ...indexAuthority, limits: { ...discoveryLimits, edges: 1 } });
+    expect(limited).toEqual({ status: "HELD", reason: "DISCOVERY_EDGE_LIMIT" });
+    git(directory, "add", writer);
+    git(directory, "commit", "-qm", "new publication");
+    const moved = pin(directory);
+    expect(() => queryScope(result, { ...moved, roots: [], direction: "reverse" })).toThrow("DISCOVERY_STALE_GRAPH");
+    const updated = await discover(moved, indexAuthority);
+    expect(updated.graph.path(writer).blob).not.toBe(result.graph.path(writer).blob);
+    expect(updated.graph.path(reader).blob).toBe(result.graph.path(reader).blob);
+    expect(await discover({ ...moved, tree: pinned.tree }, indexAuthority)).toMatchObject({ reason: "DISCOVERY_TREE_MISMATCH" });
+    write("unsafe name.ts", "export const sentinel = 1;");
+    git(directory, "add", "unsafe name.ts");
+    git(directory, "commit", "-qm", "unsafe path");
+    expect(await discover(pin(directory), indexAuthority)).toMatchObject({ status: "HELD", reason: "DISCOVERY_UNSAFE_TREE_PATH" });
+  });
+});
+
+it.each([
+  ["Src/model/a.md", "src/model/b.md"],
+  ["src/Pinned.md", "src/pinned.md/note.md"],
+  ["src/model/a.md", "src/model/b\tunsafe.md"],
+  ["src/model/a.md", "Config Folder/tsconfig.next.json"],
+])("refuses unsafe or aliased raw Git inventory names (%s, %s)", async (first, second) => {
+  await synthetic(async (directory, write) => {
+    write(first, "ordinary");
+    git(directory, "add", ".");
+    git(directory, "update-index", "--add", "--cacheinfo", `100644,${git(directory, "rev-parse", `:${first}`)},${second}`);
+    git(directory, "commit", "-qm", "unsafe inventory");
+    expect(await createScopeDiscovery()(pin(directory), indexAuthority))
+      .toMatchObject({ status: "HELD", reason: "DISCOVERY_UNSAFE_TREE_PATH" });
+  });
+});
+
+it("allocates bounded direct evidence across roots in both directions before cycles and repeated symbols", async () => {
+  await synthetic(async (directory, write) => {
+    const [high, lowB, lowC, zero] = ["a-root.ts", "b-root.ts", "c-root.ts", "d-zero.ts"];
+    const [first, second, neighborB, neighborC] = ["a-first.ts", "a-later.ts", "b-neighbor.ts", "c-neighbor.ts"];
+    const roots = [high, lowB, lowC, zero].map((path) => ({ path, kind: "entry" }));
+    const imports = (path: string, count = 1) => Array.from({ length: count }, (_, i) =>
+      `import { item as item${i} } from "./${path.replace(/\.ts$/, ".js")}";\n`).join("");
+    const exported = "export const item = 0;";
+    const highSource = imports(first, 9) + 'import "./a-later.js";\n' + exported;
+    const firstSource = imports(high, 9) + exported;
+    write(high, highSource);
+    write(first, firstSource);
+    write(second, imports(high) + exported);
+    write(lowB, imports(neighborB) + exported);
+    write(neighborB, imports(lowB) + exported);
+    write(lowC, imports(neighborC) + exported);
+    write(neighborC, imports(lowC) + exported);
+    write(zero, exported);
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "bounded dependency witness");
+    const discover = createScopeDiscovery();
+    const pinned = pin(directory);
+    const indexed = await discover(pinned, indexAuthority);
+    expect(indexed.status).toBe("INDEXED");
+    const direct = [[high, first], [lowB, neighborB], [lowC, neighborC], [high, second]];
+    const omission = (pathIndex: number, edgeLimit: number, pathLimit = 0, oversized = 0) =>
+      ({ pathIndex, edgeLimit, pathLimit, oversized });
+    for (const direction of ["forward", "reverse"]) {
+      const pairs = direct.map(([from, to]) => direction === "forward" ? [from, to] : [to, from]);
+      const query = { ...pinned, direction, roots, maxEdges: 4, maxPaths: 8 };
+      const report = queryScope(indexed, query);
+      expect(report).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB, neighborC, second],
+        omitted: [omission(0, 8), omission(4, 9), omission(5, 1), omission(6, 1), omission(7, 1)] });
+      expect(report.edges.map(({ from, to }: Edge) => [from, to])).toEqual(pairs);
+      for (const edge of report.edges as Edge[]) {
+        expect(indexed.graph.edgesAt(direction === "forward" ? edge.from : edge.to, direction)).toContainEqual(edge);
+      }
+      for (const reordered of [[roots[3], roots[2], roots[0], roots[1]], [...roots].reverse()]) {
+        expect(queryScope(indexed, { ...query, roots: reordered })).toEqual(report);
+      }
+      const duplicate = { path: high, kind: "dispatch" };
+      expect(queryScope(indexed, { ...query, roots: [duplicate, ...roots] })).toEqual({
+        ...report, roots: [duplicate, ...roots],
+      });
+      expect(queryScope(indexed, { ...query, maxEdges: 2 })).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB], edges: report.edges.slice(0, 2),
+        omitted: [omission(0, 9), omission(2, 1), omission(4, 9), omission(5, 1)] });
+      const pathLimited = queryScope(indexed, { ...query, maxPaths: 5, maxEdges: 256 });
+      expect(pathLimited).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"], paths: [high, lowB, lowC, zero, first],
+        omitted: [omission(0, 0, 1), omission(1, 0, 1), omission(2, 0, 1)] });
+      expect(pathLimited.edges).toHaveLength(18);
+      const focus = queryScope(indexed, { ...query, roots: [roots[0]], maxEdges: 256 });
+      expect(focus).toMatchObject({ status: "INDEXED", paths: [high, first, second], gaps: [], omitted: [] });
+      expect(focus.edges).toHaveLength(20);
+      expect(focus.edges).toEqual(expect.arrayContaining([high, first, second].flatMap((path) => indexed.graph.edgesAt(path, direction))));
+      expect(queryScope(indexed, { ...query, roots: [roots[1]], maxPaths: 2, maxEdges: 2 }))
+        .toMatchObject({ status: "INDEXED", paths: [lowB, neighborB], gaps: [], omitted: [] });
+      expect(queryScope(indexed, { ...query, roots: [roots[3]], maxPaths: 1, maxEdges: 1 }))
+        .toMatchObject({ status: "INDEXED", paths: [zero], edges: [], gaps: [], omitted: [] });
+    }
+
+    const long = "x".repeat(241);
+    const oversized = "a-oversized.ts";
+    write(high, `import "${long}";\nimport { ${long} } from "./a-first.js";\n` +
+      `import { ${long} as other } from "./a-oversized.js";\n` + highSource);
+    write(first, `import { ${long} } from "./a-root.js";\n` + firstSource);
+    write(oversized, `import { ${long} } from "./a-root.js";\n${exported}`);
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "oversized edge evidence");
+    const next = pin(directory);
+    const widened = await discover(next, indexAuthority);
+    for (const direction of ["forward", "reverse"]) {
+      const oversizedCount = direction === "forward" ? 3 : 2;
+      const report = queryScope(widened, { ...next, direction, roots, maxEdges: 4, maxPaths: 8 });
+      expect(report).toMatchObject({ status: "PARTIAL", gaps: ["external_or_alias", "query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB, neighborC, second] });
+      expect(report.edges.map(({ from, to }: Edge) => [from, to]))
+        .toEqual(direct.map(([from, to]) => direction === "forward" ? [from, to] : [to, from]));
+      expect(report.omitted[0]).toEqual(omission(0, 8, 0, oversizedCount));
+      expect(widened.graph.edgesAt(high, direction)).toContainEqual(expect.objectContaining({ symbols: [long],
+        ...(direction === "forward" ? { to: oversized } : { from: oversized }) }));
+      const focused = queryScope(widened, { ...next, direction, roots: [{ path: oversized, kind: "entry" }] });
+      expect(focused).toMatchObject({ status: "PARTIAL", gaps: ["external_or_alias", "query_limit"],
+        paths: [oversized], edges: [], omitted: [omission(0, 0, 0, 1)] });
+    }
+    expect(widened.graph.edgesAt(high, "forward")).toContainEqual(expect.objectContaining({ specifier: long }));
+  });
+});
+
+it("finds the actual monthly, replay, independent reference and worker/test routes from tracked syntax", async () => {
+  const pinned = pin(checkout);
+  const result = await createScopeDiscovery()(pinned, indexAuthority);
+  expect(["INDEXED", "PARTIAL"], `Repository discovery returned ${result.status}: ${result.reason ?? "no reason"}`).toContain(result.status);
+  const { graph } = result;
+  expect(graph, `Missing graph for ${pinned.tree}: ${result.reason ?? result.status}`).toBeDefined();
+  expect(graph.descendants("JG Sandbox")).toContain("JG Sandbox/README.md");
+  expect(graph.path("JG Sandbox/README.md")).toMatchObject({ regular: true, addressable: false });
+  const edge = (from: string, to: string, symbol: string) => {
+    expect(graph.edgesAt(from, "forward")).toContainEqual(expect.objectContaining({ from, to, symbols: [symbol],
+      line: expect.any(Number), blob: graph.path(from).blob }));
+  };
+  const execution = "src/simulation/householdExecution.ts";
+  const state = "src/state/index.ts";
+  const projection = "src/application/householdProjection.ts";
+  const month = "src/application/monthlyMoney.ts";
+  const mortgage = "src/application/mortgageChartData.ts";
+  const replay = "src/simulation/r3/replayArtifact.ts";
+  const worker = "ui/forecast/household.worker.ts";
+  for (const caller of [projection, month, mortgage, replay]) edge(caller, execution, "observeHouseholdForecastSources");
+  edge(month, mortgage, "householdEvidenceMonth");
+  edge(execution, state, "observeAuthoritativeSourceHistory");
+  edge(replay, state, "observeAuthoritativeSourceHistory");
+  edge("ui/forecast/execute.ts", month, "inspectMonthlyMoney");
+  edge(worker, "ui/forecast/execute.ts", "executeForecastWorkerRequest");
+  edge("test/u1MonthlyMoney.test.ts", month, "inspectMonthlyMoney");
+  expect(graph.edgesAt(worker, "reverse")).toContainEqual(expect.objectContaining({ from: "ui/forecast/useInteractiveForecast.ts", kind: "url" }));
+  for (const slice of [2, 3, 4]) {
+    const reference = `src/simulation/r3/referenceVerticalSlice${slice}.ts`;
+    expect(graph.edgesAt(state, "reverse")).toContainEqual(expect.objectContaining({ from: reference }));
+    expect(graph.edgesAt(reference, "reverse")).toContainEqual(expect.objectContaining({ from: "src/simulation/r3/referenceHouseholdExecution.ts" }));
+    expect(graph.edgesAt(execution, "forward")).toContainEqual(expect.objectContaining({ to: `src/simulation/verticalSlice${slice}.ts` }));
+  }
+  const reverse = queryScope(result, { ...pinned, direction: "reverse", maxEdges: 256, maxPaths: 256,
+    roots: [execution, month, worker, "src/simulation/r3/referenceVerticalSlice2.ts"].map((path) => ({ path, kind: "entry" })) });
+  expect(reverse.paths).toEqual(expect.arrayContaining([projection, mortgage, replay, "ui/forecast/execute.ts",
+    "ui/forecast/useInteractiveForecast.ts", "test/u1MonthlyMoney.test.ts", "src/simulation/r3/referenceHouseholdExecution.ts"]));
+  expect(reverse.edges).toEqual(expect.arrayContaining([
+    expect.objectContaining({ from: "ui/forecast/useInteractiveForecast.ts", to: worker, kind: "url" }),
+    expect.objectContaining({ from: "src/simulation/r3/referenceHouseholdExecution.ts", to: "src/simulation/r3/referenceVerticalSlice2.ts" }),
+  ]));
+  expect(reverse.edges.length).toBeLessThanOrEqual(256);
+}, 60_000);
+
+const technical = Object.fromEntries(["source_owner", "observable_contract", "resource_order", "verification", "replay", "negative_guarantees"]
+  .map((item) => [item, "preserved"]));
+const controlled = Object.fromEntries((decisionInvariants as string[]).map((item) => [item, "preserved"]));
+const stages = ["producer", "configured_set_run_clocks", "freshness_cost", "evaluator_writer", "journal_claim_rollback", "archive_replay",
+  "compiler_reference_application_worker_release"];
+const goalDecision = { id: "source-policy", domain: "financial", digest: digest("settled-designated-publisher") };
+const envelope = (schema: string) => ({ schema, repository, id: schema.toLowerCase(), revision: 1, created_at: created,
+  producer: { actor: "qa", role: "reviewer", session: "independent-review" }, references: [] });
+
+function materials(sha = base, analyzed = head, openGate = true) {
+  const body = `PFM_TASK_V3\nTASK_KIND: product\nTARGET_BRANCH: ${branch}\nDEPENDENCY_POLICY: locked\n\n` +
+    `ALLOWED_PATHS:\n- ${writer}\n\nOBJECTIVE:\nAdmit the configured original source across all month and replay branches.\n\n` +
+    "ACCEPTANCE:\nRetain exact outcome, positive/negative evidence and rollback.\nPreserve each originally agreed check.\n\n" +
+    "<!-- PFM_TASK_META_V1\n{\"source\":\"preserve these exact bytes\"}\n-->\n";
+  const issue = { repository, number: 201, kind: "issue", state: "open", body, evidence: ref("issue") };
+  const goal = { ...envelope("PFM_GOAL_V1"), goal_issue: 200, control_revision: 1, observation_revision: 0,
+    outcome: "One coherent D2 source outcome", requirement_refs: ["C2"], approved_decisions: [goalDecision], exclusions: ["Unrelated readers"],
+    decision_authority: { financial: "pm", product: "pm", privacy: "pm", security: "pm", release: "pm", uat: "pm", activation: "pm", implementation: "task" },
+    phase_gates: { alignment: "align", planning: "plan", implementation: "implement", verification: "review" },
+    budget_policy: { pool_id: "pool", account_scope: "test", account_epoch: 1, unit: "calls", account_ceiling: 10, goal_ceiling: 8,
+      task_ceiling: 6, max_model_calls: 2, max_continuations: 2, execution_deadline: "2026-12-10T00:00:00Z", cleanup_reserve: 1 },
+    concurrency_policy: { implementation_writers: 1, read_only_workers: 1, review_backlog: 2 }, merge_policy: { tier: "manual" },
+    uat_policy: "not_required", completion_evidence: ["exact-head"], approval: ref("placeholder") };
+  const goalKeys = { goal_issue: 200, goal_revision: 1, goal_control_digest: goalControlDigest(goal) };
+  const approval = { ...envelope("PFM_APPROVAL_V1"), ...goalKeys, producer: { actor: "pm", role: "pm", session: "approval-session" },
+    decision_scope: ["product", "financial"], merge_tier: "manual", purpose: "goal", candidate_digest: null,
+    task_issue: null, task_revision: null, criteria: [], channel: "operator", nonce: "approval-nonce", expires_at: "2026-12-10T00:00:00Z" };
+  goal.approval = reference(approval);
+  const current = { repository, issue: issue.number, revision: 1, body: sha256(body), branch, head: analyzed,
+    goal: { issue: 200, revision: 1, control: goalKeys.goal_control_digest } };
+  const align = { approved_goal_revision: 1, goal_control_digest: goalKeys.goal_control_digest, decisions: [goalDecision],
+    unresolved: [], risk: "cross-cutting", independentOutcome: true, coherent: true, relatedBatch: true };
+  const boundaries = Object.fromEntries((censusBoundaries as string[]).map((stage) => [stage, { disposition: "covered", detail: `Independent ${stage}` }]));
+  const row = (path: string, alternative: string, ownership = "task_write") => ({ id: alternative, entry: "source", alternative,
+    guard: `${alternative} observation`, path, symbol: "admitSource", boundaries, ownership,
+    positive_evidence: [ref("producer-positive")], negative_evidence: [ref("stale-and-withdrawn")] });
+  const old = { ...envelope("SCOPE_CENSUS_V1"), ...goalKeys, task_issue: 201, baseline_sha: sha, risk: "cross-cutting",
+    review: ref("reviewed-census"), unresolved: [], required_write_paths: [writer], read_only_exclusions: [], rows: [row(writer, "primary")] };
+  const previous = { census: old, routes: [{ entry: "source", alternative: "primary" }] };
+  const requiredCases = ["primary", "zero", "empty", "no_election", "fallback", "cache", "incomplete", "cold", "warm", "sparse",
+    "terminal", "callback", "source_withdrawal", "indistinguishable_worlds", "hot_path_growth"];
+  const authority = Object.fromEntries(stages.map((stage) => [stage, { owner, resource: stage, evidence: ref(`proof-${stage}`) }]));
+  const route = (alternative: string, cases: string[]) => ({ entry: "source", alternative, cases, authority: structuredClone(authority), evidence: [ref(alternative)] });
+  const plan = { issue, current, baseline: { commit: sha, tree: "1".repeat(40), evidence: ref("merged-pin") },
+    candidate: { commit: analyzed, tree: "2".repeat(40), evidence: ref("published-pin") },
+    alignment: { goal, approval, task: align }, census: { ...old, rows: [row(writer, "primary"), row(cold, "empty"),
+      row(late, "callback"), row(reader, "cached", "read_only")], required_write_paths: [writer, cold, late], read_only_exclusions: [reader] },
+    queries: [], locations: [writer, cold, late, reader].map((path) => ({ path, owner, resource: "source-ledger",
+      ownership: path === reader ? "read_only" : "task_write", presence: "existing", authorization: null, reason: `Reviewed ${path}`,
+      tests: [ref("positive"), ref("negative")], shared: path === cold })),
+    routes: [route("primary", ["primary", "hot_path_growth"]), route("empty", ["zero", "empty", "no_election", "fallback", "incomplete", "cold"]),
+      route("callback", ["terminal", "callback", "source_withdrawal", "indistinguishable_worlds"]), route("cached", ["warm", "cache", "sparse"])],
+    subtrees: [], requiredCases, reviewed: ref("scope-review"), manual: ref("manual-census"), implementer: "worker-session" };
+  const receipt = { ...envelope("WORKSPACE_RECEIPT_V1"), task_issue: 201, issue_body_digest: current.body, directory: "/fixture/worktree",
+    environment: "host", origin_repository: repository, branch, head_sha: analyzed, upstream_head_sha: analyzed,
+    state: "ready", receipt_owner: "worker-session", writer_fence: 1, ready_proof: ref("ready") };
+  const context = { ...envelope("CONTEXT_CHECKPOINT_V1"), ...goalKeys, task_issue: 201, task_revision: 1, lineage_id: "original-task",
+    branch, head_sha: analyzed, workspace_receipt_ref: reference(receipt), artifacts: [ref("artifact")], settled_decisions: [goalDecision],
+    unresolved_criteria: ["retain-negative-and-replay"], blockers: ["c2"], stopped_writer_ack: ref("stop"), next_action: "review" };
+  const gate = ref("accepted-source-definition");
+  const checkpoint = { context: { checkpoint: context, receipt,
+    current: { ...context, issue_body_digest: current.body, open_gates: openGate ? [gate] : [], required_artifacts: context.artifacts },
+    compaction: { kind: "deterministic" } },
+    receipt: { status: "closed", clean: true, stopped: true, owner: "worker-session", head: analyzed, evidence: ref("local-closed") },
+    published: ref("published"), evidence: ref("checkpoint-review") };
+  const worker = { id: decisionRecordId(current, "c2", "worker"), kind: "worker", root: "c2", current, evidence: ref("worker-claim"),
+    detail: { summary: "Omitted zero-only month misses archive and late release", claims: "technical", calls: [ref("direct-and-adapter")],
+      alternatives: [ref("empty-and-late")], paths: [writer, cold, late], tests: [ref("negative")], residual: null, checkpoint: reference(context) } };
+  const reviewer = { id: decisionRecordId(current, "c2", "reviewer"), kind: "reviewer", root: "c2", current, evidence: ref("reviewer-claim"),
+    detail: { finding: "missing_path", controlled, technical, owners: [owner], authority: [ref("sibling-reviewed")],
+      paths: [writer, cold, late], options: [] as string[] } };
+  const decision = { root: "c2", records: [worker, reviewer], retained: [] };
+  const correction = { plan, decision, previous, checkpoint, history: { root: "c2", lineage: "original-task", count: 0, evidence: ref("history") },
+    amendmentReview: ref("level-one-review"), gateDispositions: openGate ? [{ gate, status: "retain", evidence: ref("gate-review") }] : [] };
+  return { plan, issue, current, decision, worker, reviewer, correction };
+}
+
+function authority(denied = new Set<string>()) {
+  const verify = (boundary: string) => !denied.has(boundary);
+  const parseSaved = mergedV3Parser({ source: readFileSync(policyPath, "utf8"), revision: base, python: "/usr/bin/python3" });
+  return { parseSaved, verify, approvalAuthority: { verify, now, consumedNonces: new Set() } };
+}
+
+it("keeps C2 zero/month completeness and source-owner evidence distinct from a graph or interface", async () => {
+  const f = materials();
+  const ports = authority();
+  expect(planScope(f.plan, ports)).toMatchObject({ status: "REVIEWED_ADVISORY", authority: "NOT_AUTHORIZATION",
+    outsideGrant: [cold, late], readOnly: [reader], discovery: { status: "UNAVAILABLE" } });
+  expect(planScope({ ...f.plan, reviewed: null }, ports)).toMatchObject({ status: "DRAFT" });
+  const missing = f.plan.routes.map((row) => row.alternative === "empty" ? { ...row, cases: row.cases.filter((item) => item !== "zero"),
+    authority: { ...row.authority, configured_set_run_clocks: null } } : row);
+  expect(planScope({ ...f.plan, routes: missing }, ports)).toMatchObject({ status: "DRAFT",
+    unresolved: expect.arrayContaining(["REQUIRED_ALTERNATIVE_MISSING", "REQUIRED_SOURCE_OR_OWNER_MISSING"]) });
+
+  await synthetic(async (directory, write) => {
+    for (const path of [writer, cold, late]) write(path, "export const present = 0;");
+    write(reader, 'import { present } from "./producer.js";');
+    write("src/model/sibling.ts", 'export { present } from "./producer.js";');
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "C2 sibling");
+    const pinned = pin(directory);
+    const indexed = await createScopeDiscovery()(pinned, indexAuthority);
+    const proposed = materials(pinned.commit, pinned.commit).plan;
+    const input = { ...proposed, candidate: { ...proposed.candidate, tree: pinned.tree },
+      queries: [{ roots: [{ path: writer, kind: "entry" }], direction: "reverse" }] };
+    expect(planScope(input, ports, indexed)).toMatchObject({ status: "DRAFT", unresolved: ["DISCOVERED_READER_UNDISPOSED"] });
+    const limited = { ...input.queries[0], maxEdges: 1 };
+    const report = queryScope(indexed, { ...pinned, ...limited });
+    expect(report).toMatchObject({ paths: [writer, reader], omitted: [{ pathIndex: 0, edgeLimit: 1 }] });
+    const partialPlan = { ...input, queries: [limited] };
+    expect(planScope(partialPlan, ports, indexed)).toMatchObject({ status: "REVIEWED_ADVISORY", authority: "NOT_AUTHORIZATION",
+      discovery: { status: "PARTIAL", gaps: ["query_limit"], manual: proposed.manual, report: digest([report]) } });
+    expect(planScope(partialPlan, authority(new Set(["advisory_scope_materials"])), indexed)).toMatchObject({ status: "HELD" });
+    expect(planScope({ ...input, subtrees: [{ pattern: "src/model/private/**", owner, resource: "source-ledger", members: [writer], evidence: ref("wrong-module") }] },
+      ports, indexed)).toMatchObject({ status: "HELD", reason: "SCOPE_SUBTREE_NOT_SINGLE_OWNER" });
+    const grant = { ...input, queries: [{ roots: [{ path: late, kind: "entry" }], direction: "forward" }],
+      subtrees: [{ pattern: "src/model/private/**", owner, resource: "source-ledger",
+      members: [late], evidence: ref("single-owner-module") }] };
+    expect(planScope(grant, ports, indexed)).toMatchObject({ status: "REVIEWED_ADVISORY", paths: expect.arrayContaining(["src/model/private/**"]) });
+    write("src/model/private/Reviewer Notes.md", "Inventory-only descendant");
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "add inventory-only descendant");
+    const next = pin(directory);
+    const discovered = await createScopeDiscovery()(next, indexAuthority);
+    expect(discovered.graph.descendants("src/model/private")).toEqual(["src/model/private/Reviewer Notes.md", late]);
+    expect(planScope({ ...grant, current: { ...grant.current, head: next.commit },
+      candidate: { commit: next.commit, tree: next.tree, evidence: ref("next-pin") } },
+      ports, discovered)).toMatchObject({ status: "HELD", reason: "SCOPE_SUBTREE_NOT_SINGLE_OWNER" });
+  });
+});
+
+it("routes equivalent source freshness in grant, while detecting indistinguishable revision-only worlds and controlled changes", () => {
+  const f = materials();
+  const ports = authority();
+  const complete = { revision: 7, configured: ["jan", "feb"], history: ["paid", "zero"] };
+  const withdrawn = { revision: 7, configured: ["jan"], history: ["paid"] };
+  expect(complete.revision).toBe(withdrawn.revision);
+  expect(digest(complete)).not.toBe(digest(withdrawn));
+  const worker = { ...f.worker, detail: { ...f.worker.detail, paths: [writer], checkpoint: null } };
+  const reviewer = { ...f.reviewer, detail: { ...f.reviewer.detail, finding: "compatible", paths: [writer],
+    authority: [ref("same-publisher-full-inventory-fixed-size-admission-release")] } };
+  const route = (records: unknown[], retained = [], overrides = {}) => routeDecision({ issue: f.issue, current: f.current,
+    root: "c2", records, retained, ...overrides }, ports);
+  const ordinary = route([worker, reviewer]);
+  expect(ordinary).toMatchObject({ status: "WORKER_CONTINUE", reason: "IN_GRANT_EQUIVALENT_TECHNICAL_CHOICE" });
+  expect(ordinary.reviewRequest).toBeUndefined();
+  expect(route([worker, reviewer, reviewer], ordinary.records)).toEqual(ordinary);
+  expect(route([worker, { ...reviewer, evidence: ref("conflicting") }], ordinary.records)).toMatchObject({ reason: "DECISION_REPLAY_CONFLICT" });
+  expect(route([worker, { ...reviewer, detail: { ...reviewer.detail, technical: { ...technical, replay: "unknown" } } }]))
+    .toMatchObject({ status: "HELD", reason: "CONTRADICTORY_TECHNICAL_EVIDENCE" });
+  expect(route([f.worker])).toMatchObject({ status: "HELD", reviewRequest: { modelCalls: 0, scope: "affected-contract-and-siblings" } });
+  expect(route([f.worker, f.reviewer])).toMatchObject({ status: "REVIEWER_RESOLVE", paths: [cold, writer, late].sort() });
+  const meaning = { ...reviewer, detail: { ...reviewer.detail, finding: "contradiction", options: ["Retain the designated publisher", "Approve new trust"],
+    controlled: { ...controlled, source_permission_trust: "changed", economic_tax_legal: "changed" } } };
+  expect(route([worker, meaning])).toMatchObject({ status: "PM_DECISION_REQUIRED", decision: null,
+    changed: ["economic_tax_legal", "source_permission_trust"] });
+  const pm = { id: decisionRecordId(f.current, "c2", "pm"), kind: "pm", root: "c2", current: f.current,
+    evidence: ref("pm"), detail: { review: reference(meaning), selected: "Retain the designated publisher", decision: ref("pm-decision") } };
+  expect(route([worker, meaning, pm])).toMatchObject({ status: "PM_DECISION_REQUIRED", decision: ref("pm-decision") });
+  expect(route([worker, reviewer, pm])).toMatchObject({ status: "HELD", reason: "PM_DECISION_UNBOUND" });
+  expect(route([worker, reviewer], [], { current: { ...f.current, head: base } })).toMatchObject({ status: "HELD" });
+  expect(routeDecision({ issue: f.issue, current: f.current, root: "c2", records: [worker, reviewer] },
+    authority(new Set(["independent_technical_disposition"])))).toMatchObject({ status: "HELD" });
+});
+
+it("proposes one clean stopped-turn sibling amendment with exact original criteria and checks the actual parser", () => {
+  const f = materials();
+  const ports = authority();
+  const proposed = proposeAmendment(f.correction, ports);
+  expect(proposed).toMatchObject({ status: "AMENDMENT_PROPOSED", authority: "NOT_AUTHORIZATION", paths: [writer, cold, late],
+    expected: f.current.body, acceptance: ["retain-negative-and-replay"] });
+  const body = materializeAmendment(f.issue.body, proposed);
+  expect(body.slice(body.indexOf("\nOBJECTIVE:"))).toBe(f.issue.body.slice(f.issue.body.indexOf("\nOBJECTIVE:")));
+  expect(ports.parseSaved({ body }).allowedPaths).toEqual([writer, cold, late]);
+  expect(proposeAmendment(f.correction, ports)).toEqual(proposed);
+  expect(() => materializeAmendment(body, proposed)).toThrow("CORRECTION_STALE_BODY");
+  expect(proposeAmendment({ ...f.correction, history: { ...f.correction.history, count: 2 } }, ports))
+    .toMatchObject({ status: "REASSESS_SAME_ROOT" });
+  for (const change of [{ status: "active" }, { status: "prepared" }, { clean: false }, { owner: "foreign" }, { head: base }]) {
+    expect(proposeAmendment({ ...f.correction, checkpoint: { ...f.correction.checkpoint, receipt: { ...f.correction.checkpoint.receipt, ...change } } }, ports))
+      .toMatchObject({ status: "HELD" });
+  }
+  expect(proposeAmendment({ ...f.correction, gateDispositions: f.correction.gateDispositions.map((item) => ({ ...item, status: "contradictory" })) }, ports))
+    .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "REVIEW_STALE_OR_CONTRADICTORY_GATES" });
+  const refusingParser = mergedV3Parser({ source: readFileSync(policyPath, "utf8") + `\n_original_task = validate_task\n` +
+    `def validate_task(prompt):\n    if '${cold}' in prompt:\n        return ['fixture refusal'], {}, []\n    return _original_task(prompt)\n`,
+    revision: base, python: "/usr/bin/python3" });
+  expect(proposeAmendment(f.correction, { ...ports, parseSaved: refusingParser })).toMatchObject({ status: "HELD", reason: "PINNED_PARSER_DISAGREEMENT" });
+  expect(proposeAmendment(f.correction, authority(new Set(["closed_turn_level_one_review"])))).toMatchObject({ status: "HELD" });
+  const contradiction = { ...f.reviewer, detail: { ...f.reviewer.detail, finding: "contradiction", paths: [writer] } };
+  const inGrant = { ...f.plan, census: f.correction.previous.census, locations: f.plan.locations.slice(0, 1),
+    routes: f.plan.routes.slice(0, 1), requiredCases: ["primary"] };
+  expect(proposeAmendment({ ...f.correction, plan: inGrant, decision: { ...f.decision, records: [f.worker, contradiction] } }, ports))
+    .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "REVIEW_BINDING_CONTRACT", finding: "CONTRADICTION" });
+});
+
+function reviewedCorrection(openGate = false, repair: unknown = null) {
+  const f = materials(base, head, openGate);
+  const ports = authority();
+  const { checkpoint } = f.correction;
+  expect(planScope(f.plan, ports)).toMatchObject({ status: "REVIEWED_ADVISORY" });
+  expect(routeDecision({ ...f.decision, issue: f.issue, current: f.current }, ports))
+    .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "MISSING_PATH" });
+  const proposal = proposeAmendment(f.correction, ports);
+  const saved = JSON.parse(JSON.stringify({ ...f.issue, body: materializeAmendment(f.issue.body, proposal), evidence: ref("saved-refetch") }));
+  const { issueBodyDigest, allowedPaths } = ports.parseSaved(saved);
+  expect(issueBodyDigest).toBe(proposal.desired);
+  const revision = f.current.revision + 1;
+  const identity = { ...f.current, revision, body: issueBodyDigest };
+  const savedReview = ref("saved-level-one-review");
+  const subject = { issue: saved, revision, goal: f.current.goal, at: Date.parse(now), routes: [], pr: null as unknown,
+    branchRef: { branch, base, candidate: head, evidence: ref("refs") }, checkpoint,
+    correction: { originalIssue: f.issue, proposal, savedReview },
+    plan: { risk: "cross-cutting", required: true, coherent: true, independent: true, priority: 0, queuedAt: Date.parse(created),
+      approved: { goal: f.current.goal.issue, revision: f.current.goal.revision, control: f.current.goal.control,
+        decision: ref("decision"), plan: ref("plan"), decisions: [{ id: goalDecision.id, digest: goalDecision.digest }] },
+      steps: [ref("step")], gates: checkpoint.context.current.open_gates, scopeEvidence: ref("scope"), resources: ["source-ledger"],
+      requiredPaths: allowedPaths, dependencies: [], acceptance: null, repair, evidence: ref("task-plan") } };
+  const { id, authority: _authority, status: _status, next: _next, ...binding } = proposal;
+  const amendment = { id, digest: digest(binding) };
+  const savedBinding = { identity, savedIssue: saved.evidence, amendment, checkpoint: reference(checkpoint.context.checkpoint),
+    lineage: checkpoint.context.checkpoint.lineage_id, workspace: checkpoint.context.checkpoint.workspace_receipt_ref,
+    receipt: checkpoint.receipt, published: checkpoint.published, repair, savedReview };
+  const checks = new Map([["closed_turn_level_one_review", digest(binding)], ["snapshot_saved_level_one_correction", digest(savedBinding)]]);
+  const verified = { ...ports, verify(boundary: string, observed: unknown) {
+    return checks.has(boundary) ? checks.get(boundary) === digest(observed) : ports.verify(boundary);
+  } };
+  const input = { now: Date.parse(now), main: { sha: base, evidence: ref("main") }, issues: [subject], observations: [] as unknown[],
+    reviews: [] as unknown[], retained: [], previous: null, usage: null,
+    capacity: { at: Date.parse(now), readers: 0, writers: [], outcomes: [] as unknown[], evidence: ref("independently-released-slot") } };
+  const link = { amendment, original: { revision: f.current.revision, body: f.current.body }, workspace: savedBinding.workspace,
+    receipt: checkpoint.receipt.evidence, evidence: savedReview };
+  return { input, subject, verified, checkpoint, identity, link };
+}
+
+it("reconciles an exact saved scope correction with the original stopped no-PR WIP", () => {
+  const { input, subject, verified, checkpoint, identity, link } = reviewedCorrection();
+  const before = structuredClone(checkpoint);
+  const result = buildSnapshot(input, verified);
+  expect(result).toMatchObject({ action: "prepare", next: { issue: identity.issue, current: { revision: identity.revision, body: identity.body },
+    checkpoint: reference(checkpoint.context.checkpoint), lineage: { id: "original-task" }, receipt: "closed", correction: link,
+    unresolved: [{ id: "retain-negative-and-replay" }] }, reconciliation: { queue: [], retained: [] } });
+  expect(checkpoint).toEqual(before);
+  expect(JSON.stringify(result)).not.toContain(subject.correction.originalIssue.body);
+  expect(buildSnapshot({ ...input, previous: result.summary }, verified)).toMatchObject({ action: "quiet" });
+  expect(schedule(result.snapshot).held).toContainEqual({ issue: identity.issue, reason: "SAVED_CORRECTION_UNVERIFIED" });
+  expect(buildSnapshot({ ...input, capacity: { ...input.capacity, outcomes: [{ issue: identity.issue, status: "review", evidence: ref("occupied") }] } },
+    verified)).toMatchObject({ action: "review" });
+
+  const withGate = reviewedCorrection(true);
+  expect(buildSnapshot(withGate.input, withGate.verified)).toMatchObject({ action: "decision", reconciliation: {
+    held: [{ issue: identity.issue, reason: "UNRESOLVED_GATES" }],
+  } });
+  const correction = subject.correction;
+  const proposal = correction.proposal;
+  for (const change of [
+    { correction: null }, { checkpoint: null }, { revision: subject.revision + 1 },
+    { issue: { ...subject.issue, body: subject.issue.body + "Stale saved bytes.\n" } },
+    { goal: { ...subject.goal, control: digest("different-goal") } },
+    { branchRef: { ...subject.branchRef, candidate: base } },
+    { branchRef: { ...subject.branchRef, branch: "codex/different" } },
+    { plan: { ...subject.plan, gates: [ref("unreviewed-gate")] } },
+    { plan: { ...subject.plan, approved: { ...subject.plan.approved, decisions: [] } } },
+    { correction: { ...correction, originalIssue: { ...correction.originalIssue, body: subject.issue.body } } },
+    { correction: { ...correction, savedReview: null } },
+    { correction: { ...correction, savedReview: ref("unrelated-review") } },
+    ...[{ paths: [writer, late] }, { expected: "f".repeat(64) }, { desired: "e".repeat(64) }, { acceptance: [] },
+      { count: 2 }, { checkpoint: ref("unrelated-checkpoint") }].map((alteration) => {
+      const { id: _id, authority, status, next, ...binding } = { ...proposal, ...alteration };
+      return { correction: { ...correction, proposal: { ...binding, authority, status, next, id: "gf07-" + digest(binding) } } };
+    }),
+    ...[{ status: "active" }, { status: "prepared" }, { clean: false }, { owner: "foreign" }].map((alteration) =>
+      ({ checkpoint: { ...checkpoint, receipt: { ...checkpoint.receipt, ...alteration } } })),
+  ]) {
+    expect(buildSnapshot({ ...input, issues: [{ ...subject, ...change }] }, verified)).toMatchObject({ action: "hold" });
+  }
+  for (const boundary of ["closed_turn_level_one_review", "snapshot_saved_level_one_correction", "advisory_stopped_published_checkpoint"]) {
+    expect(buildSnapshot(input, { ...verified, verify: (name: string, observed: unknown) => name !== boundary && verified.verify(name, observed) }))
+      .toMatchObject({ action: "hold" });
+  }
+});
+
+it("retains the observer failure, closure and independent slot release when a PR has a saved correction", async () => {
+  const repo = { id: 1, full_name: repository };
+  const pull = { number: 202, state: "open", head: { sha: head, ref: branch, repo }, base: { sha: base, ref: "main", repo } };
+  const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
+  const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
+    repository: repo, head_repository: repo, head_sha: head, head_branch: branch, status: "completed", conclusion: "failure", pull_requests: [pull] };
+  const responses: Record<string, unknown> = {
+    [`/pulls/${pull.number}`]: pull,
+    "/actions/workflows/test.yml": workflow,
+    [`/actions/workflows/${workflow.id}/runs`]: { total_count: 1, workflow_runs: [run] },
+    [`/actions/runs/${run.id}`]: run,
+    [`/actions/runs/${run.id}/attempts/1/jobs`]: { total_count: 1, jobs: [
+      { id: 205, run_id: run.id, run_attempt: 1, name: "test", status: "completed", conclusion: "failure" },
+    ] },
+  };
+  const observation = await observeCI({ mode: "pr", pr: pull.number }, { token: "fixture", now: () => 0,
+    fetcher: async (address: string) => Response.json(responses[new URL(address).pathname.replace(`/repos/${repository}`, "")]) });
+  expect(observation).toMatchObject({ classification: "REVIEW_FAILURE", head, base, run_id: run.id, attempt: 1 });
+  const evidence = ref("observer-retrieval");
+  const failure = { id: observation.id, digest: validateObservation(observation) };
+  const closure = ref("independent-failure-closure");
+  const { input, subject, verified, identity, link } = reviewedCorrection(false, { root: "c2", sameRootRepairs: 1, failure, closure });
+  subject.pr = { number: pull.number, state: pull.state, head, base, branch, run: run.id, attempt: 1, at: input.now, evidence: ref("pr-attempt") };
+  input.observations.push({ observation, evidence });
+  input.reviews.push({ issue: identity.issue, pr: pull.number, head, base, run: run.id, attempt: 1, observation: failure.digest,
+    status: "REPAIR_REVIEWED", evidence: closure, gates: null });
+  expect(buildSnapshot(input, verified)).toMatchObject({ action: "repair", next: { failure, closure, correction: link },
+    reconciliation: { capacity: { outcomes: 0 }, queue: [{ observation: { ...failure, evidence }, reviewer: closure }] } });
+  expect(buildSnapshot({ ...input, capacity: { ...input.capacity, outcomes: [{ issue: identity.issue, status: "failure", evidence: ref("still-occupied") }] } },
+    verified)).toMatchObject({ action: "hold", reconciliation: { held: [{ issue: identity.issue, reason: "REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING" }] } });
+  expect(buildSnapshot({ ...input, observations: [] }, verified)).toMatchObject({ action: "hold" });
+  expect(buildSnapshot({ ...input, reviews: [] }, verified)).toMatchObject({ action: "review" });
+  expect(buildSnapshot({ ...input, reviews: [{ ...(input.reviews[0] as object), evidence: ref("other-closure") }] }, verified))
+    .toMatchObject({ action: "hold", reconciliation: { held: [{ issue: identity.issue, reason: "REPAIR_FAILURE_OR_CLOSURE_MISMATCH" }] } });
+});
+
+it("runs the reviewer CLI against separately pinned evidence and holds when a worker substitutes owner evidence", async () => {
+  await synthetic(async (directory, write) => {
+    const f = materials();
+    const request = { ...f.decision, issue: f.issue, current: f.current };
+    const source = readFileSync(policyPath, "utf8");
+    const attestations: Record<string, string[]> = {
+      merged_v3_parser: [digest({ revision: base, digest: sha256(source), python: "/usr/bin/python3" })],
+    };
+    const ports = authority();
+    routeDecision(request, { ...ports, verify(boundary: string, binding: unknown) {
+      const entries = attestations[boundary] ??= [];
+      entries.push(digest(binding));
+      return true;
+    } });
+    const evidence = JSON.stringify({ attestations, now, consumedNonces: [] });
+    const file = join(directory, "review-evidence.json");
+    write("review-evidence.json", evidence);
+    const argv = [fileURLToPath(new URL("scope-coordinator.mjs", tools)), "route", file, sha256(evidence), policyPath, sha256(source), base];
+    const cli = (input: unknown) => JSON.parse(execFileSync(process.execPath, argv, { encoding: "utf8", input: JSON.stringify(input) }));
+    expect(cli(request)).toMatchObject({ status: "REVIEWER_RESOLVE" });
+    const forged = { ...f.reviewer, detail: { ...f.reviewer.detail, owners: [ref("worker-self-appointed-source")] } };
+    expect(cli({ ...request, records: [f.worker, forged] })).toMatchObject({ status: "HELD" });
+  });
+});
