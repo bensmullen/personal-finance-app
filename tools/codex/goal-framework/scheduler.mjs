@@ -50,7 +50,7 @@ const overlaps = (a, b) => a === b || a.startsWith(b + '/') || b.startsWith(a + 
 
 function scope(value) {
   if (!fields(value, ['paths', 'resources', 'evidence']) || !ref(value.evidence) ||
-      !inventory(value.paths, (path) => typeof path === 'string', 64) ||
+      !inventory(value.paths, (path) => typeof path === 'string', 128) ||
       !inventory(value.resources, key, 64)) return false;
   try { value.paths.forEach((path) => validatePath(path, { pattern: true })); } catch { return false; }
   return value.paths.length > 0 && distinct(value.paths.map(lowerPath)) &&
@@ -93,7 +93,7 @@ function checkAuthority(task, now, main, ports) {
     ref(approved.decision) && ref(approved.plan) && inventory(approved.decisions, ref, 32) &&
     distinct(approved.decisions.map((decision) => decision.id)), 'GOAL_APPROVAL_UNKNOWN_OR_STALE');
   requireInput(ref(task.v3?.evidence) && task.v3.body === task.current.body && task.v3.branch === task.branch &&
-    scope(task.scope) && inventory(task.requiredPaths, (path) => Boolean(validatePath(path)), 64) &&
+    scope(task.scope) && inventory(task.requiredPaths, (path) => Boolean(validatePath(path)), 128) &&
     task.requiredPaths.length > 0 && task.requiredPaths.every((path) => task.scope.paths.some((pattern) => covered(pattern, path))),
   'V3_SCOPE_OR_OWNERSHIP_UNKNOWN');
   // Optional live material stays outside the snapshot. Missing material relies on
@@ -236,7 +236,9 @@ export function schedule(snapshot, ports, reconciliation = null) {
     const sizing = taskRationale(task);
     const remedy = repairs.get(issue);
     let reason;
+    const advisory = ports?.technicalDisposition?.(task);
     if (reconciliation?.issues.has(issue) && !reconciliation.failures.has(issue)) reason = 'CURRENT_OUTCOME_AWAITS_DISPOSITION';
+    else if (['TECHNICAL_REVIEW_REQUIRED', 'CONTROLLED_DECISION_REQUIRED', 'ADVISORY_EVIDENCE_HELD'].includes(advisory)) reason = advisory;
     else if (task.gates.length) reason = 'UNRESOLVED_GATES';
     else if (remedy === 'REASSESS_SAME_ROOT' || ['reuse', 'split'].includes(sizing.sizing)) reason = remedy ?? sizing.reason;
     else if (task.current.candidate !== null && !remedy && !task.continuation) reason = 'STOPPED_CHECKPOINT_UNKNOWN';
@@ -255,7 +257,8 @@ export function schedule(snapshot, ports, reconciliation = null) {
   candidates.sort((a, b) => Number(Boolean(b.remedy)) - Number(Boolean(a.remedy)) ||
     requiredDepth(b.task.issue) - requiredDepth(a.task.issue) || agedPriority(b.task) - agedPriority(a.task) ||
     a.task.queuedAt - b.task.queuedAt || a.task.issue - b.task.issue);
-  const review = !reconciliation && outcomes.find((outcome) => ['review', 'failure'].includes(outcome.status) &&
+  const review = outcomes.find((outcome) => (!reconciliation || (!reconciliation.issues.has(outcome.issue) &&
+    outcome.status === 'review' && ports?.manualCheckpointReview?.(outcome.issue) === true)) && ['review', 'failure'].includes(outcome.status) &&
     !held.has(outcome.issue) && sameTask(outcome.current, tasks.get(outcome.issue)?.current));
   for (const outcome of outcomes) if (!held.has(outcome.issue) && !sameTask(outcome.current, tasks.get(outcome.issue)?.current)) {
     held.set(outcome.issue, 'OUTCOME_EVIDENCE_STALE_OR_UNKNOWN');

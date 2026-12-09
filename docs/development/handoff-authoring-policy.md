@@ -220,6 +220,34 @@ bootstrap commands, refer to a past response, or require the PM to infer them
 from framework documentation. If the path is not established, say so and
 give a safe repository/worktree discovery command before any mutation.
 
+### Bounded technical decisions
+
+Ordinary `PFM_TASK_V3` delegates routine in-grant engineering choices. Use the
+controlled effect and actual invariant to classify the change. A port, shared
+file or detailed reviewer suggestion alone does not establish a new controlled
+contract. Preserve binding requirements and settle compatible wording and detail
+using the approved contract and source authority.
+
+| Disposition | Boundary and action |
+| --- | --- |
+| `WORKER_CONTINUE` | Choose the simplest correct technical implementation in the same turn. Preserve financial, tax, legal and product meaning, the real source owner and trust, shared observable guarantees, permissions, resources, dependencies, verification, replay and negative behavior. Record material evidence and tradeoffs in the PR. |
+| `REVIEWER_RESOLVE` | Stop safely for an actual requirement contradiction, missing grant path, shared ownership or interface ambiguity, or missing independent technical proof. Retain one issue/body/head/root and lineage. Reference affected calls, owners, invariants, sibling alternatives, proposed paths and tests, and residual risks. Use independently reviewed evidence when available. Otherwise prepare one focused, budgeted review request for a human reviewer. |
+| `PM_DECISION_REQUIRED` | Present the new financial, tax, legal or product meaning, source or permission trust, controlled cross-domain contract, delivery, release, UAT, budget, dependency, merge or activation commitment, or the genuinely incompatible approved constraints. Include concrete options and preserve the blocked lineage. |
+| `HELD` | Resolve missing, conflicting or stale evidence. Refer local writer, receipt and safety ambiguity to the operator for diagnosis. |
+
+For example, #148 can preserve the same designated publisher and use fixed-size
+content and history freshness evidence with full independent admission and
+release. Check the complete configured set and both producer and consumer growth.
+A revision-only token, weakened replay evidence or a self-appointed source
+requires review of the actual changed guarantee. An affected worker's claim is
+input to review. It carries neither independent review nor authority to change a grant.
+
+Small direct handoffs retain ordinary V3. Reachable-contract discovery can
+support cross-cutting scope or first-blocker review. A static edge is evidence of
+a reference. Establish actual owners, guards, authority and write requirements
+through independent semantic review. Record gaps explicitly and use a manual census
+when the pinned index is unavailable. Use one tree index across the affected work.
+
 ### First implementation blocker: reachable-contract closure audit (mandatory)
 
 On the **first Codex BLOCKED/LOOKUP_REQUIRED for an implementation task**, ChatGPT
@@ -273,6 +301,15 @@ and the already approved product scope; no separate user request is needed.
    mandatory decision or required path cannot safely be resolved, mark the
    handoff **not Codex-ready** and escalate the complete gap instead of
    dispatching a partial patch.
+   For contained technical corrections, the reviewer can propose one Level‑1
+   amendment with all confirmed siblings, retained paths and unresolved criteria.
+   Preserve accepted decisions and archive prior detail by reference. A
+   parser-valid proposal remains advisory. The reviewer serializes the edit of
+   the original issue, re-fetches the exact saved body and reruns the actual
+   parser. Check the current clean, published worktree and independently observed
+   closed receipt. The operator uses the existing preparation path and obtains a
+   fresh accepted hook receipt. After two repairs at the same root, reassess the
+   outcome and evidence before another turn.
 5. **Independently recheck before dispatch:** re-fetch the saved issue and
    relevant live PR/branch, run the exact V3 parser/readiness/contradiction
    checks, reread changed interfaces and one-pass producer→consumer→archive

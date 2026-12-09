@@ -44,6 +44,7 @@ class Host(module.Local):
         self.body = BODY
         self.issue_reads = 0
         self.on_final_lookup = None
+        self.final_lookup_number = 2
         self.foreground = False
         self.git = str(sandbox / 'git-proxy')
         self.env['GF_FIXTURE_REMOTE'] = str(remote)
@@ -63,7 +64,7 @@ exec /usr/bin/git "$@"
 
     def issue(self, request):
         self.issue_reads += 1
-        if self.on_final_lookup and self.issue_reads == 2:
+        if self.on_final_lookup and self.issue_reads == self.final_lookup_number:
             self.on_final_lookup()
         return {'number': request.issue, 'url': f'{module.API}/issues/{request.issue}',
                 'html_url': f'{module.WEB}/issues/{request.issue}', 'state': 'open', 'locked': False,
@@ -239,17 +240,82 @@ def final_lookup_refusal(root, scenario):
             git(remote, 'update-ref', 'refs/heads/main', head)
         elif scenario == 'source':
             (source / 'changed').touch()
+        elif scenario == 'cli':
+            cli.write_text('#!/bin/sh\nexit 80\n')
+        elif scenario == 'control':
+            (target / module.POLICY).write_text('# moved target control\n')
+        elif scenario == 'body':
+            host.body += 'Changed after final Git and local checks.\n'
         else:
             raise AssertionError(scenario)
 
     host.issue_reads = 0
     host.on_final_lookup = change
+    if scenario == 'body':
+        host.final_lookup_number = 3
     host.foreground = True
     code, report, error = call(host, source, main, cli, target, 'resume', head, ['--receipt', pin, '--launch'])
     assert code == 1 and report is None and not host.launches, (code, report, error)
-    assert host.issue_reads == 2 and host.helpers == [False, True, False, True]
+    assert host.issue_reads == host.final_lookup_number and host.helpers == [False, True, False, True]
     assert git(target, 'rev-parse', 'HEAD') == head and (runtime / 'state.json').read_bytes() == prior_receipt
     return error.split()[1].removesuffix('.')
+
+
+def inline_round_trip(root, effort):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    body = BODY + 'Exact \"quotes\", apostrophe\'s and café.\nAnother line.\n'
+    host.body = body
+    host.foreground = True
+    options = ['--launch', '--transport', 'inline', '--reasoning', effort]
+    code, report, error = call(host, source, main, cli, target, options=options, body=body)
+    assert code == 0 and not error and host.helpers == [False, True] and host.issue_reads == 3
+    assert report['body_sha256'] == module.sha256(body.encode()) and report['transport'] == 'inline'
+    assert report['model'] == module.MODEL and report['reasoning'] == effort
+    assert 'manual_command' not in report and 'Exact' not in json.dumps(report)
+    paths, identity = module.hook_contract((source / module.POLICY).read_bytes(), body, BRANCH)
+    assert paths == ['src/fixture.txt', 'test/fixtures/goalFramework/scheduler/**'] and report['task_identity'] == identity
+    assert len(host.launches) == 1 and host.launches[0][1][-1] == body
+    assert all('PFM_TASK_ISSUE:' not in arg for arg in host.launches[0][1])
+    assert f'model_reasoning_effort="{effort}"' in host.launches[0][1]
+    head = publish(target, remote)
+    pin = receipt(target, main)
+    code, report, error = call(host, source, main, cli, target, 'resume', head, [*options, '--receipt', pin], body)
+    assert code == 1 and not report and 'RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS' in error
+    assert host.helpers == [False, True] and len(host.launches) == 1
+    pin = receipt(target, main, TASK_IDENTITY=identity)
+    code, report, error = call(host, source, main, cli, target, 'resume', head, [*options, '--receipt', pin], body)
+    assert code == 0 and not error and len(host.launches) == 2 and host.launches[1][1][-1] == body
+    return {'effort': effort, 'sha256': module.sha256(body.encode()), 'exact_arguments': len(host.launches[0][1])}
+
+
+def argument_refusals(root):
+    host, source, _, main, cli = setup(root)
+    target = root / 'target'
+    host.foreground = True
+    for option in ('--transport', '--reasoning'):
+        output = io.StringIO()
+        with redirect_stderr(output):
+            try:
+                call(host, source, main, cli, target, options=[option, 'non-allowlisted'])
+            except SystemExit as error:
+                assert error.code == 2
+            else:
+                raise AssertionError('accepted invalid option')
+    assert not target.exists() and not host.helpers
+    host.body = BODY + 'x' * (96 * 1024)
+    result, report, error = call(host, source, main, cli, target, options=['--launch', '--transport', 'inline'], body=host.body)
+    assert result == 1 and report is None and 'ISSUE_BODY_PIN' in error and not host.helpers
+    host.body = BODY + 'x' * (24 * 1024)
+    original = module.os.sysconf
+    try:
+        module.os.sysconf = lambda name: 32 * 1024 if name == 'SC_ARG_MAX' else original(name)
+        result, report, error = call(host, source, main, cli, target, options=['--launch', '--transport', 'inline'], body=host.body)
+    finally:
+        module.os.sysconf = original
+    assert result == 0 and not error and report['launch'] == 'PREPARE_ONLY' and report['reason'] == 'ARGV_BOUND'
+    assert not host.launches and host.helpers == [False, True]
+    return report['reason']
 
 
 with TemporaryDirectory(prefix='pfm-manual-') as directory:
@@ -259,6 +325,10 @@ with TemporaryDirectory(prefix='pfm-manual-') as directory:
         result = prepare_and_resume(root)
     elif mode == 'refusals':
         result = refusals(root)
+    elif mode in ('high', 'low'):
+        result = inline_round_trip(root, mode)
+    elif mode == 'arguments':
+        result = argument_refusals(root)
     else:
         result = final_lookup_refusal(root, mode)
     print(json.dumps(result))

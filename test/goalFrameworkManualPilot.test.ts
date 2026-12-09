@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
@@ -31,6 +32,34 @@ it.each([
   ["remote-feature", "REMOTE_REF_CHANGED"],
   ["remote-main", "REMOTE_REF_CHANGED"],
   ["source", "MERGED_SOURCE_REQUIRED"],
+  ["cli", "CLI_CHANGED"],
+  ["control", "TARGET_DIRTY"],
+  ["body", "ISSUE_BODY_PIN"],
 ])("refuses %s drift during the final issue lookup without launching or bootstrapping again", (scenario, reason) => {
   expect(fixture(scenario)).toBe(reason);
+});
+
+it.each(["high", "low"])("uses explicit %s and one exact host-fetched inline argument with the actual hook identity", (effort) => {
+  const body = `PFM_TASK_V3
+TASK_KIND: framework
+TARGET_BRANCH: codex/manual-fixture
+DEPENDENCY_POLICY: locked
+
+ALLOWED_PATHS:
+- src/fixture.txt
+- test/fixtures/goalFramework/scheduler/**
+
+OBJECTIVE:
+Implement a coherent outcome.
+
+ACCEPTANCE:
+Exercise the source and replay routes.
+Exact "quotes", apostrophe's and café.
+Another line.
+`;
+  expect(fixture(effort)).toEqual({ effort, sha256: createHash("sha256").update(body).digest("hex"), exact_arguments: 13 });
+});
+
+it("refuses invalid options and an oversize body, then prepares safely when the OS argument bound is too small", () => {
+  expect(fixture("arguments")).toBe("ARGV_BOUND");
 });

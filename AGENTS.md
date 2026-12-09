@@ -210,6 +210,24 @@ Implement only the requested scope. Prefer the smallest defensible diff that
 fully satisfies acceptance. Do not mix cleanup or redesign into a milestone.
 Never weaken a financial/golden expectation merely to pass verification.
 
+Ordinary V3 authorization delegates bounded technical discretion repository-wide.
+Choose the simplest correct in-grant implementation and continue in the same
+turn when it preserves controlled financial, tax, legal and product meaning,
+the designated source and trust boundaries, observable contracts, resource and
+merge ordering, and verification, replay and negative guarantees. This covers
+equivalent exact bounded reads, indexing, caching, private adapters, focused
+tests and resolving compatible wording. Record material tradeoffs and evidence
+in the PR. A routine choice needs no new marker, reviewer round trip or model call.
+
+Route actual binding contradictions, missing paths, shared ownership ambiguity,
+and missing independent technical evidence to the reviewer. Publish one bounded
+blocker at a clean stopped checkpoint with the original issue/body/head, root,
+affected calls and authorities, sibling alternatives, proposed paths/tests and
+residual risks. The reviewer can batch contained corrections on the original
+issue. Reserve PM decisions for controlled commitments or genuinely irreconcilable
+approved constraints. Hold uncertain ownership or safety for operator diagnosis.
+See [decision boundaries](docs/development/handoff-authoring-policy.md#bounded-technical-decisions).
+
 Product and repair tasks may not edit:
 `AGENTS.md`, `.agents/`, `.codex/`, `.github/workflows/`,
 `tools/codex/`, `tools/ci/`, `docs/development/handoff-authoring-policy.md`,
