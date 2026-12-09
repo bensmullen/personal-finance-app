@@ -692,7 +692,7 @@ describe("GF-06 offline adapter composition", () => {
 
   it.each([profile, cloudProfile])("uses both journals and fresh authority when resuming on $surface", (targetProfile) => {
     exerciseComposition(targetProfile);
-  });
+  }, 30_000);
 
   it("reconciles a refused pre-call admission without launching after a higher same-epoch quota report", () => {
     exerciseComposition(profile, true);

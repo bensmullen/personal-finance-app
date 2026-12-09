@@ -1,5 +1,7 @@
 {
-  "skipped_matrix_name": "e2e (shard /4)",
+  "skipped_matrix_name": "e2e (shard /8)",
+  "unit_files": [36, 35, 35, 35, 35, 35],
+  "browser_cases": [22, 22, 22, 22, 22, 22, 22, 21],
   "checkout_step": [
     "2026-01-01T00:00:02.0001000Z ##[group]Run actions/checkout@v4",
     "2026-01-01T00:00:02.0002000Z ##[endgroup]",

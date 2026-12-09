@@ -17,7 +17,11 @@ const failures = new Set(['failure', 'cancelled', 'timed_out', 'action_required'
 const conclusions = new Set(['success', 'skipped', 'neutral', ...failures]);
 const jobNames = new Set(['test', 'verification-plan', 'spec', 'architecture', 'codex-tooling', 'typecheck',
   'unit', 'unit (shard 1/3)', 'unit (shard 2/3)', 'unit (shard 3/3)', 'build', 'forecast-feasibility',
-  'e2e', 'e2e (shard 1/4)', 'e2e (shard 2/4)', 'e2e (shard 3/4)', 'e2e (shard 4/4)', 'deploy']);
+  'e2e', 'e2e (shard 1/4)', 'e2e (shard 2/4)', 'e2e (shard 3/4)', 'e2e (shard 4/4)', 'deploy',
+  ...Array.from({ length: 6 }, (_, i) => `unit (shard ${i + 1}/6)`),
+  ...Array.from({ length: 8 }, (_, i) => `e2e (shard ${i + 1}/8)`),
+  'unit (shard /6)', 'unit (shard ${{ matrix.shard }}/6)',
+  'e2e (shard /8)', 'e2e (shard ${{ matrix.shard }}/8)']);
 
 class Held extends Error {}
 function requireObservation(condition, reason) {

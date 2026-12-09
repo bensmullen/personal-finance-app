@@ -8,6 +8,7 @@ const {
   stopHouseholdChildren, verificationDraft, watchHousehold,
 } = await import(new URL("../tools/ci/goal-framework-evidence.mjs", import.meta.url).href);
 const { digest } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
+const { classifyObservation } = await import(new URL("../tools/codex/goal-framework/events.mjs", import.meta.url).href);
 const refusals = JSON.parse(readFileSync(new URL("./fixtures/goalFramework/evidence/refusals.json", import.meta.url), "utf8")) as {
   unsafe_zip_paths: string[];
   provider_outcomes: { conclusion: string; outcome: string }[];
@@ -15,6 +16,7 @@ const refusals = JSON.parse(readFileSync(new URL("./fixtures/goalFramework/evide
 const raw = (path: string) => readFileSync(new URL("../" + path, import.meta.url));
 const providerShape = JSON.parse(raw("test/fixtures/goalFramework/evidence/ordinary-pr.json").toString("utf8")) as {
   skipped_matrix_name: string; checkout_step: string[]; timeout: string; assertion: string;
+  unit_files: number[]; browser_cases: number[];
 };
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const repo = "bensmullen/personal-finance-app";
@@ -35,9 +37,10 @@ const ordinary = { id: 20, path: ".github/workflows/test.yml", digest: hash(raw(
 const registryData = JSON.parse(raw(registry).toString("utf8")) as {
   applicable: { id: string; evidence: { path: string; oracle: string; fixtures: string[]; cases: string[] }[] }[];
 };
+const shardInputPaths = ["tools/ci/test-shard-config.mjs", "tools/ci/test-duration-baseline.json"];
 const pins = [...new Set([
   "package-lock.json", "playwright.config.ts", "tools/ci/verification-plan.mjs",
-  "tools/ci/plan-test-shards.mjs", "tools/ci/collect-test-durations.mjs",
+  "tools/ci/plan-test-shards.mjs", "tools/ci/collect-test-durations.mjs", ...shardInputPaths,
   "tools/codex/quiet-playwright.mjs", "tools/codex/quiet-vitest.mjs", registry, spec,
   "test/fixtures/goalFramework/households/guided.json", "test/d2/integrated/jointHousehold/s8Five/oracle.ts",
   ...registryData.applicable.flatMap(({ evidence }) => evidence.flatMap(({ path, oracle, fixtures }) => [path, oracle, ...fixtures])),
@@ -58,8 +61,8 @@ const selection = {
 };
 const ordinaryJobs = ["verification-plan", "spec", "architecture", "codex-tooling", "typecheck", "build",
   "forecast-feasibility", "test", "deploy",
-  ...[1, 2, 3].map((index) => `unit (shard ${index}/3)`),
-  ...[1, 2, 3, 4].map((index) => `e2e (shard ${index}/4)`)];
+  ...providerShape.unit_files.map((_, index) => `unit (shard ${index + 1}/6)`),
+  ...providerShape.browser_cases.map((_, index) => `e2e (shard ${index + 1}/8)`)];
 const ordinaryPlan = ordinaryJobs.map((job, index) => {
   const shard = /^(unit|e2e) \(shard (\d)/.exec(job);
   const required = job !== "deploy";
@@ -75,10 +78,11 @@ function ordinarySelection(browser = true, manual = false) {
   return { ...selection, plan: entries, workflows: manual ? [ordinary, workflow] : [ordinary],
     candidate: { ...selection.candidate, verification_plan_digest: digest(entries) } };
 }
-const verifyPlan = (expected: { task: typeof selection.task; candidate: typeof selection.candidate; plan: unknown[] }) =>
+const verifyPlan = (expected: Pick<typeof selection, "task" | "candidate" | "inputs"> & { plan: unknown[] }) =>
   (boundary: string, binding: Record<string, unknown>) => boundary === "live_selected_evidence_plan" &&
     digest(binding.task) === digest(expected.task) && digest(binding.candidate) === digest(expected.candidate) &&
-    digest(binding.plan) === digest(expected.plan) && binding.target_branch === branch &&
+    digest(binding.plan) === digest(expected.plan) && digest(binding.inputs) === digest(expected.inputs) &&
+    binding.target_branch === branch &&
     binding.goal_issue_body_digest === hash(Buffer.from(goalBody));
 
 function zip(entries: { name: string; data?: string; type?: number }[]) {
@@ -131,7 +135,7 @@ function browserReport(path: string, titles: string[], variant?: "flaky" | "empt
   };
 }
 
-const browserShards = [44, 44, 44, 43].map((count, shard) => {
+const browserShards = providerShape.browser_cases.map((count, shard) => {
   const path = shard === 0 ? "e2e/u1b-low-input-forecast.spec.ts" : `e2e/fixture-${shard}.spec.ts`;
   const titles = Array.from({ length: count }, (_, i) => "synthetic browser case " + (i + 1));
   return { path, titles, selected: titles.map((title, i) => ({ id: path + `:${i + 1}:1 › ` + title })) };
@@ -204,24 +208,41 @@ function archive(attempt: number, variant?: "flaky" | "empty", wrongInventory = 
     !(name === "execution.json" && diagnostic === "missing")).map((name) => ({ name, data: contents[name] ?? "{}" })));
 }
 
-function shardArchive(kind: string, index: number, failure?: "timeout" | "assertion" | "ambiguous", wrongSha = false) {
-  const count = kind === "unit" ? 3 : 4;
+type ShardFault = "index" | "denominator" | "run" | "attempt" | "drift" | "report" | "cancelled";
+const unitShards = providerShape.unit_files.map((files, shard) =>
+  Array.from({ length: files }, (_, i) => ({ id: `test/fixture-${shard}-${i}.test.ts` })));
+
+function shardArchive(kind: string, index: number, failure?: "timeout" | "assertion" | "ambiguous", wrongSha = false,
+  fault?: ShardFault) {
   const title = "synthetic test case";
-  const shards = kind === "unit" ? Array.from({ length: count }, (_, i) =>
-    [{ id: `test/fixture-${i}.test.ts` }]) : browserShards.map(({ selected }) => selected);
-  const path = shards[index - 1]![0]!.id.split(":")[0]!;
+  const shards = kind === "unit" ? [...unitShards] : browserShards.map(({ selected }) => selected);
+  const count = shards.length;
+  const chosen = shards[index - 1]!;
+  const path = chosen[0]!.id.split(":")[0]!;
+  if (fault === "drift") [shards[1], shards[2]] = [shards[2]!, shards[1]!];
   const status = failure ? "failed" : "passed";
   const report = kind === "unit" ? {
-    success: !failure, numTotalTests: 1, numFailedTests: Number(!!failure),
-    testResults: [{ name: "/home/runner/work/personal-finance-app/personal-finance-app/" + path, status,
-      assertionResults: [{ title, fullName: title, ancestorTitles: [], status, failureMessages: failure ? ["STACK_TRACE_ERROR"] : [] }] }],
+    success: !failure, numTotalTests: chosen.length * 22, numFailedTests: Number(!!failure),
+    testResults: chosen.map(({ id }, file) => ({
+      name: "/home/runner/work/personal-finance-app/personal-finance-app/" + (fault === "report" && file === 0 ? "test/other.test.ts" : id),
+      status: file === 0 ? status : "passed",
+      assertionResults: Array.from({ length: 22 }, (_, i) => {
+        const name = i === 0 ? title : title + " " + i;
+        const failed = file === 0 && i === 0 && !!failure;
+        return { title: name, fullName: name, ancestorTitles: [], status: failed ? "failed" : "passed",
+          failureMessages: failed ? ["STACK_TRACE_ERROR"] : [] };
+      }),
+    })),
   } : browserReport(path, browserShards[index - 1]!.titles);
   const log = failure && failure !== "ambiguous" ?
     `⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n FAIL  ${path} > ${title}\n${providerShape[failure]}\n` : "";
   return zip([
     { name: "assignment.json", data: JSON.stringify({ schema: 1, sha: merge, kind, count, shards, inventory: shards.flat() }) },
     { name: "execution.json", data: JSON.stringify({ schema: 1, sha: wrongSha ? head : merge, kind,
-      runAttempt: "1", status, reportValid: !failure, exit: Number(!!failure), signal: null, context: null }) },
+      runId: fault === "run" ? "25" : "24", runAttempt: fault === "attempt" ? "2" : "1",
+      shard: { index: fault === "index" ? 2 : index, count: fault === "denominator" ? 3 : count },
+      status: fault === "cancelled" ? "cancelled" : status, reportValid: !failure,
+      exit: Number(!!failure), signal: null, context: null }) },
     { name: "report.json", data: JSON.stringify(report) }, { name: "runner.log", data: log },
   ]);
 }
@@ -236,6 +257,9 @@ function provider(options: {
   changedGoal?: boolean; omitAggregateProof?: boolean; duplicateCheckout?: boolean; workerCheckout?: boolean;
   wrongBrowserInventory?: boolean; manualOrdinaryCount?: number; omitBrowserAssignment?: boolean;
   unitFailure?: "timeout" | "assertion" | "ambiguous"; ordinaryOutcome?: string; ordinaryAttempts?: number;
+  shardFault?: ShardFault; omitBrowserSetup?: boolean;
+  duplicateShardArtifact?: boolean;
+  matrixFault?: "missing" | "duplicate" | "old-placeholder" | "selected-placeholder" | "executed-placeholder";
 } = {}) {
   const conclusions = options.conclusions ?? ["success"];
   const repoData = { id: 99, full_name: repo };
@@ -254,10 +278,12 @@ function provider(options: {
     id, run_id: runId, run_attempt: attempt, head_sha: runId === 23 ? merge : head, name,
     check_run_url: "https://api.github.com/repos/" + repo + "/check-runs/" + (1000 + id),
     status: "completed", conclusion,
-    steps: conclusion === "skipped" ? [] : name === "test" ? [
+    steps: conclusion === "skipped" && options.matrixFault === "executed-placeholder" && name === providerShape.skipped_matrix_name ?
+      [step("Run actions/checkout@v4", 2)] : conclusion === "skipped" ? [] : name === "test" ? [
       step("Require every selected gate", 2), step("Checkout shard evidence verifier", 3),
       ...(options.omitAggregateProof ? [] : [step("Require exact-head successful receipts from every selected child", 6)]),
-    ] : [step("Run actions/checkout@v4", 2)],
+    ] : [step("Run actions/checkout@v4", 2),
+      ...(name.startsWith("e2e (shard ") && !options.omitBrowserSetup ? [step("Verify pinned Chromium provisioning", 6)] : [])],
   });
   const ordinaryRun = (number: number) => ({
     id: 24, workflow_id: ordinary.id, path: ordinary.path, event: "pull_request", head_sha: head, head_branch: branch,
@@ -268,11 +294,15 @@ function provider(options: {
   });
   const rounds = options.ordinaryAttempts ?? 1;
   const jobs = ordinaryJobs.filter((name) => !options.noBrowser || !name.startsWith("e2e "));
-  if (options.noBrowser) jobs.push(providerShape.skipped_matrix_name);
+  if (options.matrixFault === "missing") jobs.pop();
+  if (options.matrixFault === "duplicate") jobs.push("unit (shard 6/6)");
+  if (options.noBrowser || options.matrixFault === "selected-placeholder") {
+    jobs.push(options.matrixFault === "old-placeholder" ? "e2e (shard /4)" : providerShape.skipped_matrix_name);
+  }
   const perAttempt = Array.from({ length: rounds }, (_, round) => jobs.map((name, index) => {
     let conclusion = "success";
-    if (name === "deploy" || name === providerShape.skipped_matrix_name) conclusion = "skipped";
-    if (round === 0 && name === "unit (shard 2/3)" && options.unitFailure) conclusion = "failure";
+    if (name === "deploy" || name === providerShape.skipped_matrix_name || name === "e2e (shard /4)") conclusion = "skipped";
+    if (round === 0 && name === "unit (shard 2/6)" && options.unitFailure) conclusion = "failure";
     if (round === 0 && name === "typecheck" && options.ordinaryOutcome) conclusion = options.ordinaryOutcome;
     return job(400 + round * 30 + index, 24, options.wrongAttempt ? round + 2 : round + 1, name, conclusion);
   }));
@@ -282,17 +312,20 @@ function provider(options: {
   const shardArtifacts = ordinaryPlan.flatMap(({ job: name, artifact }) => {
     const shard = /^(unit|e2e) \(shard (\d)/.exec(name);
     if (!shard || !artifact || (shard[1] === "e2e" && options.noBrowser) ||
-      (name === "e2e (shard 4/4)" && options.omitBrowserAssignment)) return [];
-    const failure = name === "unit (shard 2/3)" ? options.unitFailure : undefined;
-    return [{ name: artifact, data: shardArchive(shard[1]!, Number(shard[2]), failure, options.wrongShard) }];
+      (name === "e2e (shard 8/8)" && options.omitBrowserAssignment)) return [];
+    const failure = name === "unit (shard 2/6)" ? options.unitFailure : undefined;
+    const fault = name === "unit (shard 1/6)" ? options.shardFault : undefined;
+    return [{ name: artifact, data: shardArchive(shard[1]!, Number(shard[2]), failure, options.wrongShard, fault) }];
   });
   const artifact = (id: number, name: string, data: Buffer, runId: number) => ({
     id, name, size_in_bytes: data.length, digest: "sha256:" + hash(data), expired: options.expired ?? false,
     created_at: "2026-01-01T00:00:00Z", expires_at: "2026-01-07T00:00:00Z",
     workflow_run: { id: runId, repository_id: 99, head_repository_id: 99, head_sha: runId === 23 ? merge : head },
   });
+  let requests = 0, logBytes = 0, archiveBytes = 0;
   return {
     async json(route: string) {
+      requests++;
       if (route === "/pulls/51") return {
         number: 51, state: "open", merge_commit_sha: options.stale ? head : merge,
         head: { sha: head, ref: options.wrongBranch ? "codex/other" : branch, repo: repoData },
@@ -303,6 +336,7 @@ function provider(options: {
       if (route === "/issues/366") return { number: 366, state: "open", body: issueBody };
       if (route.startsWith("/contents/")) {
         const path = route.slice(10).split("?")[0]!;
+        if (route !== "/contents/" + path + "?ref=" + merge) throw new Error("Unexpected fixture content ref " + route);
         const contents = raw(path);
         return { type: "file", path, size: contents.length, content: contents.toString("base64"), encoding: "base64" };
       }
@@ -323,28 +357,39 @@ function provider(options: {
       throw new Error("Unexpected fixture endpoint " + route);
     },
     async list(route: string, field: string) {
+      requests++;
       if (field === "workflow_runs") return route.includes("/20/") ?
         options.ordinary ? [ordinaryRun(rounds)] : [] : [run(conclusions.length)];
       if (field === "jobs") {
         const attempt = Number(route.split("/").at(-2));
         return options.missing ? [] : route.includes("/24/") ? perAttempt[attempt - 1]! : [manualJobs[attempt - 1]!];
       }
-      if (field === "artifacts") return route.includes("/24/") ?
-        shardArtifacts.map(({ name, data }, i) => artifact(500 + i, name, data, 24)) :
-        archives.map((data, i) => artifact(300 + i, "household-readiness-23-" + (i + 1), data, 23));
+      if (field === "artifacts") {
+        if (!route.includes("/24/")) return archives.map((data, i) => artifact(300 + i, "household-readiness-23-" + (i + 1), data, 23));
+        const entries = shardArtifacts.map(({ name, data }, i) => artifact(500 + i, name, data, 24));
+        if (options.duplicateShardArtifact) entries.push({ ...entries[0]!, id: 999 });
+        return entries;
+      }
       throw new Error("Unexpected fixture list " + route);
     },
     async download(id: number) {
-      return options.tamper ? Buffer.from("tampered") : id >= 500 ? shardArtifacts[id - 500]!.data : archives[id - 300]!;
+      requests++;
+      const bytes = options.tamper ? Buffer.from("tampered") : id >= 500 ? shardArtifacts[id - 500]!.data : archives[id - 300]!;
+      archiveBytes += bytes.length;
+      return bytes;
     },
     async jobLog(id: number) {
+      requests++;
       const name = perAttempt.flat().find((job) => job.id === id)?.name;
       const lines = providerShape.checkout_step.map((line) => line.replace("{checkout}", options.wrongCheckout ? head : merge));
       if (options.duplicateCheckout) lines.splice(1, 0, lines[0]!);
       if (options.workerCheckout) lines.unshift("2026-01-01T00:00:02.0000000Z ##[group]Run node untrusted-worker");
       if (name === "test") lines.unshift('2026-01-01T00:00:01.0001000Z ##[group]Run test "$PLAN" = success');
-      return Buffer.from(lines.join("\n") + "\n");
+      const bytes = Buffer.from(lines.join("\n") + "\n");
+      logBytes += bytes.length;
+      return bytes;
     },
+    measurements: () => ({ requests, job_log_bytes: logBytes, archive_bytes: archiveBytes }),
   };
 }
 
@@ -356,10 +401,16 @@ it("binds a grown ordinary browser inventory while household gaps and absent rev
   expect(result.checks.slice(0, 3).map((check: { outcome: string }) => check.outcome))
     .toEqual(["PASS", "NOT_APPLICABLE", "NOT_APPLICABLE"]);
   const ordinaryJobs = result.runs.find((run: { id: number }) => run.id === 24).attempts[0].jobs;
-  expect(ordinaryJobs.filter((job: { artifact?: unknown }) => job.artifact)).toHaveLength(7);
-  expect(ordinaryJobs.slice(-4)).toMatchObject(Array.from({ length: 4 }, () => ({
+  expect(result.plan).toHaveLength(26);
+  expect(result.inputs).toEqual(expect.arrayContaining(shardInputPaths.map(path => ({ path, digest: hash(raw(path)) }))));
+  expect(ordinaryJobs.filter((job: { artifact?: unknown }) => job.artifact)).toHaveLength(14);
+  expect(ordinaryJobs.slice(-8)).toMatchObject(Array.from({ length: 8 }, () => ({
     outcome: "PASS", artifact: { ordinary_inventory: { count: 175 } },
   })));
+  expect(result.resources.requests).toBeLessThan(120);
+  expect(result.resources.job_log_bytes).toBeLessThan(64 * 1024);
+  expect(result.resources.archive_bytes).toBeLessThan(1024 ** 2);
+  expect(result.resources.unpacked_bytes).toBeLessThan(1024 ** 2);
   const readiness = householdReadiness({ collection: result, registryBytes: raw(registry), now });
   expect(readiness.disposition).toBe("NOT_READY");
   expect(readiness.browser_artifact.id).toBe("github-artifact:300");
@@ -371,6 +422,20 @@ it("binds a grown ordinary browser inventory while household gaps and absent rev
   expect(readiness.review).toEqual({ semantic: "pending", visual: "pending" });
 });
 
+it.each(shardInputPaths)("requires an independently approved candidate digest for %s", async (path) => {
+  const input = ordinarySelection(true, true);
+  const missing = { ...input, inputs: input.inputs.filter(pin => pin.path !== path) };
+  await expect(collectGoalEvidence(missing, provider({ ordinary: true }), now, verifyPlan(input)))
+    .rejects.toThrow("INPUT_PINS");
+
+  const wrong = { ...input, inputs: input.inputs.map(pin => pin.path === path ? { path, digest: "0".repeat(64) } : pin) };
+  const result = await collectGoalEvidence(wrong, provider({ ordinary: true }), now, verifyPlan(input));
+  expect(result.complete).toBe(false);
+  expect(result.issues).toEqual(expect.arrayContaining([
+    { code: "UNVERIFIED_LIVE_EVIDENCE_PLAN" }, { code: "PIN_MISMATCH" },
+  ]));
+});
+
 it("authenticates the ordinary source head and separate checkout, including a skipped matrix gate", async () => {
   const input = ordinarySelection(false);
   const result = await collectGoalEvidence(input, provider({ ordinary: true, noBrowser: true }), now, verifyPlan(input));
@@ -379,8 +444,8 @@ it("authenticates the ordinary source head and separate checkout, including a sk
     expect.objectContaining({ matrix: "e2e", outcome: "SKIP", check_run_id: expect.any(Number) }),
     expect.objectContaining({ outcome: "PASS", checkout: { sha: merge, step: 3, log_digest: expect.any(String) } }),
   ]));
-  expect(result.checks.slice(-4).map((check: { outcome: string }) => check.outcome))
-    .toEqual(Array.from({ length: 4 }, () => "NOT_APPLICABLE"));
+  expect(result.checks.slice(-8).map((check: { outcome: string }) => check.outcome))
+    .toEqual(Array.from({ length: 8 }, () => "NOT_APPLICABLE"));
 });
 
 it.each([
@@ -402,7 +467,7 @@ it.each([0, 10_001, 175.5, Number.MAX_SAFE_INTEGER + 1])("refuses an invalid man
   });
 });
 
-it.each([true, false])("requires all four ordinary assignments for household readiness (ordinary E2E selected: %s)", async (selected) => {
+it.each([true, false])("requires all eight ordinary browser assignments for household readiness (ordinary E2E selected: %s)", async (selected) => {
   const input = ordinarySelection(selected, true);
   const result = await collectGoalEvidence(input, provider({ ordinary: true, noBrowser: !selected,
     omitBrowserAssignment: selected }), now, verifyPlan(input));
@@ -417,13 +482,60 @@ it.each([true, false])("requires all four ordinary assignments for household rea
 });
 
 it.each(["wrongAssociation", "wrongCheckout", "forgedCheckHead", "wrongAttempt", "wrongShard", "wrongBranch",
-  "changedGoal", "omitAggregateProof", "duplicateCheckout", "workerCheckout"] as const)
+  "changedGoal", "omitAggregateProof", "duplicateCheckout", "workerCheckout", "omitBrowserSetup"] as const)
   ("refuses ordinary evidence with %s", async (key) => {
     const input = ordinarySelection();
     const result = await collectGoalEvidence(input, provider({ ordinary: true, [key]: true }), now, verifyPlan(input));
     expect(result.complete).toBe(false);
     expect(verificationDraft(result)).toBeNull();
   });
+
+it.each(["index", "denominator", "run", "attempt", "drift", "report", "cancelled"] as const)
+  ("rejects a successful provider check with a conflicting shard receipt (%s)", async (shardFault) => {
+    const input = ordinarySelection();
+    const result = await collectGoalEvidence(input, provider({ ordinary: true, shardFault }), now, verifyPlan(input));
+    expect(result.complete).toBe(false);
+    if (shardFault === "drift") {
+      expect(result.runs[0].issues).toContainEqual({ code: "SHARD_ASSIGNMENT_DRIFT", kind: "unit" });
+    } else {
+      expect(result.checks.find(({ id }: { id: string }) => id === "ordinary-9").outcome).toBe("INCOMPLETE");
+    }
+  });
+
+it.each(["missing", "duplicate", "selected-placeholder", "old-placeholder", "executed-placeholder"] as const)
+  ("rejects malformed provider matrices (%s)", async (matrixFault) => {
+    const noBrowser = matrixFault === "old-placeholder" || matrixFault === "executed-placeholder";
+    const input = ordinarySelection(!noBrowser);
+    const result = await collectGoalEvidence(input, provider({ ordinary: true, noBrowser, matrixFault }), now, verifyPlan(input));
+    expect(result.complete).toBe(false);
+    expect(result.runs[0].issues).toEqual(expect.arrayContaining([expect.objectContaining({
+      code: matrixFault === "missing" ? "MISSING_JOB" : matrixFault === "duplicate" ? "DUPLICATE_JOB" : "UNPLANNED_JOB",
+    })]));
+  });
+
+it("rejects two artifacts claiming the same selected shard", async () => {
+  const input = ordinarySelection();
+  const result = await collectGoalEvidence(input, provider({ ordinary: true, duplicateShardArtifact: true }), now, verifyPlan(input));
+  expect(result.complete).toBe(false);
+  expect(result.runs[0].attempts[0].jobs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ check: "ordinary-9", outcome: "INCOMPLETE", artifact_issue: "ARTIFACT_MISSING_OR_DUPLICATE" }),
+  ]));
+});
+
+it("recognizes all current and historical advisory observer names and preserves failure links", () => {
+  const names = [...ordinaryJobs.slice(9), "unit (shard 3/3)", "e2e (shard 4/4)", providerShape.skipped_matrix_name];
+  for (const name of names) {
+    const source = { id: 24, attempt: 1, status: "completed", conclusion: "failure" };
+    const result = classifyObservation(source, [{
+      id: 123, name, run_id: 24, run_attempt: 1, status: "completed", conclusion: "failure",
+    }]);
+    expect(result).toMatchObject({
+      classification: "REVIEW_FAILURE", evidence: { non_success: [{
+        name, conclusion: "failure", url: "https://github.com/" + repo + "/actions/runs/24/job/123",
+      }] },
+    });
+  }
+});
 
 it("requires an independently approved plan and current control identity and rejects manual-only completion", async () => {
   const manual = await collectGoalEvidence(selection, provider(), now, verifyPlan(selection));
@@ -495,6 +607,10 @@ it("requires fresh independent semantic and visual attestations of the complete 
   const altered = structuredClone(collection);
   altered.runs[0].attempts[0].jobs[0].checkout.log_digest = "b".repeat(64);
   expect(householdReadiness({ collection: altered, registryBytes, now, reviews, verify }).review.visual).toBe("pending");
+  const changedInputs = { ...collection, inputs: pins.map(pin => pin.path === shardInputPaths[0]
+    ? { ...pin, digest: "0".repeat(64) } : pin) };
+  expect(householdReadiness({ collection: changedInputs, registryBytes, now, reviews, verify }).review)
+    .toEqual({ semantic: "pending", visual: "pending" });
   const self = { ...signed, actor: selection.implementer.actor };
   expect(householdReadiness({ collection, registryBytes, now, reviews: { visual: self }, verify: () => true })
     .review.visual).toBe("pending");
@@ -677,15 +793,18 @@ it("refuses zero discovered tests and a mismatched verification plan", async () 
   await expect(collectGoalEvidence({ ...selection, plan: plan.slice(1) }, provider(), now)).rejects.toThrow("PLAN_INVENTORY");
 });
 
-it("rejects an ordinary plan that quietly omits a shard from its authoritative inventory", async () => {
-  const shortened = ordinaryJobs.slice(0, -1).map((job, index) => {
-    const required = ["verification-plan", "test"].includes(job);
-    return { id: "ordinary-" + index, job, workflow: ordinary.id, required, artifact_required: false,
-      selection: required ? "selected" : "excluded" };
-  });
-  await expect(collectGoalEvidence({ ...selection, workflows: [ordinary], plan: shortened,
-    candidate: { ...selection.candidate, verification_plan_digest: digest(shortened) } }, provider(), now))
-    .rejects.toThrow("WORKFLOW_JOB_INVENTORY");
+it("rejects short, historical and mixed ordinary plans", async () => {
+  const old = [
+    ...ordinaryPlan.slice(0, 9),
+    ...ordinaryPlan.slice(9, 12).map(check => ({ ...check, job: check.job.replace("/6", "/3") })),
+    ...ordinaryPlan.slice(15, 19).map(check => ({ ...check, job: check.job.replace("/8", "/4") })),
+  ];
+  const mixed = ordinaryPlan.map(check => check.job === "unit (shard 1/6)" ? { ...check, job: "unit (shard 1/3)" } : check);
+  for (const incomplete of [ordinaryPlan.slice(0, -1), old, mixed]) {
+    await expect(collectGoalEvidence({ ...selection, workflows: [ordinary], plan: incomplete,
+      candidate: { ...selection.candidate, verification_plan_digest: digest(incomplete) } }, provider(), now))
+      .rejects.toThrow("WORKFLOW_JOB_INVENTORY");
+  }
 });
 
 it("rejects unsafe, duplicate, link, oversized and ambiguous archive data offline", () => {
