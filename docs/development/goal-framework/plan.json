@@ -47,11 +47,11 @@
     {"id": "GF-04", "issue": 366, "phase": "P2", "title": "Evidence and household readiness", "branch": "codex/goal-framework-04-evidence", "depends_on": [363], "requirements": ["GF-R13", "GF-R15", "GF-R16"], "verification": ["GF-V13", "GF-V15", "GF-V16"], "dependency_policy": "locked"},
     {"id": "GF-05", "issue": 367, "phase": "P2", "title": "Usage, reservations and context", "branch": "codex/goal-framework-05-resources", "depends_on": [363], "requirements": ["GF-R10", "GF-R11", "GF-R12", "GF-R19"], "verification": ["GF-V10", "GF-V11", "GF-V12", "GF-V19"], "dependency_policy": "locked"},
     {"id": "GF-06", "issue": 368, "phase": "P3", "title": "Certified hybrid adapters", "branch": "codex/goal-framework-06-adapters", "depends_on": [364, 365, 366, 367], "requirements": ["GF-R06", "GF-R07", "GF-R09", "GF-R12", "GF-R22", "GF-R23"], "verification": ["GF-V06", "GF-V07", "GF-V09", "GF-V12", "GF-V22", "GF-V23"], "dependency_policy": "locked"},
-    {"id": "GF-07", "issue": 369, "phase": "P3", "title": "Parallel orchestration pilot", "branch": "codex/goal-framework-07-orchestration", "depends_on": [368], "requirements": ["GF-R08", "GF-R09", "GF-R14", "GF-R21", "GF-R24"], "verification": ["GF-V08", "GF-V09", "GF-V14", "GF-V21", "GF-V24"], "dependency_policy": "locked"},
-    {"id": "GF-08", "issue": 370, "phase": "P4", "title": "Delegated merge and UAT gates", "branch": "codex/goal-framework-08-merge", "depends_on": [369], "requirements": ["GF-R16", "GF-R18", "GF-R22", "GF-R23"], "verification": ["GF-V16", "GF-V18", "GF-V22", "GF-V23"], "dependency_policy": "locked"},
+    {"id": "GF-07", "issue": 369, "phase": "P3", "title": "Parallel orchestration pilot", "branch": "codex/goal-framework-07-orchestration", "depends_on": [364, 365, 366, 367], "requirements": ["GF-R08", "GF-R09", "GF-R14", "GF-R21", "GF-R24"], "verification": ["GF-V08", "GF-V09", "GF-V14", "GF-V21", "GF-V24"], "dependency_policy": "locked"},
+    {"id": "GF-08", "issue": 370, "phase": "P4", "title": "Delegated merge and UAT gates", "branch": "codex/goal-framework-08-merge", "depends_on": [368, 369], "requirements": ["GF-R16", "GF-R18", "GF-R22", "GF-R23"], "verification": ["GF-V16", "GF-V18", "GF-V22", "GF-V23"], "dependency_policy": "locked"},
     {"id": "GF-09", "issue": 371, "phase": "P4", "title": "Optimization, mutation and final pilot", "branch": "codex/goal-framework-09-optimization", "depends_on": [369, 370], "requirements": ["GF-R17", "GF-R19", "GF-R20", "GF-R21", "GF-R22", "GF-R24"], "verification": ["GF-V17", "GF-V19", "GF-V20", "GF-V21", "GF-V22", "GF-V24"], "dependency_policy": "manifest_edit"}
   ],
-  "delivery_waves": [[363], [367, 366], [365], [364], [368], [369], [370], [371]],
+  "delivery_waves": [[363], [367, 366], [365], [364], [369], [368], [370], [371]],
   "audit_controls": [
     {"id": "GF-A01", "issues": [363, 367, 368]},
     {"id": "GF-A02", "issues": [365, 369]},

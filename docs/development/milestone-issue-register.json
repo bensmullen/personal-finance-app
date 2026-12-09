@@ -1243,7 +1243,10 @@
       "owner_stage": "engineering-goal-framework-gf-07",
       "blocking_gate": "GOAL_FRAMEWORK_P3",
       "depends_on": [
-        368
+        364,
+        365,
+        366,
+        367
       ],
       "spec_requirement_ids": [
         "GF-R08",
@@ -1252,13 +1255,14 @@
         "GF-R21",
         "GF-R24"
       ],
-      "scope": "Parallel orchestration pilot for approved bounded goal orchestration; preserve financial, authorization and human UAT boundaries."
+      "scope": "Supervised operational MVP begins after accepted P2 using read-only observation and existing operator-owned V3; full parallel pilot and closure require accepted GF-06 native certification. Preserve financial, authorization and human UAT boundaries."
     },
     {
       "issue_number": 370,
       "owner_stage": "engineering-goal-framework-gf-08",
       "blocking_gate": "GOAL_FRAMEWORK_P4",
       "depends_on": [
+        368,
         369
       ],
       "spec_requirement_ids": [
