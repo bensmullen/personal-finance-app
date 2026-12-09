@@ -1,6 +1,7 @@
 import { executeForecastWorkerRequest as calculate } from "../../src/application/interactiveForecast.js";
-import { inspectMonthlyMoney } from "../../src/application/monthlyMoney.js";
-import { householdEvidenceProof, householdEvidenceSelectionMeasurements, restoreHouseholdEvidencePoints, inspectMortgageWindow, type HouseholdEvidenceProof, type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
+import { inspectSelectedMonthlyMoney } from "../../src/application/monthlyMoney.js";
+import { householdEvidenceProof, inspectSelectedMortgageWindow, type HouseholdEvidenceMeasurements, type HouseholdEvidenceProof,
+  type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
 import { runPersonalForecast } from "../../src/application/personalMvp.js";
 import type { PerformanceClock } from "../../src/application/performance.js";
 import { sampledJsHeapBytes } from "../../src/application/performance.js";
@@ -70,27 +71,33 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     const observation = { now: () => clock.now(), phase: (phase: import("../../src/application/mortgageChartData.js").HouseholdEvidencePhase,
       counts?: EvidenceWorkerResponse["verification"]) => { if (counts) verification = counts; report(phase); },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
-    const points = restoreHouseholdEvidencePoints(basis, message, message.points, message.fingerprint, diagnosticCatalogs,
-      observation, model);
-    sourceIdentityMatched = true;
-    const restoredAt = now();
-    report("restored", { ...householdEvidenceSelectionMeasurements(basis, message, message.points.length, model),
-      ...(restore === undefined ? {} : { restore }) });
-    const point = points[0];
-    if (!point) throw new Error("Selected forecast period is unavailable.");
+    const { version, encoded, integrity } = basis;
+    const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };
+    const onRestored = (measurements: HouseholdEvidenceMeasurements) => {
+      admitted.selection = measurements;
+      sourceIdentityMatched = true;
+      admitted.restoredAt = now();
+      report("restored", { ...measurements, ...(restore === undefined ? {} : { restore }) });
+    };
     const result = message.operation === "monthly_evidence"
-      ? { detail: inspectMonthlyMoney(point, model, { ...observation, record() {} }) }
-      : { window: inspectMortgageWindow(points, message.liabilityId, { ...observation, record() {} }, model) };
+      ? { detail: inspectSelectedMonthlyMoney(basis, message, diagnosticCatalogs, observation, model, onRestored) }
+      : { window: inspectSelectedMortgageWindow(basis, message, diagnosticCatalogs, observation, model, onRestored) };
+    const { selection, restoredAt } = admitted;
+    if (selection === undefined) throw new Error("Selected forecast period is unavailable.");
     const projectedAt = now();
     const heap = sampledJsHeapBytes();
-    const measurements = { ...householdEvidenceSelectionMeasurements(basis, message, points.length, model),
+    const measurements = { ...selection,
       ...(restore === undefined ? {} : { restore }),
       ...(started === undefined || restoredAt === undefined ? {} : { restoreAndSourceValidationMs: Math.max(0, restoredAt - started) }),
       ...(restoredAt === undefined || projectedAt === undefined ? {} : { replayAndProjectionMs: Math.max(0, projectedAt - restoredAt) }),
       ...(heap === undefined ? {} : { workerHeapAfterBytes: heap }) };
     report("projected");
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
+    if (basis.version !== version || basis.encoded !== encoded || basis.integrity !== integrity)
+      throw new Error("Evidence proof changed before release");
     restoreHouseholdForecastEvidence(basis, model);
+    if (basis.version !== version || basis.encoded !== encoded || basis.integrity !== integrity)
+      throw new Error("Evidence proof changed during release");
     return response;
   } catch {
     if (source === boundSource) source = undefined;

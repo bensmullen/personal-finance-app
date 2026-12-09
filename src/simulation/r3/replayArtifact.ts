@@ -9,6 +9,7 @@ import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHis
   inheritedMedicareOpeningAddresses,
   restoreInheritedMedicareOpeningAddresses,
   isMixedMedicareAuthorityParticipant,
+  isSsaMedicareAuthorityParticipant,
   qualifyHouseholdMedicareRunScope,
   assertRetirementDistributionHistoryPreserved,
   type AuthoritativeCheckpointDelta, type AuthoritativeState } from "../../state/index.js";
@@ -253,12 +254,12 @@ const restoreCheckpointDeltas = (deltas: readonly CheckpointDelta[], opening: Au
   const checkpoints = deltas.map(({ records, identities, ...checkpoint }) => {
     if (!records || !identities) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: malformed checkpoint");
     if (frontier === undefined) assertLegacyMedicareDelta({ records, identities });
-    before = restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe);
-    assertSourceHistoryPreserved(receiptHistory, before);
     // The first delta is relative to an empty state and includes opening
     // history. Check the frontier of newly committed records only.
     assertSourceFrontier(records, context, checkpoint.at, opening);
-    frontier?.advance(receiptHistory, before, { start: at, end: checkpoint.at });
+    before = frontier === undefined ? restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe)
+      : frontier.restoreCheckpointDelta(receiptHistory, { records, identities }, { start: at, end: checkpoint.at }, observe);
+    assertSourceHistoryPreserved(receiptHistory, before);
     at = checkpoint.at;
     receiptHistory = before;
     return { ...checkpoint, state: before };
@@ -365,8 +366,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     checkpointEqualityComparisons: comparisons, encodedValues: graph.encodedValues, encodedBytes: new TextEncoder().encode(encoded).byteLength,
     materializedCheckpointStates: materialized }); } catch { /* Measurement only. */ }
   if (mixed && modeledPayroll !== undefined) qualifyModelBasis(modeledPayroll, kernel.executable, runContext, independentSource);
-  const recheckSsa = retainPrivateBasis && !sourcedLoans && mixed
-    ? validateReplaySsaOccurrences(forecast, terminal, roots, admitMixedReplayPrefix(forecast, terminal, roots)) : undefined;
+  const recheckSsa = retainPrivateBasis && !sourcedLoans && mixed ? retainedMixedSsaRecheck(forecast, terminal, roots) : undefined;
   observeHouseholdForecastSources(forecast);
   if (retainPrivateBasis && !sourcedLoans) {
     restoredArtifacts.set(artifact, { version: artifact.version, encoded, integrity, forecast, modeledPayroll,
@@ -374,6 +374,16 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   }
   return artifact;
 };
+
+function retainedMixedSsaRecheck(forecast: HouseholdForecastSummaryResult, terminal: AuthoritativeState,
+  roots: readonly HouseholdReplayCheckpoint[]): () => void {
+  // Export only reaches here with the producing scheduler's exact registered
+  // roots. The mixed due frontier was checked on each commit and the complete
+  // scope and month publishers are observed again at export and warm restore.
+  const legacy = forecast.replay.kernel.executable.participants?.some(isSsaMedicareAuthorityParticipant) ||
+    Object.values(terminal.ssaMedicarePayments ?? {}).some(receipt => receipt.version !== "ssa-medicare-payment/v4");
+  return legacy ? validateReplaySsaOccurrences(forecast, terminal, roots, admitMixedReplayPrefix(forecast, terminal, roots)) : () => {};
+}
 
 function advanceMedicareReplay(frontier: NonNullable<ReturnType<typeof indexHouseholdMedicareFrontier>>,
   before: { readonly state: AuthoritativeState; readonly at: Instant }, after: { readonly state: AuthoritativeState; readonly at: Instant }) {
@@ -502,12 +512,12 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     sourceHistoryState = measure("checkpointRestoreValidationMs", () => {
       if (frontier === undefined) assertLegacyMedicareDelta(terminalDelta);
       const boundary = checkpoints.at(-1)?.state ?? sourceHistoryState;
-      const terminal = restoreAuthoritativeCheckpointDelta(boundary, terminalDelta, observeChanges);
-      assertSourceHistoryPreserved(boundary, terminal);
       const closing = restored.periods.at(-1);
       assertSourceFrontier(terminalDelta.records, restored.runContext, terminalAt);
-      if (frontier) advanceMedicareReplay(frontier, { state: boundary, at: checkpoints.at(-1)?.at ?? restored.runContext.simulationStart },
-        { state: terminal, at: terminalAt });
+      const terminal = frontier === undefined ? restoreAuthoritativeCheckpointDelta(boundary, terminalDelta, observeChanges)
+        : frontier.restoreCheckpointDelta(boundary, terminalDelta,
+          { start: checkpoints.at(-1)?.at ?? restored.runContext.simulationStart, end: terminalAt }, observeChanges);
+      assertSourceHistoryPreserved(boundary, terminal);
       if (closing !== undefined) {
         const metrics = householdExecutionMetrics(terminal, restored.runContext.baseCurrency, admittedExecutable);
         if (!metrics.cash.equals(closing.cash) || !metrics.investmentValue.equals(closing.investmentValue) ||
@@ -523,7 +533,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       ownsHelocServicingParticipant(participant) || participant.portableCodec === "d2-retirement-cash/v3") ?? false);
   const { recheckSsa, recheckFixedLoans } = measure("sourceRequalificationMs", () => {
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, frontier);
-    if (observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
+    if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
       mixed ? restored.terminalExecution : undefined) };
   });

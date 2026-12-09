@@ -312,7 +312,6 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     for (const check of checks) check();
     verifyRoute();
   };
-  verify();
   const expenseLineage = Object.freeze([...new Set([
     ...source.document.request.premiums.coverages.flatMap(coverage => [coverage.id, coverage.quote.quoteId]),
     ...source.obligations.flatMap(obligation => [obligation.claimId, `d2:medicare-bank-key:${obligation.claimId}`]),

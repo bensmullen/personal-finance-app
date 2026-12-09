@@ -691,13 +691,17 @@ export function qualifyMedicareRouteEventPlan(input: MedicareRouteEventPlanInput
 /** Prepare a conditional month against the actual registered native event originals. */
 export function prepareMedicareRouteMonthDescriptor(input: MedicareRouteNativeMonthInput,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  return qualifyNativeMonth(input, observation);
+  const result = qualifyNativeMonth(input, observation);
+  result.verify();
+  return result;
 }
 
 /** Reconstruct the entire historical descriptor at the supplied observation. */
 export function qualifyMedicareRouteMonthDescriptor(descriptor: MedicareRouteMonthDescriptor,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  return qualifyNativeMonth(descriptor, observation, descriptor);
+  const result = qualifyNativeMonth(descriptor, observation, descriptor);
+  result.verify();
+  return result;
 }
 
 function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: Observation,

@@ -46,19 +46,19 @@ export function publishedMixedRun(counts: readonly number[], options: {
     // The publisher decides the complete month set from original source choices.
     // Compile commitments before constructing any consumer or reading artifact wire.
     const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+    const qualified = months.map(month => prepareMedicareRouteMonthDescriptor(month.input));
     const publication: MedicareRouteRunScopeOriginal = { version: medicareRouteRunScopeVersion,
       sourceId: `selected:${runId}`, revisionId: "v1", issuer: "synthetic-route-run-publisher",
       publishedAt: published, knownAt: published, status: "active",
       selection: { runId, scenarioId, householdId: household, asOf, dataCutoff, simulationStart, simulationEnd, baseCurrency: "USD",
-        months: months.map(month => {
-          const { monthKey, digest } = prepareMedicareRouteMonthDescriptor(month.input).descriptor;
+        months: qualified.map(({ descriptor }) => {
+          const { monthKey, digest } = descriptor;
           return { monthKey, descriptorDigest: digest };
         }) } };
     book.publishScope(runId, [publication]);
-    return { context, months, count, publication };
+    return { context, months, count, publication, qualified };
   });
-  const build = ({ context, months, count }: typeof runs[number]) => {
-    const qualified = months.map(month => prepareMedicareRouteMonthDescriptor(month.input));
+  const build = ({ context, qualified, count }: typeof runs[number]) => {
     const participant = createMixedMedicareRouteParticipant({ scope: readMedicareRouteRunScope(context).reference!,
       descriptors: qualified.map(month => month.descriptor) });
     const accounts = Object.fromEntries([0, 1, 4, 5].map(n => [bank(n), { id: bank(n), kind: "checking" as const,
@@ -97,15 +97,23 @@ if (path !== undefined) {
     readonly message: ReturnType<typeof mixedEvidenceRequest>["message"]; readonly revoke: boolean };
   const fixture = input.source ? publishedMixedRun([input.count], { variants: true }) : undefined;
   const clock = { now: () => 0 };
-  const worker = executeForecastWorkerRequest(input.message, clock, progress => {
-    if (input.revoke && progress.outcome === "progress" && progress.phase === "projected")
-      fixture!.book.controls.medicare = () => undefined;
+  const { artifact, message } = input;
+  const proposed = message.source.basis;
+  if (proposed.version !== artifact.version || proposed.encoded !== artifact.encoded || proposed.integrity !== artifact.integrity)
+    throw new Error("The worker request must select the exact transported artifact");
+  const request = { ...message, source: { ...message.source, basis: Object.freeze(artifact) } };
+  let projected = false;
+  const worker = executeForecastWorkerRequest(request, clock, progress => {
+    if (progress.outcome === "progress" && progress.phase === "projected") {
+      projected = true;
+      if (input.revoke) fixture!.book.controls.medicare = () => undefined;
+    }
   });
   try {
-    const cold = restorePortableHouseholdReplayArtifact(input.artifact);
-    const selected = replayHouseholdForecastWindow(cold, input.selected);
-    process.stdout.write(JSON.stringify({ worker, state: canonicalSerialize(selected.state), periods: canonicalSerialize(selected.periods) }));
-  } catch {
-    process.stdout.write(JSON.stringify({ worker, rejected: true }));
+    const restored = restorePortableHouseholdReplayArtifact(artifact);
+    const selected = replayHouseholdForecastWindow(restored, input.selected);
+    process.stdout.write(JSON.stringify({ worker, projected, state: canonicalSerialize(selected.state), periods: canonicalSerialize(selected.periods) }));
+  } catch (error) {
+    process.stdout.write(JSON.stringify({ worker, projected, rejected: true, replayError: error instanceof Error ? error.message : String(error) }));
   }
 }

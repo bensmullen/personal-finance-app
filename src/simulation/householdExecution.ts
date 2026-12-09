@@ -1441,7 +1441,7 @@ export const observeHouseholdForecastSources = (forecast: Pick<HouseholdForecast
 /** Private committed root for encoding a delta against the last checkpoint. */
 export const householdReplayTerminalRoot = (forecast: HouseholdForecastSummaryResult): AuthoritativeState => {
   const root = forecastTerminalRoots.get(forecast.replay);
-  if (isMixedReplayKernel(forecast.replay.kernel) && root === undefined)
+  if (isMixedReplayKernel(forecast.replay.kernel) && (root === undefined || !forecastCheckpoints.has(forecast)))
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing committed mixed Medicare root");
   const snapshot = snapshotAuthoritativeCheckpoint(root ?? forecast.state, forecastCheckpoints.get(forecast)?.at(-1)?.state);
   if (root !== undefined && isMixedReplayKernel(forecast.replay.kernel)) {
@@ -1793,7 +1793,9 @@ export const replayHouseholdForecastWindow = (
   let verifyMedicareRelease: (() => void) | undefined;
   try {
     const admission = restoredReplayAdmission.get(forecast.replay);
-    if (phase !== undefined) observeForecastSourceRoot(forecast);
+    // Mixed replay admits the execution sources below and independently
+    // reobserves the archived basis after the last replay callback.
+    if (phase !== undefined && !isMixedReplayKernel(kernel)) observeForecastSourceRoot(forecast);
     else admission?.history?.admitModel?.();
     const checkpoint = (forecastCheckpoints.get(forecast) ?? []).filter(value => value.at <= selectedWindow.start).at(-1);
     report("replay_started");

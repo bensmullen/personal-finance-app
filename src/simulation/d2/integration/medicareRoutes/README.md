@@ -363,5 +363,15 @@ return, including after measurement callbacks. Full historical and current
 source checks at actual release boundaries supplement the compact checks.
 Separate publisher observations provide no cross-publisher atomicity.
 
+State validation shares a private month census within each candidate, delta
+admission, or outward observation. Its clocks are fixed for the duration of
+the check. The census keeps the dedicated month and generic paid-expense
+qualifications distinct and re-reads both before release. Immutable checkpoint
+ancestry avoids walking unchanged records when the next snapshot is sealed.
+Cold replay still executes the committed prefix independently and compares the
+actual journal, identities, summaries and runtime. Warm evidence workers
+calculate selection counters from the admitted points and reobserve the exact
+original sources after their final reporting callback.
+
 This is an opt-in backend and evidence inspection capability. C1 and C3 under
 #148 and the #149, #120 and #350 acceptance gates remain required.

@@ -11,7 +11,7 @@ import { medicareRouteHistoryDigest, medicareRouteOriginalDigest, medicareRouteO
   type MedicareRouteOriginalPublication, type MedicareRouteOriginalReference, type MedicareRouteQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { coordinateSocialSecurity } from "../../../../src/simulation/d2/retirement/benefits/coordination/index.js";
 import type { SsaOriginalHistory, SsaOriginalProvider, SsaOriginalPublication } from "../../../../src/simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
-import { pin, publication } from "../../retirement/benefits/ssaOriginalBinding/fixtures.js";
+import { pin, publication } from "../../retirement/benefits/ssaOriginalBinding/publicationFixtures.js";
 import { bank, household, person, request, source } from "../medicareBank/scenario.js";
 
 export const cutoff = instant("2026-01-01T00:00:00.000Z");

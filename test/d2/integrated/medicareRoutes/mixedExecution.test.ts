@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { domainId } from "../../../../src/identity/index.js";
 import { claimId } from "../../../../src/semantics/identity.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
@@ -60,18 +60,28 @@ function unrelatedCash(date: string, account = bank(1), payer = person(2)): Vert
 }
 
 describe("scheduled mixed Medicare execution", () => {
+  const timings: { witness: string; ms: number }[] = [];
+  const measure = <T>(witness: string, action: () => T): T => {
+    const start = performance.now();
+    try { return action(); }
+    finally { timings.push({ witness, ms: Math.round(performance.now() - start) }); }
+  };
+  afterAll(() => console.info("Mixed Medicare execution phases", JSON.stringify(timings)));
+  let baseline: ReturnType<typeof captureBaseline> | undefined;
+  let independentBaseline: ReturnType<typeof captureBaseline> | undefined;
+  function captureBaseline(result: ReturnType<typeof runCompiledHouseholdProjection>) {
+    return Object.freeze({ state: canonicalSerialize(result.state), runMetadata: canonicalSerialize(result.runMetadata),
+      periods: Object.freeze(result.periods.map(summarizeHouseholdPeriod)) });
+  }
+  const readBaseline = () => baseline ??= measure("all-route detail", () => captureBaseline(runCompiledHouseholdProjection(request)));
+  const readIndependent = () => independentBaseline ??= measure("all-route reference", () => captureBaseline(reference(request)));
+
   it("commits actual gross, deductions, net and all-or-none BANK outcomes with exact due and journal identities", () => {
-    const actual = runCompiledHouseholdProjection(request);
-    const independent = reference(request);
-    const summary = runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
+    const actual = measure("all-route detail", () => runCompiledHouseholdProjection(request));
+    baseline = captureBaseline(actual);
     expect(actual.reachedThrough).toBe(f.context.simulationEnd);
     expect(actual.stoppedAt).toBeUndefined();
     expect(actual.status).toBe("incomplete"); // Unsupported tax outputs remain visible.
-    expect(equalHouseholdReplaySummaries(actual.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
-    expect(equalHouseholdReplaySummaries(independent.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
-    expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(actual.state));
-    expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(actual.state));
-    expect(canonicalSerialize(independent.runMetadata)).toBe(canonicalSerialize(actual.runMetadata));
 
     const oracles = [
       ["1500", "210.17", "130.17", "0", "1574.77"],
@@ -118,6 +128,20 @@ describe("scheduled mixed Medicare execution", () => {
     expect(() => assertMedicareRouteHistoryRuntimeInactive(actual.state)).toThrow();
     expect(() => createIndexedExecutionState(actual.state)).toThrow();
     expect(() => applyAccountingTransactionAtomically(actual.state, ssa)).toThrow(/execution mode/);
+  });
+
+  it("matches the independent reference state and run identity for all mixed routes", () => {
+    const actual = readBaseline(), independent = readIndependent();
+    expect(independent.state).toBe(actual.state);
+    expect(independent.runMetadata).toBe(actual.runMetadata);
+  });
+
+  it("matches both detailed evaluators in the optimized summary for all mixed routes", () => {
+    const actual = readBaseline(), independent = readIndependent();
+    const summary = measure("all-route summary", () => runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context }));
+    expect(equalHouseholdReplaySummaries(actual.periods, summary.periods)).toBe(true);
+    expect(equalHouseholdReplaySummaries(independent.periods, summary.periods)).toBe(true);
+    expect(canonicalSerialize(summary.state)).toBe(actual.state);
   });
 
   it("requalifies returned states at exact original and later observation clocks", () => {
@@ -173,7 +197,7 @@ describe("scheduled mixed Medicare execution", () => {
     amount(actual.periods[0]!.cashFlow!.expenseCashSettlement, "140.17");
   });
 
-  it("runs canonical loan service and valuation after mixed archive appends", () => {
+  function canonicalLoanAndValuation() {
     const primitive = (n: number) => domainId("primitive-instance", uuid(9900 + n));
     const principal = domainId("liability", uuid(9901)), interest = domainId("liability", uuid(9902));
     const position = domainId("position", uuid(9903)), account = bank(5);
@@ -192,25 +216,43 @@ describe("scheduled mixed Medicare execution", () => {
       [principal]: { id: principal, balance: money("100") }, [interest]: { id: interest, balance: money("0") } }, positions: {
       [position]: { id: position, accountId: account, price: money("100"), quantity: Quantity.parse("1", SHARE), carryingValue: money("100") },
     } });
-    const compiled = { ...request.compiled, reconciledOpeningState: opening,
+    return { ...request.compiled, reconciledOpeningState: opening,
       investmentInput: { householdId: household, ownerId: person(1), baseCurrency: USD, valuationAccountingPolicy: "economic_only" as const,
         ruleCatalog: [], transfers: [], purchases: [], fees: [], returns: [{ targetPositionId: position, accountId: account,
           rate: Rate.fromDecimal("0.01", rateConvention.periodic(calendarMonth)), returnBasis: { kind: "periodic" as const, period: calendarMonth },
           timing: "end_of_period_on_opening_quantity" as const, priceRounding: rounding, primitiveIds: { compounding: primitive(8), markToMarket: primitive(9) } }] },
       liabilityInput: { householdId: household, ownerId: person(), baseCurrency: USD, loans: [loan] },
     };
-    const result = runCompiledHouseholdProjection({ ...request, compiled });
-    const independent = reference({ ...request, compiled });
-    const summary = runHouseholdForecastSummary({ kernel: compileHouseholdKernel(compiled, f.context.simulationStart), runContext: f.context });
+  }
+
+  let loanAndValuation: ReturnType<typeof captureBaseline> | undefined;
+  it("runs canonical loan service and valuation after mixed archive appends", () => {
+    const compiled = canonicalLoanAndValuation();
+    const result = measure("loan and valuation detail", () => runCompiledHouseholdProjection({ ...request, compiled }));
+    loanAndValuation = captureBaseline(result);
     expect(result.stoppedAt).toBeUndefined();
     amount(result.periods[0]!.investmentValue, "101");
     amount(result.periods[0]!.liability!.principalReduction, "50");
-    amount(result.state.liabilities[principal]!.balance, "0");
-    expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(independent.state));
-    expect(equalHouseholdReplaySummaries(result.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
+    amount(result.state.liabilities[compiled.liabilityInput.loans[0]!.principalLiabilityId]!.balance, "0");
   });
 
-  it("preserves disjoint native-v3 SSA opening receipts through mixed scheduling and portable admission", () => {
+  it("matches the reference with canonical loan service and valuation after mixed archive appends", () => {
+    const compiled = canonicalLoanAndValuation();
+    const actual = loanAndValuation ??= measure("loan and valuation detail", () => captureBaseline(runCompiledHouseholdProjection({ ...request, compiled })));
+    const independent = measure("loan and valuation reference", () => reference({ ...request, compiled }));
+    expect(actual.state).toBe(canonicalSerialize(independent.state));
+  });
+
+  it("matches the summary with canonical loan service and valuation after mixed archive appends", () => {
+    const compiled = canonicalLoanAndValuation();
+    const actual = loanAndValuation ??= measure("loan and valuation detail", () => captureBaseline(runCompiledHouseholdProjection({ ...request, compiled })));
+    const summary = measure("loan and valuation summary", () =>
+      runHouseholdForecastSummary({ kernel: compileHouseholdKernel(compiled, f.context.simulationStart), runContext: f.context }));
+    expect(equalHouseholdReplaySummaries(actual.periods, summary.periods)).toBe(true);
+  });
+
+  let disjointSsaSummary: ReturnType<typeof buildDisjointSsaSummary> | undefined;
+  function buildDisjointSsaSummary() {
     const earlier = fixture.legacySsaOpening!;
     const descriptor = prepareMedicareRouteMonthDescriptor(earlier.input).descriptor;
     const context = createRunContext({ ...f.context, runId: earlier.input.runId, scenarioId: earlier.input.scenarioId,
@@ -229,7 +271,20 @@ describe("scheduled mixed Medicare execution", () => {
     const compiled = { ...request.compiled, reconciledOpeningState: createAuthoritativeState(prior.state) };
     const summary = runHouseholdForecastSummary({ kernel: compileHouseholdKernel(compiled, f.context.simulationStart), runContext: f.context });
     expect(canonicalSerialize(summary.state.ssaMedicarePayments![receipt.id])).toBe(canonicalSerialize(receipt));
-    expect(restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary)).periods).toHaveLength(5);
+    return summary;
+  }
+
+  it("preserves disjoint native-v3 SSA opening receipts through mixed scheduling", () => {
+    disjointSsaSummary = measure("disjoint native-v3 opening and mixed summary", buildDisjointSsaSummary);
+  });
+
+  it("admits the exact portable mixed summary with a disjoint native-v3 opening receipt", () => {
+    const summary = disjointSsaSummary ??= measure("disjoint native-v3 opening and mixed summary", buildDisjointSsaSummary);
+    measure("disjoint native-v3 portable admission", () =>
+      expect(restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary)).periods).toHaveLength(5));
+  });
+
+  it("refuses a native-v3 participant for an already selected mixed recipient and month", () => {
     const current = f.qualified[0]!.descriptor.ssa[0]!;
     const competing = createSsaMedicareParticipant({ householdId: household, personId: current.personId, payments: [], nativePayments: [current] });
     expect(() => runCompiledHouseholdProjection({ ...request, participants: [competing] })).toThrow(/overlaps the independently selected mixed/);

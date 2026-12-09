@@ -23,11 +23,21 @@ describe("mixed Medicare due and replay growth", () => {
     const cases = fixture.runs.map((run, index) => {
       const f = fixture.build(run);
       const ownerMeters = (month: typeof run.months[number]) => ({ ...month.publishers.meter, ...month.meter, paidExpense: month.paidExpenseMeter });
+      const ownerNames = Object.keys(ownerMeters(run.months[0]!));
       const measureOwners = () => fixture.runs.map(entry => entry.months.map(month =>
         Object.values(ownerMeters(month)).map(value => ({ ...value }))));
+      const ownerDelta = (before: ReturnType<typeof measureOwners>, after: ReturnType<typeof measureOwners>) =>
+        Object.fromEntries(ownerNames.map((owner, i) => [owner, after[index]!.reduce((totals, row, month) => ({
+          reads: totals.reads + row[i]!.reads - before[index]![month]![i]!.reads,
+          bytes: totals.bytes + row[i]!.bytes - before[index]![month]![i]!.bytes,
+        }), { reads: 0, bytes: 0 })]));
       const beforeRun = counts();
+      const beforeProducerOwners = measureOwners();
+      const runStarted = performance.now();
       const result = runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
       const producer = statistics(beforeRun);
+      const producerMs = performance.now() - runStarted;
+      const afterProducerOwners = measureOwners();
       expect(result.reachedThrough).toBe(f.context.simulationEnd);
       expect(result.periods).toHaveLength(run.count);
       const rows = Object.values(result.state.medicareRouteDueCoverage!);
@@ -46,21 +56,27 @@ describe("mixed Medicare due and replay growth", () => {
 
       const beforeExport = counts();
       let wire!: ReplayExportMeasurement;
+      const exportStarted = performance.now();
       const artifact = createPortableHouseholdReplayArtifact(result, false, measurement => { wire = measurement; });
       const exporter = statistics(beforeExport);
+      const exportMs = performance.now() - exportStarted;
+      const afterExportOwners = measureOwners();
       const beforeImport = counts();
       const samples: ReplayRestoreMeasurement[] = [];
-      const observer = { now: () => 0, record: (measurement: ReplayRestoreMeasurement) => samples.push(measurement) };
+      const observer = { now: () => performance.now(), record: (measurement: ReplayRestoreMeasurement) => samples.push(measurement) };
+      const importStarted = performance.now();
       const cold = restorePortableHouseholdReplayArtifact(artifact, observer);
       const consumer = statistics(beforeImport);
+      const coldMs = performance.now() - importStarted;
       const beforeWarm = counts();
       const ownerReadsBeforeWarm = measureOwners();
+      const warmStarted = performance.now();
       expect(restorePortableHouseholdReplayArtifact(artifact, observer)).toBe(cold);
       const warm = statistics(beforeWarm);
+      const warmMs = performance.now() - warmStarted;
       const ownerReadsAfterWarm = measureOwners();
       for (let other = 0; other < fixture.runs.length; other++) if (other !== index)
         expect(ownerReadsAfterWarm[other]).toEqual(ownerReadsBeforeWarm[other]);
-      const ownerNames = Object.keys(ownerMeters(run.months[0]!));
       for (const [i, after] of ownerReadsAfterWarm[index]!.entries()) {
         const previous = ownerReadsBeforeWarm[index]![i]!;
         for (const owner of ["route", "a1", "rules", "enrollments", "returns", "determinations", "ssa", "medicare", "expense", "bank", "paidExpense"]) {
@@ -94,6 +110,12 @@ describe("mixed Medicare due and replay growth", () => {
         expect(Object.keys(delta.records.medicareRouteMonths!.set)).toHaveLength(12);
         expect(Object.keys(delta.records.medicareRouteDueCoverage!.set)).toHaveLength(48);
       }
+      console.info("Mixed Medicare growth phases", JSON.stringify({ months: run.count,
+        producer: { ms: producerMs, scope: producer, owners: ownerDelta(beforeProducerOwners, afterProducerOwners) },
+        export: { ms: exportMs, scope: exporter, owners: ownerDelta(afterProducerOwners, afterExportOwners) },
+        cold: { ms: coldMs, scope: consumer, owners: ownerDelta(afterExportOwners, ownerReadsBeforeWarm), phases: samples[0] },
+        warm: { ms: warmMs, scope: warm, owners: ownerDelta(ownerReadsBeforeWarm, ownerReadsAfterWarm) }, wire,
+      }));
       return { producer, exporter, consumer, warm, wire, consumerWork: samples[0]! };
     });
     for (const phase of ["producer", "exporter", "consumer", "warm"] as const)
