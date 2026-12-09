@@ -300,8 +300,8 @@ export function observeInheritedMedicareRouteScope(publisher: ScopePublisher,
   descriptor: MedicareRouteMonthDescriptor, observation: Observation) {
   const { runId, scenarioId, monthKey, digest, reference: { query } } = descriptor;
   const scope = readOriginalScope(publisher, { runId, asOf: query.asOf, dataCutoff: query.dataCutoff }, observation);
-  requireScope(scope.selection?.householdId === query.householdId && scope.selection?.scenarioId === scenarioId &&
+  requireScope(scope.reference && scope.selection?.householdId === query.householdId && scope.selection?.scenarioId === scenarioId &&
     scope.selection.months.some(month => month.monthKey === monthKey && month.descriptorDigest === digest),
   "Inherited Medicare month lacks its own original run publication");
-  return { selection: scope.selection, verify: scope.verify, verifyFreshness: scope.verifyFreshness };
+  return { reference: scope.reference, selection: scope.selection, verify: scope.verify, verifyFreshness: scope.verifyFreshness };
 }

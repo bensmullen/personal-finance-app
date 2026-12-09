@@ -103,9 +103,11 @@ describe("native Medicare month observation", () => {
     expect(irmaaOriginalDigest(byDate[1])).not.toBe(premiumPin.candidateDigest);
     expect(byDate[0]!.sources).toEqual(byDate[1]!.sources);
     const dates = new Set<string>();
-    book.controls.nativeLegal = query => { dates.add(query.eventAt); return undefined; };
+    book.controls.nativeLegal = (query, registered) => { dates.add(query.eventAt); return registered; };
     prepare(first.input);
     expect(dates).toEqual(new Set([collection.eventAt]));
+    book.controls.nativeLegal = () => undefined;
+    reject(() => prepare(first.input));
   });
 
   it("supports inverse routes and another named payer, with deterministic native event order", () => {
@@ -356,7 +358,7 @@ describe("native Medicare month observation", () => {
     for (const legal of [changedReturns, changedEnrollment]) {
       const candidate = proposeOriginalIrmaa({ events: [collection], originals: legal, deaths: [] }).candidates[0]!;
       expect(candidate.monthlySurcharge).toEqual(money("30"));
-      book.controls.nativeLegal = q => q.coverageId === query.coverageId ? legal : undefined;
+      book.controls.nativeLegal = (q, registered) => q.coverageId === query.coverageId ? legal : registered;
       book.controls.medicare = inv => ({ ...inv, originals: inv.originals.map(o => ({ ...o, document: { ...o.document,
         surchargeOriginals: o.document.surchargeOriginals.map(pin => pin.query.part === "part_d"
           ? { ...pin, candidateDigest: irmaaOriginalDigest(candidate) } : pin) } })) });

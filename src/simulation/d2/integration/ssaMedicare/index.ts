@@ -19,7 +19,7 @@ import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { MedicareCoordinationRequest } from "../../health/medicare/coordination/index.js";
 import type { coordinateSocialSecurity, CoordinatedPayableAward } from "../../retirement/benefits/coordination/index.js";
 import type { SsaMedicareOriginalSources } from "./originalSources.js";
-import { qualifyDistinctWage, wageStreamOriginal } from "../householdWages/index.js";
+import { recheckDistinctWages } from "./wageExclusivity.js";
 import type { ConfirmedMedicareBankPremium } from "../medicareBank/index.js";
 import { medicareBankCodecV2, medicareBankInventory, medicareBankV2, medicareRouteMonth } from "../medicareBank/routeInventory.js";
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
@@ -66,19 +66,6 @@ const boundToRun = (source: NativeSsaMedicareOriginalInput["context"], context: 
   source.runId === context.runId && source.asOf === context.asOf && source.dataCutoff === context.dataCutoff;
 function verifyDistinctWages(wages: readonly RecurringIncomeStream[], q: SsaMedicarePaymentFacts, context: RunContext): void {
   recheckDistinctWages(wages, q.payable, q.originalSources !== undefined, context);
-}
-export function recheckDistinctWages(wages: readonly RecurringIncomeStream[], p: SsaPayableEvidence,
-  hasOriginals: boolean, context: RunContext): void {
-  for (const wage of wages) {
-    if (wage.ownerId !== p.recipientId || wage.start > p.paymentAt || wage.end !== undefined && wage.end <= p.paymentAt) continue;
-    if (!hasOriginals) fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Wage exclusivity requires independently authenticated SSA originals");
-    if (wage.householdWageSource === undefined) fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Independent employer original required");
-    try {
-      qualifyDistinctWage(wage.householdWageSource!, wageStreamOriginal(wage), { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff,
-        householdId: domainId("household", p.householdId), personId: domainId("person", p.recipientId),
-        bankAccountId: wage.depositAccountId, direction: "credit", eventAt: p.paymentAt, eventId: `ssa-exclusivity:${p.paymentId}` });
-    } catch { fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Overlapping wage lacks independent current employer authority"); }
-  }
 }
 function nativeInput(event: NativeSsaMedicareOccurrence, householdId: string, context: RunContext, bankCashBefore: Money): NativeSsaMedicareOriginalInput {
   const { ssaPublisherId, medicarePublisherId, eventId, eventAt, personId, bankAccountId } = event;

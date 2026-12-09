@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { HouseholdForecastPoint } from "../../../../src/application/householdProjection.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
 import { calculationTraceId } from "../../../../src/lineage/index.js";
-import { createAuthoritativeState, indexHouseholdMedicareFrontier, qualifyHouseholdMedicareRunScope } from "../../../../src/state/index.js";
+import { cloneAuthoritativeState, createAuthoritativeState, indexHouseholdMedicareFrontier, qualifyHouseholdMedicareRunScope } from "../../../../src/state/index.js";
 import { canonicalSerialize, createInputFingerprint, createRunContext, runId, scenarioId,
   type RunContext } from "../../../../src/simulation/run.js";
 import { compileHouseholdKernel } from "../../../../src/simulation/r3/compiledHousehold.js";
@@ -128,6 +128,8 @@ describe("independently published Medicare run selection", () => {
       expect(operations).toHaveLength(1);
       const [operation] = operations;
       expect(operation!.descriptor).toMatchObject({ operationClass: "medicare_routes:inventory", resourceAccesses: [], dependsOn: [] });
+      expect(() => operation!.execute({ state: createAuthoritativeState({ ...state }), primitiveState: {} }, new Map()))
+        .toThrow(/outside its admitted period ancestry/);
       const result = operation!.execute({ state, primitiveState: {} }, new Map());
       expect(result.facts).toStrictEqual({});
       return result.state;
@@ -154,6 +156,38 @@ describe("independently published Medicare run selection", () => {
     expect(julyClosing.d2PostedTransactions).toBeUndefined();
     expect(opening.medicareRouteDueCoverage).toBeUndefined();
   });
+
+  it("reconstructs a due-free month at an original partial window when inheriting and restoring the archive", () => {
+    const partial = createRunContext({ ...context, runId: runId(uuid(914)), simulationStart: at("2026-06-02") });
+    book.publishScope(partial.runId, [publication(partial, [june, july])]);
+    const opening = createAuthoritativeState({ accounts: {
+      [bank(0)]: { id: bank(0), kind: "checking", ownerId: household, cash: money("120") },
+      [bank(4)]: { id: bank(4), kind: "checking", ownerId: household, cash: money("17.39") },
+    }, liabilities: { [payable("part_d")]: { id: payable("part_d"), balance: money("0") } } });
+    const partialFrontier = indexHouseholdMedicareFrontier(partial, opening,
+      [createMixedMedicareRouteParticipant(configuration(partial, [june, july]))])!;
+    const junePeriod = { start: partial.simulationStart, end: at("2026-07-01") };
+    const juneClosing = cloneAuthoritativeState(opening);
+    expect(partialFrontier.events(junePeriod)).toEqual([]);
+    partialFrontier.advance(opening, juneClosing, junePeriod);
+    const julyPeriod = { start: junePeriod.end, end: partial.simulationEnd };
+    const inventory = prepareMixedMedicareOperations(partialFrontier, partial, julyPeriod, "detail").operations[0]!;
+    const julyClosing = inventory.execute({ state: juneClosing, primitiveState: {} }, new Map()).state;
+    partialFrontier.advance(juneClosing, julyClosing, julyPeriod);
+    expect(Object.keys(julyClosing.medicareRouteMonths!)).toEqual([reconstruct(partial, july).monthKey]);
+    const kernel = compileHouseholdKernel({ reconciledOpeningState: julyClosing, reconciledPrimitiveState: {},
+      executionMonths: 1, scenarioIdentity: actual.scenarioId, scenarioBindings: {},
+      participants: [createMixedMedicareRouteParticipant(configuration(actual, [august]))],
+    }, actual.simulationStart, actual);
+    const result = runHouseholdForecastSummary({ kernel, runContext: actual });
+    const artifact = createPortableHouseholdReplayArtifact(result);
+    expect(restorePortableHouseholdReplayArtifact(artifact).periods).toEqual(result.periods);
+    const encoded = artifact.encoded.replace('"inheritedMedicareAddresses"', '"omittedAddress"');
+    expect(encoded).not.toBe(artifact.encoded);
+    expect(() => restorePortableHouseholdReplayArtifact({ ...artifact, encoded,
+      integrity: createInputFingerprint({ runContext: actual, openingState: encoded }),
+    })).toThrow(/BASIS_MISMATCH/);
+  }, 30_000);
 
   it.each([
     ["120", "detail", "bank_paid", "0", "120", "0"],

@@ -130,7 +130,7 @@ digest or serialized plan supplies no independent expense admission.
 | `MedicareRouteNativeMonthInput` | The exact historical `reference`, canonical `RunContext["runId"]` and `RunContext["scenarioId"]`, and dense `ssa` and `bank` address arrays. |
 | `NativeMixedSsaEventAddress` | `paymentClaimId`, `ssaPublisherId`, `medicarePublisherId`, and `bankAccountId`. Supply one address for each A1 installment, including installments without deductions. |
 | `NativeMixedBankEventAddress` | Canonical Part `claimId`, VS2 `expenseId`, and `source: HouseholdExpenseSourceRef`. Supply one address for each positive BANK Part. |
-| `prepareMedicareRouteMonthDescriptor(input, observation?)` | Reads the independent originals at the historical coordinates and any supplied monotone `{ asOf, dataCutoff }`. Returns an immutable `{ descriptor, plan, verify }`. |
+| `prepareMedicareRouteMonthDescriptor(input, observation?)` | Reads the independent originals at the historical coordinates and any supplied monotone `{ asOf, dataCutoff }`. Returns the compact `descriptor`, conditional `plan`, ephemeral `expected` due census and `expenseLineage`, and a `verify` function. |
 | `qualifyMedicareRouteMonthDescriptor(descriptor, observation?)` | Accepts a serialized-and-restored descriptor. Rebuilds every field from registered readers and checks exact equality. |
 | `registerMedicareBankNonIrmaaExpensePublisher(publisher)` | Opts a trusted non-B/D expense owner into the existing Medicare family and the existing paid-expense binding requirement. Returns a `medicare-bank-non-irmaa-expense-original/v1` document with the expected occurrence and both journals, plus the full independently authored confirmation. |
 
@@ -250,10 +250,6 @@ after an SSA v4 checkpoint. It checks per-event publisher reads for both
 funding outcomes and checks the exact retained route-month queries on later
 observation.
 
-#148 still owns scheduler admission for inventory and zero rows, joint
-household execution with complete frontier checks, and portable replay.
-#149 retains shared posting coordination and final D2 acceptance.
-
 ## Authoritative Medicare route archive
 
 An archive stores one `medicare-route-month/v1` descriptor per
@@ -347,12 +343,20 @@ The state frontier indexes due instants and compares new rows and affected
 dependencies against the committed prefix. At commit it independently checks
 affected month owners and reads compact scope freshness, including in periods
 with no monetary work. Inherited archives retain their original run and
-historical clocks. A rejected candidate leaves earlier committed periods
-intact. Ordinary writers use scoped scheduler forks with the archive retained.
+historical clocks. The run fingerprint binds one independently observed
+history reference per inherited run. A rejected candidate leaves earlier
+committed periods intact. Ordinary writers use scoped scheduler forks with
+the archive retained.
+Returned state roots retain their run scope observations through cloning and
+materialization. Either outward state observer reobserves the complete
+configured selection, including selected months beyond an incomplete prefix.
 
 `household-replay/v4` carries the explicit mixed configuration, the original
-run horizon, the committed boundary and sparse state deltas. Cold admission
-looks up the original scope independently, validates the due frontier across
+run horizon, the committed boundary, sparse state deltas, and terminal
+primitive and operation runtime. An inherited month outside the actual due
+window can retain its compact descriptor once in the opening replay evidence.
+Cold restore reconstructs its original due census before accepting the
+absence of an archive row. It looks up the original scope independently, validates the due frontier across
 checkpoint and terminal deltas, and compares committed evidence with actual
 re-execution. Warm and selected-window reads reobserve original sources before
 return, including after measurement callbacks. Full historical and current

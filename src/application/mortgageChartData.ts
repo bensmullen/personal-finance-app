@@ -306,6 +306,7 @@ export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[],
       extraFunding: extra.isPositive() ? "Paid · posted cash verified" : [...new Set(occurrences.flatMap(value => value.extraFundingStatus ? [value.extraFundingStatus] : []))].join(", ") || "No extra cash paid",
       sourceIds, accountIds: [...accounts].sort(), reconciled };
   });
+  if (artifact.version === "household-replay/v4") observeHouseholdForecastSources(basis);
   return { fingerprint, loanId: String(loan.id), liabilityId, start: first.periodStart, end: last.periodEnd,
     forecastStart: basis.replay.runContext.simulationStart, rows,
     status: rows.every(row => row.reconciled) ? "current" : "incomplete" };

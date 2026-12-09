@@ -19,7 +19,9 @@ import { cutoff, published } from "./scenario.js";
 export const dayStart = (date: string) => instant(`${date}T00:00:00.000Z`);
 const monthAt = (n: number) => `${2026 + Math.floor((5 + n) / 12)}-${String((5 + n) % 12 + 1).padStart(2, "0")}`;
 
-export function publishedMixedRun(counts: readonly number[], options: { readonly variants?: boolean; readonly cash?: string } = {}) {
+export function publishedMixedRun(counts: readonly number[], options: {
+  readonly variants?: boolean; readonly cash?: string; readonly authorLegacySsaOpening?: boolean; readonly controlPaidExpense?: boolean;
+} = {}) {
   const book = nativeMonthBook({ publishRunScopes: true });
   const authored = counts.map(count => {
     const id = runId(uuid(6100 + count));
@@ -38,7 +40,8 @@ export function publishedMixedRun(counts: readonly number[], options: { readonly
       simulationStart: dayStart(`${monthAt(0)}-01`), simulationEnd: dayStart(`${monthAt(count)}-01`), asOf: cutoff, dataCutoff: cutoff });
     return { context, months, count };
   });
-  book.install();
+  const legacySsaOpening = options.authorLegacySsaOpening ? book.author("2026-05", [{ ssaParts: ["part_b", "part_d"] }]) : undefined;
+  book.install({ controlPaidExpense: options.controlPaidExpense === true });
   const runs = authored.map(({ context, months, count }) => {
     // The publisher decides the complete month set from original source choices.
     // Compile commitments before constructing any consumer or reading artifact wire.
@@ -68,7 +71,7 @@ export function publishedMixedRun(counts: readonly number[], options: { readonly
     const kernel = compileHouseholdKernel(executable, context.simulationStart);
     return { context, qualified, opening, participant, kernel };
   };
-  return { book, runs, build };
+  return { book, runs, build, legacySsaOpening };
 }
 
 export function mixedEvidenceRequest(forecast: Pick<HouseholdForecastSummaryResult, "periods" | "runMetadata">,

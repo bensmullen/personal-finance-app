@@ -1,6 +1,5 @@
 import { compileHouseholdKernel, applyHouseholdExecutionOverlay, canonicalDescriptorOrder, type CompiledHouseholdKernel, type HouseholdExecutionOverlay } from "./r3/compiledHousehold.js";
 import { indexPreparedOperations, operationRuntime, restoreOperationRuntime, type OperationState, type PreparedOperationParticipant } from "./r3/operations.js";
-import { isRestoredDomainMechanicsParticipant } from "./r3/participantCodec.js";
 import { householdDomainParticipants, type HouseholdOperationFacts } from "./r3/domainOperations.js";
 import { summarizeHouseholdPeriod, type HouseholdForecastSummaryPeriod } from "./r3/forecastSummary.js";
 import { createHouseholdSummaryPeriod } from "./r3/summaryPeriod.js";
@@ -36,6 +35,7 @@ import {
   observeAuthoritativeSourceHistory,
   equalAuthoritativeSourceHistory,
   isOwnedHouseholdCallbackParticipant,
+  isDomainMechanicsParticipant,
   isMixedMedicareAuthorityParticipant,
   indexHouseholdMedicareFrontier,
   registerMedicareExecutionFork,
@@ -443,7 +443,9 @@ const runCompiledHouseholdProjectionInternal = (
   performance.counters({ summaryOperationsExecuted: 0, detailedPeriodResultsMaterialized: 0,
     detailedObjectsRetainedBySummary: 0, summaryTraceUnionsMaterialized: 0 });
   assertRunContext(runContext);
-  const source = request.compiled;
+  const lateMixed = request.participants?.some(isMixedMedicareAuthorityParticipant) === true;
+  const source = lateMixed ? { ...request.compiled, participants: [...(request.compiled.participants ?? []), ...request.participants!] }
+    : request.compiled;
   if (String(runContext.scenarioId) !== source.scenarioIdentity)
     throw new ValidationError({
       severity: "error", code: "HOUSEHOLD_SCENARIO_MISMATCH",
@@ -454,10 +456,10 @@ const runCompiledHouseholdProjectionInternal = (
     ? compileHouseholdKernel(source, runContext.simulationStart, runContext)
     : applyHouseholdExecutionOverlay(reusable, source, runContext));
   const compiled = kernel.executable;
-  const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const participants = [...(compiled.participants ?? []), ...(lateMixed ? [] : request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   const mixedMode = participants.some(isMixedMedicareAuthorityParticipant);
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant) &&
-    (!mixedMode || !isRestoredDomainMechanicsParticipant(participant))));
+    (!mixedMode || !isDomainMechanicsParticipant(participant))));
   const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
   const participantIds = new Set(participants.map(participant => participant.id));
   const countParticipantWork = (counts: Readonly<Record<string, number>>) => performance.counters(counts);
@@ -500,12 +502,8 @@ const runCompiledHouseholdProjectionInternal = (
     : cloneAuthoritativeState(compiled.reconciledOpeningState);
   const medicare = indexHouseholdMedicareFrontier(runContext, state, participants, compiled.cashFlowInput?.householdId);
   const medicareOverlap = medicare && mixedMedicareOverlapGuard(medicare, runContext, compiled, participants, state);
-  if (medicare) retainMedicareRelease?.(() => {
-    medicareOverlap?.verifyWages();
-    medicare.verifyMonths();
-    medicare.verifyInherited();
-    medicare.verifyScope();
-  });
+  medicare?.observeOpening();
+  if (medicareOverlap) retainMedicareRelease?.(medicareOverlap.verifyWages);
   const materializeClosingState = (): AuthoritativeState => {
     if (privateComparison) return state;
     if (retainClosingState === undefined) return materializeExecutionState(state);
@@ -639,7 +637,7 @@ const runCompiledHouseholdProjectionInternal = (
     const writable = medicare === undefined ? trusted : trusted.map(participant => ({ ...participant,
       operations: participant.operations.map(operation => ({ ...operation,
         execute: (opening: OperationState, statuses: Map<string, string>) => {
-          const fork = mixedExecutionFork(medicare, runContext, opening.state);
+          const fork = mixedExecutionFork(medicare, runContext, opening.state, period.start);
           try {
             const result = operation.execute({ ...opening, state: fork.state }, statuses);
             assertOrdinaryWorkPreservesMedicareArchive(opening.state, result.state);
@@ -680,6 +678,7 @@ const runCompiledHouseholdProjectionInternal = (
       descriptors: canonicalDescriptorOrder(runDescriptors),
       contentionPolicy: compiled.contentionPolicy,
       ...(participants.length === 0 ? {} : { participants: participants.map(({ id, version, economicInputs }) => ({ id, version, economicInputs })) }),
+      ...(medicare?.inheritedScopeReferences.length ? { inheritedMedicareScopes: medicare.inheritedScopeReferences } : {}),
     },
   }));
   const runMetadata = createRunMetadata(runContext, fingerprint);
@@ -793,7 +792,7 @@ const runCompiledHouseholdProjectionInternal = (
           if (medicare === undefined) assertMedicareRouteHistoryRuntimeInactive(result.state);
           nextState = result.state; nextPrimitiveState = result.primitiveState;
           if (result.facts.instrumentation !== undefined) performance.counters(result.facts.instrumentation);
-          let runtime = operationRuntime(nextState);
+          let runtime = medicare === undefined ? operationRuntime(nextState) : result.runtime ?? opening.runtime;
           let electedRows: ReturnType<typeof qualifyPremiumGuardPayrollRows> | undefined;
           for (const participant of observers) {
             if (!("id" in participant)) {
@@ -1354,9 +1353,9 @@ export const runCompiledHouseholdProjection = (
   }
   // The materialized copy is private until release and has the same journal.
   // Use its indexed parent for observation after the performance callbacks.
+  verifyMedicareRelease?.();
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
-  if (verifyMedicareRelease) verifyMedicareRelease();
-  else qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
+  if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
     request.compiled.cashFlowInput?.householdId).verify();
   return result;
 };
@@ -1383,6 +1382,7 @@ export interface HouseholdReplayCheckpoint {
 // forecasts without these optional roots can still replay from the opening basis.
 const forecastCheckpoints = new WeakMap<object, readonly HouseholdReplayCheckpoint[]>();
 const forecastTerminalRoots = new WeakMap<object, AuthoritativeState>();
+const mixedReplayWageObservers = new WeakMap<object, () => void>();
 interface RestoredSourceHistory {
   readonly state: AuthoritativeState;
   readonly admitModel?: () => void;
@@ -1411,14 +1411,13 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
   const mixed = isMixedReplayKernel(kernel);
   const scope = mixed ? undefined : qualifyHouseholdMedicareRunScope(runContext, participants, kernel.cash?.input.householdId);
   const observeSources = (state: AuthoritativeState) => {
-    observeAuthoritativeSourceHistory(state, runContext);
     if (mixed) {
-      const opening = kernel.executable.reconciledOpeningState;
-      const frontier = indexHouseholdMedicareFrontier(runContext, opening, participants, kernel.cash?.input.householdId)!;
-      mixedMedicareOverlapGuard(frontier, runContext, kernel.executable, participants, opening).verifyWages();
-      frontier.verifyInherited();
-      frontier.verifyScope();
-    } else scope!.verify();
+      const verifyWages = mixedReplayWageObservers.get(forecast.replay);
+      if (verifyWages === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing mixed Medicare execution admission");
+      verifyWages();
+    }
+    observeAuthoritativeSourceHistory(state, runContext);
+    scope?.verify();
   };
   const admit = restoredReplayAdmission.get(forecast.replay);
   if (admit !== undefined) {
@@ -1445,7 +1444,10 @@ export const householdReplayTerminalRoot = (forecast: HouseholdForecastSummaryRe
   if (isMixedReplayKernel(forecast.replay.kernel) && root === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing committed mixed Medicare root");
   const snapshot = snapshotAuthoritativeCheckpoint(root ?? forecast.state, forecastCheckpoints.get(forecast)?.at(-1)?.state);
-  if (root !== undefined && isMixedReplayKernel(forecast.replay.kernel)) forecastTerminalRoots.set(forecast.replay, snapshot);
+  if (root !== undefined && isMixedReplayKernel(forecast.replay.kernel)) {
+    restoreOperationRuntime(snapshot, operationRuntime(root));
+    forecastTerminalRoots.set(forecast.replay, snapshot);
+  }
   return snapshot;
 };
 
@@ -1586,13 +1588,14 @@ const collectHouseholdForecastSummary = (
       replay: Object.freeze({ kernel, runContext }) });
     forecastCheckpoints.set(forecast, Object.freeze(checkpoints));
     forecastTerminalRoots.set(forecast.replay, terminalRoot ?? cloneAuthoritativeState(result.state));
+    if (verifyMedicareRelease) mixedReplayWageObservers.set(forecast.replay, verifyMedicareRelease);
     performance.counters({ replayCheckpointsRetained: checkpoints.length, summaryPeriodsRetained: summaries.length });
   } finally {
     performance.finish();
   }
   if (!privateComparison && verifyMedicareRelease) {
-    observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
     verifyMedicareRelease();
+    observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
   }
   return forecast;
 };
@@ -1614,6 +1617,7 @@ export const assertHouseholdReplayRegenerates = (
   terminal: AuthoritativeState,
   checkpoints: readonly HouseholdReplayCheckpoint[],
   includesFixedLoans: boolean,
+  terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">,
 ): void => {
   const { kernel, runContext } = forecast.replay;
   const mixed = isMixedReplayKernel(kernel);
@@ -1671,9 +1675,14 @@ export const assertHouseholdReplayRegenerates = (
         !equal(checkpoint.runtime, reconstructed.runtime)) mismatch("checkpoint runtime");
     compare(checkpoint.state, reconstructed.state, "checkpoint");
   }
-  compare(terminal, forecastTerminalRoots.get(expected.replay)!, "terminal");
-  if (mixed && isAuthoritativeCheckpointSnapshot(terminal) && checkpoints.every(checkpoint => isAuthoritativeCheckpointSnapshot(checkpoint.state)))
+  const expectedTerminal = forecastTerminalRoots.get(expected.replay)!;
+  compare(terminal, expectedTerminal, "terminal");
+  if (mixed && (terminalExecution === undefined || !equal(terminalExecution.primitiveState, expected.primitiveState) ||
+    !equal(terminalExecution.runtime, operationRuntime(expectedTerminal)))) mismatch("terminal runtime");
+  if (mixed && isAuthoritativeCheckpointSnapshot(terminal) && checkpoints.every(checkpoint => isAuthoritativeCheckpointSnapshot(checkpoint.state))) {
     regeneratedMixedReplays.set(forecast.replay, { terminal, checkpoints });
+    mixedReplayWageObservers.set(forecast.replay, mixedReplayWageObservers.get(expected.replay)!);
+  }
 };
 
 export type HouseholdReplayPhase = "replay_started" | "replay_executed" | "verification_started"
@@ -1821,8 +1830,8 @@ export const replayHouseholdForecastWindow = (
   const archivedRoot = observeForecastSourceRoot(forecast);
   const selectedRoot = replayedRoot ?? result.state;
   if (archivedRoot === undefined || !equalAuthoritativeSourceHistory(archivedRoot, selectedRoot)) {
-    observeAuthoritativeSourceHistory(selectedRoot, runContext);
     verifyMedicareRelease?.();
+    observeAuthoritativeSourceHistory(selectedRoot, runContext);
   }
   return result;
 };

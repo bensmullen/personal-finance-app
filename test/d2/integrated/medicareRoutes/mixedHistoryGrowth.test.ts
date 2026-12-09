@@ -10,17 +10,21 @@ import { publishedMixedRun } from "./mixedPortableWorker.js";
 
 describe("mixed Medicare due and replay growth", () => {
   it("bounds full original reads, compact probes, sparse roots and wire graph work for 1, 12 and 24 months", () => {
-    const fixture = publishedMixedRun([1, 12, 24]);
+    const fixture = publishedMixedRun([1, 12, 24], { controlPaidExpense: true });
     const meter = fixture.book.scopeMeter;
     expect(meter.publishedRows).toBe(37);
     const counts = () => ({ ...meter });
     const statistics = (before: ReturnType<typeof counts>) => ({
       full: meter.reads - before.reads, rows: meter.fullRows - before.fullRows,
       compact: meter.compactReads - before.compactReads, bytes: meter.compactBytes - before.compactBytes,
+      fullBytes: meter.bytes - before.bytes,
       visits: meter.lookups - before.lookups, workAtPublication: meter.publishedRows - before.publishedRows,
     });
     const cases = fixture.runs.map((run, index) => {
       const f = fixture.build(run);
+      const ownerMeters = (month: typeof run.months[number]) => ({ ...month.publishers.meter, ...month.meter, paidExpense: month.paidExpenseMeter });
+      const measureOwners = () => fixture.runs.map(entry => entry.months.map(month =>
+        Object.values(ownerMeters(month)).map(value => ({ ...value }))));
       const beforeRun = counts();
       const result = runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
       const producer = statistics(beforeRun);
@@ -50,8 +54,23 @@ describe("mixed Medicare due and replay growth", () => {
       const cold = restorePortableHouseholdReplayArtifact(artifact, observer);
       const consumer = statistics(beforeImport);
       const beforeWarm = counts();
+      const ownerReadsBeforeWarm = measureOwners();
       expect(restorePortableHouseholdReplayArtifact(artifact, observer)).toBe(cold);
       const warm = statistics(beforeWarm);
+      const ownerReadsAfterWarm = measureOwners();
+      for (let other = 0; other < fixture.runs.length; other++) if (other !== index)
+        expect(ownerReadsAfterWarm[other]).toEqual(ownerReadsBeforeWarm[other]);
+      const ownerNames = Object.keys(ownerMeters(run.months[0]!));
+      for (const [i, after] of ownerReadsAfterWarm[index]!.entries()) {
+        const previous = ownerReadsBeforeWarm[index]![i]!;
+        for (const owner of ["route", "a1", "rules", "enrollments", "returns", "determinations", "ssa", "medicare", "expense", "bank", "paidExpense"]) {
+          const at = ownerNames.indexOf(owner);
+          expect(after[at]!.reads - previous[at]!.reads, owner).toBeGreaterThan(0);
+          expect(after[at]!.reads - previous[at]!.reads, owner).toBeLessThanOrEqual(64);
+          expect(after[at]!.bytes, owner).toBeGreaterThan(previous[at]!.bytes);
+        }
+      }
+      expect(warm.full).toBe(1);
       expect(samples.map(item => item.cache)).toEqual(["cold", "warm"]);
       expect(canonicalSerialize(cold.periods)).toBe(canonicalSerialize(result.periods));
       for (const phase of [producer, exporter, consumer, warm]) {
@@ -59,6 +78,7 @@ describe("mixed Medicare due and replay growth", () => {
         expect(phase.workAtPublication).toBe(0);
         expect(phase.visits).toBe(phase.compact + phase.full); // One visible revision, one lookup per call.
         expect(phase.bytes / phase.compact).toBeLessThan(1000);
+        expect(phase.fullBytes).toBeGreaterThan(phase.rows);
       }
       expect(producer.compact).toBeLessThanOrEqual(run.count + 12);
       expect(consumer.compact).toBeLessThanOrEqual(run.count + 24);

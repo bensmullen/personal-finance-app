@@ -4,10 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import { cashComparison, inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { domainId } from "../../../../src/identity/index.js";
-import { createAuthoritativeState } from "../../../../src/state/index.js";
+import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
+import { createAuthoritativeState, observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
 import { exportHouseholdReplayCheckpoints, observeHouseholdForecastSources, replayHouseholdForecastWindow,
   runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
@@ -16,7 +17,8 @@ import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayAr
 import { compileHouseholdKernel } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider } from "../../../../src/simulation/d2/integration/householdWages/index.js";
-import { money, Quantity, SHARE, USD } from "../../../../src/values/index.js";
+import type { FixedAmortizingLoan } from "../../../../src/simulation/verticalSlice4.js";
+import { money, Quantity, Rate, rateConvention, RoundingPolicy, SHARE, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { employerWage } from "../../../fixtures/employerWage.js";
 import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
@@ -58,6 +60,7 @@ describe("portable mixed Medicare replay", () => {
         cashChange: change, otherReceipts: "0", receipts: [], totalUses: uses, denominator: gross, unallocated, additionalFunding: "0",
         withholding: "not_modeled", unreconciled: gross });
       expect(detail.cashUses).toHaveLength(paidUses);
+      expect(cashComparison(detail)).toMatchObject({ coherent: true, scale: gross });
       const held = detail.categories.filter(row => row.label === "Medicare premiums deducted from Social Security");
       expect(held).toHaveLength(deduction === "0" ? 0 : 1);
       if (deduction !== "0") {
@@ -90,9 +93,50 @@ describe("portable mixed Medicare replay", () => {
       rewrite(artifact, encoded => encoded.replaceAll(original.digest, `sha256:${"0".repeat(64)}`)),
       rewrite(artifact, encoded => encoded.replace('"terminalDelta"', '"lostTerminal"')),
       rewrite(artifact, encoded => encoded.replace('"committedThrough"', '"claimedEnd"')),
+      rewrite(artifact, encoded => encoded.replace('"terminalExecution"', '"lostRuntime"')),
       rewrite(artifact, encoded => encoded.replaceAll("bank_unfunded", "bank_paid")),
       rewrite(artifact, encoded => encoded.replaceAll('"medicareRouteDueCoverage"', '"lostCoverage"')),
     ]) expect(() => restorePortableHouseholdReplayArtifact(altered)).toThrow(/HOUSEHOLD_REPLAY_BASIS_MISMATCH/);
+  }, 30_000);
+
+  it("projects late v4 mortgage evidence from actual loan journals and refuses source loss at worker release", () => {
+    const principal = domainId("liability", uuid(9730)), interest = domainId("liability", uuid(9731));
+    const primitive = (n: number) => domainId("primitive-instance", uuid(9740 + n));
+    const anchor = dayStart("2027-05-26");
+    const loan: FixedAmortizingLoan = { id: domainId("loan-contract", uuid(9732)), ownerId: household,
+      principalLiabilityId: principal, interestPayableLiabilityId: interest, originalPrincipal: money("100"),
+      annualRate: Rate.fromDecimal("0", rateConvention.nominalAnnual(12)), totalPayments: 2,
+      rateType: "fixed", paymentFrequency: "monthly", interestConvention: "nominal_annual_12", amortization: "fully_amortizing",
+      paymentResetPolicy: "fixed_no_recast", interestCapitalization: "none", partialPaymentPolicy: "all_or_nothing",
+      paymentSchedule: { kind: "utc_monthly", anchor, invalidDayPolicy: "skip" },
+      fundingPolicy: createFundingPolicy({ id: fundingPolicyId("mixed-mortgage"), orderedSources: [{ kind: "cash_account", accountId: bank(4) }],
+        allowPartial: false, insufficientFundsBehavior: "unfunded" }),
+      settlementPriority: 1, extraPrincipalPayments: [], postingRounding: RoundingPolicy.currency(2, "half_up"),
+      primitiveIds: { schedule: primitive(1), amortization: primitive(2), accrual: primitive(3) } };
+    const opening = createAuthoritativeState({ ...f.opening, liabilities: { ...f.opening.liabilities,
+      [principal]: { id: principal, balance: money("100") }, [interest]: { id: interest, balance: money("0") },
+    } });
+    const kernel = compileHouseholdKernel({ ...f.kernel.executable, reconciledOpeningState: opening,
+      liabilityInput: { householdId: household, ownerId: person(), baseCurrency: USD, loans: [loan] },
+    }, f.context.simulationStart);
+    const result = runHouseholdForecastSummary({ kernel, runContext: f.context });
+    const artifact = createPortableHouseholdReplayArtifact(result);
+    expect(artifact.version).toBe("household-replay/v4");
+    const { message } = mixedEvidenceRequest(result, artifact, 12);
+    const request = { ...message, operation: "mortgage_evidence" as const, liabilityId: principal,
+      points: message.points.map(point => ({ ...point, debtBalances: [{ loanId: loan.id,
+        principal: { amount: "0", currency: "USD" }, outstandingInterest: { amount: "0", currency: "USD" },
+      }] })),
+    };
+    const response = executeForecastWorkerRequest(request, clock);
+    expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+      measurements: { selectedCheckpointIndex: 0, replayPrefixMonths: 0 }, window: { status: "current", rows: [{
+        openingPrincipal: "50", endingPrincipal: "0", scheduledPrincipalPaid: "50", interestPaid: "0",
+        accountIds: [bank(4)], reconciled: true,
+      }] } });
+    expect(executeForecastWorkerRequest(request, clock, progress => {
+      if (progress.outcome === "progress" && progress.phase === "projected") fixture.book.removeScope(f.context.runId);
+    })).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
   }, 30_000);
 
   it("preserves actual payroll withholding and independent investment sale receipts in monthly evidence", () => {
@@ -155,6 +199,22 @@ describe("portable mixed Medicare replay", () => {
     expect(canonicalSerialize(replayHouseholdForecastWindow(restored, result.periods[0]!.period).state)).toBe(canonicalSerialize(result.state));
     fixture.book.publishScope(f.context.runId, [{ ...run.publication,
       selection: { ...run.publication.selection, months: run.publication.selection.months.slice(0, 1) } }]);
+    expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow(/BASIS_MISMATCH/);
+  });
+
+  it("keeps the zero-commit boundary source-qualified through terminal-only replay", () => {
+    const initial = fixture.book.scopeMeter.compactReads;
+    fixture.book.controls.runScopeFreshness = (reply, count) => count === initial + 3 ? undefined : reply;
+    const stopped = forecast();
+    expect(stopped.stoppedAt).toBe(f.context.simulationStart);
+    expect(stopped.periods).toEqual([]);
+    expect(stopped.state.medicareRouteDueCoverage).toBeUndefined();
+    delete fixture.book.controls.runScopeFreshness;
+    const artifact = createPortableHouseholdReplayArtifact(stopped);
+    expect(restorePortableHouseholdReplayArtifact(artifact).periods).toEqual([]);
+    fixture.book.removeScope(f.context.runId);
+    expect(() => observeAuthoritativeSourceHistory(stopped.state, f.context)).toThrow(/scope changed/);
+    expect(() => requalifyD2SettlementReceiptHistory(stopped.state, f.context)).toThrow(/scope changed/);
     expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow(/BASIS_MISMATCH/);
   });
 

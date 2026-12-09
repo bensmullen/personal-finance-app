@@ -26,8 +26,9 @@ import { money, Quantity, Rate, rateConvention, ratePeriod, RoundingPolicy, SHAR
 import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
 import { dayStart, publishedMixedRun } from "./mixedPortableWorker.js";
 import { employerWage } from "../../../fixtures/employerWage.js";
+import { observation } from "./scenario.js";
 
-const fixture = publishedMixedRun([5], { variants: true });
+const fixture = publishedMixedRun([5], { variants: true, authorLegacySsaOpening: true });
 const f = fixture.build(fixture.runs[0]!);
 const request = { compiled: f.kernel.executable, runContext: f.context };
 const amount = (actual: Money, expected: string) => expect(actual.equals(money(expected))).toBe(true);
@@ -119,6 +120,47 @@ describe("scheduled mixed Medicare execution", () => {
     expect(() => applyAccountingTransactionAtomically(actual.state, ssa)).toThrow(/execution mode/);
   });
 
+  it("requalifies returned states at exact original and later observation clocks", () => {
+    const actual = runCompiledHouseholdProjection(request);
+    const independent = reference(request);
+    const summary = runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
+    const later = createRunContext({ ...f.context, ...observation });
+    const originalEvent = f.qualified[0]!.descriptor.ssa[0]!;
+    expect(() => qualifyMedicareRouteMonthDescriptor(f.qualified[0]!.descriptor, f.context)).toThrow(/Unexpected native month fields/);
+    const clocks = new Set<string>();
+    fixture.book.controls.nativeObservation = (kind, context) => {
+      if (kind === "medicare" && context.eventId === originalEvent.eventId) {
+        expect(context.runId).toBe(f.context.runId);
+        expect(context.eventAt).toBe(originalEvent.eventAt);
+        clocks.add(canonicalSerialize({ asOf: context.asOf, dataCutoff: context.dataCutoff }));
+      }
+    };
+    const states = [actual.state, summary.state, independent.state];
+    const observers = [observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory];
+    for (const state of states) for (const observe of observers) {
+      clocks.clear();
+      observe(state, f.context);
+      expect(clocks).toEqual(new Set([canonicalSerialize({ asOf: f.context.asOf, dataCutoff: f.context.dataCutoff })]));
+      clocks.clear();
+      observe(state, later);
+      expect(clocks).toEqual(new Set([canonicalSerialize({ asOf: f.context.asOf, dataCutoff: f.context.dataCutoff }),
+        canonicalSerialize(observation)]));
+    }
+    fixture.book.controls.medicare = inventory => inventory.checkedAt === later.asOf ? undefined : inventory;
+    for (const state of states) for (const observe of observers) {
+      expect(() => observe(state, later)).toThrow(/original|Medicare/i);
+      expect(() => observe(state, f.context)).not.toThrow();
+    }
+    delete fixture.book.controls.medicare;
+    const archiveOnly = createAuthoritativeState({ ...summary.state });
+    fixture.book.removeScope(f.context.runId);
+    for (const observe of observers) {
+      for (const state of states) expect(() => observe(state, f.context)).toThrow(/scope changed/);
+      expect(() => observe(f.opening, f.context)).not.toThrow();
+      expect(() => observe(archiveOnly, f.context)).not.toThrow();
+    }
+  }, 30_000);
+
   it("runs actual disjoint ordinary VS2 writers on archive-bearing candidates in both evaluators", () => {
     const mixedDate = f.qualified[0]!.descriptor.ssa[0]!.eventAt.slice(0, 10);
     const compiled = { ...request.compiled, cashFlowInput: unrelatedCash(mixedDate) };
@@ -169,12 +211,14 @@ describe("scheduled mixed Medicare execution", () => {
   });
 
   it("preserves disjoint native-v3 SSA opening receipts through mixed scheduling and portable admission", () => {
-    const earlier = fixture.book.author("2026-05", [{ ssaParts: ["part_b", "part_d"] }]);
+    const earlier = fixture.legacySsaOpening!;
     const descriptor = prepareMedicareRouteMonthDescriptor(earlier.input).descriptor;
-    const context = createRunContext({ ...f.context, runId: earlier.input.runId, simulationStart: dayStart("2026-05-01"), simulationEnd: f.context.simulationStart });
+    const context = createRunContext({ ...f.context, runId: earlier.input.runId, scenarioId: earlier.input.scenarioId,
+      simulationStart: dayStart("2026-05-01"), simulationEnd: f.context.simulationStart });
     const event = descriptor.ssa[0]!;
     const { ssaPublisherId, medicarePublisherId, bankAccountId, personId, eventAt, eventId } = event;
-    const kernel = attachSsaMedicare(compileHouseholdKernel({ ...request.compiled, participants: [], executionMonths: 1 }, context.simulationStart), {
+    const kernel = attachSsaMedicare(compileHouseholdKernel({ ...request.compiled, scenarioIdentity: context.scenarioId,
+      participants: [], executionMonths: 1 }, context.simulationStart), {
       householdId: household, personId, payments: [], nativePayments: [{ ssaPublisherId, medicarePublisherId, bankAccountId, personId, eventAt, eventId }],
     });
     const prior = runCompiledHouseholdProjection({ compiled: kernel.executable, runContext: context });
@@ -252,7 +296,12 @@ describe("scheduled mixed Medicare execution", () => {
     const independent = reference({ compiled, runContext: context });
     expect(keys(summary.state.medicareRouteMonths)).toStrictEqual(ordered([...keys(previous.state.medicareRouteMonths), descriptor.monthKey]));
     expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(independent.state));
-    expect(restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary)).periods).toHaveLength(1);
+    const artifact = createPortableHouseholdReplayArtifact(summary);
+    expect(restorePortableHouseholdReplayArtifact(artifact).periods).toHaveLength(1);
+    const older = dayStart("2025-12-01");
+    fixture.book.publishScope(f.context.runId, [{ ...priorPublication, revisionId: "historical", knownAt: older, publishedAt: older }, priorPublication]);
+    expect(() => restorePortableHouseholdReplayArtifact(structuredClone(artifact))).toThrow(/BASIS_MISMATCH/);
+    fixture.book.publishScope(f.context.runId, [priorPublication]);
     const lost = f.qualified.at(-1)!.descriptor;
     const lostRows = Object.entries(inherited.medicareRouteDueCoverage!).filter(([, row]) => row.monthKey === lost.monthKey);
     const removed = new Set([medicareRouteMonthCommitmentKey(lost.monthKey, lost),
@@ -265,8 +314,13 @@ describe("scheduled mixed Medicare execution", () => {
     expect(() => compileHouseholdKernel({ ...compiled, reconciledOpeningState: missing }, context.simulationStart, context)).toThrow(/Missing inherited configured Medicare month/);
     fixture.book.publishScope(f.context.runId, [{ ...priorPublication, selection: { ...priorPublication.selection,
       months: priorPublication.selection.months.slice(0, -1) } }]);
-    expect(() => observeAuthoritativeSourceHistory(summary.state, context)).toThrow(/scope changed/);
-    expect(() => requalifyD2SettlementReceiptHistory(independent.state, context)).toThrow(/scope changed/);
+    for (const observe of [observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory]) {
+      for (const state of [summary.state, independent.state]) expect(() => observe(state, context)).toThrow(/scope changed/);
+    }
+    fixture.book.removeScope(f.context.runId);
+    for (const observe of [observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory]) {
+      for (const state of [summary.state, independent.state]) expect(() => observe(state, context)).toThrow(/scope changed/);
+    }
   }, 30_000);
 });
 

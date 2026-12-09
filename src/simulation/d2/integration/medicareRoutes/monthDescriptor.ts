@@ -66,6 +66,7 @@ export interface MedicareRouteMonthDescriptor extends Omit<MedicareRouteNativeMo
 export interface QualifiedMedicareRouteMonth extends QualifiedMedicareRouteEventPlan {
   readonly descriptor: MedicareRouteMonthDescriptor;
   readonly expenseLineage: readonly string[];
+  readonly expected: readonly MedicareRouteDueExpectation[];
 }
 
 type Observation = Pick<RunContext, "asOf" | "dataCutoff">;
@@ -316,5 +317,5 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     ...source.document.request.premiums.coverages.flatMap(coverage => [coverage.id, coverage.quote.quoteId]),
     ...source.obligations.flatMap(obligation => [obligation.claimId, `d2:medicare-bank-key:${obligation.claimId}`]),
   ])]);
-  return Object.freeze({ descriptor, plan, verify, expected, expenseLineage });
+  return Object.freeze({ descriptor, plan, verify, expected: immutableConfiguration(expected), expenseLineage });
 }

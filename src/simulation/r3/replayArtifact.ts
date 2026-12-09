@@ -6,6 +6,8 @@ import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHis
   assertMedicareRouteHistoryRuntimeInactive,
   assertMedicareRouteHistoryPreserved,
   indexHouseholdMedicareFrontier,
+  inheritedMedicareOpeningAddresses,
+  restoreInheritedMedicareOpeningAddresses,
   isMixedMedicareAuthorityParticipant,
   qualifyHouseholdMedicareRunScope,
   assertRetirementDistributionHistoryPreserved,
@@ -18,6 +20,7 @@ import type { RunContext, RunMetadata } from "../run.js";
 import type { HouseholdForecastSummaryPeriod } from "./forecastSummary.js";
 import { compileHouseholdKernel } from "./compiledHousehold.js";
 import { householdExecutionMetrics } from "./metrics.js";
+import { operationRuntime } from "./operations.js";
 import type { Instant } from "../../time/index.js";
 import { mixedMedicareRouteCodec, portableHouseholdParticipant, restoreHouseholdParticipant, type PortableHouseholdParticipant } from "./participantCodec.js";
 // Composition boundary: domain codecs register factories; replay dispatch stays generic.
@@ -26,7 +29,7 @@ import "../workplaceEvents.js";
 import "../domainMechanics.js";
 import "../mortgageLifecycle.js";
 import { validateSsaMedicareReplayHistory } from "../d2/integration/ssaMedicare/index.js";
-import { readMedicareRouteRunScope } from "../d2/integration/medicareRoutes/index.js";
+import { readMedicareRouteRunScope, type MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
@@ -341,9 +344,12 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   const terminalDelta = encodeStateDelta(terminal,
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
+  const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
-    ...(mixed ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart } : {}),
+    ...(mixed ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart,
+      terminalExecution: { primitiveState: forecast.primitiveState, runtime: operationRuntime(terminal) } } : {}),
+    ...(inheritedAddresses.length ? { inheritedMedicareAddresses: inheritedAddresses } : {}),
     checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }) }, graph);
   const encoded = sourcedLoans || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
   // Change detection, like the run fingerprint; this is not authentication.
@@ -396,12 +402,13 @@ function validateReplaySsaOccurrences(forecast: Pick<HouseholdForecastSummaryRes
 }
 
 function admitConfiguredReplayHistory(forecast: Pick<HouseholdForecastSummaryResult, "replay" | "periods" | "runMetadata">,
-  state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], verifyFullInventory: boolean): (() => void) | undefined {
+  state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], verifyFullInventory: boolean,
+  terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">): (() => void) | undefined {
   const fixedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
   if (!fixedLoans && !verifyFullInventory) return undefined;
   // Independently regenerate the dated occurrence inventory on cold admission.
   // Warm admissions keep the admitted journal and reobserve its actual sources.
-  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, fixedLoans);
+  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, fixedLoans, terminalExecution);
   if (fixedLoans) return captureFixedLoanReplayObservations(regenerate).recheck;
   regenerate();
   return undefined;
@@ -435,6 +442,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     executable: Omit<ExecutableHouseholdProjection, "participants"> & { readonly participants?: readonly PortableHouseholdParticipant[] }; runContext: RunContext; runMetadata: RunMetadata; periods: readonly HouseholdForecastSummaryPeriod[]; checkpoints?: readonly CheckpointDelta[]; modeledPayroll?: ModeledPayrollReplayBasis;
     terminalDelta?: AuthoritativeCheckpointDelta;
     committedThrough?: Instant;
+    terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">;
+    inheritedMedicareAddresses?: readonly MedicareRouteMonthDescriptor[];
   };
   try { observer?.phase?.("decoded"); } catch { /* Observation is optional. */ }
   const decodeDuration = elapsed(decodeStarted, safeNow(observer));
@@ -453,6 +462,10 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   if (mixed ? !scope?.reference || mixedCodecs !== 1 : mixedCodecs !== 0)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: artifact version differs from the independently published Medicare mode");
   if (!mixed) assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
+  if (restored.inheritedMedicareAddresses !== undefined) {
+    if (!mixed) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: inherited Medicare addresses require v4");
+    restoreInheritedMedicareOpeningAddresses(base.reconciledOpeningState, restored.inheritedMedicareAddresses);
+  }
   const executable = measure("participantRestoreMs", () => ({ ...base, ...(participants === undefined ? {} : { participants: participants.map(restoreHouseholdParticipant) }) }));
   if (restored.modeledPayroll !== undefined && !hasDeltas)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled payroll requires the v3 extension");
@@ -511,7 +524,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   const { recheckSsa, recheckFixedLoans } = measure("sourceRequalificationMs", () => {
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, frontier);
     if (observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
-    return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory) };
+    return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
+      mixed ? restored.terminalExecution : undefined) };
   });
   try { observer?.phase?.("source_requalified"); } catch { /* Observation is optional. */ }
   if (hasDeltas) {

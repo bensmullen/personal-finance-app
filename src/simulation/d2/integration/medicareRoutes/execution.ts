@@ -1,8 +1,8 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
-import { generatedOccurrenceKey } from "../../../../identity/index.js";
+import { domainId, generatedOccurrenceKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef, mergeTraceRefs, type CalculationTraceRef } from "../../../../lineage/index.js";
 import { outstandingExpenseClaimsAmount, executeMixedBankMedicarePayment, executeMixedSsaMedicarePayment,
-  isMixedMedicareAuthorityParticipant, isQualifiedHouseholdMedicareFrontier, isSsaMedicareAuthorityParticipant,
+  isDomainMechanicsParticipant, isMixedMedicareAuthorityParticipant, isQualifiedHouseholdMedicareFrontier, isSsaMedicareAuthorityParticipant,
   isOwnedHouseholdCallbackParticipant, registerHouseholdCallbackOwner, stageMixedMedicareNonmonetaryDue, type AuthoritativeState,
   type indexHouseholdMedicareFrontier } from "../../../../state/index.js";
 import type { Period } from "../../../../time/index.js";
@@ -14,15 +14,15 @@ import type { OperationResult, OperationState, PreparedOperationParticipant } fr
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { RecurringExpenseStream } from "../../../verticalSlice2.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
-import { isRestoredDomainMechanicsParticipant, mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
-import { type DomainMechanicsInput } from "../../../domainMechanics.js";
-import "../../../domainMechanics.js";
+import { mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
+import type { DomainMechanicsInput } from "../../../domainMechanics.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { taxDiagnostic, taxOutputCapabilities } from "../../../tax/contracts.js";
 import { nativeMonthInput, type MedicareRouteMonthDescriptor } from "./monthDescriptor.js";
 import { validateMedicareRouteRunScopeReference, type MedicareRouteRunScopeReference } from "./runScope.js";
 import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth } from "../medicareBank/routeInventory.js";
-import { recheckDistinctWages, type SsaMedicareInput } from "../ssaMedicare/index.js";
+import type { SsaMedicareInput } from "../ssaMedicare/index.js";
+import { recheckDistinctWages } from "../ssaMedicare/wageExclusivity.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";
@@ -125,7 +125,7 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   }
   for (const participant of participants) {
     if (isMixedMedicareAuthorityParticipant(participant)) continue;
-    if (isRestoredDomainMechanicsParticipant(participant)) {
+    if (isDomainMechanicsParticipant(participant)) {
       const input = participant.economicInputs as DomainMechanicsInput;
       if (input.operations.every(operation => operation.kind === "sale" &&
         !operation.sourceRefs?.some(ref => expenseLineage.has(ref)))) continue;
@@ -147,6 +147,14 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
     }
   }
   const flows = executable.cashFlowInput;
+  const wageSources = new Set<string>(), wageStreams = new Set<string>();
+  for (const wage of flows?.incomes ?? []) {
+    if (wage.householdWageSource === undefined) continue;
+    const source = originalKey(wage.householdWageSource.original);
+    if (wageSources.has(source) || wageStreams.has(wage.id)) fail("Duplicate qualified wage source or stream in mixed Medicare");
+    wageSources.add(source);
+    wageStreams.add(wage.id);
+  }
   const verifyWages = (entries: typeof frontier.configuredEvents) => {
     if (flows === undefined || flows.incomes.length === 0) return;
     for (const { due } of entries) {
@@ -159,7 +167,8 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   };
   const expenses = new Map(flows?.expenses.map(stream => [String(stream.id), stream] as const));
   return Object.freeze({
-    verifyWages: (period?: Period) => verifyWages(period === undefined ? frontier.configuredEvents : frontier.events(period)),
+    verifyWages: flows?.incomes.length ? (period?: Period) => verifyWages(period === undefined ? frontier.configuredEvents : frontier.events(period))
+      : () => {},
     checkExpenses(work: readonly { readonly streamId: string; readonly descriptor: HouseholdWorkDescriptor }[]) {
       if (flows === undefined) return;
       for (const { streamId, descriptor } of work) {
@@ -220,11 +229,12 @@ export function prepareMixedMedicareOperations(
       ...("kind" in due && due.kind === "bank" ? {
         primitiveInstanceId: due.recurrenceId, occurrenceIdentity: generatedOccurrenceKey({
           scenarioId, primitiveInstanceId: due.recurrenceId, scheduledAt: eventAt,
-          semanticEffectType: "expense-recognition", economicTargetId: due.expense.expenseId,
+          semanticEffectType: "expense-recognition", economicTargetId: domainId("expense", due.expense.expenseId),
         }),
       } : {}),
     });
     return { descriptor, execute: (opening: OperationState): OperationResult<HouseholdOperationFacts> => {
+      frontier.assertCandidate(opening.state, period.start);
       if ("record" in due) return { ...opening,
         state: stageMixedMedicareNonmonetaryDue(opening.state, month, { ...qualification, key: due.key }), facts: {} };
       const ssa = due.kind === "ssa" ? executeMixedSsaMedicarePayment(opening.state, month,

@@ -47,6 +47,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
   const executable = basis.replay.kernel.executable;
   const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
+  if (mixed && currency.code !== basis.runMetadata.baseCurrency) throw new Error("Monthly evidence has a mismatched currency");
   const mixedPayments = new Set(mixed?.descriptors.flatMap(month => month.ssa
     .filter(event => event.eventAt >= address.start && event.eventAt < address.end).map(event => event.eventId)));
   const loans = executable.liabilityInput?.loans ?? [];

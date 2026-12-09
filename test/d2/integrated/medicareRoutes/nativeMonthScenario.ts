@@ -160,6 +160,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
   };
   const legalBook = new Map<string, IrmaaOriginals>();
   const monthForEvent = new Map<string, { count: (key: MeterKey, response: unknown) => number }>();
+  const paidExpenseForEvent = new Map<string, { reads: number; bytes: number }>();
   const nativeSsa = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"ssa">["originals"] }>();
   const nativeMedicare = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"medicare">["originals"] }>();
   const expectedExpenses = new Map<string, Expense>();
@@ -173,6 +174,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     paidExpense?: (original: HouseholdExpenseOriginal) => HouseholdExpenseOriginal | undefined;
     bank?: (inv: BankInventory, count: number) => BankInventory | undefined;
     nativeLegal?: (query: OriginalQuery, registered: IrmaaOriginals) => IrmaaOriginals | undefined;
+    nativeObservation?: (kind: MeterKey, context: HouseholdBankEventContext) => void;
   } = {};
   const ssaPublisherId = "synthetic-native-month:ssa";
   const medicarePublisherId = "synthetic-native-month:medicare";
@@ -204,6 +206,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     registerSsaMedicareOriginalSources({ ssa: routePublishers.map(p => p.a1), irmaa: legal });
     registerNativeSsaMedicareOriginalProviders({
       ssa: { publisherId: ssaPublisherId, readOriginals: c => {
+        controls.nativeObservation?.("ssa", c);
         const record = nativeSsa.get(key(c));
         if (!record || !before(record, c)) return undefined;
         const inv = envelope(c, record.originals);
@@ -211,6 +214,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
         return controls.ssa ? controls.ssa(inv, count) : inv;
       } },
       medicare: { publisherId: medicarePublisherId, readOriginals: c => {
+        controls.nativeObservation?.("medicare", c);
         const record = nativeMedicare.get(key(c));
         if (!record || !before(record, c)) return undefined;
         const inv = envelope(c, record.originals);
@@ -220,6 +224,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     });
     registerHouseholdBankOriginalProvider({ publisherId: bankPublisherId, readOriginals: query => {
       const c = query.context, entry = bankEvents.get(key(c));
+      controls.nativeObservation?.("bank", c);
       if (!entry || !before(entry, c) || query.sourceId !== `permission:${key(c)}`) return undefined;
       const inv: BankInventory = { version: "household-bank-original-inventory/v1", query, publisherId: bankPublisherId,
         checkedAt: c.asOf, completeThrough: c.dataCutoff, completeness: "complete", originals: entry.originals };
@@ -227,6 +232,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       return controls.bank ? controls.bank(inv, count) : inv;
     } });
     const readExpense = (ref: HouseholdExpenseSourceRef["original"], c: HouseholdBankEventContext) => {
+      controls.nativeObservation?.("expense", c);
       const doc = expectedExpenses.get(ref.sourceId);
       if (!doc || !before(doc.original, c) || canonicalSerialize(ref) !== canonicalSerialize(doc.original.witness.original)) return undefined;
       const observed = { ...doc, original: { ...doc.original, checkedAt: c.asOf, completeThrough: c.dataCutoff,
@@ -240,6 +246,8 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     const registration = controlPaidExpense ? vi!.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider")
       .mockImplementation(provider => register({ ...provider, readOriginal: (ref, c) => {
         const original = provider.readOriginal(ref, c);
+        const meter = paidExpenseForEvent.get(key(c));
+        if (meter && original) { meter.reads++; meter.bytes += bytes(original); }
         return original && controls.paidExpense ? controls.paidExpense(original) : original;
       } })) : undefined;
     try {
@@ -272,6 +280,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     const r = commonRunId ?? runId(uuid(700 + routePublishers.length));
     const meter = Object.fromEntries((["ssa", "medicare", "expense", "bank"] as const)
       .map(k => [k, { reads: 0, bytes: 0 }])) as Record<MeterKey, { reads: number; bytes: number }>;
+    const paidExpenseMeter = { reads: 0, bytes: 0 };
     const eventReads = new Map<string, Record<MeterKey, number>>();
     const makeContext = (personId: HouseholdBankEventContext["personId"], bankAccountId: HouseholdBankEventContext["bankAccountId"],
       direction: HouseholdBankEventContext["direction"], eventId: string, eventAt: HouseholdBankEventContext["eventAt"]): HouseholdBankEventContext => ({
@@ -281,6 +290,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       const id = key(c), sourceId = `permission:${id}`;
       const reads: Record<MeterKey, number> = { ssa: 0, medicare: 0, expense: 0, bank: 0 };
       eventReads.set(c.eventId, reads);
+      if (c.direction === "debit") paidExpenseForEvent.set(id, paidExpenseMeter);
       const owner = c.direction === "credit" && personOwnedCredits.includes(memberIndex(c.personId))
         ? { kind: "person" as const, id: c.personId } : { kind: "household" as const, id: household };
       const common = { revisionId: "v1", knownAt: published, publishedAt: published, status: "active" as const,
@@ -372,9 +382,10 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       return [{ claimId: obligation.claimId, expenseId, source: ref }];
     });
     const input: MedicareRouteNativeMonthInput = { reference, runId: r, scenarioId: monthScenario, ssa, bank: bankAddresses };
-    return { input, document, publishers: p, meter, eventReads, reset() {
+    return { input, document, publishers: p, meter, paidExpenseMeter, eventReads, reset() {
       p.resetMeter();
       for (const item of Object.values(meter)) { item.bytes = 0; item.reads = 0; }
+      Object.assign(paidExpenseMeter, { reads: 0, bytes: 0 });
       for (const reads of eventReads.values()) Object.assign(reads, { ssa: 0, medicare: 0, expense: 0, bank: 0 });
     } };
   }
