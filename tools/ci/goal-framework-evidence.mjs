@@ -287,6 +287,7 @@ const revisions = ['goal_issue', 'goal_revision', 'task_issue', 'task_revision']
 const identityPaths = [
   'package-lock.json', 'playwright.config.ts', 'tools/ci/verification-plan.mjs',
   'tools/ci/plan-test-shards.mjs', 'tools/ci/collect-test-durations.mjs',
+  'tools/ci/test-shard-config.mjs', 'tools/ci/test-duration-baseline.json',
   'tools/codex/quiet-playwright.mjs', 'tools/codex/quiet-vitest.mjs',
   'docs/development/goal-framework/households.json', 'e2e/framework-household-readiness.spec.ts',
   'test/fixtures/goalFramework/households/guided.json', 'test/d2/integrated/jointHousehold/s8Five/oracle.ts',

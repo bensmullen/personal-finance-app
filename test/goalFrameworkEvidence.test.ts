@@ -37,9 +37,10 @@ const ordinary = { id: 20, path: ".github/workflows/test.yml", digest: hash(raw(
 const registryData = JSON.parse(raw(registry).toString("utf8")) as {
   applicable: { id: string; evidence: { path: string; oracle: string; fixtures: string[]; cases: string[] }[] }[];
 };
+const shardInputPaths = ["tools/ci/test-shard-config.mjs", "tools/ci/test-duration-baseline.json"];
 const pins = [...new Set([
   "package-lock.json", "playwright.config.ts", "tools/ci/verification-plan.mjs",
-  "tools/ci/plan-test-shards.mjs", "tools/ci/collect-test-durations.mjs",
+  "tools/ci/plan-test-shards.mjs", "tools/ci/collect-test-durations.mjs", ...shardInputPaths,
   "tools/codex/quiet-playwright.mjs", "tools/codex/quiet-vitest.mjs", registry, spec,
   "test/fixtures/goalFramework/households/guided.json", "test/d2/integrated/jointHousehold/s8Five/oracle.ts",
   ...registryData.applicable.flatMap(({ evidence }) => evidence.flatMap(({ path, oracle, fixtures }) => [path, oracle, ...fixtures])),
@@ -77,10 +78,11 @@ function ordinarySelection(browser = true, manual = false) {
   return { ...selection, plan: entries, workflows: manual ? [ordinary, workflow] : [ordinary],
     candidate: { ...selection.candidate, verification_plan_digest: digest(entries) } };
 }
-const verifyPlan = (expected: { task: typeof selection.task; candidate: typeof selection.candidate; plan: unknown[] }) =>
+const verifyPlan = (expected: Pick<typeof selection, "task" | "candidate" | "inputs"> & { plan: unknown[] }) =>
   (boundary: string, binding: Record<string, unknown>) => boundary === "live_selected_evidence_plan" &&
     digest(binding.task) === digest(expected.task) && digest(binding.candidate) === digest(expected.candidate) &&
-    digest(binding.plan) === digest(expected.plan) && binding.target_branch === branch &&
+    digest(binding.plan) === digest(expected.plan) && digest(binding.inputs) === digest(expected.inputs) &&
+    binding.target_branch === branch &&
     binding.goal_issue_body_digest === hash(Buffer.from(goalBody));
 
 function zip(entries: { name: string; data?: string; type?: number }[]) {
@@ -334,6 +336,7 @@ function provider(options: {
       if (route === "/issues/366") return { number: 366, state: "open", body: issueBody };
       if (route.startsWith("/contents/")) {
         const path = route.slice(10).split("?")[0]!;
+        if (route !== "/contents/" + path + "?ref=" + merge) throw new Error("Unexpected fixture content ref " + route);
         const contents = raw(path);
         return { type: "file", path, size: contents.length, content: contents.toString("base64"), encoding: "base64" };
       }
@@ -399,6 +402,7 @@ it("binds a grown ordinary browser inventory while household gaps and absent rev
     .toEqual(["PASS", "NOT_APPLICABLE", "NOT_APPLICABLE"]);
   const ordinaryJobs = result.runs.find((run: { id: number }) => run.id === 24).attempts[0].jobs;
   expect(result.plan).toHaveLength(26);
+  expect(result.inputs).toEqual(expect.arrayContaining(shardInputPaths.map(path => ({ path, digest: hash(raw(path)) }))));
   expect(ordinaryJobs.filter((job: { artifact?: unknown }) => job.artifact)).toHaveLength(14);
   expect(ordinaryJobs.slice(-8)).toMatchObject(Array.from({ length: 8 }, () => ({
     outcome: "PASS", artifact: { ordinary_inventory: { count: 175 } },
@@ -416,6 +420,20 @@ it("binds a grown ordinary browser inventory while household gaps and absent rev
   expect(readiness.applicable.find((item: { id: string }) => item.id === "flagship").missing_evidence[0])
     .toMatchObject({ path: "e2e/u1b-low-input-forecast.spec.ts", title: expect.stringContaining("retirement-planning") });
   expect(readiness.review).toEqual({ semantic: "pending", visual: "pending" });
+});
+
+it.each(shardInputPaths)("requires an independently approved candidate digest for %s", async (path) => {
+  const input = ordinarySelection(true, true);
+  const missing = { ...input, inputs: input.inputs.filter(pin => pin.path !== path) };
+  await expect(collectGoalEvidence(missing, provider({ ordinary: true }), now, verifyPlan(input)))
+    .rejects.toThrow("INPUT_PINS");
+
+  const wrong = { ...input, inputs: input.inputs.map(pin => pin.path === path ? { path, digest: "0".repeat(64) } : pin) };
+  const result = await collectGoalEvidence(wrong, provider({ ordinary: true }), now, verifyPlan(input));
+  expect(result.complete).toBe(false);
+  expect(result.issues).toEqual(expect.arrayContaining([
+    { code: "UNVERIFIED_LIVE_EVIDENCE_PLAN" }, { code: "PIN_MISMATCH" },
+  ]));
 });
 
 it("authenticates the ordinary source head and separate checkout, including a skipped matrix gate", async () => {
@@ -589,6 +607,10 @@ it("requires fresh independent semantic and visual attestations of the complete 
   const altered = structuredClone(collection);
   altered.runs[0].attempts[0].jobs[0].checkout.log_digest = "b".repeat(64);
   expect(householdReadiness({ collection: altered, registryBytes, now, reviews, verify }).review.visual).toBe("pending");
+  const changedInputs = { ...collection, inputs: pins.map(pin => pin.path === shardInputPaths[0]
+    ? { ...pin, digest: "0".repeat(64) } : pin) };
+  expect(householdReadiness({ collection: changedInputs, registryBytes, now, reviews, verify }).review)
+    .toEqual({ semantic: "pending", visual: "pending" });
   const self = { ...signed, actor: selection.implementer.actor };
   expect(householdReadiness({ collection, registryBytes, now, reviews: { visual: self }, verify: () => true })
     .review.visual).toBe("pending");

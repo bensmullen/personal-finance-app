@@ -234,7 +234,10 @@ one clean-exit receipt and independently matching structured report from each
 of the six unit and eight E2E children when both matrices are selected.
 Each receipt must match the exact checkout, run attempt and shard. Missing,
 cancelled, failed or unexecuted children fail the branch-protected `test` gate
-and block deployment. Select and account for all 23 ordinary job entries in
+and block deployment. A failed-job-only rerun can leave mixed-attempt artifacts,
+which the aggregate rejects. Use a full workflow rerun or a new commit to
+collect coherent evidence and retain earlier failures for independent review.
+Select and account for all 23 ordinary job entries in
 goal-framework evidence, including workflow-proven omissions. A full
 ordinary-plus-household plan has 26 entries. Historical 3/4 observations stay
 readable with their original exact-revision verifier. The ordinary observer

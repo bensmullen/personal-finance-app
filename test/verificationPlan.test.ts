@@ -9,6 +9,24 @@ const planner = fileURLToPath(new URL("../tools/ci/verification-plan.mjs", impor
 const workflow = readFileSync(new URL("../.github/workflows/test.yml", import.meta.url), "utf8");
 type Gates = Record<"spec" | "architecture" | "tooling" | "typecheck" | "unit" | "build" | "e2e" | "feasibility", boolean>;
 
+function workflowJob(source: string, job: string): string {
+  const jobs = source.split(/^jobs:\n/mu)[1] ?? '';
+  const matches = jobs.split(/^  (?=[\w-]+:\n)/mu).filter(section => section.startsWith(`${job}:\n`));
+  expect(matches, `workflow job ${job}`).toHaveLength(1);
+  return matches[0]!;
+}
+
+function aggregateShell(source: string): string {
+  const name = 'Require every selected gate';
+  const steps = workflowJob(source, 'test').split(/^      - /mu)
+    .filter(step => step.split('\n', 1)[0] === `name: ${name}`);
+  expect(steps, `aggregate step ${name}`).toHaveLength(1);
+  const block = steps[0]!.match(/^        run: \|\n((?: {10}[^\n]*(?:\n|$)|\n)*)/mu)?.[1] ?? '';
+  const shell = block.replace(/^ {10}/gmu, '').trimEnd();
+  expect(shell).not.toBe('');
+  return shell;
+}
+
 function execute(cwd: string, executable: string, args: string[], env?: NodeJS.ProcessEnv): string {
   const result = spawnSync(executable, args, { cwd, encoding: "utf8", env });
   if (result.status !== 0) throw new Error(String(result.stderr || result.stdout || executable + " failed"));
@@ -126,8 +144,18 @@ describe("selective verification and main deployment", () => {
     }
     expect(planFor('tools/codex/tooling-self-test.mjs').e2e).toBe(false);
   });
+  it('extracts the aggregate gate after unrelated multiline scripts in both jobs', () => {
+    const fixture = workflow.replace('      - name: Require every selected gate\n',
+      '      - name: Unrelated multiline step\n        run: |\n          exit 42\n      - name: Require every selected gate\n');
+    expect(fixture).not.toBe(workflow);
+    const shell = aggregateShell(fixture);
+    expect(shell).toBe(aggregateShell(workflow));
+    expect(shell).toContain('test "$PLAN" = success');
+    expect(shell).toContain('require_gate e2e');
+    expect(shell).not.toContain('exit 42');
+  });
   it('evaluates the actual browser condition and aggregate shell for success/failure/skips/cancellation', () => {
-    const section = workflow.split('\n  e2e:\n')[1]!.split('\n  test:\n')[0]!;
+    const section = workflowJob(workflow, 'e2e');
     expect(section).toContain('needs: [plan, typecheck, build, feasibility]');
     const expression = section.split('    if: >-\n')[1]!.split('    runs-on:')[0]!.trim();
     const gate = (selected: boolean, result: string) => {
@@ -138,34 +166,37 @@ describe("selective verification and main deployment", () => {
         (needs: object, always: () => boolean, cancelled: () => boolean) => boolean;
       return { needs, evaluate };
     };
-    const shell = workflow.split('        run: |\n')[1]!.split('      - name: Checkout')[0]!
-      .split('\n').map(line => line.startsWith('          ') ? line.slice(10) : line).join('\n');
-    const aggregate = (enabled: boolean, typecheck: string, feasibility: string, e2e: string, unit = 'success') => spawnSync('bash', ['-e', '-c', shell], {
-      env: { ...process.env, PLAN: 'success', SPEC_ENABLED: 'false', ARCH_ENABLED: 'false', TOOLING_ENABLED: 'false',
-        UNIT_ENABLED: 'true', UNIT: unit, TYPECHECK_ENABLED: 'true', TYPECHECK: typecheck, BUILD_ENABLED: 'true', BUILD: 'success',
-        FEASIBILITY_ENABLED: String(enabled), FEASIBILITY: feasibility, E2E_ENABLED: 'true', E2E: e2e }, encoding: 'utf8',
-    });
+    const shell = aggregateShell(workflow);
+    const selectedGates = ['SPEC', 'ARCH', 'TOOLING', 'TYPECHECK', 'UNIT', 'BUILD', 'FEASIBILITY', 'E2E'];
+    const passingEnv = Object.fromEntries(selectedGates.flatMap(name => [[name, 'success'], [`${name}_ENABLED`, 'true']]));
+    const aggregate = (overrides: Record<string, string> = {}) => {
+      const result = spawnSync('bash', ['-e', '-c', shell], {
+        env: { ...process.env, PLAN: 'success', ...passingEnv, ...overrides }, encoding: 'utf8',
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.signal).toBeNull();
+      return result.status;
+    };
     for (const result of ['success', 'failure', 'skipped', 'cancelled']) {
       const { needs, evaluate } = gate(true, result);
       expect(evaluate(needs, () => true, () => false)).toBe(result === 'success');
-      expect(aggregate(true, 'success', result, result === 'success' ? 'success' : 'skipped').status === 0).toBe(result === 'success');
       needs.typecheck.result = result;
       expect(evaluate(needs, () => true, () => false)).toBe(result === 'success');
-      expect(aggregate(false, result, 'skipped', result === 'success' ? 'success' : 'skipped').status === 0).toBe(result === 'success');
       needs.typecheck.result = 'success'; needs.build.result = result;
       expect(evaluate(needs, () => true, () => false)).toBe(result === 'success');
     }
     const optional = gate(false, 'skipped');
     expect(optional.evaluate(optional.needs, () => true, () => false)).toBe(true);
     expect(optional.evaluate(optional.needs, () => true, () => true)).toBe(false);
-    expect(aggregate(false, 'success', 'skipped', 'success').status).toBe(0);
-    expect(aggregate(false, 'success', 'skipped', 'cancelled').status).not.toBe(0);
+    expect(aggregate()).toBe(0);
     for (const status of ['failure', 'cancelled', 'skipped', '']) {
-      expect(aggregate(false, 'success', 'skipped', 'success', status).status).not.toBe(0);
-      expect(aggregate(false, 'success', 'skipped', status).status).not.toBe(0);
+      expect(aggregate({ PLAN: status })).toBe(1);
+      for (const name of selectedGates) expect(aggregate({ [name]: status }), `${name}: ${status}`).toBe(1);
     }
+    const skipped = Object.fromEntries(selectedGates.flatMap(name => [[name, 'skipped'], [`${name}_ENABLED`, 'false']]));
+    expect(aggregate(skipped)).toBe(0);
     for (const job of ['spec', 'architecture', 'tooling', 'typecheck', 'unit', 'build']) {
-      expect(workflow.split(`\n  ${job}:\n`)[1]!.split('\n    runs-on:')[0]).toContain('needs: plan');
+      expect(workflowJob(workflow, job).split('\n    runs-on:')[0]).toContain('needs: plan');
     }
   });
   it("routes roadmap version and keywords in the manifest to specs only", () => {
@@ -199,7 +230,7 @@ describe("selective verification and main deployment", () => {
     expect(workflow).toContain('Require exact-head successful receipts from every selected child');
     expect(workflow).toContain('--verify-shards "$GITHUB_SHA" "$UNIT_ENABLED" "$E2E_ENABLED"');
     for (const [job, runner, count] of [['unit', 'test', 6], ['e2e', 'e2e', 8]] as const) {
-      const section = workflow.split(`\n  ${job}:\n`)[1]!.split(/\n  \w+:\n/u)[0]!;
+      const section = workflowJob(workflow, job);
       const shard = '${{ matrix.shard }}/' + count;
       expect(section).toContain('name: ' + job + ' (shard ' + shard + ')');
       expect(section).toContain('npm run codex:' + runner + ' -- --balanced-shard=' + shard);
@@ -212,7 +243,7 @@ describe("selective verification and main deployment", () => {
     expect(workflow).toContain("require_gate e2e");
   });
   it("uses only the pinned ordinary browser provisioning path", () => {
-    const section = workflow.split('\n  e2e:\n')[1]!.split('\n  test:\n')[0]!;
+    const section = workflowJob(workflow, 'e2e');
     expect(section).toContain('mcr.microsoft.com/playwright:v1.63.0@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27');
     expect(section).toContain('--shm-size=1g');
     expect(section).toContain('PLAYWRIGHT_BROWSERS_PATH: /ms-playwright');
@@ -244,6 +275,8 @@ describe("selective verification and main deployment", () => {
     expect(gates.typecheck && gates.unit && gates.build && gates.e2e).toBe(true);
   });
   it("requires the aggregate CI gate and built artifact for main deployment", () => {
-    expect(workflow).toContain("if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.build.result == 'success' }}");
+    const section = workflowJob(workflow, 'deploy');
+    expect(section).toContain("needs: [test, build]");
+    expect(section).toContain("if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.result == 'success' && needs.build.result == 'success' }}");
   });
 });
