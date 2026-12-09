@@ -109,7 +109,7 @@ jobs:
       - run: npm run typecheck
 
   unit:
-    name: unit (shard ${{ matrix.shard }}/3)
+    name: unit (shard ${{ matrix.shard }}/6)
     needs: plan
     if: needs.plan.outputs.unit == 'true'
     runs-on: ubuntu-latest
@@ -117,7 +117,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - name: Start diagnostic job budget
@@ -127,7 +127,7 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
       - run: npm ci --prefer-offline --no-audit --no-fund
-      - run: npm run codex:test -- --balanced-shard=${{ matrix.shard }}/3
+      - run: npm run codex:test -- --balanced-shard=${{ matrix.shard }}/6
       - name: Upload unit diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -182,7 +182,7 @@ jobs:
           retention-days: 7
 
   e2e:
-    name: e2e (shard ${{ matrix.shard }}/4)
+    name: e2e (shard ${{ matrix.shard }}/8)
     needs: [plan, typecheck, build, feasibility]
     if: >-
       always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.e2e == 'true' &&
@@ -191,22 +191,93 @@ jobs:
       (needs.plan.outputs.feasibility != 'true' || needs.feasibility.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    container:
+      image: mcr.microsoft.com/playwright:v1.63.0@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27
+      options: --shm-size=1g
+      env:
+        PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
         # Exact-checkout test lists, balanced with complete union/dedup proof.
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Start diagnostic job budget
         run: echo "PFM_JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
-      - uses: actions/setup-node@v4
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        timeout-minutes: 3
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-      - run: npm ci --prefer-offline --no-audit --no-fund
-      - run: npx playwright install --with-deps chromium
-      - run: npm run codex:e2e -- --balanced-shard=${{ matrix.shard }}/4
+      - name: Install locked dependencies
+        timeout-minutes: 5
+        run: npm ci --prefer-offline --no-audit --no-fund
+      - name: Verify pinned Chromium provisioning
+        id: browser_setup
+        timeout-minutes: 2
+        run: |
+          (
+            set -eu
+            echo "Browser preflight started at $(date -u +%FT%TZ)"
+            . /etc/os-release
+            printf 'OS=%s %s arch=%s node=%s\n' "$ID" "$VERSION_ID" "$(uname -m)" "$(node -v)"
+            test "$ID:$VERSION_ID:$(uname -m)" = ubuntu:24.04:x86_64
+            test "$PLAYWRIGHT_BROWSERS_PATH" = /ms-playwright
+            df -B1 /dev/shm
+            test "$(df -B1 --output=size /dev/shm | tail -1)" -ge 1073741824
+            timeout --kill-after=5s 45s node <<'NODE'
+          const assert = require('node:assert/strict');
+          const { accessSync, constants } = require('node:fs');
+          const { chromium } = require('@playwright/test');
+          const pinned = '1.63.0';
+          assert.equal(process.versions.node.split('.')[0], '22');
+          for (const pkg of ['@playwright/test', 'playwright', 'playwright-core']) {
+            const locked = require('./package-lock.json').packages['node_modules/' + pkg].version;
+            const installed = require('./node_modules/' + pkg + '/package.json').version;
+            console.log(pkg, 'locked', locked, 'installed', installed);
+            assert.equal(locked, pinned);
+            assert.equal(installed, pinned);
+          }
+          const executable = chromium.executablePath();
+          assert.ok(executable.startsWith('/ms-playwright/'));
+          accessSync(executable, constants.X_OK);
+          const expected = require('./node_modules/playwright-core/browsers.json').browsers
+            .find(browser => browser.name === 'chromium-headless-shell');
+          (async () => {
+            const browser = await chromium.launch({ timeout: 30_000 });
+            try {
+              console.log('Chromium', browser.version(), 'expected', expected.browserVersion, executable);
+              assert.equal(browser.version(), expected.browserVersion);
+            } finally {
+              await browser.close();
+            }
+          })().catch(error => { console.error(error); process.exitCode = 1; });
+          NODE
+            echo "Browser preflight finished at $(date -u +%FT%TZ)"
+          ) 2>&1 | tee "$RUNNER_TEMP/pfm-browser-setup.log"
+      - run: npm run codex:e2e -- --balanced-shard=${{ matrix.shard }}/8
+      - name: Retain browser setup diagnostics
+        if: always()
+        env:
+          BROWSER_SETUP: ${{ steps.browser_setup.outcome }}
+        run: |
+          mkdir -p .codex/logs/playwright
+          {
+            printf 'Browser preflight outcome=%s\n' "$BROWSER_SETUP"
+            if test -f "$RUNNER_TEMP/pfm-browser-setup.log"; then
+              head -c 65536 "$RUNNER_TEMP/pfm-browser-setup.log"
+            fi
+          } > .codex/logs/playwright/browser-setup.log
       - name: Upload E2E diagnostics
         if: always()
         uses: actions/upload-artifact@v4
@@ -291,6 +362,22 @@ jobs:
           UNIT_ENABLED: ${{ needs.plan.outputs.unit }}
           E2E_ENABLED: ${{ needs.plan.outputs.e2e }}
         run: node tools/ci/collect-test-durations.mjs --verify-shards "$GITHUB_SHA" "$UNIT_ENABLED" "$E2E_ENABLED"
+      - name: Propose timing weights from complete selected suites
+        if: needs.plan.outputs.unit == 'true' || needs.plan.outputs.e2e == 'true'
+        continue-on-error: true
+        env:
+          UNIT_ENABLED: ${{ needs.plan.outputs.unit }}
+          E2E_ENABLED: ${{ needs.plan.outputs.e2e }}
+        run: node tools/ci/refresh-test-duration-baseline.mjs --ci "$GITHUB_SHA" "$UNIT_ENABLED" "$E2E_ENABLED"
+      - name: Upload timing proposal
+        if: needs.plan.outputs.unit == 'true' || needs.plan.outputs.e2e == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-timing-proposal-${{ github.sha }}-${{ github.run_attempt }}
+          path: ci-timing-proposal.json
+          if-no-files-found: ignore
+          retention-days: 7
       - name: Checkout for agent process incident
         if: failure()
         uses: actions/checkout@v4

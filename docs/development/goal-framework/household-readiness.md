@@ -30,12 +30,12 @@ from the selection.
 | `implementer` | Trusted `actor` and `session` for independence checks. |
 | `candidate` | PR number, `head_sha`, `base_sha`, `merge_candidate_sha` and `verification_plan_digest` using the GF-01 canonical digest of the ordered plan. |
 | `workflows` | GitHub workflow numeric `id`, repository `path` and trusted raw-byte `digest` for the ordinary and manual workflows. Use a fully qualified integration `ref` for the manual workflow. |
-| `inputs` | Candidate `path` and raw-byte `digest` for the lockfile, Playwright config, router, shard planner, diagnostic reporter and quiet wrappers, registry and all tests, fixtures and oracle paths named by the registry. Include any additional source or configuration material to the particular decision. |
+| `inputs` | Candidate `path` and raw-byte `digest` for the lockfile, Playwright config, router, shard planner, `tools/ci/test-shard-config.mjs`, `tools/ci/test-duration-baseline.json`, diagnostic reporter and quiet wrappers, registry and all tests, fixtures and oracle paths named by the registry. Include any additional source or configuration material to the particular decision. |
 | `plan` | One row per workflow job, keyed by globally unique `id`, with numeric `workflow`, exact `job` name, `selection` (`selected` or `excluded`), `required` and `artifact_required`. Specify the exact `artifact` name and optionally required `files` when an artifact is required. |
 
-The ordinary inventory is verification-plan, spec, architecture, codex-tooling,
-typecheck, build, forecast-feasibility, test, deploy, all three unit shards
-and all four E2E shards. Mark workflow-proven omissions explicitly. Selected
+The 23 ordinary jobs include verification-plan, spec, architecture, codex-tooling,
+typecheck, build, forecast-feasibility, test, deploy, six unit shards and eight
+E2E shards. Mark workflow-proven omissions explicitly. Selected
 unit and browser shards require their existing exact-merge-SHA diagnostics.
 The manual inventory is validate, household-readiness and agent-incident.
 The selected manual row uses ID `household-readiness` and artifact
@@ -73,10 +73,12 @@ pinned checkout step in a bounded provider log. For the aggregate `test` job,
 also require its successful shard receipt verification step. Manual runs bind
 the integration ref and SHA through the run, checkout and profile inventory.
 The job title and artifact success JSON cannot establish these identities.
-Older shard names can be
-overwritten on reruns. Their historical attempt association is unknown and
-blocks reuse. The collector retains every provider attempt and bounded
-test-level failures or retries it can verify. For a sanitized Vitest failure,
+Shard artifact names can be overwritten on reruns. The aggregate rejects
+mixed-attempt artifacts from a failed-job-only rerun. Use a full workflow rerun
+or a new commit for a coherent set of receipts. Retain earlier failures for
+independent review. Overwritten historical artifacts have unknown attempt
+association and cannot be reused. The collector retains every provider attempt
+and bounded test-level failures or retries it can verify. For a sanitized Vitest failure,
 the artifact's bounded runner log can corroborate a timeout on the same
 case. An ambiguous test diagnosis stays incomplete. Later green results do
 not clear earlier defects or failure evidence. Candidate changes, uncertain pagination
@@ -104,11 +106,13 @@ at the integration SHA satisfies exact-candidate collection.
 The workflow first compares ordinary discovery, exclusive household discovery
 and the existing UX opt-in. The collector requires the manual run's ordinary
 discovery count and identity digest to match the coherent assignment inventory
-from all four selected, passing ordinary E2E shards for the same integration
+from all eight selected, passing ordinary E2E shards for the same integration
 SHA. The count must be a positive safe integer at most 10,000. Missing or
 divergent assignments block household readiness. A workflow-proven E2E
 exclusion can still satisfy ordinary verification on its own.
-The four normal-user cases use one Chromium worker and no Playwright retries.
+Ordinary E2E uses one Chromium worker per shard and allows one Playwright
+retry. The four manual normal-user cases use one Chromium worker with zero
+Playwright retries.
 They cover initialization, exact input/export amounts, accessible income
 navigation, keyboard entry, edit/cancel/discard, saved reload on desktop,
 mobile with 200% text, and fresh household/plan stores in both fixture orders.

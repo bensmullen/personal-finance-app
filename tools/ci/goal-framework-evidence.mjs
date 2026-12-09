@@ -9,7 +9,8 @@ import { pathToFileURL } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
 import { digest, inspectV3Body, validateRecord } from '../codex/goal-framework/contracts.mjs';
 import { root, validatePartition } from './plan-test-shards.mjs';
-import { playwrightResults, validatePlaywright, validateVitest } from './collect-test-durations.mjs';
+import { shardArtifact, shardCounts, shardJobs } from './test-shard-config.mjs';
+import { hostedUnitRoot, matchesShardExecution, passedShard, playwrightResults, validatePlaywright, validateVitest } from './collect-test-durations.mjs';
 
 const repository = 'bensmullen/personal-finance-app';
 const apiOrigin = 'https://api.github.com';
@@ -277,8 +278,8 @@ export function githubEvidenceProvider(token, fetcher = fetch) {
 const unique = (values) => new Set(values).size === values.length;
 const knownFields = (value, fields) => value !== null && typeof value === 'object' &&
   !Array.isArray(value) && Object.keys(value).every((key) => fields.includes(key));
-const skippedMatrixNames = new Map(['unit', 'e2e'].flatMap((kind, index) =>
-  [kind, kind + ' (shard /' + (index + 3) + ')', kind + ' (shard ${{ matrix.shard }}/' + (index + 3) + ')']
+const skippedMatrixNames = new Map(Object.entries(shardCounts).flatMap(([kind, count]) =>
+  [kind, kind + ' (shard /' + count + ')', kind + ' (shard ${{ matrix.shard }}/' + count + ')']
     .map((name) => [name, kind])));
 const safeJob = (name) => typeof name === 'string' && (/^[A-Za-z0-9 ()_./-]{1,96}$/.test(name) ||
   skippedMatrixNames.has(name));
@@ -286,15 +287,16 @@ const revisions = ['goal_issue', 'goal_revision', 'task_issue', 'task_revision']
 const identityPaths = [
   'package-lock.json', 'playwright.config.ts', 'tools/ci/verification-plan.mjs',
   'tools/ci/plan-test-shards.mjs', 'tools/ci/collect-test-durations.mjs',
+  'tools/ci/test-shard-config.mjs', 'tools/ci/test-duration-baseline.json',
   'tools/codex/quiet-playwright.mjs', 'tools/codex/quiet-vitest.mjs',
   'docs/development/goal-framework/households.json', 'e2e/framework-household-readiness.spec.ts',
   'test/fixtures/goalFramework/households/guided.json', 'test/d2/integrated/jointHousehold/s8Five/oracle.ts',
 ];
-const shardJob = /^(unit|e2e) \(shard (\d)\/(3|4)\)$/;
-const ordinaryBrowserJobs = [1, 2, 3, 4].map((i) => 'e2e (shard ' + i + '/4)');
+const shardJob = /^(unit|e2e) \(shard (\d+)\/(\d+)\)$/;
+const ordinaryBrowserJobs = shardJobs('e2e');
 const ordinaryJobs = ['verification-plan', 'spec', 'architecture', 'codex-tooling', 'typecheck', 'build',
-  'forecast-feasibility', 'test', 'deploy', ...[1, 2, 3].map((i) => 'unit (shard ' + i + '/3)'),
-  ...ordinaryBrowserJobs];
+  'forecast-feasibility', 'test', 'deploy', ...shardJobs('unit'), ...ordinaryBrowserJobs];
+const manualJobs = ['validate', 'household-readiness', 'agent-incident'];
 
 function validateSelection(input) {
   const { task, candidate, plan, workflows, inputs, implementer } = input;
@@ -313,7 +315,7 @@ function validateSelection(input) {
       positive(workflow.id) && workflowEvents.has(workflow.path) && hash.test(workflow.digest) &&
       (workflowEvents.get(workflow.path) === 'workflow_dispatch' ?
         safePath(workflow.ref) && /^refs\/(heads|tags)\//.test(workflow.ref) : workflow.ref === undefined)), 'WORKFLOW_PIN');
-  requireEvidence(Array.isArray(plan) && plan.length > 0 && plan.length <= 24 &&
+  requireEvidence(Array.isArray(plan) && plan.length > 0 && plan.length <= ordinaryJobs.length + manualJobs.length &&
     plan.some(({ required }) => required === true) &&
     unique(plan.map(({ id }) => id)) && unique(plan.map(({ workflow, job }) => workflow + ':' + job)) &&
     plan.every((check) => knownFields(check, ['id', 'job', 'workflow', 'required', 'artifact_required', 'selection', 'artifact', 'files']) &&
@@ -328,7 +330,7 @@ function validateSelection(input) {
   for (const workflow of workflows) {
     const selected = plan.filter(({ workflow: id }) => id === workflow.id);
     const ordinary = workflowEvents.get(workflow.path) === 'pull_request';
-    const inventory = ordinary ? ordinaryJobs : ['validate', 'household-readiness', 'agent-incident'];
+    const inventory = ordinary ? ordinaryJobs : manualJobs;
     requireEvidence(selected.length === inventory.length && inventory.every((job) => selected.some((check) => check.job === job)) &&
       (ordinary ? ['verification-plan', 'test'] : ['household-readiness']).every((job) =>
         selected.some((check) => check.job === job && check.required)), 'WORKFLOW_JOB_INVENTORY');
@@ -341,7 +343,7 @@ function validateSelection(input) {
       const shard = check.job.match(shardJob);
       if (shard && check.selection === 'selected') {
         requireEvidence(check.required && check.artifact_required &&
-          check.artifact === shard[1] + '-diagnostics-' + shard[2] + '-' + candidate.merge_candidate_sha,
+          check.artifact === shardArtifact(shard[1], shard[2], candidate.merge_candidate_sha),
         'SHARD_ARTIFACT_PLAN');
       }
       if (check.job === 'household-readiness') {
@@ -646,24 +648,20 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
   if (!shard) return {};
   const report = json.get('report.json');
   const execution = json.get('execution.json');
-  let selected;
-  let assignment_digest;
-  let ordinary_inventory;
-  if (shard) {
-    const [, kind, index, count] = shard;
-    const proof = json.get('assignment.json');
-    requireEvidence(proof?.schema === 1 && proof.sha === candidate.merge_candidate_sha &&
-      proof.kind === kind && proof.count === Number(count) && proof.shards?.length === Number(count) &&
-      execution?.schema === 1 && execution.sha === candidate.merge_candidate_sha && execution.kind === kind &&
-      String(execution.runAttempt) === String(run.run_attempt), 'SHARD_IDENTITY');
-    if (kind === 'e2e') requireEvidence(validOrdinaryBrowserCount(proof.inventory?.length), 'SHARD_INVENTORY');
-    try { validatePartition(proof.inventory, proof.shards); } catch { throw new EvidenceError('SHARD_INVENTORY'); }
-    selected = proof.shards[Number(index) - 1];
-    requireEvidence(selected.length > 0, 'EMPTY_SHARD');
-    assignment_digest = bytesDigest(JSON.stringify({ inventory: proof.inventory, shards: proof.shards }));
-    if (kind === 'e2e') ordinary_inventory = { count: proof.inventory.length,
-      digest: inventoryDigest(proof.inventory.map(({ id }) => id)) };
-  }
+  const [, kind, indexText, countText] = shard;
+  const index = Number(indexText), count = Number(countText);
+  const proof = json.get('assignment.json');
+  requireEvidence(count === shardCounts[kind] && index > 0 && index <= count &&
+    proof?.schema === 1 && proof.sha === candidate.merge_candidate_sha && proof.kind === kind &&
+    proof.count === count && proof.shards?.length === count &&
+    matchesShardExecution(execution, { sha: candidate.merge_candidate_sha, kind, index, count,
+      runId: run.id, runAttempt: run.run_attempt }), 'SHARD_IDENTITY');
+  if (kind === 'e2e') requireEvidence(validOrdinaryBrowserCount(proof.inventory?.length), 'SHARD_INVENTORY');
+  try { validatePartition(proof.inventory, proof.shards); } catch { throw new EvidenceError('SHARD_INVENTORY'); }
+  const selected = proof.shards[index - 1];
+  const assignment_digest = bytesDigest(JSON.stringify({ inventory: proof.inventory, shards: proof.shards }));
+  const ordinary_inventory = kind === 'e2e' ? { count: proof.inventory.length,
+    digest: inventoryDigest(proof.inventory.map(({ id }) => id)) } : undefined;
   const failures = [];
   const retain = (id, attempt, status) => {
     requireEvidence(failures.length < 128, 'TEST_FAILURE_LIMIT');
@@ -671,8 +669,8 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
   };
   let valid;
   const cases = [];
-  if (shard?.[1] === 'unit') {
-    const hostedRoot = '/home/runner/work/personal-finance-app/personal-finance-app/';
+  if (kind === 'unit') {
+    const hostedRoot = hostedUnitRoot + '/';
     const files = report?.testResults ?? [];
     for (const file of files) {
       requireEvidence(typeof file.name === 'string' && file.name.startsWith(hostedRoot) &&
@@ -715,12 +713,11 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
   }
   const result = worst(failures.map(({ outcome: status }) => status));
   const hasFailures = failures.length > 0;
-  const passed = valid && (!shard || (execution.status === 'passed' && execution.reportValid === true &&
-    execution.exit === 0 && execution.signal === null && execution.context === null));
+  const passed = valid && passedShard(execution);
   const matched = cases.filter(({ key }) => witnesses.has(key));
   requireEvidence(unique(matched.map(({ key }) => key)), 'AMBIGUOUS_WITNESS_CASE');
   return {
-    ...(assignment_digest ? { assignment_digest } : {}), failures,
+    assignment_digest, failures,
     ...(ordinary_inventory ? { ordinary_inventory } : {}),
     ...(execution?.context === 'deadline-exceeded' ? { runner_outcome: 'TIMEOUT' } : {}),
     witness_cases: passed && !hasFailures ? matched.map(({ key, id }) => ({ key, test_digest: bytesDigest(id) })) : [],
@@ -775,9 +772,16 @@ async function checkoutObservation(provider, job, steps, candidate) {
   requireEvidence(checkout.length === 1 && outcome(checkout[0]) === 'PASS' &&
     Number.isFinite(started) && ended >= started, 'CHECKOUT_STEP');
   if (job.name === 'test' && outcome(job) === 'PASS') {
+    const selected = steps.filter((step) => step.name === 'Require every selected gate');
     const verification = steps.filter((step) => step.name === 'Require exact-head successful receipts from every selected child');
-    requireEvidence(verification.length === 1 && verification[0].number > checkout[0].number &&
+    requireEvidence(selected.length === 1 && selected[0].number < checkout[0].number && outcome(selected[0]) === 'PASS' &&
+      verification.length === 1 && verification[0].number > checkout[0].number &&
       outcome(verification[0]) === 'PASS', 'AGGREGATE_SHARD_VERIFICATION');
+  }
+  if (job.name.startsWith('e2e (shard ') && outcome(job) === 'PASS') {
+    const browser = steps.filter((step) => step.name === 'Verify pinned Chromium provisioning');
+    requireEvidence(browser.length === 1 && browser[0].number > checkout[0].number &&
+      outcome(browser[0]) === 'PASS', 'BROWSER_PROVISIONING');
   }
   const bytes = await provider.jobLog(job.id);
   requireEvidence(Buffer.isBuffer(bytes) && bytes.length <= limits.jobLogBytes, 'JOB_LOG_LIMIT');
@@ -876,10 +880,14 @@ async function inspectRun(provider, original, workflow, planned, candidate, pull
     const attemptOutcome = outcome(attempt);
     if (attemptOutcome !== 'PASS') issues.push({ attempt: attempt.run_attempt, code: 'ATTEMPT_' + attemptOutcome });
     const entries = [];
+    const shardArtifacts = new Set(planned.filter(({ job, selection }) =>
+      selection === 'selected' && shardJob.test(job)).map(({ artifact }) => artifact));
     for (const job of jobs) {
       const selected = planned.find(({ job: name }) => name === job.name);
       const matrix = skippedMatrixNames.get(job.name);
       const skippedMatrix = workflowEvents.get(workflow.path) === 'pull_request' && matrix && outcome(job) === 'SKIP' &&
+        Array.isArray(job.steps ?? []) && (job.steps ?? []).every((step) => step && outcome(step) === 'SKIP') &&
+        jobs.filter(({ name }) => skippedMatrixNames.get(name) === matrix || name.startsWith(matrix + ' (shard ')).length === 1 &&
         planned.filter((check) => check.job.startsWith(matrix + ' (shard ')).every(({ selection }) => selection === 'excluded');
       if (!selected && !skippedMatrix) issues.push({ attempt: attempt.run_attempt, code: 'UNPLANNED_JOB', job_id: job.id });
       let result;
@@ -901,6 +909,8 @@ async function inspectRun(provider, original, workflow, planned, candidate, pull
             requireEvidence(selected.artifact.includes('{attempt}') || original.run_attempt === 1, 'ARTIFACT_ATTEMPT_UNKNOWN');
             artifacts ??= await provider.list(root + '/artifacts', 'artifacts');
             requireEvidence(unique(artifacts.map(({ id }) => id)), 'DUPLICATE_ARTIFACT_ID');
+            if (shardJob.test(job.name)) requireEvidence(artifacts.every(({ name }) =>
+              !/^(unit|e2e)-diagnostics-/.test(name) || shardArtifacts.has(name)), 'UNEXPECTED_SHARD_ARTIFACT');
             const name = selected.artifact.replace('{run}', String(attempt.id)).replace('{attempt}', String(attempt.run_attempt));
             result.artifact = await artifactEvidence(provider, artifacts, name, attempt, pull.repoId, now, budget,
               selected, candidate, witnesses, workflow.ref);
