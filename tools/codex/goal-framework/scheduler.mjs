@@ -119,14 +119,24 @@ function stoppedCheckpoint(task, record, ports) {
     distinct(record.unresolved.map((entry) => entry.id)) &&
     sameTask(record.current, task.current) && record.clean === true && record.stopped === true &&
     record.receipt === 'closed', 'STOPPED_CHECKPOINT_UNKNOWN');
+  const correction = record.correction;
+  if (correction !== undefined) {
+    requireInput(fields(correction, ['amendment', 'original', 'workspace', 'receipt', 'evidence']) &&
+      ref(correction.amendment) && fields(correction.original, ['revision', 'body']) && positive(correction.original.revision) &&
+      correction.original.revision + 1 === task.current.revision && hash(correction.original.body) &&
+      correction.original.body !== task.current.body && ref(correction.workspace) && ref(correction.receipt) &&
+      ref(correction.evidence) && ports?.verifiedCorrection?.(task, record) === true, 'SAVED_CORRECTION_UNVERIFIED');
+  }
+  const original = correction?.original ?? task.current;
   const live = ports?.checkpointMaterial?.(task.issue);
   if (live) {
     const context = handoffContext(live);
     requireInput(context.task_issue === task.issue && context.goal_issue === task.goal.issue &&
       context.goal_revision === task.goal.revision && context.goal_control_digest === task.goal.control &&
-      context.task_revision === task.current.revision && context.branch === task.branch &&
+      context.task_revision === original.revision && context.branch === task.branch &&
       context.head_sha === (task.current.candidate ?? task.current.base) &&
-      context.issue_body_digest === task.current.body && sameRef(context.checkpoint, record.checkpoint) &&
+      context.issue_body_digest === original.body && sameRef(context.checkpoint, record.checkpoint) &&
+      (!correction || sameRef(context.workspace_receipt, correction.workspace)) &&
       context.lineage_id === record.lineage.id &&
       canonicalJson(context.open_gates.map(digest).sort()) === canonicalJson(task.gates.map(digest).sort()) &&
       canonicalJson(context.unresolved_criteria.slice().sort()) === canonicalJson(record.unresolved.map(({ id }) => id).sort()),
@@ -193,7 +203,7 @@ export function schedule(snapshot, ports, reconciliation = null) {
         'DEPENDENCY_ACCEPTANCE_UNKNOWN', 'TASK_STATE_UNKNOWN', 'REPAIR_EVIDENCE_UNKNOWN',
         'REVIEW_CONTRACT_AND_SIBLING_FAILURES', 'CHECKPOINT_MISMATCH', 'STOPPED_CHECKPOINT_UNKNOWN',
         'REPAIR_RECORD_MISSING', 'REPAIR_REVIEW_REQUIRED', 'REPAIR_FAILURE_OR_CLOSURE_MISMATCH',
-        'REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING'];
+        'REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING', 'SAVED_CORRECTION_UNVERIFIED'];
       held.set(issue, safe.includes(error?.message) ? error.message : 'VALIDATION_REFUSED');
     }
   }
@@ -270,7 +280,8 @@ export function schedule(snapshot, ports, reconciliation = null) {
       branch: best.task.branch, current: best.task.current, goal: best.task.goal, decision: best.task.approved.decision,
       decisions: best.task.approved.decisions, scope: best.task.scope.evidence, v3: best.task.v3.evidence,
       ...best.sizing, ...(checkpoint ? { checkpoint: checkpoint.checkpoint, lineage: checkpoint.lineage,
-        receipt: checkpoint.receipt, unresolved: checkpoint.unresolved, actual_budget: null, telemetry: null } : {}),
+        receipt: checkpoint.receipt, unresolved: checkpoint.unresolved, actual_budget: null, telemetry: null,
+        ...(checkpoint.correction ? { correction: checkpoint.correction } : {}) } : {}),
       ...(best.remedy ? { closure: best.task.repair.closure, failure: best.task.repair.failure } : {}) }
     : { action: held.size || outcomes.length || !available ? 'hold' : 'quiet' };
   return { schema: 'GF_SCHEDULE_V1', next, held: [...held].sort(([a], [b]) => a - b)

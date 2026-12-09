@@ -468,6 +468,7 @@ def prepare(request, host):
 
 def verify_cli(request):
     path = request.cli
+    check_path(path)
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and not (before.st_mode & 0o022) and before.st_nlink == 1 and
             before.st_uid in (0, os.getuid()) and 0 < before.st_size <= 512 * 1024 * 1024, 'CLI_IDENTITY')
@@ -511,9 +512,6 @@ def main(argv=None, host=None):
     try:
         report, controls, paths, identity = prepare(request, host)
         if request.launch and host.can_launch():
-            issue_body(request, host)
-            verify_cli(request)
-            verify_launch_state(request, host, controls, paths, identity)
             body = issue_body(request, host)
             final_paths, inline_identity = hook_contract(controls[POLICY], body, request.branch)
             require(final_paths == paths and (request.transport == 'pointer' or inline_identity == identity), 'FINAL_CONTRACT_CHANGED')
@@ -523,6 +521,8 @@ def main(argv=None, host=None):
             except Refused:
                 print(json.dumps(dict(report, launch='PREPARE_ONLY', reason='ARGV_BOUND')))
                 return 0
+            verify_cli(request)
+            verify_launch_state(request, host, controls, paths, identity)
             print(json.dumps(report), flush=True)
             try:
                 host.launch(request.target, args)

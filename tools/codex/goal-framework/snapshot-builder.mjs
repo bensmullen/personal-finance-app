@@ -1,6 +1,6 @@
 import { canonicalJson } from './contracts.mjs';
 import { sha256 } from './authorization.mjs';
-import { advisorySubject, checkStoppedCheckpoint, routeDecision } from './decision-routing.mjs';
+import { advisorySubject, checkSavedCorrection, checkStoppedCheckpoint, routeDecision } from './decision-routing.mjs';
 import { validateObservation } from './events.mjs';
 import { reconcile } from './orchestrator.mjs';
 import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete, sha } from './scheduler.mjs';
@@ -34,7 +34,7 @@ function subject(row, ports, now) {
 }
 
 function taskAuthority(entry, subjects, ports) {
-  const { row: { plan, routes, checkpoint }, identity, current, parsed } = entry;
+  const { row: { plan, routes, checkpoint, correction }, identity, current, parsed } = entry;
   requireInput(fields(plan, taskPlanFields) && ref(plan.evidence) && ref(plan.scopeEvidence) &&
     inventory(plan.dependencies, positive, 32) && new Set(plan.dependencies).size === plan.dependencies.length &&
     inventory(routes, (routing) => routing && typeof routing.root === 'string', 16) &&
@@ -58,15 +58,16 @@ function taskAuthority(entry, subjects, ports) {
     task.acceptance = { ...plan.acceptance, current };
   }
   if (checkpoint !== null) {
-    const context = checkStoppedCheckpoint(checkpoint, identity, ports);
+    const corrected = correction == null ? null : checkSavedCorrection(correction, checkpoint, entry, ports);
+    const context = corrected?.context ?? checkStoppedCheckpoint(checkpoint, identity, ports);
     requireInput(current.candidate !== null && canonicalJson(context.open_gates.map(stableDigest).sort()) ===
       canonicalJson(gates.map(stableDigest).sort()), 'SNAPSHOT_CHECKPOINT_GATES');
     const stopped = { current, checkpoint: context.checkpoint, lineage: { id: context.lineage_id, digest: stableDigest(context) },
       unresolved: context.unresolved_criteria.map((id) => ({ id, digest: stableDigest({ id, checkpoint: context.checkpoint }) })),
-      clean: true, stopped: true, receipt: 'closed' };
+      clean: true, stopped: true, receipt: 'closed', ...(corrected ? { correction: corrected.link } : {}) };
     if (plan.repair === null) task.continuation = stopped;
     else task.repair = { ...stopped, ...Object.fromEntries(['root', 'sameRootRepairs', 'failure', 'closure'].map((name) => [name, plan.repair[name]])) };
-  } else requireInput(plan.repair === null, 'SNAPSHOT_REPAIR_WITHOUT_STOPPED_RECEIPT');
+  } else requireInput(plan.repair === null && correction == null, 'SNAPSHOT_REPAIR_WITHOUT_STOPPED_RECEIPT');
   return { task, results };
 }
 
@@ -147,6 +148,8 @@ export function buildSnapshot(input, ports) {
       reviews: reviewer, retained, previous: null };
     const reviewableCheckpoints = new Set(tasks.filter((task) => task.continuation).map(({ issue }) => issue));
     const result = reconcile(inputToReconcile, { technicalDisposition: (task) => technical.get(task.issue),
+      // This scheduler call consumes the same records validated above in this build.
+      verifiedCorrection: (task, record) => tasks.includes(task) && record === (task.repair ?? task.continuation),
       manualCheckpointReview: (issue) => reviewableCheckpoints.has(issue) });
     const observedUsage = ref(usage) && authenticated(ports, 'snapshot_usage', { now, usage }) ? usage : null;
     const held = new Map(result.held.map((entry) => [entry.issue, entry.reason]));

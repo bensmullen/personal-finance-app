@@ -28,13 +28,17 @@ it("refuses moved issue, source, exact scope, branch, receipt and lock evidence 
 it.each([
   ["dirty", "TARGET_DIRTY"],
   ["prepared", "RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS"],
+  ["active", "RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS"],
+  ["lock", "POLICY_LOCK_ACTIVE"],
   ["tracking", "TRACKING_REF_CHANGED"],
   ["remote-feature", "REMOTE_REF_CHANGED"],
   ["remote-main", "REMOTE_REF_CHANGED"],
   ["source", "MERGED_SOURCE_REQUIRED"],
   ["cli", "CLI_CHANGED"],
   ["control", "TARGET_DIRTY"],
+  ["source-control", "MERGED_SOURCE_REQUIRED"],
   ["body", "ISSUE_BODY_PIN"],
+  ["inline-body", "ISSUE_BODY_PIN"],
 ])("refuses %s drift during the final issue lookup without launching or bootstrapping again", (scenario, reason) => {
   expect(fixture(scenario)).toBe(reason);
 });

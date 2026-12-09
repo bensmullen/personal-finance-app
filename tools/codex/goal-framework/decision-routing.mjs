@@ -1,7 +1,8 @@
 import { canonicalJson, digest, inspectV3Body, validatePath } from './contracts.mjs';
+import { levelOneBody, sha256 } from './authorization.mjs';
 import { handoffContext } from './context.mjs';
 import { resourceAttest } from './resources.mjs';
-import { fields, hash, inventory, key, positive, ref, repository, requireInput, sha } from './scheduler.mjs';
+import { fields, hash, inventory, key, positive, ref, repository, requireInput, sameRef, sha } from './scheduler.mjs';
 
 export const decisionInvariants = Object.freeze(['economic_tax_legal', 'product_meaning', 'source_permission_trust',
   'controlled_public_contract', 'delivery_release_uat', 'budget_dependency_merge_activation']);
@@ -47,6 +48,62 @@ export function checkStoppedCheckpoint(checkpoint, current, ports) {
   resourceAttest(ports.verify, 'advisory_stopped_published_checkpoint', { current, context: context.checkpoint,
     receipt: checkpoint.receipt, published: checkpoint.published, evidence: checkpoint.evidence });
   return context;
+}
+
+export function scopeOnlyBody(body, paths) {
+  const start = /\r?\nACCEPTANCE:\r?\n/.exec(body);
+  requireInput(start, 'CORRECTION_ACCEPTANCE_BOUND');
+  const tail = body.slice(start.index + start[0].length);
+  const stop = /^(?:[A-Z][A-Z0-9_]*:[ \t]*\r?$|[ \t]*(?:<!--|#{1,6}[ \t]))/m.exec(tail);
+  const acceptance = tail.slice(0, stop?.index ?? tail.length).trimEnd().replaceAll('\r\n', '\n');
+  requireInput(Buffer.byteLength(acceptance) <= 16 * 1024, 'CORRECTION_ACCEPTANCE_BOUND');
+  const next = levelOneBody(body, { paths, acceptance });
+  requireInput(next.slice(next.indexOf('\nOBJECTIVE:')) === body.slice(body.indexOf('\nOBJECTIVE:')),
+    'CORRECTION_ORIGINAL_CRITERIA_CHANGED');
+  return next;
+}
+
+export function materializeAmendment(body, proposal) {
+  requireInput(proposal?.status === 'AMENDMENT_PROPOSED' && sha256(body) === proposal.expected, 'CORRECTION_STALE_BODY');
+  const next = scopeOnlyBody(body, proposal.paths);
+  requireInput(sha256(next) === proposal.desired, 'CORRECTION_PROPOSAL_CHANGED');
+  return next;
+}
+
+export function checkSavedCorrection(correction, checkpoint, entry, ports) {
+  const { identity, parsed, row: { issue, plan } } = entry;
+  requireInput(fields(correction, ['originalIssue', 'proposal', 'savedReview']) && ref(correction.savedReview),
+    'CORRECTION_SAVED_REVIEW_REQUIRED');
+  const { originalIssue, proposal, savedReview } = correction;
+  const { status, authority, id, next: _next, ...binding } = proposal;
+  const { current: original, expected, desired, paths, reviewed, root, count, history, gateDispositions } = binding;
+  const prior = advisorySubject(originalIssue, original, ports);
+  const amendmentDigest = digest(binding);
+  requireInput(issue.state === 'open' && status === 'AMENDMENT_PROPOSED' && id === 'gf07-' + amendmentDigest && authority === 'NOT_AUTHORIZATION' &&
+    ref(reviewed) && ref(history) && key(root) && [0, 1].includes(count) && expected === original.body &&
+    expected !== desired && desired === identity.body && original.revision + 1 === identity.revision &&
+    canonicalJson({ ...original, revision: identity.revision, body: identity.body }) === canonicalJson(identity) &&
+    prior.parser_revision === parsed.parser_revision && prior.parser_digest === parsed.parser_digest &&
+    prior.dependencyPolicy === parsed.dependencyPolicy && prior.taskKind === parsed.taskKind &&
+    canonicalJson(paths) === canonicalJson(parsed.allowedPaths) &&
+    canonicalJson(paths.slice(0, prior.allowedPaths.length)) === canonicalJson(prior.allowedPaths) &&
+    paths.length > prior.allowedPaths.length && materializeAmendment(originalIssue.body, proposal) === issue.body,
+  'CORRECTION_SAVED_IDENTITY_OR_BODY');
+  const context = checkStoppedCheckpoint(checkpoint, original, ports);
+  requireInput(sameRef(context.checkpoint, binding.checkpoint) &&
+    canonicalJson(context.unresolved_criteria) === canonicalJson(binding.acceptance) &&
+    canonicalJson(context.settled_decisions) === canonicalJson(binding.settled) &&
+    context.settled_decisions.every(({ id, digest }) => plan.approved.decisions.some((decision) => sameRef({ id, digest }, decision))) &&
+    inventory(gateDispositions, (item) => item.status === 'retain' && ref(item.gate) && ref(item.evidence), 64) &&
+    canonicalJson(context.open_gates.map(digest).sort()) === canonicalJson(gateDispositions.map(({ gate }) => digest(gate)).sort()) &&
+    (plan.repair === null || plan.repair.root === root), 'CORRECTION_CHECKPOINT_OR_CRITERIA_CHANGED');
+  resourceAttest(ports.verify, 'closed_turn_level_one_review', binding);
+  const amendment = { id, digest: amendmentDigest };
+  resourceAttest(ports.verify, 'snapshot_saved_level_one_correction', { identity, savedIssue: issue.evidence, amendment,
+    checkpoint: context.checkpoint, lineage: context.lineage_id, workspace: context.workspace_receipt,
+    receipt: checkpoint.receipt, published: checkpoint.published, repair: plan.repair, savedReview });
+  return { context, link: { amendment, original: { revision: original.revision, body: original.body },
+    workspace: context.workspace_receipt, receipt: checkpoint.receipt.evidence, evidence: savedReview } };
 }
 
 function inspectRecord(record, kind, current, root, taskKind) {

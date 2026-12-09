@@ -11,6 +11,13 @@ const configs = ['tsconfig.json', 'tsconfig.next.json'];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const safePath = (path) => { try { validatePath(path, { write: false }); return true; } catch { return false; } };
 const regular = (row) => row?.mode === '100644' || row?.mode === '100755';
+const config = (path) => configs.includes(path) || /(^|\/)package\.json$/.test(path);
+const compilerConfig = /(^|\/)tsconfig(?:\.[A-Za-z0-9_-]+)*\.json$/;
+// Git's inventory can also contain regular documentation and other assets
+// with interior spaces. Reuse the strict grammar on a space-mapped spelling,
+// but keep the exact Git name for collision and descendant checks.
+const inventoryPath = (path) => path.split('/').every((part) => part.trim() === part) &&
+  safePath(path.replaceAll(' ', '_'));
 const scriptKind = (ts, path) => path.endsWith('.tsx') ? ts.ScriptKind.TSX : path.endsWith('.jsx') ? ts.ScriptKind.JSX :
   /\.[cm]?js$/.test(path) ? ts.ScriptKind.JS : /\.json$/.test(path) ? ts.ScriptKind.JSON : ts.ScriptKind.TS;
 
@@ -30,17 +37,26 @@ function gitReader(directory, deadline) {
 
 function treeRows(raw, maxFiles) {
   const entries = new Map();
-  const names = new Set();
+  const prefixes = new Map();
   const parts = utf8.decode(raw).split('\0');
   requireInput(parts.pop() === '' && parts.length <= maxFiles, 'DISCOVERY_FILE_LIMIT');
   for (const part of parts) {
     const match = /^(\d{6}) (blob|commit) ([a-f0-9]{40}) +([0-9]+|-)\t([^\n]+)$/.exec(part);
-    requireInput(match && safePath(match[5]) && !names.has(match[5].toLowerCase()), 'DISCOVERY_UNSAFE_TREE_PATH');
+    requireInput(match && inventoryPath(match[5]), 'DISCOVERY_UNSAFE_TREE_PATH');
     const [, mode, , blob, size, path] = match;
-    names.add(path.toLowerCase());
-    entries.set(path, { mode, blob, size: size === '-' ? null : Number(size) });
+    const row = { mode, blob, size: size === '-' ? null : Number(size), addressable: safePath(path) };
+    requireInput(row.addressable || regular(row) && !sourceFile.test(path) && !config(path) && !compilerConfig.test(path),
+      'DISCOVERY_UNSAFE_TREE_PATH');
+    for (let part = path; part !== '.'; part = posix.dirname(part)) {
+      const folded = part.toLowerCase();
+      const prior = prefixes.get(folded);
+      const leaf = part === path;
+      requireInput(!prior || (!leaf && !prior.leaf && prior.path === part), 'DISCOVERY_UNSAFE_TREE_PATH');
+      prefixes.set(folded, { path: part, leaf });
+    }
+    entries.set(path, row);
   }
-  return entries;
+  return { entries, prefixes };
 }
 
 function blobBytes(read, rows, maxBytes) {
@@ -123,7 +139,10 @@ function resolver(ts, entries, configText) {
     for (let dir = posix.dirname('/' + path); !directories.has(dir); dir = posix.dirname(dir)) directories.add(dir);
   }
   const host = {
-    fileExists: (path) => regular(entries.get(path.slice(1))),
+    fileExists: (path) => {
+      const row = entries.get(path.slice(1));
+      return row?.addressable && regular(row) || false;
+    },
     readFile: (path) => configText.get(path.slice(1)),
     directoryExists: (path) => directories.has(path),
     getCurrentDirectory: () => '/',
@@ -168,7 +187,7 @@ function resolver(ts, entries, configText) {
     if (mode === null) return { gap: 'ambiguous_internal' };
     const candidate = ts.resolveModuleName(specifier, '/' + from,
       options, host, cache, undefined, mode).resolvedModule?.resolvedFileName?.slice(1);
-    if (candidate && regular(entries.get(candidate))) return { to: candidate };
+    if (candidate && entries.get(candidate)?.addressable && regular(entries.get(candidate))) return { to: candidate };
     return { gap: 'unresolved_internal' };
   };
 }
@@ -192,18 +211,9 @@ export function createScopeDiscovery() {
       requireInput(read(['cat-file', '-t', commit], 32).toString('ascii') === 'commit\n', 'DISCOVERY_COMMIT_REQUIRED');
       const revision = read(['cat-file', 'commit', commit], 128 * 1024).toString('ascii');
       requireInput(revision.startsWith(`tree ${tree}\n`), 'DISCOVERY_TREE_MISMATCH');
-      const identity = digest({ tree, parser: ts.version, resolver: 'gf07-nodenext-v1', limits });
+      const identity = digest({ tree, parser: ts.version, resolver: 'gf07-nodenext-v2', limits });
       if (latest?.identity === identity) return { status: latest.status, commit, graph: latest };
-      const entries = treeRows(read(['ls-tree', '-r', '-l', '-z', '--full-tree', tree], limits.files * 340 + 1), limits.files);
-      const prefixes = new Map();
-      for (const path of entries.keys()) {
-        for (let part = path; part !== '.'; part = posix.dirname(part)) {
-          const folded = part.toLowerCase();
-          requireInput(!prefixes.has(folded) || prefixes.get(folded) === part, 'DISCOVERY_UNSAFE_TREE_PATH');
-          prefixes.set(folded, part);
-        }
-      }
-      const config = (path) => configs.includes(path) || /(^|\/)package\.json$/.test(path);
+      const { entries, prefixes } = treeRows(read(['ls-tree', '-r', '-l', '-z', '--full-tree', tree], limits.files * 340 + 1), limits.files);
       const eligible = [...entries].filter(([path, row]) => regular(row) && (sourceFile.test(path) || config(path)));
       const wanted = new Map();
       let bytes = 0;
@@ -267,7 +277,8 @@ export function createScopeDiscovery() {
         }, descendants: (path) => [...entries.keys()].filter((name) => name.startsWith(path + '/')),
         aliases: (path) => {
           for (let part = path; part !== '.'; part = posix.dirname(part)) {
-            if (prefixes.has(part.toLowerCase()) && prefixes.get(part.toLowerCase()) !== part) return true;
+            const prefix = prefixes.get(part.toLowerCase());
+            if (prefix && prefix.path !== part) return true;
             if (part !== path && entries.has(part)) return true;
           }
           return false;

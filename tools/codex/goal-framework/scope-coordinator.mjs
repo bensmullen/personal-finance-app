@@ -1,13 +1,15 @@
 import { readSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { levelOneBody, pinnedV3Parser, sha256 } from './authorization.mjs';
+import { pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validatePath, validateRecord, validateScopeCensus } from './contracts.mjs';
-import { advisorySubject, checkStoppedCheckpoint, covers, routeDecision } from './decision-routing.mjs';
+import { advisorySubject, checkStoppedCheckpoint, covers, routeDecision, scopeOnlyBody } from './decision-routing.mjs';
 import { resourceAttest } from './resources.mjs';
 import { fields, hash, inventory, key, ref, requireInput, sha } from './scheduler.mjs';
 import { createScopeDiscovery, queryScope } from './scope-discovery.mjs';
 import { buildSnapshot } from './snapshot-builder.mjs';
+
+export { materializeAmendment } from './decision-routing.mjs';
 
 const byteLimit = 512 * 1024;
 const ordered = (values) => [...new Set(values)].sort();
@@ -166,24 +168,6 @@ function held(error, fallback) {
   return { status: 'HELD', authority: 'NOT_AUTHORIZATION', reason: /^[A-Z][A-Z_0-9]+$/.test(code) ? code : fallback };
 }
 
-function originalAcceptance(body) {
-  // levelOneBody owns the edit. Select only the prose it can preserve. Check
-  // the whole objective/acceptance/metadata suffix after the round trip.
-  const start = /\r?\nACCEPTANCE:\r?\n/.exec(body);
-  const tail = body.slice(start.index + start[0].length);
-  const stop = /^(?:[A-Z][A-Z0-9_]*:[ \t]*\r?$|[ \t]*(?:<!--|#{1,6}[ \t]))/m.exec(tail);
-  const acceptance = tail.slice(0, stop?.index ?? tail.length).trimEnd().replaceAll('\r\n', '\n');
-  requireInput(Buffer.byteLength(acceptance) <= 16 * 1024, 'CORRECTION_ACCEPTANCE_BOUND');
-  return acceptance;
-}
-
-export function materializeAmendment(body, proposal) {
-  requireInput(proposal?.status === 'AMENDMENT_PROPOSED' && sha256(body) === proposal.expected, 'CORRECTION_STALE_BODY');
-  const next = levelOneBody(body, { paths: proposal.paths, acceptance: originalAcceptance(body) });
-  requireInput(sha256(next) === proposal.desired, 'CORRECTION_PROPOSAL_CHANGED');
-  return next;
-}
-
 export function proposeAmendment(input, ports, index = null) {
   try {
     canonicalJson(input, byteLimit);
@@ -194,6 +178,7 @@ export function proposeAmendment(input, ports, index = null) {
     requireInput(routed.status === 'REVIEWER_RESOLVE' && routed.reason !== 'MISSING_EVIDENCE', 'CORRECTION_REVIEW_REQUIRED');
     const stopped = checkStoppedCheckpoint(checkpoint, current, ports);
     requireInput(canonicalJson(stopped.checkpoint) === canonicalJson(routed.checkpoint), 'CORRECTION_BLOCKER_CHECKPOINT_MISMATCH');
+    requireInput(checkpoint.receipt.owner === plan.implementer, 'CORRECTION_CHECKPOINT_STALE_OR_FOREIGN');
     requireInput(fields(history, ['root', 'lineage', 'count', 'evidence']) && history.root === routed.root &&
       history.lineage === stopped.lineage_id && Number.isSafeInteger(history.count) && history.count >= 0 && ref(history.evidence),
     'CORRECTION_HISTORY_REQUIRED');
@@ -215,18 +200,19 @@ export function proposeAmendment(input, ports, index = null) {
     resourceAttest(ports.verify, 'advisory_gate_dispositions', { current, checkpoint: stopped.checkpoint, gateDispositions });
     if (gateDispositions.some(({ status }) => status !== 'retain')) return { status: 'REVIEWER_RESOLVE', authority: 'NOT_AUTHORIZATION',
       reason: 'REVIEW_STALE_OR_CONTRADICTORY_GATES', gates: gateDispositions.filter(({ status }) => status !== 'retain') };
-    if (sameSet(scope.paths, v3.allowedPaths)) return { status: 'NO_CHANGE', authority: 'NOT_AUTHORIZATION', root: routed.root };
+    if (routed.reason === 'CONTRADICTION' || sameSet(scope.paths, v3.allowedPaths)) {
+      return { status: 'REVIEWER_RESOLVE', authority: 'NOT_AUTHORIZATION', root: routed.root,
+        reason: 'REVIEW_BINDING_CONTRACT', finding: routed.reason, review: routed.review };
+    }
     const paths = [...v3.allowedPaths, ...scope.paths.filter((path) => !v3.allowedPaths.includes(path))];
-    const body = levelOneBody(issue.body, { paths, acceptance: originalAcceptance(issue.body) });
-    const suffix = (text) => text.slice(text.indexOf('\nOBJECTIVE:'));
-    requireInput(suffix(body) === suffix(issue.body), 'CORRECTION_ORIGINAL_CRITERIA_CHANGED');
+    const body = scopeOnlyBody(issue.body, paths);
     const parsed = ports.parseSaved({ ...issue, body });
     requireInput(parsed.issueBodyDigest === sha256(body) && parsed.parser_revision === v3.parser_revision &&
       parsed.parser_digest === v3.parser_digest && parsed.branch === v3.branch && parsed.taskKind === v3.taskKind &&
       parsed.dependencyPolicy === v3.dependencyPolicy && canonicalJson(parsed.allowedPaths) === canonicalJson(paths), 'CORRECTION_PARSER');
     requireInput(ref(amendmentReview), 'CORRECTION_INDEPENDENT_REVIEW_REQUIRED');
     const binding = { current, root: routed.root, checkpoint: stopped.checkpoint, previous: digest(old), census: scope.census,
-      paths, expected: current.body, desired: parsed.issueBodyDigest, gateDispositions, history: history.evidence,
+      paths, expected: current.body, desired: parsed.issueBodyDigest, gateDispositions, history: history.evidence, count: history.count,
       acceptance: stopped.unresolved_criteria, settled: stopped.settled_decisions, reviewed: amendmentReview };
     resourceAttest(ports.verify, 'closed_turn_level_one_review', binding);
     return { status: 'AMENDMENT_PROPOSED', authority: 'NOT_AUTHORIZATION', id: 'gf07-' + digest(binding), ...binding,
