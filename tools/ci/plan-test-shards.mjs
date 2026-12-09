@@ -4,17 +4,46 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
-export const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+export function compare(a, b) {
+  for (let index = 0; index < Math.min(a.length, b.length);) {
+    const left = a.codePointAt(index), right = b.codePointAt(index);
+    if (left !== right) return left - right;
+    index += left > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+// Playwright's exact selector includes a source location. Timing history uses
+// the same project, repo-relative file and full title, independent of that location.
+export function timingKey(kind, id) {
+  if (kind !== 'e2e') return id;
+  const match = /^(\[[^\]]+\] › )?(e2e\/[^\r\n]+?\.spec\.ts):\d+:\d+ › (.+)$/u.exec(id);
+  return match ? `${match[1] ?? ''}${match[2]} › ${match[3]}` : undefined;
+}
+
+export function timingKeyCounts(kind, inventory) {
+  const counts = new Map();
+  for (const { id } of inventory) {
+    const key = timingKey(kind, id);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
 
 export function validatePartition(inventory, shards) {
+  if (!Array.isArray(inventory) || !Array.isArray(shards) || !shards.length ||
+      shards.some(tests => !Array.isArray(tests) || !tests.length)) throw new Error('Invalid or empty shard');
+  for (const item of [...inventory, ...shards.flat()]) {
+    if (typeof item?.id !== 'string' || !item.id || /[\r\n]/u.test(item.id) ||
+        (item.group !== undefined && (typeof item.group !== 'string' || !item.group))) {
+      throw new Error('Invalid test identity');
+    }
+  }
   const expected = inventory.map(t => t.id).sort(compare);
   const actual = shards.flat().map(t => t.id).sort(compare);
   if (!expected.length || new Set(expected).size !== expected.length ||
       actual.length !== expected.length || actual.some((id, i) => id !== expected[i])) {
     throw new Error('Inventory/assignment mismatch, empty inventory or duplicate identity');
-  }
-  for (const item of inventory) {
-    if (typeof item.id !== 'string' || !item.id || /[\r\n]/u.test(item.id)) throw new Error('Invalid test identity');
   }
   const owners = new Map();
   const identities = new Map(inventory.map(test => [test.id, test]));
@@ -25,7 +54,7 @@ export function validatePartition(inventory, shards) {
   }));
 }
 
-export function partition(inventory, count, baseline = {}) {
+export function partition(inventory, count, baseline = {}, kind = 'unit') {
   if (!Number.isInteger(count) || count < 1 || count > 64) throw new Error('Invalid shard count');
   const fallback = baseline.unknownMs;
   if (!Number.isFinite(fallback) || fallback <= 0) throw new Error('Invalid unknown duration');
@@ -33,12 +62,15 @@ export function partition(inventory, count, baseline = {}) {
   for (const value of Object.values(durations)) {
     if (!Number.isFinite(value) || value <= 0) throw new Error('Invalid baseline duration');
   }
+  const keyCounts = timingKeyCounts(kind, inventory);
   const groups = new Map();
   for (const test of inventory) {
     const key = test.group ? `group:${test.group}` : `test:${test.id}`;
     const group = groups.get(key) ?? { key, tests: [], cost: 0 };
     group.tests.push(test);
-    group.cost += Object.hasOwn(durations, test.id) ? durations[test.id] : fallback;
+    const timing = timingKey(kind, test.id);
+    group.cost += timing !== undefined && keyCounts.get(timing) === 1 && Object.hasOwn(durations, timing)
+      ? durations[timing] : fallback;
     groups.set(key, group);
   }
   const shards = Array.from({ length: count }, () => []);
@@ -101,7 +133,7 @@ export function plan(kind, count, directory) {
   // inventory and receipt JSON byte-identical without dropping any identity.
   const inventory = discover(kind, directory).sort((a, b) => compare(a.id, b.id));
   const baseline = JSON.parse(readFileSync(path.join(root, 'tools/ci/test-duration-baseline.json'), 'utf8'));
-  const result = partition(inventory, count, baseline[kind]);
+  const result = partition(inventory, count, baseline[kind], kind);
   const proof = { schema: 1, sha: process.env.GITHUB_SHA ?? null, kind, count,
     inventory, ...result };
   writeFileSync(path.join(directory, 'assignment.json'), JSON.stringify(proof, null, 2));

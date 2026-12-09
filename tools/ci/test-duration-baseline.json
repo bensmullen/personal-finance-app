@@ -1,13 +1,52 @@
 {
   "schema": 1,
-  "provenance": "Synthetic conservative seed, not measured per-test history. Explicit reviewer updates only; artifacts carry exact-checkout measurements. PR #207 historical unit 335s; E2E shards 198s, 137s, cancelled, cancelled at 1200s.",
-  "unit": { "unknownMs": 30000, "durations": {
-    "test/golden.test.ts": 120000,
-    "test/goldenHousehold.test.ts": 120000
+  "provenance": {
+    "source": "Reviewer-supplied ceil(seconds) from successful 2026-12-09 main CI and five observed slow-file tails from D2 CI. Larger observed values retained.",
+    "main": { "runId": "48235665178", "sha": "ef607a8d8160a290e25297dca04607f53f1197fc" },
+    "additionalUnitRunIds": ["47997968387", "48231614642"]
+  },
+  "unit": { "unknownMs": 3000, "durations": {
+    "test/goalFrameworkOperatorStart.test.ts": 126000,
+    "test/goalFrameworkGuestBuild.test.ts": 230000,
+    "test/d2/integrated/sharedReceipts/sparseReplay.test.ts": 176000,
+    "test/d2/integrated/jointHousehold/combinedReplay.test.ts": 82000,
+    "test/goalFrameworkLifecycle.test.ts": 65000,
+    "test/d2/integrated/jointHousehold/sourceHistoryEfficiency/combined.test.ts": 62000,
+    "test/d2/integrated/jointHousehold/s8Five/witness.test.ts": 48000,
+    "test/d2/integrated/jointHousehold/helocS8/replay.test.ts": 45000,
+    "test/verticalSlice4.test.ts": 39000,
+    "test/d2/integrated/ssaMedicare/originalSettlement.test.ts": 38000,
+    "test/d2/integrated/jointHousehold/fundedReplay.test.ts": 55000,
+    "test/d2/integrated/fsaCash/settlement.test.ts": 27000,
+    "test/d2/integrated/medicareRoutes/mixedBankWriter.test.ts": 27000,
+    "test/d2/integrated/retirementJournal/replay.test.ts": 27000,
+    "test/d2/integrated/ssaMedicare/nativeHouseholdOriginalBridge/posting.test.ts": 40000,
+    "test/d2/integrated/sharedReceipts/replay.test.ts": 22000,
+    "test/d2/integrated/householdBankRetirementMedicare/settlement.test.ts": 21000,
+    "test/d2/integrated/medicareRoutes/mixedSsaWriter.test.ts": 18000,
+    "test/u1bForecastReadiness.test.ts": 17000,
+    "test/d2/integrated/medicareBank/irmaaOriginals.test.ts": 17000,
+    "test/d2/integrated/householdBankCardAftertax/recurringGuards.test.ts": 16000,
+    "test/d2/integrated/jointHousehold/s8Five/sparseEvidence.test.ts": 13000
   } },
-  "e2e": { "unknownMs": 120000, "durations": {
-    "e2e/personal-mvp.spec.ts:1536:1 › Golden household runs, compares, explains, and distinguishes modeled liquidity stress": 240000,
-    "e2e/u1b-ux-parity.spec.ts:11:3 › Overview supported plot first-screen layout at 1440px": 240000,
-    "e2e/u1b-ux-parity.spec.ts:11:3 › Overview supported plot first-screen layout at 390px": 240000
+  "e2e": { "unknownMs": 8000, "durations": {
+    "e2e/personal-mvp.spec.ts › D1 UAT example, import, guided setup, edits and readable account/rate controls": 50000,
+    "e2e/u1b-c-cash-allocation.spec.ts › Calm Cash shows real flagship withholding and separate recorded balances at 390px": 34000,
+    "e2e/u1b-low-input-forecast.spec.ts › one click produces real retirement-planning coverage and financial readouts at 1440px": 32000,
+    "e2e/u1b-calm-shell.spec.ts › Calm destinations, source repair and Cancel at 390px": 29000,
+    "e2e/personal-mvp.spec.ts › D1-C authors, saves, reloads and runs a combined household through normal controls": 27000,
+    "e2e/u1b-low-input-forecast.spec.ts › one click produces real retirement-planning coverage and financial readouts at 390px": 23000,
+    "e2e/u1b-calm-shell.spec.ts › Calm destinations, source repair and Cancel at 1440px": 22000,
+    "e2e/u1b-c-cash-allocation.spec.ts › Calm Cash shows real flagship withholding and separate recorded balances at 1440px": 20000,
+    "e2e/u1b-low-input-forecast.spec.ts › cold worker recovery retains exact original evidence at 1440px": 19000,
+    "e2e/personal-mvp.spec.ts › D1 plan dates and a funded mortgage payoff preserve contractual maturity": 18000,
+    "e2e/personal-mvp.spec.ts › PR21 closeout: configure save reload reconfigure": 18000,
+    "e2e/u1-guided-authoring.spec.ts › U1 account actions choose the authoritative personal and workplace paths": 18000,
+    "e2e/personal-mvp.spec.ts › D1 IRA and HSA edits preserve annual eligibility gaps and visible economic consequences": 17000,
+    "e2e/personal-mvp.spec.ts › D1 normal payroll authoring preserves allocations and shared limit identities": 17000,
+    "e2e/personal-mvp.spec.ts › manual local save survives reload and explicit load without restoring execution state": 16000,
+    "e2e/u1-guided-authoring.spec.ts › Owner repair: isolated mortgage shortfalls name the evaluated payment account and navigate to funding": 16000,
+    "e2e/u1b-shared-context-ribbon.spec.ts › shared context holistic forecast, navigation and person-owner journey": 16000,
+    "e2e/personal-mvp.spec.ts › R4 responsive status, chart and keyboard editor controls at 1440px": 16000
   } }
 }
