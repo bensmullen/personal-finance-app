@@ -1,0 +1,264 @@
+"""Offline CLI fixture. Use real Git and bootstrap with a local substitute for origin."""
+
+from contextlib import redirect_stderr, redirect_stdout
+import fcntl
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+REPO = Path(__file__).resolve().parents[4]
+KICKOFF = REPO / 'tools/codex/goal-framework/manual-kickoff.py'
+spec = importlib.util.spec_from_file_location('manual_kickoff', KICKOFF)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+BRANCH = 'codex/manual-fixture'
+BODY = f'''PFM_TASK_V3
+TASK_KIND: framework
+TARGET_BRANCH: {BRANCH}
+DEPENDENCY_POLICY: locked
+
+ALLOWED_PATHS:
+- src/fixture.txt
+- test/fixtures/goalFramework/scheduler/**
+
+OBJECTIVE:
+Implement a coherent outcome.
+
+ACCEPTANCE:
+Exercise the source and replay routes.
+'''
+
+
+class Host(module.Local):
+    def __init__(self, sandbox, remote):
+        super().__init__()
+        self.launches = []
+        self.helpers = []
+        self.body = BODY
+        self.issue_reads = 0
+        self.on_final_lookup = None
+        self.foreground = False
+        self.git = str(sandbox / 'git-proxy')
+        self.env['GF_FIXTURE_REMOTE'] = str(remote)
+        Path(self.git).write_text('''#!/bin/sh
+remote=0
+for arg do
+    shift
+    case "$arg" in
+        ls-remote|fetch) remote=1 ;;
+        origin) if [ "$remote" = 1 ]; then arg="$GF_FIXTURE_REMOTE"; remote=0; fi ;;
+    esac
+    set -- "$@" "$arg"
+done
+exec /usr/bin/git "$@"
+''')
+        Path(self.git).chmod(0o700)
+
+    def issue(self, request):
+        self.issue_reads += 1
+        if self.on_final_lookup and self.issue_reads == 2:
+            self.on_final_lookup()
+        return {'number': request.issue, 'url': f'{module.API}/issues/{request.issue}',
+                'html_url': f'{module.WEB}/issues/{request.issue}', 'state': 'open', 'locked': False,
+                'body': self.body}
+
+    def helper(self, request, script, local, receipt, preflight):
+        self.helpers.append(preflight)
+        return super().helper(request, script, local, receipt, preflight)
+
+    def can_launch(self):
+        return self.foreground
+
+    def launch(self, target, args):
+        self.launches.append((str(target), args))
+
+
+def git(root, *args):
+    env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_CONFIG_GLOBAL': '/dev/null',
+           'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 'Fixture', 'GIT_COMMITTER_NAME': 'Fixture',
+           'GIT_AUTHOR_EMAIL': 'fixture@example.invalid', 'GIT_COMMITTER_EMAIL': 'fixture@example.invalid'}
+    return subprocess.check_output(['/usr/bin/git', '-C', str(root), *map(str, args)], env=env,
+                                   stderr=subprocess.PIPE).decode().strip()
+
+
+def setup(root):
+    remote = root / 'remote.git'
+    source = root / 'source'
+    source.mkdir()
+    git(root, 'init', '--bare', remote)
+    git(source, 'init', '-b', 'main')
+    for name in module.CONTROL_FILES:
+        destination = source / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / name, destination)
+    (source / '.gitignore').write_text('.codex/runtime/\n')
+    (source / 'src').mkdir()
+    (source / 'src/fixture.txt').write_text('main\n')
+    git(source, 'add', '.')
+    git(source, 'commit', '-m', 'Merged controls')
+    main = git(source, 'rev-parse', 'HEAD')
+    git(source, 'push', remote, 'main')
+    git(source, 'remote', 'add', 'origin', module.WEB + '.git')
+    host = Host(root, remote)
+    cli = root / 'codex'
+    cli.write_text('#!/bin/sh\nexit 79\n')
+    cli.chmod(0o700)
+    return host, source, remote, main, cli
+
+
+def call(host, source, main, cli, target, mode='new', head=None, options=(), body=BODY):
+    argv = [mode, '--issue', '369', '--body-sha256', module.sha256(body.encode()), '--cli-sha256',
+            module.sha256(cli.read_bytes()), '--branch', BRANCH, '--main', main, '--source', str(source),
+            '--target', str(target), '--cli', str(cli), '--gh', str(cli), '--prior-writer-stopped']
+    argv += ['--isolated-source'] if mode == 'new' else ['--head', head]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    with redirect_stdout(stdout), redirect_stderr(stderr):
+        code = module.main([*argv, *options], host)
+    return code, json.loads(stdout.getvalue()) if stdout.getvalue() else None, stderr.getvalue()
+
+
+def receipt(target, main, **updates):
+    runtime = target / '.codex/runtime'
+    runtime.mkdir(exist_ok=True)
+    state = {'ACTIVE': False, 'PREPARED': False, 'WORKTREE': str(target), 'TARGET_BRANCH': BRANCH,
+             'BASE_HEAD': main, 'SESSION_ID': 'old-session', 'AUTHORIZATION_ID': 'old-grant',
+             'TASK_IDENTITY': f'issue:{module.REPOSITORY}#369'}
+    state.update(updates)
+    data = json.dumps(state).encode()
+    pin = module.sha256(data)
+    (runtime / 'state.json').write_bytes(data)
+    (runtime / 'latest-task.json').write_text(json.dumps({'path': 'state.json', 'sha256': pin}))
+    return pin
+
+
+def publish(target, remote):
+    (target / 'src/fixture.txt').write_text('published work\n')
+    git(target, 'add', 'src/fixture.txt')
+    git(target, 'commit', '-m', 'Reviewed candidate')
+    git(target, 'push', remote, BRANCH)
+    git(target, 'fetch', remote, f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}')
+    git(target, 'branch', '--set-upstream-to', f'origin/{BRANCH}', BRANCH)
+    return git(target, 'rev-parse', 'HEAD')
+
+
+def prepare_and_resume(root):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target with space'
+    code, prepared, error = call(host, source, main, cli, target, options=['--launch'])
+    assert code == 0, error
+    assert prepared['head'] == main and prepared['receipt'] == 'absent'
+    assert prepared['launch'] == 'MANUAL_COMMAND_REQUIRED' and 'PFM_TASK_ISSUE: 369' in prepared['manual_command']
+    assert host.helpers == [False, True] and not host.launches
+    head = publish(target, remote)
+    pin = receipt(target, main)
+    digest_before = (target / '.codex/runtime/state.json').read_bytes()
+    host.foreground = True
+    code, resumed, error = call(host, source, main, cli, target, 'resume', head, ['--receipt', pin, '--launch'])
+    assert code == 0, error
+    assert resumed['head'] == head and resumed['receipt'] == 'closed'
+    assert host.helpers == [False, True, False, True]
+    assert (target / '.codex/runtime/state.json').read_bytes() == digest_before
+    assert git(target, 'rev-parse', 'HEAD') == head
+    return host.launches
+
+
+def refusals(root):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    found = []
+
+    def refuses(reason, *args, **kwargs):
+        code, report, error = call(host, source, main, cli, *args, **kwargs)
+        assert code == 1 and report is None and reason in error, (reason, error)
+        assert BODY not in error
+        found.append(reason)
+
+    refuses('ISSUE_BODY_PIN', target, body=BODY + 'changed')
+    host.body = BODY.replace('TASK_KIND: framework', 'TASK_KIND: undisclosed')
+    refuses('ISSUE_CONTRACT_REFUSED', target, body=host.body)
+    host.body = BODY.replace(BRANCH, 'codex/different')
+    refuses('ISSUE_CONTRACT_REFUSED', target, body=host.body)
+    host.body = BODY.replace('src/fixture.txt', 'src/../secret.txt')
+    refuses('ISSUE_SCOPE_REFUSED', target, body=host.body)
+    host.body = BODY
+    refuses('REMOTE_REF_CHANGED', target, 'resume', main)
+    git(source, 'remote', 'set-url', 'origin', 'https://github.com/foreign/repo.git')
+    refuses('ORIGIN_REFUSED', target)
+    git(source, 'remote', 'set-url', 'origin', module.WEB + '.git')
+    assert not target.exists() and not host.helpers
+    code, _, error = call(host, source, main, cli, target)
+    assert code == 0, error
+    refuses('WORKTREE_OWNER_REFUSED', target)
+    head = publish(target, remote)
+    refuses('WORKTREE_OWNER_REFUSED', root / 'wrong-target', 'resume', head)
+    (target / 'dirty').touch()
+    refuses('TARGET_DIRTY', target, 'resume', head)
+    (target / 'dirty').unlink()
+    pin = receipt(target, main, ACTIVE=True)
+    refuses('RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS', target, 'resume', head, ['--receipt', pin])
+    pin = receipt(target, main, PREPARED=True)
+    refuses('RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS', target, 'resume', head, ['--receipt', pin])
+    pin = receipt(target, main, TASK_IDENTITY='issue:foreign/repo#369')
+    refuses('RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS', target, 'resume', head, ['--receipt', pin])
+    pin = receipt(target, main)
+    refuses('RECEIPT_PIN_MISMATCH', target, 'resume', head, ['--receipt', 'a' * 64])
+    with (target / '.codex/runtime/policy.lock').open('wb') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        refuses('POLICY_LOCK_ACTIVE', target, 'resume', head, ['--receipt', pin])
+    assert host.helpers == [False, True] and not host.launches
+    return found
+
+
+def final_lookup_refusal(root, scenario):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    code, _, error = call(host, source, main, cli, target)
+    assert code == 0, error
+    head = publish(target, remote)
+    pin = receipt(target, main)
+    runtime = target / '.codex/runtime'
+    prior_receipt = (runtime / 'state.json').read_bytes()
+
+    def change():
+        if scenario == 'dirty':
+            (target / 'changed').touch()
+        elif scenario == 'prepared':
+            (runtime / 'another.json').write_text(json.dumps(dict(json.loads(prior_receipt), PREPARED=True)))
+        elif scenario == 'tracking':
+            git(source, 'update-ref', f'refs/remotes/origin/{BRANCH}', main)
+        elif scenario == 'remote-feature':
+            git(remote, 'update-ref', f'refs/heads/{BRANCH}', main)
+        elif scenario == 'remote-main':
+            git(remote, 'update-ref', 'refs/heads/main', head)
+        elif scenario == 'source':
+            (source / 'changed').touch()
+        else:
+            raise AssertionError(scenario)
+
+    host.issue_reads = 0
+    host.on_final_lookup = change
+    host.foreground = True
+    code, report, error = call(host, source, main, cli, target, 'resume', head, ['--receipt', pin, '--launch'])
+    assert code == 1 and report is None and not host.launches, (code, report, error)
+    assert host.issue_reads == 2 and host.helpers == [False, True, False, True]
+    assert git(target, 'rev-parse', 'HEAD') == head and (runtime / 'state.json').read_bytes() == prior_receipt
+    return error.split()[1].removesuffix('.')
+
+
+with TemporaryDirectory(prefix='pfm-manual-') as directory:
+    root = Path(directory).resolve()
+    mode = sys.argv[1]
+    if mode == 'round-trip':
+        result = prepare_and_resume(root)
+    elif mode == 'refusals':
+        result = refusals(root)
+    else:
+        result = final_lookup_refusal(root, mode)
+    print(json.dumps(result))

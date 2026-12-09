@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { root, plan, selectAssignment } from '../ci/plan-test-shards.mjs';
+import { shardCounts } from '../ci/test-shard-config.mjs';
 import { readJson, runCaptured, validateVitest, writeMeasurements } from '../ci/collect-test-durations.mjs';
 
 const directory = path.join(root, '.codex/logs/vitest');
@@ -12,12 +13,15 @@ try {
   const args = process.argv.slice(2);
   const balanced = args.find(arg => arg.startsWith('--balanced-shard='));
   let selected;
+  let shard;
   let filters = args;
   if (balanced) {
     if (args.length !== 1) throw new Error('Balanced shards cannot accept additional selectors');
     const match = /^--balanced-shard=(\d+)\/(\d+)$/u.exec(balanced);
     if (!match) throw new Error('Invalid balanced shard');
     const index = Number(match[1]); const count = Number(match[2]);
+    if (count !== shardCounts.unit) throw new Error('Unexpected unit shard denominator');
+    shard = { index, count };
     plan('unit', count, directory);
     selected = selectAssignment(JSON.parse(readFileSync(path.join(directory, 'assignment.json'), 'utf8')), index, 'unit', count);
     // Exact config includes, rather than Vitest positional substring filters.
@@ -28,7 +32,7 @@ try {
   const reportFile = path.join(directory, 'report.json');
   const result = await runCaptured(process.execPath, ['node_modules/vitest/vitest.mjs', 'run', ...filters,
     '--reporter=json', '--reporter=default', '--reporter=./tools/ci/collect-test-durations.mjs',
-    `--outputFile=${reportFile}`], { directory, kind: 'unit' });
+    `--outputFile=${reportFile}`], { directory, kind: 'unit', shard });
   const report = readJson(reportFile);
   writeMeasurements(directory, 'unit', report);
   const valid = validateVitest(report, selected);
