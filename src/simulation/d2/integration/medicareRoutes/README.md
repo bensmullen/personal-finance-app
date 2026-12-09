@@ -236,14 +236,19 @@ cash retains the actual recognition journal and the full outstanding
 payable in a `bank_unfunded` row. Both outcomes require the ordinary
 paid-expense source qualification, even when there is no paid proof.
 Final admission re-reads the source owners before the isolated state can
-be returned. Cold imports and outward observers requalify both outcomes.
+be returned. Cold imports, affected checkpoint deltas, and both outward
+observers requalify both outcomes through the retained descriptor and the
+separate paid-expense port. The ordinary VS2 entry rejects archive state
+before calling any expense qualifier.
 
 The first selected event commits the month descriptor. Later selected
 SSA installments or distinct BANK Parts reuse it. Expected original
 journals stay with the publishers and the paid row references the actual
 transaction IDs. Private indexed appends share prior descriptors, rows and
 proofs. The fixed-size BANK growth test covers paid and unfunded appends
-after an SSA v4 checkpoint and checks publisher reads on later observation.
+after an SSA v4 checkpoint. It checks per-event publisher reads for both
+funding outcomes and checks the exact retained route-month queries on later
+observation.
 
 #148 still owns scheduler admission for inventory and zero rows, joint
 household execution with complete frontier checks, and portable replay.

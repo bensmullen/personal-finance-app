@@ -3503,7 +3503,7 @@ function stageHouseholdDomainTransaction(state: AuthoritativeState, transaction:
 
 interface RecurringExpenseOccurrence {
   readonly expenseId: DomainId<"expense">;
-  readonly payerId: string;
+  readonly payerId: DomainId<"person"> | DomainId<"household">;
   readonly bankAccountId: AccountId;
   readonly payableId: LiabilityId;
   readonly occurrenceId: GeneratedOccurrenceKey;

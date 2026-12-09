@@ -1,14 +1,16 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { accountingTransactionId, assertBalanced } from "../../../../src/accounting/index.js";
-import { domainId, idempotencyKey } from "../../../../src/identity/index.js";
+import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
+import * as funding from "../../../../src/funding/index.js";
+import { domainId, generatedOccurrenceKey, idempotencyKey } from "../../../../src/identity/index.js";
 import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 import { claimId, recognitionId, settlementId } from "../../../../src/semantics/identity.js";
 import {
-  applyAccountingTransactionAtomically, assertMedicareRouteHistoryFrontier, authoritativeCheckpointDelta,
+  applyAccountingTransactionAtomically, applyHouseholdDomainTransactionAtomically, assertMedicareRouteHistoryFrontier, authoritativeCheckpointDelta,
   createAuthoritativeState, createIndexedExecutionState, householdPaidExpenseBinding, isAuthoritativeCheckpointSnapshot,
-  medicareRouteDueCommitmentKey, medicareRouteMonthCommitmentKey, observeAuthoritativeSourceHistory,
+  medicareRouteDueCommitmentKey, medicareRouteMonthCommitmentKey, observeAuthoritativeSourceHistory, postRecurringExpense,
   requalifyD2SettlementReceiptHistory, restoreAuthoritativeCheckpointDelta, stageMixedBankMedicarePayment,
-  stageMixedSsaMedicarePayment, type AuthoritativeState, type MedicareRouteDueRecord,
+  stageMixedSsaMedicarePayment, type AuthoritativeCheckpointDelta, type AuthoritativeState, type MedicareRouteDueRecord,
 } from "../../../../src/state/index.js";
 import { attachMedicareBank } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import { prepareMedicareRouteMonthDescriptor as prepare,
@@ -19,7 +21,7 @@ import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/per
 import { createPortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { SummaryOperationSink } from "../../../../src/simulation/r3/summarySink.js";
 import { canonicalSerialize, createRunContext } from "../../../../src/simulation/run.js";
-import { executePreparedVerticalSlice2Occurrence, prepareVerticalSlice2Period } from "../../../../src/simulation/verticalSlice2.js";
+import { executePreparedVerticalSlice2Occurrence, prepareVerticalSlice2Period, type VerticalSlice2Input } from "../../../../src/simulation/verticalSlice2.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { Currency, money, USD, type Money } from "../../../../src/values/index.js";
 import { nativeIrmaaFixture } from "../medicareBank/irmaaScenario.js";
@@ -38,7 +40,7 @@ const opposing = book.author("2026-06", [{ ssaParts: ["part_b", "part_d"] }]);
 const zero = book.author("2026-06", [{ ssaParts: [], base: { part_b: "0", part_d: "90" }, surcharge: { b: "0", d: "30" } }]);
 const months = [mixed, ...Array.from({ length: 24 }, (_, n) => n).filter(n => n !== 5).map(n => book.author(
   `${2026 + Math.floor(n / 12)}-${String(n % 12 + 1).padStart(2, "0")}`))];
-book.install();
+book.install({ controlPaidExpense: true });
 
 type Month = typeof mixed;
 type Part = typeof parts[number];
@@ -85,7 +87,7 @@ function coldDraft(state: AuthoritativeState): AuthoritativeState {
       generatedOccurrenceKeys: [...state.identities.generatedOccurrenceKeys], externalIdempotencyKeys: [...state.identities.externalIdempotencyKeys] } };
 }
 
-function legacy(month: Month, before: AuthoritativeState) {
+function legacy(month: Month, before: AuthoritativeState, adjust?: (cash: VerticalSlice2Input) => VerticalSlice2Input) {
   const { input, document } = month;
   const { kernel, context: base } = nativeIrmaaFixture(1, "500", 2);
   const runContext = createRunContext({ ...base, ...coordinates(input) });
@@ -94,7 +96,7 @@ function legacy(month: Month, before: AuthoritativeState) {
     confirmed: input.bank.map(({ source }) => ({ ...book.expectedExpenses.get(source.original.sourceId)!.confirmation,
       householdExpenseSource: source })) });
   expect(attached.diagnostics).toStrictEqual([]);
-  const cash = attached.kernel.cash!.input;
+  const cash = adjust ? adjust(attached.kernel.cash!.input) : attached.kernel.cash!.input;
   const primitiveState = createPrimitiveRuntimeStateStore();
   const prepared = prepareVerticalSlice2Period(runContext, cash, kernel.horizon.periods[0]!, before, primitiveState);
   expect(prepared.occurrences).toHaveLength(1);
@@ -141,7 +143,14 @@ describe("isolated mixed Medicare BANK writer", () => {
     expect(equal(actual.accounts, direct.state.accounts)).toBe(true);
     expect(equal(actual.liabilities, direct.state.liabilities)).toBe(true);
     expect(equal(actual.obligations, direct.state.obligations)).toBe(true);
-    expect(equal(actual.d2PostedTransactions, direct.state.d2PostedTransactions)).toBe(true);
+    if (paid) {
+      expect(actual.d2PostedTransactions).toBeDefined();
+      expect(direct.state.d2PostedTransactions).toBeDefined();
+      expect(equal(actual.d2PostedTransactions, direct.state.d2PostedTransactions)).toBe(true);
+    } else {
+      expect(actual.d2PostedTransactions).toBeUndefined();
+      expect(direct.state.d2PostedTransactions).toBeUndefined();
+    }
     amount(actual.accounts[bank(payer)]!.cash, closing);
     amount(actual.accounts[bank(1 - payer)]!.cash, "50000");
     amount(actual.liabilities[payable(part)]!.balance, paid ? "0" : due);
@@ -187,6 +196,55 @@ describe("isolated mixed Medicare BANK writer", () => {
     expect(actual.ssaMedicarePayments).toBeUndefined();
     expect(actual.d2SettlementReceipts).toBeUndefined();
     expect(canonicalSerialize(before)).toBe(bytes);
+  });
+
+  it.each([
+    [household, true, "0", "90", "30", "partially_satisfied"],
+    [person(), false, "30", "120", "0", "unfunded"],
+  ] as const)("preserves ordinary unsourced VS2 ownership and funding (%#)", (ownerId, allowPartial, cash, unpaid, settled, status) => {
+    const result = legacy(partD, opening("30"), input => ({ ...input, expenses: input.expenses.map(({
+      householdExpenseSource: _source, sourceTraceRefs: _traces, ...stream
+    }) => ({ ...stream, ownerId, fundingPolicy: createFundingPolicy({ ...stream.fundingPolicy, allowPartial }) })) }));
+    const [claim] = Object.values(result.state.obligations);
+    expect(claim!.economicOwnerId).toBe(ownerId);
+    amount(claim!.originalAmount, "120");
+    amount(claim!.outstandingAmount, unpaid);
+    amount(result.state.liabilities[payable("part_d")]!.balance, unpaid);
+    amount(result.state.accounts[bank()]!.cash, cash);
+    amount(result.period.expenseCashSettlement, settled);
+    expect(result.period.constraintOutcomes[0]!.status).toBe(status);
+    amount(result.period.liquidityShortfalls[0]!.shortfallAmount, "90");
+    expect(result.period.transactions.map(tx => tx.type)).toStrictEqual(allowPartial
+      ? ["expense_recognition", "expense_settlement"] : ["expense_recognition"]);
+    expect(result.state.d2PostedTransactions).toBeUndefined();
+  });
+
+  it("rejects archive state at the ordinary recurring-expense and household writer entry points", () => {
+    const { descriptor } = prepare(mixed.input);
+    const archive = stage(opening(), descriptor), bytes = canonicalSerialize(archive);
+    const address = descriptor.bank[0]!;
+    const { original, confirmation } = book.expectedExpenses.get(address.source.original.sourceId)!;
+    const occurrenceId = generatedOccurrenceKey({ scenarioId: descriptor.scenarioId,
+      primitiveInstanceId: confirmation.primitiveIds.recurrence, scheduledAt: original.context.eventAt,
+      semanticEffectType: "expense-recognition", economicTargetId: confirmation.expenseId });
+    const proof = archive.d2PostedTransactions![original.settlement.id]!;
+    if (proof.registration.kind !== "household_domain") throw new Error("Expected an actual household proof");
+    const evidence = proof.registration.evidence;
+    const qualify = vi.fn(() => evidence);
+    expect(() => postRecurringExpense(archive, {
+      expenseId: confirmation.expenseId, payerId: original.context.personId, bankAccountId: original.context.bankAccountId,
+      payableId: confirmation.payable.liabilityId, occurrenceId, at: original.context.eventAt,
+      period: original.period, amount: confirmation.obligation.memberObligation, traceRefs: original.recognition.traceRefs!,
+      provenance: { factKind: "model_generated", sourceType: "model", sourceId: confirmation.primitiveIds.recurrence,
+        effectiveAt: original.context.eventAt, generatedOccurrenceKey: occurrenceId },
+      fundingPolicy: createFundingPolicy({ id: fundingPolicyId("test:archive-entry"),
+        orderedSources: [{ kind: "cash_account", accountId: original.context.bankAccountId }],
+        allowPartial: false, insufficientFundsBehavior: "unfunded" }),
+    }, qualify)).toThrow(/Medicare route history requires a future execution mode/);
+    expect(qualify).not.toHaveBeenCalled();
+    expect(() => applyHouseholdDomainTransactionAtomically(archive, original.settlement, evidence))
+      .toThrow(/Medicare route history requires a future execution mode/);
+    expect(canonicalSerialize(archive)).toBe(bytes);
   });
 
   it("appends BANK and SSA in either isolated order and retains exact month, row and proof references", () => {
@@ -249,8 +307,14 @@ describe("isolated mixed Medicare BANK writer", () => {
     expect(plan.zero.map(row => row.claimId)).toStrictEqual([partOf("part_b")]);
     const before = opening(), bytes = canonicalSerialize(before);
     const event = bankEvent(descriptor);
-    for (const claimId of [partOf("part_b"), partOf("part_a")])
-      expect(() => stageMixedBankMedicarePayment(before, descriptor, { ...event, claimId })).toThrow(/exact independently selected positive Part/);
+    const resolve = vi.spyOn(funding, "resolveFunding");
+    try {
+      for (const claimId of [partOf("part_b"), partOf("part_a")])
+        expect(() => stageMixedBankMedicarePayment(before, descriptor, { ...event, claimId })).toThrow(/exact independently selected positive Part/);
+      expect(resolve).not.toHaveBeenCalled();
+    } finally {
+      resolve.mockRestore();
+    }
     expect(canonicalSerialize(before)).toBe(bytes);
     expect(keys(before.d2PostedTransactions)).toStrictEqual([]);
     expect(keys(before.medicareRouteMonths)).toStrictEqual([]);
@@ -321,22 +385,45 @@ describe("isolated mixed Medicare BANK writer", () => {
     expect(canonicalSerialize(before)).toBe(bytes);
   });
 
+  it.each(["500", "119.99"])("requires the separate paid-expense port on cold import, delta and outward observation (%s)", cash => {
+    const { descriptor } = prepare(mixed.input);
+    const before = stageSsa(opening(cash), descriptor), actual = stage(before, descriptor);
+    const append = delta(actual, before), coldBefore = coldDraft(before), cold = coldDraft(actual);
+    const states = [before, coldBefore, actual, cold];
+    const bytes = states.map(canonicalSerialize);
+    const refused = vi.fn(() => undefined);
+    book.controls.paidExpense = refused;
+    // The dedicated descriptor reader keeps authenticating the same original.
+    expect(equal(prepare(mixed.input, observation).descriptor, descriptor)).toBe(true);
+    expect(refused).not.toHaveBeenCalled();
+    expect(() => createAuthoritativeState(cold)).toThrow(/economic ORIGINAL/);
+    for (const prior of [before, coldBefore])
+      expect(() => restoreAuthoritativeCheckpointDelta(prior, append)).toThrow(/economic ORIGINAL/);
+    book.controls.paidExpense = original => original.checkedAt === observation.asOf ? undefined : original;
+    expect(() => observeAuthoritativeSourceHistory(actual, observation)).toThrow(/economic ORIGINAL/);
+    expect(() => requalifyD2SettlementReceiptHistory(actual, observation)).toThrow(/economic ORIGINAL/);
+    expect(states.map(canonicalSerialize)).toStrictEqual(bytes);
+  });
+
   it.each(["500", "0"])("rolls back failed generic expense qualification and late publisher changes (%s)", cash => {
     const { descriptor } = prepare(mixed.input);
     const before = opening(cash), bytes = canonicalSerialize(before);
-    mixed.reset();
-    prepare(mixed.input);
-    const descriptorReads = mixed.meter.expense.reads;
-    mixed.reset();
-    // This read occurs at the paid-expense state port after the dedicated
-    // descriptor path succeeded, including when no settlement will be posted.
-    book.controls.expense = (doc, count) => count === descriptorReads + 1 ? undefined : doc;
+    const refused = vi.fn(() => undefined);
+    book.controls.paidExpense = refused;
     expect(() => stage(before, descriptor)).toThrow(/economic ORIGINAL/);
-    delete book.controls.expense;
+    expect(refused).toHaveBeenCalledTimes(1);
     mixed.reset();
+    let paidReads = 0;
+    book.controls.paidExpense = original => { paidReads++; return original; };
     stage(before, descriptor);
     const routeReads = mixed.publishers.meter.route.reads, expenseReads = mixed.meter.expense.reads;
-    expect(expenseReads).toBeGreaterThan(descriptorReads + 1);
+    const finalPaidRead = paidReads;
+    expect(finalPaidRead).toBeGreaterThan(1);
+    paidReads = 0;
+    book.controls.paidExpense = original => ++paidReads === finalPaidRead ? undefined : original;
+    expect(() => stage(before, descriptor)).toThrow(/economic ORIGINAL/);
+    expect(paidReads).toBe(finalPaidRead);
+    delete book.controls.paidExpense;
     mixed.reset();
     mixed.publishers.controls.route = (inv, count) => count === routeReads ? undefined : inv;
     expect(() => stage(before, descriptor)).toThrow();
@@ -394,12 +481,81 @@ describe("isolated mixed Medicare BANK writer", () => {
     for (const forgery of forgeries) expect(() => createAuthoritativeState(forgery)).toThrow();
   });
 
+  it("rejects forged paid and unfunded BANK deltas without changing warm or cold openings", () => {
+    const { descriptor } = prepare(mixed.input);
+    const event = bankEvent(descriptor);
+    const paidBefore = stageSsa(opening(), descriptor), unpaidBefore = stageSsa(opening("0"), descriptor);
+    const paid = stage(paidBefore, descriptor), unpaid = stage(unpaidBefore, descriptor);
+    const paidRow = paid.medicareRouteDueCoverage![event.claimId]!, unpaidRow = unpaid.medicareRouteDueCoverage![event.claimId]!;
+    if (paidRow.kind !== "bank_paid" || unpaidRow.kind !== "bank_unfunded") throw new Error("Expected both actual BANK outcomes");
+    const proof = paid.d2PostedTransactions![paidRow.settlementTransactionId]!;
+    if (proof.registration.kind !== "household_domain" || proof.registration.evidence.version !== "household-domain-posting/v2")
+      throw new Error("Expected a paid-v2 expense proof");
+    const alteredProof = { ...proof, registration: { ...proof.registration, evidence: {
+      ...proof.registration.evidence, paidExpenseBinding: "0".repeat(64),
+    } } };
+    const withCommitment = (append: AuthoritativeCheckpointDelta, replaced: string | undefined, added: string) => ({
+      ...append.identities, externalIdempotencyKeys: { ...append.identities.externalIdempotencyKeys!,
+        add: [...append.identities.externalIdempotencyKeys!.add.filter(id => id !== replaced), added].sort() },
+    });
+    const withRow = (append: AuthoritativeCheckpointDelta, oldRow: BankDue, row: BankDue): AuthoritativeCheckpointDelta => ({
+      records: { ...append.records, medicareRouteDueCoverage: { ...append.records.medicareRouteDueCoverage!,
+        set: { [event.claimId]: row } } },
+      identities: withCommitment(append, medicareRouteDueCommitmentKey(event.claimId, oldRow),
+        medicareRouteDueCommitmentKey(event.claimId, row)),
+    });
+    const withProof = (append: AuthoritativeCheckpointDelta, oldProof?: typeof proof, newProof = proof): AuthoritativeCheckpointDelta => ({
+      records: { ...append.records, d2PostedTransactions: { ...append.records.d2PostedTransactions!,
+        set: { [newProof.transaction.id]: newProof } } },
+      identities: withCommitment(append, oldProof && proofCommitment(oldProof), proofCommitment(newProof)),
+    });
+    const withoutRecognition = (append: AuthoritativeCheckpointDelta): AuthoritativeCheckpointDelta => ({
+      ...append, identities: { ...append.identities, postedTransactionIds: { ...append.identities.postedTransactionIds!,
+        add: append.identities.postedTransactionIds!.add.filter(id => id !== paidRow.recognitionTransactionId) } },
+    });
+    const paidDelta = delta(paid, paidBefore), unpaidDelta = delta(unpaid, unpaidBefore);
+    for (const [before, forgeries] of [[paidBefore, [withRow(paidDelta, paidRow, unpaidRow),
+      withRow(paidDelta, paidRow, { ...paidRow, recognitionTransactionId: accountingTransactionId("tx:forged-recognition") }),
+      withProof(paidDelta, proof, alteredProof), withoutRecognition(paidDelta)]],
+    [unpaidBefore, [withRow(unpaidDelta, unpaidRow, paidRow), withRow(unpaidDelta, unpaidRow, {
+      ...unpaidRow, recognition: { ...unpaidRow.recognition, date: at("2026-06-02") },
+    }), withProof(unpaidDelta), withoutRecognition(unpaidDelta)]]] as const) {
+      for (const prior of [before, coldDraft(before)]) {
+        const bytes = canonicalSerialize(prior);
+        for (const forged of forgeries) {
+          expect(() => restoreAuthoritativeCheckpointDelta(prior, forged)).toThrow();
+          expect(canonicalSerialize(prior)).toBe(bytes);
+        }
+      }
+    }
+  });
+
   it("retains bounded 1/12/24 fixed-size actual appends after SSA v4 and reobserves each owner", () => {
     const seed = prepare(mixed.input).descriptor;
     let prior = stageSsa(opening("1440"), seed);
     const initial = prior;
     const reads = (month: Month) => [month.publishers.meter.route.reads, month.meter.ssa.reads,
       month.meter.medicare.reads, month.meter.bank.reads, month.meter.expense.reads];
+    const assertEventReads = (month: Month, descriptor: MedicareRouteMonthDescriptor) => {
+      const credit = month.eventReads.get(descriptor.ssa[0]!.eventId)!;
+      const debit = month.eventReads.get(descriptor.bank[0]!.eventId)!;
+      for (const count of [credit.ssa, credit.medicare, credit.bank, debit.bank, debit.expense, month.publishers.meter.route.reads]) {
+        expect(count).toBeGreaterThan(0);
+        expect(count).toBeLessThanOrEqual(20);
+      }
+      expect([credit.expense, debit.ssa, debit.medicare]).toStrictEqual([0, 0, 0]);
+      return debit.expense;
+    };
+    const assertOutcomeReads = (expenseReads: readonly number[]) => {
+      // June already has an SSA due row, so its same-month requalification
+      // is covered by the per-event bounds, separately from disjoint months.
+      const paid = expenseReads.slice(1, 12), unpaid = expenseReads.slice(12);
+      expect(new Set(paid).size).toBe(1);
+      expect(new Set(unpaid).size).toBe(1);
+      expect(paid[0]!).toBeGreaterThan(unpaid[0]!);
+    };
+    const descriptors: MedicareRouteMonthDescriptor[] = [];
+    const appendExpenseReads: number[] = [];
     const samples: { bytes: number; rows: number; proofs: number }[] = [];
     let bytes = 0, rows = 0, proofs = 0;
     for (const [i, month] of months.entries()) {
@@ -409,6 +565,8 @@ describe("isolated mixed Medicare BANK writer", () => {
       const priorReads = disjoint.map(reads);
       const next = stage(prior, descriptor);
       expect(disjoint.map(reads)).toStrictEqual(priorReads);
+      descriptors.push(next.medicareRouteMonths![descriptor.monthKey]!);
+      appendExpenseReads.push(assertEventReads(month, descriptor));
       for (const count of reads(month)) {
         expect(count).toBeGreaterThan(0);
         expect(count).toBeLessThanOrEqual(20);
@@ -420,6 +578,7 @@ describe("isolated mixed Medicare BANK writer", () => {
       const change = delta(next, prior);
       expect(keys(change.records.medicareRouteMonths!.set)).toStrictEqual(i === 0 ? [] : [descriptor.monthKey]);
       expect(keys(change.records.medicareRouteDueCoverage!.set)).toStrictEqual([descriptor.bank[0]!.claimId]);
+      expect(next.medicareRouteDueCoverage![descriptor.bank[0]!.claimId]!.kind).toBe(i < 12 ? "bank_paid" : "bank_unfunded");
       expect(keys(change.records.ssaMedicarePayments!.set)).toStrictEqual([]);
       const count = keys(change.records.d2PostedTransactions!.set).length;
       expect(count).toBe(i < 12 ? 1 : 0);
@@ -432,18 +591,48 @@ describe("isolated mixed Medicare BANK writer", () => {
       if ([1, 12, 24].includes(i + 1)) samples.push({ bytes, rows, proofs });
     }
     expect(samples.map(({ rows, proofs }) => [rows, proofs])).toStrictEqual([[1, 1], [12, 12], [24, 12]]);
+    assertOutcomeReads(appendExpenseReads);
     expect(samples[2]!.bytes / samples[1]!.bytes).toBeLessThanOrEqual(2.1);
     amount(prior.accounts[bank()]!.cash, "0");
     amount(prior.liabilities[payable("part_d")]!.balance, "1440");
     expect(Object.values(prior.ssaMedicarePayments!)[0]).toBe(Object.values(initial.ssaMedicarePayments!)[0]);
     for (const month of months) month.reset();
-    const currentExpenseEvents = new Set<string>();
+    const current = { ssa: new Set<string>(), medicare: new Set<string>(), credit: new Set<string>(), debit: new Set<string>(),
+      expense: new Set<string>(), route: new Set<string>() };
+    book.controls.ssa = inv => {
+      if (inv.checkedAt === observation.asOf && inv.completeThrough === observation.dataCutoff) current.ssa.add(inv.event.eventId);
+      return inv;
+    };
+    book.controls.medicare = inv => {
+      if (inv.checkedAt === observation.asOf && inv.completeThrough === observation.dataCutoff) current.medicare.add(inv.event.eventId);
+      return inv;
+    };
+    book.controls.bank = inv => {
+      if (inv.checkedAt === observation.asOf && inv.completeThrough === observation.dataCutoff)
+        current[inv.query.context.direction].add(inv.query.context.eventId);
+      return inv;
+    };
     book.controls.expense = doc => {
-      if (doc.original.checkedAt === observation.asOf) currentExpenseEvents.add(doc.original.context.eventId);
+      if (doc.original.checkedAt === observation.asOf && doc.original.completeThrough === observation.dataCutoff)
+        current.expense.add(doc.original.context.eventId);
       return doc;
     };
+    for (const month of months) month.publishers.controls.route = inv => {
+      if (inv.query.asOf === observation.asOf && inv.query.dataCutoff === observation.dataCutoff)
+        current.route.add(canonicalSerialize({ publisherId: inv.publisherId, query: inv.query }));
+      return inv;
+    };
     observeAuthoritativeSourceHistory(prior, observation);
-    expect(currentExpenseEvents.size).toBe(24);
-    for (const month of months) for (const count of reads(month)) expect(count).toBeGreaterThan(0);
+    const ssaEvents = descriptors.flatMap(d => d.ssa.map(event => event.eventId)).sort();
+    const bankEvents = descriptors.flatMap(d => d.bank.map(event => event.eventId)).sort();
+    expect([...current.ssa].sort()).toStrictEqual(ssaEvents);
+    expect([...current.medicare].sort()).toStrictEqual(ssaEvents);
+    expect([...current.credit].sort()).toStrictEqual(ssaEvents);
+    expect([...current.debit].sort()).toStrictEqual(bankEvents);
+    expect([...current.expense].sort()).toStrictEqual(bankEvents);
+    expect([...current.route].sort()).toStrictEqual(descriptors.map(({ reference }) => canonicalSerialize({
+      publisherId: reference.publisherId, query: { ...reference.query, ...observation },
+    })).sort());
+    assertOutcomeReads(months.map((month, i) => assertEventReads(month, descriptors[i]!)));
   }, 30_000);
 });
