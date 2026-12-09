@@ -135,6 +135,42 @@
       "counterevidence": "Excessive test splitting can increase fixture startup, total runner-minutes, and maintenance cost. Apply only where scenarios are independently meaningful, reuse bounded deterministic fixtures, and preserve holistic integration coverage.",
       "review_criteria": "Retire as codified when verification/UX testing policy explicitly requires independently runnable acceptance flows where appropriate, preserves at least one holistic end-to-end journey plus the aggregate shard gate, and repository evidence shows acceptable fixture startup, runner-minutes, max-shard latency, deterministic repeat rate, and diagnostic signal.",
       "superseded_by": null
+    },
+    {
+      "id": "AL-005",
+      "title": "Resolve reviewer-owned readiness once before Codex dispatch",
+      "status": "active",
+      "severity": "high",
+      "source_evidence": [
+        "Candidate #342 (ALC-b8b1c1a4a511), three observed no-edit readiness-blocker recurrences: https://github.com/bensmullen/personal-finance-app/issues/342",
+        "Issue #340: repeated requests for already supplied PREFLIGHT_OK, resolved by recording operator evidence and replacing stale conditional readiness prose: https://github.com/bensmullen/personal-finance-app/issues/340#issuecomment-6952860204",
+        "Issue #368: prepared-task GitHub CLI reads denied; reviewer-owned checks recorded and START-READY handoff corrected, followed by publication of PR #391: https://github.com/bensmullen/personal-finance-app/issues/368#issuecomment-7364033261",
+        "Issue #369: same no-edit blocker despite actual bootstrap/preflight and accepted prepared hook; reviewer reconfirmed GitHub dependencies/PR/CI and corrected the original contract: https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7537439320"
+      ],
+      "applicability": {
+        "task_kinds": [
+          "framework",
+          "product",
+          "repair"
+        ],
+        "ci_profiles": [
+          "*"
+        ],
+        "heavy_validation_profiles": [
+          "*"
+        ],
+        "task_continuities": [
+          "existing_pr",
+          "new_pr"
+        ]
+      },
+      "required_markers": [],
+      "rule": "Before initial or renewed Codex dispatch, ChatGPT resolves reviewer-owned live GitHub readiness (accepted prerequisites, decisions, branch/PR conflicts, saved V3 parser validation and applicable CI gates) and accepts actual operator bootstrap/preflight evidence at the appropriate checkpoint. Record satisfied gates in the original issue as concise current facts with evidence references, replacing superseded conditional or waiting instructions. Explicitly assign post-publication CI, independent review and later live observations to their owners. When the clean matched worktree and fresh hook authorization are accepted, Codex proceeds with implementation without repeating reviewer-owned GitHub queries, requesting unavailable browser access, reproducing PREFLIGHT_OK stdout, rerunning bootstrap or waiting on non-prerequisite CI. New concrete contradictory evidence, unsafe ownership or unresolved required facts still block; revalidate affected evidence when material state changes, not merely because a new session starts.",
+      "do_not_generalize_to": "Never skip the initial actual operator bootstrap/preflight, required current live reviewer checks or saved-body parser validation; do not infer local readiness from remote facts, treat stale evidence as current, bypass hooks, relax allowed paths, active/foreign/prepared receipt and one-writer guards, publication or recovery controls, or waive required CI, independent review, human approval, UAT or native certification. Do not forbid legitimate task-specific external facts, the hook's own live issue fetch, authorized publication or optional bounded verifier; do not add a marker, approval file, network permission or new preflight gate.",
+      "promotion_reason": "Three distinct no-edit recurrences across product and framework tasks wasted operator attention and Codex turns despite already completed readiness work. The successful #368 corrected dispatch demonstrates a practical low-risk prevention; the PM explicitly approved promotion on 2026-12-08. The rule is reviewer-side semantic hygiene, not additional runtime enforcement.",
+      "counterevidence": "A fresh or materially changed dependency, branch, candidate, authority, or receipt may require renewed independent verification. Some preflight or lookup failures are real; this lesson eliminates duplication, not necessary current evidence. #369 was restarted by the PM; its implementation/publication outcome remains unobserved.",
+      "review_criteria": "Review if the same no-edit blocker recurs despite application or actual contradictory evidence is ignored. Retire as codified only when reviewed base handoff policy and appropriate regression evidence reliably separate reviewer-owned satisfied gates from worker-owned prerequisites without adding operator friction.",
+      "superseded_by": null
     }
   ]
 }
