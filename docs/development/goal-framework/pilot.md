@@ -1,0 +1,19 @@
+# GF-07 ordinary CI review handoff
+
+After deployment on `main`, open **Actions → Ordinary CI review observation**. Open the observer run for the completed ordinary CI callback and read its job summary. Download `ordinary-ci-observation` from that run for the versioned `observation.json`, retained for seven days. If the callback is missing, use **Run workflow** on `main` and enter the open same-repository PR number, for example `413` for an open PR numbered 413. Open the resulting observer run using the same retrieval path. Reconciliation reads existing CI and does not request another CI attempt.
+
+Give the reviewer the classification and reason, the PR link and source head/base, and the exact ordinary run and attempt links. Include linked non-success jobs and shards for `REVIEW_FAILURE`. For `HELD`, follow the reason to the PR checks, missing association, or provider access issue. Reconcile once if current evidence later becomes available. The observer refuses incomplete or ambiguous inventories and late callbacks. Equivalent observations have the same semantic ID and produce no external notice. Delivery is unavailable. The Actions summary provides retrieval, and PM receipt and audit require separate evidence.
+
+- `CI_REVIEW_CANDIDATE` means the observer read a current, successful ordinary run with a successful aggregate `test` job. Check the live PR head/base and current attempt again when using a retained observation. The API reads are bounded and are taken at different instants.
+- `REVIEW_FAILURE` links unsuccessful jobs, retaining cancellation and skip distinctions. A skip alone leaves gate selection and eligibility for independent review.
+- `HELD` means no current candidate. A workflow conclusion, source SHA, or artifact alone cannot establish the tested integration SHA, gate selection and shard receipts, plan, traceability, engineering or other applicable evidence. These obligations stay `NOT_REVIEWED` through this handoff. Independent review and PM approval govern acceptance and merge.
+
+The workflow reads trusted `main` code and bounded GitHub REST metadata. It never retrieves upstream logs or artifacts. Its ceilings are 20 requests, 1 MiB per response, 8 MiB overall, ten seconds per request, 60 seconds overall, 60 entries per inventory and 16 KiB per observation. To roll back, disable **Ordinary CI review observation** in Actions. Manual V3 and ordinary CI remain available.
+
+## Reviewer measurement after merge
+
+After exact-head selected CI, plan, traceability, independent semantic review and PM merge, observe at most two naturally occurring ordinary PR outcomes. Use one success and one failure if available. Record one callback delivery or reconciliation observation, including unavailable coverage or delivery. Use existing outcomes and avoid induced failures, CI reruns or a paid task for measurement.
+
+Record routine PM CI-handoff actions, reviewer collection steps, elapsed CI-to-review time, and which evidence was actually available or unknown. Compare with up to five comparable recent manual outcomes and subsequent observations as available. The experiment targets 50% fewer interventions and zero paid CI polling. Record observed counts and timings directly. If there is no demonstrable collection improvement or the handoff cannot reach a reviewer, pause and review the shortest delivery integration before extending the framework.
+
+This increment belongs to [#369](https://github.com/bensmullen/personal-finance-app/issues/369). The [original acceptance](https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7536971474) remains open, including scheduler and writer limits, authenticated event controls, repair/recovery, independent review and the measured parallel pilot. Native launch, parallel adoption and activation require separate approval and GF-06 certification.

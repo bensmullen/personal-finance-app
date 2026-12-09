@@ -1,5 +1,7 @@
 # GF-06 adapter compatibility
 
+> **Current delivery decision (2026-12-08):** The PM paused further Darwin/custom VM, Alpine and guest-build qualification. This document preserves historical technical procedures and their evidence; do not execute them or treat old approvals as current dispatch. Full GF-06 certification remains required for native activation, full GF-07 pilot/closure and P3 exit, not for the read-only/manual-V3 supervised MVP. See [delivery reset](README.md#supervised-operational-mvp-delivery-reset). No previous safety gate is waived.
+
 ## Staged review and the native barrier
 
 In Codex `rust-v0.172.0` at commit
