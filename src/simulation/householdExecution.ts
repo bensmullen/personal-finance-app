@@ -27,10 +27,12 @@ import {
 } from "../lineage/index.js";
 import {
   assertAuthoritativeStateCurrency,
+  assertMedicareRouteHistoryRuntimeInactive,
   admitS4OpeningSources,
   observeAuthoritativeSourceHistory,
   equalAuthoritativeSourceHistory,
   isOwnedHouseholdCallbackParticipant,
+  qualifyHouseholdMedicareRunScope,
   cloneAuthoritativeState,
   createIndexedExecutionState,
   createAuthoritativeState,
@@ -430,6 +432,7 @@ const runCompiledHouseholdProjectionInternal = (
     : applyHouseholdExecutionOverlay(reusable, source));
   const compiled = kernel.executable;
   const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const medicareScope = qualifyHouseholdMedicareRunScope(runContext, participants, compiled.cashFlowInput?.householdId);
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant)));
   const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
   const participantIds = new Set(participants.map(participant => participant.id));
@@ -461,6 +464,7 @@ const runCompiledHouseholdProjectionInternal = (
     compiled.reconciledOpeningState,
     runContext.baseCurrency,
   );
+  medicareScope.verify();
   admitS4OpeningSources(compiled.reconciledOpeningState, runContext);
   if (periodRetention?.resume !== undefined)
     admitS4OpeningSources(periodRetention.resume.state, runContext);
@@ -1288,6 +1292,8 @@ export const runCompiledHouseholdProjection = (
   // The materialized copy is private until release and has the same journal.
   // Use its indexed parent for observation after the performance callbacks.
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
+  qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
+    request.compiled.cashFlowInput?.householdId).verify();
   return result;
 };
 
@@ -1322,23 +1328,28 @@ const restoredReplayAdmission = new WeakMap<object, { readonly observe: () => vo
 /** Recheck independently supplied originals when a restored basis is actually used. */
 export const registerRestoredReplayAdmission = (replay: HouseholdForecastSummaryResult["replay"],
   observe: () => void, history?: RestoredSourceHistory): void => {
+  if (history !== undefined) assertMedicareRouteHistoryRuntimeInactive(history.state);
   restoredReplayAdmission.set(replay, { observe, ...(history === undefined ? {} : { history }) });
 };
 
 /** Reobserve the exact admitted history without executing another forecast.
  * Restored bases retain their independently reconstructed terminal inventory. */
 const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult, "replay">): AuthoritativeState | undefined => {
+  const { kernel, runContext } = forecast.replay;
+  const scope = qualifyHouseholdMedicareRunScope(runContext, kernel.executable.participants ?? [], kernel.cash?.input.householdId);
   const admit = restoredReplayAdmission.get(forecast.replay);
   if (admit !== undefined) {
     const history = admit.history;
     history?.admitModel?.();
     admit.observe();
     if (history !== undefined) observeAuthoritativeSourceHistory(history.state, forecast.replay.runContext);
+    scope.verify();
     return history !== undefined && isAuthoritativeCheckpointSnapshot(history.state) ? history.state : undefined;
   }
   const state = forecastTerminalRoots.get(forecast.replay);
   if (state === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing source history root");
   observeAuthoritativeSourceHistory(state, forecast.replay.runContext);
+  scope.verify();
   return state;
 };
 

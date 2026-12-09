@@ -4,6 +4,7 @@ import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHis
   authoritativeCheckpointDelta, restoreAuthoritativeCheckpointDelta,
   assertSsaMedicarePaymentHistoryPreserved,
   assertMedicareRouteHistoryRuntimeInactive,
+  qualifyHouseholdMedicareRunScope,
   assertRetirementDistributionHistoryPreserved,
   type AuthoritativeCheckpointDelta, type AuthoritativeState } from "../../state/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../run.js";
@@ -405,6 +406,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   });
   try { observer?.phase?.("integrity_validated"); } catch { /* Observation is optional. */ }
   const { participants, ...base } = restored.executable;
+  // Read the original run even when an older wire contains no participant or archive.
+  qualifyHouseholdMedicareRunScope(restored.runContext, [], base.cashFlowInput?.householdId).verify();
   if (participants?.some(participant => participant.codec === mixedMedicareRouteCodec))
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: legacy artifacts cannot restore the mixed Medicare codec");
   assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
@@ -549,6 +552,7 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       recheckSsa();
       cached.recheckFixedLoans?.();
       observeAuthoritativeSourceHistory(cached.sourceHistoryState, runContext);
+      qualifyHouseholdMedicareRunScope(runContext, [], kernel.cash?.input.householdId).verify();
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);
       return cached.forecast;
     }

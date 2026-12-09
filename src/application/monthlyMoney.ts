@@ -6,6 +6,7 @@ import { Currency, Money, decimal, RoundingPolicy, Unit } from "../values/index.
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
+import { isMixedMedicareAuthorityParticipant } from "../state/index.js";
 
 export interface MonthlyMoneyLine {
   readonly id: string;
@@ -44,6 +45,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
   const executable = basis.replay.kernel.executable;
+  const mixedMedicare = executable.participants?.some(isMixedMedicareAuthorityParticipant) === true;
   const loans = executable.liabilityInput?.loans ?? [];
   const uses = new Map<string, MonthlyUse>();
   const addUse = (kind: MonthlyUseKind, label: string, id: string, amount: Money,
@@ -67,6 +69,8 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const ssaPayment = mixedMedicare && tx.type === "ssa_medicare_same_event";
+    const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
       ? tx.traceRefs?.some(ref => ref.traceId === `payroll:${tx.id}:gross:${stream.id}`)
       : tx.id.includes(String(stream.id)) || tx.traceRefs?.some(ref => ref.traceId.includes(String(stream.id))));
@@ -101,7 +105,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
       if (leg.type === "cash") {
         cashChange = leg.posting === "debit" ? cashChange.plus(leg.amount) : cashChange.minus(leg.amount);
         const internalTransfer = tx.legs.every(item => item.type === "cash") && tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
-        if (leg.posting === "debit" && tx.type !== "income" && tx.type !== "payroll_income" && !internalTransfer) {
+        if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
           receipts.push({ id: `${tx.id}:leg:${index}`, label: tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
@@ -124,8 +128,11 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
           else addUse("other", "Other posted cash uses", id, leg.amount, { accountIds, holdingIds: holdings });
         }
       }
-      if ((tx.type === "income" || tx.type === "payroll_income") && leg.type === "income" && leg.posting === "credit") {
+      if (incomeJournal && leg.type === "income" && leg.posting === "credit") {
         if (isPay) payroll = payroll.plus(leg.amount); else otherIncome = otherIncome.plus(leg.amount);
+      }
+      if (ssaPayment && leg.type === "expense" && leg.posting === "debit") {
+        addUse("living", "Medicare premiums deducted from Social Security", `${tx.id}:leg:${index}`, leg.amount);
       }
       if (tx.type === "payroll_income" && leg.type === "asset" && leg.posting === "debit") {
         const allocation = allocations.find(value => value.positionId === leg.entityId && !value.policy.character.startsWith("employer_"));
@@ -146,7 +153,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
         label: tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement" });
     }
-    if (tx.type === "income" || tx.type === "payroll_income") {
+    if (incomeJournal) {
       for (const leg of tx.legs) {
         if (leg.type === "income" && leg.posting === "credit") income = income.plus(leg.amount);
         if (leg.type === "cash" && leg.posting === "debit") deposited = deposited.plus(leg.amount);

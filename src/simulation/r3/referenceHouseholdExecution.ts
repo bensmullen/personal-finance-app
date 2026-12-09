@@ -21,6 +21,7 @@ import {
   cloneAuthoritativeState,
   createAuthoritativeState,
   createIndexedExecutionState,
+  qualifyHouseholdMedicareRunScope,
   observeAuthoritativeSourceHistory,
   registerAuthoritativeIdentity,
   validateAuthoritativeState,
@@ -379,6 +380,7 @@ const runCompiledHouseholdProjectionInternal = (
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext, compiled } = request;
   assertRunContext(runContext);
+  const medicareScope = qualifyHouseholdMedicareRunScope(runContext, [], compiled.cashFlowInput?.householdId);
   if (String(runContext.scenarioId) !== compiled.scenarioIdentity)
     throw new ValidationError({
       severity: "error",
@@ -407,6 +409,7 @@ const runCompiledHouseholdProjectionInternal = (
   );
   performance.measure("engine.validate_commit", () => {
     performance.counters({ referenceOpeningSourceAdmissions: 1 });
+    medicareScope.verify();
     admitS4OpeningSources(compiled.reconciledOpeningState, runContext);
   });
   let state = performance.measure("engine.period_fork", () => {
@@ -1271,5 +1274,6 @@ export const runCompiledHouseholdProjection = (
     performance.finish();
   }
   observeAuthoritativeSourceHistory(result.state, request.runContext);
+  qualifyHouseholdMedicareRunScope(request.runContext, [], request.compiled.cashFlowInput?.householdId).verify();
   return result;
 };

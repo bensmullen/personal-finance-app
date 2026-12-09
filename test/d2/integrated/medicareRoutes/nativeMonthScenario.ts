@@ -15,7 +15,9 @@ import * as expensePort from "../../../../src/simulation/d2/integration/househol
 import { irmaaPinKey, medicareBankIrmaaExpenseDigest, medicareBankNonIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher,
   registerMedicareBankNonIrmaaExpensePublisher, type MedicareBankIrmaaExpenseOriginal, type MedicareBankNonIrmaaExpenseOriginal,
   type MedicareBankPremiumFacts } from "../../../../src/simulation/d2/integration/medicareBank/originalSources.js";
-import type { MedicareRouteNativeMonthInput, MedicareRouteOriginalDocument } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
+import { medicareRouteRunScopeVersion, type MedicareRouteNativeMonthInput, type MedicareRouteOriginalDocument,
+  type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeOriginal,
+  type MedicareRouteRunScopeQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { registerNativeSsaMedicareOriginalProviders, type MedicareInstallmentOriginal,
   type SsaInstallmentOriginal } from "../../../../src/simulation/d2/integration/ssaMedicare/nativeHouseholdOriginalBridge/index.js";
 import { registerSsaMedicareOriginalSources } from "../../../../src/simulation/d2/integration/ssaMedicare/originalSources.js";
@@ -93,8 +95,23 @@ function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdEx
     ]) };
 }
 
-export function nativeMonthBook() {
+export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean } = {}) {
   const routePublishers: FixturePublishers[] = [];
+  const scopes = new Map<string, readonly MedicareRouteRunScopeOriginal[]>();
+  const scopeMeter = { reads: 0, bytes: 0 };
+  const readRunScope = (query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeInventory | undefined => {
+    const count = ++scopeMeter.reads;
+    const history = scopes.get(query.runId);
+    const originals = (history ?? []).filter(record => record.knownAt <= query.dataCutoff);
+    if (history?.length && !originals.length) return undefined;
+    const last = originals.at(-1);
+    const inventory: MedicareRouteRunScopeInventory = { version: medicareRouteRunScopeVersion,
+      publisherId: routePublishers[0]!.route.publisherId, query, completeness: "complete", checkedAt: query.asOf,
+      completeThrough: query.dataCutoff, activeRevisionId: last?.status === "active" ? last.revisionId : null, originals };
+    const result = controls.runScope ? controls.runScope(inventory, count) : inventory;
+    if (result) scopeMeter.bytes += bytes(result);
+    return result;
+  };
   const legalBook = new Map<string, IrmaaOriginals>();
   const monthForEvent = new Map<string, { count: (key: MeterKey, response: unknown) => number }>();
   const nativeSsa = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"ssa">["originals"] }>();
@@ -102,6 +119,7 @@ export function nativeMonthBook() {
   const expectedExpenses = new Map<string, Expense>();
   const bankEvents = new Map<string, { context: HouseholdBankEventContext; originals: BankInventory["originals"] }>();
   const controls: {
+    runScope?: (inventory: MedicareRouteRunScopeInventory, count: number) => MedicareRouteRunScopeInventory | undefined;
     ssa?: (inv: Inventory<"ssa">, count: number) => Inventory<"ssa"> | undefined;
     medicare?: (inv: Inventory<"medicare">, count: number) => Inventory<"medicare"> | undefined;
     expense?: (doc: Expense, count: number) => Expense | undefined;
@@ -194,15 +212,17 @@ export function nativeMonthBook() {
   }
 
   function author(month = "2026-06", settings?: Options, modify?: (request: MedicareCoordinationRequest) => MedicareCoordinationRequest,
-    creditAccount = (n: number) => bank(n + 4), personOwnedCredits: readonly number[] = []) {
-    const p = publishers({ namespaceCoverages: true });
+    creditAccount = (n: number) => bank(n + 4), personOwnedCredits: readonly number[] = [],
+    commonRunId = options.commonRunId) {
+    const p = publishers({ namespaceCoverages: true,
+      ...(options.publishRunScopes && routePublishers.length === 0 ? { readRunScope } : {}) });
     routePublishers.push(p);
     const f = p.author(month, settings);
     let document: MedicareRouteOriginalDocument = f.doc.document;
     if (modify) document = { ...document, request: modify(document.request) };
     const reference = modify ? f.republish(document) : f.ref;
     for (const pin of document.irmaaPins) legalBook.set(pin.query.coverageId, p.legal);
-    const r = runId(uuid(700 + routePublishers.length));
+    const r = commonRunId ?? runId(uuid(700 + routePublishers.length));
     const meter = Object.fromEntries((["ssa", "medicare", "expense", "bank"] as const)
       .map(k => [k, { reads: 0, bytes: 0 }])) as Record<MeterKey, { reads: number; bytes: number }>;
     const eventReads = new Map<string, Record<MeterKey, number>>();
@@ -311,7 +331,7 @@ export function nativeMonthBook() {
       for (const reads of eventReads.values()) Object.assign(reads, { ssa: 0, medicare: 0, expense: 0, bank: 0 });
     } };
   }
-  return { author, install, controls, expectedExpenses, genericPublisher };
+  return { author, install, controls, expectedExpenses, genericPublisher, scopes, scopeMeter };
 }
 
 // Positive non-B/D expenses can share an instant with an SSA installment only

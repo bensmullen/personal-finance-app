@@ -6,7 +6,7 @@ import {
   medicareRouteDueCommitmentKey, medicareRouteInventoryKey, medicareRouteMonthCommitmentKey,
   stageMixedMedicareNonmonetaryDue,
 } from "../../../../src/state/index.js";
-import { createMixedMedicareRouteParticipant, prepareMedicareRouteMonthDescriptor,
+import { createMixedMedicareRouteParticipant, medicareRouteRunScopeVersion, prepareMedicareRouteMonthDescriptor,
   qualifyMedicareRouteMonthDescriptor } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { canonicalSerialize, runId, scenarioId } from "../../../../src/simulation/run.js";
@@ -104,11 +104,13 @@ describe("mixed Medicare nonmonetary staging", () => {
 });
 
 describe("mixed Medicare portable configuration boundary", () => {
-  it("owns the immutable participant and refuses an omission within the declared scope", () => {
+  it("owns the immutable portable shape and leaves scope admission to the independent reader", () => {
     const june = prepareMedicareRouteMonthDescriptor(input).descriptor;
     const july = prepareMedicareRouteMonthDescriptor({ ...noElectionMonth.input,
       runId: input.runId, scenarioId: input.scenarioId }).descriptor;
-    const scope = { householdId: household, months: [period.start, july.reference.query.period.start] };
+    const scope = { version: medicareRouteRunScopeVersion, publisherId: june.reference.publisherId,
+      sourceId: "unpublished-scope", revisionId: "v1", selectedDigest: june.digest,
+      historyDigest: june.reference.historyDigest, query: { runId: input.runId, asOf, dataCutoff } } as const;
     const descriptors = [july, june];
     const participant = createMixedMedicareRouteParticipant({ scope, descriptors });
     const encoded = portableHouseholdParticipant(participant);
@@ -119,7 +121,7 @@ describe("mixed Medicare portable configuration boundary", () => {
     expect(() => portableHouseholdParticipant({ ...restored })).toThrow(/unowned participant/);
     expect(encoded.economicInputs).toStrictEqual({ scope, descriptors: [june, july] });
     expect(Object.isFrozen(encoded.economicInputs)).toBe(true);
-    expect(() => createMixedMedicareRouteParticipant({ scope, descriptors: [june] })).toThrow(/exactly one descriptor/);
+    expect(() => createMixedMedicareRouteParticipant({ scope, descriptors: [june, june] })).toThrow(/one descriptor/);
   });
 
   it("requalifies a no-election month at either proposed run identity with the same original", () => {

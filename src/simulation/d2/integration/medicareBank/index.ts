@@ -101,8 +101,8 @@ const openingPremiumMonths = (state: AuthoritativeState): ReadonlySet<string> =>
 };
 const ownedParticipants = new WeakSet<object>();
 registerHouseholdCallbackOwner("medicare_bank", participant => ownedParticipants.has(participant));
-const v2Inventories = new WeakMap<HouseholdKernelParticipant, readonly string[]>();
-registerMedicareBankInventoryReader(participant => v2Inventories.get(participant));
+const memberMonthInventories = new WeakMap<HouseholdKernelParticipant, readonly string[]>();
+registerMedicareBankInventoryReader(participant => memberMonthInventories.get(participant));
 const exact = (m: Money) => m instanceof Money && m.currency.equals(USD) && m.amount.fitsScale(2) && !m.isNegative();
 function fail(code: string, message: string): never {
   throw new ValidationError({ severity: "error", code, message, entityType: "medicare_bank" });
@@ -501,7 +501,7 @@ function sourceGuard(configuration: SourceBinding): HouseholdKernelParticipant {
     },
   } satisfies HouseholdKernelParticipant);
   ownedParticipants.add(participant);
-  if (v2) v2Inventories.set(participant, Object.freeze([...calendarMonths]));
+  memberMonthInventories.set(participant, Object.freeze([...calendarMonths]));
   return participant;
 }
 registerHouseholdParticipantCodec({ codec: "d2-medicare-bank/v1", restore: value => {

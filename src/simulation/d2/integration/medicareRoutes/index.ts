@@ -17,6 +17,8 @@ import { bindMedicareRouteEvents, medicareRouteObligationEvidenceDigest,
   type MedicareRouteEventPlanInput, type QualifiedMedicareRouteEventPlan } from "./eventBinding.js";
 import { nativeMonthInput, observeNativeMonth, type MedicareRouteMonthDescriptor, type MedicareRouteNativeMonthInput,
   type QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
+import { readMedicareRouteRunScope as readRunScope, observeInheritedMedicareRouteScope, qualifyMedicareRouteRunScope,
+  type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeQuery } from "./runScope.js";
 
 export { medicareRouteObligationEvidenceDigest } from "./eventBinding.js";
 export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEventPlanInput,
@@ -24,6 +26,9 @@ export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEven
 export type { MedicareRouteMonthDescriptor, MedicareRouteNativeMonthInput, NativeMixedBankEventAddress,
   NativeMixedSsaEventAddress, QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
 export { createMixedMedicareRouteParticipant, type MixedMedicareRouteConfiguration } from "./execution.js";
+export { medicareRouteRunScopeVersion } from "./runScope.js";
+export type { MedicareRouteRunScopeInventory, MedicareRouteRunScopeOriginal, MedicareRouteRunScopeQuery,
+  MedicareRouteRunScopeReference, MedicareRouteRunSelection } from "./runScope.js";
 
 export const medicareRouteOriginalVersion = "medicare-route-original/v1";
 type Version = typeof medicareRouteOriginalVersion;
@@ -61,6 +66,7 @@ export interface MedicareRouteOriginalInventory {
 export interface MedicareRouteOriginalProvider {
   readonly publisherId: string;
   readOriginals(query: MedicareRouteQuery): MedicareRouteOriginalInventory | undefined;
+  readRunScope?(query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeInventory | undefined;
 }
 export interface MedicareRouteOriginalReference {
   readonly version: Version;
@@ -118,6 +124,8 @@ export interface QualifiedMedicareRouteOriginal {
 
 const publishers = new Map<string, { readonly route: MedicareRouteOriginalProvider;
   readonly ssa: readonly SsaOriginalProvider[] }>();
+let scopePublisher: { readonly publisherId: string; readonly read: NonNullable<MedicareRouteOriginalProvider["readRunScope"]> } | undefined;
+const getScopePublisher = () => scopePublisher;
 const identity = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
 const unique = (values: readonly string[]) => new Set(values).size === values.length;
@@ -141,12 +149,27 @@ export function registerMedicareRouteOriginalProvider(provider: MedicareRouteOri
     unique(ssaProviders.map(p => p.publisherId)) &&
     ssaProviders.every(p => identity(p.publisherId) && typeof p.readOriginals === "function"),
   "Invalid or duplicate original publisher registration");
+  const scope = Object.getOwnPropertyDescriptor(provider, "readRunScope");
+  need(scope === undefined ? !("readRunScope" in provider) :
+    scopePublisher === undefined && scope.enumerable === true && typeof scope.value === "function" &&
+    Reflect.ownKeys(provider).length === 3 && ["publisherId", "readOriginals"].every(key => {
+      const field = Object.getOwnPropertyDescriptor(provider, key);
+      return field?.enumerable === true && Object.hasOwn(field, "value");
+    }),
+  "Invalid or duplicate designated Medicare run scope reader");
+  const designated = scope === undefined ? undefined : Object.freeze({ publisherId, read: scope.value.bind(provider) });
   publishers.set(publisherId, Object.freeze({
     route: Object.freeze({ publisherId, readOriginals: provider.readOriginals.bind(provider) }),
     ssa: Object.freeze(ssaProviders.map(p => Object.freeze({
       publisherId: p.publisherId, readOriginals: p.readOriginals.bind(p),
     }))),
   }));
+  if (designated !== undefined) scopePublisher = designated;
+}
+
+/** Addresses come from the designated provider's inventory for the actual run. */
+export function readMedicareRouteRunScope(context: RunContext, observation?: Observation) {
+  return readRunScope(getScopePublisher, context, observation);
 }
 
 /** A change commitment over the complete publication, independent of set enumeration. */
@@ -686,6 +709,9 @@ function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: 
 }
 
 registerMedicareRouteHistoryAuthority({
+  qualifyRunScope: (context, configuration, householdId) =>
+    qualifyMedicareRouteRunScope(getScopePublisher, context, configuration, householdId),
+  observeInheritedScope: (descriptor, observation) => observeInheritedMedicareRouteScope(getScopePublisher, descriptor, observation),
   qualify(descriptor, observation) {
     const { expected, verify } = qualifyNativeMonth(descriptor, observation, descriptor);
     return Object.freeze({ expected, verify });
