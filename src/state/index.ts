@@ -4629,12 +4629,53 @@ interface MixedBankStage {
   readonly expected: ExpectedMedicareBank;
 }
 
+interface MixedMedicareDueEvent extends D2SettlementSourceContext {
+  readonly runId: string;
+  readonly scenarioId: string;
+  readonly eventAt: Instant;
+}
+
+/** Append an independently selected inventory or zero row without posting economics. */
+export function stageMixedMedicareNonmonetaryDue(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  event: MixedMedicareDueEvent & { readonly key: string }): AuthoritativeState {
+  validateRawMedicareValue(event);
+  validateMedicareFields(event, "runId scenarioId asOf dataCutoff eventAt key");
+  validateRawMedicareValue(descriptor);
+  validateMedicareMonthEnvelope(descriptor);
+  descriptor = freezePayment(descriptor);
+  const { asOf, dataCutoff } = descriptor.reference.query;
+  requireMedicareHistory(event.runId === descriptor.runId && event.scenarioId === descriptor.scenarioId &&
+    event.asOf === asOf && event.dataCutoff === dataCutoff, "Mixed Medicare coverage requires the exact run, scenario and observation");
+  const source = medicareMonthObservation({ asOf, dataCutoff });
+  const expectedByKey = source.qualify(descriptor);
+  const expected = expectedByKey.get(event.key);
+  requireMedicareHistory(expected && "record" in expected && expected.record.eventAt === event.eventAt,
+    "Mixed Medicare coverage requires the exact independently selected inventory or zero event");
+
+  const before = snapshotAuthoritativeCheckpoint(opening);
+  const history = medicareStructures.get(before);
+  const priorDescriptor = history?.months.get(descriptor.monthKey);
+  requireMedicareHistory(priorDescriptor === undefined || samePaymentValue(priorDescriptor, descriptor),
+    "Mixed Medicare coverage conflicts with a retained month");
+  requireMedicareHistory(!history?.rows.has(expected.key), "Mixed Medicare event already has due coverage");
+  checkMedicareMonthActuals(before, descriptor, history?.bankPartClaims ?? medicareBankParts(before),
+    history?.byMonth.get(descriptor.monthKey), expectedByKey);
+
+  const candidate = forkIndexedExecutionState(before);
+  appendMixedMedicareCoverage(candidate, descriptor, expected.key, expected.record);
+  validateAuthoritativeState(candidate);
+  return finishMixedMedicareStage(before, candidate, descriptor, source);
+}
+
 /** Execute one positive BANK Part and return an immutable archive checkpoint. */
 export function stageMixedBankMedicarePayment(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
-  event: D2SettlementSourceContext & {
-    readonly runId: string; readonly scenarioId: string; readonly eventId: string;
-    readonly eventAt: Instant; readonly claimId: string;
-  }): AuthoritativeState {
+  event: MixedMedicareDueEvent & { readonly eventId: string; readonly claimId: string }): AuthoritativeState {
+  return executeMixedBankMedicarePayment(opening, descriptor, event).state;
+}
+
+/** Run the same BANK writer and retain its actual result for the household scheduler. */
+export function executeMixedBankMedicarePayment(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  event: MixedMedicareDueEvent & { readonly eventId: string; readonly claimId: string }) {
   validateRawMedicareValue(event);
   validateMedicareFields(event, "runId scenarioId asOf dataCutoff eventId eventAt claimId");
   validateRawMedicareValue(descriptor);
@@ -4700,17 +4741,24 @@ export function stageMixedBankMedicarePayment(opening: AuthoritativeState, descr
       settlementTransactionId: staged.settlementTransaction.id };
   appendMixedMedicareCoverage(candidate, descriptor, expected.key, row);
   validateAuthoritativeState(candidate);
-  return finishMixedMedicareStage(before, candidate, descriptor, source, () => {
+  const state = finishMixedMedicareStage(before, candidate, descriptor, source, () => {
     qualifyHouseholdPosting(expense.settlement, evidence);
   });
+  const { state: _candidate, ...posted } = staged;
+  return Object.freeze({ ...posted, state });
 }
 
 /** Post one independently selected SSA event, returning only an immutable archive checkpoint. */
 export function stageMixedSsaMedicarePayment(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
-  event: D2SettlementSourceContext & {
-    readonly runId: string; readonly scenarioId: string; readonly eventId: string;
-    readonly eventAt: Instant; readonly paymentClaimId: string;
-  }): AuthoritativeState {
+  event: MixedMedicareDueEvent & { readonly eventId: string; readonly paymentClaimId: string }): AuthoritativeState {
+  return executeMixedSsaMedicarePayment(opening, descriptor, event).state;
+}
+
+/** Run the same SSA writer and retain its actual payment receipt. */
+export function executeMixedSsaMedicarePayment(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
+  event: MixedMedicareDueEvent & { readonly eventId: string; readonly paymentClaimId: string }) {
+  validateRawMedicareValue(event);
+  validateMedicareFields(event, "runId scenarioId asOf dataCutoff eventId eventAt paymentClaimId");
   validateRawMedicareValue(descriptor);
   validateMedicareMonthEnvelope(descriptor);
   descriptor = freezePayment(descriptor);
@@ -4739,8 +4787,8 @@ export function stageMixedSsaMedicarePayment(opening: AuthoritativeState, descri
     bank.ownerId === (route.personOwnerId ?? context.householdId), "Mixed SSA requires the independently qualified owned BANK");
   validateRawMedicareValue(bank.cash);
   const input = freezePayment({ ...expected.payment, bankCashBefore: bank.cash, sourceInputs: mixedSsaSourceRef(descriptor, expected) });
-  const { candidate } = stageSsaMedicarePayment(before, input, ssaMedicarePaymentJournal(input), { descriptor, expected, input });
-  return finishMixedMedicareStage(before, candidate, descriptor, source);
+  const { candidate, record } = stageSsaMedicarePayment(before, input, ssaMedicarePaymentJournal(input), { descriptor, expected, input });
+  return Object.freeze({ state: finishMixedMedicareStage(before, candidate, descriptor, source), record });
 }
 
 function finishMixedMedicareStage(before: AuthoritativeState, candidate: AuthoritativeState,
