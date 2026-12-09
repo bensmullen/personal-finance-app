@@ -3,6 +3,7 @@
 
 import argparse
 import ast
+import errno
 import fcntl
 import fnmatch
 import hashlib
@@ -29,8 +30,10 @@ BOOTSTRAP = 'tools/codex/bootstrap-pr.sh'
 CONFIG = '.codex/config.toml'
 KICKOFF = 'tools/codex/goal-framework/manual-kickoff.py'
 CONTROL_FILES = (POLICY, BOOTSTRAP, CONFIG, KICKOFF)
-PROFILE = ('--no-daemon', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="medium"',
-           '-c', 'approvals_reviewer="auto_review"', '--sandbox', 'workspace-write',
+MODEL = 'gpt-6.2-sol'
+EFFORTS = ('low', 'medium', 'high')
+TRANSPORTS = ('pointer', 'inline')
+PROFILE = ('-c', 'approvals_reviewer="auto_review"', '--sandbox', 'workspace-write',
            '--ask-for-approval', 'on-request')
 HASH = r'[a-f0-9]{64}'
 SHA = r'[a-f0-9]{40}'
@@ -124,8 +127,28 @@ def run_bounded(argv, cwd, env, reason, *, data=None, limit=128 * 1024, seconds=
                 raise
 
 
-def launch_arguments(cli, issue):
-    return [str(cli), *PROFILE, f'PFM_TASK_ISSUE: {issue}']
+def launch_arguments(request, body=None):
+    require(request.reasoning in EFFORTS and request.transport in TRANSPORTS, 'REQUEST_PROFILE')
+    prompt = f'PFM_TASK_ISSUE: {request.issue}' if request.transport == 'pointer' else body
+    require(isinstance(prompt, str), 'INLINE_BODY_REQUIRED')
+    return [str(request.cli), '--no-daemon', '--model', MODEL, '-c',
+            f'model_reasoning_effort="{request.reasoning}"', *PROFILE, prompt]
+
+
+def launch_environment():
+    return {key: value for key, value in os.environ.items() if not key.startswith(('PFM_', 'GIT_'))}
+
+
+def check_argument_bound(args):
+    env = launch_environment()
+    argv = [os.fsencode(arg) for arg in args]
+    maximum = os.sysconf('SC_ARG_MAX')
+    # Linux also caps each individual argument at 32 pages. Reserve room for
+    # platform overhead and use the exact environment passed to the CLI.
+    per_argument = 32 * os.sysconf('SC_PAGESIZE') if sys.platform.startswith('linux') else maximum
+    total = sum(len(arg) + 1 for arg in argv) + sum(len(os.fsencode(k)) + len(os.fsencode(v)) + 2 for k, v in env.items())
+    require(argv[-1] == args[-1].encode('utf-8') and all(len(arg) + 1 <= per_argument for arg in argv) and
+            total + 16 * (len(argv) + len(env) + 2) + 8192 <= maximum, 'ARGV_BOUND')
 
 
 class Local:
@@ -168,7 +191,7 @@ class Local:
         # Inherit the actual foreground descriptors and normal interactive CLI
         # configuration. Do not pass fixture or supervisor transport overrides.
         require(self.can_launch(), 'FOREGROUND_REQUIRED')
-        env = {key: value for key, value in os.environ.items() if not key.startswith(('PFM_', 'GIT_'))}
+        env = launch_environment()
         os.chdir(target)
         os.execve(args[0], args, env)
 
@@ -202,16 +225,16 @@ def issue_body(request, host):
     return body
 
 
-def hook_paths(source, body, branch):
+def hook_contract(source, body, branch):
     # Same isolated parser selection as verify-goal-framework-plan.py. Never
     # run the hook dispatcher, import a worktree module or mint a receipt.
     constants = {'APPROVED_BRANCH_PREFIXES', 'CONTROL_PATHS', 'REQUIRED_SCALARS', 'REQUIRED_SECTIONS'}
-    functions = {'scalar', 'section', 'list_section', 'normalize', 'is_control_path', 'validate_task'}
+    functions = {'scalar', 'section', 'list_section', 'normalize', 'is_control_path', 'validate_task', 'task_identity'}
     nodes = [node for node in ast.parse(source).body if
              (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in constants
                                                    for target in node.targets)) or
              (isinstance(node, ast.FunctionDef) and node.name in functions)]
-    namespace = {'re': re, 'fnmatch': fnmatch}
+    namespace = {'re': re, 'fnmatch': fnmatch, 'hashlib': hashlib}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), '<merged-pfm-parser>', 'exec'), namespace)
     require(all(name in namespace for name in constants | functions), 'HOOK_PARSER_INTERFACE')
     require(body.splitlines()[0] == 'PFM_TASK_V3', 'ISSUE_CONTRACT_FORMAT')
@@ -228,10 +251,12 @@ def hook_paths(source, body, branch):
                 (len(parts) >= 3 if subtree else '.' in parts[-1][1:]) and
                 not any(folded == blocked or folded.startswith(blocked + '/') or blocked.startswith(folded + '/')
                         for blocked in ('.codex/runtime', '.codex/logs', '.pfm-preflight')), 'ISSUE_SCOPE_REFUSED')
-    return paths
+    identity = namespace['task_identity'](body, None)
+    require(re.fullmatch('contract:' + HASH, identity), 'HOOK_INLINE_IDENTITY')
+    return paths, identity
 
 
-def pin_receipt(target, branch, issue, requested):
+def pin_receipt(target, branch, identity, requested):
     runtime = target / '.codex/runtime'
     check_path(runtime, present=False)
     if not exists(runtime):
@@ -271,7 +296,7 @@ def pin_receipt(target, branch, issue, requested):
             state = read_json(data)
             require(isinstance(state, dict) and state.get('WORKTREE') == str(target) and state.get('TARGET_BRANCH') == branch and
                     state.get('ACTIVE') is False and state.get('PREPARED', False) is False and
-                    state.get('TASK_IDENTITY') == f'issue:{REPOSITORY}#{issue}' and re.fullmatch(SHA, state.get('BASE_HEAD', '')),
+                    state.get('TASK_IDENTITY') == identity and re.fullmatch(SHA, state.get('BASE_HEAD', '')),
                     'RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS')
             if item.name == entry['path']:
                 require(sha256(data) == requested, 'RECEIPT_PIN_MISMATCH')
@@ -286,7 +311,7 @@ def verify_controls(host, root, revision, controls):
                 file_bytes(root / path, 512 * 1024) == expected, 'CONTROL_VERSION_MISMATCH')
 
 
-def verify_target(request, host, controls, paths, expected):
+def verify_target(request, host, controls, paths, expected, identity):
     root = request.target
     check_path(root)
     verify_config(host, root)
@@ -312,7 +337,7 @@ def verify_target(request, host, controls, paths, expected):
     for pattern in paths:
         path = root / pattern.removesuffix('/**')
         require(path.resolve() == path, 'SCOPE_PATH_ALIAS')
-    prior_base = pin_receipt(root, request.branch, request.issue, request.receipt)
+    prior_base = pin_receipt(root, request.branch, identity, request.receipt)
     if prior_base:
         git_read(host, root, 'merge-base', '--is-ancestor', prior_base, expected)
 
@@ -339,7 +364,7 @@ def verify_source(request, host):
             git_text(host, source, 'rev-parse', '--absolute-git-dir') == str(source / '.git') and
             git_text(host, source, 'rev-parse', 'HEAD') == request.main and
             not git_read(host, source, 'status', '--porcelain=v1', '--untracked-files=all'), 'MERGED_SOURCE_REQUIRED')
-    pin_receipt(source, request.branch, request.issue, 'absent')
+    pin_receipt(source, request.branch, None, 'absent')
     check_path(source / '.git')
     require(not exists(source / '.git/objects/info/alternates'), 'SOURCE_OBJECT_ALIAS')
 
@@ -374,7 +399,7 @@ def verify_owner(request, ref, check_refs, owners):
             'WORKTREE_OWNER_REFUSED')
 
 
-def verify_launch_state(request, host, controls, paths):
+def verify_launch_state(request, host, controls, paths, identity):
     ref = f'refs/heads/{request.branch}'
     verify_source(request, host)
     verify_origin(request, host)
@@ -387,7 +412,7 @@ def verify_launch_state(request, host, controls, paths):
     require(git_text(host, request.source, 'rev-parse', '--verify', tracking_main) == request.main and
             git_text(host, request.source, 'for-each-ref', '--format=%(objectname)', tracking_feature) == (request.head or ''),
             'TRACKING_REF_CHANGED')
-    verify_target(request, host, controls, paths, request.head or request.main)
+    verify_target(request, host, controls, paths, request.head or request.main, identity)
 
 
 def prepare(request, host):
@@ -412,7 +437,8 @@ def prepare(request, host):
     controls = {path: file_bytes(request.source / path, 512 * 1024) for path in CONTROL_FILES}
     verify_controls(host, request.source, request.main, controls)
     require(file_bytes(Path(__file__).resolve(), 512 * 1024) == controls[KICKOFF], 'KICKOFF_VERSION_MISMATCH')
-    paths = hook_paths(controls[POLICY], issue_body(request, host), request.branch)
+    paths, inline_identity = hook_contract(controls[POLICY], issue_body(request, host), request.branch)
+    identity = f'issue:{REPOSITORY}#{request.issue}' if request.transport == 'pointer' else inline_identity
     verify_remote(request, host, ref)
     check_refs, worktrees, owners = worktree_inventory(request, host, ref)
     local = 'absent'
@@ -420,24 +446,29 @@ def prepare(request, host):
         require(request.mode == 'resume', 'WORKTREE_OWNER_REFUSED')
         verify_owner(request, ref, check_refs, owners)
         local = request.head
-        verify_target(request, host, controls, paths, local)
+        verify_target(request, host, controls, paths, local, identity)
     else:
         require(not exists(request.target) and not check_refs and request.receipt == 'absent', 'TARGET_OR_BRANCH_EXISTS')
         require(request.mode == 'resume' or len(worktrees) == 1, 'ISOLATED_SOURCE_REQUIRED')
     bootstrap = evidence(host.helper(request, controls[BOOTSTRAP], local, request.receipt, False), request, False)
     expected = request.head or request.main
-    verify_target(request, host, controls, paths, expected)
+    verify_target(request, host, controls, paths, expected, identity)
     preflight = evidence(host.helper(request, controls[BOOTSTRAP], expected, request.receipt, True), request, True)
     report = {'status': 'PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED', 'issue': request.issue,
             'body_sha256': request.body_sha256, 'branch': request.branch, 'head': expected, 'main': request.main,
             'worktree': str(request.target), 'receipt': 'absent' if request.receipt == 'absent' else 'closed',
-            'bootstrap_sha256': bootstrap, 'preflight_sha256': preflight,
-            'manual_command': f'cd -- {shlex.quote(str(request.target))} && {shlex.join(launch_arguments(request.cli, request.issue))}'}
-    return report, controls, paths
+            'bootstrap_sha256': bootstrap, 'preflight_sha256': preflight, 'model': MODEL, 'reasoning': request.reasoning,
+            'transport': request.transport, 'task_identity': identity, 'cli_sha256': request.cli_sha256}
+    if request.transport == 'pointer':
+        report['manual_command'] = f'cd -- {shlex.quote(str(request.target))} && {shlex.join(launch_arguments(request))}'
+    else:
+        report['manual_next'] = 'Open the reported worktree in Codex and submit only the exact saved issue body matching body_sha256.'
+    return report, controls, paths, identity
 
 
 def verify_cli(request):
     path = request.cli
+    check_path(path)
     before = path.lstat()
     require(stat.S_ISREG(before.st_mode) and not (before.st_mode & 0o022) and before.st_nlink == 1 and
             before.st_uid in (0, os.getuid()) and 0 < before.st_size <= 512 * 1024 * 1024, 'CLI_IDENTITY')
@@ -472,18 +503,33 @@ def main(argv=None, host=None):
         parser.add_argument(f'--{name}', type=absolute_argument, required=True)
     parser.add_argument('--head')
     parser.add_argument('--receipt', default='absent')
+    parser.add_argument('--reasoning', choices=EFFORTS, default='medium')
+    parser.add_argument('--transport', choices=TRANSPORTS, default='pointer')
     for name in ('isolated-source', 'prior-writer-stopped', 'launch'):
         parser.add_argument(f'--{name}', action='store_true')
     request = parser.parse_args(argv)
     host = host or Local()
     try:
-        report, controls, paths = prepare(request, host)
+        report, controls, paths, identity = prepare(request, host)
         if request.launch and host.can_launch():
-            issue_body(request, host)
+            body = issue_body(request, host)
+            final_paths, inline_identity = hook_contract(controls[POLICY], body, request.branch)
+            require(final_paths == paths and (request.transport == 'pointer' or inline_identity == identity), 'FINAL_CONTRACT_CHANGED')
+            args = launch_arguments(request, body)
+            try:
+                check_argument_bound(args)
+            except Refused:
+                print(json.dumps(dict(report, launch='PREPARE_ONLY', reason='ARGV_BOUND')))
+                return 0
             verify_cli(request)
-            verify_launch_state(request, host, controls, paths)
+            verify_launch_state(request, host, controls, paths, identity)
             print(json.dumps(report), flush=True)
-            host.launch(request.target, launch_arguments(request.cli, request.issue))
+            try:
+                host.launch(request.target, args)
+            except OSError as error:
+                if error.errno != errno.E2BIG:
+                    raise
+                print('GF_KICKOFF_PREPARE_ONLY ARGV_BOUND. Follow the prepared worktree report.', file=sys.stderr)
         else:
             report['launch'] = 'MANUAL_COMMAND_REQUIRED' if request.launch else 'PREPARE_ONLY'
             print(json.dumps(report))

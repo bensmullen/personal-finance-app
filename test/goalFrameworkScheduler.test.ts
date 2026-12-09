@@ -7,7 +7,10 @@ const { observeCI, renderObservation } = await import(
 );
 const { schedule, reviewGates } = await import(new URL("../tools/codex/goal-framework/scheduler.mjs", import.meta.url).href);
 const { reconcile } = await import(new URL("../tools/codex/goal-framework/orchestrator.mjs", import.meta.url).href);
-const { digest } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
+const { digest, inspectV3Body } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
+const { buildSnapshot } = await import(new URL("../tools/codex/goal-framework/snapshot-builder.mjs", import.meta.url).href);
+const { mergedV3Parser, sha256 } = await import(new URL("../tools/codex/goal-framework/authorization.mjs", import.meta.url).href);
+const { decisionRecordId } = await import(new URL("../tools/codex/goal-framework/decision-routing.mjs", import.meta.url).href);
 
 const repository = "bensmullen/personal-finance-app";
 const repo = { id: 99, full_name: repository };
@@ -369,6 +372,15 @@ function snapshot(tasks: FixtureTask[]) {
     outcomes: [] as { issue: number; current: FixtureCurrent; status: string; evidence: FixtureRef }[] } };
 }
 
+it.each([65, 128, 129])("checks %d GF-01 write paths without widening logical resource limits", (count) => {
+  const item = task(6);
+  item.requiredPaths = item.scope.paths = Array.from({ length: count }, (_, index) => `src/model/owned${index}.ts`);
+  expect(schedule(snapshot([item])).next.action).toBe(count <= 128 ? "prepare" : "hold");
+  item.requiredPaths = item.scope.paths.slice(0, 1);
+  item.scope.resources = Array.from({ length: 65 }, (_, index) => `resource-${index}`);
+  expect(schedule(snapshot([item])).held).toEqual([{ issue: item.issue, reason: "V3_SCOPE_OR_OWNERSHIP_UNKNOWN" }]);
+});
+
 it("batches steps from one approved capability and ranks the required downstream chain", () => {
   const producer = task(1);
   producer.steps.push(pointer("criterion-cross-route"));
@@ -476,6 +488,141 @@ function disposition(input: ReturnType<typeof reconciliation>, attachment: Retur
   const { issue, pr, head, base, run, attempt } = input.current[0]!;
   return { issue, pr, head, base, run, attempt, observation: attachment.digest, status, gates: gateEvidence, evidence };
 }
+
+const snapshotPolicy = readFileSync(new URL("../.codex/hooks/pfm-policy.py", import.meta.url), "utf8");
+const rawBody = (item: FixtureTask) => `PFM_TASK_V3\nTASK_KIND: product\nTARGET_BRANCH: ${item.branch}\n` +
+  `DEPENDENCY_POLICY: locked\n\nALLOWED_PATHS:\n${item.scope.paths.map((path) => `- ${path}`).join("\n")}\n\n` +
+  "OBJECTIVE:\nTest current approval evidence.\n\nACCEPTANCE:\nPreserve exact-head positive and negative criteria.\n";
+
+function snapshotPorts(...denied: string[]) {
+  const verify = (boundary: string) => !denied.includes(boundary);
+  return { verify, parseSaved: mergedV3Parser({ source: snapshotPolicy, revision: base, python: "/usr/bin/python3" }) };
+}
+
+function snapshotSubject(item: FixtureTask, candidatePull = false) {
+  const body = rawBody(item);
+  return { issue: { repository, number: item.issue, kind: "issue", state: item.state, body, evidence: item.issueEvidence },
+    revision: item.current.revision, at: item.at, goal: item.goal, branchRef: { branch: item.branch, base: item.current.base,
+      candidate: item.current.candidate, evidence: pointer(`ref-${item.issue}`) },
+    pr: candidatePull ? { number: pr.number, state: "open", head: item.current.candidate, base: item.current.base,
+      branch: item.branch, run: run.id, attempt: 1, at: now, evidence: pointer("current-pull-attempt") } : null,
+    plan: { risk: item.risk, required: item.required, coherent: item.coherent, independent: item.independent, priority: item.priority,
+      queuedAt: item.queuedAt, approved: item.approved, steps: item.steps, gates: item.gates, scopeEvidence: item.scope.evidence,
+      resources: item.scope.resources, requiredPaths: item.requiredPaths, dependencies: item.dependencies.map(({ issue }) => issue),
+      acceptance: item.acceptance ? { status: item.acceptance.status, evidence: item.acceptance.evidence, gates: item.acceptance.gates } : null,
+      repair: null, evidence: pointer(`plan-${item.issue}`) }, routes: [], checkpoint: null };
+}
+
+function gathered(issues: unknown[], observations: ReturnType<typeof envelope>[] = [], reviews: unknown[] = []) {
+  return { now, main: { sha: base, evidence: pointer("main") }, issues, capacity: snapshot([]).capacity,
+    observations: observations.map(({ observation, evidence }) => ({ observation, evidence })), reviews,
+    retained: [], previous: null, usage: null };
+}
+
+function observedCheckpoint(item: ReturnType<typeof snapshotSubject>) {
+  const common = { repository, revision: 1, created_at: "2026-12-09T21:20:00Z",
+    producer: { actor: "qa", session: "review", role: "reviewer" }, references: [] };
+  const receipt = { ...common, schema: "WORKSPACE_RECEIPT_V1", id: "closed-workspace", task_issue: item.issue.number,
+    issue_body_digest: sha256(item.issue.body), directory: "/fixed/worktree", environment: "host", origin_repository: repository,
+    branch: item.branchRef.branch, head_sha: item.branchRef.candidate, upstream_head_sha: item.branchRef.candidate,
+    state: "ready", receipt_owner: "owner-1", writer_fence: 1, ready_proof: pointer("worktree-ready") };
+  const checkpoint = { ...common, schema: "CONTEXT_CHECKPOINT_V1", id: "checkpoint", lineage_id: "original-lineage",
+    task_issue: item.issue.number, task_revision: item.revision, goal_issue: item.goal.issue, goal_revision: item.goal.revision,
+    goal_control_digest: item.goal.control, branch: receipt.branch, head_sha: receipt.head_sha,
+    workspace_receipt_ref: { id: receipt.id, digest: digest(receipt) }, artifacts: [pointer("published-context")],
+    settled_decisions: [], unresolved_criteria: ["retained-criterion"], blockers: ["stopped"], stopped_writer_ack: pointer("stopped"), next_action: "review" };
+  return { context: { checkpoint, receipt, current: { ...checkpoint, issue_body_digest: receipt.issue_body_digest,
+    open_gates: item.plan.gates, required_artifacts: checkpoint.artifacts }, compaction: { kind: "deterministic" } },
+    receipt: { status: "closed", clean: true, stopped: true, owner: receipt.receipt_owner, head: receipt.head_sha, evidence: pointer("known-close") },
+    published: pointer("wip-head"), evidence: pointer("reviewed-checkpoint") };
+}
+
+it("builds and reconciles real CI evidence while preserving review priority, applicability and a quiet repeat", async () => {
+  const first = snapshotSubject(task(61, head), true);
+  const later = snapshotSubject(task(62));
+  const observation = envelope(await observeCI(manual, provider()));
+  const input = gathered([later, first], [observation]);
+  const ports = snapshotPorts();
+  const result = buildSnapshot(input, ports);
+  expect(result).toMatchObject({ status: "ADVISORY", action: "review", next: { pr: pr.number, issue: 61 },
+    reconciliation: { queue: [{ observation: { digest: observation.digest }, review: "NOT_REVIEWED", classification: "CI_REVIEW_CANDIDATE" }] } });
+  expect(result.snapshot.tasks[0].current.body).toBe(sha256(first.issue.body));
+  expect(JSON.stringify(result)).not.toContain("Preserve exact-head positive");
+  expect(buildSnapshot({ ...input, previous: result.summary, retained: result.reconciliation.retained }, ports)).toMatchObject({ action: "quiet" });
+  const reviewed = disposition(reconciliation(), observation, "ACCEPTED", { ...gates(), plan: {
+    status: "NOT_APPLICABLE", evidence: pointer("independent-applicability"), applicability: {
+      selected: false, independentlyRequired: false, selectionEvidence: pointer("selector-proof"),
+    },
+  } }, pointer("verified-review"));
+  expect(buildSnapshot({ ...input, reviews: [reviewed] }, ports)).toMatchObject({ action: "prepare", next: { issue: 62 },
+    reconciliation: { queue: [{ review: "ACCEPTED" }] } });
+  expect(buildSnapshot({ ...input, reviews: [reviewed] }, snapshotPorts("snapshot_ci_reviewer_disposition"))).toMatchObject({ action: "review" });
+  expect(buildSnapshot(input, snapshotPorts("snapshot_observer_artifact"))).toMatchObject({ reconciliation: { queue: [
+    { classification: "HELD", reason: "OBSERVATION_INVALID_OR_CONFLICTING" },
+  ] } });
+  const failure = await failedAttempt();
+  expect(buildSnapshot(gathered([first], [failure]), ports)).toMatchObject({ action: "review", reconciliation: { queue: [
+    { classification: "REVIEW_FAILURE" },
+  ] } });
+  expect(buildSnapshot(gathered([first], [observation, failure]), ports)).toMatchObject({ action: "hold", reconciliation: { queue: [
+    { classification: "HELD", reason: "OBSERVATION_AMBIGUOUS" },
+  ] } });
+});
+
+it("derives no-PR continuation only with a released closed checkpoint and accepted exact dependencies", () => {
+  const dependency = task(70, head);
+  dependency.state = "closed";
+  dependency.acceptance = { status: "ACCEPTED", current: dependency.current, gates: gates(), evidence: pointer("reviewed-close") };
+  const prior = snapshotSubject(dependency);
+  const work = task(71, changed);
+  work.dependencies.push({ issue: dependency.issue, current: dependency.current });
+  const current = snapshotSubject(work);
+  const subject = { ...current, checkpoint: observedCheckpoint(current) };
+  const ports = snapshotPorts();
+  const input = gathered([prior, subject]);
+  expect(buildSnapshot(input, ports)).toMatchObject({ action: "prepare", next: { issue: 71, receipt: "closed", actual_budget: null, telemetry: null },
+    reconciliation: { queue: [] }, usage: null });
+  expect(buildSnapshot(input, snapshotPorts("snapshot_dependency_acceptance"))).toMatchObject({ action: "hold", reconciliation: { held:
+    expect.arrayContaining([{ issue: 71, reason: "DEPENDENCY_NOT_ACCEPTED" }]) } });
+  expect(buildSnapshot(input, snapshotPorts("advisory_stopped_published_checkpoint"))).toMatchObject({ action: "hold" });
+  expect(buildSnapshot({ ...input, capacity: null }, ports)).toMatchObject({ action: "hold", snapshot: { capacity: null } });
+  const capacity = { ...input.capacity, writers: [{ issue: 99, branch: "codex/foreign", scope: work.scope }] };
+  expect(buildSnapshot({ ...input, capacity }, ports)).toMatchObject({ action: "hold", reconciliation: { held: [
+    { issue: 71, reason: "WRITER_CONFLICT" },
+  ] } });
+  const identity = { repository, issue: subject.issue.number, revision: subject.revision, body: sha256(subject.issue.body),
+    branch: subject.branchRef.branch, head: changed, goal: subject.goal };
+  const worker = { id: decisionRecordId(identity, "technical", "worker"), kind: "worker", root: "technical", current: identity,
+    evidence: pointer("worker"), detail: { summary: "Sibling needs independent review", claims: "technical", calls: [pointer("calls")],
+      alternatives: [pointer("sibling")], paths: subject.plan.requiredPaths, tests: [pointer("negative")], residual: null,
+      checkpoint: pointer("stopped") } };
+  const held = { ...subject, routes: [{ root: "technical", records: [worker] }] };
+  expect(buildSnapshot(gathered([prior, held]), ports)).toMatchObject({ action: "hold", advisories: [{ status: "HELD" }],
+    reconciliation: { queue: [], held: [{ issue: 71, reason: "ADVISORY_EVIDENCE_HELD" }] } });
+});
+
+it("keeps 1, 10 and 100 task records reference-sized with a single reviewed graph identity", () => {
+  const scopeEvidence = pointer("tree-index-and-reviewed-scope");
+  const ports = snapshotPorts();
+  // Reuse actual parser results by exact body for this bounded size witness.
+  const parsed = ports.parseSaved({ body: rawBody(task(61)) });
+  const parseSaved = ({ body }: { body: string }) => ({ ...parsed, ...inspectV3Body(body) });
+  const bytes = [1, 10, 100].map((count) => {
+    const subjects = Array.from({ length: count }, (_, offset) => {
+      const item = task(1000 + offset);
+      item.scope.evidence = scopeEvidence;
+      item.scope.paths = item.requiredPaths = task(61).requiredPaths;
+      return snapshotSubject(item);
+    });
+    const result = buildSnapshot(gathered(subjects), { ...ports, parseSaved });
+    expect(result.snapshot.tasks).toHaveLength(count);
+    expect(result.snapshot.tasks.every((entry: FixtureTask) => entry.scope.evidence.digest === scopeEvidence.digest)).toBe(true);
+    expect(result.advisories).toEqual([]);
+    return Buffer.byteLength(JSON.stringify(result));
+  });
+  expect(bytes[2]).toBeLessThan(bytes[1]! * 11);
+  expect(bytes[2]).toBeLessThan(bytes[0]! * 100);
+});
 
 it("reconciles the real observer shape with independent exact-head evidence and a stable no-change summary", async () => {
   const event = await observeCI(manual, provider({ jobs: [...ordinaryJobs, job(39, "e2e (shard 4/4)", "skipped")] }));
