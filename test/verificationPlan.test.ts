@@ -192,22 +192,34 @@ describe("selective verification and main deployment", () => {
     changed.specifications[1]!.version = "2.0";
     expect(planForManifestChange(roadmapManifest, changed).e2e).toBe(true);
   });
-  it("runs four independent Playwright CI shards and preserves aggregate gating", () => {
-    expect(workflow).toContain("shard: [1, 2, 3, 4]");
-    expect(workflow).toContain("npm run codex:e2e -- --balanced-shard=${{ matrix.shard }}/4");
-    expect(workflow).toContain("npm run codex:test -- --balanced-shard=${{ matrix.shard }}/3");
-    expect(workflow).toContain("shard: [1, 2, 3]");
+  it("runs six unit and eight Playwright shards and preserves aggregate gating", async () => {
+    const { shardCounts } = await import(new URL("../tools/ci/test-shard-config.mjs", import.meta.url).href);
+    expect(shardCounts).toEqual({ unit: 6, e2e: 8 });
     expect(workflow).not.toContain(' --shard=');
     expect(workflow).toContain('Require exact-head successful receipts from every selected child');
     expect(workflow).toContain('--verify-shards "$GITHUB_SHA" "$UNIT_ENABLED" "$E2E_ENABLED"');
-    for (const job of ['unit', 'e2e']) {
+    for (const [job, runner, count] of [['unit', 'test', 6], ['e2e', 'e2e', 8]] as const) {
       const section = workflow.split(`\n  ${job}:\n`)[1]!.split(/\n  \w+:\n/u)[0]!;
+      const shard = '${{ matrix.shard }}/' + count;
+      expect(section).toContain('name: ' + job + ' (shard ' + shard + ')');
+      expect(section).toContain('npm run codex:' + runner + ' -- --balanced-shard=' + shard);
+      expect(section).toContain('shard: [' + Array.from({ length: count }, (_, index) => index + 1).join(', ') + ']');
       expect(section).toContain('fail-fast: false');
       expect(section).toContain('timeout-minutes: 20');
       expect(section).toContain('if: always()');
     }
     expect(workflow).toContain("name: e2e-diagnostics-${{ matrix.shard }}");
     expect(workflow).toContain("require_gate e2e");
+  });
+  it("uses only the pinned ordinary browser provisioning path", () => {
+    const section = workflow.split('\n  e2e:\n')[1]!.split('\n  test:\n')[0]!;
+    expect(section).toContain('mcr.microsoft.com/playwright:v1.63.0@sha256:eff16c30e6f3f4af0a03fa4b706120d5e9b0891c344a27d64559aff5900a4a27');
+    expect(section).toContain('--shm-size=1g');
+    expect(section).toContain('PLAYWRIGHT_BROWSERS_PATH: /ms-playwright');
+    expect(section).toContain('Verify pinned Chromium provisioning');
+    expect(section).toContain('npm ci --prefer-offline --no-audit --no-fund');
+    expect(section).not.toMatch(/--privileged|SYS_ADMIN|playwright install|\bapt(?:-get)? install/u);
+    expect(workflow).toContain('test-timing-proposal-');
   });
   it("keeps non-normative documentation-only PRs inexpensive", () => {
     const gates = planFor("docs/meeting-notes.md");

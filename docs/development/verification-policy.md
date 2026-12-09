@@ -131,11 +131,11 @@ runtime matrix. No change to a tax/model/financial specification is exempt.
 **Quiet runner failure truth:** Unit runs must fail if either Vitest's process exits nonzero or its JSON report reports failure. When those disagree, preserve the nonzero failure and emit the process exit code, signal, spawn error and human reporter output in CI artifacts. Never convert `0 failed tests` into a green status without confirming clean process exit.
 
 **Balanced complete inventories (#224):** selected unit/property tests run in
-three independent matrix jobs, retaining Vitest's threads pool and
+six independent matrix jobs, retaining Vitest's threads pool and
 `fileParallelism:false`. Each runner discovers the complete tracked Vitest file
 inventory at its checkout, then runs only its exact include list. Selected E2E
-runs in four independent jobs. Each discovers all ordinary Playwright cases via
-the pinned reporter API, preserving the config's manual UX-spec exclusion.
+runs in eight independent jobs. Each discovers all ordinary Playwright cases via
+the pinned reporter API with both manual profiles excluded.
 Playwright resolves the assigned `--test-list` again before browser startup;
 ordinary `--shard` must not be combined with these lists. Exact result identities
 must match the assignment after execution too. New and renamed tests always
@@ -151,23 +151,57 @@ split serial groups and empty selected shards. Per-runner assignment artifacts
 include the inventory, all lists, counts, estimates and immutable checkout SHA;
 the aggregate compares their full partitions to detect cross-runner drift.
 
-`tools/ci/test-duration-baseline.json` is a version-controlled, non-sensitive
-synthetic seed. Its initial 30s/file and 120s/case unknown costs and heavier
-Golden estimates are conservative scheduling estimates, **not measured
-performance claims**. Historical PR #207's unit job was 5m35s, E2E jobs 1/2
-3m18s/2m17s, with jobs 3/4 cancelled at 20m. These job times do not provide
-per-case measurements. A reviewer may explicitly update exact identities and
-positive millisecond costs using retained evidence; CI never commits timing
-data. Stale keys are ignored and unseen identities receive the unknown cost.
+`tools/ci/test-duration-baseline.json` starts with the expensive files and
+cases measured on Dec 9 main run 48235665178 at
+`ef607a8d8160a290e25297dca04607f53f1197fc`. Costs are observed seconds
+rounded up and stored in milliseconds. Five unit files use the larger
+observed value from D2 runs 47997968387 and 48231614642. The 3s unit fallback
+covers a 2.19s mean across the remaining rounded samples with overhead.
+The 8s browser fallback adds margin to the remaining 6.10s mean. These
+weights estimate placement, and job wall time also includes runner startup,
+dependency setup, discovery and reporting.
 
-Four-way inter-runner parallelism is retained, with **one Playwright worker per
-runner**. `fullyParallel:CI`, retries=1, the real browser Worker and `next dev`
-webServer remain. #207's Node 649-month evidence measured ~1.17 GB post-run heap,
-not browser peak memory. Combined with two opaque 20-minute cancellations, this
-supports a conservative contention bound, not a claim of measured browser
-speedup. Browser CPU/peak memory and critical-path improvement remain reviewer
-measurements. Do not split journeys or repeat expensive fixture computations
-to improve estimated balance.
+Unit timing uses repo-relative paths. Browser timing uses the project,
+repo-relative file and full hierarchical title. Line and column remain in the
+exact execution and report identities. Stale keys are ignored. New, renamed or
+ambiguous identities use the suite fallback. Exact discovery and serial-group
+assignment still determine coverage.
+
+Reviewers can download and unpack ordinary shard diagnostics from two to eight
+distinct successful runs of the same integration SHA, in separate directories
+with their original artifact names. From the verified repository root, use
+`node tools/ci/refresh-test-duration-baseline.mjs SHA RUN_ID ATTEMPT DIRECTORY RUN_ID ATTEMPT DIRECTORY [...]`.
+Supply one run ID, attempt and directory triple per downloaded set.
+
+Use trusted GitHub downloads and confirm the workflow conclusions before
+refreshing offline. The command checks each receipt and exact report against
+the run, attempt, SHA and complete partition, then checks the reported
+measurements for unique identities, positive finite durations and first-attempt
+success. It uses the maximum for up to three observations and the greater of
+the upper quartile and median plus 15% with more observations. The proposed
+fallback is the greater of the current fallback and the upper quartile of
+representative costs plus 20%, rounded up. The JSON includes a proposed
+baseline, added and stale key counts, observed maximum per-shard sums of test
+durations, and estimates for both assignments using the proposed costs.
+Reviewers apply any baseline change explicitly. On complete selected evidence
+CI can publish a single-run `test-timing-proposal` artifact as a starting
+point. Failed or unavailable timing data never changes the required gate.
+
+Each browser runner uses one Playwright worker. `fullyParallel:CI`, retries=1,
+the real browser Worker and the `next dev` web server remain. The ordinary job
+uses the official Playwright 1.63.0 OCI index pinned by digest in the workflow,
+Node 22, Bash, the preinstalled `/ms-playwright` cache, and a 1 GiB shared
+memory allocation. A bounded preflight verifies Ubuntu 24.04 on x86-64, the
+locked and installed Playwright packages and the launched Chromium version.
+The job runs the trusted synthetic app locally with repository read permission.
+It uses no per-job OS or browser installation, privileged mode or added
+capabilities. A failed preflight prevents execution and retains a bounded
+`browser-setup.log` when Actions can upload artifacts. Pull/start failures
+before job steps are visible in Actions' container initialization logs and
+fail the gate. Measure image pull and startup separately from Node/dependency
+setup and browser execution. Change the reviewed image tag and immutable index
+digest together with the corresponding locked Playwright version, then
+verify CI platform resolution, package version and browser launch before merge.
 
 **Durable diagnostics and failure truth:** quiet wrappers spawn asynchronously
 and stream bounded output to an on-disk log (8 MiB maximum), with progressive
@@ -184,7 +218,8 @@ or missing artifacts can prove success.
 
 Per-file unit and per-test E2E `durations.json` records identities, durations,
 attempt and status; `execution.json` includes exit/signal, cancellation/deadline
-context, run attempt, timestamps, exact SHA and structured-report validity.
+context, run ID and attempt, shard index and denominator, timestamps, exact SHA
+and structured-report validity.
 Progress contains only timing/identity/status. Raw reports/logs and retained
 failure traces are synthetic CI diagnostics; do not run these workflows on
 personal financial data or add financial values/secrets to timing baselines.
@@ -195,23 +230,32 @@ unexpected/skipped browser results, report/assignment mismatch, unhandled
 runner errors and nonzero/signal process outcomes cannot become success.
 
 The selected matrix result must succeed and the aggregate additionally requires
-one exact-SHA passed, clean-exit, valid-report receipt from **each** of the three
-unit/four E2E children. Missing, cancelled, failed or unexecuted children fail
-the branch-protected `test` gate and block deployment.
+one clean-exit receipt and independently matching structured report from each
+of the six unit and eight E2E children when both matrices are selected.
+Each receipt must match the exact checkout, run attempt and shard. Missing,
+cancelled, failed or unexecuted children fail the branch-protected `test` gate
+and block deployment. Select and account for all 23 ordinary job entries in
+goal-framework evidence, including workflow-proven omissions. A full
+ordinary-plus-household plan has 26 entries. Historical 3/4 observations stay
+readable with their original exact-revision verifier. The ordinary observer
+remains advisory.
 
-Before merge, the independent reviewer must inspect exact-head selected CI,
-complete inventory counts and union/dedup evidence, all four successful E2E
-children, negative gate coverage, maximum job wall time and total runner-minutes
-against the historical baseline above. Improvements are targets, never grounds
-to waive assertions. A single full-horizon Golden case exceeding containment
-is a product/performance blocker on #181, not CI success. Framework #224 does
-not repair or approve PR #207; reintegration and its exact-head gates belong to
-the reviewer after this framework merges.
+Before merge, inspect exact-head CI, all 14 receipts, union and deduplication
+proof, setup provenance, and negative gate cases. Compare with Dec 9 main
+run 48235665178 (211 unit files and 174 browser cases, unit 458/457/447s and
+browser 312/394/298/457s, 2823 total shard job seconds), D2 runs 48231614642
+and 47997968387 (unit 694/398/379s and 311/753/307s), and the failed browser
+setup attempts 47140001006, 47227319837 and 47387969096 (setup 752/999/665s).
+Record maximum unit and E2E wall time, queue, startup, setup, test and full
+workflow wall times, total runner-minutes and concurrency cost. Targets are
+4–5 minutes unit, 3–5 minutes E2E and 5–7 minutes ordinary critical path.
+If the targets are missed, document the observed cause and a bounded follow-up.
+The same complete receipts and assertions are required at every runtime.
 
-The four shards wait for successful selected typecheck, build and forecast
+The eight browser shards wait for successful selected typecheck, build and forecast
 feasibility jobs. `always()` handles optional skipped upstream jobs; cancellation
 or any selected failure/skipped result prevents browser startup. The aggregate
-still requires every selected gate, including feasibility and all four shards.
+still requires every selected gate, including feasibility and all eight shards.
 Docs and tooling-only paths select no E2E. No fast check runs inside shards.
 
 **Early forecast feasibility:** hot-path/horizon changes select one parallel

@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { compare, partition, root, timingKey, timingKeyCounts } from './plan-test-shards.mjs';
 import { shardCounts } from './test-shard-config.mjs';
 import {
-  hostedUnitRoot, readBoundedJson, reportMeasurements, sameIds, selectedSuites, verifyShardEvidence,
+  readBoundedJson, reportMeasurements, sameIds, selectedSuites, verifyShardEvidence,
 } from './collect-test-durations.mjs';
 
 const quantile = (ordered, ratio) => ordered[Math.ceil(ordered.length * ratio) - 1];
@@ -13,7 +13,7 @@ const representative = ordered => ordered.length <= 3 ? ordered.at(-1) :
 
 function timingRows(kind, sha, { artifact, selected, report }) {
   const saved = readBoundedJson(path.join(artifact, 'durations.json'), 4 * 1024 ** 2);
-  const rows = reportMeasurements(kind, report, hostedUnitRoot);
+  const rows = reportMeasurements(kind, report, true);
   const exact = new Map(rows.map(row => [row.id, row]));
   if (saved?.schema !== 1 || saved.kind !== kind || saved.sha !== sha || !Array.isArray(saved.measurements) ||
       !sameIds(rows.map(({ id }) => id), selected.map(({ id }) => id)) ||
@@ -73,17 +73,17 @@ export function proposeBaseline({ sha, runs, kinds = ['unit', 'e2e'], baseline }
     const costs = Object.values(durations).sort((a, b) => a - b);
     const unknownMs = Math.max(previous.unknownMs, Math.ceil(quantile(costs, 0.75) * 1.2));
     proposed[kind] = { unknownMs, durations };
-    const estimate = (weights, assignment) => assignment
-      ? Math.max(...assignment.map(shard => shard.reduce((sum, { id }) => sum + weights.durations[timingKey(kind, id)], 0)))
-      : Math.max(...partition(inventory, shardCounts[kind], weights, kind).estimatedMs);
     const oldPlan = partition(inventory, shardCounts[kind], previous, kind);
+    const newPlan = partition(inventory, shardCounts[kind], proposed[kind], kind);
+    const oldLoadsAtNewCosts = oldPlan.shards.map(shard =>
+      shard.reduce((sum, { id }) => sum + durations[timingKey(kind, id)], 0));
     summary[kind] = {
       identities: inventory.length, runs: ordered.length, unknownMsBefore: previous.unknownMs, unknownMsAfter: unknownMs,
       added: Object.keys(durations).filter(key => !Object.hasOwn(previous.durations, key)).length,
       stale: Object.keys(previous.durations).filter(key => !Object.hasOwn(durations, key)).length,
       observedMaxShardMs,
-      estimatedMaxShardMsBefore: estimate(proposed[kind], oldPlan.shards),
-      estimatedMaxShardMsAfter: estimate(proposed[kind]),
+      estimatedMaxShardMsBefore: Math.max(...oldLoadsAtNewCosts),
+      estimatedMaxShardMsAfter: Math.max(...newPlan.estimatedMs),
     };
   }
   return { proposed, summary };

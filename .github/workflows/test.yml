@@ -198,6 +198,7 @@ jobs:
       options: --shm-size=1g
       env:
         PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+        PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
     defaults:
       run:
         shell: bash

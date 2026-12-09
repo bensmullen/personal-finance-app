@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, opendirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { root, compare, validatePartition } from './plan-test-shards.mjs';
@@ -110,13 +110,17 @@ export function playwrightResults(report, reportRoot) {
 
 export function validatePlaywright(report, selected, reportRoot) {
   if (!report || !report.stats || !Array.isArray(report.errors) || report.errors.length || report.stats.unexpected !== 0 ||
-      report.stats.skipped !== 0 || !(report.stats.expected + report.stats.flaky > 0)) return false;
+      report.stats.skipped !== 0 ||
+      ![report.stats.expected, report.stats.flaky].every(count => Number.isSafeInteger(count) && count >= 0)) return false;
   const tests = playwrightResults(report, reportRoot);
   const ids = tests.map(t => t.id);
   return tests.length > 0 && new Set(ids).size === ids.length && tests.every(({ test }) =>
     ['expected', 'flaky'].includes(test.status) && test.expectedStatus === 'passed' &&
-    test.results?.length > 0 && test.results.at(-1).status === 'passed') &&
-    tests.length === report.stats.expected + report.stats.flaky &&
+    Array.isArray(test.results) && test.results.length > 0 && test.results.at(-1)?.status === 'passed' &&
+    test.results.every((result, index) => result?.retry === index &&
+      ['passed', 'failed', 'timedOut', 'skipped', 'interrupted'].includes(result.status))) &&
+    tests.filter(({ test }) => test.status === 'expected').length === report.stats.expected &&
+    tests.filter(({ test }) => test.status === 'flaky').length === report.stats.flaky &&
     (!selected || sameIds(ids, selected.map(t => t.id)));
 }
 
@@ -190,11 +194,12 @@ export async function runCaptured(command, args, options) {
   return { summary, save, ok: summary.exit === 0 && !summary.signal && !summary.context };
 }
 
-export function reportMeasurements(kind, report, workspace) {
+export function reportMeasurements(kind, report, recorded = false) {
   return kind === 'unit'
-    ? (report?.testResults ?? []).map(file => ({ id: unitFileIdentity(file.name, workspace),
-      durationMs: Math.max(0, file.endTime - file.startTime), attempt: 0, status: file.status }))
-    : playwrightResults(report, workspace && path.join(root, 'e2e')).flatMap(({ id, test }) => (test.results ?? []).map(result =>
+    ? (report?.testResults ?? []).map(file => ({ id: unitFileIdentity(file.name, recorded ? hostedUnitRoot : undefined),
+      durationMs: Number.isFinite(file.startTime) && Number.isFinite(file.endTime) ?
+        Math.max(0, file.endTime - file.startTime) : null, attempt: 0, status: file.status }))
+    : playwrightResults(report, recorded ? path.join(root, 'e2e') : undefined).flatMap(({ id, test }) => (test.results ?? []).map(result =>
       ({ id, durationMs: result.duration, attempt: result.retry, status: result.status })));
 }
 
@@ -245,10 +250,17 @@ export function verifyShardEvidence(directory, kind, { sha, runId, runAttempt },
     throw new Error('Invalid expected checkout, run or attempt');
   }
   const expected = new Set(Array.from({ length: count }, (_, i) => shardArtifact(kind, i + 1, sha)));
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    if (entry.name.startsWith(`${kind}-diagnostics-`) && (!expected.has(entry.name) || !entry.isDirectory())) {
-      throw new Error(`Unexpected ${kind} shard artifact`);
+  const artifacts = opendirSync(directory);
+  try {
+    let entries = 0;
+    for (let entry = artifacts.readSync(); entry; entry = artifacts.readSync()) {
+      if (++entries > 64) throw new Error('Too many diagnostic directory entries');
+      if (entry.name.startsWith(`${kind}-diagnostics-`) && (!expected.has(entry.name) || !entry.isDirectory())) {
+        throw new Error(`Unexpected ${kind} shard artifact`);
+      }
     }
+  } finally {
+    artifacts.closeSync();
   }
   let canonical;
   let inventory;
