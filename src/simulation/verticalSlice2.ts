@@ -7,23 +7,15 @@ import {
   type AccountingTransaction,
 } from "../accounting/index.js";
 import { ValidationError, failValidation, issueCodes, type ValidationIssue } from "../diagnostics/index.js";
-import { isAcceptedFundingResolution, resolveFunding, type ConstraintOutcome, type FundingPolicy, type LiquidityShortfall } from "../funding/index.js";
+import type { ConstraintOutcome, FundingPolicy, LiquidityShortfall } from "../funding/index.js";
 import { domainId, generatedOccurrenceKey, type DomainId, type GeneratedOccurrenceKey } from "../identity/index.js";
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs, mergeTraceRefs, type CalculationTraceRef } from "../lineage/index.js";
 import { createFactProvenance, type ModelGeneratedFactProvenance } from "../model/provenance.js";
 import { evaluatePrimitive, primitiveEvaluationContext, type PrimitivePeriodFlow } from "../primitives/index.js";
 import {
-  applySettlement,
-  claimId,
-  createObligation,
   createSemanticEffect,
-  createSettlement,
-  createSettlementProposal,
   recognitionId,
   semanticEffectId,
-  settlementId,
-  settlementProposalId,
-  type Obligation,
   type RecognitionFact,
   type SemanticEffect,
   type Settlement,
@@ -38,7 +30,7 @@ import {
   createIndexedExecutionState,
   registerAuthoritativeIdentity,
   createIndexedRecognitionFact as createRecognitionFact,
-  authoritativeClaimHistory,
+  postRecurringExpense,
   activeAuthoritativeClaims,
   type AuthoritativeState,
 } from "../state/index.js";
@@ -811,52 +803,26 @@ function executeCashFlowPeriodCandidate(
                 stream.fundingPolicy.allowPartial || stream.fundingPolicy.orderedSources.length !== 1 ||
                 stream.fundingPolicy.orderedSources[0]!.accountId !== stream.paymentAccountId))
               invalidInput("Source-qualified expenses require a Person payer and one non-partial BANK source", `expenses.${stream.id}.householdExpenseSource`);
-            const recognitionTransaction = transaction(`tx:recognition:recognition:expense:${stream.id}:${occurrence.scheduledAt}`, occurrence.scheduledAt, "expense_recognition", [{ posting: "debit", type: "expense", amount }, { posting: "credit", type: "liability", amount, entityId: stream.payableLiabilityId }], traceRefs);
-            const expectedClaimId = `obligation:recognition:expense:${stream.id}:${occurrence.scheduledAt}`;
-            const expectedSettlementId = `settlement:${expectedClaimId}`;
-            const expectedSettlement = source === undefined ? undefined : transaction(`tx:${expectedSettlementId}`, occurrence.scheduledAt, "expense_settlement", [{ posting: "debit", type: "liability", amount, entityId: stream.payableLiabilityId }, { posting: "credit", type: "cash", amount, accountId: stream.paymentAccountId, cashFlowClass: "operating" }], traceRefs);
-            // Even UNFUNDED recognition must have a genuine original. This
-            // read grants no cash/proof and consumes no publisher identity.
-            const qualifyExpense = () => source === undefined ? undefined : qualifyHouseholdExpense(source, {
+            const posted = postRecurringExpense(state, {
+              expenseId: stream.id, payerId: stream.ownerId, bankAccountId: stream.paymentAccountId,
+              payableId: stream.payableLiabilityId, occurrenceId: occurrence.occurrenceId, at: occurrence.scheduledAt,
+              period: targetPeriod, amount, traceRefs, provenance, fundingPolicy: stream.fundingPolicy,
+            }, source === undefined ? undefined : expected => qualifyHouseholdExpense(source, {
               runId: request.runContext.runId, asOf: request.runContext.asOf, dataCutoff: request.runContext.dataCutoff,
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
               bankAccountId: stream.paymentAccountId, direction: "debit", eventAt: occurrence.scheduledAt,
-              eventId: expectedSettlementId,
-            }, { expenseId: stream.id, occurrenceId: occurrence.occurrenceId, claimId: expectedClaimId,
-              period: targetPeriod, recognition: recognitionTransaction, settlement: expectedSettlement! });
-            const householdEvidence = qualifyExpense();
-            registerAuthoritativeIdentity(state.identities, "generatedOccurrenceKeys", occurrence.occurrenceId);
-            const recognition = createRecognitionFact({ id: recognitionId(`recognition:expense:${stream.id}:${occurrence.scheduledAt}`), category: "recurring_expense", amount, recognizedAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, provenance, traceRefs }, state.identities.recognitionIds);
-            registerAuthoritativeIdentity(state.identities, "recognitionIds", recognition.id);
-            recognitions.push(recognition);
-            const obligation = createObligation({ id: claimId(`obligation:${recognition.id}`), category: "expense_payable", originatingRecognitionId: recognition.id, economicOwnerId: stream.ownerId, balanceEntityId: stream.payableLiabilityId, originalAmount: amount, recognizedAt: occurrence.scheduledAt, traceRefs }, authoritativeClaimHistory(state));
-            state.obligations[obligation.id] = obligation;
-            effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, provenance, traceRefs }));
-            effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${obligation.id}`), kind: "claim", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, claimId: obligation.id, provenance, traceRefs }));
-            applyTransaction(recognitionTransaction);
-            const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${obligation.id}`), claimId: obligation.id, requestedAmount: amount, requestedAt: occurrence.scheduledAt, fundingPolicyId: stream.fundingPolicy.id, provenance, traceRefs }, obligation);
-            proposals.push(proposal);
-            const funding = resolveFunding(proposal, obligation, stream.fundingPolicy, Object.fromEntries(Object.entries(state.accounts).map(([id, account]) => [id, account.cash])), occurrence.scheduledAt);
-            outcomes.push(funding.outcome); diagnostics.push(...funding.issues);
-            if (funding.liquidityShortfall !== undefined) shortfalls.push(funding.liquidityShortfall);
-            if (isAcceptedFundingResolution(funding)) {
-              const accepted = createSettlement({ id: settlementId(`settlement:${obligation.id}`), settledAt: occurrence.scheduledAt, provenance, traceRefs }, funding, obligation, state.identities.settlementIds);
-              registerAuthoritativeIdentity(state.identities, "settlementIds", accepted.id); settlements.push(accepted);
-              state.obligations[obligation.id] = applySettlement(obligation, accepted) as Obligation;
-              effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${accepted.id}`), kind: "settlement", category: "recurring_expense", amount: accepted.amount, occurredAt: accepted.settledAt, claimId: accepted.claimId, settlementId: accepted.id, provenance, traceRefs }));
-              const settlementTransaction = transaction(`tx:${accepted.id}`, accepted.settledAt, "expense_settlement", [{ posting: "debit", type: "liability", amount: accepted.amount, entityId: stream.payableLiabilityId }, ...accepted.fundingAllocations.map((allocation): AccountingLegDraft => ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: "operating" }))], traceRefs);
-              if (householdEvidence === undefined) applyTransaction(settlementTransaction);
-              else {
-                if (!accepted.amount.equals(amount) || canonicalSerialize(settlementTransaction) !== canonicalSerialize(expectedSettlement!))
-                  invalidInput("Source-qualified expense settlement differs from its complete original", `expenses.${stream.id}`);
-                applyHouseholdDomainTransactionAtomically(state, settlementTransaction, householdEvidence);
-                transactions.push(settlementTransaction);
-              }
-              expenseSettlement = expenseSettlement.plus(accepted.amount);
-            } else if (householdEvidence !== undefined && canonicalSerialize(qualifyExpense()) !== canonicalSerialize(householdEvidence)) {
-              // No settlement proof exists for an unpaid claim. Still re-read
-              // its source before committing the recognized obligation.
-              invalidInput("Unfunded expense source changed before recognition commit", `expenses.${stream.id}`);
+              eventId: `settlement:${expected.claimId}`,
+            }, expected));
+            recognitions.push(posted.recognition);
+            transactions.push(posted.recognitionTransaction);
+            proposals.push(posted.proposal);
+            effects.push(...posted.effects);
+            outcomes.push(posted.funding.outcome); diagnostics.push(...posted.funding.issues);
+            if (posted.funding.liquidityShortfall !== undefined) shortfalls.push(posted.funding.liquidityShortfall);
+            if (posted.settlement !== undefined) {
+              settlements.push(posted.settlement);
+              transactions.push(posted.settlementTransaction!);
+              expenseSettlement = expenseSettlement.plus(posted.settlement.amount);
             }
             recognizedExpense = recognizedExpense.plus(amount);
             expenseOccurrences.push(Object.freeze({ streamId: stream.id, occurrenceId: occurrence.occurrenceId, scheduledAt: occurrence.scheduledAt, amount, provenance, traceRefs }));

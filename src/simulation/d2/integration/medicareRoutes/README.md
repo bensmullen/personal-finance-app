@@ -217,8 +217,40 @@ expense owners for the retained months, including expected BANK evidence.
 The conditional plan and its expected events supply source evidence for these
 checks, while the canonical writer supplies the actual journal and proof.
 
-The remaining #148 work covers the VS2 BANK writer and its paid-v2 or
-unfunded evidence, scheduler admission for inventory and zero rows, joint
+## Isolated BANK writer
+
+`stageMixedBankMedicarePayment` takes an opening state, the same native
+month descriptor, exact run, scenario and observation clocks, the event
+instant and ID, and a canonical positive BANK Part claim ID. The registered
+month authority reconstructs the independently owned event, including the
+recurrence identity and the canonical single-account, all-or-none VS2
+funding policy. The payer may differ from the beneficiary. Debit permission
+requires the named household-owned checking or savings account.
+
+Ordinary VS2 and the isolated BANK entry use the same state-owned
+recognition, payable, funding and settlement transition. The writer
+constructs the journals and compares them with the qualified originals.
+Full funding debits the named BANK, clears the expense payable, and
+retains the existing paid-v2 proof and a `bank_paid` row. Insufficient
+cash retains the actual recognition journal and the full outstanding
+payable in a `bank_unfunded` row. Both outcomes require the ordinary
+paid-expense source qualification, even when there is no paid proof.
+Final admission re-reads the source owners before the isolated state can
+be returned. Cold imports, affected checkpoint deltas, and both outward
+observers requalify both outcomes through the retained descriptor and the
+separate paid-expense port. The ordinary VS2 entry rejects archive state
+before calling any expense qualifier.
+
+The first selected event commits the month descriptor. Later selected
+SSA installments or distinct BANK Parts reuse it. Expected original
+journals stay with the publishers and the paid row references the actual
+transaction IDs. Private indexed appends share prior descriptors, rows and
+proofs. The fixed-size BANK growth test covers paid and unfunded appends
+after an SSA v4 checkpoint. It checks per-event publisher reads for both
+funding outcomes and checks the exact retained route-month queries on later
+observation.
+
+#148 still owns scheduler admission for inventory and zero rows, joint
 household execution with complete frontier checks, and portable replay.
 #149 retains shared posting coordination and final D2 acceptance.
 
@@ -273,5 +305,5 @@ unrelated descriptor requires no publisher reads.
 
 Household execution and portable replay refuse this archive. The existing
 public SSA and BANK writers continue to enforce their exclusive-route and
-source admission rules. The isolated checkpoint can hold actual SSA evidence
-while the configured frontier still rejects omitted due coverage.
+source admission rules. The isolated checkpoint can hold actual SSA and BANK
+evidence while the configured frontier still rejects omitted due coverage.

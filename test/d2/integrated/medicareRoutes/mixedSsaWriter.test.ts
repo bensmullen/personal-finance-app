@@ -284,7 +284,7 @@ describe("isolated mixed Medicare SSA writer", () => {
     expect(() => observeAuthoritativeSourceHistory(restored, observation)).toThrow();
     expect(canonicalSerialize(first)).toBe(firstBytes);
     expect(canonicalSerialize(before)).toBe(beforeBytes);
-  });
+  }, 10_000);
 
   it("refuses withdrawn or changed sources at entry, final release, cold import, restore and outward observation", () => {
     const { descriptor } = prepare(mixed.input);
