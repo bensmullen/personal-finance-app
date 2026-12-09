@@ -1,0 +1,53 @@
+name: Ordinary CI review observation
+
+on:
+  workflow_run:
+    workflows: [test-and-deploy]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Open same-repository PR number targeting main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+concurrency:
+  group: ordinary-ci-observation-${{ github.event_name }}-${{ github.event.workflow_run.id || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    if: >-
+      github.repository == 'bensmullen/personal-finance-app' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' && github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # For workflow_run github.sha is the default-branch revision, not the source run's SHA.
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Observe current ordinary CI
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SOURCE_RUN: ${{ github.event.workflow_run.id }}
+          SOURCE_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          SOURCE_PR: ${{ inputs.pr }}
+        run: node tools/codex/goal-framework/events.mjs
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ordinary-ci-observation
+          path: observation.json
+          retention-days: 7
+          if-no-files-found: error
