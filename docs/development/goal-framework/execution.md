@@ -2,6 +2,51 @@
 
 > **Current delivery decision (2026-12-08):** The PM paused further Darwin/custom VM, Alpine and guest-build qualification. This document preserves historical technical procedures and their evidence; do not execute them or treat old approvals as current dispatch. Full GF-06 certification remains required for native activation, full GF-07 pilot/closure and P3 exit, not for the read-only/manual-V3 supervised MVP. See [delivery reset](README.md#supervised-operational-mvp-delivery-reset). No previous safety gate is waived.
 
+## Manual V3 kickoff
+
+Run the kickoff from outside an active implementation turn. Select the clean canonical source at the reviewed current `main` SHA. Use physical absolute paths with no symlink components for the source, target, installed CLI and `gh`. Obtain the SHA-256 of the exact saved UTF-8 issue body and the installed CLI from the reviewed inputs. Use `--prior-writer-stopped` after positively establishing that any prior writer has stopped. On a new attempt after squash, use a separate clean clone with its own Git directory and a new target path. Preserve the old checkout, branch and receipts. A new kickoff requires an unused local and remote branch and the `--isolated-source` confirmation. Use a standard Git clone of the canonical origin without local config rewrites or shared object storage.
+
+Set `reviewed_source`, `target_worktree`, `installed_cli`, `installed_gh`, `issue_number`, `body_sha256`, `cli_sha256`, `planned_branch` and `main_sha` to the reviewed values. A typical preparation uses one command.
+
+```bash
+cd -- "$reviewed_source" &&
+python3 tools/codex/goal-framework/manual-kickoff.py new \
+  --source "$reviewed_source" --target "$target_worktree" \
+  --cli "$installed_cli" --cli-sha256 "$cli_sha256" --gh "$installed_gh" \
+  --issue "$issue_number" --body-sha256 "$body_sha256" --branch "$planned_branch" \
+  --main "$main_sha" --isolated-source --prior-writer-stopped
+```
+
+For a published candidate select `resume`, omit `--isolated-source`, and pass `--head` with the exact reviewed remote feature SHA. If the worktree has a closed receipt, pass `--receipt` with its independently observed SHA-256. An existing target must already be clean, linked, on the exact published head and tracking the same origin feature branch. A fresh resume target must have no prior local branch, registered owner or receipt. The helper preserves existing state on refusal. Diagnose mismatches using the existing operator workflow and keep the stopped checkpoint intact.
+
+The report binds the actual bootstrap and its read-only preflight by digest and prints the exact worktree and manual command. `--launch` explicitly requests one foreground execution with the installed `gpt-6.2-sol`, medium, `auto_review`, `workspace-write`, `on-request`, `no-daemon` profile. After the final saved-issue and executable checks, kickoff rechecks the reviewed source and controls, pinned remote and tracking refs, exact clean linked target and upstream, and receipt and lock state. It refuses changed evidence and preserves the worktree and receipts. Changes can still occur between this read-only observation and exec. The V3 hook fetches the live issue again and owns write admission. If a foreground terminal is unavailable, use the reported command in that worktree, or open it in Codex and submit the issue pointer. Reconfirm any changed issue with the reviewer before submitting the pointer. Use the ordinary manual V3 route and its existing trust prompts for recovery or rollback. Native admission and authenticated GF-06 supervision have their own gates.
+
+## Manual coordinator snapshot
+
+`scheduler.mjs` consumes `GF_SCHEDULER_V1`. Supply `repository`, `now` in epoch milliseconds, exact `main`, `tasks`, and `capacity`. Observation freshness is one hour before `now`. References are `{id, digest}` with a SHA-256 digest. Use references to existing plan, register or live metadata and reviewer records, with the original documents outside the snapshot. The scheduler uses these as supplied evidence. Callers with real goal approval and V3 material can supply `taskMaterial(issue)` for the GF-01 validators. The validator accepts its normal live authority port.
+
+| Input | Required reviewer evidence |
+| --- | --- |
+| Task identity and control | `repository`, `issue`, `branch`, `state`, `at`, `issueEvidence`, `current` and `reviewed`. Each checkpoint has `revision`, `body` (saved-body SHA-256), `base`, `candidate` (use null before publication). `goal` binds `issue`, `revision`, `control`. `approved` binds `goal`, `revision`, `control`, `decision`, `plan`, and `decisions`. |
+| Scope and sizing | `v3` binds `body`, `branch`, `evidence`. Provide `scope` with `paths`, logical `resources` and ownership `evidence`, plus exact `requiredPaths`. Resource IDs cover shared interfaces, state and fixtures even across disjoint files. Provide `steps`, `coherent`, `independent`, `risk`, `required`, `priority`, `queuedAt`, `gates` and `dependencies`. Use an empty inventory only when absence is known. |
+| Predecessors and capacity | Each dependency binds `issue` and exact `current`. Explicit closed-task `acceptance` binds `status`, `current`, reviewed gates and `evidence`. `capacity` binds `at`, `evidence`, `writers` with issue/branch/scope, `readers` count and `outcomes` with issue/current/status/evidence. `outcomes` lists actual outstanding independent-review slots. Use null for unknown capacity. Global shadow ceilings are two writers, two readers and two outstanding review slots. An existing active writer holds the sole manual slot. |
+| Repair and continuation | `continuation` binds `checkpoint`, `lineage`, `unresolved`, `current`, `clean`, `stopped` and `receipt`. `repair` also binds `root`, `sameRootRepairs`, `failure` and reviewer `closure`. Use actual GF-05 context material via `checkpointMaterial(issue)` when available. Preserve each unresolved acceptance criterion and the original lineage across compaction. Unknown actual usage and budget stay null. |
+
+For one local reconciliation, prepare `GF_RECONCILE_V1` with the same repository and `snapshot`. Include `current` entries with repository, issue, PR, state, branch, exact head/base, run/attempt, time `at`, and evidence. Represent missing run/attempt with null. Supply `observations` as `{observation, digest, evidence}` using the existing `GF_CI_OBSERVATION_V1` artifact and the GF-01 `digest` of its canonical JSON. The digest detects semantic changes and the evidence reference identifies the actual retrieved artifact. Each `reviews` entry binds issue, PR, head, base, run, attempt, observation digest, disposition `status`, `evidence`, and `gates`. An `ACCEPTED` disposition requires all separate gate records. `REPAIR_REVIEWED`, `DECISION_NEEDED` and `HELD` use null gates. Pass prior `retained` references and the prior `summary` as `previous` for the same finite window. Start with empty arrays and null `previous` when there is no prior evidence.
+
+A reviewed failure can proceed to repair when the independent capacity record confirms release and omits that issue from `capacity.outcomes`. If the slot remains listed, reconciliation reports `REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING`. Keep the failure observation and its reference in the reconciliation history after release. For `REPAIR_REVIEWED`, `evidence` references the reviewer disposition that records completed same-issue affected-contract and sibling-failure closure. Set `repair.closure` to that exact reference and `repair.failure.digest` to the selected failure observation's canonical digest. Reconcile with the current observation, reviewer disposition and stopped closed checkpoint for the same candidate. CI supplies the failure observation. The independent capacity record supplies the slot release.
+
+```bash
+cd -- "$reviewed_source" &&
+node tools/codex/goal-framework/orchestrator.mjs < "$reviewed_snapshot"
+```
+
+Read `action`, `text`, the selected attempt links, and any held reasons. The reviewer supplies a record for each gate when recording acceptance. `integration_sha` and `selection_and_shard_receipts` always require `{status: "ACCEPTED", evidence}`. Use that same shape and status for every applicable gate, with evidence of actual acceptance for the reviewed candidate. For `engineering`, `financial` and `uat`, `NOT_APPLICABLE` requires a reviewer evidence reference explaining why the gate does not apply.
+
+For a separate `plan` or `traceability` gate, `NOT_APPLICABLE` requires `{status, evidence, applicability}`. The `applicability` object must contain `selected: false`, `independentlyRequired: false`, and `selectionEvidence`, a reference to the workflow selection proof for the exact reviewed subject. The gate's `evidence` references the independent review establishing that no separate obligation applies. A selected or independently required gate needs actual acceptance evidence. An unknown selection or a skipped job from the ordinary CI observer cannot establish nonapplicability.
+
+Retained entries contain a semantic ID, digest and attempt identity. Preserve the original artifacts outside the window and reconcile from current real evidence if the window fills. The reducer has no side effects. The scheduler and reconciler each accept up to 100 tasks or records per inventory, within the aggregate payload and canonical JSON bounds. A quiet repeat describes the same queue. GitHub Actions supplies pull retrieval and delivery remains `UNAVAILABLE`.
+
 GF-03 implements the shadow lifecycle for [#365](https://github.com/bensmullen/personal-finance-app/issues/365). The existing V3 hook, bootstrap and interrupted-task recovery remain the operator path. The controller records authenticated observations and conditional intents. It has no transport that launches a runner, updates an issue, pushes Git, requests CI or merges.
 
 ## Start with read-only checks

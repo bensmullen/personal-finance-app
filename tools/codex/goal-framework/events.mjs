@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
+import { canonicalJson, digest } from './contracts.mjs';
 
 const repository = 'bensmullen/personal-finance-app';
 const workflowPath = '.github/workflows/test.yml';
@@ -221,6 +222,71 @@ function observation(prNumber, pr, source, runIdentity, result) {
     review: { integration_sha: 'NOT_REVIEWED', selection_and_shard_receipts: 'NOT_REVIEWED',
       plan: 'NOT_REVIEWED', traceability: 'NOT_REVIEWED', engineering_and_other_applicable_evidence: 'NOT_REVIEWED' },
     delivery: 'UNAVAILABLE' };
+}
+
+const exactKeys = (obj, keys) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
+  Object.keys(obj).length === keys.length && keys.every((key) => Object.hasOwn(obj, key));
+const classifiedReasons = new Set(['CI_NOT_COMPLETE', 'CI_OR_JOB_UNSUCCESSFUL', 'RUN_NOT_SUCCESSFUL',
+  'AGGREGATE_NOT_SUCCESSFUL', 'JOB_RESULT_INCONCLUSIVE', 'ORDINARY_AGGREGATE_SUCCESS']);
+const heldReasons = new Set(['INVALID_INPUT', 'TOKEN_UNAVAILABLE', 'TIMEOUT', 'REQUEST_LIMIT', 'RATE_LIMITED',
+  'AUTH_OR_PERMISSION', 'REDIRECT_REFUSED', 'API_UNAVAILABLE', 'BYTE_LIMIT', 'MALFORMED_RESPONSE', 'PAGE_INCOMPLETE',
+  'PAGE_LIMIT', 'PR_NOT_OPEN', 'PR_REPOSITORY_OR_TARGET', 'PR_REFS_UNKNOWN', 'RUN_IDENTITY_UNKNOWN',
+  'WRONG_WORKFLOW_OR_EVENT', 'RUN_REPOSITORY', 'RUN_HEAD_MISMATCH', 'RUN_STATUS_UNKNOWN', 'PR_ASSOCIATION_UNKNOWN',
+  'PR_ASSOCIATION_MISMATCH', 'JOBS_MISSING', 'JOB_IDENTITY_UNKNOWN', 'JOB_STATUS_UNKNOWN', 'RUN_MISSING',
+  'RUN_LIST_UNBOUND', 'RUN_ORDER_UNKNOWN', 'CALLBACK_SUPERSEDED', 'CI_CHANGED', 'PR_CHANGED', 'OBSERVATION_UNAVAILABLE']);
+
+// Validate the versioned artifact independently of local provider reads. The
+// existing ID identifies a disposition. This digest binds all its semantics.
+export function validateObservation(value) {
+  canonicalJson(value, limits.output);
+  const check = (ok) => requireObservation(ok, 'OBSERVATION_INVALID');
+  const { schema, repository: repo, id, pr, head, base, run_id, attempt, classification, workflow,
+    reason, pr_url, source, evidence, review, delivery } = value;
+  check(exactKeys(value, ['schema', 'repository', 'id', 'pr', 'head', 'base', 'run_id', 'attempt', 'classification',
+    'workflow', 'reason', 'pr_url', 'source', 'evidence', 'review', 'delivery']) &&
+    schema === 'GF_CI_OBSERVATION_V1' && repo === repository && workflow === workflowPath && delivery === 'UNAVAILABLE' &&
+    (pr === null || positive(pr)) && ((head === null && base === null) || (positive(pr) && sha(head) && sha(base))) &&
+    ((run_id === null && attempt === null) || (positive(run_id) && positive(attempt))) &&
+    pr_url === (pr === null ? null : `${web}/pull/${pr}`));
+  const identity = { repository, pr, head, base, run_id, attempt, classification };
+  check(id === createHash('sha256').update(JSON.stringify(identity)).digest('hex'));
+  check(exactKeys(review, ['integration_sha', 'selection_and_shard_receipts', 'plan', 'traceability',
+    'engineering_and_other_applicable_evidence']) && Object.values(review).every((gate) => gate === 'NOT_REVIEWED'));
+  check(run_id === null ? source === null : exactKeys(source, ['event', 'status', 'conclusion', 'url']) &&
+    source.url === `${web}/actions/runs/${run_id}/attempts/${attempt}` &&
+    ((source.event === null && source.status === null && source.conclusion === null) ||
+      (source.event === 'pull_request' && knownState(source))));
+  if (!classifiedReasons.has(reason)) {
+    check(classification === 'HELD' && heldReasons.has(reason) && evidence === null);
+    return digest(value);
+  }
+  check(positive(pr) && sha(head) && sha(base) && source?.event === 'pull_request');
+  if (reason === 'CI_NOT_COMPLETE') {
+    check(classification === 'HELD' && source.status !== 'completed' && evidence === null);
+    return digest(value);
+  }
+  const validJob = (job) => exactKeys(job, ['id', 'name', 'conclusion', 'url']) && positive(job.id) &&
+    (jobNames.has(job.name) || job.name === 'unrecognized job') && conclusions.has(job.conclusion) &&
+    job.url === `${web}/actions/runs/${run_id}/job/${job.id}`;
+  check(source.status === 'completed' && exactKeys(evidence, ['job_count', 'aggregate', 'non_success']));
+  const { job_count, aggregate, non_success } = evidence;
+  check(positive(job_count) && job_count <= limits.page * limits.pages && Array.isArray(non_success) &&
+    non_success.length <= job_count && non_success.every((job, i) => validJob(job) && job.conclusion !== 'success' &&
+      (i === 0 || job.id > non_success[i - 1].id)) &&
+    (aggregate === null || (validJob(aggregate) && aggregate.name === 'test')));
+  if (aggregate) {
+    const job = non_success.find(({ id: jobId }) => jobId === aggregate.id);
+    check(aggregate.conclusion === 'success' ? !job && non_success.length < job_count :
+      Boolean(job && canonicalJson(job) === canonicalJson(aggregate)));
+    check(non_success.filter(({ name }) => name === 'test').length === Number(aggregate.conclusion !== 'success'));
+  }
+  const failed = failures.has(source.conclusion) || non_success.some(({ conclusion }) => failures.has(conclusion));
+  const expected = failed ? 'CI_OR_JOB_UNSUCCESSFUL' : source.conclusion !== 'success' ? 'RUN_NOT_SUCCESSFUL' :
+    aggregate?.conclusion !== 'success' ? 'AGGREGATE_NOT_SUCCESSFUL' :
+    non_success.some(({ conclusion }) => conclusion !== 'skipped') ? 'JOB_RESULT_INCONCLUSIVE' : 'ORDINARY_AGGREGATE_SUCCESS';
+  check(reason === expected && classification === (failed ? 'REVIEW_FAILURE' :
+    expected === 'ORDINARY_AGGREGATE_SUCCESS' ? 'CI_REVIEW_CANDIDATE' : 'HELD'));
+  return digest(value);
 }
 
 export async function observeCI(input, { token, fetcher = fetch, now = () => performance.now() } = {}) {

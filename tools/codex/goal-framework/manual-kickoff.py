@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""Human-operated, exact-input preparation for the existing manual V3 route."""
+
+import argparse
+import ast
+import fcntl
+import fnmatch
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import selectors
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import time
+from tempfile import TemporaryFile
+
+
+REPOSITORY = 'bensmullen/personal-finance-app'
+WEB = f'https://github.com/{REPOSITORY}'
+API = f'https://api.github.com/repos/{REPOSITORY}'
+ORIGINS = {WEB, WEB + '.git', f'git@github.com:{REPOSITORY}.git', f'ssh://git@github.com/{REPOSITORY}.git'}
+POLICY = '.codex/hooks/pfm-policy.py'
+BOOTSTRAP = 'tools/codex/bootstrap-pr.sh'
+CONFIG = '.codex/config.toml'
+KICKOFF = 'tools/codex/goal-framework/manual-kickoff.py'
+CONTROL_FILES = (POLICY, BOOTSTRAP, CONFIG, KICKOFF)
+PROFILE = ('--no-daemon', '--model', 'gpt-6.2-sol', '-c', 'model_reasoning_effort="medium"',
+           '-c', 'approvals_reviewer="auto_review"', '--sandbox', 'workspace-write',
+           '--ask-for-approval', 'on-request')
+HASH = r'[a-f0-9]{64}'
+SHA = r'[a-f0-9]{40}'
+GIT_CONFIG = (r'core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)'
+              r'|user\.(name|email)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge)')
+
+
+class Refused(ValueError):
+    pass
+
+
+class KickoffArguments(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, 'GF_KICKOFF_REFUSED INVALID_ARGUMENTS. See --help.\n')
+
+
+def require(ok, reason):
+    if not ok:
+        raise Refused(reason)
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'DUPLICATE_JSON_FIELD')
+    return result
+
+
+def read_json(data):
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def check_path(path, *, present=True):
+    require(re.fullmatch(r'/[a-zA-Z0-9_./ -]{1,499}', str(path)) and
+            path.resolve(strict=present) == path and (present or path.parent.is_dir()), 'PATH_IDENTITY')
+
+
+def file_bytes(path, limit):
+    check_path(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as file:
+        before = os.fstat(file.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= limit, 'FILE_BOUND')
+        data = file.read(limit + 1)
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        require(len(data) == before.st_size and identity(before) == identity(os.fstat(file.fileno())) ==
+                identity(path.lstat()), 'FILE_CHANGED')
+        return data
+
+
+def run_bounded(argv, cwd, env, reason, *, data=None, limit=128 * 1024, seconds=20):
+    # Only the pinned merged helper receives stdin. Send its bounded input via
+    # an anonymous temporary file, while keeping both output pipes bounded.
+    with TemporaryFile() as source:
+        if data is not None:
+            source.write(data)
+            source.seek(0)
+        with subprocess.Popen(argv, cwd=cwd, env=env, stdin=source if data is not None else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
+            try:
+                with selectors.DefaultSelector() as streams:
+                    streams.register(child.stdout, selectors.EVENT_READ)
+                    streams.register(child.stderr, selectors.EVENT_READ)
+                    output = bytearray()
+                    used = 0
+                    deadline = time.monotonic() + seconds
+                    while streams.get_map():
+                        remaining = deadline - time.monotonic()
+                        require(remaining > 0, reason)
+                        for item, _ in streams.select(remaining):
+                            chunk = os.read(item.fd, 8192)
+                            used += len(chunk)
+                            require(used <= limit, reason)
+                            if not chunk:
+                                streams.unregister(item.fileobj)
+                            elif item.fileobj is child.stdout:
+                                output.extend(chunk)
+                require(child.wait(timeout=max(0.01, deadline - time.monotonic())) == 0, reason)
+                return bytes(output)
+            except BaseException:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+
+
+def launch_arguments(cli, issue):
+    return [str(cli), *PROFILE, f'PFM_TASK_ISSUE: {issue}']
+
+
+class Local:
+    git = '/usr/bin/git'
+    bash = '/bin/bash'
+    python = str(Path(sys.executable).resolve())
+
+    def __init__(self):
+        # No environment-driven Git redirects, hooks, fixture overrides or shell startup scripts.
+        self.env = {key: os.environ[key] for key in ('HOME', 'SSH_AUTH_SOCK') if key in os.environ}
+        self.env.update(LC_ALL='C', PATH='/usr/bin:/bin', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                        GIT_TERMINAL_PROMPT='0', GIT_OPTIONAL_LOCKS='0', GIT_NO_REPLACE_OBJECTS='1')
+
+    def command(self, argv, cwd, reason, **options):
+        return run_bounded(argv, cwd, self.env, reason, **options)
+
+    def issue(self, request):
+        env = dict(self.env, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1')
+        for name in ('GH_TOKEN', 'GITHUB_TOKEN'):
+            if name in os.environ:
+                env[name] = os.environ[name]
+        return read_json(run_bounded([str(request.gh), 'api', '--hostname', 'github.com', '-H',
+                                      'Accept: application/vnd.github+json', f'/repos/{REPOSITORY}/issues/{request.issue}'],
+                                     request.source, env, 'ISSUE_READ_FAILED', limit=1024 * 1024))
+
+    def helper(self, request, script, local, receipt, preflight):
+        env = dict(self.env, PFM_OPERATOR_BOOTSTRAP='1', PFM_OPERATOR_GIT=self.git,
+                   PFM_OPERATOR_PYTHON=self.python, PFM_RECOVERY_MAIN_SHA=request.main,
+                   PFM_OPERATOR_EXPECTED_HEAD=request.head or '', PFM_OPERATOR_LOCAL_HEAD=local,
+                   PFM_OPERATOR_RECEIPT=receipt, PFM_OPERATOR_PREFLIGHT='1' if preflight else '0')
+        reason = 'PREFLIGHT_REFUSED' if preflight else 'BOOTSTRAP_REFUSED'
+        return run_bounded([self.bash, '--noprofile', '--norc', '-s', '--', request.mode, request.branch,
+                            str(request.target)], request.source, env, reason, data=script, limit=16 * 1024, seconds=45)
+
+    def can_launch(self):
+        return (all(os.isatty(fd) for fd in (0, 1, 2)) and all(os.tcgetpgrp(fd) == os.getpgrp() for fd in (0, 1, 2))
+                and len({os.ttyname(fd) for fd in (0, 1, 2)}) == 1)
+
+    def launch(self, target, args):
+        # Inherit the actual foreground descriptors and normal interactive CLI
+        # configuration. Do not pass fixture or supervisor transport overrides.
+        require(self.can_launch(), 'FOREGROUND_REQUIRED')
+        env = {key: value for key, value in os.environ.items() if not key.startswith(('PFM_', 'GIT_'))}
+        os.chdir(target)
+        os.execve(args[0], args, env)
+
+
+def git_read(host, root, *args, limit=128 * 1024):
+    return host.command([host.git, '--no-optional-locks', '-c', 'core.hooksPath=/dev/null', '-c',
+                         'core.fsmonitor=false', '-c', 'core.untrackedCache=false', '-C', str(root), *args],
+                        root, 'GIT_READ_REFUSED', limit=limit)
+
+
+def git_text(host, root, *args):
+    return git_read(host, root, *args).decode().rstrip('\n')
+
+
+def verify_config(host, root):
+    keys = git_text(host, root, 'config', '--local', '--no-includes', '--name-only', '--list').splitlines()
+    require(all(re.fullmatch(GIT_CONFIG, key) for key in keys), 'GIT_CONFIG_UNSAFE')
+
+
+def issue_body(request, host):
+    issue = host.issue(request)
+    suffix = f'/issues/{request.issue}'
+    require(isinstance(issue, dict) and type(issue.get('number')) is int and issue['number'] == request.issue and
+            issue.get('url') == API + suffix and issue.get('html_url') == WEB + suffix and
+            issue.get('state') == 'open' and issue.get('locked') is False and 'pull_request' not in issue and
+            isinstance(issue.get('body'), str), 'ISSUE_IDENTITY')
+    body = issue['body']
+    encoded = body.encode('utf-8')
+    require(0 < len(encoded) <= 96 * 1024 and sha256(encoded) == request.body_sha256 and
+            '\0' not in body and re.search(r'\bPFM_TASK_ISSUE\s*:', body, re.I) is None, 'ISSUE_BODY_PIN')
+    return body
+
+
+def hook_paths(source, body, branch):
+    # Same isolated parser selection as verify-goal-framework-plan.py. Never
+    # run the hook dispatcher, import a worktree module or mint a receipt.
+    constants = {'APPROVED_BRANCH_PREFIXES', 'CONTROL_PATHS', 'REQUIRED_SCALARS', 'REQUIRED_SECTIONS'}
+    functions = {'scalar', 'section', 'list_section', 'normalize', 'is_control_path', 'validate_task'}
+    nodes = [node for node in ast.parse(source).body if
+             (isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in constants
+                                                   for target in node.targets)) or
+             (isinstance(node, ast.FunctionDef) and node.name in functions)]
+    namespace = {'re': re, 'fnmatch': fnmatch}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), '<merged-pfm-parser>', 'exec'), namespace)
+    require(all(name in namespace for name in constants | functions), 'HOOK_PARSER_INTERFACE')
+    require(body.splitlines()[0] == 'PFM_TASK_V3', 'ISSUE_CONTRACT_FORMAT')
+    errors, values, paths = namespace['validate_task'](body)
+    require(not errors and values['TARGET_BRANCH'] == branch, 'ISSUE_CONTRACT_REFUSED')
+    require(len(paths) <= 128 and len(set(path.casefold() for path in paths)) == len(paths), 'ISSUE_SCOPE_REFUSED')
+    for pattern in paths:
+        subtree = pattern.endswith('/**')
+        path = pattern[:-3] if subtree else pattern
+        parts = path.split('/')
+        folded = path.casefold()
+        require(len(path) <= 240 and re.fullmatch(r'[a-zA-Z0-9_./-]+', path) and
+                all(part.casefold() not in {'', '.', '..', '.git'} and not part.endswith('.') for part in parts) and
+                (len(parts) >= 3 if subtree else '.' in parts[-1][1:]) and
+                not any(folded == blocked or folded.startswith(blocked + '/') or blocked.startswith(folded + '/')
+                        for blocked in ('.codex/runtime', '.codex/logs', '.pfm-preflight')), 'ISSUE_SCOPE_REFUSED')
+    return paths
+
+
+def pin_receipt(target, branch, issue, requested):
+    runtime = target / '.codex/runtime'
+    check_path(runtime, present=False)
+    if not exists(runtime):
+        require(requested == 'absent', 'RECEIPT_PIN_MISMATCH')
+        return None
+    require(runtime.is_dir(), 'RUNTIME_DIRECTORY')
+    lock = runtime / 'policy.lock'
+    if exists(lock):
+        with os.fdopen(os.open(lock, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
+            info = os.fstat(file.fileno())
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'POLICY_LOCK_INVALID')
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Refused('POLICY_LOCK_ACTIVE') from None
+    pointer = runtime / 'latest-task.json'
+    if requested == 'absent':
+        with os.scandir(runtime) as entries:
+            require(all(entry.name == 'policy.lock' for entry in entries), 'RECEIPT_NOT_ABSENT')
+        return None
+    raw = file_bytes(pointer, 1024)
+    entry = read_json(raw)
+    require(isinstance(entry, dict) and isinstance(entry.get('path'), str) and
+            re.fullmatch(r'[a-zA-Z0-9_.-]{1,200}\.json', entry['path']) and entry['path'] != pointer.name and
+            entry.get('sha256') == requested, 'RECEIPT_PIN_MISMATCH')
+    size = 0
+    base = None
+    with os.scandir(runtime) as entries:
+        for index, item in enumerate(entries):
+            require(index < 256, 'RECEIPT_HISTORY_BOUND')
+            if item.name in ('policy.lock', pointer.name):
+                continue
+            require(re.fullmatch(r'[a-zA-Z0-9_.-]{1,200}\.json', item.name), 'RECEIPT_HISTORY_IDENTITY')
+            data = file_bytes(Path(item.path), 512 * 1024)
+            size += len(data)
+            require(size <= 4 * 1024 * 1024, 'RECEIPT_HISTORY_BOUND')
+            state = read_json(data)
+            require(isinstance(state, dict) and state.get('WORKTREE') == str(target) and state.get('TARGET_BRANCH') == branch and
+                    state.get('ACTIVE') is False and state.get('PREPARED', False) is False and
+                    state.get('TASK_IDENTITY') == f'issue:{REPOSITORY}#{issue}' and re.fullmatch(SHA, state.get('BASE_HEAD', '')),
+                    'RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS')
+            if item.name == entry['path']:
+                require(sha256(data) == requested, 'RECEIPT_PIN_MISMATCH')
+                base = state['BASE_HEAD']
+    require(base is not None and raw == file_bytes(pointer, 1024), 'RECEIPT_PIN_MISMATCH')
+    return base
+
+
+def verify_controls(host, root, revision, controls):
+    for path, expected in controls.items():
+        require(git_read(host, root, 'show', f'{revision}:{path}', limit=512 * 1024) == expected and
+                file_bytes(root / path, 512 * 1024) == expected, 'CONTROL_VERSION_MISMATCH')
+
+
+def verify_target(request, host, controls, paths, expected):
+    root = request.target
+    check_path(root)
+    verify_config(host, root)
+    git_dir = Path(git_text(host, root, 'rev-parse', '--absolute-git-dir'))
+    require(git_text(host, root, 'rev-parse', '--show-toplevel') == str(root) and
+            git_text(host, root, 'symbolic-ref', 'HEAD') == f'refs/heads/{request.branch}' and
+            git_text(host, root, 'rev-parse', 'HEAD') == expected and
+            git_text(host, root, 'rev-parse', '--path-format=absolute', '--git-common-dir') == str(request.source / '.git') and
+            git_dir != request.source / '.git', 'TARGET_IDENTITY')
+    require(not any(exists(git_dir / name) for name in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD',
+                'REVERT_HEAD', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE', 'index.lock')), 'TARGET_OPERATION_IN_PROGRESS')
+    require(not git_read(host, root, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
+            'TARGET_DIRTY')
+    verify_controls(host, root, expected, {path: controls[path] for path in (CONFIG, POLICY)})
+    upstream = git_text(host, root, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{request.branch}')
+    require(upstream == (f'refs/remotes/origin/{request.branch}' if request.mode == 'resume' else ''), 'TARGET_UPSTREAM')
+    if request.mode == 'resume':
+        base = git_text(host, root, 'merge-base', '--all', request.main, expected)
+        require(re.fullmatch(SHA, base), 'BASE_AMBIGUOUS')
+        changes = git_read(host, root, 'diff', '--name-only', '--no-renames', '-z', f'{base}..{expected}').decode().split('\0')
+        require(all(not change or any(change == pattern or pattern.endswith('/**') and change.startswith(pattern[:-2])
+                                      for pattern in paths) for change in changes), 'CANDIDATE_SCOPE_REFUSED')
+    for pattern in paths:
+        path = root / pattern.removesuffix('/**')
+        require(path.resolve() == path, 'SCOPE_PATH_ALIAS')
+    prior_base = pin_receipt(root, request.branch, request.issue, request.receipt)
+    if prior_base:
+        git_read(host, root, 'merge-base', '--is-ancestor', prior_base, expected)
+
+
+def evidence(output, request, preflight):
+    expected = request.head or request.main
+    stamps = [f'PR_WORKTREE_READY mode={request.mode} path={request.target} branch={request.branch} head={expected} origin_main={request.main}',
+              f'PR_TASK_RECEIPT status={"absent" if request.receipt == "absent" else "closed"} path={request.target}',
+              f'OPEN THIS EXACT WORKTREE IN CODEX: {request.target}']
+    if preflight:
+        stamps.append(f'PREFLIGHT_OK path={request.target} branch={request.branch}')
+    lines = output.decode('ascii').splitlines()
+    relevant = [line for line in lines if line.startswith(('PR_WORKTREE_READY', 'PR_TASK_RECEIPT',
+                'OPEN THIS EXACT WORKTREE IN CODEX', 'PREFLIGHT_OK', 'PR_BOOTSTRAP_FAIL', 'PR_BOOTSTRAP_EXIT'))]
+    require(relevant == stamps and (not preflight or lines[-1] == stamps[-1]), 'BOOTSTRAP_EVIDENCE_MISMATCH')
+    return sha256(output)
+
+
+def verify_source(request, host):
+    source = request.source
+    check_path(source)
+    verify_config(host, source)
+    require(git_text(host, source, 'rev-parse', '--show-toplevel') == str(source) and
+            git_text(host, source, 'rev-parse', '--absolute-git-dir') == str(source / '.git') and
+            git_text(host, source, 'rev-parse', 'HEAD') == request.main and
+            not git_read(host, source, 'status', '--porcelain=v1', '--untracked-files=all'), 'MERGED_SOURCE_REQUIRED')
+    pin_receipt(source, request.branch, request.issue, 'absent')
+    check_path(source / '.git')
+    require(not exists(source / '.git/objects/info/alternates'), 'SOURCE_OBJECT_ALIAS')
+
+
+def verify_origin(request, host):
+    source = request.source
+    origin = git_text(host, source, 'remote', 'get-url', '--all', 'origin')
+    require(origin in ORIGINS and origin == git_text(host, source, 'remote', 'get-url', '--push', '--all', 'origin') and
+            git_text(host, source, 'config', '--local', '--get-all', 'remote.origin.fetch') ==
+            '+refs/heads/*:refs/remotes/origin/*', 'ORIGIN_REFUSED')
+
+
+def verify_remote(request, host, ref):
+    expected = [f'{request.main}\trefs/heads/main']
+    if request.head:
+        expected.append(f'{request.head}\t{ref}')
+    remote = git_text(host, request.source, 'ls-remote', '--refs', '--sort=refname', 'origin', 'refs/heads/main', ref)
+    require(remote.splitlines() == sorted(expected, key=lambda line: line.split('\t')[1]), 'REMOTE_REF_CHANGED')
+
+
+def worktree_inventory(request, host, ref):
+    check_refs = git_text(host, request.source, 'for-each-ref', '--format=%(refname)', ref, f'refs/tags/{request.branch}')
+    worktrees = git_text(host, request.source, 'worktree', 'list', '--porcelain').split('\n\n')
+    owners = [record.splitlines() for record in worktrees if f'branch {ref}' in record.splitlines() or
+              f'worktree {request.target}' in record.splitlines()]
+    return check_refs, worktrees, owners
+
+
+def verify_owner(request, ref, check_refs, owners):
+    require(len(owners) == 1 and owners[0][0] == f'worktree {request.target}' and f'branch {ref}' in owners[0] and
+            check_refs == ref and not any(line.startswith(('locked', 'prunable')) for line in owners[0]),
+            'WORKTREE_OWNER_REFUSED')
+
+
+def verify_launch_state(request, host, controls, paths):
+    ref = f'refs/heads/{request.branch}'
+    verify_source(request, host)
+    verify_origin(request, host)
+    verify_remote(request, host, ref)
+    verify_controls(host, request.source, request.main, controls)
+    check_refs, _, owners = worktree_inventory(request, host, ref)
+    verify_owner(request, ref, check_refs, owners)
+    tracking_main = 'refs/remotes/origin/main'
+    tracking_feature = f'refs/remotes/origin/{request.branch}'
+    require(git_text(host, request.source, 'rev-parse', '--verify', tracking_main) == request.main and
+            git_text(host, request.source, 'for-each-ref', '--format=%(objectname)', tracking_feature) == (request.head or ''),
+            'TRACKING_REF_CHANGED')
+    verify_target(request, host, controls, paths, request.head or request.main)
+
+
+def prepare(request, host):
+    require(request.issue > 0 and request.issue <= (2**53 - 1) and re.fullmatch(HASH, request.body_sha256) and
+            re.fullmatch(HASH, request.cli_sha256) and request.prior_writer_stopped and
+            re.fullmatch(SHA, request.main) and re.fullmatch(r'(?:codex|agent)/[a-zA-Z0-9_./-]{1,180}', request.branch) and
+            (request.mode == 'resume' and request.head and re.fullmatch(SHA, request.head) or
+             request.mode == 'new' and request.head is None and request.receipt == 'absent' and request.isolated_source) and
+            (request.receipt == 'absent' or re.fullmatch(HASH, request.receipt)), 'REQUEST_PINS_OR_CONFIRMATION')
+    for path in (request.source, request.cli, request.gh):
+        check_path(path)
+    for path in (request.cli, request.gh):
+        require(path.is_file() and os.access(path, os.X_OK), 'EXECUTABLE_IDENTITY')
+    verify_cli(request)
+    check_path(request.target, present=False)
+    require(request.target != request.source and request.source not in request.target.parents and
+            request.target not in request.source.parents and request.source.is_dir(), 'SOURCE_TARGET_OVERLAP')
+    verify_source(request, host)
+    ref = f'refs/heads/{request.branch}'
+    git_read(host, request.source, 'check-ref-format', ref)
+    verify_origin(request, host)
+    controls = {path: file_bytes(request.source / path, 512 * 1024) for path in CONTROL_FILES}
+    verify_controls(host, request.source, request.main, controls)
+    require(file_bytes(Path(__file__).resolve(), 512 * 1024) == controls[KICKOFF], 'KICKOFF_VERSION_MISMATCH')
+    paths = hook_paths(controls[POLICY], issue_body(request, host), request.branch)
+    verify_remote(request, host, ref)
+    check_refs, worktrees, owners = worktree_inventory(request, host, ref)
+    local = 'absent'
+    if owners:
+        require(request.mode == 'resume', 'WORKTREE_OWNER_REFUSED')
+        verify_owner(request, ref, check_refs, owners)
+        local = request.head
+        verify_target(request, host, controls, paths, local)
+    else:
+        require(not exists(request.target) and not check_refs and request.receipt == 'absent', 'TARGET_OR_BRANCH_EXISTS')
+        require(request.mode == 'resume' or len(worktrees) == 1, 'ISOLATED_SOURCE_REQUIRED')
+    bootstrap = evidence(host.helper(request, controls[BOOTSTRAP], local, request.receipt, False), request, False)
+    expected = request.head or request.main
+    verify_target(request, host, controls, paths, expected)
+    preflight = evidence(host.helper(request, controls[BOOTSTRAP], expected, request.receipt, True), request, True)
+    report = {'status': 'PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED', 'issue': request.issue,
+            'body_sha256': request.body_sha256, 'branch': request.branch, 'head': expected, 'main': request.main,
+            'worktree': str(request.target), 'receipt': 'absent' if request.receipt == 'absent' else 'closed',
+            'bootstrap_sha256': bootstrap, 'preflight_sha256': preflight,
+            'manual_command': f'cd -- {shlex.quote(str(request.target))} && {shlex.join(launch_arguments(request.cli, request.issue))}'}
+    return report, controls, paths
+
+
+def verify_cli(request):
+    path = request.cli
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and not (before.st_mode & 0o022) and before.st_nlink == 1 and
+            before.st_uid in (0, os.getuid()) and 0 < before.st_size <= 512 * 1024 * 1024, 'CLI_IDENTITY')
+    identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    deadline = time.monotonic() + 15
+    checksum = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), 'rb') as file:
+        total = 0
+        require(identity(before) == identity(os.fstat(file.fileno())), 'CLI_CHANGED')
+        while chunk := file.read(1024 * 1024):
+            total += len(chunk)
+            require(total <= before.st_size and time.monotonic() < deadline, 'CLI_BOUND')
+            checksum.update(chunk)
+        require(total == before.st_size and identity(before) == identity(os.fstat(file.fileno())) == identity(path.lstat()) and
+                checksum.hexdigest() == request.cli_sha256, 'CLI_CHANGED')
+
+
+def absolute_argument(value):
+    path = Path(value)
+    if not path.is_absolute() or str(path) != value:
+        raise argparse.ArgumentTypeError('use a canonical absolute path')
+    return path
+
+
+def main(argv=None, host=None):
+    parser = KickoffArguments(description=__doc__, allow_abbrev=False)
+    parser.add_argument('mode', choices=('new', 'resume'))
+    parser.add_argument('--issue', type=int, required=True)
+    for name in ('body-sha256', 'cli-sha256', 'branch', 'main'):
+        parser.add_argument(f'--{name}', required=True)
+    for name in ('source', 'target', 'cli', 'gh'):
+        parser.add_argument(f'--{name}', type=absolute_argument, required=True)
+    parser.add_argument('--head')
+    parser.add_argument('--receipt', default='absent')
+    for name in ('isolated-source', 'prior-writer-stopped', 'launch'):
+        parser.add_argument(f'--{name}', action='store_true')
+    request = parser.parse_args(argv)
+    host = host or Local()
+    try:
+        report, controls, paths = prepare(request, host)
+        if request.launch and host.can_launch():
+            issue_body(request, host)
+            verify_cli(request)
+            verify_launch_state(request, host, controls, paths)
+            print(json.dumps(report), flush=True)
+            host.launch(request.target, launch_arguments(request.cli, request.issue))
+        else:
+            report['launch'] = 'MANUAL_COMMAND_REQUIRED' if request.launch else 'PREPARE_ONLY'
+            print(json.dumps(report))
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, SyntaxError, RecursionError, subprocess.SubprocessError) as error:
+        reason = str(error) if isinstance(error, Refused) else 'LOCAL_INPUT_OR_PROCESS_UNAVAILABLE'
+        print(f'GF_KICKOFF_REFUSED {reason}. Preserve existing work and receipts.', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
