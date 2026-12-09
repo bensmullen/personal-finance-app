@@ -16,7 +16,7 @@ const base = "b".repeat(40);
 const changed = "c".repeat(40);
 const pr = {
   number: 413, state: "open",
-  head: { sha: head, ref: "codex/fixture", repo },
+  head: { sha: head, ref: "codex/fixture-61", repo },
   base: { sha: base, ref: "main", repo },
 };
 const workflow = { id: 20, name: "test-and-deploy", path: ".github/workflows/test.yml" };
@@ -296,9 +296,58 @@ it("uses trusted main observer code on the completed PR event and grants only re
 
 const now = Date.parse("2026-12-09T22:00:00Z");
 const pointer = (id: string) => ({ id, digest: createHash("sha256").update(id).digest("hex") });
-const gates = () => Object.fromEntries((reviewGates as string[]).map((id) => [id, { status: "ACCEPTED", evidence: pointer(id) }]));
+type FixtureRef = ReturnType<typeof pointer>;
+type FixtureCurrent = { revision: number; body: string; base: string; candidate: string | null };
+type FixtureGate = { status: string; evidence: FixtureRef; applicability?: {
+  selected: boolean | null; independentlyRequired: boolean; selectionEvidence: FixtureRef;
+} };
+const gates = (): Record<string, FixtureGate> => Object.fromEntries((reviewGates as string[])
+  .map<[string, FixtureGate]>((id) => [id, { status: "ACCEPTED", evidence: pointer(id) }]));
 
-function task(issue: number, candidate: string | null = null) {
+type FixtureCheckpoint = {
+  checkpoint?: FixtureRef;
+  lineage: FixtureRef;
+  unresolved: FixtureRef[];
+  current: FixtureCurrent;
+  clean: boolean;
+  stopped: boolean;
+  receipt: string;
+};
+type FixtureRepair = FixtureCheckpoint & {
+  root: string;
+  sameRootRepairs: number;
+  failure: FixtureRef;
+  closure: FixtureRef | null;
+};
+type FixtureTask = {
+  repository: string;
+  issue: number;
+  branch: string;
+  current: FixtureCurrent;
+  reviewed: FixtureCurrent;
+  at: number;
+  issueEvidence: FixtureRef;
+  state: string;
+  risk: string;
+  required: boolean;
+  coherent: boolean;
+  independent: boolean;
+  priority: number;
+  queuedAt: number;
+  goal: { issue: number; revision: number; control: string };
+  approved: { goal: number; revision: number; control: string; decision: FixtureRef; plan: FixtureRef; decisions: FixtureRef[] };
+  steps: FixtureRef[];
+  gates: FixtureRef[];
+  v3: { evidence: FixtureRef; body: string; branch: string };
+  scope: { paths: string[]; resources: string[]; evidence: FixtureRef };
+  requiredPaths: string[];
+  dependencies: { issue: number; current: FixtureCurrent }[];
+  acceptance?: { status: string; current: FixtureCurrent; gates: Record<string, FixtureGate>; evidence: FixtureRef };
+  repair?: FixtureRepair;
+  continuation?: FixtureCheckpoint;
+};
+
+function task(issue: number, candidate: string | null = null): FixtureTask {
   const current = { revision: 1, body: pointer(`body-${issue}`).digest, base, candidate };
   const branch = `codex/fixture-${issue}`;
   const paths = [`src/domain/task-${issue}.ts`];
@@ -307,18 +356,17 @@ function task(issue: number, candidate: string | null = null) {
     goal: { issue: 362, revision: 1, control: pointer("goal").digest },
     approved: { goal: 362, revision: 1, control: pointer("goal").digest, decision: pointer("pm"),
       plan: pointer("register"), decisions: [pointer("settled")] },
-    steps: [pointer(`criterion-${issue}`)], gates: [] as ReturnType<typeof pointer>[],
+    steps: [pointer(`criterion-${issue}`)], gates: [],
     v3: { evidence: pointer(`v3-${issue}`), body: current.body, branch },
     scope: { paths, resources: [`state-${issue}`], evidence: pointer(`scope-${issue}`) }, requiredPaths: paths,
-    dependencies: [] as { issue: number; current: typeof current }[] };
+    dependencies: [] };
 }
 
-function snapshot(tasks: ReturnType<typeof task>[]) {
+function snapshot(tasks: FixtureTask[]) {
   return { schema: "GF_SCHEDULER_V1", repository, now, main: base, tasks,
     capacity: { at: now, evidence: pointer("capacity"), writers: [] as { issue: number; branch: string;
-      scope: ReturnType<typeof task>["scope"] }[], readers: 0,
-    outcomes: [] as { issue: number; current: ReturnType<typeof task>["current"]; status: string;
-      evidence: ReturnType<typeof pointer> }[] } };
+      scope: FixtureTask["scope"] }[], readers: 0,
+    outcomes: [] as { issue: number; current: FixtureCurrent; status: string; evidence: FixtureRef }[] } };
 }
 
 it("batches steps from one approved capability and ranks the required downstream chain", () => {
@@ -383,15 +431,23 @@ it("reviews exact waiting outcomes first and holds on saturation even when evide
   ] });
 });
 
+function repairRecord(current: FixtureCurrent, failure = pointer("failure"), closure = pointer("sibling-audit")) {
+  return { root: "root-cause", sameRootRepairs: 0, current, clean: true, stopped: true,
+    receipt: "closed", failure, closure, checkpoint: pointer("checkpoint"),
+    lineage: pointer("lineage"), unresolved: [pointer("unmet")] };
+}
+
 it("requires affected-contract closure and a stopped checkpoint before one same-issue repair", () => {
   const item = task(50, head);
-  const repair = { root: "root-cause", sameRootRepairs: 0, current: item.current, clean: true, stopped: true,
-    receipt: "closed", failure: pointer("failure"), closure: pointer("sibling-audit"), checkpoint: pointer("checkpoint"),
-    lineage: pointer("lineage"), unresolved: [pointer("unmet")] };
+  const repair = repairRecord(item.current);
   const withRepair = { ...item, repair };
-  expect(schedule(snapshot([withRepair])).next).toMatchObject({ action: "repair", issue: 50,
+  const reconciled = { issues: new Set([item.issue]), failures: new Map([[item.issue, {
+    digest: repair.failure.digest, closure: repair.closure,
+  }]]) };
+  expect(schedule(snapshot([withRepair])).held).toEqual([{ issue: 50, reason: "REPAIR_REVIEW_REQUIRED" }]);
+  expect(schedule(snapshot([withRepair]), undefined, reconciled).next).toMatchObject({ action: "repair", issue: 50,
     current: item.current, unresolved: repair.unresolved, checkpoint: repair.checkpoint, actual_budget: null });
-  expect(schedule(snapshot([{ ...withRepair, repair: { ...repair, stopped: false } }])).held)
+  expect(schedule(snapshot([{ ...withRepair, repair: { ...repair, stopped: false } }]), undefined, reconciled).held)
     .toEqual([{ issue: 50, reason: "STOPPED_CHECKPOINT_UNKNOWN" }]);
   expect(schedule(snapshot([{ ...withRepair, repair: { ...repair, closure: null } }])).held)
     .toEqual([{ issue: 50, reason: "REVIEW_CONTRACT_AND_SIBLING_FAILURES" }]);
@@ -399,7 +455,7 @@ it("requires affected-contract closure and a stopped checkpoint before one same-
   const continuation = { ...item, continuation: repair };
   expect(schedule(snapshot([continuation])).next).toMatchObject({ action: "prepare", checkpoint: repair.checkpoint,
     unresolved: repair.unresolved, lineage: repair.lineage });
-  expect(schedule(snapshot([{ ...withRepair, repair: { ...repair, sameRootRepairs: 2 } }])).held)
+  expect(schedule(snapshot([{ ...withRepair, repair: { ...repair, sameRootRepairs: 2 } }]), undefined, reconciled).held)
     .toEqual([{ issue: 50, reason: "REASSESS_SAME_ROOT" }]);
 });
 
@@ -409,10 +465,16 @@ function envelope(observation: unknown, id = "action-artifact") {
 
 function reconciliation(attempt: number | null = 1) {
   return { schema: "GF_RECONCILE_V1", repository, snapshot: snapshot([task(61, head), task(62)]),
-    current: [{ repository, issue: 61, pr: pr.number, state: "open", branch: "codex/fixture-61", head, base,
+    current: [{ repository, issue: 61, pr: pr.number, state: "open", branch: pr.head.ref, head, base,
       run: attempt === null ? null : run.id, attempt, at: now, evidence: pointer("live-pr-and-attempt") }],
     observations: [] as ReturnType<typeof envelope>[],
     reviews: [] as Record<string, unknown>[], retained: [], previous: null };
+}
+
+function disposition(input: ReturnType<typeof reconciliation>, attachment: ReturnType<typeof envelope>, status: string,
+  gateEvidence: Record<string, FixtureGate> | null, evidence: FixtureRef) {
+  const { issue, pr, head, base, run, attempt } = input.current[0]!;
+  return { issue, pr, head, base, run, attempt, observation: attachment.digest, status, gates: gateEvidence, evidence };
 }
 
 it("reconciles the real observer shape with independent exact-head evidence and a stable no-change summary", async () => {
@@ -428,13 +490,133 @@ it("reconciles the real observer shape with independent exact-head evidence and 
     } });
   expect(reconcile({ ...input, observations: input.observations.reverse(), previous: result.summary, retained: result.retained }))
     .toMatchObject({ action: "quiet", summary: result.summary, retained: result.retained });
-  const review = { ...input.current[0], observation: attachment.digest, status: "ACCEPTED",
-    gates: gates(), evidence: pointer("review") };
-  const { repository: _repository, at: _at, state: _state, branch: _branch, ...reviewFields } = review;
+  const reviewFields = disposition(input, attachment, "ACCEPTED", gates(), pointer("review"));
   expect(reconcile({ ...input, reviews: [reviewFields] })).toMatchObject({ action: "prepare", next: { issue: 62 },
     queue: [{ review: "ACCEPTED" }] });
   expect(reconcile({ ...input, reviews: [{ ...reviewFields, gates: {} }] })).toMatchObject({ action: "review",
     queue: [{ review: "NOT_REVIEWED", reason: "REVIEW_EVIDENCE_UNKNOWN_OR_STALE" }] });
+});
+
+it("requires independent selection and obligation evidence for unselected plan and traceability gates", async () => {
+  const attachment = envelope(await observeCI(manual, provider()));
+  const input = reconciliation();
+  input.observations = [attachment];
+  const unselected = { status: "NOT_APPLICABLE", evidence: pointer("reviewed-absence-of-obligation"),
+    applicability: { selected: false, independentlyRequired: false, selectionEvidence: pointer("workflow-selection") } };
+  const gateEvidence = { ...gates(), plan: unselected, traceability: unselected,
+    engineering: { status: "NOT_APPLICABLE", evidence: pointer("no-engineering-obligation") } };
+  const review = disposition(input, attachment, "ACCEPTED", gateEvidence, pointer("review"));
+  expect(reconcile({ ...input, reviews: [review] })).toMatchObject({ action: "prepare", next: { issue: 62 },
+    queue: [{ review: "ACCEPTED" }] });
+  const predecessor = task(63, head);
+  predecessor.state = "closed";
+  predecessor.acceptance = { status: "ACCEPTED", current: predecessor.current, gates: gateEvidence, evidence: review.evidence };
+  const dependent = task(64);
+  dependent.dependencies.push({ issue: predecessor.issue, current: predecessor.current });
+  expect(schedule(snapshot([predecessor, dependent])).next).toMatchObject({ action: "prepare", issue: 64 });
+
+  const { selectionEvidence: _proof, ...withoutProof } = unselected.applicability;
+  for (const refused of [
+    { plan: { status: "NOT_APPLICABLE", evidence: unselected.evidence } },
+    { plan: { ...unselected, applicability: withoutProof } },
+    { plan: { ...unselected, applicability: { ...unselected.applicability, selected: true } } },
+    { traceability: { ...unselected, applicability: { ...unselected.applicability, selected: null } } },
+    { traceability: { ...unselected, applicability: { ...unselected.applicability, independentlyRequired: true } } },
+    { integration_sha: unselected },
+    { selection_and_shard_receipts: unselected },
+  ]) {
+    expect(reconcile({ ...input, reviews: [{ ...review, gates: { ...gateEvidence, ...refused } }] })).toMatchObject({
+      action: "review", queue: [{ review: "NOT_REVIEWED", reason: "REVIEW_EVIDENCE_UNKNOWN_OR_STALE" }],
+    });
+  }
+});
+
+async function failedAttempt(attempt = 1) {
+  const failedRun = { ...run, conclusion: "failure", run_attempt: attempt };
+  const failedJobs = [job(31, "test", "failure"), job(35, "typecheck", "failure")]
+    .map((item) => ({ ...item, run_attempt: attempt }));
+  return envelope(await observeCI(manual, provider({ runs: [[failedRun]], details: [failedRun], jobs: failedJobs })));
+}
+
+async function reviewedRepair() {
+  const input = reconciliation();
+  const attachment = await failedAttempt();
+  const closure = pointer("reviewed-same-issue-closure");
+  const review = disposition(input, attachment, "REPAIR_REVIEWED", null, closure);
+  const item = input.snapshot.tasks[0]!;
+  const repair = repairRecord(item.current, { id: "failed-attempt", digest: attachment.digest }, closure);
+  item.repair = repair;
+  input.observations = [attachment];
+  input.reviews = [review];
+  return { input, attachment, review, item, repair };
+}
+
+it("requires an independently released review slot for a reviewed same-issue repair and retains the failure reference", async () => {
+  const { input, attachment, item, repair } = await reviewedRepair();
+  input.snapshot.capacity.outcomes.push({ issue: item.issue, current: item.current, status: "failure",
+    evidence: pointer("review-slot-outstanding") });
+  const outstanding = reconcile(input);
+  expect(outstanding).toMatchObject({ action: "prepare", next: { issue: 62 }, capacity: { outcomes: 1 },
+    held: [{ issue: 61, reason: "REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING" }],
+    queue: [{ classification: "REVIEW_FAILURE", review: "REPAIR_REVIEWED" }] });
+  expect(reconcile({ ...input, snapshot: { ...input.snapshot, tasks: [item] } }).action).toBe("hold");
+  expect(input.snapshot.capacity.outcomes).toHaveLength(1);
+
+  const capacity = { ...input.snapshot.capacity, outcomes: [], evidence: pointer("review-slot-release-recorded") };
+  const released = { ...input, snapshot: { ...input.snapshot, capacity }, retained: outstanding.retained };
+  expect(reconcile({ ...released, snapshot: { ...released.snapshot, capacity: { ...capacity, at: now - 3_600_001 } } }))
+    .toMatchObject({ action: "hold", capacity: null, held: expect.arrayContaining([{ issue: 61, reason: "CAPACITY_UNKNOWN" }]) });
+  const ready = reconcile(released);
+  expect(ready).toMatchObject({ action: "repair", next: { issue: 61, current: item.current, failure: repair.failure,
+    closure: repair.closure, checkpoint: repair.checkpoint }, capacity: { outcomes: 0 }, queue: [{
+    observation: { digest: attachment.digest, evidence: attachment.evidence }, reviewer: repair.closure,
+  }], retained: outstanding.retained, selected_links: { jobs: expect.arrayContaining([
+    expect.objectContaining({ name: "typecheck", conclusion: "failure" }),
+  ]) } });
+  expect(reconcile({ ...released, observations: [] })).toMatchObject({ action: "prepare", next: { issue: 62 },
+    retained: outstanding.retained });
+});
+
+it("holds repairs with mismatched failure or closure, missing checkpoint, or two same-root repairs", async () => {
+  const { input, item, repair } = await reviewedRepair();
+  const { checkpoint: _checkpoint, ...withoutCheckpoint } = repair;
+  for (const [record, reason] of [
+    [{ ...repair, failure: pointer("unrelated-failure") }, "REPAIR_FAILURE_OR_CLOSURE_MISMATCH"],
+    [{ ...repair, closure: { ...repair.closure, id: "unrelated-closure" } }, "REPAIR_FAILURE_OR_CLOSURE_MISMATCH"],
+    [withoutCheckpoint, "STOPPED_CHECKPOINT_UNKNOWN"],
+    [{ ...repair, sameRootRepairs: 2 }, "REASSESS_SAME_ROOT"],
+  ] as const) {
+    item.repair = record;
+    expect(reconcile(input)).toMatchObject({ action: "prepare", next: { issue: 62 }, held: [{ issue: 61, reason }] });
+  }
+  expect(reconcile({ ...input, snapshot: { ...input.snapshot, tasks: [item] } })).toMatchObject({ action: "decision",
+    held: [{ issue: 61, reason: "REASSESS_SAME_ROOT" }] });
+});
+
+it("refuses repair from a stale or ambiguous review or a changed head or attempt", async () => {
+  const { input, item, attachment, review, repair } = await reviewedRepair();
+  for (const [reviews, reason] of [
+    [[{ ...review, head: changed }], "REVIEW_EVIDENCE_UNKNOWN_OR_STALE"],
+    [[review, { ...review, evidence: pointer("conflicting-review") }], "REVIEW_AMBIGUOUS"],
+  ] as const) {
+    expect(reconcile({ ...input, reviews })).toMatchObject({ action: "review",
+      held: [{ issue: 61, reason: "REPAIR_REVIEW_REQUIRED" }], queue: [{ reason }] });
+  }
+
+  const newer = await failedAttempt(2);
+  input.current[0]!.attempt = 2;
+  input.observations = [attachment, newer];
+  expect(reconcile(input)).toMatchObject({ action: "review", superseded: 1,
+    queue: [{ reason: "REVIEW_EVIDENCE_UNKNOWN_OR_STALE" }] });
+  input.reviews = [disposition(input, newer, "REPAIR_REVIEWED", null, repair.closure)];
+  expect(reconcile(input)).toMatchObject({ action: "prepare", next: { issue: 62 },
+    held: [{ issue: 61, reason: "REPAIR_FAILURE_OR_CLOSURE_MISMATCH" }] });
+
+  input.current[0]!.head = changed;
+  item.current = { ...item.current, candidate: changed };
+  item.reviewed = item.current;
+  expect(reconcile(input)).toMatchObject({ action: "prepare", next: { issue: 62 },
+    queue: [{ reason: "OBSERVATION_SUPERSEDED_OR_PARTIAL" }] });
 });
 
 it("refuses forged, conflicting and superseded callbacks without starving another issue", async () => {

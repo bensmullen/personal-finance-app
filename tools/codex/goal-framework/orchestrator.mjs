@@ -150,16 +150,14 @@ export function reconcile(input, ports) {
     window.set(entry.id, entry);
   }
   requireInput(window.size <= maxRecords, 'RETAINED_WINDOW_FULL');
-  const pendingIssues = new Set(input.current.filter((entry) => !queue.some((row) => row.pr === entry.pr &&
-    row.issue === entry.issue && row.review === 'REPAIR_REVIEWED')).map((entry) => entry.issue));
-  const plan = schedule(input.snapshot, ports, pendingIssues);
+  const failures = new Map(queue.filter((row) => row.review === 'REPAIR_REVIEWED')
+    .map((row) => [row.issue, { digest: row.observation.digest, closure: row.reviewer }]));
+  const plan = schedule(input.snapshot, ports, { issues: new Set(currentByIssue.keys()), failures });
   const pending = queue.find((row) => row.review === 'NOT_REVIEWED' && row.classification !== 'HELD');
   const decision = queue.find((row) => row.review === 'DECISION_NEEDED');
   let next = pending ? { action: 'review', pr: pending.pr, issue: pending.issue } :
     decision ? { action: 'decision', pr: decision.pr, issue: decision.issue } : plan.next;
   const subject = queue.find((row) => row.issue === next.issue || current.get(row.pr)?.some((entry) => entry.issue === next.issue));
-  if ((next.action === 'repair' && subject && subject.review !== 'REPAIR_REVIEWED') ||
-      (next.action === 'prepare' && subject) || (next.action === 'review' && !pending)) next = { action: 'hold' };
   if (next.action === 'hold' && plan.held.some(({ reason }) => ['UNRESOLVED_GATES', 'REASSESS_SAME_ROOT',
     'REVIEW_CONTRACT_AND_SIBLING_FAILURES', 'OUTCOME_SCOPE_NOT_COHESIVE'].includes(reason))) next = { action: 'decision' };
   if (next.action === 'quiet' && (unbound || queue.some((row) => row.review !== 'ACCEPTED'))) next = { action: 'hold' };

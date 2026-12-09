@@ -42,6 +42,8 @@ class Host(module.Local):
         self.launches = []
         self.helpers = []
         self.body = BODY
+        self.issue_reads = 0
+        self.on_final_lookup = None
         self.foreground = False
         self.git = str(sandbox / 'git-proxy')
         self.env['GF_FIXTURE_REMOTE'] = str(remote)
@@ -60,6 +62,9 @@ exec /usr/bin/git "$@"
         Path(self.git).chmod(0o700)
 
     def issue(self, request):
+        self.issue_reads += 1
+        if self.on_final_lookup and self.issue_reads == 2:
+            self.on_final_lookup()
         return {'number': request.issue, 'url': f'{module.API}/issues/{request.issue}',
                 'html_url': f'{module.WEB}/issues/{request.issue}', 'state': 'open', 'locked': False,
                 'body': self.body}
@@ -211,7 +216,49 @@ def refusals(root):
     return found
 
 
+def final_lookup_refusal(root, scenario):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    code, _, error = call(host, source, main, cli, target)
+    assert code == 0, error
+    head = publish(target, remote)
+    pin = receipt(target, main)
+    runtime = target / '.codex/runtime'
+    prior_receipt = (runtime / 'state.json').read_bytes()
+
+    def change():
+        if scenario == 'dirty':
+            (target / 'changed').touch()
+        elif scenario == 'prepared':
+            (runtime / 'another.json').write_text(json.dumps(dict(json.loads(prior_receipt), PREPARED=True)))
+        elif scenario == 'tracking':
+            git(source, 'update-ref', f'refs/remotes/origin/{BRANCH}', main)
+        elif scenario == 'remote-feature':
+            git(remote, 'update-ref', f'refs/heads/{BRANCH}', main)
+        elif scenario == 'remote-main':
+            git(remote, 'update-ref', 'refs/heads/main', head)
+        elif scenario == 'source':
+            (source / 'changed').touch()
+        else:
+            raise AssertionError(scenario)
+
+    host.issue_reads = 0
+    host.on_final_lookup = change
+    host.foreground = True
+    code, report, error = call(host, source, main, cli, target, 'resume', head, ['--receipt', pin, '--launch'])
+    assert code == 1 and report is None and not host.launches, (code, report, error)
+    assert host.issue_reads == 2 and host.helpers == [False, True, False, True]
+    assert git(target, 'rev-parse', 'HEAD') == head and (runtime / 'state.json').read_bytes() == prior_receipt
+    return error.split()[1].removesuffix('.')
+
+
 with TemporaryDirectory(prefix='pfm-manual-') as directory:
     root = Path(directory).resolve()
-    result = prepare_and_resume(root) if sys.argv[1] == 'round-trip' else refusals(root)
+    mode = sys.argv[1]
+    if mode == 'round-trip':
+        result = prepare_and_resume(root)
+    elif mode == 'refusals':
+        result = refusals(root)
+    else:
+        result = final_lookup_refusal(root, mode)
     print(json.dumps(result))

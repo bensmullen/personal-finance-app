@@ -25,10 +25,17 @@ export const reviewGates = Object.freeze(['integration_sha', 'selection_and_shar
 
 // Gate dispositions and their references are independent reviewer inputs.
 export function reviewComplete(gates) {
-  return fields(gates, reviewGates) && reviewGates.every((gate) =>
-    fields(gates[gate], ['status', 'evidence']) && ref(gates[gate].evidence) &&
-    (gates[gate].status === 'ACCEPTED' || (['engineering', 'financial', 'uat'].includes(gate) &&
-      gates[gate].status === 'NOT_APPLICABLE')));
+  return fields(gates, reviewGates) && reviewGates.every((gate) => {
+    const record = gates[gate];
+    if (!ref(record?.evidence)) return false;
+    if (record.status === 'ACCEPTED') return fields(record, ['status', 'evidence']);
+    if (record.status !== 'NOT_APPLICABLE') return false;
+    if (['engineering', 'financial', 'uat'].includes(gate)) return fields(record, ['status', 'evidence']);
+    return ['plan', 'traceability'].includes(gate) && fields(record, ['status', 'evidence', 'applicability']) &&
+      fields(record.applicability, ['selected', 'independentlyRequired', 'selectionEvidence']) &&
+      record.applicability.selected === false && record.applicability.independentlyRequired === false &&
+      ref(record.applicability.selectionEvidence);
+  });
 }
 
 const branchName = (branch) => typeof branch === 'string' && branch.length <= 200 &&
@@ -127,21 +134,25 @@ function stoppedCheckpoint(task, record, ports) {
   }
 }
 
-function repair(task, ports) {
+function repair(task, ports, reviewedFailure) {
   const record = task.repair;
   if (!record) {
+    requireInput(!reviewedFailure, 'REPAIR_RECORD_MISSING');
     if (task.continuation) stoppedCheckpoint(task, task.continuation, ports);
     return null;
   }
   requireInput(key(record.root) && bounded(record.sameRootRepairs, 100) && ref(record.failure), 'REPAIR_EVIDENCE_UNKNOWN');
-  if (record.sameRootRepairs >= 2) return 'REASSESS_SAME_ROOT';
   requireInput(ref(record.closure), 'REVIEW_CONTRACT_AND_SIBLING_FAILURES');
+  requireInput(reviewedFailure, 'REPAIR_REVIEW_REQUIRED');
+  requireInput(record.failure.digest === reviewedFailure.digest && sameRef(record.closure, reviewedFailure.closure),
+    'REPAIR_FAILURE_OR_CLOSURE_MISMATCH');
+  if (record.sameRootRepairs >= 2) return 'REASSESS_SAME_ROOT';
   stoppedCheckpoint(task, record, ports);
   return 'SAME_ISSUE_REPAIR';
 }
 
 // Advisory snapshot only. Closed state is scheduling input, never acceptance.
-export function schedule(snapshot, ports, defer = new Set()) {
+export function schedule(snapshot, ports, reconciliation = null) {
   canonicalJson(snapshot, 512 * 1024);
   requireInput(snapshot.schema === 'GF_SCHEDULER_V1' && snapshot.repository === repository &&
     positive(snapshot.now) && sha(snapshot.main) && inventory(snapshot.tasks, (task) => positive(task?.issue)), 'SNAPSHOT_INVALID');
@@ -151,6 +162,9 @@ export function schedule(snapshot, ports, defer = new Set()) {
   const tasks = new Map([...groups].filter(([, rows]) => rows.length === 1).map(([issue, [task]]) => [issue, task]));
   let available;
   try { available = capacity(snapshot.capacity, now); } catch { available = null; }
+  // Only current, independently recorded outstanding review slots consume capacity.
+  const outcomes = [...(available?.outcomes ?? [])].sort((a, b) => a.issue - b.issue);
+  const outcomeIssues = new Set(outcomes.map((outcome) => outcome.issue));
   const held = new Map([...groups].filter(([, rows]) => rows.length > 1).map(([issue]) => [issue, 'AMBIGUOUS_TASK']));
   const dependencies = new Map();
   const repairs = new Map();
@@ -169,13 +183,17 @@ export function schedule(snapshot, ports, defer = new Set()) {
         accepted.add(issue);
       } else {
         requireInput(task.state === 'open', 'TASK_STATE_UNKNOWN');
-        repairs.set(issue, repair(task, ports));
+        const failure = reconciliation?.failures.get(issue);
+        requireInput(!failure || !outcomeIssues.has(issue), 'REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING');
+        repairs.set(issue, repair(task, ports, failure));
       }
     } catch (error) {
       const safe = ['AMBIGUOUS_BRANCH', 'TASK_AUTHORITY_UNKNOWN_OR_STALE', 'GOAL_APPROVAL_UNKNOWN_OR_STALE',
         'V3_SCOPE_OR_OWNERSHIP_UNKNOWN', 'V3_MISMATCH', 'ALIGNMENT_MISMATCH', 'BASE_CHANGED', 'DEPENDENCY_INVENTORY',
         'DEPENDENCY_ACCEPTANCE_UNKNOWN', 'TASK_STATE_UNKNOWN', 'REPAIR_EVIDENCE_UNKNOWN',
-        'REVIEW_CONTRACT_AND_SIBLING_FAILURES', 'CHECKPOINT_MISMATCH', 'STOPPED_CHECKPOINT_UNKNOWN'];
+        'REVIEW_CONTRACT_AND_SIBLING_FAILURES', 'CHECKPOINT_MISMATCH', 'STOPPED_CHECKPOINT_UNKNOWN',
+        'REPAIR_RECORD_MISSING', 'REPAIR_REVIEW_REQUIRED', 'REPAIR_FAILURE_OR_CLOSURE_MISMATCH',
+        'REVIEWED_FAILURE_SLOT_STILL_OUTSTANDING'];
       held.set(issue, safe.includes(error?.message) ? error.message : 'VALIDATION_REFUSED');
     }
   }
@@ -212,15 +230,13 @@ export function schedule(snapshot, ports, defer = new Set()) {
       Math.max(0, ...(dependents.get(issue) ?? []).map(requiredDepth)));
     return depths.get(issue);
   }
-  const outcomes = [...(available?.outcomes ?? [])].sort((a, b) => a.issue - b.issue);
-  const outcomeIssues = new Set(outcomes.map((outcome) => outcome.issue));
   const candidates = [];
   for (const [issue, task] of tasks) {
     if (held.has(issue) || accepted.has(issue) || outcomeIssues.has(issue)) continue;
     const sizing = taskRationale(task);
     const remedy = repairs.get(issue);
     let reason;
-    if (defer.has(issue)) reason = 'CURRENT_OUTCOME_AWAITS_DISPOSITION';
+    if (reconciliation?.issues.has(issue) && !reconciliation.failures.has(issue)) reason = 'CURRENT_OUTCOME_AWAITS_DISPOSITION';
     else if (task.gates.length) reason = 'UNRESOLVED_GATES';
     else if (remedy === 'REASSESS_SAME_ROOT' || ['reuse', 'split'].includes(sizing.sizing)) reason = remedy ?? sizing.reason;
     else if (task.current.candidate !== null && !remedy && !task.continuation) reason = 'STOPPED_CHECKPOINT_UNKNOWN';
@@ -239,9 +255,9 @@ export function schedule(snapshot, ports, defer = new Set()) {
   candidates.sort((a, b) => Number(Boolean(b.remedy)) - Number(Boolean(a.remedy)) ||
     requiredDepth(b.task.issue) - requiredDepth(a.task.issue) || agedPriority(b.task) - agedPriority(a.task) ||
     a.task.queuedAt - b.task.queuedAt || a.task.issue - b.task.issue);
-  const review = outcomes.find((outcome) => ['review', 'failure'].includes(outcome.status) &&
+  const review = !reconciliation && outcomes.find((outcome) => ['review', 'failure'].includes(outcome.status) &&
     !held.has(outcome.issue) && sameTask(outcome.current, tasks.get(outcome.issue)?.current));
-  for (const outcome of outcomes) if (!sameTask(outcome.current, tasks.get(outcome.issue)?.current)) {
+  for (const outcome of outcomes) if (!held.has(outcome.issue) && !sameTask(outcome.current, tasks.get(outcome.issue)?.current)) {
     held.set(outcome.issue, 'OUTCOME_EVIDENCE_STALE_OR_UNKNOWN');
   }
   const best = candidates[0];

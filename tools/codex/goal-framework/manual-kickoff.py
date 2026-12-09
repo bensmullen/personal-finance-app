@@ -290,11 +290,14 @@ def verify_target(request, host, controls, paths, expected):
     root = request.target
     check_path(root)
     verify_config(host, root)
+    git_dir = Path(git_text(host, root, 'rev-parse', '--absolute-git-dir'))
     require(git_text(host, root, 'rev-parse', '--show-toplevel') == str(root) and
             git_text(host, root, 'symbolic-ref', 'HEAD') == f'refs/heads/{request.branch}' and
             git_text(host, root, 'rev-parse', 'HEAD') == expected and
             git_text(host, root, 'rev-parse', '--path-format=absolute', '--git-common-dir') == str(request.source / '.git') and
-            git_text(host, root, 'rev-parse', '--absolute-git-dir') != str(request.source / '.git'), 'TARGET_IDENTITY')
+            git_dir != request.source / '.git', 'TARGET_IDENTITY')
+    require(not any(exists(git_dir / name) for name in ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD',
+                'REVERT_HEAD', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE', 'index.lock')), 'TARGET_OPERATION_IN_PROGRESS')
     require(not git_read(host, root, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
             'TARGET_DIRTY')
     verify_controls(host, root, expected, {path: controls[path] for path in (CONFIG, POLICY)})
@@ -328,6 +331,65 @@ def evidence(output, request, preflight):
     return sha256(output)
 
 
+def verify_source(request, host):
+    source = request.source
+    check_path(source)
+    verify_config(host, source)
+    require(git_text(host, source, 'rev-parse', '--show-toplevel') == str(source) and
+            git_text(host, source, 'rev-parse', '--absolute-git-dir') == str(source / '.git') and
+            git_text(host, source, 'rev-parse', 'HEAD') == request.main and
+            not git_read(host, source, 'status', '--porcelain=v1', '--untracked-files=all'), 'MERGED_SOURCE_REQUIRED')
+    pin_receipt(source, request.branch, request.issue, 'absent')
+    check_path(source / '.git')
+    require(not exists(source / '.git/objects/info/alternates'), 'SOURCE_OBJECT_ALIAS')
+
+
+def verify_origin(request, host):
+    source = request.source
+    origin = git_text(host, source, 'remote', 'get-url', '--all', 'origin')
+    require(origin in ORIGINS and origin == git_text(host, source, 'remote', 'get-url', '--push', '--all', 'origin') and
+            git_text(host, source, 'config', '--local', '--get-all', 'remote.origin.fetch') ==
+            '+refs/heads/*:refs/remotes/origin/*', 'ORIGIN_REFUSED')
+
+
+def verify_remote(request, host, ref):
+    expected = [f'{request.main}\trefs/heads/main']
+    if request.head:
+        expected.append(f'{request.head}\t{ref}')
+    remote = git_text(host, request.source, 'ls-remote', '--refs', '--sort=refname', 'origin', 'refs/heads/main', ref)
+    require(remote.splitlines() == sorted(expected, key=lambda line: line.split('\t')[1]), 'REMOTE_REF_CHANGED')
+
+
+def worktree_inventory(request, host, ref):
+    check_refs = git_text(host, request.source, 'for-each-ref', '--format=%(refname)', ref, f'refs/tags/{request.branch}')
+    worktrees = git_text(host, request.source, 'worktree', 'list', '--porcelain').split('\n\n')
+    owners = [record.splitlines() for record in worktrees if f'branch {ref}' in record.splitlines() or
+              f'worktree {request.target}' in record.splitlines()]
+    return check_refs, worktrees, owners
+
+
+def verify_owner(request, ref, check_refs, owners):
+    require(len(owners) == 1 and owners[0][0] == f'worktree {request.target}' and f'branch {ref}' in owners[0] and
+            check_refs == ref and not any(line.startswith(('locked', 'prunable')) for line in owners[0]),
+            'WORKTREE_OWNER_REFUSED')
+
+
+def verify_launch_state(request, host, controls, paths):
+    ref = f'refs/heads/{request.branch}'
+    verify_source(request, host)
+    verify_origin(request, host)
+    verify_remote(request, host, ref)
+    verify_controls(host, request.source, request.main, controls)
+    check_refs, _, owners = worktree_inventory(request, host, ref)
+    verify_owner(request, ref, check_refs, owners)
+    tracking_main = 'refs/remotes/origin/main'
+    tracking_feature = f'refs/remotes/origin/{request.branch}'
+    require(git_text(host, request.source, 'rev-parse', '--verify', tracking_main) == request.main and
+            git_text(host, request.source, 'for-each-ref', '--format=%(objectname)', tracking_feature) == (request.head or ''),
+            'TRACKING_REF_CHANGED')
+    verify_target(request, host, controls, paths, request.head or request.main)
+
+
 def prepare(request, host):
     require(request.issue > 0 and request.issue <= (2**53 - 1) and re.fullmatch(HASH, request.body_sha256) and
             re.fullmatch(HASH, request.cli_sha256) and request.prior_writer_stopped and
@@ -343,52 +405,35 @@ def prepare(request, host):
     check_path(request.target, present=False)
     require(request.target != request.source and request.source not in request.target.parents and
             request.target not in request.source.parents and request.source.is_dir(), 'SOURCE_TARGET_OVERLAP')
-    verify_config(host, request.source)
-    require(git_text(host, request.source, 'rev-parse', '--show-toplevel') == str(request.source) and
-            git_text(host, request.source, 'rev-parse', '--absolute-git-dir') == str(request.source / '.git') and
-            git_text(host, request.source, 'rev-parse', 'HEAD') == request.main and
-            not git_read(host, request.source, 'status', '--porcelain=v1', '--untracked-files=all'), 'MERGED_SOURCE_REQUIRED')
-    pin_receipt(request.source, request.branch, request.issue, 'absent')
+    verify_source(request, host)
     ref = f'refs/heads/{request.branch}'
     git_read(host, request.source, 'check-ref-format', ref)
-    origin = git_text(host, request.source, 'remote', 'get-url', '--all', 'origin')
-    require(origin in ORIGINS and origin == git_text(host, request.source, 'remote', 'get-url', '--push', '--all', 'origin') and
-            git_text(host, request.source, 'config', '--local', '--get-all', 'remote.origin.fetch') ==
-            '+refs/heads/*:refs/remotes/origin/*', 'ORIGIN_REFUSED')
+    verify_origin(request, host)
     controls = {path: file_bytes(request.source / path, 512 * 1024) for path in CONTROL_FILES}
     verify_controls(host, request.source, request.main, controls)
     require(file_bytes(Path(__file__).resolve(), 512 * 1024) == controls[KICKOFF], 'KICKOFF_VERSION_MISMATCH')
     paths = hook_paths(controls[POLICY], issue_body(request, host), request.branch)
-    all_refs = [f'{request.main}\trefs/heads/main']
-    if request.head:
-        all_refs.append(f'{request.head}\t{ref}')
-    remote = git_text(host, request.source, 'ls-remote', '--refs', '--sort=refname', 'origin', 'refs/heads/main', ref)
-    require(remote.splitlines() == sorted(all_refs, key=lambda line: line.split('\t')[1]), 'REMOTE_REF_CHANGED')
-    check_refs = git_text(host, request.source, 'for-each-ref', '--format=%(refname)', ref, f'refs/tags/{request.branch}')
-    worktrees = git_text(host, request.source, 'worktree', 'list', '--porcelain').split('\n\n')
-    owners = [record.splitlines() for record in worktrees if f'branch {ref}' in record.splitlines() or
-              f'worktree {request.target}' in record.splitlines()]
+    verify_remote(request, host, ref)
+    check_refs, worktrees, owners = worktree_inventory(request, host, ref)
     local = 'absent'
     if owners:
-        require(request.mode == 'resume' and len(owners) == 1 and owners[0][0] == f'worktree {request.target}' and
-                f'branch {ref}' in owners[0] and check_refs == ref and
-                not any(line.startswith(('locked', 'prunable')) for line in owners[0]), 'WORKTREE_OWNER_REFUSED')
+        require(request.mode == 'resume', 'WORKTREE_OWNER_REFUSED')
+        verify_owner(request, ref, check_refs, owners)
         local = request.head
         verify_target(request, host, controls, paths, local)
     else:
         require(not exists(request.target) and not check_refs and request.receipt == 'absent', 'TARGET_OR_BRANCH_EXISTS')
         require(request.mode == 'resume' or len(worktrees) == 1, 'ISOLATED_SOURCE_REQUIRED')
-    check_path(request.source / '.git')
-    require(not exists(request.source / '.git/objects/info/alternates'), 'SOURCE_OBJECT_ALIAS')
     bootstrap = evidence(host.helper(request, controls[BOOTSTRAP], local, request.receipt, False), request, False)
     expected = request.head or request.main
     verify_target(request, host, controls, paths, expected)
     preflight = evidence(host.helper(request, controls[BOOTSTRAP], expected, request.receipt, True), request, True)
-    return {'status': 'PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED', 'issue': request.issue,
+    report = {'status': 'PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED', 'issue': request.issue,
             'body_sha256': request.body_sha256, 'branch': request.branch, 'head': expected, 'main': request.main,
             'worktree': str(request.target), 'receipt': 'absent' if request.receipt == 'absent' else 'closed',
             'bootstrap_sha256': bootstrap, 'preflight_sha256': preflight,
             'manual_command': f'cd -- {shlex.quote(str(request.target))} && {shlex.join(launch_arguments(request.cli, request.issue))}'}
+    return report, controls, paths
 
 
 def verify_cli(request):
@@ -432,10 +477,11 @@ def main(argv=None, host=None):
     request = parser.parse_args(argv)
     host = host or Local()
     try:
-        report = prepare(request, host)
+        report, controls, paths = prepare(request, host)
         if request.launch and host.can_launch():
             issue_body(request, host)
             verify_cli(request)
+            verify_launch_state(request, host, controls, paths)
             print(json.dumps(report), flush=True)
             host.launch(request.target, launch_arguments(request.cli, request.issue))
         else:
