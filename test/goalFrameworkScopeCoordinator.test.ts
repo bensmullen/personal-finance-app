@@ -142,6 +142,96 @@ it.each([
   });
 });
 
+it("allocates bounded direct evidence across roots in both directions before cycles and repeated symbols", async () => {
+  await synthetic(async (directory, write) => {
+    const [high, lowB, lowC, zero] = ["a-root.ts", "b-root.ts", "c-root.ts", "d-zero.ts"];
+    const [first, second, neighborB, neighborC] = ["a-first.ts", "a-later.ts", "b-neighbor.ts", "c-neighbor.ts"];
+    const roots = [high, lowB, lowC, zero].map((path) => ({ path, kind: "entry" }));
+    const imports = (path: string, count = 1) => Array.from({ length: count }, (_, i) =>
+      `import { item as item${i} } from "./${path.replace(/\.ts$/, ".js")}";\n`).join("");
+    const exported = "export const item = 0;";
+    const highSource = imports(first, 9) + 'import "./a-later.js";\n' + exported;
+    const firstSource = imports(high, 9) + exported;
+    write(high, highSource);
+    write(first, firstSource);
+    write(second, imports(high) + exported);
+    write(lowB, imports(neighborB) + exported);
+    write(neighborB, imports(lowB) + exported);
+    write(lowC, imports(neighborC) + exported);
+    write(neighborC, imports(lowC) + exported);
+    write(zero, exported);
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "bounded dependency witness");
+    const discover = createScopeDiscovery();
+    const pinned = pin(directory);
+    const indexed = await discover(pinned, indexAuthority);
+    expect(indexed.status).toBe("INDEXED");
+    const direct = [[high, first], [lowB, neighborB], [lowC, neighborC], [high, second]];
+    const omission = (pathIndex: number, edgeLimit: number, pathLimit = 0, oversized = 0) =>
+      ({ pathIndex, edgeLimit, pathLimit, oversized });
+    for (const direction of ["forward", "reverse"]) {
+      const pairs = direct.map(([from, to]) => direction === "forward" ? [from, to] : [to, from]);
+      const query = { ...pinned, direction, roots, maxEdges: 4, maxPaths: 8 };
+      const report = queryScope(indexed, query);
+      expect(report).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB, neighborC, second],
+        omitted: [omission(0, 8), omission(4, 9), omission(5, 1), omission(6, 1), omission(7, 1)] });
+      expect(report.edges.map(({ from, to }: Edge) => [from, to])).toEqual(pairs);
+      for (const edge of report.edges as Edge[]) {
+        expect(indexed.graph.edgesAt(direction === "forward" ? edge.from : edge.to, direction)).toContainEqual(edge);
+      }
+      for (const reordered of [[roots[3], roots[2], roots[0], roots[1]], [...roots].reverse()]) {
+        expect(queryScope(indexed, { ...query, roots: reordered })).toEqual(report);
+      }
+      const duplicate = { path: high, kind: "dispatch" };
+      expect(queryScope(indexed, { ...query, roots: [duplicate, ...roots] })).toEqual({
+        ...report, roots: [duplicate, ...roots],
+      });
+      expect(queryScope(indexed, { ...query, maxEdges: 2 })).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB], edges: report.edges.slice(0, 2),
+        omitted: [omission(0, 9), omission(2, 1), omission(4, 9), omission(5, 1)] });
+      const pathLimited = queryScope(indexed, { ...query, maxPaths: 5, maxEdges: 256 });
+      expect(pathLimited).toMatchObject({ status: "PARTIAL", gaps: ["query_limit"], paths: [high, lowB, lowC, zero, first],
+        omitted: [omission(0, 0, 1), omission(1, 0, 1), omission(2, 0, 1)] });
+      expect(pathLimited.edges).toHaveLength(18);
+      const focus = queryScope(indexed, { ...query, roots: [roots[0]], maxEdges: 256 });
+      expect(focus).toMatchObject({ status: "INDEXED", paths: [high, first, second], gaps: [], omitted: [] });
+      expect(focus.edges).toHaveLength(20);
+      expect(focus.edges).toEqual(expect.arrayContaining([high, first, second].flatMap((path) => indexed.graph.edgesAt(path, direction))));
+      expect(queryScope(indexed, { ...query, roots: [roots[1]], maxPaths: 2, maxEdges: 2 }))
+        .toMatchObject({ status: "INDEXED", paths: [lowB, neighborB], gaps: [], omitted: [] });
+      expect(queryScope(indexed, { ...query, roots: [roots[3]], maxPaths: 1, maxEdges: 1 }))
+        .toMatchObject({ status: "INDEXED", paths: [zero], edges: [], gaps: [], omitted: [] });
+    }
+
+    const long = "x".repeat(241);
+    const oversized = "a-oversized.ts";
+    write(high, `import "${long}";\nimport { ${long} } from "./a-first.js";\n` +
+      `import { ${long} as other } from "./a-oversized.js";\n` + highSource);
+    write(first, `import { ${long} } from "./a-root.js";\n` + firstSource);
+    write(oversized, `import { ${long} } from "./a-root.js";\n${exported}`);
+    git(directory, "add", ".");
+    git(directory, "commit", "-qm", "oversized edge evidence");
+    const next = pin(directory);
+    const widened = await discover(next, indexAuthority);
+    for (const direction of ["forward", "reverse"]) {
+      const oversizedCount = direction === "forward" ? 3 : 2;
+      const report = queryScope(widened, { ...next, direction, roots, maxEdges: 4, maxPaths: 8 });
+      expect(report).toMatchObject({ status: "PARTIAL", gaps: ["external_or_alias", "query_limit"],
+        paths: [high, lowB, lowC, zero, first, neighborB, neighborC, second] });
+      expect(report.edges.map(({ from, to }: Edge) => [from, to]))
+        .toEqual(direct.map(([from, to]) => direction === "forward" ? [from, to] : [to, from]));
+      expect(report.omitted[0]).toEqual(omission(0, 8, 0, oversizedCount));
+      expect(widened.graph.edgesAt(high, direction)).toContainEqual(expect.objectContaining({ symbols: [long],
+        ...(direction === "forward" ? { to: oversized } : { from: oversized }) }));
+      const focused = queryScope(widened, { ...next, direction, roots: [{ path: oversized, kind: "entry" }] });
+      expect(focused).toMatchObject({ status: "PARTIAL", gaps: ["external_or_alias", "query_limit"],
+        paths: [oversized], edges: [], omitted: [omission(0, 0, 0, 1)] });
+    }
+    expect(widened.graph.edgesAt(high, "forward")).toContainEqual(expect.objectContaining({ specifier: long }));
+  });
+});
+
 it("finds the actual monthly, replay, independent reference and worker/test routes from tracked syntax", async () => {
   const pinned = pin(checkout);
   const result = await createScopeDiscovery()(pinned, indexAuthority);
@@ -179,6 +269,10 @@ it("finds the actual monthly, replay, independent reference and worker/test rout
     roots: [execution, month, worker, "src/simulation/r3/referenceVerticalSlice2.ts"].map((path) => ({ path, kind: "entry" })) });
   expect(reverse.paths).toEqual(expect.arrayContaining([projection, mortgage, replay, "ui/forecast/execute.ts",
     "ui/forecast/useInteractiveForecast.ts", "test/u1MonthlyMoney.test.ts", "src/simulation/r3/referenceHouseholdExecution.ts"]));
+  expect(reverse.edges).toEqual(expect.arrayContaining([
+    expect.objectContaining({ from: "ui/forecast/useInteractiveForecast.ts", to: worker, kind: "url" }),
+    expect.objectContaining({ from: "src/simulation/r3/referenceHouseholdExecution.ts", to: "src/simulation/r3/referenceVerticalSlice2.ts" }),
+  ]));
   expect(reverse.edges.length).toBeLessThanOrEqual(256);
 }, 60_000);
 
@@ -288,6 +382,13 @@ it("keeps C2 zero/month completeness and source-owner evidence distinct from a g
     const input = { ...proposed, candidate: { ...proposed.candidate, tree: pinned.tree },
       queries: [{ roots: [{ path: writer, kind: "entry" }], direction: "reverse" }] };
     expect(planScope(input, ports, indexed)).toMatchObject({ status: "DRAFT", unresolved: ["DISCOVERED_READER_UNDISPOSED"] });
+    const limited = { ...input.queries[0], maxEdges: 1 };
+    const report = queryScope(indexed, { ...pinned, ...limited });
+    expect(report).toMatchObject({ paths: [writer, reader], omitted: [{ pathIndex: 0, edgeLimit: 1 }] });
+    const partialPlan = { ...input, queries: [limited] };
+    expect(planScope(partialPlan, ports, indexed)).toMatchObject({ status: "REVIEWED_ADVISORY", authority: "NOT_AUTHORIZATION",
+      discovery: { status: "PARTIAL", gaps: ["query_limit"], manual: proposed.manual, report: digest([report]) } });
+    expect(planScope(partialPlan, authority(new Set(["advisory_scope_materials"])), indexed)).toMatchObject({ status: "HELD" });
     expect(planScope({ ...input, subtrees: [{ pattern: "src/model/private/**", owner, resource: "source-ledger", members: [writer], evidence: ref("wrong-module") }] },
       ports, indexed)).toMatchObject({ status: "HELD", reason: "SCOPE_SUBTREE_NOT_SINGLE_OWNER" });
     const grant = { ...input, queries: [{ roots: [{ path: late, kind: "entry" }], direction: "forward" }],

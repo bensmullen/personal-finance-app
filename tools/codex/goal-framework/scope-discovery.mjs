@@ -9,6 +9,8 @@ export const discoveryLimits = Object.freeze({ files: 2000, fileBytes: 1024 ** 2
 const sourceFile = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 const configs = ['tsconfig.json', 'tsconfig.next.json'];
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const queryIndexes = new WeakMap();
+const compareText = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 const safePath = (path) => { try { validatePath(path, { write: false }); return true; } catch { return false; } };
 const regular = (row) => row?.mode === '100644' || row?.mode === '100755';
 const config = (path) => configs.includes(path) || /(^|\/)package\.json$/.test(path);
@@ -231,15 +233,24 @@ export function createScopeDiscovery() {
       const nextExtraction = new Map();
       const incomplete = new Set();
       let count = 0;
-      const append = (index, path, edge) => {
-        if (!index.has(path)) index.set(path, []);
-        index.get(path).push(edge);
+      const append = (index, path, neighbor, edge, fits) => {
+        if (!index.has(path)) index.set(path, { edges: [], groups: new Map(), oversized: 0 });
+        const adjacency = index.get(path);
+        adjacency.edges.push(edge);
+        if (!fits) {
+          adjacency.oversized++;
+          return;
+        }
+        // Keep references to the original occurrences in tracked traversal order.
+        if (!adjacency.groups.has(neighbor)) adjacency.groups.set(neighbor, []);
+        adjacency.groups.get(neighbor).push(edge);
       };
       const add = (from, row, occurrence, result) => {
         requireInput(++count <= limits.edges, 'DISCOVERY_EDGE_LIMIT');
         const edge = { from, blob: row.blob, ...occurrence, ...result };
-        append(forward, from, edge);
-        if (result.to) append(reverse, result.to, edge);
+        const fits = !(edge.specifier?.length > 240 || edge.symbols.some((symbol) => symbol.length > 240));
+        append(forward, from, result.to, edge, fits);
+        if (result.to) append(reverse, result.to, from, edge, fits);
         else incomplete.add(result.gap);
       };
       for (const [path, row] of entries) {
@@ -283,7 +294,8 @@ export function createScopeDiscovery() {
           }
           return false;
         },
-        edgesAt: (path, direction) => structuredClone((direction === 'reverse' ? reverse : forward).get(path) ?? []) });
+        edgesAt: (path, direction) => structuredClone((direction === 'reverse' ? reverse : forward).get(path)?.edges ?? []) });
+      queryIndexes.set(latest, { forward, reverse });
       extracted = nextExtraction;
       return { status, commit, graph: latest };
     } catch (error) {
@@ -294,28 +306,85 @@ export function createScopeDiscovery() {
   };
 }
 
+function* roundRobin(iterators) {
+  while (iterators.length) {
+    const pending = [];
+    for (const iterator of iterators) {
+      const { value, done } = iterator.next();
+      if (done) continue;
+      pending.push(iterator);
+      yield value;
+    }
+    iterators = pending;
+  }
+}
+
+function* neighbors(row) {
+  for (const [path, occurrences] of row.adjacency?.groups ?? []) {
+    if (path !== undefined) yield { row, path, occurrences };
+  }
+}
+
+function* evidence(row, occurrences, start) {
+  for (let i = start; i < occurrences.length; i++) yield { row, edge: occurrences[i] };
+}
+
 export function queryScope(index, { commit, tree, roots, direction, maxPaths = 128, maxEdges = 256 }) {
   requireInput(index.graph && index.commit === commit && index.graph.tree === tree, 'DISCOVERY_STALE_GRAPH');
   requireInput(['forward', 'reverse'].includes(direction) && inventory(roots, (root) =>
     safePath(root?.path) && index.graph.path(root.path)?.regular && ['entry', 'dispatch', 'registry', 'alternative'].includes(root.kind), 32) &&
     roots.length > 0 && Number.isSafeInteger(maxPaths) && maxPaths >= roots.length && maxPaths <= 256 &&
     Number.isSafeInteger(maxEdges) && maxEdges > 0 && maxEdges <= 256, 'DISCOVERY_QUERY_INPUT');
-  const paths = new Set(roots.map(({ path }) => path).sort());
+  roots = roots.map(({ path, kind }) => ({ path, kind })).sort((a, b) =>
+    compareText(a.path, b.path) || compareText(a.kind, b.kind));
+  const adjacencyIndex = queryIndexes.get(index.graph)[direction];
+  const paths = new Set();
+  const queue = [];
+  const remaining = [];
   const edges = [];
   const gaps = new Set(index.graph.gaps);
-  walk: for (const path of paths) {
-    for (const edge of index.graph.edgesAt(path, direction)) {
-      const next = direction === 'reverse' ? edge.from : edge.to;
-      if (edges.length >= maxEdges || (next && !paths.has(next) && paths.size >= maxPaths) ||
-        [edge.specifier, ...edge.symbols].some((value) => value?.length > 240)) {
-        gaps.add('query_limit');
-        break walk;
+  const admitPath = (path) => {
+    paths.add(path);
+    const adjacency = adjacencyIndex.get(path);
+    const row = { adjacency, emitted: 0, pathLimit: 0 };
+    queue.push(row);
+    const unresolved = adjacency?.groups.get(undefined);
+    if (unresolved) remaining.push(evidence(row, unresolved, 0));
+  };
+  const admitEdge = (row, edge) => {
+    edges.push(edge);
+    row.emitted++;
+  };
+  for (const { path } of roots) if (!paths.has(path)) admitPath(path);
+
+  // Give each path in the current breadth-first layer a turn before expanding
+  // the next layer. Defer repeated occurrences and unresolved edges.
+  for (let start = 0; start < queue.length && edges.length < maxEdges;) {
+    const end = queue.length;
+    for (const { row, path, occurrences } of roundRobin(queue.slice(start, end).map(neighbors))) {
+      if (!paths.has(path)) {
+        if (paths.size === maxPaths) {
+          row.pathLimit += occurrences.length;
+          continue;
+        }
+        admitPath(path);
       }
-      edges.push(edge);
-      if (edge.gap) gaps.add(edge.gap);
-      if (next) paths.add(next);
+      admitEdge(row, occurrences[0]);
+      if (occurrences.length > 1) remaining.push(evidence(row, occurrences, 1));
+      if (edges.length === maxEdges) break;
     }
+    start = end;
   }
+  if (edges.length < maxEdges) for (const { row, edge } of roundRobin(remaining)) {
+    admitEdge(row, edge);
+    if (edges.length === maxEdges) break;
+  }
+  const omitted = queue.flatMap(({ adjacency, emitted, pathLimit }, pathIndex) => {
+    if (!adjacency || adjacency.edges.length === emitted) return [];
+    const { oversized } = adjacency;
+    return [{ pathIndex, oversized, pathLimit, edgeLimit: adjacency.edges.length - emitted - pathLimit - oversized }];
+  });
+  if (omitted.length) gaps.add('query_limit');
   return { status: gaps.size ? 'PARTIAL' : 'INDEXED', commit, tree, index: index.graph.identity,
-    roots, direction, paths: [...paths], edges, gaps: [...gaps].sort() };
+    roots, direction, paths: [...paths], edges: structuredClone(edges), gaps: [...gaps].sort(), omitted };
 }
