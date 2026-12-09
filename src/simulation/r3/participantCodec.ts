@@ -15,6 +15,9 @@ export interface HouseholdParticipantCodec {
   readonly owns?: (participant: HouseholdKernelParticipant) => boolean;
 }
 const codecs = new Map<string, HouseholdParticipantCodec>();
+const restoredDomainMechanics = new WeakSet<HouseholdKernelParticipant>();
+export const isRestoredDomainMechanicsParticipant = (participant: HouseholdKernelParticipant): boolean =>
+  restoredDomainMechanics.has(participant);
 export const registerHouseholdParticipantCodec = (codec: HouseholdParticipantCodec): void => {
   if (codecs.has(codec.codec)) throw new Error(`HOUSEHOLD_PARTICIPANT_CODEC_DUPLICATE: ${codec.codec}`);
   codecs.set(codec.codec, Object.freeze(codec));
@@ -34,5 +37,6 @@ export const restoreHouseholdParticipant = (input: PortableHouseholdParticipant)
   if (participant.id !== input.id || participant.version !== input.version || participant.portableCodec !== input.codec ||
       codec.owns !== undefined && !codec.owns(participant))
     throw new Error("HOUSEHOLD_PARTICIPANT_CODEC_MISMATCH: immutable participant identity changed");
+  if (input.codec === "domain-mechanics/v1") restoredDomainMechanics.add(participant);
   return participant;
 };

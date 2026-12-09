@@ -43,7 +43,8 @@ interface MemberOptions {
 let sequence = 0;
 export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean;
   readonly namespaceCoverages?: boolean;
-  readonly readRunScope?: NonNullable<MedicareRouteOriginalProvider["readRunScope"]> } = {}) {
+  readonly readRunScope?: MedicareRouteOriginalProvider["readRunScope"];
+  readonly readRunScopeFreshness?: MedicareRouteOriginalProvider["readRunScopeFreshness"] } = {}) {
   const id = `route-publisher-${++sequence}`;
   const legalId = `${id}:legal`, a1Id = `${id}:a1`;
   const routeBook = new Map<string, MedicareRouteOriginalPublication[]>();
@@ -58,6 +59,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
   } = {};
   const route: MedicareRouteOriginalProvider = { publisherId: id,
     ...(options.readRunScope === undefined ? {} : { readRunScope: options.readRunScope }),
+    ...(options.readRunScopeFreshness === undefined ? {} : { readRunScopeFreshness: options.readRunScopeFreshness }),
     readOriginals: query => {
     const count = ++meter.route.reads;
     if (query.householdId !== household) return undefined;

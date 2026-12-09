@@ -249,7 +249,7 @@ export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[],
     throw new Error("Mortgage evidence identity does not match this forecast.");
   const first = points[0]!, last = points.at(-1)!;
   const firstIndex = basis.periods.findIndex(period => period.period.start === first.periodStart);
-  if (firstIndex < 0 || artifact.version !== "household-replay/v3" && firstIndex + points.length > 12)
+  if (firstIndex < 0 || artifact.version !== "household-replay/v3" && artifact.version !== "household-replay/v4" && firstIndex + points.length > 12)
     throw new Error("Bounded mortgage evidence is unavailable for this older forecast. Update the forecast.");
   const loan = basis.replay.kernel.executable.liabilityInput?.loans.find(value => String(value.principalLiabilityId) === liabilityId);
   if (!loan || loan.debtFamily !== undefined && loan.debtFamily !== "mortgage") throw new Error("Amortization is unavailable for this debt source.");

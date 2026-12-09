@@ -1,27 +1,281 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { domainId } from "../../../../src/identity/index.js";
 import { claimId } from "../../../../src/semantics/identity.js";
-import {
-  assertMedicareRouteHistoryFrontier, createAuthoritativeState, createIndexedExecutionState,
-  isMixedMedicareAuthorityParticipant,
+import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
+import { applyAccountingTransactionAtomically, assertMedicareRouteHistoryFrontier, assertMedicareRouteHistoryRuntimeInactive,
+  createAuthoritativeState, createIndexedExecutionState, isMixedMedicareAuthorityParticipant,
   medicareRouteDueCommitmentKey, medicareRouteInventoryKey, medicareRouteMonthCommitmentKey,
-  stageMixedMedicareNonmonetaryDue,
-} from "../../../../src/state/index.js";
+  observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory, stageMixedMedicareNonmonetaryDue } from "../../../../src/state/index.js";
 import { createMixedMedicareRouteParticipant, medicareRouteRunScopeVersion, prepareMedicareRouteMonthDescriptor,
-  qualifyMedicareRouteMonthDescriptor } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
+  qualifyMedicareRouteMonthDescriptor, readMedicareRouteRunScope } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
-import { canonicalSerialize, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { compileHouseholdKernel } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { instant } from "../../../../src/time/index.js";
-import { money } from "../../../../src/values/index.js";
-import { bank, household, person, uuid } from "../medicareBank/scenario.js";
-import { nativeMonthBook } from "./nativeMonthScenario.js";
+import { runCompiledHouseholdProjection, runHouseholdForecastSummary, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
+import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { equalHouseholdReplaySummaries } from "../../../../src/simulation/householdExecution.js";
+import { summarizeHouseholdPeriod } from "../../../../src/simulation/r3/forecastSummary.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
+import { attachSsaMedicare, createSsaMedicareParticipant } from "../../../../src/simulation/d2/integration/ssaMedicare/index.js";
+import { attachMedicareBank } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
+import type { VerticalSlice2Input } from "../../../../src/simulation/verticalSlice2.js";
+import type { FixedAmortizingLoan } from "../../../../src/simulation/verticalSlice4.js";
+import { civilDate } from "../../../../src/time/index.js";
+import { money, Quantity, Rate, rateConvention, ratePeriod, RoundingPolicy, SHARE, USD, type Money } from "../../../../src/values/index.js";
+import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
+import { dayStart, publishedMixedRun } from "./mixedPortableWorker.js";
+import { employerWage } from "../../../fixtures/employerWage.js";
 
-const book = nativeMonthBook();
+const fixture = publishedMixedRun([5], { variants: true });
+const f = fixture.build(fixture.runs[0]!);
+const request = { compiled: f.kernel.executable, runContext: f.context };
+const amount = (actual: Money, expected: string) => expect(actual.equals(money(expected))).toBe(true);
+const keys = (value: object | undefined) => Object.keys(value ?? {}).sort();
+const ordered = (values: readonly string[]) => [...values].sort();
+const openingSnapshot = canonicalSerialize(f.opening);
+
+afterEach(() => {
+  for (const key of Object.keys(fixture.book.controls) as (keyof typeof fixture.book.controls)[]) delete fixture.book.controls[key];
+  fixture.book.publishScope(f.context.runId, [fixture.runs[0]!.publication]);
+});
+
+function unrelatedCash(date: string, account = bank(1), payer = person(2)): VerticalSlice2Input {
+  const at = dayStart(date), end = dayStart("2026-07-01"), zero = Rate.fromDecimal("0", rateConvention.effectiveAnnual());
+  const primitive = (n: number) => domainId("primitive-instance", uuid(9300 + n));
+  const { income } = employerWage(f.context, { householdId: household, personId: person(), incomeId: uuid(9301), bankAccountId: account,
+    employerId: "Independent employer", firstPayday: date, gross: "30", endDate: "2026-07-01" });
+  return { householdId: household, ownerId: person(), cashAccountId: account, expensePayableLiabilityId: payable("part_a", 1),
+    baseCurrency: USD, sameInstantCashFlowOrder: "income_before_expense", events: [],
+    incomes: [income],
+    expenses: [{ id: domainId("expense", uuid(9304)), ownerId: payer, paymentAccountId: account,
+      baseMonthlyAmount: money("10"), start: at, end, inflationRate: zero, inflationBaseAt: at,
+      payableLiabilityId: payable("part_a", 1), settlementPriority: 0,
+      recurrence: { kind: "utc_monthly", anchor: at, invalidDayPolicy: "skip" },
+      fundingPolicy: createFundingPolicy({ id: fundingPolicyId("test-ordinary"),
+        orderedSources: [{ kind: "cash_account", accountId: account }], allowPartial: false, insufficientFundsBehavior: "unfunded" }),
+      primitiveIds: { recurrence: primitive(5), inflationLink: primitive(6), indexGrowth: primitive(7) } }],
+  };
+}
+
+describe("scheduled mixed Medicare execution", () => {
+  it("commits actual gross, deductions, net and all-or-none BANK outcomes with exact due and journal identities", () => {
+    const actual = runCompiledHouseholdProjection(request);
+    const independent = reference(request);
+    const summary = runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
+    expect(actual.reachedThrough).toBe(f.context.simulationEnd);
+    expect(actual.stoppedAt).toBeUndefined();
+    expect(actual.status).toBe("incomplete"); // Unsupported tax outputs remain visible.
+    expect(equalHouseholdReplaySummaries(actual.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
+    expect(equalHouseholdReplaySummaries(independent.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
+    expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(actual.state));
+    expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(actual.state));
+    expect(canonicalSerialize(independent.runMetadata)).toBe(canonicalSerialize(actual.runMetadata));
+
+    const oracles = [
+      ["1500", "210.17", "130.17", "0", "1574.77"],
+      ["80", "200", "0", "120", "1574.77"],
+      ["3000", "200", "80", "120", "4374.77"],
+      ["1500", "120", "0", "240", "5874.77"],
+      ["0", "0", "0", "240", "5874.77"],
+    ] as const;
+    for (const [i, [gross, expense, paid, owing, cash]] of oracles.entries()) {
+      const period = actual.periods[i]!;
+      amount(period.cashFlow!.recurringIncomeRecognized, gross);
+      amount(period.cashFlow!.recurringExpenseRecognized, expense);
+      amount(period.cashFlow!.expenseCashSettlement, paid);
+      amount(period.cashFlow!.outstandingExpenseObligations, owing);
+      amount(period.cash, cash);
+    }
+    const inventory = f.qualified.flatMap(month => month.expected.map(row => row.key));
+    const allRows = actual.state.medicareRouteDueCoverage!;
+    expect(keys(allRows)).toEqual(ordered(inventory));
+    expect(keys(actual.state.medicareRouteMonths)).toEqual(ordered(f.qualified.map(month => month.descriptor.monthKey)));
+    const deposits = f.qualified.flatMap(month => month.descriptor.ssa.map(event => event.eventId));
+    const banks = f.qualified.flatMap(month => month.descriptor.bank);
+    const paid = banks.filter(event => allRows[event.claimId]?.kind === "bank_paid");
+    expect(paid).toHaveLength(3);
+    const recognized = banks.map(event => `tx:recognition:${event.physicalClaimId.slice("obligation:".length)}`);
+    const settlements = paid.map(event => `tx:${event.eventId}`);
+    expect(ordered(actual.state.identities.postedTransactionIds)).toEqual(ordered([...deposits, ...recognized, ...settlements]));
+    expect(keys(actual.state.d2PostedTransactions)).toEqual(ordered([...deposits, ...settlements]));
+    expect(Object.values(actual.state.ssaMedicarePayments!).every(value => value.version === "ssa-medicare-payment/v4")).toBe(true);
+    const commitments = actual.state.identities.externalIdempotencyKeys.filter(id => id.includes(":medicare-route-"));
+    expect(ordered(commitments)).toEqual(ordered([
+      ...Object.entries(actual.state.medicareRouteMonths!).map(([key, row]) => medicareRouteMonthCommitmentKey(key, row)),
+      ...Object.entries(allRows).map(([key, row]) => medicareRouteDueCommitmentKey(key, row)),
+    ]));
+    const ssa = actual.periods[0]!.transactions.find(tx => tx.type === "ssa_medicare_same_event")!;
+    expect(ssa.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()])).toStrictEqual([
+      ["cash", "debit", "1420"], ["expense", "debit", "80"], ["income", "credit", "1500"],
+    ]);
+    expect(actual.periods[1]!.transactions.find(tx => tx.type === "ssa_medicare_same_event")!.legs.map(leg => leg.type)).toStrictEqual(["expense", "income"]);
+    amount(actual.state.accounts[bank(0)]!.cash, "0");
+    amount(actual.state.accounts[bank(1)]!.cash, "39.99");
+    amount(actual.state.accounts[bank(5)]!.cash, "1517.39");
+    expect(canonicalSerialize(f.opening)).toBe(openingSnapshot);
+    expect(() => assertMedicareRouteHistoryRuntimeInactive(actual.state)).toThrow();
+    expect(() => createIndexedExecutionState(actual.state)).toThrow();
+    expect(() => applyAccountingTransactionAtomically(actual.state, ssa)).toThrow(/execution mode/);
+  });
+
+  it("runs actual disjoint ordinary VS2 writers on archive-bearing candidates in both evaluators", () => {
+    const mixedDate = f.qualified[0]!.descriptor.ssa[0]!.eventAt.slice(0, 10);
+    const compiled = { ...request.compiled, cashFlowInput: unrelatedCash(mixedDate) };
+    const actual = runCompiledHouseholdProjection({ ...request, compiled });
+    const independent = reference({ ...request, compiled });
+    expect(actual.stoppedAt).toBeUndefined();
+    expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(independent.state));
+    amount(actual.periods[0]!.cashFlow!.recurringIncomeRecognized, "1530");
+    amount(actual.periods[0]!.cashFlow!.recurringExpenseRecognized, "220.17");
+    amount(actual.periods[0]!.cashFlow!.expenseCashSettlement, "140.17");
+  });
+
+  it("runs canonical loan service and valuation after mixed archive appends", () => {
+    const primitive = (n: number) => domainId("primitive-instance", uuid(9900 + n));
+    const principal = domainId("liability", uuid(9901)), interest = domainId("liability", uuid(9902));
+    const position = domainId("position", uuid(9903)), account = bank(5);
+    const rounding = RoundingPolicy.currency(2, "half_up");
+    const calendarMonth = ratePeriod("1", "calendar_month");
+    const loan: FixedAmortizingLoan = { id: domainId("loan-contract", uuid(9904)), ownerId: household,
+      principalLiabilityId: principal, interestPayableLiabilityId: interest, originalPrincipal: money("100"),
+      annualRate: Rate.fromDecimal("0", rateConvention.nominalAnnual(12)), totalPayments: 2,
+      rateType: "fixed", paymentFrequency: "monthly", interestConvention: "nominal_annual_12", amortization: "fully_amortizing",
+      paymentResetPolicy: "fixed_no_recast", interestCapitalization: "none", partialPaymentPolicy: "all_or_nothing",
+      paymentSchedule: { kind: "utc_monthly", anchor: dayStart("2026-06-26"), invalidDayPolicy: "skip" },
+      fundingPolicy: createFundingPolicy({ id: fundingPolicyId("test-fixed-loan"), orderedSources: [{ kind: "cash_account", accountId: bank(4) }],
+        allowPartial: false, insufficientFundsBehavior: "unfunded" }), settlementPriority: 1, extraPrincipalPayments: [], postingRounding: rounding,
+      primitiveIds: { schedule: primitive(5), amortization: primitive(6), accrual: primitive(7) } };
+    const opening = createAuthoritativeState({ ...f.opening, liabilities: { ...f.opening.liabilities,
+      [principal]: { id: principal, balance: money("100") }, [interest]: { id: interest, balance: money("0") } }, positions: {
+      [position]: { id: position, accountId: account, price: money("100"), quantity: Quantity.parse("1", SHARE), carryingValue: money("100") },
+    } });
+    const compiled = { ...request.compiled, reconciledOpeningState: opening,
+      investmentInput: { householdId: household, ownerId: person(1), baseCurrency: USD, valuationAccountingPolicy: "economic_only" as const,
+        ruleCatalog: [], transfers: [], purchases: [], fees: [], returns: [{ targetPositionId: position, accountId: account,
+          rate: Rate.fromDecimal("0.01", rateConvention.periodic(calendarMonth)), returnBasis: { kind: "periodic" as const, period: calendarMonth },
+          timing: "end_of_period_on_opening_quantity" as const, priceRounding: rounding, primitiveIds: { compounding: primitive(8), markToMarket: primitive(9) } }] },
+      liabilityInput: { householdId: household, ownerId: person(), baseCurrency: USD, loans: [loan] },
+    };
+    const result = runCompiledHouseholdProjection({ ...request, compiled });
+    const independent = reference({ ...request, compiled });
+    const summary = runHouseholdForecastSummary({ kernel: compileHouseholdKernel(compiled, f.context.simulationStart), runContext: f.context });
+    expect(result.stoppedAt).toBeUndefined();
+    amount(result.periods[0]!.investmentValue, "101");
+    amount(result.periods[0]!.liability!.principalReduction, "50");
+    amount(result.state.liabilities[principal]!.balance, "0");
+    expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(independent.state));
+    expect(equalHouseholdReplaySummaries(result.periods.map(summarizeHouseholdPeriod), summary.periods)).toBe(true);
+  });
+
+  it("preserves disjoint native-v3 SSA opening receipts through mixed scheduling and portable admission", () => {
+    const earlier = fixture.book.author("2026-05", [{ ssaParts: ["part_b", "part_d"] }]);
+    const descriptor = prepareMedicareRouteMonthDescriptor(earlier.input).descriptor;
+    const context = createRunContext({ ...f.context, runId: earlier.input.runId, simulationStart: dayStart("2026-05-01"), simulationEnd: f.context.simulationStart });
+    const event = descriptor.ssa[0]!;
+    const { ssaPublisherId, medicarePublisherId, bankAccountId, personId, eventAt, eventId } = event;
+    const kernel = attachSsaMedicare(compileHouseholdKernel({ ...request.compiled, participants: [], executionMonths: 1 }, context.simulationStart), {
+      householdId: household, personId, payments: [], nativePayments: [{ ssaPublisherId, medicarePublisherId, bankAccountId, personId, eventAt, eventId }],
+    });
+    const prior = runCompiledHouseholdProjection({ compiled: kernel.executable, runContext: context });
+    expect(prior.periods).toHaveLength(1);
+    expect(prior.state.medicareRouteMonths).toBeUndefined();
+    const receipt = Object.values(prior.state.ssaMedicarePayments!)[0]!;
+    expect(receipt.version).toBe("ssa-medicare-payment/v3");
+    const compiled = { ...request.compiled, reconciledOpeningState: createAuthoritativeState(prior.state) };
+    const summary = runHouseholdForecastSummary({ kernel: compileHouseholdKernel(compiled, f.context.simulationStart), runContext: f.context });
+    expect(canonicalSerialize(summary.state.ssaMedicarePayments![receipt.id])).toBe(canonicalSerialize(receipt));
+    expect(restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary)).periods).toHaveLength(5);
+    const current = f.qualified[0]!.descriptor.ssa[0]!;
+    const competing = createSsaMedicareParticipant({ householdId: household, personId: current.personId, payments: [], nativePayments: [current] });
+    expect(() => runCompiledHouseholdProjection({ ...request, participants: [competing] })).toThrow(/overlaps the independently selected mixed/);
+  });
+
+  it.each(["v1", "v2"] as const)("refuses the actual legacy BANK %s whole-member-month lock", mode => {
+    const authored = fixture.book.author("2026-06", [{ award: false, elected: [] }]);
+    const cash = { ...unrelatedCash("2026-06-23"), incomes: [], expenses: [] };
+    const kernel = compileHouseholdKernel({ ...request.compiled, cashFlowInput: cash }, f.context.simulationStart);
+    const attached = attachMedicareBank({ kernel, asOf: civilDate(f.context.asOf.slice(0, 10)), request: authored.document.request,
+      representations: [], confirmed: [], ...(mode === "v2" ? { version: "medicare-bank/v2" as const, irmaaPins: [] } : {}) });
+    expect(attached.diagnostics).toEqual([]);
+    expect(() => runCompiledHouseholdProjection({ ...request, compiled: attached.kernel.executable })).toThrow(/Legacy BANK inventory overlaps/);
+  });
+
+  it("refuses same-instant cash conflicts and injected participants before committing", () => {
+    const ssa = f.qualified[0]!.descriptor.ssa[0]!;
+    const compiled = { ...request.compiled, cashFlowInput: unrelatedCash(ssa.eventAt.slice(0, 10), ssa.bankAccountId) };
+    for (const evaluate of [runCompiledHouseholdProjection, reference]) {
+      const result = evaluate({ ...request, compiled });
+      expect(result.periods).toHaveLength(0);
+      expect(result.diagnostics.some(issue => /authenticated source ordering/.test(issue.message))).toBe(true);
+      expect(canonicalSerialize(result.state)).toBe(openingSnapshot);
+    }
+    const forged = { ...f.participant };
+    expect(() => runCompiledHouseholdProjection({ ...request, participants: [forged] })).toThrow(/exact owned/);
+    const raw: HouseholdKernelParticipant = { id: "raw", version: "1", economicInputs: {}, prepare() {
+      throw new Error("raw callback executed");
+    } };
+    expect(() => runCompiledHouseholdProjection({ ...request, participants: [raw] })).toThrow(/owned canonical participants/);
+  });
+
+  it.each([runCompiledHouseholdProjection, reference])("rolls back an entire period on a transient compact-source failure", evaluate => {
+    const start = fixture.book.scopeMeter.compactReads;
+    fixture.book.controls.runScopeFreshness = (reply, count) => count === start + 4
+      ? { ...reply, publisherId: "foreign-owner" } : reply;
+    const failed = evaluate(request);
+    expect(failed.stoppedAt).toBe(dayStart("2026-07-01"));
+    expect(failed.reachedThrough).toBe(dayStart("2026-07-01"));
+    expect(failed.periods).toHaveLength(1);
+    expect(keys(failed.state.medicareRouteDueCoverage)).toStrictEqual(ordered(f.qualified[0]!.expected.map(due => due.key)));
+    expect(canonicalSerialize(f.opening)).toBe(openingSnapshot);
+    delete fixture.book.controls.runScopeFreshness;
+    expect(evaluate(request).reachedThrough).toBe(f.context.simulationEnd);
+  });
+
+  it("admits imported prior coverage under its original run and refuses a missing entire inherited month", () => {
+    const previous = runCompiledHouseholdProjection(request);
+    const nextRunId = runId(uuid(9800));
+    const authored = fixture.book.author("2026-11", [{ award: false, elected: [] }], undefined, undefined, [], nextRunId);
+    const context = createRunContext({ ...f.context, runId: nextRunId, simulationStart: previous.reachedThrough!, simulationEnd: dayStart("2026-12-01") });
+    const descriptor = prepareMedicareRouteMonthDescriptor(authored.input).descriptor;
+    const priorPublication = fixture.runs[0]!.publication;
+    fixture.book.publishScope(nextRunId, [{ ...priorPublication, sourceId: `scope:${nextRunId}`, selection: {
+      ...priorPublication.selection, runId: nextRunId, simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
+      months: [{ monthKey: descriptor.monthKey, descriptorDigest: descriptor.digest }],
+    } }]);
+    const participant = createMixedMedicareRouteParticipant({ scope: readMedicareRouteRunScope(context).reference!, descriptors: [descriptor] });
+    const inherited = createAuthoritativeState(previous.state);
+    const compiled = { ...request.compiled, executionMonths: 1, reconciledOpeningState: inherited, participants: [participant] };
+    expect(() => compileHouseholdKernel(compiled, context.simulationStart)).toThrow(/execution mode/);
+    const kernel = compileHouseholdKernel(compiled, context.simulationStart, context);
+    const summary = runHouseholdForecastSummary({ kernel, runContext: context });
+    const independent = reference({ compiled, runContext: context });
+    expect(keys(summary.state.medicareRouteMonths)).toStrictEqual(ordered([...keys(previous.state.medicareRouteMonths), descriptor.monthKey]));
+    expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(independent.state));
+    expect(restorePortableHouseholdReplayArtifact(createPortableHouseholdReplayArtifact(summary)).periods).toHaveLength(1);
+    const lost = f.qualified.at(-1)!.descriptor;
+    const lostRows = Object.entries(inherited.medicareRouteDueCoverage!).filter(([, row]) => row.monthKey === lost.monthKey);
+    const removed = new Set([medicareRouteMonthCommitmentKey(lost.monthKey, lost),
+      ...lostRows.map(([key, row]) => medicareRouteDueCommitmentKey(key, row))]);
+    const missing = createAuthoritativeState({ ...inherited,
+      medicareRouteMonths: Object.fromEntries(Object.entries(inherited.medicareRouteMonths!).filter(([key]) => key !== lost.monthKey)),
+      medicareRouteDueCoverage: Object.fromEntries(Object.entries(inherited.medicareRouteDueCoverage!).filter(([, row]) => row.monthKey !== lost.monthKey)),
+      identities: { ...inherited.identities, externalIdempotencyKeys: inherited.identities.externalIdempotencyKeys.filter(id => !removed.has(id)) },
+    });
+    expect(() => compileHouseholdKernel({ ...compiled, reconciledOpeningState: missing }, context.simulationStart, context)).toThrow(/Missing inherited configured Medicare month/);
+    fixture.book.publishScope(f.context.runId, [{ ...priorPublication, selection: { ...priorPublication.selection,
+      months: priorPublication.selection.months.slice(0, -1) } }]);
+    expect(() => observeAuthoritativeSourceHistory(summary.state, context)).toThrow(/scope changed/);
+    expect(() => requalifyD2SettlementReceiptHistory(independent.state, context)).toThrow(/scope changed/);
+  }, 30_000);
+});
+
+const book = fixture.book;
 const month = book.author("2026-06", [
   { award: false, elected: ["part_a"], base: { part_a: "0" } },
   { award: false, elected: [] },
 ]);
 const noElectionMonth = book.author("2026-07", [{ award: false, elected: [] }]);
-book.install();
 
 const opening = () => createAuthoritativeState({ accounts: {
   [bank()]: { id: bank(), kind: "checking", ownerId: household, cash: money("10.17") },

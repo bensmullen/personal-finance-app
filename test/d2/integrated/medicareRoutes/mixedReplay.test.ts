@@ -1,0 +1,211 @@
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it } from "vitest";
+import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { domainId } from "../../../../src/identity/index.js";
+import { createAuthoritativeState } from "../../../../src/state/index.js";
+import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
+import { exportHouseholdReplayCheckpoints, observeHouseholdForecastSources, replayHouseholdForecastWindow,
+  runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact,
+  type PortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
+import { compileHouseholdKernel } from "../../../../src/simulation/r3/compiledHousehold.js";
+import { restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
+import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider } from "../../../../src/simulation/d2/integration/householdWages/index.js";
+import { money, Quantity, SHARE, USD } from "../../../../src/values/index.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import { employerWage } from "../../../fixtures/employerWage.js";
+import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
+import { dayStart, mixedEvidenceRequest, publishedMixedRun } from "./mixedPortableWorker.js";
+
+const fixture = publishedMixedRun([13], { variants: true });
+const run = fixture.runs[0]!;
+const f = fixture.build(run);
+const clock = { now: () => 0 };
+const forecast = () => runHouseholdForecastSummary({ kernel: f.kernel, runContext: f.context });
+
+afterEach(() => {
+  for (const key of Object.keys(fixture.book.controls) as (keyof typeof fixture.book.controls)[]) delete fixture.book.controls[key];
+  fixture.book.publishScope(f.context.runId, [run.publication]);
+});
+
+function rewrite(artifact: PortableHouseholdReplayArtifact, edit: (encoded: string) => string): PortableHouseholdReplayArtifact {
+  const encoded = edit(artifact.encoded);
+  expect(encoded).not.toBe(artifact.encoded);
+  return { ...artifact, encoded, integrity: createInputFingerprint({ runContext: f.context, openingState: encoded }) };
+}
+
+describe("portable mixed Medicare replay", () => {
+  it("releases actual monthly gross, net and uses through application and worker, including a late sparse checkpoint", () => {
+    const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result, true);
+    expect(artifact.version).toBe("household-replay/v4");
+    expect(exportHouseholdReplayCheckpoints(result).map(checkpoint => checkpoint.at)).toEqual([dayStart("2027-06-01")]);
+    const oracles = [
+      ["1500", "1420", "1289.83", "210.17", "1289.83", "80", 2],
+      ["80", "0", "0", "80", "0", "80", 0],
+      ["3000", "2880", "2800", "200", "2800", "120", 1],
+      ["1500", "1500", "1500", "0", "1500", "0", 0],
+      ["0", "0", "0", "0", "0", "0", 0],
+    ] as const;
+    for (const [index, [gross, net, change, uses, unallocated, deduction, paidUses]] of oracles.entries()) {
+      const { point, message } = mixedEvidenceRequest(result, artifact, index);
+      const detail = inspectMonthlyMoney(point, message.source.model);
+      expect(detail).toMatchObject({ income: gross, otherIncome: gross, payroll: "0", employee: "0", deposited: net,
+        cashChange: change, otherReceipts: "0", receipts: [], totalUses: uses, denominator: gross, unallocated, additionalFunding: "0",
+        withholding: "not_modeled", unreconciled: gross });
+      expect(detail.cashUses).toHaveLength(paidUses);
+      const held = detail.categories.filter(row => row.label === "Medicare premiums deducted from Social Security");
+      expect(held).toHaveLength(deduction === "0" ? 0 : 1);
+      if (deduction !== "0") {
+        const tx = f.qualified[index]!.descriptor.ssa[0]!.eventId;
+        expect(held[0]).toMatchObject({ kind: "living", amount: deduction, accountIds: [],
+          sourceIds: [`${tx}:leg:${index === 1 ? 0 : 1}`] });
+      }
+      const response = executeForecastWorkerRequest(message, clock);
+      expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail });
+    }
+    const chosen = result.periods.at(-1)!.period;
+    const transported = structuredClone(artifact);
+    const cold = restorePortableHouseholdReplayArtifact(transported);
+    const resumed = replayHouseholdForecastWindow(cold, chosen);
+    expect(canonicalSerialize(resumed.state)).toBe(canonicalSerialize(result.state));
+    expect(restorePortableHouseholdReplayArtifact(transported)).toBe(cold);
+    expect(canonicalSerialize(replayHouseholdForecastWindow(result, chosen).periods)).toBe(canonicalSerialize(resumed.periods));
+    const later = mixedEvidenceRequest(result, transported, 12);
+    expect(executeForecastWorkerRequest(later.message, clock)).toMatchObject({ outcome: "result", sourceIdentityMatched: true });
+    expect(executeForecastWorkerRequest({ ...later.message, fingerprint: "foreign-trace" }, clock))
+      .toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+  }, 30_000);
+
+  it("rejects altered original selection, codec, frontier and terminal evidence with recomputed integrity", () => {
+    const artifact = createPortableHouseholdReplayArtifact(forecast());
+    const original = f.qualified[1]!.descriptor;
+    for (const altered of [
+      { ...artifact, version: "household-replay/v3" as const },
+      rewrite(artifact, encoded => encoded.replace("d2-medicare-routes/v1", "d2-medicare-routes/v0")),
+      rewrite(artifact, encoded => encoded.replaceAll(original.digest, `sha256:${"0".repeat(64)}`)),
+      rewrite(artifact, encoded => encoded.replace('"terminalDelta"', '"lostTerminal"')),
+      rewrite(artifact, encoded => encoded.replace('"committedThrough"', '"claimedEnd"')),
+      rewrite(artifact, encoded => encoded.replaceAll("bank_unfunded", "bank_paid")),
+      rewrite(artifact, encoded => encoded.replaceAll('"medicareRouteDueCoverage"', '"lostCoverage"')),
+    ]) expect(() => restorePortableHouseholdReplayArtifact(altered)).toThrow(/HOUSEHOLD_REPLAY_BASIS_MISMATCH/);
+  }, 30_000);
+
+  it("preserves actual payroll withholding and independent investment sale receipts in monthly evidence", () => {
+    const accountId = bank(1), employee = person(), incomeId = uuid(9700), wageDate = "2026-06-15";
+    const wage = employerWage(f.context, { householdId: household, personId: employee, incomeId, bankAccountId: accountId,
+      employerId: "Independent payroll", firstPayday: wageDate, gross: "300", endDate: "2026-07-01",
+      withholding: { version: "payroll-withholding/v1", id: uuid(9701), incomeId, ownerId: employee, employerId: "Independent payroll",
+        depositAccountId: accountId, jurisdiction: "US:FEDERAL", start: dayStart(wageDate), provenance: "synthetic payroll election",
+        userConfirmed: true, calculation: { kind: "fixed", amount: money("70") } } });
+    // The employer supplies the same signed paycheck with the shared tax
+    // credit account bound in the original stream.
+    const published = wage.originalAt(f.kernel.horizon.periods[0]!);
+    const original = { ...published, stream: { ...published.stream, payrollTaxCreditAccountId: accountId } };
+    const publisherId = "synthetic-mixed-shared-payroll";
+    registerHouseholdWageOriginalProvider({ publisherId, readOriginals(query) {
+      if (query.sourceId !== original.sourceId || query.context.eventAt !== original.transaction.date) return undefined;
+      return { version: "household-wage-inventory/v1", publisherId, sourceId: original.sourceId, context: query.context,
+        checkedAt: query.context.asOf, completeThrough: query.context.dataCutoff, completeness: "complete", originals: [original] };
+    } });
+    const ref = wage.income.householdWageSource!;
+    const income = { ...original.stream, householdWageSource: { ...ref, original: { ...ref.original,
+      publisherId, digest: householdWageOriginalDigest(original) } } };
+    const position = domainId("position", uuid(9702));
+    const sale = restoreHouseholdParticipant({ id: "domain_mechanics", version: "d1b-v1", codec: "domain-mechanics/v1", economicInputs: {
+      currency: "USD", holdings: [{ id: position, accountId, kind: "equity", lots: [{ id: "original-lot", acquired: "2020-02-01", quantity: "1", basis: "25" }] }],
+      operations: [{ id: "synthetic-sale", at: dayStart("2026-06-23"), order: 1, kind: "sale", amount: "200", quantity: "1", holdingId: position,
+        taxFacts: { residenceJurisdictions: [], workJurisdictions: [] }, sourceRefs: ["compiler:canonical:Event:synthetic-sale"] }],
+    } });
+    const opening = createAuthoritativeState({ ...f.opening, positions: { [position]: { id: position, accountId,
+      quantity: Quantity.parse("1", SHARE), price: money("25"), carryingValue: money("25") } } });
+    const kernel = compileHouseholdKernel({ ...f.kernel.executable, reconciledOpeningState: opening, participants: [f.participant, sale],
+      cashFlowInput: { householdId: household, ownerId: employee, baseCurrency: USD, cashAccountId: accountId,
+        expensePayableLiabilityId: payable("part_a"), incomes: [income], expenses: [], events: [] } }, f.context.simulationStart);
+    const result = runHouseholdForecastSummary({ kernel, runContext: f.context });
+    const { point, message } = mixedEvidenceRequest(result, createPortableHouseholdReplayArtifact(result));
+    const detail = inspectMonthlyMoney(point, message.source.model);
+    expect(detail).toMatchObject({ income: "1800", otherIncome: "1500", payroll: "300", deposited: "1650", cashChange: "1719.83",
+      otherReceipts: "200", denominator: "300", totalUses: "280.17", unallocated: "19.83", additionalFunding: "0", unreconciled: "1730",
+      withholdingAmount: "70", employee: "0", basis: "gross_payroll",
+      receipts: [{ id: "domain:synthetic-sale:disposition:leg:0", amount: "200", label: "Investment sale proceeds", accountId }],
+    });
+    expect(detail.categories.find(row => row.label === "Payroll withholding")).toMatchObject({ amount: "70", incomeIds: [incomeId],
+      sourceIds: [`${original.transaction.id}:leg:0`] });
+    expect(detail.cashUses).toHaveLength(2);
+    expect(executeForecastWorkerRequest(message, clock)).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail });
+  }, 30_000);
+
+  it("retains the full scope on an incomplete prefix with terminal-only replay", () => {
+    const initial = fixture.book.scopeMeter.compactReads;
+    fixture.book.controls.runScopeFreshness = (reply, count) => count === initial + 4 ? undefined : reply;
+    const result = forecast();
+    expect(result.stoppedAt).toBe(dayStart("2026-07-01"));
+    expect(result.reachedThrough).toBe(result.stoppedAt);
+    expect(result.periods).toHaveLength(1);
+    expect(exportHouseholdReplayCheckpoints(result)).toHaveLength(0);
+    delete fixture.book.controls.runScopeFreshness;
+    const artifact = createPortableHouseholdReplayArtifact(result);
+    const restored = restorePortableHouseholdReplayArtifact(artifact);
+    expect(restored.periods).toHaveLength(1);
+    expect(canonicalSerialize(replayHouseholdForecastWindow(restored, result.periods[0]!.period).state)).toBe(canonicalSerialize(result.state));
+    fixture.book.publishScope(f.context.runId, [{ ...run.publication,
+      selection: { ...run.publication.selection, months: run.publication.selection.months.slice(0, 1) } }]);
+    expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow(/BASIS_MISMATCH/);
+  });
+
+  it("refuses stale evidence after restore, replay, application and worker release callbacks", () => {
+    const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result, true);
+    const { point, message } = mixedEvidenceRequest(result, artifact);
+    const warm = restoreHouseholdForecastEvidence(artifact, message.source.model);
+    expect(executeForecastWorkerRequest(message, clock)).toMatchObject({ outcome: "result" });
+    let projected = false;
+    const refused = executeForecastWorkerRequest(message, clock, progress => {
+      if (progress.outcome === "progress" && progress.phase === "projected") {
+        projected = true;
+        fixture.book.controls.medicare = () => undefined;
+      }
+    });
+    expect(projected).toBe(true);
+    expect(refused).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+    expect(refused).not.toHaveProperty("detail");
+    expect(() => observeHouseholdForecastSources(warm)).toThrow();
+    delete fixture.book.controls.medicare;
+    expect(() => inspectMonthlyMoney(point, message.source.model, { ...clock, record() {}, phase(value) {
+      if (value === "replay_cached") fixture.book.controls.expense = () => undefined;
+    } })).toThrow();
+    delete fixture.book.controls.expense;
+    const cold = structuredClone(artifact);
+    expect(() => restorePortableHouseholdReplayArtifact(cold, { ...clock, record() {
+      fixture.book.controls.runScopeFreshness = () => undefined;
+    } })).toThrow(/BASIS_MISMATCH/);
+  }, 30_000);
+
+  it("restores independently published sources in a fresh process, refusing missing and revoked worker sources", () => {
+    const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result);
+    const selected = result.periods.at(-1)!.period;
+    const { message } = mixedEvidenceRequest(result, artifact, 12);
+    const expected = replayHouseholdForecastWindow(result, selected);
+    const directory = mkdtempSync(join(tmpdir(), "pfm-mixed-medicare-"));
+    try {
+      for (const [source, revoke] of [[true, false], [false, false], [true, true]] as const) {
+        const path = join(directory, "request.json");
+        writeFileSync(path, JSON.stringify({ count: 13, source, revoke, artifact, selected, message }));
+        const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+          fileURLToPath(new URL("./mixedPortableWorker.ts", import.meta.url))], {
+          env: { ...process.env, PFM_MIXED_MEDICARE_PAYLOAD: path }, encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
+        });
+        expect(child.status, child.stderr).toBe(0);
+        const response: unknown = JSON.parse(child.stdout);
+        if (source && !revoke) expect(response).toMatchObject({ worker: { outcome: "result", sourceIdentityMatched: true,
+          detail: { income: "3000", deposited: "2880", otherReceipts: "0" } },
+          state: canonicalSerialize(expected.state), periods: canonicalSerialize(expected.periods) });
+        else expect(response).toMatchObject({ worker: { outcome: "error", sourceIdentityMatched: false }, rejected: true });
+      }
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  }, 30_000);
+});

@@ -1,4 +1,3 @@
-import { vi } from "vitest";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction,
   type AccountingLegDraft } from "../../../../src/accounting/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
@@ -15,7 +14,8 @@ import * as expensePort from "../../../../src/simulation/d2/integration/househol
 import { irmaaPinKey, medicareBankIrmaaExpenseDigest, medicareBankNonIrmaaExpenseDigest, registerMedicareBankIrmaaExpensePublisher,
   registerMedicareBankNonIrmaaExpensePublisher, type MedicareBankIrmaaExpenseOriginal, type MedicareBankNonIrmaaExpenseOriginal,
   type MedicareBankPremiumFacts } from "../../../../src/simulation/d2/integration/medicareBank/originalSources.js";
-import { medicareRouteRunScopeVersion, type MedicareRouteNativeMonthInput, type MedicareRouteOriginalDocument,
+import { medicareRouteRunScopeContent, medicareRouteRunScopeFreshnessVersion, medicareRouteRunScopeVersion,
+  type MedicareRouteRunScopeFreshness, type MedicareRouteNativeMonthInput, type MedicareRouteOriginalDocument,
   type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeOriginal,
   type MedicareRouteRunScopeQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { registerNativeSsaMedicareOriginalProviders, type MedicareInstallmentOriginal,
@@ -26,6 +26,10 @@ import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../
 import { money } from "../../../../src/values/index.js";
 import { bank, household, payable, person, source, uuid } from "../medicareBank/scenario.js";
 import { cutoff, published, publishers } from "./scenario.js";
+
+// The isolated portable-evidence process uses the same original inventory,
+// without loading a test runner or wrapping production source registration.
+const vi = process.env.PFM_MIXED_MEDICARE_PAYLOAD === undefined ? (await import("vitest")).vi : undefined;
 
 type NativeProviders = Parameters<typeof registerNativeSsaMedicareOriginalProviders>[0];
 type Inventory<K extends keyof NativeProviders> = NonNullable<ReturnType<NativeProviders[K]["readOriginals"]>>;
@@ -97,19 +101,61 @@ function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdEx
 
 export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean } = {}) {
   const routePublishers: FixturePublishers[] = [];
-  const scopes = new Map<string, readonly MedicareRouteRunScopeOriginal[]>();
-  const scopeMeter = { reads: 0, bytes: 0 };
+  const scopes = new Map<string, { readonly originals: readonly MedicareRouteRunScopeOriginal[];
+    readonly content: readonly ReturnType<typeof medicareRouteRunScopeContent>[] }>();
+  const scopeMeter = { reads: 0, bytes: 0, fullRows: 0, compactReads: 0, compactBytes: 0, lookups: 0, publishedRows: 0 };
+  const emptyContent = () => medicareRouteRunScopeContent(routePublishers[0]!.route.publisherId, []);
+  let absent: ReturnType<typeof emptyContent> | undefined;
+  const publishScope = (id: string, records: readonly MedicareRouteRunScopeOriginal[]) => {
+    const originals = Object.freeze(records.map(record => Object.freeze({ ...record, selection: Object.freeze({
+      ...record.selection, months: Object.freeze(record.selection.months.map(row => Object.freeze({ ...row }))),
+    }) })).sort((a, b) => a.knownAt.localeCompare(b.knownAt)));
+    const content = Object.freeze(originals.map((_record, i) => {
+      const prefix = originals.slice(0, i + 1);
+      scopeMeter.publishedRows += prefix.reduce((count, row) => count + row.selection.months.length, 0);
+      return medicareRouteRunScopeContent(routePublishers[0]!.route.publisherId, prefix);
+    }));
+    scopes.set(id, { originals, content });
+  };
+  const removeScope = (id: string) => scopes.delete(id);
+  const visible = (query: MedicareRouteRunScopeQuery) => {
+    const snapshot = scopes.get(query.runId);
+    const count = snapshot?.originals.length ?? 0;
+    let start = 0, end = count;
+    while (start < end) {
+      scopeMeter.lookups++;
+      const middle = start + Math.floor((end - start) / 2);
+      if (snapshot!.originals[middle]!.knownAt <= query.dataCutoff) start = middle + 1;
+      else end = middle;
+    }
+    return { snapshot, visibleCount: start, futureOnly: start === 0 && count > 0 };
+  };
   const readRunScope = (query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeInventory | undefined => {
     const count = ++scopeMeter.reads;
-    const history = scopes.get(query.runId);
-    const originals = (history ?? []).filter(record => record.knownAt <= query.dataCutoff);
-    if (history?.length && !originals.length) return undefined;
+    const { snapshot, visibleCount, futureOnly } = visible(query);
+    if (futureOnly) return undefined;
+    const originals = Object.freeze(snapshot?.originals.slice(0, visibleCount) ?? []);
     const last = originals.at(-1);
     const inventory: MedicareRouteRunScopeInventory = { version: medicareRouteRunScopeVersion,
       publisherId: routePublishers[0]!.route.publisherId, query, completeness: "complete", checkedAt: query.asOf,
       completeThrough: query.dataCutoff, activeRevisionId: last?.status === "active" ? last.revisionId : null, originals };
     const result = controls.runScope ? controls.runScope(inventory, count) : inventory;
-    if (result) scopeMeter.bytes += bytes(result);
+    if (result) {
+      scopeMeter.bytes += bytes(result);
+      scopeMeter.fullRows += result.originals.reduce((total, row) => total + row.selection.months.length, 0);
+    }
+    return result;
+  };
+  const readRunScopeFreshness = (query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeFreshness | undefined => {
+    const count = ++scopeMeter.compactReads;
+    const { snapshot, visibleCount, futureOnly } = visible(query);
+    if (futureOnly) return undefined;
+    const content = snapshot?.content[visibleCount - 1] ?? (absent ??= emptyContent());
+    const observation: MedicareRouteRunScopeFreshness = Object.freeze({ version: medicareRouteRunScopeFreshnessVersion,
+      publisherId: routePublishers[0]!.route.publisherId, query, completeness: "complete", checkedAt: query.asOf,
+      completeThrough: query.dataCutoff, ...content });
+    const result = controls.runScopeFreshness ? controls.runScopeFreshness(observation, count) : observation;
+    if (result) scopeMeter.compactBytes += bytes(result);
     return result;
   };
   const legalBook = new Map<string, IrmaaOriginals>();
@@ -120,6 +166,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
   const bankEvents = new Map<string, { context: HouseholdBankEventContext; originals: BankInventory["originals"] }>();
   const controls: {
     runScope?: (inventory: MedicareRouteRunScopeInventory, count: number) => MedicareRouteRunScopeInventory | undefined;
+    runScopeFreshness?: (observation: MedicareRouteRunScopeFreshness, count: number) => MedicareRouteRunScopeFreshness | undefined;
     ssa?: (inv: Inventory<"ssa">, count: number) => Inventory<"ssa"> | undefined;
     medicare?: (inv: Inventory<"medicare">, count: number) => Inventory<"medicare"> | undefined;
     expense?: (doc: Expense, count: number) => Expense | undefined;
@@ -135,7 +182,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
   const genericPublisher = "synthetic-native-month:generic-expenses";
   const getLegal = (query: OriginalQuery) => {
     const registered = legalBook.get(query.coverageId);
-    return registered && (controls.nativeLegal?.(query, registered) ?? registered);
+    return registered && (controls.nativeLegal ? controls.nativeLegal(query, registered) : registered);
   };
   const legal: IrmaaOriginals = {
     rules: q => getLegal(q)?.rules(q),
@@ -190,7 +237,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     // Intercept registration only. The dedicated readers keep their original
     // closures while the generic expense port can independently refuse a read.
     const register = expensePort.registerHouseholdExpenseOriginalProvider;
-    const registration = controlPaidExpense ? vi.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider")
+    const registration = controlPaidExpense ? vi!.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider")
       .mockImplementation(provider => register({ ...provider, readOriginal: (ref, c) => {
         const original = provider.readOriginal(ref, c);
         return original && controls.paidExpense ? controls.paidExpense(original) : original;
@@ -215,7 +262,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     creditAccount = (n: number) => bank(n + 4), personOwnedCredits: readonly number[] = [],
     commonRunId = options.commonRunId) {
     const p = publishers({ namespaceCoverages: true,
-      ...(options.publishRunScopes && routePublishers.length === 0 ? { readRunScope } : {}) });
+      ...(options.publishRunScopes && routePublishers.length === 0 ? { readRunScope, readRunScopeFreshness } : {}) });
     routePublishers.push(p);
     const f = p.author(month, settings);
     let document: MedicareRouteOriginalDocument = f.doc.document;
@@ -331,7 +378,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       for (const reads of eventReads.values()) Object.assign(reads, { ssa: 0, medicare: 0, expense: 0, bank: 0 });
     } };
   }
-  return { author, install, controls, expectedExpenses, genericPublisher, scopes, scopeMeter };
+  return { author, install, controls, expectedExpenses, genericPublisher, publishScope, removeScope, scopeMeter };
 }
 
 // Positive non-B/D expenses can share an instant with an SSA installment only

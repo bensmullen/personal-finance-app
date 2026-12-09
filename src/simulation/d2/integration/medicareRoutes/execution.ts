@@ -1,22 +1,28 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { generatedOccurrenceKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef, mergeTraceRefs, type CalculationTraceRef } from "../../../../lineage/index.js";
-import { activeAuthoritativeClaims, executeMixedBankMedicarePayment, executeMixedSsaMedicarePayment,
-  isQualifiedHouseholdMedicareFrontier, registerHouseholdCallbackOwner, stageMixedMedicareNonmonetaryDue,
+import { outstandingExpenseClaimsAmount, executeMixedBankMedicarePayment, executeMixedSsaMedicarePayment,
+  isMixedMedicareAuthorityParticipant, isQualifiedHouseholdMedicareFrontier, isSsaMedicareAuthorityParticipant,
+  isOwnedHouseholdCallbackParticipant, registerHouseholdCallbackOwner, stageMixedMedicareNonmonetaryDue, type AuthoritativeState,
   type indexHouseholdMedicareFrontier } from "../../../../state/index.js";
 import type { Period } from "../../../../time/index.js";
 import { Money, sumMoney } from "../../../../values/index.js";
-import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import type { ExecutableHouseholdProjection, HouseholdKernelParticipant } from "../../../householdExecution.js";
 import type { HouseholdWorkDescriptor } from "../../../intraperiodScheduler.js";
 import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
 import type { OperationResult, OperationState, PreparedOperationParticipant } from "../../../r3/operations.js";
-import type { RunContext } from "../../../run.js";
+import { canonicalSerialize, type RunContext } from "../../../run.js";
+import type { RecurringExpenseStream } from "../../../verticalSlice2.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
-import { mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
+import { isRestoredDomainMechanicsParticipant, mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
+import { type DomainMechanicsInput } from "../../../domainMechanics.js";
+import "../../../domainMechanics.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { taxDiagnostic, taxOutputCapabilities } from "../../../tax/contracts.js";
 import { nativeMonthInput, type MedicareRouteMonthDescriptor } from "./monthDescriptor.js";
 import { validateMedicareRouteRunScopeReference, type MedicareRouteRunScopeReference } from "./runScope.js";
+import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth } from "../medicareBank/routeInventory.js";
+import { recheckDistinctWages, type SsaMedicareInput } from "../ssaMedicare/index.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";
@@ -83,6 +89,110 @@ const ssaCapabilities = immutableConfiguration({ ...taxOutputCapabilities(ssaDia
   verifiedZeroSsaWithholding: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
 const bankCapabilities = immutableConfiguration(taxOutputCapabilities(bankDiagnostics));
 
+export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeof indexHouseholdMedicareFrontier>>,
+  context: RunContext, executable: ExecutableHouseholdProjection, participants: readonly HouseholdKernelParticipant[],
+  opening: AuthoritativeState) {
+  const memberMonths = new Set<string>();
+  const expenseLineage = new Set<string>();
+  const expenseIds = new Set<string>(), recurrences = new Set<string>(), originalIds = new Set<string>();
+  const legacyExpenses = new Map<string, RecurringExpenseStream>();
+  const monthOf = ({ reference }: MedicareRouteMonthDescriptor) => reference.query.period.start.slice(0, 7);
+  const selectedMonths = new Set(frontier.descriptors.map(monthOf));
+  const originalKey = (original: { publisherId: string; sourceId: string }) => JSON.stringify([original.publisherId, original.sourceId]);
+  if (new Set(participants.map(participant => participant.id)).size !== participants.length)
+    fail("Mixed Medicare requires unique household participant identities");
+  const include = (descriptor: MedicareRouteMonthDescriptor, person: string) =>
+    memberMonths.add(medicareRouteMonth(descriptor.reference.query.householdId, person, monthOf(descriptor)));
+  for (const descriptor of frontier.descriptors) for (const id of frontier.expenseLineage(descriptor.monthKey)) expenseLineage.add(id);
+  for (const { descriptor, due } of frontier.configuredEvents) {
+    if ("record" in due) {
+      if (due.record.kind === "inventory") include(descriptor, due.record.personId);
+    } else if (due.kind === "ssa") include(descriptor, due.payment.payable.recipientId);
+    else {
+      include(descriptor, due.expense.witness.beneficiary);
+      expenseIds.add(due.expense.expenseId);
+      recurrences.add(due.recurrenceId);
+      originalIds.add(originalKey(due.expense.witness.original));
+    }
+  }
+  const assertSeparate = (household: string, person: string, date: string) => {
+    if (memberMonths.has(medicareRouteMonth(household, person, date)))
+      fail("Legacy Medicare work overlaps the independently selected mixed member month");
+  };
+  for (const receipt of Object.values(opening.ssaMedicarePayments ?? {})) {
+    const { householdId, recipientId, paymentAt } = receipt.payable;
+    assertSeparate(householdId, recipientId, paymentAt);
+  }
+  for (const participant of participants) {
+    if (isMixedMedicareAuthorityParticipant(participant)) continue;
+    if (isRestoredDomainMechanicsParticipant(participant)) {
+      const input = participant.economicInputs as DomainMechanicsInput;
+      if (input.operations.every(operation => operation.kind === "sale" &&
+        !operation.sourceRefs?.some(ref => expenseLineage.has(ref)))) continue;
+      fail("Mixed Medicare can admit independently scheduled investment sales from the canonical mechanism");
+    }
+    if (isSsaMedicareAuthorityParticipant(participant)) {
+      const input = participant.economicInputs as SsaMedicareInput;
+      for (const { payable } of input.payments) assertSeparate(payable.householdId, payable.recipientId, payable.paymentAt);
+      for (const event of input.nativePayments ?? []) assertSeparate(input.householdId, event.personId, event.eventAt);
+      continue;
+    }
+    const inventory = medicareBankInventory(participant);
+    if (!isOwnedHouseholdCallbackParticipant(participant) || inventory === undefined)
+      fail("Mixed Medicare requires independently owned canonical participants");
+    if (inventory!.some(month => memberMonths.has(month))) fail("Legacy BANK inventory overlaps the mixed member month");
+    for (const stream of medicareBankExpenseInventory(participant) ?? []) {
+      if (legacyExpenses.has(stream.id)) fail("Conflicting legacy BANK expense ownership");
+      legacyExpenses.set(stream.id, stream);
+    }
+  }
+  const flows = executable.cashFlowInput;
+  const verifyWages = (entries: typeof frontier.configuredEvents) => {
+    if (flows === undefined || flows.incomes.length === 0) return;
+    for (const { due } of entries) {
+      if ("record" in due || due.kind !== "ssa") continue;
+      const payable = due.payment.payable;
+      if (flows.incomes.some(stream => stream.ownerId === payable.householdId && stream.start <= payable.paymentAt &&
+        (stream.end === undefined || payable.paymentAt < stream.end))) fail("Household income cannot prove a distinct source from SSA");
+      recheckDistinctWages(flows.incomes, payable, true, context);
+    }
+  };
+  const expenses = new Map(flows?.expenses.map(stream => [String(stream.id), stream] as const));
+  return Object.freeze({
+    verifyWages: (period?: Period) => verifyWages(period === undefined ? frontier.configuredEvents : frontier.events(period)),
+    checkExpenses(work: readonly { readonly streamId: string; readonly descriptor: HouseholdWorkDescriptor }[]) {
+      if (flows === undefined) return;
+      for (const { streamId, descriptor } of work) {
+        if (descriptor.operationClass !== "cash_expense_settlement") continue;
+        const stream = expenses.get(streamId);
+        if (stream === undefined) fail("Mixed Medicare requires the actual prepared expense stream");
+        const source = stream!.householdExpenseSource;
+        const date = descriptor.sequencingInstant;
+        const legacy = legacyExpenses.get(streamId);
+        const ownedLegacy = legacy !== undefined && canonicalSerialize(legacy) === canonicalSerialize(stream);
+        if (expenseIds.has(streamId) || recurrences.has(stream!.primitiveIds.recurrence) ||
+          descriptor.traceRefs.some(ref => expenseLineage.has(ref.traceId)) ||
+          source !== undefined && (originalIds.has(originalKey(source.original)) || source.original.family === "medicare" &&
+            memberMonths.has(medicareRouteMonth(flows.householdId, source.beneficiary, date))) ||
+          source === undefined && !ownedLegacy && selectedMonths.has(date.slice(0, 7)) && (stream!.ownerId === flows.householdId ||
+            memberMonths.has(medicareRouteMonth(flows.householdId, stream!.ownerId, date))))
+          fail("Expense stream overlaps or cannot establish independence from the mixed Medicare original");
+      }
+    },
+  });
+}
+
+export function assertMixedMedicareCashContention(work: readonly HouseholdWorkDescriptor[]): void {
+  const access = new Map<string, HouseholdWorkDescriptor>();
+  for (const descriptor of work) for (const { accountId } of descriptor.resourceAccesses) {
+    const key = JSON.stringify([descriptor.sequencingInstant, accountId]);
+    const prior = access.get(key);
+    if (prior && prior !== descriptor && (prior.domain === "medicare_routes" || descriptor.domain === "medicare_routes"))
+      fail("Same-instant Medicare BANK work requires authenticated source ordering");
+    access.set(key, descriptor);
+  }
+}
+
 /** Work prepared from the state-owned source inventory. The execution
  * callbacks invoke the existing actual transitions on each candidate. */
 export function prepareMixedMedicareOperations(
@@ -130,7 +240,7 @@ export function prepareMixedMedicareOperations(
       const cash = {
         recurringIncomeRecognized: amounts("income", "credit"), recurringExpenseRecognized: amounts("expense", "debit"),
         expenseCashSettlement: bank ? amounts("cash", "credit") : zero,
-        outstandingExpenseObligations: sumMoney(activeAuthoritativeClaims(state, "expense_payable").map(claim => claim.outstandingAmount), baseCurrency),
+        outstandingExpenseObligations: outstandingExpenseClaimsAmount(state, baseCurrency),
         diagnostics: bank?.funding.issues ?? [], constraintOutcomes: bank ? [bank.funding.outcome] : [],
         liquidityShortfalls: bank?.funding.liquidityShortfall ? [bank.funding.liquidityShortfall] : [],
       };

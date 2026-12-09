@@ -64,14 +64,14 @@ function publication(run: RunContext, selected: readonly (typeof june)[]): Medic
 }
 const complete = publication(context, [june, july]);
 const juneOnly = publication(subset, [june]);
-book.scopes.set(mixedRun, [complete]);
-book.scopes.set(subsetRun, [juneOnly]);
+book.publishScope(mixedRun, [complete]);
+book.publishScope(subsetRun, [juneOnly]);
 const augustSelected = prepareMedicareRouteMonthDescriptor(august.input).descriptor;
 const actualScope = publication(actual, []);
 const augustPublication = { ...actualScope, selection: { ...actualScope.selection, months: [
   { monthKey: augustSelected.monthKey, descriptorDigest: augustSelected.digest },
 ] } };
-book.scopes.set(actualRun, [augustPublication]);
+book.publishScope(actualRun, [augustPublication]);
 
 const reconstruct = (run: RunContext, month: typeof june) => prepareMedicareRouteMonthDescriptor({
   ...month.input, runId: run.runId, scenarioId: run.scenarioId,
@@ -83,9 +83,10 @@ const configuration = (run: RunContext, selected: readonly (typeof june)[]) => (
 
 afterEach(() => {
   delete book.controls.runScope;
-  book.scopes.set(mixedRun, [complete]);
-  book.scopes.set(subsetRun, [juneOnly]);
-  book.scopes.set(actualRun, [augustPublication]);
+  delete book.controls.runScopeFreshness;
+  book.publishScope(mixedRun, [complete]);
+  book.publishScope(subsetRun, [juneOnly]);
+  book.publishScope(actualRun, [augustPublication]);
 });
 
 describe("independently published Medicare run selection", () => {
@@ -138,11 +139,16 @@ describe("independently published Medicare run selection", () => {
     const julyClosing = commitInventory(juneClosing, julyPeriod);
     expect(() => frontier.assertPrefix(julyClosing, junePeriod.end)).toThrow(/Future or unconfigured/);
     const committed = canonicalSerialize(juneClosing);
-    book.controls.runScope = () => undefined;
-    expect(() => frontier.advance(juneClosing, julyClosing, julyPeriod)).toThrow(/complete Medicare run scope inventory/);
+    const fullReads = book.scopeMeter.reads;
+    book.controls.runScopeFreshness = () => undefined;
+    expect(() => frontier.advance(juneClosing, julyClosing, julyPeriod)).toThrow(/scope freshness observation/);
+    book.publishScope(mixedRun, [{ ...complete, selection: { ...complete.selection, months: complete.selection.months.slice(0, 1) } }]);
+    delete book.controls.runScopeFreshness;
+    expect(() => frontier.advance(juneClosing, julyClosing, julyPeriod)).toThrow(/freshness differs/);
     expect(canonicalSerialize(juneClosing)).toBe(committed);
-    delete book.controls.runScope;
+    book.publishScope(mixedRun, [complete]);
     frontier.advance(juneClosing, julyClosing, julyPeriod);
+    expect(book.scopeMeter.reads).toBe(fullReads);
     frontier.assertPrefix(julyClosing, julyPeriod.end);
     expect(Object.keys(julyClosing.medicareRouteDueCoverage!)).toHaveLength(2);
     expect(julyClosing.d2PostedTransactions).toBeUndefined();
@@ -216,11 +222,37 @@ describe("independently published Medicare run selection", () => {
     expect(() => admitted.verify()).toThrow(/complete Medicare run scope inventory/);
     delete book.controls.runScope;
     const later = readMedicareRouteRunScope(context, observation);
-    book.scopes.set(mixedRun, [complete, { ...complete, revisionId: "v2", status: "withdrawn",
+    book.publishScope(mixedRun, [complete, { ...complete, revisionId: "v2", status: "withdrawn",
       knownAt: at("2026-02-01"), publishedAt: at("2026-02-01") }]);
     expect(() => later.verify()).toThrow(/withdrawn/);
-    book.scopes.set(mixedRun, [{ ...complete, selection: { ...complete.selection, months: juneOnly.selection.months } }]);
+    book.publishScope(mixedRun, [{ ...complete, selection: { ...complete.selection, months: juneOnly.selection.months } }]);
     expect(() => admitted.verify()).toThrow(/scope changed/);
+  });
+
+  it("pins all visible revisions and refuses malformed or inconsistent compact observations", () => {
+    const initial = { ...complete, revisionId: "prior", publishedAt: at("2025-11-01"), knownAt: at("2025-11-01") };
+    book.publishScope(mixedRun, [initial, complete]);
+    const participant = createMixedMedicareRouteParticipant(configuration(context, [june, july]));
+    const admitted = qualifyHouseholdMedicareRunScope(context, [participant]);
+    expect(() => admitted.verifyFreshness()).not.toThrow();
+    const reads = book.scopeMeter.reads;
+    book.publishScope(mixedRun, [{ ...initial, selection: { ...initial.selection, months: initial.selection.months.slice(0, 1) } }, complete]);
+    expect(() => admitted.verifyFreshness()).toThrow(/freshness differs/);
+    expect(book.scopeMeter.reads).toBe(reads);
+    expect(() => admitted.verify()).toThrow(/scope changed/);
+    book.publishScope(mixedRun, [initial, complete]);
+    book.controls.runScopeFreshness = reply => Object.freeze({ ...reply, checkedAt: observation.asOf });
+    expect(() => qualifyHouseholdMedicareRunScope(context, [participant])).toThrow(/freshness differs/);
+    expect(() => admitted.verify()).toThrow(/freshness differs/);
+    book.controls.runScopeFreshness = reply => Object.freeze({ ...reply, status: "absent", sourceId: null, revisionId: null });
+    expect(() => admitted.verifyFreshness()).toThrow(/freshness differs/);
+    book.controls.runScopeFreshness = reply => Object.freeze({ ...reply, extra: true });
+    expect(() => admitted.verifyFreshness()).toThrow(/exact Medicare run scope data fields/);
+    delete book.controls.runScopeFreshness;
+    book.publishScope(mixedRun, [initial, complete, { ...complete, revisionId: "withdrawn", status: "withdrawn",
+      publishedAt: at("2025-12-20"), knownAt: at("2025-12-20") }]);
+    expect(() => admitted.verifyFreshness()).toThrow(/freshness differs/);
+    expect(() => admitted.verify()).toThrow(/withdrawn/);
   });
 
   it("refuses same-run legacy replay with every mixed field absent and recomputed integrity", () => {
@@ -262,7 +294,7 @@ describe("independently published Medicare run selection", () => {
       const revoked = executeForecastWorkerRequest(request, clock, progress => {
         if (progress.outcome === "progress" && progress.phase === "projected") {
           projected = true;
-          book.scopes.set(ordinaryRun, [publication(ordinary, [june, july])]);
+          book.publishScope(ordinaryRun, [publication(ordinary, [june, july])]);
         }
       });
       expect(projected).toBe(true);
@@ -270,7 +302,7 @@ describe("independently published Medicare run selection", () => {
       expect("detail" in revoked).toBe(false);
       expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow(/BASIS_MISMATCH/);
     } finally {
-      book.scopes.delete(ordinaryRun);
+      book.removeScope(ordinaryRun);
     }
   });
 });

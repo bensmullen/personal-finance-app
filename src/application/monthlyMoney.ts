@@ -7,6 +7,7 @@ import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
 import { isMixedMedicareAuthorityParticipant } from "../state/index.js";
+import type { MixedMedicareRouteConfiguration } from "../simulation/d2/integration/medicareRoutes/execution.js";
 
 export interface MonthlyMoneyLine {
   readonly id: string;
@@ -45,7 +46,9 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
   const executable = basis.replay.kernel.executable;
-  const mixedMedicare = executable.participants?.some(isMixedMedicareAuthorityParticipant) === true;
+  const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
+  const mixedPayments = new Set(mixed?.descriptors.flatMap(month => month.ssa
+    .filter(event => event.eventAt >= address.start && event.eventAt < address.end).map(event => event.eventId)));
   const loans = executable.liabilityInput?.loans ?? [];
   const uses = new Map<string, MonthlyUse>();
   const addUse = (kind: MonthlyUseKind, label: string, id: string, amount: Money,
@@ -69,7 +72,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
-    const ssaPayment = mixedMedicare && tx.type === "ssa_medicare_same_event";
+    const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
     const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
       ? tx.traceRefs?.some(ref => ref.traceId === `payroll:${tx.id}:gross:${stream.id}`)

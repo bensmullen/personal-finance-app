@@ -303,16 +303,23 @@ exact source-selected due set before the exclusive boundary. Actual evidence
 for a future event in a relevant month cannot appear early. A wholly future
 unrelated descriptor requires no publisher reads.
 
-Household execution and portable replay refuse this archive. The existing
-public SSA and BANK writers continue to enforce their exclusive-route and
-source admission rules. The isolated checkpoint can hold actual SSA and BANK
-evidence while the configured frontier still rejects omitted due coverage.
+The isolated checkpoints hold actual SSA and BANK evidence. Household
+execution with this history requires the registered mixed participant and an
+independently published run selection. The configured frontier checks every
+required due row against the committed prefix.
 
 ### Original run selection
 
-A registered route provider can opt into the single designated
-`readRunScope` port. It reads by original run ID, as-of and cutoff, and returns
-the complete visible revision inventory for `medicare-route-run-scope/v1`.
+A registered route provider can opt into the designated `readRunScope` and
+`readRunScopeFreshness` ports as a pair. Both query the original run ID, as-of
+and cutoff. The full port returns the complete visible revision inventory for
+`medicare-route-run-scope/v1`. The `medicare-route-run-scope-freshness/v1` port
+returns fixed-size status, identity and commitment fields at the same exact
+observation clocks. It commits the selected revision and the complete ordered
+visible inventory, including earlier revisions and the complete month set.
+Publishers maintain those commitments when original records change. The
+compact read selects an indexed visible prefix without copying or hashing the
+month set. Both ports use the same publisher-owned immutable inventory.
 Complete absence applies to genuinely ordinary runs. An unavailable reader,
 an incomplete inventory and a withdrawn scope each cause admission to fail.
 The publisher supplies the exact run, scenario, household, currency and
@@ -326,18 +333,31 @@ scope checks also reject same-run relabeling as an ordinary replay when the
 designated publisher knows the run. A configuration commitment is only a
 portable address for those checks.
 
-The state frontier indexes configured due events by month and checks new rows
-and affected dependencies against the admitted prefix. Inherited months use
-their original run identities and historical clocks. Nonmonetary work
-continues to commit coverage through the isolated writer.
+### Execution and evidence
 
-Before an indexed frontier advances, it checks the original scope again to
-catch a withdrawal during candidate preparation. The current publisher API
-returns the complete revision inventory, so this check traverses the entire
-selection. The check needs a bounded freshness contract before the scheduler
-can use it on every period commit.
+The optimized and independent reference schedulers sequence the same
+source-selected events and use the actual state writers. A same-instant cash
+conflict involving a mixed event requires authenticated ordering. The current
+sources supply no such precedence. Source-owned inventory and zero events
+commit only coverage and its identity. SSA deductions and BANK payments use
+the actual posting and funding outcomes, including full-deduction SSA and
+unfunded BANK claims. Tax capability diagnostics remain incomplete.
 
-Live mixed execution remains gated on household candidate admission and
-contention, independent reference parity, portable v4 regeneration and
-worker release. This opt-in backend work leaves C1 and C3 under #148 and
-retains the integrated #149, UAT #120 and #350 acceptance gates.
+The state frontier indexes due instants and compares new rows and affected
+dependencies against the committed prefix. At commit it independently checks
+affected month owners and reads compact scope freshness, including in periods
+with no monetary work. Inherited archives retain their original run and
+historical clocks. A rejected candidate leaves earlier committed periods
+intact. Ordinary writers use scoped scheduler forks with the archive retained.
+
+`household-replay/v4` carries the explicit mixed configuration, the original
+run horizon, the committed boundary and sparse state deltas. Cold admission
+looks up the original scope independently, validates the due frontier across
+checkpoint and terminal deltas, and compares committed evidence with actual
+re-execution. Warm and selected-window reads reobserve original sources before
+return, including after measurement callbacks. Full historical and current
+source checks at actual release boundaries supplement the compact checks.
+Separate publisher observations provide no cross-publisher atomicity.
+
+This is an opt-in backend and evidence inspection capability. C1 and C3 under
+#148 and the #149, #120 and #350 acceptance gates remain required.

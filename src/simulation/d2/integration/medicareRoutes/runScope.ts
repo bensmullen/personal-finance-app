@@ -7,6 +7,7 @@ import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index
 import type { MedicareRouteMonthDescriptor } from "./monthDescriptor.js";
 
 export const medicareRouteRunScopeVersion = "medicare-route-run-scope/v1";
+export const medicareRouteRunScopeFreshnessVersion = "medicare-route-run-scope-freshness/v1";
 type Version = typeof medicareRouteRunScopeVersion;
 type Observation = Pick<RunContext, "asOf" | "dataCutoff">;
 
@@ -55,8 +56,23 @@ export interface MedicareRouteRunScopeReference {
   readonly query: MedicareRouteRunScopeQuery;
 }
 
+export interface MedicareRouteRunScopeFreshness {
+  readonly version: typeof medicareRouteRunScopeFreshnessVersion;
+  readonly publisherId: string;
+  readonly query: MedicareRouteRunScopeQuery;
+  readonly completeness: "complete";
+  readonly checkedAt: Instant;
+  readonly completeThrough: Instant;
+  readonly status: "active" | "withdrawn" | "absent";
+  readonly sourceId: string | null;
+  readonly revisionId: string | null;
+  readonly selectedDigest: string;
+  readonly inventoryDigest: string;
+}
+
 type ScopeReader = (query: MedicareRouteRunScopeQuery) => MedicareRouteRunScopeInventory | undefined;
-type Publisher = { readonly publisherId: string; readonly read: ScopeReader };
+type Publisher = { readonly publisherId: string; readonly read: ScopeReader;
+  readonly readFreshness: (query: MedicareRouteRunScopeQuery) => MedicareRouteRunScopeFreshness | undefined };
 type ScopePublisher = () => Publisher | undefined;
 
 function requireScope(ok: unknown, message: string): asserts ok {
@@ -132,6 +148,30 @@ function validateSelection(selection: MedicareRouteRunSelection, query: Medicare
   }
 }
 
+/** Canonical projection for publication-time prefix commitments. Originals
+ * are ordered by strictly increasing knownAt. Clocks belong to the reply. */
+export function medicareRouteRunScopeContent(publisherId: string, originals: readonly MedicareRouteRunScopeOriginal[]) {
+  const selected = originals.at(-1);
+  return Object.freeze({ status: selected?.status ?? "absent" as const,
+    sourceId: selected?.sourceId ?? null, revisionId: selected?.revisionId ?? null,
+    selectedDigest: irmaaOriginalDigest({ domain: medicareRouteRunScopeVersion, selected: selected ?? null }),
+    inventoryDigest: irmaaOriginalDigest({ domain: `${medicareRouteRunScopeFreshnessVersion}/inventory`, publisherId, originals }),
+  });
+}
+
+function verifyFreshness(publisher: Publisher, query: MedicareRouteRunScopeQuery,
+  content: ReturnType<typeof medicareRouteRunScopeContent>): void {
+  const observed = publisher.readFreshness(Object.freeze(query));
+  requireScope(observed, "A complete Medicare run scope freshness observation is required");
+  fields(observed, ["version", "publisherId", "query", "completeness", "checkedAt", "completeThrough", "status",
+    "sourceId", "revisionId", "selectedDigest", "inventoryDigest"]);
+  validateQuery(observed.query);
+  requireScope(Object.isFrozen(observed) && Object.isFrozen(observed.query) &&
+    same(observed, { version: medicareRouteRunScopeFreshnessVersion, publisherId: publisher.publisherId,
+    query, completeness: "complete", checkedAt: query.asOf, completeThrough: query.dataCutoff, ...content }),
+  "Medicare run scope freshness differs from the admitted inventory or observation clocks");
+}
+
 function readScope(publisher: Publisher, query: MedicareRouteRunScopeQuery, historicalQuery: MedicareRouteRunScopeQuery) {
   validateQuery(query);
   const inventory = publisher.read(Object.freeze(query));
@@ -155,7 +195,7 @@ function readScope(publisher: Publisher, query: MedicareRouteRunScopeQuery, hist
   const selected = originals.at(-1);
   if (selected === undefined) {
     requireScope(inventory.activeRevisionId === null, "Invalid absent Medicare run scope inventory");
-    return undefined;
+    return { content: medicareRouteRunScopeContent(publisher.publisherId, originals) };
   }
   requireScope(selected.status === "active" && selected.revisionId === inventory.activeRevisionId &&
     new Set(originals.map(original => original.revisionId)).size === originals.length &&
@@ -164,12 +204,13 @@ function readScope(publisher: Publisher, query: MedicareRouteRunScopeQuery, hist
   "Competing, ambiguous or withdrawn Medicare run scope history");
   const { sourceId, revisionId } = selected;
   const { publisherId } = publisher;
+  const content = medicareRouteRunScopeContent(publisherId, originals);
   const reference: MedicareRouteRunScopeReference = immutableConfiguration({ version: medicareRouteRunScopeVersion,
     publisherId, sourceId, revisionId, query: historicalQuery,
-    selectedDigest: irmaaOriginalDigest({ domain: medicareRouteRunScopeVersion, selected }),
+    selectedDigest: content.selectedDigest,
     historyDigest: irmaaOriginalDigest({ domain: "medicare-route-run-scope-history/v1", publisherId, historicalQuery, originals }),
   });
-  return Object.freeze({ reference, selection: selected.selection });
+  return { reference, selection: selected.selection, content };
 }
 
 /** Read by the actual original run. A wire reference never selects a publisher or query. */
@@ -187,33 +228,53 @@ function readOriginalScope(getPublisher: ScopePublisher, query: MedicareRouteRun
   requireScope(current.asOf >= query.asOf && current.dataCutoff >= query.dataCutoff, "Medicare scope observation predates the original run");
   const publisher = getPublisher();
   const historical = publisher === undefined ? undefined : readScope(publisher, query, query);
-  if (historical) {
+  if (historical?.selection) {
     const { selection } = historical;
     requireScope(selection.asOf === query.asOf && selection.dataCutoff === query.dataCutoff &&
       (context === undefined || selection.scenarioId === context.scenarioId && selection.simulationStart === context.simulationStart &&
         selection.simulationEnd === context.simulationEnd && selection.baseCurrency === context.baseCurrency.code),
     "Published Medicare scope differs from the exact original run");
   }
-  const verify = () => {
+  const checkPublisher = () => {
     const owner = getPublisher();
-    if (owner === undefined) return;
-    requireScope(same(readScope(owner, query, query)?.reference ?? null, historical?.reference ?? null) &&
-      (same(query, current) || same(readScope(owner, current, query)?.reference ?? null, historical?.reference ?? null)),
-    "Published Medicare run scope changed at observation");
+    requireScope(owner === publisher, "Designated Medicare scope publisher changed at observation");
+    return owner;
   };
-  // Distinct current clocks must be checked even when the historical inventory is absent.
-  if (!same(query, current)) verify();
-  return Object.freeze({ ...historical, verify });
+  const distinct = !same(query, current);
+  const assertFull = (owner: Publisher, at: MedicareRouteRunScopeQuery) => {
+    const observed = readScope(owner, at, query);
+    requireScope(same(observed.content, historical?.content), "Published Medicare run scope changed at observation");
+    verifyFreshness(owner, at, observed.content);
+  };
+  if (publisher && historical) {
+    verifyFreshness(publisher, query, historical.content);
+    if (distinct) assertFull(publisher, current);
+  }
+  const freshness = () => {
+    const owner = checkPublisher();
+    if (!owner || !historical) return;
+    verifyFreshness(owner, query, historical.content);
+    if (distinct) verifyFreshness(owner, current, historical.content);
+  };
+  return Object.freeze({ reference: historical?.reference, selection: historical?.selection, verifyFreshness: freshness, verify: (at = observation) => {
+    const owner = checkPublisher();
+    if (!owner) return;
+    const observed = { runId: query.runId, asOf: at.asOf, dataCutoff: at.dataCutoff };
+    validateQuery(observed);
+    requireScope(observed.asOf >= query.asOf && observed.dataCutoff >= query.dataCutoff,
+      "Medicare scope observation predates the original run");
+    assertFull(owner, query);
+    if (!same(query, observed)) assertFull(owner, observed);
+  } });
 }
 
 export function qualifyMedicareRouteRunScope(publisher: ScopePublisher, context: RunContext, configuration?: {
   readonly scope: MedicareRouteRunScopeReference;
   readonly descriptors: readonly MedicareRouteMonthDescriptor[];
-}, householdId?: string): { readonly verify: () => void } {
+}, householdId?: string) {
   if (!configuration && publisher() === undefined) {
-    return Object.freeze({ verify: () => {
-      if (publisher() !== undefined) qualifyMedicareRouteRunScope(publisher, context, undefined, householdId).verify();
-    } });
+    const verify = () => requireScope(publisher() === undefined, "Designated Medicare scope publisher changed after admission");
+    return Object.freeze({ verify, verifyFreshness: verify });
   }
   const scope = readMedicareRouteRunScope(publisher, context);
   if (!configuration) {
@@ -242,5 +303,5 @@ export function observeInheritedMedicareRouteScope(publisher: ScopePublisher,
   requireScope(scope.selection?.householdId === query.householdId && scope.selection?.scenarioId === scenarioId &&
     scope.selection.months.some(month => month.monthKey === monthKey && month.descriptorDigest === digest),
   "Inherited Medicare month lacks its own original run publication");
-  return { selection: scope.selection, verify: scope.verify };
+  return { selection: scope.selection, verify: scope.verify, verifyFreshness: scope.verifyFreshness };
 }

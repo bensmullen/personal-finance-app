@@ -18,7 +18,7 @@ import { bindMedicareRouteEvents, medicareRouteObligationEvidenceDigest,
 import { nativeMonthInput, observeNativeMonth, type MedicareRouteMonthDescriptor, type MedicareRouteNativeMonthInput,
   type QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
 import { readMedicareRouteRunScope as readRunScope, observeInheritedMedicareRouteScope, qualifyMedicareRouteRunScope,
-  type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeQuery } from "./runScope.js";
+  type MedicareRouteRunScopeFreshness, type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeQuery } from "./runScope.js";
 
 export { medicareRouteObligationEvidenceDigest } from "./eventBinding.js";
 export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEventPlanInput,
@@ -26,9 +26,9 @@ export type { BankRouteEventCandidate, MedicareRouteEventPlan, MedicareRouteEven
 export type { MedicareRouteMonthDescriptor, MedicareRouteNativeMonthInput, NativeMixedBankEventAddress,
   NativeMixedSsaEventAddress, QualifiedMedicareRouteMonth } from "./monthDescriptor.js";
 export { createMixedMedicareRouteParticipant, type MixedMedicareRouteConfiguration } from "./execution.js";
-export { medicareRouteRunScopeVersion } from "./runScope.js";
+export { medicareRouteRunScopeContent, medicareRouteRunScopeFreshnessVersion, medicareRouteRunScopeVersion } from "./runScope.js";
 export type { MedicareRouteRunScopeInventory, MedicareRouteRunScopeOriginal, MedicareRouteRunScopeQuery,
-  MedicareRouteRunScopeReference, MedicareRouteRunSelection } from "./runScope.js";
+  MedicareRouteRunScopeReference, MedicareRouteRunScopeFreshness, MedicareRouteRunSelection } from "./runScope.js";
 
 export const medicareRouteOriginalVersion = "medicare-route-original/v1";
 type Version = typeof medicareRouteOriginalVersion;
@@ -67,6 +67,7 @@ export interface MedicareRouteOriginalProvider {
   readonly publisherId: string;
   readOriginals(query: MedicareRouteQuery): MedicareRouteOriginalInventory | undefined;
   readRunScope?(query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeInventory | undefined;
+  readRunScopeFreshness?(query: MedicareRouteRunScopeQuery): MedicareRouteRunScopeFreshness | undefined;
 }
 export interface MedicareRouteOriginalReference {
   readonly version: Version;
@@ -124,7 +125,8 @@ export interface QualifiedMedicareRouteOriginal {
 
 const publishers = new Map<string, { readonly route: MedicareRouteOriginalProvider;
   readonly ssa: readonly SsaOriginalProvider[] }>();
-let scopePublisher: { readonly publisherId: string; readonly read: NonNullable<MedicareRouteOriginalProvider["readRunScope"]> } | undefined;
+let scopePublisher: { readonly publisherId: string; readonly read: NonNullable<MedicareRouteOriginalProvider["readRunScope"]>;
+  readonly readFreshness: NonNullable<MedicareRouteOriginalProvider["readRunScopeFreshness"]> } | undefined;
 const getScopePublisher = () => scopePublisher;
 const identity = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
@@ -144,20 +146,23 @@ function need(ok: boolean, message: string): asserts ok {
 
 export function registerMedicareRouteOriginalProvider(provider: MedicareRouteOriginalProvider,
   ssaProviders: readonly SsaOriginalProvider[] = []): void {
+  const scope = Object.getOwnPropertyDescriptor(provider, "readRunScope");
+  const freshness = Object.getOwnPropertyDescriptor(provider, "readRunScopeFreshness");
+  need(scope === undefined ? !("readRunScope" in provider) && !("readRunScopeFreshness" in provider) :
+    scopePublisher === undefined && scope.enumerable === true && typeof scope.value === "function" &&
+    freshness?.enumerable === true && typeof freshness.value === "function" &&
+    Reflect.ownKeys(provider).length === 4 && ["publisherId", "readOriginals"].every(key => {
+      const field = Object.getOwnPropertyDescriptor(provider, key);
+      return field?.enumerable === true && Object.hasOwn(field, "value");
+    }),
+  "Invalid or duplicate designated Medicare run scope reader");
   const { publisherId } = provider;
   need(identity(publisherId) && !publishers.has(publisherId) && typeof provider.readOriginals === "function" &&
     unique(ssaProviders.map(p => p.publisherId)) &&
     ssaProviders.every(p => identity(p.publisherId) && typeof p.readOriginals === "function"),
   "Invalid or duplicate original publisher registration");
-  const scope = Object.getOwnPropertyDescriptor(provider, "readRunScope");
-  need(scope === undefined ? !("readRunScope" in provider) :
-    scopePublisher === undefined && scope.enumerable === true && typeof scope.value === "function" &&
-    Reflect.ownKeys(provider).length === 3 && ["publisherId", "readOriginals"].every(key => {
-      const field = Object.getOwnPropertyDescriptor(provider, key);
-      return field?.enumerable === true && Object.hasOwn(field, "value");
-    }),
-  "Invalid or duplicate designated Medicare run scope reader");
-  const designated = scope === undefined ? undefined : Object.freeze({ publisherId, read: scope.value.bind(provider) });
+  const designated = scope === undefined ? undefined : Object.freeze({ publisherId,
+    read: scope.value.bind(provider), readFreshness: freshness!.value.bind(provider) });
   publishers.set(publisherId, Object.freeze({
     route: Object.freeze({ publisherId, readOriginals: provider.readOriginals.bind(provider) }),
     ssa: Object.freeze(ssaProviders.map(p => Object.freeze({
@@ -713,7 +718,7 @@ registerMedicareRouteHistoryAuthority({
     qualifyMedicareRouteRunScope(getScopePublisher, context, configuration, householdId),
   observeInheritedScope: (descriptor, observation) => observeInheritedMedicareRouteScope(getScopePublisher, descriptor, observation),
   qualify(descriptor, observation) {
-    const { expected, verify } = qualifyNativeMonth(descriptor, observation, descriptor);
-    return Object.freeze({ expected, verify });
+    const { expected, verify, expenseLineage } = qualifyNativeMonth(descriptor, observation, descriptor);
+    return Object.freeze({ expected, verify, expenseLineage });
   },
 });
