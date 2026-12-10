@@ -1,61 +1,57 @@
 # Daily Product & Delivery Brief
 
 **Format approved by the PM:** December 10, 2026.  
+**Refinement:** December 10 trial feedback — shorter, more strategic and future-focused; not a GitHub status report.  
 **Owner:** ChatGPT product architecture and independent review partner.  
-**Status:** reporting guide; initial trial for PM feedback.  
-**Authority:** non-normative. This guide summarizes existing decisions and evidence; it does not create product requirements, task authorization, milestone gates, or merge permission.
+**Status:** reporting guide; revised trial for PM feedback.  
+**Authority:** non-normative. This guide creates no product requirements, task authorization, milestone gates, or merge permission.
 
-## Purpose and presentation
+## Purpose and editorial filter
 
-Help the PM answer: What became useful? Are we closer to the next meaningful product milestone? What needs my attention?
+Help the PM decide where the product should go next, what could prevent it getting there, and where attention or investment will have the greatest effect. The PM already checks GitHub for routine merges. GitHub is evidence for the brief, not its subject.
 
-Normally use 400–600 words for the report, excluding citations and any brief delivery/setup note. A quiet-day report should be shorter. Keep the six sections below in order, use product language before issue numbers, and link evidence inline instead of reproducing technical audit logs. Highlight only material changes, persistent critical constraints, and genuine decisions. Do not manufacture activity to fill the template.
+Normally use **250–350 words**, with roughly two-thirds devoted to the road ahead, upcoming decisions, tradeoffs and opportunities. These are editorial targets, not new validation gates. Retain the six sections below, normally one or two sentences each; give the roadmap more space than the retrospective. Quiet days should be shorter. Do not add a long explanation of the reporting method alongside the report.
 
-Header: report date, observation cutoff with America/New_York timezone, comparison period, and material evidence limitations. Compare with the last successfully delivered brief, not an assumed 24-hour window. The first brief establishes a labeled baseline and names its lookback window. A missing prior brief is a missing baseline, not proof of no changes. Separate the date an event happened from the date its record was updated or reviewed.
+Include an item only if it changes a PM decision, roadmap sequencing, expected user value, material delivery confidence, risk, or allocation of effort. Translate technical findings into that consequence. Omit routine PR/merge queues, CI colors, test counts, commit hashes, file paths, repair instructions and engineering-owned blockers unless their product consequence meets this filter. Use plain-language capability names rather than milestone codes or issue numbers in the narrative. Preserve inline evidence links without reproducing audit details.
+
+Use a compact date/cutoff and comparison label in **America/Denver**. Compare with the last successfully delivered brief, not an assumed 24-hour window. Label the first baseline and any unavailable prior report. Separate event dates from record-update dates. Disclose material freshness or coverage limitations briefly. A revised example using the same baseline must not imply another day's progress.
 
 ## The six sections
 
-### 1. Bottom line & your decisions
+### 1. Strategic outlook & your decisions
 
-Give a two-sentence product/delivery assessment. Separate a blocked task from a task requiring PM action. For each genuine PM decision, state the choice, recommended option, affected milestone, decision timing or trigger, and consequence of waiting. Say explicitly when no new product decision is needed. Do not send ordinary technical choices, missing reviewer evidence, or already settled approvals back to the PM.
+Lead with the most important judgment about the product's direction and the next meaningful user outcome. Identify only decisions the PM actually needs to make now, or a concrete approaching decision with its trigger and a recommendation. Distinguish immediate action from a watch item. Do not manufacture a decision, repeat settled approvals, or transfer ordinary engineering choices to the PM. State when no immediate product decision is needed.
 
-### 2. Product outcomes since the last update
+### 2. What changed for the product
 
-Report at most three meaningful outcomes: what the intended user can do or understand, or what material financial/product risk was reduced. Label foundations that are not yet user-facing. Distinguish implementation, automated verification, independent review, merge, deployment where relevant, and human acceptance where required. A draft, green CI, merged helper, or closed administrative issue is not automatically an accepted product capability. Include material user feedback or a newly available UAT opportunity.
+Use one or two material outcomes since the comparison point and explain what they enable next. Distinguish an accepted usable capability from foundational progress or an unaccepted candidate. Financial risk reduction and user feedback can matter without a feature launch. Do not turn this section into an implementation log. A revised same-day example can summarize the established baseline but must label it as such.
 
-### 3. Milestone outlook & critical path
+### 3. Road ahead
 
-Name the next meaningful acceptance gate, the current constraint and owner, and the remaining outcomes that materially affect delivery. State whether the outlook improved, worsened, or is unchanged against the previous baseline. Use **On track**, **At risk**, **Blocked**, or **Not assessable**, with a reason. An on-track schedule judgment needs an agreed schedule and supporting evidence. Do not invent completion percentages, dates, or a mathematically proven critical path from issue counts. Describe a dependency-constrained sequence when durations are unknown. Keep integrated financial and user acceptance visible even when their issues have little recent activity.
+Explain the next two or three meaningful capability horizons, using Now / Next / Later where helpful. Show what each unlocks for users, the dependency that governs the transition, and the uncertainty most likely to change the sequence. Preserve the approved roadmap: parallel tracks are not automatically one serial chain, and advanced capabilities are not automatically alpha prerequisites. Keep unresolved usability and release commitments visible. Do not invent dates, percentages, a proven critical path, or an on-track schedule assessment without an agreed baseline. Say what evidence would improve confidence.
 
-### 4. Scope & deferral decisions
+### 4. Scope & tradeoffs
 
-Report material changes or cumulative drift, not every extra file or repair. Classify each as **Required completion**, **Rework / missed discovery**, **Approved expansion**, or **Unapproved drift**. For each material item: change -> user benefit -> milestone/displaced-work impact -> cost of deferral -> recommendation. Approval does not eliminate opportunity cost. Distinguish delayed functionality, delivery risk, maintenance burden, and genuine technical debt. Explain any debt mechanism, such as incompatible persisted formats or duplicated financial logic; do not assume postponement inherently creates substantial debt. Unknown effort or impact remains unknown.
+Surface material expansion or cumulative drift and recommend continue, contain, defer, or reconsider. Distinguish required completion and rework from approved expansion and unapproved drift. State the product benefit, milestone/opportunity cost and consequence of deferral. Explain any genuine technical-debt mechanism; delayed convenience or functionality is not automatically debt. Distinguish recommendations from approved decisions. Do not silently change supported financial meaning or release obligations.
 
-### 5. Delivery efficiency & learning
+### 5. Delivery leverage & learning
 
-Surface the largest actionable friction and whether an existing remedy has demonstrated benefit. Distinguish tooling delivered from measured improvement. Reuse available evidence for accepted capability throughput, time to independent acceptance, avoidable PM interventions/restarts, reviewer effort, and compute/token/CI costs. Keep capability boundaries comparable and product/framework delivery separate. Mark absent measurements as unmeasured; do not infer token savings from PR counts or create instrumentation solely to populate this brief.
+Explain only the process issue or investment that materially changes future delivery capacity, quality, cost or PM attention. Prefer evidence of fewer interruptions, less rework and faster independently accepted capabilities over counts of tools or PRs. Savings not measured remain unmeasured. Surface a lesson-promotion recommendation only when its practical consequence warrants PM attention; routine candidate curation remains ChatGPT-owned and follows the existing evidence-change triggers. Do not list unchanged candidates, add duplicate rules, or infer promotion/codification from a recommendation. On unchanged days, keep this section to one line rather than repeat the queue.
 
-Review learning candidates only on the evidence-change triggers in the existing learning policy. Prefer promotion, codification, retirement, rejection, or continued observation as appropriate; do not assume every recurrence needs another rule. Suppress unchanged candidate history and duplicate recommendations while an existing resolution is in progress. A reporting recommendation is not promotion or a durable issue update. Routine curation stays with ChatGPT; escalate only material PM decisions or failed persistence.
+### 6. Parallel opportunities
 
-### 6. Next focus & safe parallel work
+Recommend at most two useful preparations or independent outcomes that reduce a future bottleneck without diverting the current integration owner or overloading review. Explain their strategic payoff and the essential ownership boundary, not a file list. Distinguish a recommendation or read-only investigation from an authorized implementation. Do not assign new work, imply local readiness, or reopen paused efforts through the brief.
 
-State the primary next outcome and at most two useful parallel opportunities. Give their benefit, dependency/ownership boundary, execution status, and any approval actually needed. Account for shared integration and reviewer capacity, not only distinct filenames. Distinguish read-only research, preparation candidates, GitHub-ready tasks, and actual worktree-ready execution. Do not imply local readiness without operator evidence or launch work through this report. Prefer meaningful independent outcomes over extra branches that increase coordination cost.
+## Evidence, cost and delivery boundaries
 
-## Evidence and low-cost production
+Start with the prior brief, relevant roadmap/dependency commitments, current acceptance records and changed decisions. Refresh only the live GitHub facts needed to support material claims. Reuse unchanged policies/specifications when their observed revision or blob is unchanged, plus recorded independent audits and existing CI summaries. Follow necessary pagination and disclose incomplete evidence. Do not reread every issue, fetch every artifact, audit every diff, poll CI, run tests or dispatch workflows merely to produce the brief.
 
-1. Refresh live main and relevant active PR/head/status metadata, changed task decisions, current milestone owners and applicable acceptance records. Reuse unchanged policy/specification content when the observed revision or blob is unchanged. Inspect the roadmap and stage register narrowly; they define allocation, not copied live status.
-2. Read the last delivered brief when accessible, then retrieve changed evidence and any unresolved critical-path item needed for this report. Follow pagination when necessary; disclose incomplete coverage rather than claim completeness. Check older mandatory gates without rereading their full histories every day.
-3. Reuse recorded independent audits and existing CI summaries. Cite them as recorded reviews, not work performed by the report author. Tie CI claims to the current exact head and distinguish selected CI from financial, heavy-validation, deployment, and UAT evidence. Do not re-audit every diff, download every artifact, poll CI, run tests, or dispatch workflows to create a status brief.
-4. Resolve contradictions using the existing authority hierarchy and dated acceptance evidence. Later verified merges supersede old pending-merge prose; a merge does not waive a distinct UAT gate. Mark unknown or stale evidence explicitly. A changed product guarantee still requires the normal decision process.
-5. Carry forward unresolved PM actions with age, impact, and completion/cancellation/supersession evidence. Do not invent deadlines. Keep reviewer/Codex-owned work out of the PM action list. On a quiet day, report no material change plus the current constraint. If access fails, identify the unavailable facts rather than silently recycling an old report as current.
-6. Use the delivered report as the lightweight comparison record. Do not add a daily GitHub issue, commit, dashboard, parallel status database, or extra CI gate. If scheduled execution cannot access the previous delivery, disclose the gap and re-establish the baseline. Delivery time and notification activation are separate from this document.
+Facts, recorded reviews, inference and recommendations must remain distinguishable. A merge or green CI does not establish user acceptance; later verified decisions supersede stale issue prose. Mandatory commitments remain binding unless explicitly changed. Carry forward unresolved PM decisions and their consequences until completed, canceled or superseded, but do not repeat unchanged strategic advice as though it were a new finding. Material safety, privacy or financial-correctness risks are never hidden for brevity.
 
-A broader weekly pass may replace one daily brief, retaining the same six sections and emphasizing cumulative scope, aging mandatory work, user validation, and framework return on effort. It should not create an additional report or repetitive learning review.
+Use the delivered report as the lightweight comparison record. No daily GitHub issue, commit, dashboard, duplicate status database, instrumentation project or additional approval gate. A broader weekly pass may replace one daily brief, using the same six sections to review cumulative scope, aging commitments, user evidence and framework return on effort. Recurring delivery and timing remain separate from this format trial; do not activate a schedule merely because the guide changes.
 
-## Ownership, safety, and source references
+The PM owns priorities, controlled product/financial commitments, material risk/spend approvals, user acceptance and merges. ChatGPT owns technical recommendations, dependency coordination, task preparation, independent review and learning curation. Codex owns approved implementation and ordinary in-grant technical decisions. Reporting grants none of these authorities to another party. Use only synthetic/sanitized project information.
 
-The PM owns priorities, controlled product/financial commitments, material risk/spend approvals, user acceptance, and merges. ChatGPT owns technical recommendations, task preparation, dependency coordination, independent review, and learning curation. Codex implements approved scope and resolves ordinary in-grant technical choices. Reporting does not grant any new mutation, dispatch, native-execution, or financial authority. Use only synthetic/sanitized project information; never expose personal financial data or secrets.
+Relevant authorities: [AGENTS](../../AGENTS.md), [handoff policy](handoff-authoring-policy.md), [verification policy](verification-policy.md), [milestone issue policy](milestone-issue-policy.md), [roadmap](../specs/roadmap/post-pr21-implementation-roadmap.md), [learning policy](agent-learning-policy.md), and [active lessons](agent-lessons.json). This guide references rather than replaces them.
 
-Read the relevant portions of [AGENTS](../../AGENTS.md), [handoff policy](handoff-authoring-policy.md), [verification policy](verification-policy.md), [milestone issue policy](milestone-issue-policy.md), [roadmap](../specs/roadmap/post-pr21-implementation-roadmap.md), [learning policy](agent-learning-policy.md), and [active lessons](agent-lessons.json). These remain the authorities; this guide does not duplicate or replace their procedures.
-
-Apply the learning policy's exact `Process learning:` closing line. Add **Next Actions** only for outstanding PM actions, with Immediate/Subsequent groups when useful; avoid duplicating the decision section. The first trial solicits feedback on usefulness, missing information, and detail level before the delivery arrangement is finalized.
+Apply the learning policy's exact `Process learning:` closing line. Add **Next Actions** only for genuinely outstanding PM actions; do not duplicate the opening decision or turn format feedback into a recurring approval chore. The revised trial is evaluated by whether it helps the PM think about product direction and upcoming choices, not whether it inventories repository activity.
