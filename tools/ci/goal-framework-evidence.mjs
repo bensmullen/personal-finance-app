@@ -41,7 +41,7 @@ const limits = Object.freeze({
 const bytesDigest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const validOrdinaryBrowserCount = (count) => positive(count) && count <= 10_000;
-const codeOf = (error) => error instanceof EvidenceError ? error.message : 'PROVIDER_UNAVAILABLE';
+export const codeOf = (error) => error instanceof EvidenceError ? error.message : 'PROVIDER_UNAVAILABLE';
 function attested(verify, boundary, binding) {
   try { return verify?.(boundary, binding) === true; } catch { return false; }
 }
@@ -189,8 +189,8 @@ async function readBounded(response, maxBytes, charge) {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) return Buffer.concat(chunks, total);
+      charge(Math.min(value.byteLength, maxBytes - total));
       total += value.byteLength;
-      charge(value.byteLength);
       requireEvidence(total <= maxBytes, 'DOWNLOAD_LIMIT');
       chunks.push(value);
     }
@@ -207,20 +207,25 @@ function storageUrl(location) {
   return url;
 }
 
-export function githubEvidenceProvider(token, fetcher = fetch) {
+export function githubEvidenceProvider(token, fetcher = fetch, budget = limits) {
   requireEvidence(typeof token === 'string' && token.length > 0 && !/\s/.test(token), 'GITHUB_TOKEN_REQUIRED');
   const root = '/repos/' + repository;
-  const signal = AbortSignal.timeout(limits.deadlineMs);
+  const signal = AbortSignal.timeout(budget.deadlineMs);
   let requests = 0, apiBytes = 0, archiveBytes = 0, logBytes = 0;
+  const checkTime = () => requireEvidence(!signal.aborted && !budget.expired?.(), 'TIMEOUT');
   async function request(url, authenticated) {
-    requireEvidence(!signal.aborted && ++requests <= limits.requests, 'REQUEST_LIMIT');
-    return fetcher(url, {
+    checkTime();
+    requireEvidence(requests < budget.requests, 'REQUEST_LIMIT');
+    requests++;
+    const response = await fetcher(url, {
       signal, redirect: 'manual',
       headers: authenticated ? {
         authorization: 'Bearer ' + token, accept: 'application/vnd.github+json',
         'x-github-api-version': '2022-11-28',
       } : {},
     });
+    checkTime();
+    return response;
   }
   const endpoint = (route) => apiOrigin + root + route;
   async function json(route) {
@@ -229,18 +234,21 @@ export function githubEvidenceProvider(token, fetcher = fetch) {
       await response.body?.cancel();
       throw new EvidenceError('GITHUB_RESPONSE');
     }
-    const bytes = await readBounded(response, Math.min(2 * 1024 ** 2, limits.apiBytes - apiBytes),
+    const bytes = await readBounded(response, Math.min(2 * 1024 ** 2, budget.apiBytes - apiBytes),
       (size) => { apiBytes += size; });
     return parseEvidenceJson(bytes);
   }
   async function list(route, field) {
     const items = [];
+    let total;
     for (let page = 1; page <= 4; page++) {
       const separator = route.includes('?') ? '&' : '?';
       const response = await json(route + separator + 'per_page=50&page=' + page);
       const entries = response[field];
       requireEvidence(Array.isArray(entries) && entries.length <= 50 &&
-        Number.isSafeInteger(response.total_count) && response.total_count <= 200, 'PAGE_LIMIT');
+        Number.isSafeInteger(response.total_count) && response.total_count >= 0 && response.total_count <= 200, 'PAGE_LIMIT');
+      total ??= response.total_count;
+      requireEvidence(total === response.total_count, 'PAGE_INVENTORY');
       items.push(...entries);
       requireEvidence(items.length <= response.total_count, 'PAGE_INVENTORY');
       if (items.length === response.total_count) return items;
@@ -395,13 +403,21 @@ async function currentIssues(provider, task, branch) {
   return { goal_issue_body_digest: bytesDigest(goal.body), target_branch: branch };
 }
 
-async function pinContents(provider, commit, { path, digest: expected }) {
+export async function pinContents(provider, commit, { path, digest: expected }) {
   const content = await provider.json('/contents/' + path + '?ref=' + commit);
   requireEvidence(content.type === 'file' && content.path === path && content.encoding === 'base64' &&
     typeof content.content === 'string' && Number.isSafeInteger(content.size), 'PIN_CONTENT');
   const bytes = Buffer.from(content.content, 'base64');
   requireEvidence(bytes.length === content.size && bytesDigest(bytes) === expected, 'PIN_MISMATCH');
   return bytes;
+}
+
+export async function integrationParents(provider, integration, base, head) {
+  requireEvidence(sha.test(integration), 'CHECKOUT_CANDIDATE');
+  const commit = await provider.json('/commits/' + integration);
+  requireEvidence(commit.sha === integration && commit.parents?.length === 2 &&
+    commit.parents[0]?.sha === base && commit.parents[1]?.sha === head, 'INTEGRATION_PARENTS');
+  return [base, head];
 }
 
 function knownOtherPull(run, candidate) {
@@ -429,7 +445,7 @@ async function runInventory(provider, workflow, candidate) {
   return [...runs.values()].sort((a, b) => a.id - b.id);
 }
 
-function validateRun(run, original, workflow, candidate, pull) {
+export function validateRun(run, original, workflow, candidate, pull) {
   const { repoId, branch } = pull;
   requireEvidence(run.id === original.id && positive(run.run_attempt) && run.run_attempt <= 8 &&
     run.workflow_id === workflow.id && run.path === workflow.path &&
@@ -643,7 +659,7 @@ function validateBrowserPaths(report) {
   }
 }
 
-function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) {
+function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses, compact) {
   const shard = check.job.match(shardJob);
   if (!shard) return {};
   const report = json.get('report.json');
@@ -663,7 +679,12 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
   const ordinary_inventory = kind === 'e2e' ? { count: proof.inventory.length,
     digest: inventoryDigest(proof.inventory.map(({ id }) => id)) } : undefined;
   const failures = [];
+  let failureCount = 0;
+  const failureOutcomes = new Set();
   const retain = (id, attempt, status) => {
+    failureCount++;
+    failureOutcomes.add(status);
+    if (compact && failures.length === 4) return;
     requireEvidence(failures.length < 128, 'TEST_FAILURE_LIMIT');
     failures.push({ test_digest: bytesDigest(id), attempt, outcome: status });
   };
@@ -711,13 +732,16 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
       }
     }
   }
-  const result = worst(failures.map(({ outcome: status }) => status));
-  const hasFailures = failures.length > 0;
+  const result = worst([...failureOutcomes]);
+  const hasFailures = failureCount > 0;
   const passed = valid && passedShard(execution);
   const matched = cases.filter(({ key }) => witnesses.has(key));
   requireEvidence(unique(matched.map(({ key }) => key)), 'AMBIGUOUS_WITNESS_CASE');
   return {
     assignment_digest, failures,
+    ...(compact ? { report_valid: valid, cases: cases.length, assigned: selected.length, inventory: proof.inventory.length,
+      failure_count: failureCount,
+      execution: { passed, claimed_report_valid: execution.reportValid === true } } : {}),
     ...(ordinary_inventory ? { ordinary_inventory } : {}),
     ...(execution?.context === 'deadline-exceeded' ? { runner_outcome: 'TIMEOUT' } : {}),
     witness_cases: passed && !hasFailures ? matched.map(({ key, id }) => ({ key, test_digest: bytesDigest(id) })) : [],
@@ -726,7 +750,7 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses) 
   };
 }
 
-async function artifactEvidence(provider, artifacts, name, run, repoId, now, budget, check, candidate, witnesses, ref) {
+export async function artifactEvidence(provider, artifacts, name, run, repoId, now, budget, check, candidate, witnesses, ref, compact = false) {
   const matching = artifacts.filter((artifact) => artifact.name === name);
   requireEvidence(matching.length === 1, 'ARTIFACT_MISSING_OR_DUPLICATE');
   const artifact = matching[0];
@@ -754,7 +778,7 @@ async function artifactEvidence(provider, artifacts, name, run, repoId, now, bud
   }, (size) => { budget.remaining -= size; });
   if (manual) requireEvidence(files.length <= householdLimits.files, 'MANUAL_FILE_LIMIT');
   const tests = manual ? inspectHouseholdEvidence(json, files, progress, candidate, run, witnesses, ref) :
-    inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses);
+    inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses, compact);
   const missing = (check.files ?? []).filter((path) => !files.some(({ name, size }) => name === path && size > 0));
   return {
     id: 'github-artifact:' + artifact.id, digest: checksum, expires_at: artifact.expires_at,
@@ -764,7 +788,7 @@ async function artifactEvidence(provider, artifacts, name, run, repoId, now, bud
   };
 }
 
-async function checkoutObservation(provider, job, steps, candidate) {
+export async function checkoutObservation(provider, job, steps, candidate) {
   const name = job.name === 'test' ? 'Checkout shard evidence verifier' : 'Run actions/checkout@v4';
   const checkout = steps.filter((step) => step.name === name);
   const started = Date.parse(checkout[0]?.started_at);
@@ -808,7 +832,8 @@ async function checkoutObservation(provider, job, steps, candidate) {
     if (command && sha.test(message)) commits.push(message);
     command = message === '[command]/usr/bin/git log -1 --format=%H';
   }
-  requireEvidence(marker === 1 && commits.length === 1 && commits[0] === candidate.merge_candidate_sha, 'CHECKOUT_CANDIDATE');
+  requireEvidence(marker === 1 && commits.length === 1 &&
+    (candidate === null || commits[0] === candidate.merge_candidate_sha), 'CHECKOUT_CANDIDATE');
   return { step: checkout[0].number, sha: commits[0], log_digest: bytesDigest(bytes) };
 }
 
@@ -964,9 +989,7 @@ export async function collectGoalEvidence(input, provider, now = Date.now(), ver
     });
     if (!authenticate(authority)) issues.push({ code: 'UNVERIFIED_LIVE_EVIDENCE_PLAN' });
     const integration = candidate.merge_candidate_sha;
-    const commit = await provider.json('/commits/' + integration);
-    requireEvidence(commit.sha === integration && commit.parents?.length === 2 &&
-      commit.parents[0].sha === candidate.base_sha && commit.parents[1].sha === candidate.head_sha, 'INTEGRATION_PARENTS');
+    await integrationParents(provider, integration, candidate.base_sha, candidate.head_sha);
     for (const pin of inputs) {
       const bytes = await pinContents(provider, integration, pin);
       if (pin.path === registryPath) {

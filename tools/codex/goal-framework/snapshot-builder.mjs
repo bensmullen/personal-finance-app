@@ -3,6 +3,7 @@ import { sha256 } from './authorization.mjs';
 import { advisorySubject, checkSavedCorrection, checkStoppedCheckpoint, routeDecision } from './decision-routing.mjs';
 import { validateObservation } from './events.mjs';
 import { reconcile } from './orchestrator.mjs';
+import { reviewEvidenceBytes, reviewEvidenceSchema } from './review-evidence.mjs';
 import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete, sha } from './scheduler.mjs';
 
 const sizeLimit = 512 * 1024;
@@ -16,6 +17,35 @@ const dispositions = {
 
 function authenticated(ports, boundary, binding) {
   return ports.verify?.(boundary, binding) === true;
+}
+
+// Compose existing snapshot rows from one retrieved artifact and independently
+// verified references. The regular builder still authenticates each row.
+export function projectReviewEvidence({ companionBytes, observation, current, references }, ports) {
+  const observationDigest = validateObservation(observation);
+  requireInput(typeof companionBytes === 'string' && Buffer.byteLength(companionBytes) <= reviewEvidenceBytes &&
+    fields(references, ['companion', 'observation', 'pull']) && Object.values(references).every(ref) &&
+    sha256(companionBytes) === references.companion.digest, 'REVIEW_EVIDENCE_DIGEST');
+  const companion = JSON.parse(companionBytes);
+  requireInput(canonicalJson(companion, reviewEvidenceBytes) === companionBytes && companion.schema === reviewEvidenceSchema &&
+    ['PREPARED', 'PARTIAL', 'HELD'].includes(companion.status) && companion.observation?.id === observation.id &&
+    companion.observation.digest === observationDigest, 'REVIEW_EVIDENCE_OBSERVATION');
+  const { subject, preparation, status, resources: _resources, ...evidence } = companion;
+  requireInput(fields(current, ['repository', 'pr', 'head', 'base', 'branch', 'run', 'attempt', 'at', 'preparation']) &&
+    current.repository === repository && positive(current.at) && sha(current.preparation) &&
+    positive(current.pr) && sha(current.head) && sha(current.base) && positive(current.run) && positive(current.attempt) &&
+    typeof current.branch === 'string' && current.branch.length > 0 && preparation === current.preparation &&
+    subject?.repository === current.repository && subject.pr === current.pr && subject.head === current.head &&
+    subject.base === current.base && subject.branch === current.branch && subject.run === current.run &&
+    subject.attempt === current.attempt && subject.workflow === observation.workflow &&
+    subject.pr === observation.pr && subject.head === observation.head && subject.base === observation.base &&
+    subject.run === observation.run_id && subject.attempt === observation.attempt, 'REVIEW_EVIDENCE_SUBJECT');
+  requireInput(authenticated(ports, 'review_evidence_retrieval', { current, references, observationDigest }), 'REVIEW_EVIDENCE_RETRIEVAL');
+  const pr = companion.rechecked === true && status !== 'HELD' ? { number: subject.pr, state: 'open', head: subject.head,
+    base: subject.base, branch: subject.branch, run: subject.run, attempt: subject.attempt,
+    at: current.at, evidence: references.pull } : null;
+  return { pr, attachment: { observation, evidence: references.observation }, status, evidence: references.companion,
+    summary: sha256(canonicalJson({ subject, preparation, status, ...evidence }, reviewEvidenceBytes)) };
 }
 
 function subject(row, ports, now) {
