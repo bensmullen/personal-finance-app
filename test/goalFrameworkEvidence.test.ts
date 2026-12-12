@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
 
@@ -399,7 +403,7 @@ function provider(options: {
 
 type HostedFault = "no-selection" | "wrong-parents" | "head-drift" | "base-drift" | "run-drift" | "attempt-drift" |
   "skipped-unit" | "ambiguous-plan" | "two-failures" | "no-plan" | "redirect" | "unsafe-zip" | "bad-zip" |
-  "large-zip" | "time-bound" | "api-bound";
+  "large-zip" | "time-bound" | "api-bound" | "aggregate-fallback" | "selection-conflict" | "pending-plan";
 
 function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFault) {
   const source = provider({ ordinary: true, ...options });
@@ -427,11 +431,21 @@ function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFaul
       const id = Number((log ?? archive)![1]);
       if (fault === "redirect" && archive) return new Response(null, { status: 302, headers: { location: "https://ignored.invalid/" } });
       let bytes = log ? await source.jobLog(id) : await source.download(id);
-      if (log && id === planJob && fault !== "no-selection") {
+      if (log && id === planJob && fault !== "no-selection" && fault !== "aggregate-fallback") {
         const output = JSON.stringify({ profile: "code-focused", files: ["test/SECRET_FIXTURE.test.ts"],
           gates: flags, reasons: ["unretained reason"] }, null, 2);
         bytes = Buffer.concat([bytes, Buffer.from(['##[group]Run node tools/ci/verification-plan.mjs --base "$BASE_SHA"',
           "##[endgroup]", ...output.split("\n")].map((line) => `2026-01-01T00:00:04.0000000Z ${line}\n`).join(""))]);
+      }
+      if (log && id === aggregateJob && (fault === "aggregate-fallback" || fault === "selection-conflict")) {
+        const env = Object.entries(flags).map(([name, selected]) => {
+          const key = name === "architecture" ? "ARCH" : name.toUpperCase();
+          return `    ${key}_ENABLED: ${fault === "selection-conflict" && name === "unit" ? false : selected}`;
+        });
+        const lines = bytes.toString().split("\n");
+        lines.splice(1, 0, ...["  env:", "    PLAN: success", ...env, "##[endgroup]"]
+          .map((line) => `2026-01-01T00:00:01.0001000Z ${line}`));
+        bytes = Buffer.from(lines.join("\n"));
       }
       if (archive && id === firstArchive && badArchive) bytes = badArchive;
       const key = `/blob${route}`;
@@ -454,7 +468,8 @@ function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFaul
       const file = route.split("/").at(-2)!;
       const id = file === "goal-framework-plan.yml" ? 60 : 70;
       return reply("workflow_runs", [{ ...run, path: `.github/workflows/${file}`, workflow_id: id,
-        id: id + 100, run_attempt: 1, conclusion: "success" }]);
+        id: id + 100, run_attempt: 1, ...(fault === "pending-plan" && id === 60 ?
+          { status: "in_progress", conclusion: null } : { conclusion: "success" }) }]);
     }
     if (route.endsWith("/jobs")) {
       const jobs = await source.list(route, "jobs") as { id: number; name: string; conclusion: string; steps: unknown[] }[];
@@ -463,6 +478,11 @@ function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFaul
           number: 4, status: "completed", conclusion: "success", name: "Select verification gates from changed surface",
           started_at: "2026-01-01T00:00:04Z", completed_at: "2026-01-01T00:00:05Z",
         }] };
+        if (job.name === "test") return { ...job, steps: job.steps.map((step) => {
+          const entry = step as { name: string };
+          return entry.name === "Require every selected gate" ? { ...entry,
+            started_at: "2026-01-01T00:00:01Z", completed_at: "2026-01-01T00:00:01Z" } : step;
+        }) };
         if (options.noBrowser && ["spec", "architecture", "codex-tooling", "build", "forecast-feasibility"].includes(job.name) ||
           fault === "skipped-unit" && job.name === "unit (shard 1/6)") return { ...job, conclusion: "skipped", steps: [] };
         if (fault === "two-failures" && job.name === "unit (shard 3/6)") return { ...job, conclusion: "failure" };
@@ -488,6 +508,7 @@ function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFaul
     return Response.json(record);
   };
   const planJob = 400 + ordinaryJobs.indexOf("verification-plan") + 30 * ((options.ordinaryAttempts ?? 1) - 1);
+  const aggregateJob = 400 + ordinaryJobs.indexOf("test") + 30 * ((options.ordinaryAttempts ?? 1) - 1);
   const firstArchive = 500;
   const badArchive = fault === "unsafe-zip" ? zip([{ name: "../report.json", data: "{}" }]) :
     fault === "bad-zip" ? Buffer.from("invalid ZIP") : null;
@@ -549,8 +570,28 @@ it("projects the prepared observation into the real snapshot builder with indepe
   expect(snapshot).toMatchObject({ action: "review", snapshot: { capacity: null },
     reconciliation: { queue: [{ review: "NOT_REVIEWED", classification: "CI_REVIEW_CANDIDATE" }] } });
   expect(buildSnapshot({ ...input, previous: snapshot.summary }, ports)).toMatchObject({ action: "quiet" });
+  const supplied = { ...input, reviews: [{ pr: 51, status: "ACCEPTED", evidence: evidenceRef("unverified-gates") }] };
+  expect(buildSnapshot(supplied, ports)).toMatchObject({ reconciliation: { queue: [{ review: "NOT_REVIEWED" }] } });
   verified.delete("snapshot_observer_artifact");
   expect(buildSnapshot(input, ports)).toMatchObject({ reconciliation: { queue: [{ classification: "HELD" }] } });
+  verified.add("snapshot_observer_artifact");
+  verified.delete("snapshot_current_pull_attempt");
+  expect(buildSnapshot(input, ports)).toMatchObject({ action: "hold", reconciliation: { queue: [] } });
+});
+
+it("publishes a standalone observation and held companion through the existing workflow entrypoint", () => {
+  const directory = mkdtempSync(join(tmpdir(), "gf-review-publication-"));
+  try {
+    execFileSync(process.execPath, [fileURLToPath(new URL("../tools/codex/goal-framework/events.mjs", import.meta.url))], {
+      cwd: directory, env: { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: base, SOURCE_PR: "51" },
+    });
+    const observation = JSON.parse(readFileSync(join(directory, "observation.json"), "utf8"));
+    const companion = JSON.parse(readFileSync(join(directory, "review-evidence.json"), "utf8"));
+    expect(observation).toMatchObject({ classification: "HELD", reason: "TOKEN_UNAVAILABLE" });
+    expect(companion).toMatchObject({ status: "HELD", observation: { id: observation.id, digest: digest(observation) } });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 it.each([
@@ -629,6 +670,20 @@ it("requires independently pinned companion, pull and observation references", a
   for (const change of [{ head: merge }, { base: merge }, { run: 72 }, { attempt: 2 }, { branch: "codex/different" }]) {
     expect(() => projectReviewEvidence({ ...entry.request, current: { ...entry.request.current, ...change } }, entry)).toThrow("REVIEW_EVIDENCE_SUBJECT");
   }
+});
+
+it("distinguishes reported gate flags, a contradictory selection and a pending related workflow", async () => {
+  const fallback = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, "aggregate-fallback"));
+  expect(fallback.companion).toMatchObject({ status: "PARTIAL", selection: {
+    source: "PROVIDER_REPORTED_AGGREGATE_ENV", flags: { unit: true, e2e: false },
+  } });
+  const conflict = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, "selection-conflict"));
+  expect(conflict.companion).toMatchObject({ status: "PARTIAL", selection: null, issues: expect.arrayContaining(["GATE_SELECTION_CONFLICT"]) });
+  const missing = await prepareReviewEvidence(manual, hosted({ omitBrowserAssignment: true }, "pending-plan"));
+  expect(missing.companion).toMatchObject({ status: "PARTIAL", related: { "goal-framework-plan.yml": {
+    status: "PENDING", applicability: "UNKNOWN" },
+  } });
+  expect(missing.companion.gates.e2e[7].receipt_issue).toBe("ARTIFACT_MISSING_OR_DUPLICATE");
 });
 
 it("binds a grown ordinary browser inventory while household gaps and absent reviews keep UAT pending", async () => {

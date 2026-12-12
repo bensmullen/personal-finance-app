@@ -11,6 +11,8 @@ const web = `https://github.com/${repository}`;
 const api = `https://api.github.com/repos/${repository}`;
 const limits = { calls: 20, response: 1024 ** 2, bytes: 8 * 1024 ** 2,
   requestMs: 10_000, totalMs: 60_000, page: 20, pages: 3, output: 16 * 1024 };
+export const reviewEvidenceSchema = 'GF_CI_REVIEW_EVIDENCE_V1';
+export const reviewEvidenceBytes = 64 * 1024;
 
 const statuses = new Set(['completed', 'queued', 'in_progress', 'requested', 'waiting', 'pending']);
 const failures = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
@@ -369,21 +371,34 @@ function decimal(value) {
   return typeof value === 'string' && /^[1-9][0-9]{0,15}$/.test(value) ? Number(value) : NaN;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+async function main() {
   const env = process.env;
   const input = env.GITHUB_EVENT_NAME === 'workflow_run' ?
     { mode: 'run', run: decimal(env.SOURCE_RUN), attempt: decimal(env.SOURCE_ATTEMPT) } :
     { mode: env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? 'pr' : null, pr: decimal(env.SOURCE_PR) };
-  const { prepareReviewEvidence, renderReviewEvidence } = await import('./review-evidence.mjs');
+  const publishObservation = (result) => {
+    const json = JSON.stringify(result) + '\n';
+    if (Buffer.byteLength(json) > limits.output) throw new Error('Observation size limit exceeded');
+    writeFileSync('observation.json', json);
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderObservation(result));
+  };
+  let reviewer;
+  try { reviewer = await import('./review-evidence.mjs'); }
+  catch (error) {
+    publishObservation(await observeCI(input, { token: env.GITHUB_TOKEN }));
+    throw error;
+  }
+  const { prepareReviewEvidence, renderReviewEvidence } = reviewer;
   const { companionBytes, companion } = await prepareReviewEvidence(input, {
-    token: env.GITHUB_TOKEN, revision: env.GITHUB_SHA,
-    publishObservation(result) {
-      const json = JSON.stringify(result) + '\n';
-      if (Buffer.byteLength(json) > limits.output) throw new Error('Observation size limit exceeded');
-      writeFileSync('observation.json', json);
-      if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderObservation(result));
-    },
+    token: env.GITHUB_TOKEN, revision: env.GITHUB_SHA, publishObservation,
   });
   writeFileSync('review-evidence.json', companionBytes);
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderReviewEvidence(companion));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    process.stderr.write('Ordinary CI observation or companion publication failed.\n');
+    process.exitCode = 1;
+  });
 }

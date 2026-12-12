@@ -1,14 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { artifactEvidence, checkoutObservation, codeOf, githubEvidenceProvider, integrationParents,
-  parseEvidenceJson, pinContents, validateRun } from '../../ci/goal-framework-evidence.mjs';
+import { artifactEvidence, codeOf, githubEvidenceProvider, integrationParents,
+  parseEvidenceJson, pinContents, readCheckoutObservation, validateRun } from '../../ci/goal-framework-evidence.mjs';
 import { shardArtifact, shardJobs } from '../../ci/test-shard-config.mjs';
 import { sha256 } from './authorization.mjs';
 import { canonicalJson } from './contracts.mjs';
-import { associatedRun, jobsForAttempt, observeCI, validateObservation } from './events.mjs';
+import { associatedRun, jobsForAttempt, observeCI, reviewEvidenceBytes, reviewEvidenceSchema, validateObservation } from './events.mjs';
 
-export const reviewEvidenceSchema = 'GF_CI_REVIEW_EVIDENCE_V1';
-export const reviewEvidenceBytes = 64 * 1024;
 const mib = 1024 ** 2;
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
@@ -120,11 +118,17 @@ async function inspectIntegration(provider, state, data) {
       state.issues.push(codeOf(error));
     }
   }
-  if (!state.selection && state.integration && aggregate && exactJobProvenance(aggregate, data.run)) {
+  if (state.integration && aggregate && exactJobProvenance(aggregate, data.run)) {
     try {
       const bytes = await data.aggregateLog(aggregate.id);
-      state.selection = selectionFromAggregate(bytes, aggregate);
-      if (state.selection) state.issues.push('PLANNER_SELECTION_UNAVAILABLE');
+      const observed = selectionFromAggregate(bytes, aggregate);
+      if (observed && !state.selection) {
+        state.selection = observed;
+        state.issues.push('PLANNER_SELECTION_UNAVAILABLE');
+      } else if (observed && gateNames.some((name) => observed.flags[name] !== state.selection.flags[name])) {
+        state.selection = null;
+        state.issues.push('GATE_SELECTION_CONFLICT');
+      }
     } catch (error) {
       state.issues.push(codeOf(error));
     }
@@ -134,7 +138,7 @@ async function inspectIntegration(provider, state, data) {
 
 async function priorAttempts(provider, state, { pr, run, workflow }) {
   if (run.run_attempt > 8) state.issues.push('HISTORICAL_ATTEMPT_LIMIT');
-  for (let number = Math.max(1, run.run_attempt - 7); number < run.run_attempt; number++) {
+  for (let number = 1; number < Math.min(run.run_attempt, 8); number++) {
     const route = `/actions/runs/${run.id}/attempts/${number}`;
     try {
       const attempt = await provider.json(route);
@@ -144,7 +148,12 @@ async function priorAttempts(provider, state, { pr, run, workflow }) {
       if (identity.attempt !== number) throw new Error();
       const prior = { number, conclusion: identity.conclusion, adverse: [] };
       state.prior.push(prior);
-      const jobs = jobsForAttempt(await provider.list(route + '/jobs', 'jobs'), identity);
+      const inventory = await provider.list(route + '/jobs', 'jobs');
+      const jobs = jobsForAttempt(inventory.filter((job) => {
+        const known = job.head_sha === run.head_sha;
+        if (!known && !state.issues.includes('HISTORICAL_JOB_PROVENANCE')) state.issues.push('HISTORICAL_JOB_PROVENANCE');
+        return known;
+      }), identity);
       prior.adverse = jobs.filter((job) => !['success', 'skipped'].includes(job.conclusion))
         .map(({ id, conclusion }) => ({ id, conclusion }));
     } catch (error) {
@@ -214,16 +223,16 @@ async function relatedWorkflow(provider, file, pr) {
   try {
     const route = `/actions/workflows/${file}/runs?event=pull_request&head_sha=${pr.head}`;
     const runs = await provider.list(route, 'workflow_runs');
-    if (!unique(runs.map(({ id }) => id))) return { status: 'UNAVAILABLE' };
+    if (!unique(runs.map(({ id }) => id))) throw new Error();
     const matching = runs.filter((run) => run.head_sha === pr.head && run.head_branch === pr.ref);
     if (!matching.length) return { status: 'MISSING', applicability: 'UNKNOWN' };
-    if (!positive(matching[0].workflow_id) || !unique(matching.map(({ run_number }) => run_number))) return { status: 'UNAVAILABLE' };
+    if (!positive(matching[0].workflow_id) || !unique(matching.map(({ run_number }) => run_number))) throw new Error();
     const [latest] = matching.map((run) => associatedRun(run, matching[0].workflow_id, pr, '.github/workflows/' + file))
       .sort((a, b) => b.number - a.number);
     return { authority: 'PROVIDER_REPORTED', status: latest.status === 'completed' ? 'COMPLETED' : 'PENDING',
       run: latest.id, attempt: latest.attempt, conclusion: latest.conclusion, applicability: 'UNKNOWN' };
-  } catch {
-    return { status: 'UNAVAILABLE', applicability: 'UNKNOWN' };
+  } catch (error) {
+    return { status: 'UNAVAILABLE', applicability: 'UNKNOWN', reason: codeOf(error) };
   }
 }
 
@@ -242,7 +251,7 @@ async function collect(provider, state, data) {
           if (job.name === 'verification-plan') planLog = bytes;
           return bytes;
         } };
-        state.checkouts[job.id] = await checkoutObservation(logs, job, job.steps, null);
+        state.checkouts[job.id] = await readCheckoutObservation(logs, job, job.steps);
       } catch (error) {
         state.checkout_issues[job.id] = fixedCode(error, ['JOB_PROVENANCE']);
       }
@@ -275,9 +284,12 @@ function encode(state) {
   try { return canonicalJson(state, reviewEvidenceBytes); }
   catch {
     // Preserve the subject and the observation's own failure links on overflow.
-    const { schema, subject, observation, preparation, authority, resources, jobs, prior } = state;
-    const compact = { schema, subject, observation, preparation, authority, resources, jobs,
-      status: 'HELD', rechecked: false, prior, issues: ['COMPANION_TRUNCATED'] };
+    const { schema, subject, observation, preparation, authority, resources, jobs, prior, integration, selection, related } = state;
+    const gates = Object.fromEntries(Object.entries(state.gates).map(([name, rows]) => [name,
+      rows.map(({ name, jobs, receipt, artifacts }) => ({ name, jobs: jobs.map(({ id }) => id), artifacts: artifacts ?? [],
+        receipt: receipt ? { id: receipt.id, digest: receipt.digest } : null }))]));
+    const compact = { schema, subject, observation, preparation, authority, resources, jobs, prior, integration, selection, related, gates,
+      status: 'HELD', rechecked: false, issues: ['COMPANION_TRUNCATED'] };
     return canonicalJson(compact, reviewEvidenceBytes);
   }
 }
@@ -304,7 +316,7 @@ export async function prepareReviewEvidence(input, { token, fetcher = fetch, rev
   let provider;
   let archiveReads = 0;
   const available = Math.floor(Math.min(90_000, 120_000 - (clock() - started)));
-  if (!subject || !state.preparation || !data.jobs.length || available <= 0) {
+  if (!subject || !state.preparation || available <= 0) {
     state.issues.push(available <= 0 ? 'TIMEOUT' : 'CURRENT_ATTEMPT_OR_PREPARATION_UNAVAILABLE');
   } else {
     try {
@@ -319,10 +331,12 @@ export async function prepareReviewEvidence(input, { token, fetcher = fetch, rev
         await Promise.race([collect(reader, state, { ...data, jobs: data.jobs.slice().sort((a, b) => a.id - b.id),
           unpacked, now: now() }), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('TIMEOUT')), available); })]);
       } finally { clearTimeout(timer); }
+      if (clock() >= deadline) throw new Error('TIMEOUT');
     } catch (error) {
+      state.rechecked = false;
       state.issues.push(fixedCode(error, ['TIMEOUT']));
     }
-    if (state.rechecked) state.status = state.issues.length || Object.values(state.gates).flat().some((row) => row.issue || row.receipt_issue) ||
+    if (state.rechecked && data.jobs.length) state.status = state.issues.length || Object.values(state.gates).flat().some((row) => row.issue || row.receipt_issue) ||
       Object.values(state.related).some(({ status }) => status !== 'COMPLETED') ? 'PARTIAL' : 'PREPARED';
   }
   const measured = provider?.measurements() ?? { requests: 0, api_bytes: 0, archive_bytes: 0, job_log_bytes: 0 };
@@ -338,9 +352,14 @@ export async function prepareReviewEvidence(input, { token, fetcher = fetch, rev
 export function renderReviewEvidence(companion) {
   const rows = Object.values(companion.gates ?? {}).flat();
   const issues = [...new Set([...companion.issues, ...rows.flatMap((row) => [row.issue, row.receipt_issue].filter(Boolean))])];
-  const tested = companion.integration ? ` · tested `${companion.integration.sha}`` : '';
+  const code = (value) => '`' + value + '`';
+  const tested = companion.integration ? ` · tested ${code(companion.integration.sha)}` : '';
+  const history = companion.prior?.filter(({ conclusion, adverse }) => conclusion !== 'success' || adverse.length) ?? [];
+  const run = companion.subject?.run;
+  const links = history.map(({ number }) => `[attempt ${number}](https://github.com/bensmullen/personal-finance-app/actions/runs/${run}/attempts/${number})`);
   return [`### Reviewer evidence · ${companion.status}${tested}`, '',
-    `Download `review-evidence.json` and `observation.json` from `ordinary-ci-observation` for the exact attempt.`,
+    'Download `review-evidence.json` and `observation.json` from `ordinary-ci-observation` for the exact attempt.',
     `${rows.filter(({ receipt }) => receipt).length} shard receipts inspected. Independent dispositions remain open.`,
-    ...(issues.length ? [`Review ${issues.map((issue) => `\`${issue}\``).join(', ')}.`] : []), ''].join('\n');
+    ...(links.length ? [`Earlier adverse results are retained for ${links.join(', ')}.`] : []),
+    ...(issues.length ? [`Review ${issues.map(code).join(', ')}.`] : []), ''].join('\n');
 }

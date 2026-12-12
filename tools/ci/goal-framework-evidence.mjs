@@ -686,7 +686,8 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses, 
     failureOutcomes.add(status);
     if (compact && failures.length === 4) return;
     requireEvidence(failures.length < 128, 'TEST_FAILURE_LIMIT');
-    failures.push({ test_digest: bytesDigest(id), attempt, outcome: status });
+    const retry = compact && !(Number.isSafeInteger(attempt) && attempt >= 0 && attempt <= 100) ? null : attempt;
+    failures.push({ test_digest: bytesDigest(id), attempt: retry, outcome: status });
   };
   let valid;
   const cases = [];
@@ -788,7 +789,7 @@ export async function artifactEvidence(provider, artifacts, name, run, repoId, n
   };
 }
 
-export async function checkoutObservation(provider, job, steps, candidate) {
+export async function readCheckoutObservation(provider, job, steps) {
   const name = job.name === 'test' ? 'Checkout shard evidence verifier' : 'Run actions/checkout@v4';
   const checkout = steps.filter((step) => step.name === name);
   const started = Date.parse(checkout[0]?.started_at);
@@ -832,9 +833,14 @@ export async function checkoutObservation(provider, job, steps, candidate) {
     if (command && sha.test(message)) commits.push(message);
     command = message === '[command]/usr/bin/git log -1 --format=%H';
   }
-  requireEvidence(marker === 1 && commits.length === 1 &&
-    (candidate === null || commits[0] === candidate.merge_candidate_sha), 'CHECKOUT_CANDIDATE');
+  requireEvidence(marker === 1 && commits.length === 1, 'CHECKOUT_CANDIDATE');
   return { step: checkout[0].number, sha: commits[0], log_digest: bytesDigest(bytes) };
+}
+
+async function checkoutObservation(provider, job, steps, candidate) {
+  const observed = await readCheckoutObservation(provider, job, steps);
+  requireEvidence(observed.sha === candidate.merge_candidate_sha, 'CHECKOUT_CANDIDATE');
+  return observed;
 }
 
 async function jobObservation(provider, job, run, candidate) {

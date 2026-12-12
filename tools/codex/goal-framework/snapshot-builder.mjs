@@ -1,9 +1,8 @@
 import { canonicalJson } from './contracts.mjs';
 import { sha256 } from './authorization.mjs';
 import { advisorySubject, checkSavedCorrection, checkStoppedCheckpoint, routeDecision } from './decision-routing.mjs';
-import { validateObservation } from './events.mjs';
+import { reviewEvidenceBytes, reviewEvidenceSchema, validateObservation } from './events.mjs';
 import { reconcile } from './orchestrator.mjs';
-import { reviewEvidenceBytes, reviewEvidenceSchema } from './review-evidence.mjs';
 import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete, sha } from './scheduler.mjs';
 
 const sizeLimit = 512 * 1024;
@@ -35,7 +34,8 @@ export function projectReviewEvidence({ companionBytes, observation, current, re
     current.repository === repository && positive(current.at) && sha(current.preparation) &&
     positive(current.pr) && sha(current.head) && sha(current.base) && positive(current.run) && positive(current.attempt) &&
     typeof current.branch === 'string' && current.branch.length > 0 && preparation === current.preparation &&
-    subject?.repository === current.repository && subject.pr === current.pr && subject.head === current.head &&
+    subject?.repository === current.repository && positive(subject.repository_id) && positive(subject.workflow_id) &&
+    subject.pr === current.pr && subject.head === current.head &&
     subject.base === current.base && subject.branch === current.branch && subject.run === current.run &&
     subject.attempt === current.attempt && subject.workflow === observation.workflow &&
     subject.pr === observation.pr && subject.head === observation.head && subject.base === observation.base &&
