@@ -11,7 +11,7 @@ import { medicareRouteHistoryDigest, medicareRouteOriginalDigest, medicareRouteO
   type MedicareRouteOriginalPublication, type MedicareRouteOriginalReference, type MedicareRouteQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { coordinateSocialSecurity } from "../../../../src/simulation/d2/retirement/benefits/coordination/index.js";
 import type { SsaOriginalHistory, SsaOriginalProvider, SsaOriginalPublication } from "../../../../src/simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
-import { pin, publication } from "../../retirement/benefits/ssaOriginalBinding/fixtures.js";
+import { pin, publication } from "../../retirement/benefits/ssaOriginalBinding/publicationFixtures.js";
 import { bank, household, person, request, source } from "../medicareBank/scenario.js";
 
 export const cutoff = instant("2026-01-01T00:00:00.000Z");
@@ -42,7 +42,9 @@ interface MemberOptions {
 }
 let sequence = 0;
 export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean;
-  readonly namespaceCoverages?: boolean } = {}) {
+  readonly namespaceCoverages?: boolean;
+  readonly readRunScope?: MedicareRouteOriginalProvider["readRunScope"];
+  readonly readRunScopeFreshness?: MedicareRouteOriginalProvider["readRunScopeFreshness"] } = {}) {
   const id = `route-publisher-${++sequence}`;
   const legalId = `${id}:legal`, a1Id = `${id}:a1`;
   const routeBook = new Map<string, MedicareRouteOriginalPublication[]>();
@@ -55,7 +57,10 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     a1?: (history: SsaOriginalHistory, count: number) => SsaOriginalHistory | undefined;
     beforeLegal?: (kind: LegalPort, query: OriginalQuery, count: number) => void;
   } = {};
-  const route: MedicareRouteOriginalProvider = { publisherId: id, readOriginals: query => {
+  const route: MedicareRouteOriginalProvider = { publisherId: id,
+    ...(options.readRunScope === undefined ? {} : { readRunScope: options.readRunScope }),
+    ...(options.readRunScopeFreshness === undefined ? {} : { readRunScopeFreshness: options.readRunScopeFreshness }),
+    readOriginals: query => {
     const count = ++meter.route.reads;
     if (query.householdId !== household) return undefined;
     const originals = routeBook.get(query.period.start)?.filter(o => o.knownAt <= query.dataCutoff);

@@ -38,6 +38,11 @@ export interface HouseholdEvidenceSelection {
   readonly liabilityId: string;
 }
 
+export interface HouseholdEvidenceRequest extends HouseholdEvidenceSelection {
+  readonly points: readonly HouseholdForecastPoint[];
+  readonly fingerprint: string;
+}
+
 type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
 type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
 type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"] };
@@ -77,10 +82,13 @@ export function householdEvidenceProof(points: readonly HouseholdForecastPoint[]
 }
 
 export function householdEvidenceSelectionMeasurements(proof: HouseholdEvidenceProof, selection: HouseholdEvidenceSelection, selectedMonths: number, model?: PortableModelEnvelope) {
-  const basis = restoreHouseholdForecastEvidence(proof, model);
-  const start = basis.periods[selection.startIndex]?.period.start;
+  return evidenceSelectionMeasurements(restoreHouseholdForecastEvidence(proof, model), selection.startIndex, selectedMonths);
+}
+
+function evidenceSelectionMeasurements(basis: EvidenceBasis, startIndex: number, selectedMonths: number) {
+  const start = basis.periods[startIndex]?.period.start;
   if (!start || selectedMonths < 1 || selectedMonths > 12) throw new Error("Unavailable evidence selection");
-  return Object.freeze({ startIndex: selection.startIndex, selectedMonths, ...householdReplayCheckpointSelection(basis, start) });
+  return Object.freeze({ startIndex, selectedMonths, ...householdReplayCheckpointSelection(basis, start) });
 }
 
 /** Explicit engineering-validation seam: transport a v3 proof cold, then restore
@@ -122,8 +130,22 @@ export function boundedEvidencePoints(source: PersonalHouseholdForecastReadModel
 export function restoreHouseholdEvidencePoints(basis: HouseholdEvidenceProof, selection: HouseholdEvidenceSelection,
   points: readonly HouseholdForecastPoint[], fingerprint: string, catalogs?: ForecastCatalogTable,
   observation?: HouseholdEvidenceObserver, model?: PortableModelEnvelope): readonly HouseholdForecastPoint[] {
-  if (!Number.isSafeInteger(selection.startIndex) || selection.startIndex < 0 || points.length < 1 ||
-    points.length > (selection.operation === "monthly_evidence" ? 1 : 12)) throw new Error("Unavailable evidence window");
+  return restoreHouseholdEvidenceSelection(basis, selection, points, fingerprint, catalogs, observation, model).points;
+}
+
+/** Returns structural measurements from the very basis that admitted these points. */
+export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof, selection: HouseholdEvidenceSelection,
+  points: readonly HouseholdForecastPoint[], fingerprint: string, catalogs?: ForecastCatalogTable,
+  observation?: HouseholdEvidenceObserver, model?: PortableModelEnvelope) {
+  const { startIndex, operation } = selection;
+  const { version, encoded, integrity } = basis;
+  const assertProof = () => {
+    if (basis.version !== version || basis.encoded !== encoded || basis.integrity !== integrity)
+      throw new Error("Evidence proof changed during selection");
+  };
+  if (!Number.isSafeInteger(startIndex) || startIndex < 0 || points.length < 1 ||
+    points.length > (operation === "monthly_evidence" ? 1 : 12)) throw new Error("Unavailable evidence window");
+  points = points.slice();
   const original = restoreHouseholdForecastEvidence(basis, model, observation);
   const source = { runId: String(original.runMetadata.runId), inputFingerprint: String(original.runMetadata.inputFingerprint) };
   if (catalogs) {
@@ -147,17 +169,20 @@ export function restoreHouseholdEvidencePoints(basis: HouseholdEvidenceProof, se
   }
   const transport = createForecastDiagnosticTransport(source, catalogs?.entries.map(entry => entry.content));
   const equalCapabilities = createForecastDiagnosticEquality();
-  if (points.some((point, index) => original.periods[selection.startIndex + index]?.period.start !== point.periodStart ||
-    original.periods[selection.startIndex + index]?.period.end !== point.periodEnd)) throw new Error("Mismatched period index");
+  const selectedPeriod = (point: HouseholdForecastPoint, index: number) => {
+    const period = original.periods[startIndex + index];
+    if (!period || period.period.start !== point.periodStart || period.period.end !== point.periodEnd) throw new Error("Mismatched period index");
+    return period;
+  };
+  points.forEach(selectedPeriod);
   evidencePhase(observation, "qualification_started");
   points.forEach((point, index) => {
-    const canonical = original.periods[selection.startIndex + index]!.outputCapabilities;
+    const canonical = selectedPeriod(point, index).outputCapabilities;
     if (catalogs && !equalCapabilities(canonical === undefined ? null : transport.capabilities(canonical), point.outputCapabilities ?? null))
       throw new Error("Mismatched output capability qualification");
     if (!catalogs && Object.values(point.outputCapabilities ?? {}).some(output => output.diagnostics.some((item: import("./forecastDiagnosticTransport.js").ForecastTaxDiagnostic) => item.projectedLaw !== undefined)))
       throw new Error("Missing source catalog");
   });
-  evidencePhase(observation, "qualification_validated");
   const restored = points.map(point => ({ ...point, traceRefs: point.traceRefs.map(ref => {
     if (ref.replayArtifact === undefined) return ref;
     const address = ref.replayArtifact as { start: string; end: string };
@@ -165,9 +190,12 @@ export function restoreHouseholdEvidencePoints(basis: HouseholdEvidenceProof, se
       ref.traceId !== `household:replay:${original.runMetadata.inputFingerprint}:${address.start}:${address.end}`) throw new Error("Mismatched source identity");
     return { ...ref, replayArtifact: { ...address, basis } };
   }) }));
+  evidencePhase(observation, "qualification_validated");
   if (restored[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.traceId !== fingerprint) throw new Error("Mismatched forecast identity");
+  const measurements = evidenceSelectionMeasurements(original, startIndex, restored.length);
   observeHouseholdForecastSources(original);
-  return restored;
+  assertProof();
+  return { points: restored, measurements, original, version, assertProof };
 }
 
 export interface MortgageMonth {
@@ -232,6 +260,26 @@ export function liabilityBalanceCoordinates(rows: LiabilityBalanceWindow["rows"]
 /** Reads one explicit viewport. All financial amounts come from committed replay. */
 export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[], liabilityId: string,
   observation?: HouseholdEvidenceObserver, model?: PortableModelEnvelope): MortgageWindow {
+  return projectMortgageWindow(points, liabilityId, observation, model);
+}
+
+/** Worker composition keeps the decoded basis inside the application reader. */
+export function inspectSelectedMortgageWindow(proof: HouseholdEvidenceProof, request: HouseholdEvidenceRequest,
+  catalogs: ForecastCatalogTable | undefined, observation: HouseholdEvidenceObserver, model: PortableModelEnvelope | undefined,
+  onRestored: (measurements: HouseholdEvidenceMeasurements) => void): MortgageWindow {
+  const liabilityId = request.liabilityId;
+  const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
+    request.fingerprint, catalogs, observation, model);
+  onRestored(measurements);
+  assertProof();
+  const mortgageWindow = projectMortgageWindow(points, liabilityId, { ...observation, record() {} }, model,
+    version === "household-replay/v4" ? original : undefined);
+  assertProof();
+  return mortgageWindow;
+}
+
+function projectMortgageWindow(points: readonly HouseholdForecastPoint[], liabilityId: string,
+  observation?: HouseholdEvidenceObserver, model?: PortableModelEnvelope, admitted?: EvidenceBasis): MortgageWindow {
   if (points.length < 1 || points.length > 12) throw new Error("Select between one and twelve modeled months.");
   const addresses = points.map((point, index) => {
     const ref = point.traceRefs.find(value => value.replayArtifact !== undefined);
@@ -243,13 +291,13 @@ export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[],
   const artifact = addresses[0]!.address.basis;
   if (addresses.some(({ address }) => address.basis.version !== artifact.version || address.basis.encoded !== artifact.encoded || address.basis.integrity !== artifact.integrity))
     throw new Error("Mortgage evidence belongs to different forecast sources.");
-  const basis = restoreHouseholdForecastEvidence(artifact, model, observation);
+  const basis = admitted ?? restoreHouseholdForecastEvidence(artifact, model, observation);
   const fingerprint = String(basis.runMetadata.inputFingerprint);
   if (addresses.some(({ address, traceId }) => traceId !== `household:replay:${fingerprint}:${address.start}:${address.end}`))
     throw new Error("Mortgage evidence identity does not match this forecast.");
   const first = points[0]!, last = points.at(-1)!;
   const firstIndex = basis.periods.findIndex(period => period.period.start === first.periodStart);
-  if (firstIndex < 0 || artifact.version !== "household-replay/v3" && firstIndex + points.length > 12)
+  if (firstIndex < 0 || artifact.version !== "household-replay/v3" && artifact.version !== "household-replay/v4" && firstIndex + points.length > 12)
     throw new Error("Bounded mortgage evidence is unavailable for this older forecast. Update the forecast.");
   const loan = basis.replay.kernel.executable.liabilityInput?.loans.find(value => String(value.principalLiabilityId) === liabilityId);
   if (!loan || loan.debtFamily !== undefined && loan.debtFamily !== "mortgage") throw new Error("Amortization is unavailable for this debt source.");
@@ -306,6 +354,7 @@ export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[],
       extraFunding: extra.isPositive() ? "Paid · posted cash verified" : [...new Set(occurrences.flatMap(value => value.extraFundingStatus ? [value.extraFundingStatus] : []))].join(", ") || "No extra cash paid",
       sourceIds, accountIds: [...accounts].sort(), reconciled };
   });
+  if (artifact.version === "household-replay/v4") observeHouseholdForecastSources(basis);
   return { fingerprint, loanId: String(loan.id), liabilityId, start: first.periodStart, end: last.periodEnd,
     forecastStart: basis.replay.runContext.simulationStart, rows,
     status: rows.every(row => row.reconciled) ? "current" : "incomplete" };
@@ -340,10 +389,12 @@ export class MortgageWindowCache {
     if (this.forecast.status === "unavailable") throw new Error(this.forecast.message);
     const points = this.forecast.points.slice(startIndex, startIndex + 12);
     const proof = householdEvidenceProof(points);
-    if (proof) restoreHouseholdForecastEvidence(proof, this.model);
     const key = `${liabilityId}:${points[0]?.periodStart}:${points.at(-1)?.periodEnd}`;
     const cached = this.#windows.get(key);
-    if (cached) return cached;
+    if (cached) {
+      if (proof) restoreHouseholdForecastEvidence(proof, this.model);
+      return cached;
+    }
     const result = inspectMortgageWindow(points, liabilityId, undefined, this.model);
     if (this.#windows.size >= 4) this.#windows.delete(this.#windows.keys().next().value!);
     this.#windows.set(key, result);

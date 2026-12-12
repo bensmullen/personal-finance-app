@@ -4,7 +4,8 @@ import { domainId, idempotencyKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import type { SsaDeductionSource, SsaMedicareDeductionTerms, SsaPayableEvidence, SettlementDraft } from "../../../../semantics/settlement.js";
 import { applySsaMedicarePaymentAtomically, cloneAuthoritativeState, isNativeSsaMedicareOriginalInput, isOwnedHouseholdCallbackParticipant,
-  registerSsaMedicareSourceAuthority, ssaMedicarePaymentJournal, validateAuthoritativeState, type AuthoritativeState,
+  isQualifiedHouseholdMedicareFrontier, observeMedicareRouteHistory, registerSsaMedicareSourceAuthority, ssaMedicarePaymentJournal,
+  validateAuthoritativeState, type indexHouseholdMedicareFrontier, type AuthoritativeState,
   type SsaMedicarePaymentInput, type SsaMedicarePaymentRecord } from "../../../../state/index.js";
 import { instant, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
@@ -18,7 +19,7 @@ import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { MedicareCoordinationRequest } from "../../health/medicare/coordination/index.js";
 import type { coordinateSocialSecurity, CoordinatedPayableAward } from "../../retirement/benefits/coordination/index.js";
 import type { SsaMedicareOriginalSources } from "./originalSources.js";
-import { qualifyDistinctWage, wageStreamOriginal } from "../householdWages/index.js";
+import { recheckDistinctWages } from "./wageExclusivity.js";
 import type { ConfirmedMedicareBankPremium } from "../medicareBank/index.js";
 import { medicareBankCodecV2, medicareBankInventory, medicareBankV2, medicareRouteMonth } from "../medicareBank/routeInventory.js";
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
@@ -65,19 +66,6 @@ const boundToRun = (source: NativeSsaMedicareOriginalInput["context"], context: 
   source.runId === context.runId && source.asOf === context.asOf && source.dataCutoff === context.dataCutoff;
 function verifyDistinctWages(wages: readonly RecurringIncomeStream[], q: SsaMedicarePaymentFacts, context: RunContext): void {
   recheckDistinctWages(wages, q.payable, q.originalSources !== undefined, context);
-}
-function recheckDistinctWages(wages: readonly RecurringIncomeStream[], p: SsaPayableEvidence,
-  hasOriginals: boolean, context: RunContext): void {
-  for (const wage of wages) {
-    if (wage.ownerId !== p.recipientId || wage.start > p.paymentAt || wage.end !== undefined && wage.end <= p.paymentAt) continue;
-    if (!hasOriginals) fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Wage exclusivity requires independently authenticated SSA originals");
-    if (wage.householdWageSource === undefined) fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Independent employer original required");
-    try {
-      qualifyDistinctWage(wage.householdWageSource!, wageStreamOriginal(wage), { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff,
-        householdId: domainId("household", p.householdId), personId: domainId("person", p.recipientId),
-        bankAccountId: wage.depositAccountId, direction: "credit", eventAt: p.paymentAt, eventId: `ssa-exclusivity:${p.paymentId}` });
-    } catch { fail("SSA_EXCLUSIVE_REPRESENTATION_REQUIRED", "Overlapping wage lacks independent current employer authority"); }
-  }
 }
 function nativeInput(event: NativeSsaMedicareOccurrence, householdId: string, context: RunContext, bankCashBefore: Money): NativeSsaMedicareOriginalInput {
   const { ssaPublisherId, medicarePublisherId, eventId, eventAt, personId, bankAccountId } = event;
@@ -161,7 +149,14 @@ export function createSsaMedicareParticipant(configuration: SsaMedicareInput): H
       const indexedNativeHistory = attempt?.hasExternalParticipants === false && input.payments.length === 0 && admittedOpenings.has(attempt);
       const history = indexedNativeHistory ? [] : Object.values(opening.state.ssaMedicarePayments ?? {});
       const byPaymentId = new Map(history.map(receipt => [receipt.payable.paymentId, receipt]));
+      if (attempt === undefined && history.some(receipt => receipt.version === "ssa-medicare-payment/v4"))
+        observeMedicareRouteHistory(opening.state, context);
       for (const receipt of history) {
+        if (receipt.version === "ssa-medicare-payment/v4") {
+          if (receipt.payable.paymentAt >= period.start)
+            fail("SSA_CHANGED_PAYMENT", "Period opening contains a current or future mixed SSA installment");
+          continue;
+        }
         if (isNativeSsaMedicareOriginalInput(receipt.sourceInputs)) {
           if (receipt.payable.paymentAt >= period.start)
             fail("SSA_CHANGED_PAYMENT", "Period opening contains a current or future native SSA installment");
@@ -334,7 +329,16 @@ export function runSsaMedicare(request: { readonly kernel: CompiledHouseholdKern
 
 /** Replay/import consumers can requalify private receipt inputs independently. */
 export function validateSsaMedicareSourceHistory(state: AuthoritativeState, cutoff?: string, current?: Pick<RunContext, "asOf" | "dataCutoff">): void {
-  for (const receipt of Object.values(state.ssaMedicarePayments ?? {})) {
+  const receipts = Object.values(state.ssaMedicarePayments ?? {});
+  if (receipts.some(receipt => receipt.version === "ssa-medicare-payment/v4")) {
+    if (current === undefined || cutoff !== undefined && cutoff !== current.dataCutoff)
+      fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA source history requires its actual observation boundary");
+    if (state.medicareRouteMonths === undefined || state.medicareRouteDueCoverage === undefined)
+      fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA source history requires its authoritative due archive");
+    observeMedicareRouteHistory(state, current!);
+  }
+  for (const receipt of receipts) {
+    if (receipt.version === "ssa-medicare-payment/v4") continue;
     if (isNativeSsaMedicareOriginalInput(receipt.sourceInputs)) {
       const source = receipt.sourceInputs as NativeSsaMedicareOriginalInput;
       const observation = current ?? source.context;
@@ -378,7 +382,13 @@ export function validateSsaMedicareReplayHistory(
   participants: readonly HouseholdKernelParticipant[] | undefined, opening: AuthoritativeState,
   context: RunContext, checkpoints: readonly { readonly at: Instant; readonly state: AuthoritativeState }[],
   terminal: { readonly at: Instant; readonly state: AuthoritativeState }, cashFlow?: VerticalSlice2Input,
+  medicare?: ReturnType<typeof indexHouseholdMedicareFrontier>,
 ): () => void {
+  const boundaries = [{ at: context.simulationStart, state: opening }, ...checkpoints, terminal];
+  if (medicare !== undefined ? !isQualifiedHouseholdMedicareFrontier(medicare, context) ||
+    boundaries.some(({ at, state }) => !medicare.isCommitted(state, at)) :
+    boundaries.some(({ state }) => state.medicareRouteDueCoverage !== undefined || state.medicareRouteMonths !== undefined))
+    fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA replay requires its admitted Medicare run frontier");
   const participant = participants?.find(p => p.id === id);
   const input = participant?.economicInputs as SsaMedicareInput | undefined;
   const events = input?.nativePayments ?? [];
@@ -388,6 +398,10 @@ export function validateSsaMedicareReplayHistory(
   const wageChecks: SsaPayableEvidence[] = [];
   const legacy: SsaMedicarePaymentRecord[] = [];
   for (const receipt of Object.values(opening.ssaMedicarePayments ?? {})) {
+    if (receipt.version === "ssa-medicare-payment/v4") {
+      if (!medicare) fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA replay requires its admitted Medicare run frontier");
+      continue; // The exact v4 receipt and due row are checked by state at the admitted frontier.
+    }
     const native = isNativeSsaMedicareOriginalInput(receipt.sourceInputs), p = receipt.payable;
     if (!native) {
       exclusiveRoute(p.householdId, p.recipientId, p.paymentAt, false);
@@ -450,6 +464,10 @@ export function validateSsaMedicareReplayHistory(
     }
   }
   for (const receipt of Object.values(terminal.state.ssaMedicarePayments ?? {})) {
+    if (receipt.version === "ssa-medicare-payment/v4") {
+      if (!medicare) fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA replay requires its admitted Medicare run frontier");
+      continue;
+    }
     if (!isNativeSsaMedicareOriginalInput(receipt.sourceInputs)) {
       validateLegacySsaMedicareReceipt(receipt, context.dataCutoff);
       legacy.push(receipt);

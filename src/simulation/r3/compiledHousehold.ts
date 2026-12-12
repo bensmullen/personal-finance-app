@@ -1,6 +1,7 @@
 import type { ExecutableHouseholdProjection } from "../householdExecution.js";
-import { canonicalSerialize } from "../run.js";
-import { assertMedicareRouteHistoryRuntimeInactive, cloneAuthoritativeState } from "../../state/index.js";
+import { canonicalSerialize, type RunContext } from "../run.js";
+import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeInactive, cloneAuthoritativeState, indexHouseholdMedicareFrontier,
+  snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
@@ -105,7 +106,6 @@ const assemble = (
   investments: CompiledHouseholdKernel["investments"],
   liabilities: CompiledHouseholdKernel["liabilities"],
 ): CompiledHouseholdKernel => {
-  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
   const { executionKernel: _executionKernel, ...economic } = executable;
   const snapshot = Object.freeze({
     ...economic,
@@ -128,12 +128,12 @@ const assemble = (
 
 /** Reusable engine seam. No browser, sampling, planning, or tax execution assumptions. */
 export const compileHouseholdKernel = (
-  executable: ExecutableHouseholdProjection, start: Instant,
+  executable: ExecutableHouseholdProjection, start: Instant, context?: RunContext,
 ): CompiledHouseholdKernel => {
-  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
+  const opening = snapshotOpening(executable, start, context);
   return assemble({
     ...executable,
-    reconciledOpeningState: immutableConfiguration(cloneAuthoritativeState(executable.reconciledOpeningState)),
+    reconciledOpeningState: opening,
     reconciledPrimitiveState: createPrimitiveRuntimeStateStore(executable.reconciledPrimitiveState),
   }, Object.freeze({ start, months: executable.executionMonths,
     periods: Object.freeze(utcMonthlyPeriods(start, executable.executionMonths).map(period => Object.freeze({ ...period }))),
@@ -142,12 +142,30 @@ export const compileHouseholdKernel = (
   executable.liabilityInput === undefined ? undefined : liabilityDomain(executable.liabilityInput));
 };
 
+function snapshotOpening(executable: ExecutableHouseholdProjection, start: Instant, context?: RunContext) {
+  const state = executable.reconciledOpeningState;
+  if (state.medicareRouteMonths !== undefined && context?.simulationStart === start) {
+    const opening = snapshotAuthoritativeCheckpoint(state);
+    indexHouseholdMedicareFrontier(context, opening, executable.participants ?? [], executable.cashFlowInput?.householdId);
+    return opening;
+  }
+  assertMedicareRouteHistoryRuntimeInactive(state);
+  return immutableConfiguration(cloneAuthoritativeState(state));
+}
+
 export const applyHouseholdExecutionOverlay = (
-  kernel: CompiledHouseholdKernel, overlay: HouseholdExecutionOverlay,
+  kernel: CompiledHouseholdKernel, overlay: HouseholdExecutionOverlay, context?: RunContext,
 ): CompiledHouseholdKernel => {
   const next = { ...kernel.executable, ...overlay };
-  assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
-  assertMedicareRouteHistoryRuntimeInactive(next.reconciledOpeningState);
+  if (kernel.executable.reconciledOpeningState.medicareRouteMonths !== undefined && context === undefined)
+    assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
+  if (kernel.executable.reconciledOpeningState.medicareRouteMonths !== undefined &&
+    next.reconciledOpeningState !== kernel.executable.reconciledOpeningState)
+    assertMedicareRouteHistoryPreserved(kernel.executable.reconciledOpeningState, next.reconciledOpeningState);
+  const archive = next.reconciledOpeningState.medicareRouteMonths !== undefined;
+  const opening = archive || next.reconciledOpeningState !== kernel.executable.reconciledOpeningState
+    ? snapshotOpening(next, kernel.horizon.start, context) : next.reconciledOpeningState;
+  if (!archive) assertMedicareRouteHistoryRuntimeInactive(opening);
   if (next.cashFlowInput === kernel.cash?.input && next.investmentInput === kernel.investments?.input &&
       next.liabilityInput === kernel.liabilities?.input && next.executionMonths === kernel.horizon.months &&
       next.reconciledOpeningState === kernel.executable.reconciledOpeningState &&
@@ -165,8 +183,7 @@ export const applyHouseholdExecutionOverlay = (
   });
   return assemble({
     ...next,
-    reconciledOpeningState: next.reconciledOpeningState === kernel.executable.reconciledOpeningState
-      ? next.reconciledOpeningState : immutableConfiguration(cloneAuthoritativeState(next.reconciledOpeningState)),
+    reconciledOpeningState: opening,
     reconciledPrimitiveState: next.reconciledPrimitiveState === kernel.executable.reconciledPrimitiveState
       ? next.reconciledPrimitiveState : createPrimitiveRuntimeStateStore(next.reconciledPrimitiveState),
   }, horizon,

@@ -130,7 +130,7 @@ digest or serialized plan supplies no independent expense admission.
 | `MedicareRouteNativeMonthInput` | The exact historical `reference`, canonical `RunContext["runId"]` and `RunContext["scenarioId"]`, and dense `ssa` and `bank` address arrays. |
 | `NativeMixedSsaEventAddress` | `paymentClaimId`, `ssaPublisherId`, `medicarePublisherId`, and `bankAccountId`. Supply one address for each A1 installment, including installments without deductions. |
 | `NativeMixedBankEventAddress` | Canonical Part `claimId`, VS2 `expenseId`, and `source: HouseholdExpenseSourceRef`. Supply one address for each positive BANK Part. |
-| `prepareMedicareRouteMonthDescriptor(input, observation?)` | Reads the independent originals at the historical coordinates and any supplied monotone `{ asOf, dataCutoff }`. Returns an immutable `{ descriptor, plan, verify }`. |
+| `prepareMedicareRouteMonthDescriptor(input, observation?)` | Reads the independent originals at the historical coordinates and any supplied monotone `{ asOf, dataCutoff }`. Returns the compact `descriptor`, conditional `plan`, ephemeral `expected` due census and `expenseLineage`, and a `verify` function. |
 | `qualifyMedicareRouteMonthDescriptor(descriptor, observation?)` | Accepts a serialized-and-restored descriptor. Rebuilds every field from registered readers and checks exact equality. |
 | `registerMedicareBankNonIrmaaExpensePublisher(publisher)` | Opts a trusted non-B/D expense owner into the existing Medicare family and the existing paid-expense binding requirement. Returns a `medicare-bank-non-irmaa-expense-original/v1` document with the expected occurrence and both journals, plus the full independently authored confirmation. |
 
@@ -168,8 +168,10 @@ requires exact journal equality at execution, including any runtime event
 lineage. The occurrence key binds the canonical scenario ID, actual
 instant, expense, and recurrence primitive. Both event types independently
 check the named BANK permission and selected source pin. The `verify()`
-closure repeats the captured source reads at the bound observation. Use
-fresh qualification for new coordinates.
+closure repeats the captured source reads at the bound observation. The
+public and state-owned qualification paths seal those originals before
+using the due census. State-owned admission checks them again after
+candidate or restore work. Use fresh qualification for new coordinates.
 
 `medicare-route-month/v1` is keyed by
 `JSON.stringify(["medicare-month", householdId, monthStart])`. It records
@@ -238,8 +240,11 @@ paid-expense source qualification, even when there is no paid proof.
 Final admission re-reads the source owners before the isolated state can
 be returned. Cold imports, affected checkpoint deltas, and both outward
 observers requalify both outcomes through the retained descriptor and the
-separate paid-expense port. The ordinary VS2 entry rejects archive state
-before calling any expense qualifier.
+separate paid-expense port. A paid row also independently qualifies its
+actual journal and v2 binding at the original and current observation
+clocks. These checks have distinct purposes even when their journal bytes
+match. The ordinary VS2 entry rejects archive state before calling any
+expense qualifier.
 
 The first selected event commits the month descriptor. Later selected
 SSA installments or distinct BANK Parts reuse it. Expected original
@@ -249,10 +254,6 @@ proofs. The fixed-size BANK growth test covers paid and unfunded appends
 after an SSA v4 checkpoint. It checks per-event publisher reads for both
 funding outcomes and checks the exact retained route-month queries on later
 observation.
-
-#148 still owns scheduler admission for inventory and zero rows, joint
-household execution with complete frontier checks, and portable replay.
-#149 retains shared posting coordination and final D2 acceptance.
 
 ## Authoritative Medicare route archive
 
@@ -303,7 +304,79 @@ exact source-selected due set before the exclusive boundary. Actual evidence
 for a future event in a relevant month cannot appear early. A wholly future
 unrelated descriptor requires no publisher reads.
 
-Household execution and portable replay refuse this archive. The existing
-public SSA and BANK writers continue to enforce their exclusive-route and
-source admission rules. The isolated checkpoint can hold actual SSA and BANK
-evidence while the configured frontier still rejects omitted due coverage.
+The isolated checkpoints hold actual SSA and BANK evidence. Household
+execution with this history requires the registered mixed participant and an
+independently published run selection. The configured frontier checks every
+required due row against the committed prefix.
+
+### Original run selection
+
+A registered route provider can opt into the designated `readRunScope` and
+`readRunScopeFreshness` ports as a pair. Both query the original run ID, as-of
+and cutoff. The full port returns the complete visible revision inventory for
+`medicare-route-run-scope/v1`. The `medicare-route-run-scope-freshness/v1` port
+returns fixed-size status, identity and commitment fields at the same exact
+observation clocks. It commits the selected revision and the complete ordered
+visible inventory, including earlier revisions and the complete month set.
+Publishers maintain those commitments when original records change. The
+compact read selects an indexed visible prefix without copying or hashing the
+month set. Both ports use the same publisher-owned immutable inventory.
+Complete absence applies to genuinely ordinary runs. An unavailable reader,
+an incomplete inventory and a withdrawn scope each cause admission to fail.
+The publisher supplies the exact run, scenario, household, currency and
+exclusive horizon, and commits the complete selected month set, including
+months without elections. The selected months can be noncontiguous.
+
+The `d2-medicare-routes/v1` configuration carries one run-scope reference and
+the compact month descriptors. Each descriptor must match a commitment in
+the independent scope and reconstruct exactly from its monthly owners. Run
+scope checks also reject same-run relabeling as an ordinary replay when the
+designated publisher knows the run. A configuration commitment is only a
+portable address for those checks.
+
+### Execution and evidence
+
+The optimized and independent reference schedulers sequence the same
+source-selected events and use the actual state writers. A same-instant cash
+conflict involving a mixed event requires authenticated ordering. The current
+sources supply no such precedence. Source-owned inventory and zero events
+commit only coverage and its identity. SSA deductions and BANK payments use
+the actual posting and funding outcomes, including full-deduction SSA and
+unfunded BANK claims. Tax capability diagnostics remain incomplete.
+
+The state frontier indexes due instants and compares new rows and affected
+dependencies against the committed prefix. At commit it independently checks
+affected month owners and reads compact scope freshness, including in periods
+with no monetary work. Inherited archives retain their original run and
+historical clocks. The run fingerprint binds one independently observed
+history reference per inherited run. A rejected candidate leaves earlier
+committed periods intact. Ordinary writers use scoped scheduler forks with
+the archive retained.
+Returned state roots retain their run scope observations through cloning and
+materialization. Either outward state observer reobserves the complete
+configured selection, including selected months beyond an incomplete prefix.
+
+`household-replay/v4` carries the explicit mixed configuration, the original
+run horizon, the committed boundary, sparse state deltas, and terminal
+primitive and operation runtime. An inherited month outside the actual due
+window can retain its compact descriptor once in the opening replay evidence.
+Cold restore reconstructs its original due census before accepting the
+absence of an archive row. It looks up the original scope independently, validates the due frontier across
+checkpoint and terminal deltas, and compares committed evidence with actual
+re-execution. Warm and selected-window reads reobserve original sources before
+return, including after measurement callbacks. Full historical and current
+source checks at actual release boundaries supplement the compact checks.
+Separate publisher observations provide no cross-publisher atomicity.
+
+State validation shares a private month census within each candidate, delta
+admission, or outward observation. Its clocks are fixed for the duration of
+the check. The census keeps the dedicated month and generic paid-expense
+qualifications distinct and re-reads both before release. Immutable checkpoint
+ancestry avoids walking unchanged records when the next snapshot is sealed.
+Cold replay still executes the committed prefix independently and compares the
+actual journal, identities, summaries and runtime. Warm evidence workers
+calculate selection counters from the admitted points and reobserve the exact
+original sources after their final reporting callback.
+
+This is an opt-in backend and evidence inspection capability. C1 and C3 under
+#148 and the #149, #120 and #350 acceptance gates remain required.

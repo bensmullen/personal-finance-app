@@ -1,11 +1,16 @@
 import type { HouseholdForecastPoint } from "./householdProjection.js";
 import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
-import { householdEvidenceMonth } from "./mortgageChartData.js";
+import { householdEvidenceMonth, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
+  type HouseholdEvidenceObserver, type HouseholdEvidenceProof, type HouseholdEvidenceRequest } from "./mortgageChartData.js";
+import type { ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { observeHouseholdForecastSources } from "../simulation/householdExecution.js";
+import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { Currency, Money, decimal, RoundingPolicy, Unit } from "../values/index.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
+import { isMixedMedicareAuthorityParticipant } from "../state/index.js";
+import type { MixedMedicareRouteConfiguration } from "../simulation/d2/integration/medicareRoutes/execution.js";
 
 export interface MonthlyMoneyLine {
   readonly id: string;
@@ -29,21 +34,55 @@ export interface MonthlyUse {
   readonly policyIds: readonly string[];
   readonly incomeIds?: readonly string[];
 }
+interface SelectedMonthlyEvidence {
+  readonly proof: HouseholdEvidenceProof;
+  readonly request: HouseholdEvidenceRequest;
+  readonly catalogs: ForecastCatalogTable | undefined;
+  readonly observation: HouseholdEvidenceObserver;
+  readonly model: PortableModelEnvelope | undefined;
+  readonly onRestored: (measurements: HouseholdEvidenceMeasurements) => void;
+}
+
 /** Read-only budgeting comparison. Posted cash uses do not establish cash origin. */
+export function inspectMonthlyMoney(selection: SelectedMonthlyEvidence): ReturnType<typeof projectMonthlyMoney>;
 export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableModelEnvelope,
-  observation?: import("./mortgageChartData.js").HouseholdEvidenceObserver) {
+  observation?: HouseholdEvidenceObserver): ReturnType<typeof projectMonthlyMoney>;
+export function inspectMonthlyMoney(point: HouseholdForecastPoint | SelectedMonthlyEvidence, model?: PortableModelEnvelope,
+  observation?: HouseholdEvidenceObserver) {
+  return "proof" in point ? inspectSelectedMonthlyMoney(point) :
+    projectMonthlyMoney(point, observation ? immutableConfiguration(model) : model, observation);
+}
+
+function inspectSelectedMonthlyMoney({ proof, request, catalogs, observation, model, onRestored }: SelectedMonthlyEvidence) {
+  const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
+    request.fingerprint, catalogs, observation, model);
+  onRestored(measurements);
+  assertProof();
+  const detail = projectMonthlyMoney(points[0]!, model, { ...observation, record() {} },
+    version === "household-replay/v4" ? original : undefined);
+  assertProof();
+  return detail;
+}
+
+function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableModelEnvelope,
+  observation?: HouseholdEvidenceObserver, admitted?: ReturnType<typeof restoreHouseholdForecastEvidence>) {
   const ref = point.traceRefs.find(value => value.replayArtifact !== undefined);
   if (!ref) throw new Error("Monthly evidence is unavailable");
-  const address = ref.replayArtifact as { basis: unknown; start: string; end: string };
+  const { traceId } = ref;
+  const address = { ...ref.replayArtifact as { basis: unknown; start: string; end: string } };
   if (address.start !== point.periodStart || address.end !== point.periodEnd) throw new Error("Monthly evidence does not match the selected period");
-  const basis = restoreHouseholdForecastEvidence(address.basis, model, observation);
-  if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== ref.traceId) throw new Error("Monthly evidence identity does not match");
-  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
   const currency = Currency.of(point.cash.currency);
+  const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
+  if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
+  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
   const executable = basis.replay.kernel.executable;
+  const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
+  if (mixed && currency.code !== basis.runMetadata.baseCurrency) throw new Error("Monthly evidence has a mismatched currency");
+  const mixedPayments = new Set(mixed?.descriptors.flatMap(month => month.ssa
+    .filter(event => event.eventAt >= address.start && event.eventAt < address.end).map(event => event.eventId)));
   const loans = executable.liabilityInput?.loans ?? [];
   const uses = new Map<string, MonthlyUse>();
   const addUse = (kind: MonthlyUseKind, label: string, id: string, amount: Money,
@@ -67,6 +106,8 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
+    const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
       ? tx.traceRefs?.some(ref => ref.traceId === `payroll:${tx.id}:gross:${stream.id}`)
       : tx.id.includes(String(stream.id)) || tx.traceRefs?.some(ref => ref.traceId.includes(String(stream.id))));
@@ -101,7 +142,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
       if (leg.type === "cash") {
         cashChange = leg.posting === "debit" ? cashChange.plus(leg.amount) : cashChange.minus(leg.amount);
         const internalTransfer = tx.legs.every(item => item.type === "cash") && tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
-        if (leg.posting === "debit" && tx.type !== "income" && tx.type !== "payroll_income" && !internalTransfer) {
+        if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
           receipts.push({ id: `${tx.id}:leg:${index}`, label: tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
@@ -124,8 +165,11 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
           else addUse("other", "Other posted cash uses", id, leg.amount, { accountIds, holdingIds: holdings });
         }
       }
-      if ((tx.type === "income" || tx.type === "payroll_income") && leg.type === "income" && leg.posting === "credit") {
+      if (incomeJournal && leg.type === "income" && leg.posting === "credit") {
         if (isPay) payroll = payroll.plus(leg.amount); else otherIncome = otherIncome.plus(leg.amount);
+      }
+      if (ssaPayment && leg.type === "expense" && leg.posting === "debit") {
+        addUse("living", "Medicare premiums deducted from Social Security", `${tx.id}:leg:${index}`, leg.amount);
       }
       if (tx.type === "payroll_income" && leg.type === "asset" && leg.posting === "debit") {
         const allocation = allocations.find(value => value.positionId === leg.entityId && !value.policy.character.startsWith("employer_"));
@@ -146,7 +190,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
         label: tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement" });
     }
-    if (tx.type === "income" || tx.type === "payroll_income") {
+    if (incomeJournal) {
       for (const leg of tx.legs) {
         if (leg.type === "income" && leg.posting === "credit") income = income.plus(leg.amount);
         if (leg.type === "cash" && leg.posting === "debit") deposited = deposited.plus(leg.amount);
@@ -172,8 +216,7 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
   const denominator = payroll.isPositive() ? payroll : income;
   const totalUses = categories.reduce((sum, item) => sum.plus(Money.parse(item.amount, currency)), Money.zero(currency));
   const comparison = denominator.minus(totalUses);
-  observeHouseholdForecastSources(basis);
-  return { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
+  const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
     unallocated: comparison.isNegative() ? "0" : comparison.amount.toString(),
@@ -187,6 +230,8 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: Porta
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,
     withholdingAmount: coveredPayroll > 0 || withheld.isPositive() ? withheld.amount.toString() : undefined,
     status: "incomplete" as const };
+  observeHouseholdForecastSources(basis);
+  return detail;
 }
 
 
