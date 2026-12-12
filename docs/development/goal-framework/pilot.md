@@ -17,6 +17,8 @@ Bind the artifact to an independently observed open PR, head, base, current run 
 
 For the next naturally occurring eligible callback, retrieve the observation and companion together and project them through the [reviewer entrypoint](execution.md#retrieve-and-project-ordinary-ci-review-evidence). Record whether preparation was complete, partial or held, including failed attempts. Use the existing manual evidence route when provenance or the companion is unavailable. Keep the next eligible D2 pilot separate and preserve the evidence for #148 and #419.
 
+After merge, use the [supervised CI repair restart](execution.md#supervised-ci-repair-restart) on a naturally occurring eligible red-CI D2 outcome with PM-controlled operator launch. Leave #148 and #419 on their assigned paths. Capture the matched GF-05 reviewer and host work, manual interventions, review-slot wait, receipt checks and elapsed time through the next outcome. Record unknown values explicitly. Base any savings claim on three to five matched outcomes with that evidence.
+
 ## Record matched outcomes after merge
 
 Use three to five naturally occurring accepted or blocked outcomes, matched to existing manual records by the GF‑05 `baselineReport` complexity and outcome class. Keep issue, candidate and review evidence by reference. Record scoping, bootstrap, coding, CI and independent review. Distinguish worker-resolved technical choices, technical reviewer or coordinator interventions, and genuine PM decisions. Record no-edit and path-only stops, amendments, restarts, reviewer discovery time, blocked downtime and total ready-to-accepted lead time. Include failures in total observed worker plus reviewer and coordinator usage. Keep unknown telemetry explicit in coverage counts.

@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location('manual_kickoff', KICKOFF)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 BRANCH = 'codex/manual-fixture'
+ISSUE = 369
 BODY = f'''PFM_TASK_V3
 TASK_KIND: framework
 TARGET_BRANCH: {BRANCH}
@@ -45,6 +46,8 @@ class Host(module.Local):
         self.issue_reads = 0
         self.on_final_lookup = None
         self.foreground = False
+        self.provider_data = {}
+        self.pull_reads = 0
         self.git = str(sandbox / 'git-proxy')
         self.env['GF_FIXTURE_REMOTE'] = str(remote)
         Path(self.git).write_text('''#!/bin/sh
@@ -68,6 +71,11 @@ exec /usr/bin/git "$@"
         return {'number': request.issue, 'url': f'{module.API}/issues/{request.issue}',
                 'html_url': f'{module.WEB}/issues/{request.issue}', 'state': 'open', 'locked': False,
                 'body': self.body}
+
+    def provider(self, request, route):
+        if route.startswith('/pulls/'):
+            self.pull_reads += 1
+        return self.provider_data[route]
 
     def helper(self, request, script, local, receipt, preflight):
         self.helpers.append(preflight)
@@ -114,7 +122,7 @@ def setup(root):
 
 
 def call(host, source, main, cli, target, mode='new', head=None, options=(), body=BODY):
-    argv = [mode, '--issue', '369', '--body-sha256', module.sha256(body.encode()), '--cli-sha256',
+    argv = [mode, '--issue', str(ISSUE), '--body-sha256', module.sha256(body.encode()), '--cli-sha256',
             module.sha256(cli.read_bytes()), '--branch', BRANCH, '--main', main, '--source', str(source),
             '--target', str(target), '--cli', str(cli), '--gh', str(cli), '--prior-writer-stopped']
     argv += ['--isolated-source'] if mode == 'new' else ['--head', head]
@@ -129,7 +137,7 @@ def receipt(target, main, **updates):
     runtime.mkdir(exist_ok=True)
     state = {'ACTIVE': False, 'PREPARED': False, 'WORKTREE': str(target), 'TARGET_BRANCH': BRANCH,
              'BASE_HEAD': main, 'SESSION_ID': 'old-session', 'AUTHORIZATION_ID': 'old-grant',
-             'TASK_IDENTITY': f'issue:{module.REPOSITORY}#369'}
+             'TASK_IDENTITY': f'issue:{module.REPOSITORY}#{ISSUE}'}
     state.update(updates)
     data = json.dumps(state).encode()
     pin = module.sha256(data)
@@ -138,9 +146,10 @@ def receipt(target, main, **updates):
     return pin
 
 
-def publish(target, remote):
-    (target / 'src/fixture.txt').write_text('published work\n')
-    git(target, 'add', 'src/fixture.txt')
+def publish(target, remote, path='src/fixture.txt'):
+    (target / path).parent.mkdir(parents=True, exist_ok=True)
+    (target / path).write_text('published work\n')
+    git(target, 'add', path)
     git(target, 'commit', '-m', 'Reviewed candidate')
     git(target, 'push', remote, BRANCH)
     git(target, 'fetch', remote, f'+refs/heads/{BRANCH}:refs/remotes/origin/{BRANCH}')
@@ -341,6 +350,88 @@ def argument_refusals(root):
     assert result == 0 and not error and report['launch'] == 'PREPARE_ONLY' and report['reason'] == 'ARGV_BOUND'
     assert not host.launches and host.helpers == [False, True]
     return report['reason']
+
+
+def restart_fixture(mode, root, data):
+    global BRANCH, ISSUE
+    BRANCH, ISSUE = data['branch'], data['issue']
+    target = root / 'target'
+    if mode == 'restart-setup':
+        host, source, remote, main, cli = setup(root)
+        host.body = data['original']
+        code, _, error = call(host, source, main, cli, target, body=host.body)
+        assert code == 0, error
+        head = publish(target, remote, data['path'])
+        pin = receipt(target, main, TASK_ISSUE={'number': ISSUE, 'sha256': module.sha256(host.body.encode())})
+        return {'head': head, 'base': main, 'receiptBytesDigest': pin}
+
+    source, remote, cli = root / 'source', root / 'remote.git', root / 'codex'
+    host = Host(root, remote)
+    host.body = data['saved']
+    record = data['descriptor']
+    main, head = data['base'], data['head']
+    pin = data['receiptBytesDigest']
+    repo = {'id': 1, 'full_name': module.REPOSITORY}
+    pull = {'number': 202, 'state': 'open', 'head': {'ref': BRANCH, 'sha': head, 'repo': repo},
+            'base': {'ref': 'main', 'sha': main, 'repo': repo}}
+    workflow = {'id': 203, 'path': module.WORKFLOW, 'name': 'test-and-deploy'}
+    run = {'id': 204, 'run_number': 1, 'run_attempt': 1, 'workflow_id': 203, 'path': module.WORKFLOW,
+           'event': 'pull_request', 'repository': repo, 'head_repository': repo, 'head_sha': head,
+           'head_branch': BRANCH, 'status': 'completed', 'conclusion': 'failure', 'pull_requests': [pull]}
+    runs = f'/actions/workflows/203/runs?event=pull_request&head_sha={head}&per_page=100'
+    host.provider_data = {'/pulls/202': pull, '/actions/workflows/test.yml': workflow,
+                          '/actions/runs/204': run, runs: {'total_count': 1, 'workflow_runs': [run]}}
+    scenario = data['scenario']
+    host.foreground = scenario != 'no-foreground'
+    path = root / 'restart.json'
+    raw = module.canonical(record)
+    file_pin = module.sha256(raw)
+    if scenario == 'tamper':
+        raw += b'\n'
+    elif scenario in ('oversized', 'malformed'):
+        raw = b'x' * (17 * 1024 if scenario == 'oversized' else 1)
+        file_pin = module.sha256(raw)
+    elif scenario in ('control', 'original-body', 'stale'):
+        if scenario == 'control':
+            record['parser']['digest'] = 'f' * 64
+        elif scenario == 'original-body':
+            record['original']['body'] = 'f' * 64
+        else:
+            for key in ('issuedAt', 'expiresAt', 'reviewedAt', 'capacityAt'):
+                record[key] -= 2 * module.RESTART_AGE
+        reseal(record)
+        raw = module.canonical(record)
+        file_pin = module.sha256(raw)
+    elif scenario == 'changed-receipt':
+        receipt(target, main)
+    elif scenario in ('newer-at-final', 'pending-at-final', 'rerun-at-final'):
+        def change():
+            if scenario == 'rerun-at-final':
+                run['run_attempt'] = 2
+            else:
+                newer = dict(run, id=206, run_number=2, status='queued' if scenario == 'pending-at-final' else 'completed',
+                             conclusion=None if scenario == 'pending-at-final' else 'success')
+                host.provider_data[runs] = {'total_count': 2, 'workflow_runs': [run, newer]}
+        host.on_final_lookup = change
+    path.write_bytes(raw)
+    options = ['--receipt', pin, '--restart-descriptor', str(path), '--restart-sha256', file_pin]
+    if scenario != 'prepare':
+        options.append('--launch')
+    code, report, error = call(host, source, main, cli, target, 'resume', head, options, body=host.body)
+    return {'code': code, 'launches': len(host.launches), 'report': report, 'error': error, 'reads': host.pull_reads,
+            'helpers': host.helpers}
+
+
+def reseal(record):
+    subject = {key: record[key] for key in module.RESTART_KEY_FIELDS}
+    record['key'] = module.sha256(module.canonical(subject))
+    record['digest'] = module.sha256(module.canonical({key: value for key, value in record.items() if key != 'digest'}))
+    return record
+
+
+if sys.argv[1] in ('restart-setup', 'restart-consume'):
+    print(json.dumps(restart_fixture(sys.argv[1], Path(sys.argv[2]), json.load(sys.stdin))))
+    sys.exit(0)
 
 
 with TemporaryDirectory(prefix='pfm-manual-') as directory:
