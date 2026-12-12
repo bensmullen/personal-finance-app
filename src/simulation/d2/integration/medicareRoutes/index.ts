@@ -691,17 +691,13 @@ export function qualifyMedicareRouteEventPlan(input: MedicareRouteEventPlanInput
 /** Prepare a conditional month against the actual registered native event originals. */
 export function prepareMedicareRouteMonthDescriptor(input: MedicareRouteNativeMonthInput,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  const result = qualifyNativeMonth(input, observation);
-  result.verify();
-  return result;
+  return qualifyNativeMonth(input, observation);
 }
 
 /** Reconstruct the entire historical descriptor at the supplied observation. */
 export function qualifyMedicareRouteMonthDescriptor(descriptor: MedicareRouteMonthDescriptor,
   observation?: Observation): QualifiedMedicareRouteMonth {
-  const result = qualifyNativeMonth(descriptor, observation, descriptor);
-  result.verify();
-  return result;
+  return qualifyNativeMonth(descriptor, observation, descriptor);
 }
 
 function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: Observation,
@@ -711,6 +707,9 @@ function qualifyNativeMonth(input: MedicareRouteNativeMonthInput, observation?: 
     const observed = immutableConfiguration(observation);
     const historical = immutableConfiguration(claimed);
     const result = observeNativeMonth(address, readQualifiedRoute(address.reference, observed), observed, historical);
+    // Seal the captured originals before exposing due facts to either caller.
+    // Keep the independent reread available for the caller's final release.
+    result.verify();
     return Object.freeze({ ...result, verify: () => qualified(result.verify) });
   });
 }

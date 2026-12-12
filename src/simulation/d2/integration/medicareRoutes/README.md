@@ -168,8 +168,10 @@ requires exact journal equality at execution, including any runtime event
 lineage. The occurrence key binds the canonical scenario ID, actual
 instant, expense, and recurrence primitive. Both event types independently
 check the named BANK permission and selected source pin. The `verify()`
-closure repeats the captured source reads at the bound observation. Use
-fresh qualification for new coordinates.
+closure repeats the captured source reads at the bound observation. The
+public and state-owned qualification paths seal those originals before
+using the due census. State-owned admission checks them again after
+candidate or restore work. Use fresh qualification for new coordinates.
 
 `medicare-route-month/v1` is keyed by
 `JSON.stringify(["medicare-month", householdId, monthStart])`. It records
@@ -238,8 +240,11 @@ paid-expense source qualification, even when there is no paid proof.
 Final admission re-reads the source owners before the isolated state can
 be returned. Cold imports, affected checkpoint deltas, and both outward
 observers requalify both outcomes through the retained descriptor and the
-separate paid-expense port. The ordinary VS2 entry rejects archive state
-before calling any expense qualifier.
+separate paid-expense port. A paid row also independently qualifies its
+actual journal and v2 binding at the original and current observation
+clocks. These checks have distinct purposes even when their journal bytes
+match. The ordinary VS2 entry rejects archive state before calling any
+expense qualifier.
 
 The first selected event commits the month descriptor. Later selected
 SSA installments or distinct BANK Parts reuse it. Expected original

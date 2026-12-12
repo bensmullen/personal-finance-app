@@ -122,6 +122,54 @@ describe("portable mixed Medicare replay", () => {
     });
   }, 30_000);
 
+  it("binds the worker's response labels to the original selection and proof before callbacks", () => {
+    const { result, artifact } = monthlyBasis ??= monthlyMeasure("produce and export shared monthly basis", buildMonthlyBasis);
+    const first = mixedEvidenceRequest(result, artifact, 0);
+    const replacement = mixedEvidenceRequest(result, artifact, 1);
+    const request = { ...first.message };
+    let substituted = false, changedOriginalTrace = false;
+    const response = executeForecastWorkerRequest(request, { now() {
+      if (!substituted) {
+        substituted = true;
+        Object.assign(request, replacement.message, { requestId: 2 });
+      }
+      return 0;
+    } }, progress => {
+      if (progress.outcome === "progress" && progress.phase === "received") {
+        changedOriginalTrace = true;
+        Object.assign(first.message.points[0]!.traceRefs[0]!, { traceId: replacement.message.fingerprint });
+        Object.assign(first.message.source, { basis: { ...artifact, encoded: "substituted proof" } });
+      }
+    });
+    expect(substituted && changedOriginalTrace).toBe(true);
+    expect(response).toMatchObject({ outcome: "result", operation: "monthly_evidence", requestId: 1,
+      startIndex: 0, fingerprint: first.message.fingerprint, sourceIdentityMatched: true,
+      detail: { income: "1500", deposited: "1420", cashChange: "1289.83" } });
+    expect(request.fingerprint).toBe(replacement.message.fingerprint);
+  }, 30_000);
+
+  it.each(["proof changed", "source withdrawn"] as const)("refuses monthly release after the final clock: %s", failure => {
+    const { result, artifact } = monthlyBasis ??= monthlyMeasure("produce and export shared monthly basis", buildMonthlyBasis);
+    const proof = { ...artifact };
+    const { message } = mixedEvidenceRequest(result, proof);
+    let projected = false, invalidated = false;
+    const response = executeForecastWorkerRequest(message, { now() {
+      if (projected && !invalidated) {
+        invalidated = true;
+        if (failure === "proof changed") proof.encoded += " ";
+        else fixture.book.controls.expense = () => undefined;
+      }
+      return 0;
+    } }, progress => {
+      if (progress.outcome === "progress" && progress.phase === "projected") projected = true;
+    });
+    expect(invalidated).toBe(true);
+    expect(response).toMatchObject({ outcome: "error", operation: message.operation, requestId: message.requestId,
+      fingerprint: message.fingerprint, startIndex: message.startIndex, sourceIdentityMatched: false,
+      error: "Monthly evidence has missing or mismatched period/source data. Update the forecast and retry." });
+    expect(response).not.toHaveProperty("detail");
+  }, 30_000);
+
   it("rejects altered original selection, codec, frontier and terminal evidence with recomputed integrity", () => {
     const artifact = createPortableHouseholdReplayArtifact(forecast());
     const original = f.qualified[1]!.descriptor;
@@ -166,8 +214,17 @@ describe("portable mixed Medicare replay", () => {
         principal: { amount: "0", currency: "USD" }, outstandingInterest: { amount: "0", currency: "USD" },
       }] })),
     };
-    const response = executeForecastWorkerRequest(request, { now: () => performance.now() });
-    expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    const mutableRequest = { ...request };
+    let replaced = false;
+    const response = executeForecastWorkerRequest(mutableRequest, { now: () => performance.now() }, progress => {
+      if (progress.outcome === "progress" && progress.phase === "received") {
+        replaced = true;
+        Object.assign(mutableRequest, message, { liabilityId: interest });
+      }
+    });
+    expect(replaced).toBe(true);
+    expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true, operation: "mortgage_evidence",
+      liabilityId: principal, startIndex: 12, fingerprint: request.fingerprint,
       measurements: { restore: { cache: "cold" }, selectedCheckpointIndex: 0, replayPrefixMonths: 0 }, window: { status: "current", rows: [{
         openingPrincipal: "50", endingPrincipal: "0", scheduledPrincipalPaid: "50", interestPaid: "0",
         accountIds: [bank(4)], reconciled: true,

@@ -1736,7 +1736,8 @@ function qualifyMedicareHistoryMonth(descriptor: MedicareRouteMonthDescriptor, o
 function medicareMonthObservation(context?: D2SettlementSourceContext) {
   const observation = context === undefined ? undefined : Object.freeze({ asOf: context.asOf, dataCutoff: context.dataCutoff });
   const qualified = new Map<string, { descriptor: MedicareRouteMonthDescriptor; result: ReturnType<typeof qualifyMedicareHistoryMonth> }>();
-  const bankPostings = new Map<string, { transaction: AccountingTransaction; evidence: HouseholdDomainPostingEvidence }>();
+  type BankObservation = { transaction: AccountingTransaction; evidence: HouseholdDomainPostingEvidence };
+  const bank = { expected: new Map<string, BankObservation>(), posted: new Map<string, BankObservation>() };
   return {
     observation,
     qualify(descriptor: MedicareRouteMonthDescriptor) {
@@ -1750,26 +1751,30 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
       qualified.set(descriptor.monthKey, { descriptor, result });
       return result.expected;
     },
-    qualifyBank(transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence) {
+    qualifyBank(purpose: "expected" | "posted", transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence) {
       const { runId, asOf, dataCutoff } = evidence.context;
       const key = JSON.stringify([runId, transaction.id, asOf, dataCutoff]);
-      const prior = bankPostings.get(key);
+      const entries = bank[purpose];
+      const prior = entries.get(key);
       if (prior !== undefined) {
         requireMedicareHistory(samePaymentValue(prior.transaction, transaction) && samePaymentValue(prior.evidence, evidence),
           "Conflicting mixed Medicare BANK evidence in one observation");
       } else {
         const entry = { transaction: freezePayment(transaction), evidence: freezePayment(evidence) };
         qualifyHouseholdPosting(entry.transaction, entry.evidence);
-        bankPostings.set(key, entry);
+        entries.set(key, entry);
       }
     },
     verify() {
       try {
         for (const { result } of qualified.values()) result.verify();
-        for (const { transaction, evidence } of bankPostings.values()) qualifyHouseholdPosting(transaction, evidence);
+        // A paid proof must still qualify after the expected-due rereads.
+        for (const entries of [bank.expected, bank.posted])
+          for (const { transaction, evidence } of entries.values()) qualifyHouseholdPosting(transaction, evidence);
       } finally {
         qualified.clear();
-        bankPostings.clear();
+        bank.expected.clear();
+        bank.posted.clear();
       }
     },
     expenseLineage(monthKey: string) { return qualified.get(monthKey)!.result.expenseLineage; },
@@ -1861,6 +1866,9 @@ function checkMedicareDueExpectation(state: AuthoritativeState, descriptor: Medi
     row.physicalClaimId === expense.claimId, "BANK coverage differs from the source-owned physical expense");
   checkBankDueState(state, row, context, route, payableId, amount, expense.recognition);
   const evidence = mixedBankEvidence(expected);
+  const { observation } = source;
+  const later = observation && (observation.asOf !== context.asOf || observation.dataCutoff !== context.dataCutoff)
+    ? observation : undefined;
   if (row.kind === "bank_unfunded") {
     requireMedicareHistory(samePaymentValue(row.recognition, expense.recognition),
       "Unfunded BANK recognition differs from the independent expense original");
@@ -1870,20 +1878,20 @@ function checkMedicareDueExpectation(state: AuthoritativeState, descriptor: Medi
       samePaymentValue(proof.transaction, expense.settlement) &&
       samePaymentValue(proof.registration.evidence, evidence),
     "Paid BANK journal and v2 binding differ from the independent expense original");
+    qualifyMedicareBankPosting(proof.transaction, proof.registration.evidence, source);
+    if (later) qualifyMedicareBankPosting(proof.transaction, { ...proof.registration.evidence,
+      context: { ...proof.registration.evidence.context, ...later } }, source);
   }
   // The paid-expense port is a separate authority even when there is no proof
   // to requalify. Its expected full journal never becomes a posting here.
-  source.qualifyBank(expense.settlement, evidence);
-  const { observation } = source;
-  if (observation && (observation.asOf !== context.asOf || observation.dataCutoff !== context.dataCutoff))
-    source.qualifyBank(expense.settlement, { ...evidence,
-      context: { ...context, asOf: observation.asOf, dataCutoff: observation.dataCutoff } });
+  source.qualifyBank("expected", expense.settlement, evidence);
+  if (later) source.qualifyBank("expected", expense.settlement, { ...evidence, context: { ...context, ...later } });
 }
 
 function qualifyMedicareBankPosting(transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence,
   source?: ReturnType<typeof medicareMonthObservation>): void {
   if (source && evidence.version === "household-domain-posting/v2" && evidence.originals[0]?.original.family === "medicare")
-    source.qualifyBank(transaction, evidence);
+    source.qualifyBank("posted", transaction, evidence);
   else qualifyHouseholdPosting(transaction, evidence);
 }
 
@@ -5258,7 +5266,7 @@ export function executeMixedBankMedicarePayment(opening: AuthoritativeState, des
       samePaymentValue(actual.settlement, expense.settlement) &&
       householdPaidExpenseBinding(actual) === evidence.paidExpenseBinding,
       "Mixed BANK writer differs from the independently qualified expense");
-    source.qualifyBank(actual.settlement, evidence);
+    source.qualifyBank("expected", actual.settlement, evidence);
     return evidence;
   }, { descriptor, expected, source });
   const candidate = staged.state;

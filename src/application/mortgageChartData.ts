@@ -272,10 +272,10 @@ export function inspectSelectedMortgageWindow(proof: HouseholdEvidenceProof, req
     request.fingerprint, catalogs, observation, model);
   onRestored(measurements);
   assertProof();
-  const window = projectMortgageWindow(points, liabilityId, { ...observation, record() {} }, model,
+  const mortgageWindow = projectMortgageWindow(points, liabilityId, { ...observation, record() {} }, model,
     version === "household-replay/v4" ? original : undefined);
   assertProof();
-  return window;
+  return mortgageWindow;
 }
 
 function projectMortgageWindow(points: readonly HouseholdForecastPoint[], liabilityId: string,

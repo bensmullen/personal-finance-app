@@ -4,6 +4,7 @@ import { householdEvidenceMonth, restoreHouseholdEvidenceSelection, type Househo
   type HouseholdEvidenceObserver, type HouseholdEvidenceProof, type HouseholdEvidenceRequest } from "./mortgageChartData.js";
 import type { ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { observeHouseholdForecastSources } from "../simulation/householdExecution.js";
+import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { Currency, Money, decimal, RoundingPolicy, Unit } from "../values/index.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
@@ -33,15 +34,26 @@ export interface MonthlyUse {
   readonly policyIds: readonly string[];
   readonly incomeIds?: readonly string[];
 }
-/** Read-only budgeting comparison. Posted cash uses do not establish cash origin. */
-export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableModelEnvelope,
-  observation?: HouseholdEvidenceObserver) {
-  return projectMonthlyMoney(point, model, observation);
+interface SelectedMonthlyEvidence {
+  readonly proof: HouseholdEvidenceProof;
+  readonly request: HouseholdEvidenceRequest;
+  readonly catalogs: ForecastCatalogTable | undefined;
+  readonly observation: HouseholdEvidenceObserver;
+  readonly model: PortableModelEnvelope | undefined;
+  readonly onRestored: (measurements: HouseholdEvidenceMeasurements) => void;
 }
 
-export function inspectSelectedMonthlyMoney(proof: HouseholdEvidenceProof, request: HouseholdEvidenceRequest,
-  catalogs: ForecastCatalogTable | undefined, observation: HouseholdEvidenceObserver, model: PortableModelEnvelope | undefined,
-  onRestored: (measurements: HouseholdEvidenceMeasurements) => void) {
+/** Read-only budgeting comparison. Posted cash uses do not establish cash origin. */
+export function inspectMonthlyMoney(selection: SelectedMonthlyEvidence): ReturnType<typeof projectMonthlyMoney>;
+export function inspectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableModelEnvelope,
+  observation?: HouseholdEvidenceObserver): ReturnType<typeof projectMonthlyMoney>;
+export function inspectMonthlyMoney(point: HouseholdForecastPoint | SelectedMonthlyEvidence, model?: PortableModelEnvelope,
+  observation?: HouseholdEvidenceObserver) {
+  return "proof" in point ? inspectSelectedMonthlyMoney(point) :
+    projectMonthlyMoney(point, observation ? immutableConfiguration(model) : model, observation);
+}
+
+function inspectSelectedMonthlyMoney({ proof, request, catalogs, observation, model, onRestored }: SelectedMonthlyEvidence) {
   const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
     request.fingerprint, catalogs, observation, model);
   onRestored(measurements);
@@ -56,12 +68,13 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   observation?: HouseholdEvidenceObserver, admitted?: ReturnType<typeof restoreHouseholdForecastEvidence>) {
   const ref = point.traceRefs.find(value => value.replayArtifact !== undefined);
   if (!ref) throw new Error("Monthly evidence is unavailable");
-  const address = ref.replayArtifact as { basis: unknown; start: string; end: string };
+  const { traceId } = ref;
+  const address = { ...ref.replayArtifact as { basis: unknown; start: string; end: string } };
   if (address.start !== point.periodStart || address.end !== point.periodEnd) throw new Error("Monthly evidence does not match the selected period");
-  const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
-  if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== ref.traceId) throw new Error("Monthly evidence identity does not match");
-  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
   const currency = Currency.of(point.cash.currency);
+  const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
+  if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
+  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;

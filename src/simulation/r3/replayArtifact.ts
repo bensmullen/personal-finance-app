@@ -591,13 +591,17 @@ function bindReplayAdmission(forecast: Pick<HouseholdForecastSummaryResult, "rep
   }, { state: sourceHistoryState, ...(basis === undefined ? {} : { admitModel }) });
 }
 export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observer?: ReplayRestoreObserver, independentSource?: unknown): Pick<HouseholdForecastSummaryResult, "replay" | "runMetadata" | "periods"> => {
-  try { observer?.phase?.("restore_started"); } catch { /* Observation is optional. */ }
   // Cache the same wire values we actually verify, even if an observer
   // changes the caller's transported object during restoration.
   const wire = artifact as PortableHouseholdReplayArtifact | undefined;
   const integrity = wire?.integrity;
   const supplied = wire == null ? undefined : { version: wire.version, encoded: wire.encoded,
     ...(integrity === undefined ? {} : { integrity }) };
+  const assertWire = () => {
+    if (wire && supplied && (wire.version !== supplied.version || wire.encoded !== supplied.encoded || wire.integrity !== supplied.integrity))
+      throw new Error("Portable checkpoint proof changed during restore");
+  };
+  try { observer?.phase?.("restore_started"); } catch { /* Observation is optional. */ }
   const before = safeNow(observer), heapBefore = observer ? heapSample() : undefined;
   let peak = heapBefore;
   const sample = () => { const heap = heapSample(); if (heap !== undefined) peak = Math.max(peak ?? 0, heap); };
@@ -635,12 +639,14 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);
       if (mixed) observeHouseholdForecastSources(cached.forecast);
       else qualifyHouseholdMedicareRunScope(runContext, [], kernel.cash?.input.householdId).verify();
+      assertWire();
       return cached.forecast;
     }
     const timings: RestoreTimings = {};
     const { forecast, modeledPayroll, sourceHistoryState, checkpoints, recheckSsa, recheckFixedLoans } = restorePortableArtifact(supplied, observer, timings, sample, independentSource);
     report("cold", forecast, timings);
     observeHouseholdForecastSources(forecast);
+    assertWire();
     if (typeof artifact === "object" && artifact !== null && supplied) restoredArtifacts.set(artifact, {
       version: supplied.version, encoded: supplied.encoded, integrity: supplied.integrity, forecast, modeledPayroll, sourceHistoryState, checkpoints, recheckSsa, recheckFixedLoans,
     });
