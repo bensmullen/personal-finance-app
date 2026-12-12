@@ -290,6 +290,7 @@ it("uses trusted main observer code on the completed PR event and grants only re
   expect(yaml).toContain("ref: ${{ github.sha }}\n          persist-credentials: false");
   expect(yaml).toMatch(/\npermissions:\n  contents: read\n  actions: read\n  pull-requests: read\n\n/);
   expect(yaml).toContain("timeout-minutes: 3");
+  expect(yaml).toContain("name: ordinary-ci-observation\n          path: |\n            observation.json\n            review-evidence.json\n          retention-days: 7");
   expect(yaml).toContain("github.event.workflow_run.id || inputs.pr");
   expect(yaml.match(/^\s+run: .+$/gm)?.map((line) => line.trim())).toEqual([
     "run: node tools/codex/goal-framework/events.mjs",

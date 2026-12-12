@@ -474,7 +474,12 @@ it("proposes one clean stopped-turn sibling amendment with exact original criter
 
 function reviewedCorrection(openGate = false, repair: unknown = null) {
   const f = materials(base, head, openGate);
-  const ports = authority();
+  const actual = authority();
+  const parsedBodies = new Map<string, ReturnType<typeof actual.parseSaved>>();
+  const ports = { ...actual, parseSaved(issue: { body: string }) {
+    if (!parsedBodies.has(issue.body)) parsedBodies.set(issue.body, actual.parseSaved(issue));
+    return structuredClone(parsedBodies.get(issue.body)!);
+  } };
   const { checkpoint } = f.correction;
   expect(planScope(f.plan, ports)).toMatchObject({ status: "REVIEWED_ADVISORY" });
   expect(routeDecision({ ...f.decision, issue: f.issue, current: f.current }, ports))
@@ -524,11 +529,17 @@ it("reconciles an exact saved scope correction with the original stopped no-PR W
   expect(schedule(result.snapshot).held).toContainEqual({ issue: identity.issue, reason: "SAVED_CORRECTION_UNVERIFIED" });
   expect(buildSnapshot({ ...input, capacity: { ...input.capacity, outcomes: [{ issue: identity.issue, status: "review", evidence: ref("occupied") }] } },
     verified)).toMatchObject({ action: "review" });
+});
 
-  const withGate = reviewedCorrection(true);
-  expect(buildSnapshot(withGate.input, withGate.verified)).toMatchObject({ action: "decision", reconciliation: {
+it("holds a saved no-PR correction with an unresolved gate", () => {
+  const { input, verified, identity } = reviewedCorrection(true);
+  expect(buildSnapshot(input, verified)).toMatchObject({ action: "decision", reconciliation: {
     held: [{ issue: identity.issue, reason: "UNRESOLVED_GATES" }],
   } });
+});
+
+it("rejects stale and substituted saved no-PR correction identities", () => {
+  const { input, subject, verified, checkpoint } = reviewedCorrection();
   const correction = subject.correction;
   const proposal = correction.proposal;
   for (const change of [
@@ -552,6 +563,10 @@ it("reconciles an exact saved scope correction with the original stopped no-PR W
   ]) {
     expect(buildSnapshot({ ...input, issues: [{ ...subject, ...change }] }, verified)).toMatchObject({ action: "hold" });
   }
+});
+
+it("requires each independent saved no-PR correction authority", () => {
+  const { input, verified } = reviewedCorrection();
   for (const boundary of ["closed_turn_level_one_review", "snapshot_saved_level_one_correction", "advisory_stopped_published_checkpoint"]) {
     expect(buildSnapshot(input, { ...verified, verify: (name: string, observed: unknown) => name !== boundary && verified.verify(name, observed) }))
       .toMatchObject({ action: "hold" });

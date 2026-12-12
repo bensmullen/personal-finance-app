@@ -1,5 +1,9 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
 import { expect, it } from "vitest";
 
@@ -9,6 +13,10 @@ const {
 } = await import(new URL("../tools/ci/goal-framework-evidence.mjs", import.meta.url).href);
 const { digest } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
 const { classifyObservation } = await import(new URL("../tools/codex/goal-framework/events.mjs", import.meta.url).href);
+const { prepareReviewEvidence } = await import(new URL("../tools/codex/goal-framework/review-evidence.mjs", import.meta.url).href);
+const { projectReviewEvidence, buildSnapshot } = await import(new URL("../tools/codex/goal-framework/snapshot-builder.mjs", import.meta.url).href);
+const { mergedV3Parser } = await import(new URL("../tools/codex/goal-framework/authorization.mjs", import.meta.url).href);
+const { canonicalJson } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
 const refusals = JSON.parse(readFileSync(new URL("./fixtures/goalFramework/evidence/refusals.json", import.meta.url), "utf8")) as {
   unsafe_zip_paths: string[];
   provider_outcomes: { conclusion: string; outcome: string }[];
@@ -286,7 +294,7 @@ function provider(options: {
       ...(name.startsWith("e2e (shard ") && !options.omitBrowserSetup ? [step("Verify pinned Chromium provisioning", 6)] : [])],
   });
   const ordinaryRun = (number: number) => ({
-    id: 24, workflow_id: ordinary.id, path: ordinary.path, event: "pull_request", head_sha: head, head_branch: branch,
+    id: 24, run_number: 11, workflow_id: ordinary.id, path: ordinary.path, event: "pull_request", head_sha: head, head_branch: branch,
     pull_requests: [{ number: 51, head: { sha: head, ref: branch, repo: repoData },
       base: { sha: options.wrongAssociation ? head : base, ref: "main", repo: repoData } }],
     repository: repoData, head_repository: repoData, check_suite_id: 18, run_attempt: number,
@@ -392,6 +400,291 @@ function provider(options: {
     measurements: () => ({ requests, job_log_bytes: logBytes, archive_bytes: archiveBytes }),
   };
 }
+
+type HostedFault = "no-selection" | "wrong-parents" | "head-drift" | "base-drift" | "run-drift" | "attempt-drift" |
+  "skipped-unit" | "ambiguous-plan" | "two-failures" | "no-plan" | "redirect" | "unsafe-zip" | "bad-zip" |
+  "large-zip" | "time-bound" | "api-bound" | "aggregate-fallback" | "selection-conflict" | "pending-plan";
+
+function hosted(options: Parameters<typeof provider>[0] = {}, fault?: HostedFault) {
+  const source = provider({ ordinary: true, ...options });
+  const transfers = new Map<string, Buffer>();
+  const requests: string[] = [];
+  const counts = new Map<string, number>();
+  const flags = { spec: !options.noBrowser, architecture: !options.noBrowser, tooling: !options.noBrowser,
+    typecheck: true, unit: true, build: !options.noBrowser, feasibility: !options.noBrowser, e2e: !options.noBrowser };
+  let elapsed = 0;
+  const fetcher = async (address: string, init: RequestInit) => {
+    const url = new URL(address);
+    const route = url.pathname.replace(`/repos/${repo}`, "");
+    requests.push(route);
+    counts.set(route, (counts.get(route) ?? 0) + 1);
+    if (fault === "time-bound" && route.includes("/logs")) elapsed += 120_001;
+    if (url.hostname === "productionresultssa1.blob.core.windows.net") {
+      expect(init.headers).toEqual({});
+      return new Response(Uint8Array.from(transfers.get(route)!));
+    }
+    expect(url.origin).toBe("https://api.github.com");
+    expect(init.redirect).toBe("manual");
+    const log = /^\/actions\/jobs\/(\d+)\/logs$/.exec(route);
+    const archive = /^\/actions\/artifacts\/(\d+)\/zip$/.exec(route);
+    if (log || archive) {
+      const id = Number((log ?? archive)![1]);
+      if (fault === "redirect" && archive) return new Response(null, { status: 302, headers: { location: "https://ignored.invalid/" } });
+      let bytes = log ? await source.jobLog(id) : await source.download(id);
+      if (log && id === planJob && fault !== "no-selection" && fault !== "aggregate-fallback") {
+        const output = JSON.stringify({ profile: "code-focused", files: ["test/SECRET_FIXTURE.test.ts"],
+          gates: flags, reasons: ["unretained reason"] }, null, 2);
+        bytes = Buffer.concat([bytes, Buffer.from(['##[group]Run node tools/ci/verification-plan.mjs --base "$BASE_SHA"',
+          "##[endgroup]", ...output.split("\n")].map((line) => `2026-01-01T00:00:04.0000000Z ${line}\n`).join(""))]);
+      }
+      if (log && id === aggregateJob && (fault === "aggregate-fallback" || fault === "selection-conflict")) {
+        const env = Object.entries(flags).map(([name, selected]) => {
+          const key = name === "architecture" ? "ARCH" : name.toUpperCase();
+          return `    ${key}_ENABLED: ${fault === "selection-conflict" && name === "unit" ? false : selected}`;
+        });
+        const lines = bytes.toString().split("\n");
+        lines.splice(1, 0, ...["  env:", "    PLAN: success", ...env, "##[endgroup]"]
+          .map((line) => `2026-01-01T00:00:01.0001000Z ${line}`));
+        bytes = Buffer.from(lines.join("\n"));
+      }
+      if (archive && id === firstArchive && badArchive) bytes = badArchive;
+      const key = `/blob${route}`;
+      transfers.set(key, bytes);
+      return new Response(null, { status: 302, headers: { location: `https://productionresultssa1.blob.core.windows.net${key}` } });
+    }
+    if (route === "/actions/workflows/test.yml") return Response.json({ ...ordinary, name: "test-and-deploy" });
+    const page = Number(url.searchParams.get("page")), size = Number(url.searchParams.get("per_page"));
+    const reply = (field: string, entries: unknown[]) => Response.json({ total_count: entries.length,
+      [field]: entries.slice((page - 1) * size, page * size) });
+    if (route.endsWith("/runs")) {
+      const run = await source.json("/actions/runs/24") as Record<string, unknown>;
+      if (route.includes("/20/")) {
+        const after = counts.get(route)! > 2;
+        return reply("workflow_runs", [{ ...run,
+          ...(after && fault === "run-drift" ? { id: 25, run_number: 12 } : {}),
+          ...(after && fault === "attempt-drift" ? { run_attempt: 2 } : {}) }]);
+      }
+      if (fault === "no-plan") return reply("workflow_runs", []);
+      const file = route.split("/").at(-2)!;
+      const id = file === "goal-framework-plan.yml" ? 60 : 70;
+      return reply("workflow_runs", [{ ...run, path: `.github/workflows/${file}`, workflow_id: id,
+        id: id + 100, run_attempt: 1, ...(fault === "pending-plan" && id === 60 ?
+          { status: "in_progress", conclusion: null } : { conclusion: "success" }) }]);
+    }
+    if (route.endsWith("/jobs")) {
+      const jobs = await source.list(route, "jobs") as { id: number; name: string; conclusion: string; steps: unknown[] }[];
+      const adjusted = jobs.map((job) => {
+        if (job.name === "verification-plan") return { ...job, steps: [...job.steps, {
+          number: 4, status: "completed", conclusion: "success", name: "Select verification gates from changed surface",
+          started_at: "2026-01-01T00:00:04Z", completed_at: "2026-01-01T00:00:05Z",
+        }] };
+        if (job.name === "test") return { ...job, steps: job.steps.map((step) => {
+          const entry = step as { name: string };
+          return entry.name === "Require every selected gate" ? { ...entry,
+            started_at: "2026-01-01T00:00:01Z", completed_at: "2026-01-01T00:00:01Z" } : step;
+        }) };
+        if (options.noBrowser && ["spec", "architecture", "codex-tooling", "build", "forecast-feasibility"].includes(job.name) ||
+          fault === "skipped-unit" && job.name === "unit (shard 1/6)") return { ...job, conclusion: "skipped", steps: [] };
+        if (fault === "two-failures" && job.name === "unit (shard 3/6)") return { ...job, conclusion: "failure" };
+        return job;
+      });
+      if (fault === "ambiguous-plan") adjusted.push({ ...adjusted.find(({ name }) => name === "verification-plan")!, id: 999 });
+      return reply("jobs", adjusted);
+    }
+    if (route.endsWith("/artifacts")) {
+      const rows = await source.list(route, "artifacts") as { id: number; size_in_bytes: number; digest: string }[];
+      if (badArchive) Object.assign(rows.find(({ id }) => id === firstArchive)!,
+        { digest: "sha256:" + hash(badArchive), size_in_bytes: badArchive.length });
+      if (fault === "large-zip") rows[0]!.size_in_bytes = 16 * 1024 ** 2 + 1;
+      return reply("artifacts", rows);
+    }
+    if (route.startsWith("/commits/") && fault === "wrong-parents") return Response.json({ sha: merge, parents: [{ sha: head }, { sha: base }] });
+    if (route.startsWith("/contents/") && fault === "api-bound") return new Response("{}", { headers: { "content-length": "3000000" } });
+    const record = await source.json(route + url.search) as Record<string, unknown>;
+    if (route === "/pulls/51" && counts.get(route)! === 3) {
+      if (fault === "head-drift") return Response.json({ ...record, head: { ...(record.head as object), sha: merge } });
+      if (fault === "base-drift") return Response.json({ ...record, base: { ...(record.base as object), sha: merge } });
+    }
+    return Response.json(record);
+  };
+  const planJob = 400 + ordinaryJobs.indexOf("verification-plan") + 30 * ((options.ordinaryAttempts ?? 1) - 1);
+  const aggregateJob = 400 + ordinaryJobs.indexOf("test") + 30 * ((options.ordinaryAttempts ?? 1) - 1);
+  const firstArchive = 500;
+  const badArchive = fault === "unsafe-zip" ? zip([{ name: "../report.json", data: "{}" }]) :
+    fault === "bad-zip" ? Buffer.from("invalid ZIP") : null;
+  return { fetcher, requests, clock: () => elapsed, now: () => now, token: "fixture", revision: base };
+}
+
+const manual = { mode: "pr", pr: 51 };
+const evidenceRef = (id: string) => ({ id, digest: digest(id) });
+
+function reviewInput(result: Awaited<ReturnType<typeof prepareReviewEvidence>>, attempt = 1) {
+  const current = { repository: repo, pr: 51, head, base, branch, run: 24, attempt, at: now, preparation: base };
+  const references = { companion: { id: "retrieved-companion", digest: hash(Buffer.from(result.companionBytes)) },
+    observation: evidenceRef("retrieved-observation"), pull: evidenceRef("independent-pull-read") };
+  const binding = digest({ current, references, observationDigest: digest(result.observation) });
+  const verify = (name: string, value: unknown) => name === "review_evidence_retrieval" && digest(value) === binding;
+  return { request: { ...result, current, references }, verify };
+}
+
+it.each([true, false])("prepares real ordinary receipt archives, no browser %s", async (noBrowser) => {
+  const api = hosted({ noBrowser });
+  const result = await prepareReviewEvidence({ mode: "run", run: 24, attempt: 1 }, api);
+  const companion = result.companion;
+  expect(result.observation.classification).toBe("CI_REVIEW_CANDIDATE");
+  expect(companion).toMatchObject({ status: "PREPARED", rechecked: true,
+    integration: { sha: merge, parents: [base, head] }, selection: { flags: { unit: true, e2e: !noBrowser } },
+    assignments: { unit: { checked: 6, expected: 6, complete: true },
+      e2e: { checked: noBrowser ? 0 : 8, expected: 8, complete: !noBrowser } },
+    authority: { independent_check_runs: "UNAVAILABLE", live_issues: "UNAVAILABLE", independent_review: "UNAVAILABLE" } });
+  expect(companion.gates.unit.every((row: { receipt: { report_valid: boolean } }) => row.receipt.report_valid)).toBe(true);
+  expect(api.requests.filter((route) => route === "/actions/runs/24/artifacts")).toHaveLength(1);
+  expect(api.requests.some((route) => /^\/(check-runs|issues)\//.test(route))).toBe(false);
+  expect(api.requests.length).toBeLessThanOrEqual(120);
+  expect(Buffer.byteLength(result.companionBytes)).toBeLessThanOrEqual(64 * 1024);
+  expect(result.companionBytes).not.toContain("SECRET_FIXTURE");
+  const reread = await prepareReviewEvidence(manual, hosted({ noBrowser }));
+  expect(reread.observation).toEqual(result.observation);
+  const first = reviewInput(result), second = reviewInput(reread);
+  expect(projectReviewEvidence(first.request, first).summary).toBe(projectReviewEvidence(second.request, second).summary);
+});
+
+it("projects the prepared observation into the real snapshot builder with independent review still open", async () => {
+  const collected = await prepareReviewEvidence(manual, hosted({ noBrowser: true }));
+  const entry = reviewInput(collected);
+  const prepared = projectReviewEvidence(entry.request, entry);
+  const goal = { issue: 362, revision: 1, control: digest("goal") };
+  const input = { now, main: { sha: base, evidence: evidenceRef("main") }, issues: [{ at: now, revision: 1, goal,
+    issue: { number: 366, repository: repo, kind: "issue", state: "open", body: issueBody, evidence: evidenceRef("issue") },
+    branchRef: { branch, base, candidate: head, evidence: evidenceRef("branch") }, pr: prepared.pr, routes: [], checkpoint: null,
+    plan: { risk: "cross-cutting", required: true, coherent: true, independent: true, priority: 1, queuedAt: now,
+      approved: { goal: goal.issue, revision: 1, control: goal.control, decision: evidenceRef("decision"), plan: evidenceRef("goal-plan"), decisions: [] },
+      steps: [evidenceRef("step")], gates: [], scopeEvidence: evidenceRef("scope"), resources: ["tools"],
+      requiredPaths: ["tools/ci/goal-framework-evidence.mjs"], dependencies: [], acceptance: null, repair: null, evidence: evidenceRef("plan") } }],
+    capacity: null, observations: [prepared.attachment], reviews: [], retained: [], previous: null, usage: null };
+  const parseSaved = mergedV3Parser({ source: raw(".codex/hooks/pfm-policy.py").toString(), revision: base, python: "/usr/bin/python3" });
+  const verified = new Set(["snapshot_current_main", "snapshot_current_refs", "advisory_live_subject", "snapshot_task_plan",
+    "snapshot_current_pull_attempt", "snapshot_observer_artifact"]);
+  const ports = { parseSaved, verify: (name: string) => verified.has(name) };
+  const snapshot = buildSnapshot(input, ports);
+  expect(snapshot).toMatchObject({ action: "review", snapshot: { capacity: null },
+    reconciliation: { queue: [{ review: "NOT_REVIEWED", classification: "CI_REVIEW_CANDIDATE" }] } });
+  expect(buildSnapshot({ ...input, previous: snapshot.summary }, ports)).toMatchObject({ action: "quiet" });
+  const supplied = { ...input, reviews: [{ pr: 51, status: "ACCEPTED", evidence: evidenceRef("unverified-gates") }] };
+  expect(buildSnapshot(supplied, ports)).toMatchObject({ reconciliation: { queue: [{ review: "NOT_REVIEWED" }] } });
+  verified.delete("snapshot_observer_artifact");
+  expect(buildSnapshot(input, ports)).toMatchObject({ reconciliation: { queue: [{ classification: "HELD" }] } });
+  verified.add("snapshot_observer_artifact");
+  verified.delete("snapshot_current_pull_attempt");
+  expect(buildSnapshot(input, ports)).toMatchObject({ action: "hold", reconciliation: { queue: [] } });
+});
+
+it("publishes a standalone observation and held companion through the existing workflow entrypoint", () => {
+  const directory = mkdtempSync(join(tmpdir(), "gf-review-publication-"));
+  try {
+    execFileSync(process.execPath, [fileURLToPath(new URL("../tools/codex/goal-framework/events.mjs", import.meta.url))], {
+      cwd: directory, env: { GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_SHA: base, SOURCE_PR: "51" },
+    });
+    const observation = JSON.parse(readFileSync(join(directory, "observation.json"), "utf8"));
+    const companion = JSON.parse(readFileSync(join(directory, "review-evidence.json"), "utf8"));
+    expect(observation).toMatchObject({ classification: "HELD", reason: "TOKEN_UNAVAILABLE" });
+    expect(companion).toMatchObject({ status: "HELD", observation: { id: observation.id, digest: digest(observation) } });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ["no-selection", "GATE_SELECTION_UNAVAILABLE"], ["ambiguous-plan", "GATE_SELECTION_UNAVAILABLE"],
+  ["wrong-parents", "INTEGRATION_PARENTS"], ["skipped-unit", "SELECTED_JOB_SKIPPED"],
+  ["redirect", "ARTIFACT_ORIGIN"], ["unsafe-zip", "ZIP_PATH"], ["bad-zip", "ZIP"],
+  ["large-zip", "ARTIFACT_PROVENANCE"], ["api-bound", "DOWNLOAD_LIMIT"],
+] as const)("keeps the observation when enrichment encounters %s", async (fault, reason) => {
+  const original: unknown[] = [];
+  const result = await prepareReviewEvidence(manual, { ...hosted({ noBrowser: true }, fault),
+    publishObservation: (observation: unknown) => original.push(observation) });
+  expect(original).toEqual([result.observation]);
+  expect(result.observation.classification).toBe("CI_REVIEW_CANDIDATE");
+  expect(result.companion.status).toBe("PARTIAL");
+  expect(result.companionBytes).toContain(reason);
+});
+
+it.each(["head-drift", "base-drift", "run-drift", "attempt-drift", "time-bound"] as const)
+("keeps enrichment held after %s and retains the standalone observation", async (fault) => {
+  const result = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, fault));
+  expect(result.observation.classification).toBe("CI_REVIEW_CANDIDATE");
+  expect(result.companion).toMatchObject({ status: "HELD", rechecked: false });
+  const entry = reviewInput(result);
+  expect(projectReviewEvidence(entry.request, entry).pr).toBeNull();
+});
+
+it("retains multiple sibling failures and keeps earlier failures on an overwritten rerun", async () => {
+  const failed = await prepareReviewEvidence(manual, hosted({ noBrowser: true, unitFailure: "assertion" }, "two-failures"));
+  expect(failed.observation).toMatchObject({ classification: "REVIEW_FAILURE", evidence: { non_success: expect.arrayContaining([
+    expect.objectContaining({ name: "unit (shard 2/6)", conclusion: "failure" }),
+    expect.objectContaining({ name: "unit (shard 3/6)", conclusion: "failure" }),
+  ]) } });
+  expect(failed.companion.gates.unit[1].receipt.failures[0]).toMatchObject({ outcome: "FAIL" });
+  const rerun = hosted({ noBrowser: true, unitFailure: "assertion", ordinaryAttempts: 2 }, "no-selection");
+  const overwritten = await prepareReviewEvidence(manual, rerun);
+  expect(overwritten.companion).toMatchObject({ status: "PARTIAL", prior: [{ number: 1, conclusion: "failure",
+    adverse: [expect.objectContaining({ conclusion: "failure" })] }],
+    gates: { unit: Array.from({ length: 6 }, () => expect.objectContaining({ receipt_issue: "ARTIFACT_ATTEMPT_UNKNOWN" })) } });
+  expect(rerun.requests).not.toContain("/actions/runs/24/artifacts");
+});
+
+it("stops at the remaining request and API byte budgets without another download", async () => {
+  const responses = [Response.json({ ok: true }), new Response("{}", { headers: { "content-length": "33" } })];
+  let calls = 0;
+  const bounded = githubEvidenceProvider("fixture", async () => responses[calls++]!,
+    { requests: 2, deadlineMs: 90_000, apiBytes: 32 });
+  await expect(bounded.json("/pulls/51")).resolves.toEqual({ ok: true });
+  await expect(bounded.json("/pulls/51")).rejects.toThrow("DOWNLOAD_LIMIT");
+  await expect(bounded.download(24)).rejects.toThrow("REQUEST_LIMIT");
+  expect(calls).toBe(2);
+});
+
+it.each([
+  [{ duplicateShardArtifact: true }, "ARTIFACT_MISSING_OR_DUPLICATE"], [{ expired: true }, "ARTIFACT_PROVENANCE"],
+  [{ tamper: true }, "ARTIFACT_DIGEST"], [{ wrongShard: true }, "SHARD_IDENTITY"],
+  [{ shardFault: "run" }, "SHARD_IDENTITY"], [{ shardFault: "attempt" }, "SHARD_IDENTITY"],
+  [{ shardFault: "index" }, "SHARD_IDENTITY"], [{ shardFault: "drift" }, "SHARD_ASSIGNMENT_DRIFT_UNIT"],
+  [{ shardFault: "report" }, "SHARD_REPORT_OR_EXECUTION_UNSUCCESSFUL"], [{ matrixFault: "duplicate" }, "MISSING_OR_AMBIGUOUS_JOB"],
+] as const)("isolates a refused shard witness %j", async (options, reason) => {
+  const result = await prepareReviewEvidence(manual, hosted({ noBrowser: true, ...options }));
+  expect(result.companion.status).toBe("PARTIAL");
+  expect(result.companionBytes).toContain(reason);
+});
+
+it("requires independently pinned companion, pull and observation references", async () => {
+  const result = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, "no-plan"));
+  const entry = reviewInput(result);
+  expect(result.companion.related["goal-framework-plan.yml"]).toEqual({ status: "MISSING", applicability: "UNKNOWN" });
+  expect(() => projectReviewEvidence(entry.request, { verify: () => false })).toThrow("REVIEW_EVIDENCE_RETRIEVAL");
+  for (const ref of ["observation", "pull", "companion"] as const) {
+    expect(() => projectReviewEvidence({ ...entry.request, references: { ...entry.request.references,
+      [ref]: evidenceRef("substituted") } }, entry)).toThrow(/REVIEW_EVIDENCE_(DIGEST|RETRIEVAL)/);
+  }
+  expect(() => projectReviewEvidence({ ...entry.request, companionBytes: canonicalJson({ ...result.companion, status: "PREPARED" }) }, entry))
+    .toThrow("REVIEW_EVIDENCE_DIGEST");
+  for (const change of [{ head: merge }, { base: merge }, { run: 72 }, { attempt: 2 }, { branch: "codex/different" }]) {
+    expect(() => projectReviewEvidence({ ...entry.request, current: { ...entry.request.current, ...change } }, entry)).toThrow("REVIEW_EVIDENCE_SUBJECT");
+  }
+});
+
+it("distinguishes reported gate flags, a contradictory selection and a pending related workflow", async () => {
+  const fallback = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, "aggregate-fallback"));
+  expect(fallback.companion).toMatchObject({ status: "PARTIAL", selection: {
+    source: "PROVIDER_REPORTED_AGGREGATE_ENV", flags: { unit: true, e2e: false },
+  } });
+  const conflict = await prepareReviewEvidence(manual, hosted({ noBrowser: true }, "selection-conflict"));
+  expect(conflict.companion).toMatchObject({ status: "PARTIAL", selection: null, issues: expect.arrayContaining(["GATE_SELECTION_CONFLICT"]) });
+  const missing = await prepareReviewEvidence(manual, hosted({ omitBrowserAssignment: true }, "pending-plan"));
+  expect(missing.companion).toMatchObject({ status: "PARTIAL", related: { "goal-framework-plan.yml": {
+    status: "PENDING", applicability: "UNKNOWN" },
+  } });
+  expect(missing.companion.gates.e2e[7].receipt_issue).toBe("ARTIFACT_MISSING_OR_DUPLICATE");
+});
 
 it("binds a grown ordinary browser inventory while household gaps and absent reviews keep UAT pending", async () => {
   const input = ordinarySelection(true, true);
