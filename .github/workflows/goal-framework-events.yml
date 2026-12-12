@@ -46,8 +46,11 @@ jobs:
           SOURCE_PR: ${{ inputs.pr }}
         run: node tools/codex/goal-framework/events.mjs
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: ordinary-ci-observation
-          path: observation.json
+          path: |
+            observation.json
+            review-evidence.json
           retention-days: 7
           if-no-files-found: error

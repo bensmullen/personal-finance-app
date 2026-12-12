@@ -11,6 +11,8 @@ const web = `https://github.com/${repository}`;
 const api = `https://api.github.com/repos/${repository}`;
 const limits = { calls: 20, response: 1024 ** 2, bytes: 8 * 1024 ** 2,
   requestMs: 10_000, totalMs: 60_000, page: 20, pages: 3, output: 16 * 1024 };
+export const reviewEvidenceSchema = 'GF_CI_REVIEW_EVIDENCE_V1';
+export const reviewEvidenceBytes = 64 * 1024;
 
 const statuses = new Set(['completed', 'queued', 'in_progress', 'requested', 'waiting', 'pending']);
 const failures = new Set(['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale']);
@@ -45,9 +47,9 @@ function currentPR(pr, number) {
   return { number, repositoryId: base.repo.id, head: head.sha, base: base.sha, ref: head.ref };
 }
 
-function runMetadata(run, workflow, pr) {
+function runMetadata(run, workflow, pr, path = workflowPath) {
   requireObservation(positive(run?.id) && positive(run.run_number) && positive(run.run_attempt), 'RUN_IDENTITY_UNKNOWN');
-  requireObservation(run.workflow_id === workflow && run.path === workflowPath && run.event === 'pull_request',
+  requireObservation(run.workflow_id === workflow && run.path === path && run.event === 'pull_request',
     'WRONG_WORKFLOW_OR_EVENT');
   requireObservation(isRepository(run.repository) && isRepository(run.head_repository) &&
     run.repository.id === pr.repositoryId && run.head_repository.id === pr.repositoryId, 'RUN_REPOSITORY');
@@ -57,8 +59,8 @@ function runMetadata(run, workflow, pr) {
     status: run.status, conclusion: run.conclusion };
 }
 
-function associatedRun(run, workflow, pr) {
-  const source = runMetadata(run, workflow, pr);
+export function associatedRun(run, workflow, pr, path = workflowPath) {
+  const source = runMetadata(run, workflow, pr, path);
   requireObservation(Array.isArray(run.pull_requests) && run.pull_requests.length === 1, 'PR_ASSOCIATION_UNKNOWN');
   const [association] = run.pull_requests;
   // The REST association's abbreviated repo objects need only carry the repository ID.
@@ -69,7 +71,7 @@ function associatedRun(run, workflow, pr) {
   return source;
 }
 
-function jobsForAttempt(jobs, source) {
+export function jobsForAttempt(jobs, source) {
   requireObservation(Array.isArray(jobs) && jobs.length > 0, 'JOBS_MISSING');
   requireObservation(jobs.length <= limits.page * limits.pages, 'PAGE_LIMIT');
   const seen = new Set();
@@ -143,8 +145,8 @@ function makeReader(token, fetcher, now) {
         const { done, value } = await reader.read();
         requireObservation(!expired(), 'TIMEOUT');
         if (done) break;
+        bytes += Math.min(value.byteLength, cap - size);
         size += value.byteLength;
-        bytes += value.byteLength;
         requireObservation(size <= cap, 'BYTE_LIMIT');
         chunks.push(value);
       }
@@ -193,7 +195,7 @@ function makeReader(token, fetcher, now) {
     throw new Held('PAGE_LIMIT');
   }
 
-  return { get: async (route) => (await json(route)).data, list };
+  return { get: async (route) => (await json(route)).data, list, measurements: () => ({ calls, bytes }) };
 }
 
 async function latestRun(reader, workflow, pr) {
@@ -289,7 +291,7 @@ export function validateObservation(value) {
   return digest(value);
 }
 
-export async function observeCI(input, { token, fetcher = fetch, now = () => performance.now() } = {}) {
+export async function observeCI(input, { token, fetcher = fetch, now = () => performance.now(), capture } = {}) {
   let prNumber = null;
   let pr = null;
   let source = null;
@@ -326,13 +328,20 @@ export async function observeCI(input, { token, fetcher = fetch, now = () => per
     requireObservation(same(source, latest), 'CI_CHANGED');
     const jobs = source.status === 'completed' ?
       await reader.list(`${runRoute(source.id)}/attempts/${source.attempt}/jobs`, 'jobs') : [];
-    requireObservation(same(await latestRun(reader, workflow.id, pr), source), 'CI_CHANGED');
-    const finalRun = await reader.get(runRoute(source.id));
-    const originalPR = pr;
-    pr = currentPR(await reader.get(prRoute), prNumber);
-    requireObservation(same(originalPR, pr), 'PR_CHANGED');
-    requireObservation(same(associatedRun(finalRun, workflow.id, pr), source), 'CI_CHANGED');
-    return observation(prNumber, pr, source, runIdentity, classifyObservation(source, jobs));
+    const observedPR = pr;
+    async function recheck(read, recordDrift = false) {
+      requireObservation(same(await latestRun(read, workflow.id, observedPR), source), 'CI_CHANGED');
+      const finalRun = await read.get(runRoute(source.id));
+      const finalPR = currentPR(await read.get(prRoute), prNumber);
+      if (recordDrift) pr = finalPR;
+      requireObservation(same(observedPR, finalPR), 'PR_CHANGED');
+      requireObservation(same(associatedRun(finalRun, workflow.id, finalPR), source), 'CI_CHANGED');
+      return finalRun;
+    }
+    const run = await recheck(reader, true);
+    const result = observation(prNumber, pr, source, runIdentity, classifyObservation(source, jobs));
+    capture?.({ pr, workflow, run, jobs, recheck, cost: reader.measurements() });
+    return result;
   } catch (error) {
     return observation(prNumber, pr, source, runIdentity, { classification: 'HELD',
       reason: error instanceof Held ? error.message : 'OBSERVATION_UNAVAILABLE' });
@@ -362,14 +371,34 @@ function decimal(value) {
   return typeof value === 'string' && /^[1-9][0-9]{0,15}$/.test(value) ? Number(value) : NaN;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+async function main() {
   const env = process.env;
   const input = env.GITHUB_EVENT_NAME === 'workflow_run' ?
     { mode: 'run', run: decimal(env.SOURCE_RUN), attempt: decimal(env.SOURCE_ATTEMPT) } :
     { mode: env.GITHUB_EVENT_NAME === 'workflow_dispatch' ? 'pr' : null, pr: decimal(env.SOURCE_PR) };
-  const result = await observeCI(input, { token: env.GITHUB_TOKEN });
-  const json = JSON.stringify(result) + '\n';
-  if (Buffer.byteLength(json) > limits.output) throw new Error('Observation size limit exceeded');
-  writeFileSync('observation.json', json);
-  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderObservation(result));
+  const publishObservation = (result) => {
+    const json = JSON.stringify(result) + '\n';
+    if (Buffer.byteLength(json) > limits.output) throw new Error('Observation size limit exceeded');
+    writeFileSync('observation.json', json);
+    if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderObservation(result));
+  };
+  let reviewer;
+  try { reviewer = await import('./review-evidence.mjs'); }
+  catch (error) {
+    publishObservation(await observeCI(input, { token: env.GITHUB_TOKEN }));
+    throw error;
+  }
+  const { prepareReviewEvidence, renderReviewEvidence } = reviewer;
+  const { companionBytes, companion } = await prepareReviewEvidence(input, {
+    token: env.GITHUB_TOKEN, revision: env.GITHUB_SHA, publishObservation,
+  });
+  writeFileSync('review-evidence.json', companionBytes);
+  if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderReviewEvidence(companion));
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch(() => {
+    process.stderr.write('Ordinary CI observation or companion publication failed.\n');
+    process.exitCode = 1;
+  });
 }
