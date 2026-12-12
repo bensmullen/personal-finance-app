@@ -22,7 +22,7 @@ import { money, Quantity, Rate, rateConvention, RoundingPolicy, SHARE, USD } fro
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { employerWage } from "../../../fixtures/employerWage.js";
 import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
-import { dayStart, mixedEvidenceRequest, publishedMixedRun } from "./mixedPortableWorker.js";
+import { dayStart, mixedEvidenceRequest, publishedMixedRun, type MixedPortableWorkerInput } from "./mixedPortableWorker.js";
 
 const fixture = publishedMixedRun([13], { variants: true });
 const run = fixture.runs[0]!;
@@ -50,11 +50,16 @@ describe("portable mixed Medicare replay", () => {
     ["0", "0", "0", "0", "0", "0", 0],
   ] as const;
   let monthlyBasis: ReturnType<typeof buildMonthlyBasis> | undefined;
-  const monthlyTimings: { phase: string; ms: number }[] = [];
+  const monthlyTimings: { phase: string; ms: number; fullReads: number; freshnessReads: number; lookups: number }[] = [];
   const monthlyMeasure = <T>(phase: string, action: () => T): T => {
+    const meter = fixture.book.scopeMeter;
+    const { reads, compactReads, lookups } = meter;
     const start = performance.now();
     try { return action(); }
-    finally { monthlyTimings.push({ phase, ms: Math.round(performance.now() - start) }); }
+    finally {
+      monthlyTimings.push({ phase, ms: Math.round(performance.now() - start), fullReads: meter.reads - reads,
+        freshnessReads: meter.compactReads - compactReads, lookups: meter.lookups - lookups });
+    }
   };
   function buildMonthlyBasis() {
     const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result, true);
@@ -205,8 +210,8 @@ describe("portable mixed Medicare replay", () => {
     const kernel = compileHouseholdKernel({ ...f.kernel.executable, reconciledOpeningState: opening,
       liabilityInput: { householdId: household, ownerId: person(), baseCurrency: USD, loans: [loan] },
     }, f.context.simulationStart);
-    const result = runHouseholdForecastSummary({ kernel, runContext: f.context });
-    const artifact = createPortableHouseholdReplayArtifact(result);
+    const result = monthlyMeasure("late mortgage producer", () => runHouseholdForecastSummary({ kernel, runContext: f.context }));
+    const artifact = monthlyMeasure("late mortgage export", () => createPortableHouseholdReplayArtifact(result));
     expect(artifact.version).toBe("household-replay/v4");
     const { message } = mixedEvidenceRequest(result, artifact, 12);
     const request = { ...message, operation: "mortgage_evidence" as const, liabilityId: principal,
@@ -216,12 +221,12 @@ describe("portable mixed Medicare replay", () => {
     };
     const mutableRequest = { ...request };
     let replaced = false;
-    const response = executeForecastWorkerRequest(mutableRequest, { now: () => performance.now() }, progress => {
+    const response = monthlyMeasure("late mortgage cold worker", () => executeForecastWorkerRequest(mutableRequest, { now: () => performance.now() }, progress => {
       if (progress.outcome === "progress" && progress.phase === "received") {
         replaced = true;
         Object.assign(mutableRequest, message, { liabilityId: interest });
       }
-    });
+    }));
     expect(replaced).toBe(true);
     expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true, operation: "mortgage_evidence",
       liabilityId: principal, startIndex: 12, fingerprint: request.fingerprint,
@@ -229,9 +234,9 @@ describe("portable mixed Medicare replay", () => {
         openingPrincipal: "50", endingPrincipal: "0", scheduledPrincipalPaid: "50", interestPaid: "0",
         accountIds: [bank(4)], reconciled: true,
       }] } });
-    expect(executeForecastWorkerRequest(request, clock, progress => {
+    expect(monthlyMeasure("late mortgage withdrawal", () => executeForecastWorkerRequest(request, clock, progress => {
       if (progress.outcome === "progress" && progress.phase === "projected") fixture.book.removeScope(f.context.runId);
-    })).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+    }))).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
   }, 30_000);
 
   it("preserves actual payroll withholding and independent investment sale receipts in monthly evidence", () => {
@@ -265,9 +270,10 @@ describe("portable mixed Medicare replay", () => {
     const kernel = compileHouseholdKernel({ ...f.kernel.executable, reconciledOpeningState: opening, participants: [f.participant, sale],
       cashFlowInput: { householdId: household, ownerId: employee, baseCurrency: USD, cashAccountId: accountId,
         expensePayableLiabilityId: payable("part_a"), incomes: [income], expenses: [], events: [] } }, f.context.simulationStart);
-    const result = runHouseholdForecastSummary({ kernel, runContext: f.context });
-    const { point, message } = mixedEvidenceRequest(result, createPortableHouseholdReplayArtifact(result));
-    const detail = inspectMonthlyMoney(point, message.source.model);
+    const result = monthlyMeasure("payroll and sale producer", () => runHouseholdForecastSummary({ kernel, runContext: f.context }));
+    const artifact = monthlyMeasure("payroll and sale export", () => createPortableHouseholdReplayArtifact(result));
+    const { point, message } = mixedEvidenceRequest(result, artifact);
+    const detail = monthlyMeasure("payroll and sale cold application reader", () => inspectMonthlyMoney(point, message.source.model));
     expect(detail).toMatchObject({ income: "1800", otherIncome: "1500", payroll: "300", deposited: "1650", cashChange: "1719.83",
       otherReceipts: "200", denominator: "300", totalUses: "280.17", unallocated: "19.83", additionalFunding: "0", unreconciled: "1730",
       withholdingAmount: "70", employee: "0", basis: "gross_payroll",
@@ -276,7 +282,8 @@ describe("portable mixed Medicare replay", () => {
     expect(detail.categories.find(row => row.label === "Payroll withholding")).toMatchObject({ amount: "70", incomeIds: [incomeId],
       sourceIds: [`${original.transaction.id}:leg:0`] });
     expect(detail.cashUses).toHaveLength(2);
-    expect(executeForecastWorkerRequest(message, clock)).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail });
+    expect(monthlyMeasure("payroll and sale warm worker", () => executeForecastWorkerRequest(message, clock)))
+      .toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail });
   }, 30_000);
 
   let incompleteBasis: ReturnType<typeof buildIncompleteBasis> | undefined;
@@ -345,58 +352,74 @@ describe("portable mixed Medicare replay", () => {
   });
 
   it("refuses stale evidence after restore, replay, application and worker release callbacks", () => {
-    const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result, true);
+    const { result } = monthlyBasis ??= monthlyMeasure("produce and export shared monthly basis", buildMonthlyBasis);
+    const artifact = monthlyMeasure("callback witness export", () => createPortableHouseholdReplayArtifact(result, true));
     const { point, message } = mixedEvidenceRequest(result, artifact);
-    const warm = restoreHouseholdForecastEvidence(artifact, message.source.model);
-    expect(executeForecastWorkerRequest(message, clock)).toMatchObject({ outcome: "result" });
+    const warm = monthlyMeasure("callback witness warm restore", () => restoreHouseholdForecastEvidence(artifact, message.source.model));
+    expect(monthlyMeasure("callback witness worker", () => executeForecastWorkerRequest(message, clock))).toMatchObject({ outcome: "result" });
     let projected = false;
-    const refused = executeForecastWorkerRequest(message, clock, progress => {
+    const refused = monthlyMeasure("callback witness Medicare withdrawal", () => executeForecastWorkerRequest(message, clock, progress => {
       if (progress.outcome === "progress" && progress.phase === "projected") {
         projected = true;
         fixture.book.controls.medicare = () => undefined;
       }
-    });
+    }));
     expect(projected).toBe(true);
     expect(refused).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
     expect(refused).not.toHaveProperty("detail");
     expect(() => observeHouseholdForecastSources(warm)).toThrow();
     delete fixture.book.controls.medicare;
-    expect(() => inspectMonthlyMoney(point, message.source.model, { ...clock, record() {}, phase(value) {
-      if (value === "replay_cached") fixture.book.controls.expense = () => undefined;
-    } })).toThrow();
+    let withdrewExpense = false;
+    expect(() => monthlyMeasure("callback witness expense withdrawal", () => inspectMonthlyMoney(point, message.source.model, { ...clock, record() {}, phase(value) {
+      if (value === "replay_cached") {
+        withdrewExpense = true;
+        fixture.book.controls.expense = () => undefined;
+      }
+    } }))).toThrow();
+    expect(withdrewExpense).toBe(true);
     delete fixture.book.controls.expense;
     const cold = structuredClone(artifact);
-    expect(() => restorePortableHouseholdReplayArtifact(cold, { ...clock, record() {
+    let withdrewFreshness = false;
+    expect(() => monthlyMeasure("callback witness cold freshness withdrawal", () => restorePortableHouseholdReplayArtifact(cold, { ...clock, record() {
+      withdrewFreshness = true;
       fixture.book.controls.runScopeFreshness = () => undefined;
-    } })).toThrow(/BASIS_MISMATCH/);
+    } }))).toThrow(/BASIS_MISMATCH/);
+    expect(withdrewFreshness).toBe(true);
   }, 30_000);
 
   let portableWitness: ReturnType<typeof portableWitnessForChild> | undefined;
   function portableWitnessForChild() {
-    const result = forecast(), artifact = createPortableHouseholdReplayArtifact(result);
+    const { result } = monthlyBasis ??= monthlyMeasure("produce and export shared monthly basis", buildMonthlyBasis);
+    const artifact = monthlyMeasure("portable parent export", () => createPortableHouseholdReplayArtifact(result));
     const selected = result.periods.at(-1)!.period;
     const { message } = mixedEvidenceRequest(result, artifact, 12);
-    return { artifact, selected, message, expected: replayHouseholdForecastWindow(result, selected) };
+    const { basis, ...source } = message.source;
+    expect(basis).toBe(artifact);
+    return { artifact, selected, message: { ...message, source },
+      expected: monthlyMeasure("portable parent selected replay", () => replayHouseholdForecastWindow(result, selected)) };
   }
 
   it.each([
     { label: "independently published", source: true, revoke: false },
     { label: "missing", source: false, revoke: false },
     { label: "withdrawn after projection", source: true, revoke: true },
-  ])("observes $label originals in a fresh process", ({ source, revoke }) => {
+  ])("observes $label originals in a fresh process", ({ label, source, revoke }) => {
     const started = performance.now();
     const { artifact, selected, message, expected } = portableWitness ??= portableWitnessForChild();
     const directory = mkdtempSync(join(tmpdir(), "pfm-mixed-medicare-"));
     try {
       const path = join(directory, "request.json");
-      writeFileSync(path, JSON.stringify({ count: 13, source, revoke, artifact, selected, message }));
-      const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+      writeFileSync(path, JSON.stringify({ count: 13, source, revoke, artifact, selected, message } satisfies MixedPortableWorkerInput));
+      const beforeChild = performance.now();
+      const child = monthlyMeasure(`portable child ${label}`, () => spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
         fileURLToPath(new URL("./mixedPortableWorker.ts", import.meta.url))], {
         env: { ...process.env, PFM_MIXED_MEDICARE_PAYLOAD: path }, encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
         timeout: Math.max(1, 30_000 - Math.ceil(performance.now() - started)),
-      });
+      }));
+      console.info("Mixed Medicare portable parent and child", { label, parentMs: beforeChild - started, combinedMs: performance.now() - started });
       expect(child.status, `${child.error?.message ?? ""}\n${child.stderr}`).toBe(0);
-      const response: unknown = JSON.parse(child.stdout);
+      const response = JSON.parse(child.stdout) as { readonly timings: unknown; readonly worker?: { readonly measurements?: unknown } };
+      console.info("Mixed Medicare portable child phases", { label, timings: response.timings, worker: response.worker?.measurements });
       if (source && !revoke) expect(response).toMatchObject({ projected: true, worker: { outcome: "result", sourceIdentityMatched: true,
         measurements: { restore: { cache: "cold" }, selectedCheckpointIndex: 0, replayPrefixMonths: 0 },
         detail: { income: "3000", deposited: "2880", otherReceipts: "0" } },

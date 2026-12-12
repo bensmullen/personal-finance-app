@@ -597,8 +597,11 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
   const integrity = wire?.integrity;
   const supplied = wire == null ? undefined : { version: wire.version, encoded: wire.encoded,
     ...(integrity === undefined ? {} : { integrity }) };
-  const assertWire = () => {
-    if (wire && supplied && (wire.version !== supplied.version || wire.encoded !== supplied.encoded || wire.integrity !== supplied.integrity))
+  // Legacy callers receive the verified captured basis even if a callback
+  // edits the transport. A cache hit still requires the exact captured tuple.
+  const assertMixedWire = () => {
+    if (wire && supplied?.version === "household-replay/v4" &&
+      (wire.version !== supplied.version || wire.encoded !== supplied.encoded || wire.integrity !== supplied.integrity))
       throw new Error("Portable checkpoint proof changed during restore");
   };
   try { observer?.phase?.("restore_started"); } catch { /* Observation is optional. */ }
@@ -639,14 +642,14 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);
       if (mixed) observeHouseholdForecastSources(cached.forecast);
       else qualifyHouseholdMedicareRunScope(runContext, [], kernel.cash?.input.householdId).verify();
-      assertWire();
+      assertMixedWire();
       return cached.forecast;
     }
     const timings: RestoreTimings = {};
     const { forecast, modeledPayroll, sourceHistoryState, checkpoints, recheckSsa, recheckFixedLoans } = restorePortableArtifact(supplied, observer, timings, sample, independentSource);
     report("cold", forecast, timings);
     observeHouseholdForecastSources(forecast);
-    assertWire();
+    assertMixedWire();
     if (typeof artifact === "object" && artifact !== null && supplied) restoredArtifacts.set(artifact, {
       version: supplied.version, encoded: supplied.encoded, integrity: supplied.integrity, forecast, modeledPayroll, sourceHistoryState, checkpoints, recheckSsa, recheckFixedLoans,
     });

@@ -90,30 +90,48 @@ export function mixedEvidenceRequest(forecast: Pick<HouseholdForecastSummaryResu
     points: [wirePoint], source: { basis, model: createSyntheticPersonalDraft() } } };
 }
 
+export interface MixedPortableWorkerInput {
+  readonly count: number;
+  readonly source: boolean;
+  readonly revoke: boolean;
+  readonly selected: Period;
+  readonly artifact: PortableHouseholdReplayArtifact;
+  readonly message: Omit<ReturnType<typeof mixedEvidenceRequest>["message"], "source"> & {
+    readonly source: Omit<ReturnType<typeof mixedEvidenceRequest>["message"]["source"], "basis">;
+  };
+}
+
 const path = process.env.PFM_MIXED_MEDICARE_PAYLOAD;
 if (path !== undefined) {
-  const input = JSON.parse(readFileSync(path, "utf8")) as { readonly count: number; readonly source: boolean;
-    readonly artifact: PortableHouseholdReplayArtifact; readonly selected: Period;
-    readonly message: ReturnType<typeof mixedEvidenceRequest>["message"]; readonly revoke: boolean };
+  const input = JSON.parse(readFileSync(path, "utf8")) as MixedPortableWorkerInput;
+  const authoringStarted = performance.now();
   const fixture = input.source ? publishedMixedRun([input.count], { variants: true }) : undefined;
-  const clock = { now: () => 0 };
+  const authoringMs = performance.now() - authoringStarted;
+  const counts = () => ({ ...fixture?.book.scopeMeter });
+  const clock = { now: () => performance.now() };
   const { artifact, message } = input;
-  const proposed = message.source.basis;
-  if (proposed.version !== artifact.version || proposed.encoded !== artifact.encoded || proposed.integrity !== artifact.integrity)
-    throw new Error("The worker request must select the exact transported artifact");
   const request = { ...message, source: { ...message.source, basis: Object.freeze(artifact) } };
   let projected = false;
+  const beforeWorker = counts();
+  const workerStarted = performance.now();
   const worker = executeForecastWorkerRequest(request, clock, progress => {
     if (progress.outcome === "progress" && progress.phase === "projected") {
       projected = true;
       if (input.revoke) fixture!.book.controls.medicare = () => undefined;
     }
   });
+  const workerMs = performance.now() - workerStarted;
+  const beforeSelectedReplay = counts();
+  const selectedReplayStarted = performance.now();
+  const timings = () => ({ authoringMs, workerMs, selectedReplayMs: performance.now() - selectedReplayStarted,
+    beforeWorker, beforeSelectedReplay, afterSelectedReplay: counts() });
   try {
     const restored = restorePortableHouseholdReplayArtifact(artifact);
     const selected = replayHouseholdForecastWindow(restored, input.selected);
-    process.stdout.write(JSON.stringify({ worker, projected, state: canonicalSerialize(selected.state), periods: canonicalSerialize(selected.periods) }));
+    process.stdout.write(JSON.stringify({ worker, projected, timings: timings(),
+      state: canonicalSerialize(selected.state), periods: canonicalSerialize(selected.periods) }));
   } catch (error) {
-    process.stdout.write(JSON.stringify({ worker, projected, rejected: true, replayError: error instanceof Error ? error.message : String(error) }));
+    process.stdout.write(JSON.stringify({ worker, projected, timings: timings(), rejected: true,
+      replayError: error instanceof Error ? error.message : String(error) }));
   }
 }

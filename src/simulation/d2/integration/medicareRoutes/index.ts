@@ -1,7 +1,7 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { registerMedicareRouteHistoryAuthority } from "../../../../state/index.js";
 import { civilDate, instant, type CivilDate, type Instant } from "../../../../time/index.js";
-import { Money, money } from "../../../../values/index.js";
+import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy, money } from "../../../../values/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { composeMedicareObligations, type MedicareCoordinationRequest,
@@ -270,6 +270,30 @@ function validateScope(document: MedicareRouteOriginalDocument, query: MedicareR
   "Route publication must cover the exact household roster and month");
 }
 
+/** Exact equality with a captured snapshot. Reordered sets and other shapes
+ * still use the original domain's validation and digest comparison. */
+function matchesCapturedSourceData(captured: unknown, fresh: unknown): boolean {
+  if (captured === null || typeof captured !== "object") return Object.is(captured, fresh);
+  if (fresh === null || typeof fresh !== "object") return false;
+  const prototype = Object.getPrototypeOf(captured);
+  if (Object.getPrototypeOf(fresh) !== prototype) return false;
+  if (prototype === DecimalAmount.prototype) {
+    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && !Reflect.ownKeys(captured).length &&
+      (captured as DecimalAmount).equals(fresh as DecimalAmount);
+  }
+  const record = prototype === Object.prototype || prototype === null || prototype === Array.prototype;
+  if (!record && (![Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype].includes(prototype) ||
+      !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
+  const keys = Reflect.ownKeys(captured);
+  if (keys.length !== Reflect.ownKeys(fresh).length) return false;
+  for (const key of keys) {
+    const prior = Object.getOwnPropertyDescriptor(captured, key), next = Object.getOwnPropertyDescriptor(fresh, key);
+    if (!prior || !next || !("value" in prior) || !("value" in next) || prior.enumerable !== next.enumerable ||
+        !matchesCapturedSourceData(prior.value, next.value)) return false;
+  }
+  return true;
+}
+
 function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRouteQuery, historicalQuery: MedicareRouteQuery,
   checks: (() => void)[]) {
   const validate = (inventory: MedicareRouteOriginalInventory | undefined) => {
@@ -296,8 +320,7 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
     }), "Competing, ambiguous or withdrawn Medicare route original");
     return { selected, historyDigest: medicareRouteHistoryDigest(provider.publisherId, historicalQuery, revisions) };
   };
-  const read = () => {
-    const inventory = provider.readOriginals(query);
+  const snapshot = (inventory: MedicareRouteOriginalInventory | undefined) => {
     if (inventory !== undefined) {
       fields(inventory, "version publisherId query completeness checkedAt completeThrough activeRevisionId originals");
       validateQuery(inventory.query);
@@ -306,11 +329,15 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
         validateDocumentRecords(publication.document);
       }
     }
-    return validate(immutableConfiguration(inventory));
+    return immutableConfiguration(inventory);
   };
-  const initial = read();
-  checks.push(() => need(read().historyDigest === initial.historyDigest,
-    "Route inventory changed during observation"));
+  const captured = snapshot(provider.readOriginals(query));
+  const initial = validate(captured);
+  checks.push(() => {
+    const fresh = provider.readOriginals(query);
+    need(matchesCapturedSourceData(captured, fresh) || validate(snapshot(fresh)).historyDigest === initial.historyDigest,
+      "Route inventory changed during observation");
+  });
   return initial;
 }
 
@@ -352,7 +379,11 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
         const digest = irmaaOriginalDigest(current);
         if (history === undefined) {
           history = current;
-          checks.push(() => need(irmaaOriginalDigest(read()) === digest, "A1 history changed during observation"));
+          checks.push(() => {
+            const fresh = provider.readOriginals(address);
+            need(matchesCapturedSourceData(current, fresh) || irmaaOriginalDigest(immutableConfiguration(fresh)) === digest,
+              "A1 history changed during observation");
+          });
         } else need(digest === irmaaOriginalDigest(history), "A1 history changed during qualification");
         return current;
       } };
