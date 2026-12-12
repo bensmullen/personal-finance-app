@@ -4,8 +4,8 @@ import { domainId, idempotencyKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import type { SsaDeductionSource, SsaMedicareDeductionTerms, SsaPayableEvidence, SettlementDraft } from "../../../../semantics/settlement.js";
 import { applySsaMedicarePaymentAtomically, cloneAuthoritativeState, isNativeSsaMedicareOriginalInput, isOwnedHouseholdCallbackParticipant,
-  isQualifiedHouseholdMedicareFrontier, observeMedicareRouteHistory, registerSsaMedicareSourceAuthority, ssaMedicarePaymentJournal,
-  validateAuthoritativeState, type indexHouseholdMedicareFrontier, type AuthoritativeState,
+  isQualifiedMedicareReplayPrefix, observeMedicareRouteHistory, registerSsaMedicareSourceAuthority, ssaMedicarePaymentJournal,
+  validateAuthoritativeState, type MedicareReplayPrefix, type AuthoritativeState,
   type SsaMedicarePaymentInput, type SsaMedicarePaymentRecord } from "../../../../state/index.js";
 import { instant, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
@@ -382,10 +382,10 @@ export function validateSsaMedicareReplayHistory(
   participants: readonly HouseholdKernelParticipant[] | undefined, opening: AuthoritativeState,
   context: RunContext, checkpoints: readonly { readonly at: Instant; readonly state: AuthoritativeState }[],
   terminal: { readonly at: Instant; readonly state: AuthoritativeState }, cashFlow?: VerticalSlice2Input,
-  medicare?: ReturnType<typeof indexHouseholdMedicareFrontier>,
+  medicare?: MedicareReplayPrefix,
 ): () => void {
   const boundaries = [{ at: context.simulationStart, state: opening }, ...checkpoints, terminal];
-  if (medicare !== undefined ? !isQualifiedHouseholdMedicareFrontier(medicare, context) ||
+  if (medicare !== undefined ? !isQualifiedMedicareReplayPrefix(medicare, context) ||
     boundaries.some(({ at, state }) => !medicare.isCommitted(state, at)) :
     boundaries.some(({ state }) => state.medicareRouteDueCoverage !== undefined || state.medicareRouteMonths !== undefined))
     fail("SSA_SOURCE_NOT_ADMITTED", "Mixed SSA replay requires its admitted Medicare run frontier");

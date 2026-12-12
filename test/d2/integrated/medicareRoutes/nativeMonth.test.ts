@@ -9,12 +9,12 @@ import { runHouseholdKernel } from "../../../../src/simulation/householdExecutio
 import { attachMedicareBank, type MedicareBankInput } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import {
   prepareMedicareRouteMonthDescriptor as prepare, qualifyMedicareRouteMonthDescriptor as qualify,
-  qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor,
+  qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor, type MedicareRouteOriginalInventory,
 } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
 import type { MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
-import { money } from "../../../../src/values/index.js";
+import { decimal, money, Ratio } from "../../../../src/values/index.js";
 import { bank, fixture, household, person, uuid } from "../medicareBank/scenario.js";
 import { nativeIrmaaFixture } from "../medicareBank/irmaaScenario.js";
 import { bankOnCollectionDay, nativeMonthBook } from "./nativeMonthScenario.js";
@@ -25,6 +25,7 @@ const first = book.author();
 const inverse = book.author("2026-06", [{ ssaParts: ["part_d"], bankPayer: 1 }, { grant: true }]);
 const none = book.author("2026-06", [{ elected: [] }]);
 const noEvents = book.author("2026-06", [{ elected: [], award: false }]);
+const exactCola = book.author("2026-06", [{ elected: [], ssaColaFactor: "1" }]);
 const excludedRoster = (memberId: string) => (r: MedicareCoordinationRequest): MedicareCoordinationRequest => ({
   ...r, premiums: { ...r.premiums, memberIds: [memberId] }, irmaa: { ...r.irmaa, personIds: [memberId] },
   inventories: r.inventories.map(row => ({ ...row, personId: memberId })),
@@ -91,6 +92,69 @@ describe("native Medicare month observation", () => {
     expect(canonicalSerialize(state)).toBe(before);
     const encoded = JSON.stringify({ descriptor, plan });
     expect(encoded).not.toMatch(/"recognition"|"settlement"|"journal"|"paidExpenseBinding"|"taxReturnRef"|"surchargeOriginals"|"deductionTerms"/);
+  });
+
+  it("reobserves exact route values and validates reordered or malformed publisher replies", () => {
+    const { publishers, input } = first;
+    const { verify } = prepare(input);
+    const control = (edit: (quote: MedicareCoordinationRequest["premiums"]["coverages"][number]["quote"]) => unknown) =>
+      (inventory: MedicareRouteOriginalInventory): MedicareRouteOriginalInventory => ({ ...inventory,
+        originals: inventory.originals.map(original => {
+          const { document } = original, { request } = document, { premiums } = request;
+          return { ...original, document: { ...document, request: { ...request, premiums: { ...premiums,
+            coverages: premiums.coverages.map(coverage => ({ ...coverage, quote: edit(coverage.quote) as typeof coverage.quote })),
+          } } } };
+        }),
+      });
+    publishers.controls.route = inventory => ({ ...inventory, originals: inventory.originals.map(original => {
+      const { document } = original, { request } = document;
+      return { ...original, document: { ...document, irmaaPins: [...document.irmaaPins].reverse(), request: { ...request,
+        premiums: { ...request.premiums, coverages: [...request.premiums.coverages].reverse() },
+      } } };
+    }) });
+    expect(verify).not.toThrow();
+    publishers.controls.route = control(quote => ({ ...quote, gross: money(quote.gross.amount.toString()) }));
+    expect(verify).not.toThrow();
+    let accesses = 0;
+    try {
+      for (const edit of [
+        control(quote => ({ ...quote, gross: quote.gross.plus(money("0.00001")) })),
+        control(quote => ({ ...quote, extra: true })),
+        control(quote => ({ ...quote, [Symbol("extra")]: true })),
+        control(quote => Object.defineProperty({ ...quote }, "hidden", { value: true })),
+        control(quote => Object.defineProperty({ ...quote }, "gross", { get: () => { accesses++; return quote.gross; } })),
+        control(quote => ({ ...quote, gross: { amount: quote.gross.amount, currency: quote.gross.currency } })),
+        control(quote => ({ ...quote, gross: Object.freeze(Object.assign(Object.create(Object.getPrototypeOf(quote.gross)), quote.gross)) })),
+      ]) {
+        const before = publishers.meter.route.reads;
+        publishers.controls.route = edit;
+        reject(verify);
+        expect(publishers.meter.route.reads).toBe(before + 1);
+      }
+      expect(accesses).toBe(0);
+    } finally { delete publishers.controls.route; }
+  });
+
+  it("refuses a same-revision A1 decimal change on its fresh publisher read", () => {
+    const { publishers, input } = exactCola;
+    const { verify } = prepare(input);
+    const edit = (change: string) => (history: NonNullable<ReturnType<typeof publishers.a1.readOriginals>>) => ({ ...history,
+      originals: history.originals.map(original => ({ ...original, recipient: { ...original.recipient,
+        quotes: original.recipient.quotes.map(quote => {
+          const cola = quote.award.cola!;
+          expect(cola.changes).toHaveLength(1);
+          return { ...quote, award: { ...quote.award, cola: { ...cola, changes: cola.changes.map(entry => ({
+            ...entry, factor: new Ratio(entry.factor.value.plus(decimal(change))),
+          })) } } };
+        }),
+      } })),
+    });
+    try {
+      publishers.controls.a1 = edit("0");
+      expect(verify).not.toThrow();
+      publishers.controls.a1 = edit("0.000001");
+      reject(verify);
+    } finally { delete publishers.controls.a1; }
   });
 
   it("observes legal originals on both event dates with separate candidate digests and the same selected sources", () => {

@@ -430,7 +430,6 @@ const runCompiledHouseholdProjectionInternal = (
     readonly retain: (period: Period) => boolean;
     readonly checkpoint?: (period: Period, state: AuthoritativeState, primitiveState: PrimitiveRuntimeStateStore, metadata: RunMetadata, capabilities: import("./tax/contracts.js").TaxOutputCapabilities | undefined) => void;
     readonly resume?: HouseholdReplayCheckpoint;
-    readonly coalesceResumeObservation?: boolean;
     readonly stopAfter?: Instant;
     readonly retainDiagnostics?: (period: Period) => boolean;
     readonly acceptSummary?: (period: HouseholdForecastSummaryPeriod) => void;
@@ -495,17 +494,14 @@ const runCompiledHouseholdProjectionInternal = (
   if (periodRetention?.resume !== undefined)
     admitS4OpeningSources(periodRetention.resume.state, runContext);
   const checkpoint = periodRetention?.resume;
-  const coalesceResume = mixedMode && periodRetention?.coalesceResumeObservation === true;
   if (externalParticipants.size < participants.length) {
     observeAuthoritativeSourceHistory(compiled.reconciledOpeningState, runContext);
-    if (!coalesceResume && checkpoint !== undefined) observeAuthoritativeSourceHistory(checkpoint.state, runContext);
+    if (!mixedMode && checkpoint !== undefined) observeAuthoritativeSourceHistory(checkpoint.state, runContext);
   }
   let state = compiled.reconciledOpeningState.medicareRouteMonths === undefined
     ? createIndexedExecutionState(cloneAuthoritativeState(compiled.reconciledOpeningState), counts => performance.counters(counts))
     : cloneAuthoritativeState(compiled.reconciledOpeningState);
-  const mixedResume = coalesceResume && checkpoint !== undefined
-    ? { state: cloneAuthoritativeState(checkpoint.state), at: checkpoint.at } : undefined;
-  const medicare = indexHouseholdMedicareFrontier(runContext, state, participants, compiled.cashFlowInput?.householdId, mixedResume);
+  const medicare = indexHouseholdMedicareFrontier(runContext, state, participants, compiled.cashFlowInput?.householdId);
   const medicareOverlap = medicare && mixedMedicareOverlapGuard(medicare, runContext, compiled, participants, state);
   medicare?.observeOpening();
   if (medicareOverlap) retainMedicareRelease?.(medicareOverlap.verifyWages);
@@ -691,8 +687,8 @@ const runCompiledHouseholdProjectionInternal = (
     if (periodRetention.resume.fingerprint !== runMetadata.inputFingerprint)
       throw new ValidationError({ severity: "error", code: "HOUSEHOLD_REPLAY_BASIS_MISMATCH",
         message: "Replay checkpoint belongs to a different immutable forecast basis.", entityType: "household_projection" });
-    state = mixedResume?.state ?? cloneAuthoritativeState(periodRetention.resume.state);
-    if (mixedResume === undefined) medicare?.admitPrefix(state, periodRetention.resume.at);
+    state = cloneAuthoritativeState(periodRetention.resume.state);
+    medicare?.resumePrefix(state, periodRetention.resume.at);
     restoreOperationRuntime(state, periodRetention.resume.runtime);
     primitiveState = createPrimitiveRuntimeStateStore(periodRetention.resume.primitiveState);
     // The opening-period preparation is fingerprint input, not reusable work
@@ -1807,7 +1803,7 @@ export const replayHouseholdForecastWindow = (
     const replay = runCompiledHouseholdProjectionInternal({
       compiled: { ...kernel.executable, executionKernel: kernel }, runContext,
     }, performance, { accept: () => {}, retain: period => period.start >= selectedWindow.start && period.end <= selectedWindow.end,
-      ...(checkpoint === undefined ? {} : { resume: checkpoint, coalesceResumeObservation: observer === undefined }), stopAfter: selectedWindow.end,
+      ...(checkpoint === undefined ? {} : { resume: checkpoint }), stopAfter: selectedWindow.end,
       retainDiagnostics: period => period.start >= selectedWindow.start,
       checkpoint: (_period, state) => { replayedRoot = state; } }, undefined, false,
       verify => { verifyMedicareRelease = verify; });

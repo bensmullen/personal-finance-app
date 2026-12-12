@@ -230,7 +230,10 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,
     withholdingAmount: coveredPayroll > 0 || withheld.isPositive() ? withheld.amount.toString() : undefined,
     status: "incomplete" as const };
-  observeHouseholdForecastSources(basis);
+  // Selected v4 worker input has already been captured. Its replay (including
+  // the cached path) reobserved the source after its last callback, and the
+  // worker independently releases the proof after projection and telemetry.
+  if (admitted === undefined) observeHouseholdForecastSources(basis);
   return detail;
 }
 

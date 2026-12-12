@@ -1,5 +1,5 @@
 import { civilDate, instant, type CivilDate } from "../../../../src/time/index.js";
-import { money } from "../../../../src/values/index.js";
+import { money, Ratio, RoundingPolicy } from "../../../../src/values/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import type { MedicareCoordinationRequest, SsaDeductionTerms } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
@@ -38,6 +38,7 @@ interface MemberOptions {
   readonly grant?: boolean;
   readonly bankPayer?: number;
   readonly ssaEvidenceVersion?: string;
+  readonly ssaColaFactor?: string;
   readonly magi?: string;
 }
 let sequence = 0;
@@ -103,14 +104,16 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
   registerMedicareRouteOriginalProvider(route, options.registerSsa === false ? [] : [a1]);
 
   function authorSsaOriginal(period: EffectivePeriod, member: string, gross: string,
-    availableOn?: CivilDate, evidenceVersion?: string) {
+    availableOn?: CivilDate, evidenceVersion?: string, colaFactor?: string) {
     const benefit = publication(member);
     const entitlement = benefit.recipient.quotes[0]!;
     const { award, evidence } = entitlement;
     const { quote, cola, verifiedAward } = award;
     if (!quote || !cola || !verifiedAward) throw new Error("Independent A1 fixture is missing required award evidence");
     const revisedSource = evidenceVersion === undefined ? undefined : { ...evidence.source, version: evidenceVersion };
-    const changes = revisedSource === undefined ? cola.changes : cola.changes.map(change => ({
+    const originalChanges = colaFactor === undefined ? cola.changes : [{ year: 2026, effectiveAt: quote.dollarBasisAt,
+      source: cola.source, factor: Ratio.parse(colaFactor), rounding: RoundingPolicy.currency(2, "half_up") }];
+    const changes = revisedSource === undefined ? originalChanges : originalChanges.map(change => ({
       ...change, source: { ...change.source, version: revisedSource.version },
     }));
     const ssa: SsaOriginalPublication = { ...benefit, publisherId: a1Id, sourceId: `${member}:ssa:${period.start}`,
@@ -140,7 +143,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
         ? { ...p, coverageId: coverageId(p.coverageId) } : p) })) } : originalFacts;
     const { period } = facts.premiums, year = Number(month.slice(0, 4));
     const member = person(n);
-    const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion) : undefined;
+    const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion, settings.ssaColaFactor) : undefined;
     const ssaPins = ssa ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
     const coordination = ssa ? coordinateSocialSecurity({ householdId: household, horizon: period,
       knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }) : undefined;

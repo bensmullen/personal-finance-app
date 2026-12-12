@@ -1,15 +1,15 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { registerMedicareRouteHistoryAuthority } from "../../../../state/index.js";
 import { civilDate, instant, type CivilDate, type Instant } from "../../../../time/index.js";
-import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy, money } from "../../../../values/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { Money, money } from "../../../../values/index.js";
+import { immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { composeMedicareObligations, type MedicareCoordinationRequest,
   type MedicareObligation } from "../../health/medicare/coordination/index.js";
 import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index.js";
 import type { EffectivePeriod, MedicareElection } from "../../health/premiums/index.js";
 import { coordinateSocialSecurity, type CoordinatedPayableAward } from "../../retirement/benefits/coordination/index.js";
-import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalHistory, type SsaOriginalPin,
+import { bindSsaOriginals, type SsaOriginalHistory, type SsaOriginalPin,
   type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaPinKey, observeMedicareBankIrmaa, requireIrmaaCandidate, validateIrmaaPin,
   type MedicareBankIrmaaPin } from "../medicareBank/originalSources.js";
@@ -270,30 +270,6 @@ function validateScope(document: MedicareRouteOriginalDocument, query: MedicareR
   "Route publication must cover the exact household roster and month");
 }
 
-/** Exact equality with a captured snapshot. Reordered sets and other shapes
- * still use the original domain's validation and digest comparison. */
-function matchesCapturedSourceData(captured: unknown, fresh: unknown): boolean {
-  if (captured === null || typeof captured !== "object") return Object.is(captured, fresh);
-  if (fresh === null || typeof fresh !== "object") return false;
-  const prototype = Object.getPrototypeOf(captured);
-  if (Object.getPrototypeOf(fresh) !== prototype) return false;
-  if (prototype === DecimalAmount.prototype) {
-    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && !Reflect.ownKeys(captured).length &&
-      (captured as DecimalAmount).equals(fresh as DecimalAmount);
-  }
-  const record = prototype === Object.prototype || prototype === null || prototype === Array.prototype;
-  if (!record && (![Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype].includes(prototype) ||
-      !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
-  const keys = Reflect.ownKeys(captured);
-  if (keys.length !== Reflect.ownKeys(fresh).length) return false;
-  for (const key of keys) {
-    const prior = Object.getOwnPropertyDescriptor(captured, key), next = Object.getOwnPropertyDescriptor(fresh, key);
-    if (!prior || !next || !("value" in prior) || !("value" in next) || prior.enumerable !== next.enumerable ||
-        !matchesCapturedSourceData(prior.value, next.value)) return false;
-  }
-  return true;
-}
-
 function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRouteQuery, historicalQuery: MedicareRouteQuery,
   checks: (() => void)[]) {
   const validate = (inventory: MedicareRouteOriginalInventory | undefined) => {
@@ -318,7 +294,7 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
       return p.sourceId === selected.sourceId && p.issuer === selected.issuer &&
         (!prior || prior.publishedAt < p.publishedAt && prior.knownAt < p.knownAt);
     }), "Competing, ambiguous or withdrawn Medicare route original");
-    return { selected, historyDigest: medicareRouteHistoryDigest(provider.publisherId, historicalQuery, revisions) };
+    return { selected, revisions, historyDigest: medicareRouteHistoryDigest(provider.publisherId, historicalQuery, revisions) };
   };
   const snapshot = (inventory: MedicareRouteOriginalInventory | undefined) => {
     if (inventory !== undefined) {
@@ -335,7 +311,8 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
   const initial = validate(captured);
   checks.push(() => {
     const fresh = provider.readOriginals(query);
-    need(matchesCapturedSourceData(captured, fresh) || validate(snapshot(fresh)).historyDigest === initial.historyDigest,
+    need(matchesCapturedSourceData(captured, fresh) || matchesCapturedSourceData(captured, fresh, true) &&
+      validate(snapshot(fresh)).historyDigest === initial.historyDigest,
       "Route inventory changed during observation");
   });
   return initial;
@@ -374,18 +351,21 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
     const bind = (dataCutoff: CivilDate, knownAt: CivilDate) => {
       let history: SsaOriginalHistory | undefined;
       const observed: SsaOriginalProvider = { publisherId: provider.publisherId, readOriginals: address => {
-        const read = () => immutableConfiguration(provider.readOriginals(address));
-        const current = read();
-        const digest = irmaaOriginalDigest(current);
+        const fresh = provider.readOriginals(address);
         if (history === undefined) {
+          need(matchesCapturedSourceData(fresh, fresh), "Malformed A1 history during qualification");
+          const current = immutableConfiguration(fresh);
           history = current;
           checks.push(() => {
             const fresh = provider.readOriginals(address);
-            need(matchesCapturedSourceData(current, fresh) || irmaaOriginalDigest(immutableConfiguration(fresh)) === digest,
+            need(matchesCapturedSourceData(current, fresh) || matchesCapturedSourceData(current, fresh, true),
               "A1 history changed during observation");
           });
-        } else need(digest === irmaaOriginalDigest(history), "A1 history changed during qualification");
-        return current;
+        } else if (!matchesCapturedSourceData(history, fresh)) {
+          need(matchesCapturedSourceData(history, fresh, true), "A1 history changed during qualification");
+          return immutableConfiguration(fresh);
+        }
+        return history;
       } };
       const bound = bindSsaOriginals({ householdId: query.householdId, knownAt, dataCutoff, horizon: query.period,
         pins: [{ ...pin, dataCutoff }] }, [observed]);
@@ -395,8 +375,10 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
         bound.coverage[0]?.coverage === "conditional" && !bound.coverage[0].diagnosticCodes.length &&
         bound.installments.length === 1 && installment !== undefined, "Independent A1 installment was not admitted");
       const relevant = scopedOriginals(history);
+      // The binder verified the pin digest against the only overlapping
+      // publication from this exact capture, on both of its owner reads.
       const selected = relevant.find(o => same(o.eventPeriod, pin.eventPeriod) && o.sourceId === pin.sourceId &&
-        o.originalId === pin.originalId && o.version === pin.sourceVersion && ssaOriginalDigest(o) === pin.digest);
+        o.originalId === pin.originalId && o.version === pin.sourceVersion);
       need(selected !== undefined, "Independent A1 installment lacks its exact original");
       const coordinated = coordinateSocialSecurity({ householdId: query.householdId, knownAt, horizon: query.period,
         recipients: [selected.recipient] });
@@ -417,8 +399,8 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
       const current = bind(day(observation.dataCutoff), later(day(observation.asOf), historical.payment.effectiveAt));
       // The owner binder still admits the full history and refuses any known revision.
       need(same(current.payment, historical.payment) &&
-        irmaaOriginalDigest(current.selected) === irmaaOriginalDigest(historical.selected) &&
-        irmaaOriginalDigest(current.relevant) === irmaaOriginalDigest(historical.relevant),
+        matchesCapturedSourceData(historical.selected, current.selected, true) &&
+        matchesCapturedSourceData(historical.relevant, current.relevant, true),
       "A1 original history changed at the current observation");
     }
     payments.set(award.awardId, { payment: historical.payment, originalDigest: historical.originalDigest, pin });
@@ -686,7 +668,8 @@ function readQualifiedRoute(reference: MedicareRouteOriginalReference, observati
   if (current.asOf !== query.asOf || current.dataCutoff !== query.dataCutoff) {
     const observed = observeRoute(providers.route, immutableConfiguration({ householdId: query.householdId,
       period: query.period, asOf: current.asOf, dataCutoff: current.dataCutoff }), query, routeChecks);
-    need(observed.historyDigest === historical.historyDigest, "Original route inventory changed at current observation");
+    need(observed.historyDigest === historical.historyDigest && matchesCapturedSourceData(historical.revisions, observed.revisions, true),
+      "Original route inventory changed at current observation");
   }
   const source = compilePartition(original, historical.selected, current, providers.ssa, legalChecks);
   const verify = () => qualified(() => {

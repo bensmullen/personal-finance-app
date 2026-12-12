@@ -1,8 +1,8 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
-import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
+import { bindSsaOriginals, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
   type OriginalQuery, type SourcedIrmaaCandidate } from "../../health/medicare/originalBinding/index.js";
 import type { SsaMedicarePaymentFacts } from "./index.js";
@@ -64,17 +64,39 @@ function trackReads(sources: SsaMedicareOriginalAdapter) {
   } };
 }
 
+function trackMixedAwardReads(sources: SsaMedicareOriginalAdapter) {
+  const reads = new Map<string, { read: () => unknown; snapshot: unknown }>();
+  const unchanged = (snapshot: unknown, fresh: unknown) =>
+    matchesCapturedSourceData(snapshot, fresh) || matchesCapturedSourceData(snapshot, fresh, true);
+  const capture = <T>(key: string, read: () => T): T => {
+    const fresh = read(), prior = reads.get(key);
+    if (prior !== undefined && matchesCapturedSourceData(prior.snapshot, fresh)) return prior.snapshot as T;
+    need(prior === undefined ? matchesCapturedSourceData(fresh, fresh) : matchesCapturedSourceData(prior.snapshot, fresh, true));
+    const snapshot = immutableConfiguration(fresh);
+    if (prior === undefined) reads.set(key, { read, snapshot });
+    return snapshot;
+  };
+  return { capture, finish: () => {
+    need(adapter === sources);
+    for (const { read, snapshot } of reads.values()) need(unchanged(snapshot, read()));
+  } };
+}
+
 function reviewAward(sources: SsaMedicareOriginalAdapter, capture: Capture,
   pins: Pick<SsaMedicareOriginalSources, "ssa" | "dataCutoff">, native: boolean,
   householdId: string, eventAt: Instant, period: SsaMedicarePaymentFacts["c2"]["premiums"]["period"],
   a1: SsaMedicarePaymentFacts["a1"], award: SsaMedicarePaymentFacts["award"], observation?: OriginalObservation,
   mixed = false) {
   let recipient: unknown;
+  const pinPeriod = pins.ssa.eventPeriod;
   const registered = mixed ? registeredSsaPublishers.get(pins.ssa.publisherId) ?? [] : sources.ssa;
   const providers = registered.map(p => ({ publisherId: p.publisherId, readOriginals: (query: Parameters<SsaOriginalProvider["readOriginals"]>[0]) => {
     const h = capture(`ssa:${native ? p.publisherId : ""}:${canonicalSerialize(query)}`, () => p.readOriginals(query));
+    // For mixed mode the binder validates the digest of the unique original
+    // for this exact period against both freshly observed replies.
     const original = h?.originals.find(o => o.originalId === pins.ssa.originalId && (!mixed ||
-      o.sourceId === pins.ssa.sourceId && o.version === pins.ssa.sourceVersion && ssaOriginalDigest(o) === pins.ssa.digest));
+      o.sourceId === pins.ssa.sourceId && o.version === pins.ssa.sourceVersion &&
+      o.eventPeriod.start === pinPeriod.start && o.eventPeriod.endExclusive === pinPeriod.endExclusive));
     if (original) recipient = original.recipient;
     return h;
   } }));
@@ -113,7 +135,7 @@ export function observeMixedSsaLegalOriginals(input: {
   readonly irmaa: SsaMedicareOriginalSources["irmaa"];
 }, observation: OriginalObservation) {
   need(adapter !== undefined && input.ssa.dataCutoff === input.context.dataCutoff.slice(0, 10));
-  const { capture, finish } = trackReads(adapter!);
+  const { capture, finish } = trackMixedAwardReads(adapter!);
   const { householdId, eventAt, dataCutoff } = input.context;
   const cutoff = reviewAward(adapter!, capture, { ssa: input.ssa, dataCutoff }, true, householdId, eventAt,
     input.a1.horizon, input.a1, input.award, observation, true);

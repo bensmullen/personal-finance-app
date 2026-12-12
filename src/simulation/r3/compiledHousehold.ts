@@ -4,6 +4,7 @@ import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeI
   snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
+import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy } from "../../values/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 
 const configurationSnapshots = new WeakSet<object>();
@@ -21,6 +22,53 @@ export const immutableConfiguration = <T>(value: T): T => {
   }
   return value;
 };
+
+/** Compare an observed reply with validated data without reading properties
+ * through getters. The owning inventory decides when array order is a set. */
+export function matchesCapturedSourceData(captured: unknown, fresh: unknown, unordered = false): boolean {
+  if (captured === null || typeof captured !== "object")
+    return Object.is(captured, fresh) && typeof captured !== "function" && typeof captured !== "symbol" &&
+      (typeof captured !== "number" || Number.isFinite(captured));
+  if (fresh === null || typeof fresh !== "object") return false;
+  const prototype = Object.getPrototypeOf(captured);
+  const observedPrototype = Object.getPrototypeOf(fresh);
+  const plain = (p: unknown) => p === Object.prototype || p === null;
+  if (observedPrototype !== prototype && !(plain(prototype) && plain(observedPrototype))) return false;
+  if (prototype === DecimalAmount.prototype) {
+    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && !Reflect.ownKeys(captured).length &&
+      (captured as DecimalAmount).equals(fresh as DecimalAmount);
+  }
+  const array = prototype === Array.prototype;
+  const record = plain(prototype) || array;
+  if (!record && (![Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype].includes(prototype) ||
+      !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
+  const keys = Reflect.ownKeys(captured);
+  if (keys.length !== Reflect.ownKeys(fresh).length || array && keys.length !== (captured as readonly unknown[]).length + 1) return false;
+  const remaining: unknown[] | undefined = unordered && array ? [] : undefined;
+  for (const key of keys) {
+    const prior = Object.getOwnPropertyDescriptor(captured, key), next = Object.getOwnPropertyDescriptor(fresh, key);
+    if (typeof key !== "string" || !prior || !next || !("value" in prior) || !("value" in next) ||
+        prior.enumerable !== !(array && key === "length") || prior.enumerable !== next.enumerable) return false;
+    if (array && key !== "length") {
+      const index = Number(key);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= keys.length - 1 || String(index) !== key) return false;
+    }
+    if (remaining && key !== "length") remaining.push(next.value);
+    else if (!matchesCapturedSourceData(prior.value, next.value, unordered)) return false;
+  }
+  if (remaining?.length) {
+    for (const item of captured as readonly unknown[]) {
+      const match = remaining.findIndex(value => matchesCapturedSourceData(item, value, true));
+      if (match === -1) return false;
+      remaining.splice(match, 1);
+    }
+  }
+  // A forged frozen object with Money.prototype can have the right public
+  // fields without the class's private brand. Arithmetic checks that brand.
+  if (prototype === Money.prototype && captured !== fresh)
+    Money.prototype.minus.call(fresh as Money, fresh as Money);
+  return true;
+}
 
 interface CashSchedule {
   readonly id: string;

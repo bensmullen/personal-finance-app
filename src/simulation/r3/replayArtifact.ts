@@ -6,13 +6,14 @@ import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHis
   assertMedicareRouteHistoryRuntimeInactive,
   assertMedicareRouteHistoryPreserved,
   indexHouseholdMedicareFrontier,
+  restoreHouseholdMedicareArchive,
   inheritedMedicareOpeningAddresses,
   restoreInheritedMedicareOpeningAddresses,
   isMixedMedicareAuthorityParticipant,
   isSsaMedicareAuthorityParticipant,
   qualifyHouseholdMedicareRunScope,
   assertRetirementDistributionHistoryPreserved,
-  type AuthoritativeCheckpointDelta, type AuthoritativeState } from "../../state/index.js";
+  type AuthoritativeCheckpointDelta, type AuthoritativeState, type MedicareReplayPrefix } from "../../state/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../run.js";
 import { TaxEconomicLedger } from "../tax/economics.js";
 import { TaxDiagnosticLedger } from "../tax/diagnostics.js";
@@ -30,7 +31,7 @@ import "../workplaceEvents.js";
 import "../domainMechanics.js";
 import "../mortgageLifecycle.js";
 import { validateSsaMedicareReplayHistory } from "../d2/integration/ssaMedicare/index.js";
-import { readMedicareRouteRunScope, type MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
+import type { MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
@@ -245,22 +246,19 @@ const checkpointDeltas = (checkpoints: readonly HouseholdReplayCheckpoint[], ope
   });
 };
 const restoreCheckpointDeltas = (deltas: readonly CheckpointDelta[], opening: AuthoritativeState,
-  context: RunContext, frontier?: ReturnType<typeof indexHouseholdMedicareFrontier>,
+  context: RunContext,
   observe?: (visited: number, changed: number) => void): readonly HouseholdReplayCheckpoint[] => {
   if (!Array.isArray(deltas)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: checkpoint data missing");
-  let before = frontier === undefined ? createAuthoritativeState() : opening;
+  let before = createAuthoritativeState();
   let receiptHistory = opening;
-  let at = context.simulationStart;
   const checkpoints = deltas.map(({ records, identities, ...checkpoint }) => {
     if (!records || !identities) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: malformed checkpoint");
-    if (frontier === undefined) assertLegacyMedicareDelta({ records, identities });
+    assertLegacyMedicareDelta({ records, identities });
     // The first delta is relative to an empty state and includes opening
     // history. Check the frontier of newly committed records only.
     assertSourceFrontier(records, context, checkpoint.at, opening);
-    before = frontier === undefined ? restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe)
-      : frontier.restoreCheckpointDelta(receiptHistory, { records, identities }, { start: at, end: checkpoint.at }, observe);
+    before = restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe);
     assertSourceHistoryPreserved(receiptHistory, before);
-    at = checkpoint.at;
     receiptHistory = before;
     return { ...checkpoint, state: before };
   });
@@ -405,7 +403,7 @@ function admitMixedReplayPrefix(forecast: Pick<HouseholdForecastSummaryResult, "
 }
 
 function validateReplaySsaOccurrences(forecast: Pick<HouseholdForecastSummaryResult, "replay" | "periods">,
-  state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], medicare?: ReturnType<typeof indexHouseholdMedicareFrontier>): () => void {
+  state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], medicare?: MedicareReplayPrefix): () => void {
   const { kernel, runContext } = forecast.replay;
   return validateSsaMedicareReplayHistory(kernel.executable.participants, kernel.executable.reconciledOpeningState,
     runContext, checkpoints, { state, at: forecast.periods.at(-1)?.period.end ?? runContext.simulationStart }, kernel.executable.cashFlowInput, medicare);
@@ -465,11 +463,11 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   });
   try { observer?.phase?.("integrity_validated"); } catch { /* Observation is optional. */ }
   const { participants, ...base } = restored.executable;
-  // Query the original run independently of the wire participant, even on a legacy downgrade.
-  const scope = mixed ? readMedicareRouteRunScope(restored.runContext) : undefined;
+  // The archive admission checks v4 against the original run publisher. A
+  // legacy wire must independently prove that mixed mode was not selected.
   if (!mixed) qualifyHouseholdMedicareRunScope(restored.runContext, [], base.cashFlowInput?.householdId).verify();
   const mixedCodecs = participants?.filter(participant => participant.codec === mixedMedicareRouteCodec).length ?? 0;
-  if (mixed ? !scope?.reference || mixedCodecs !== 1 : mixedCodecs !== 0)
+  if (mixed ? mixedCodecs !== 1 : mixedCodecs !== 0)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: artifact version differs from the independently published Medicare mode");
   if (!mixed) assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
   if (restored.inheritedMedicareAddresses !== undefined) {
@@ -491,8 +489,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   const kernel = measure("kernelCompileMs", () => compileHouseholdKernel(admittedExecutable, restored.runContext.simulationStart, restored.runContext));
   const opening = kernel.executable.reconciledOpeningState;
   let sourceHistoryState = mixed ? opening : admittedExecutable.reconciledOpeningState;
-  const frontier = mixed ? indexHouseholdMedicareFrontier(restored.runContext, opening, kernel.executable.participants ?? [],
-    kernel.cash?.input.householdId)! : undefined;
+  let prefix: MedicareReplayPrefix | undefined;
   try { observer?.phase?.("kernel_compiled"); } catch { /* Observation is optional. */ }
   const forecast = Object.freeze({ runMetadata: restored.runMetadata, periods: restored.periods,
     replay: Object.freeze({ kernel, runContext: restored.runContext }) });
@@ -504,20 +501,43 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       timings.checkpointIndexNodesVisited = (timings.checkpointIndexNodesVisited ?? 0) + nodes;
       timings.checkpointRecordChanges = (timings.checkpointRecordChanges ?? 0) + rows;
     };
-    checkpoints = measure("checkpointRestoreValidationMs", () =>
-      restoreCheckpointDeltas(restored.checkpoints!, mixed ? opening : admittedExecutable.reconciledOpeningState, restored.runContext, frontier, observeChanges));
+    if (!mixed) checkpoints = measure("checkpointRestoreValidationMs", () =>
+      restoreCheckpointDeltas(restored.checkpoints!, admittedExecutable.reconciledOpeningState, restored.runContext, observeChanges));
     const terminalDelta = restored.terminalDelta;
     if (terminalDelta === undefined)
       throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: terminal source history missing");
     sourceHistoryState = measure("checkpointRestoreValidationMs", () => {
-      if (frontier === undefined) assertLegacyMedicareDelta(terminalDelta);
-      const boundary = checkpoints.at(-1)?.state ?? sourceHistoryState;
+      let terminal: AuthoritativeState;
+      if (mixed) {
+        const deltas = restored.checkpoints;
+        if (!Array.isArray(deltas)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: checkpoint data missing");
+        const boundaries = (deltas as readonly CheckpointDelta[]).map(({ records, identities, ...checkpoint }) => {
+          if (!records || !identities) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: malformed checkpoint");
+          assertSourceFrontier(records, restored.runContext, checkpoint.at, opening);
+          return { checkpoint, at: checkpoint.at, delta: { records, identities } };
+        });
+        assertSourceFrontier(terminalDelta.records, restored.runContext, terminalAt);
+        const archive = restoreHouseholdMedicareArchive(restored.runContext, opening, kernel.executable.participants ?? [],
+          kernel.cash?.input.householdId, [...boundaries, { at: terminalAt, delta: terminalDelta }]);
+        prefix = archive.prefix;
+        observeChanges(archive.visited, archive.changed);
+        let before = opening;
+        checkpoints = boundaries.map(({ checkpoint }, index) => {
+          const state = archive.states[index]!;
+          assertSourceHistoryPreserved(before, state);
+          before = state;
+          return { ...checkpoint, state };
+        });
+        terminal = archive.states.at(-1)!;
+        assertSourceHistoryPreserved(before, terminal);
+      } else {
+        assertLegacyMedicareDelta(terminalDelta);
+        const boundary = checkpoints.at(-1)?.state ?? sourceHistoryState;
+        assertSourceFrontier(terminalDelta.records, restored.runContext, terminalAt);
+        terminal = restoreAuthoritativeCheckpointDelta(boundary, terminalDelta, observeChanges);
+        assertSourceHistoryPreserved(boundary, terminal);
+      }
       const closing = restored.periods.at(-1);
-      assertSourceFrontier(terminalDelta.records, restored.runContext, terminalAt);
-      const terminal = frontier === undefined ? restoreAuthoritativeCheckpointDelta(boundary, terminalDelta, observeChanges)
-        : frontier.restoreCheckpointDelta(boundary, terminalDelta,
-          { start: checkpoints.at(-1)?.at ?? restored.runContext.simulationStart, end: terminalAt }, observeChanges);
-      assertSourceHistoryPreserved(boundary, terminal);
       if (closing !== undefined) {
         const metrics = householdExecutionMetrics(terminal, restored.runContext.baseCurrency, admittedExecutable);
         if (!metrics.cash.equals(closing.cash) || !metrics.investmentValue.equals(closing.investmentValue) ||
@@ -532,7 +552,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     (admittedExecutable.participants?.some(participant => ownsFsaCashParticipant(participant) || ownsCardBankParticipant(participant) ||
       ownsHelocServicingParticipant(participant) || participant.portableCodec === "d2-retirement-cash/v3") ?? false);
   const { recheckSsa, recheckFixedLoans } = measure("sourceRequalificationMs", () => {
-    const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, frontier);
+    const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, prefix);
     if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
       mixed ? restored.terminalExecution : undefined) };
@@ -560,7 +580,6 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       }
     } catch { /* Measurement is optional. */ } });
   }
-  scope?.verify();
   bindReplayAdmission(forecast, restored.modeledPayroll, sourceHistoryState, independentSource, recheckSsa, recheckFixedLoans);
   return { forecast, sourceHistoryState, checkpoints, recheckSsa, recheckFixedLoans, ...(restored.modeledPayroll === undefined ? {} : { modeledPayroll: restored.modeledPayroll }) };
 };
