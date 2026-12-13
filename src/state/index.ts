@@ -1407,8 +1407,9 @@ const medicareAdmissions = new WeakMap<AuthoritativeState, MedicareHistoryAdmiss
 
 function bindMedicareDependency(dependencies: MedicareDependencies, month: string, scope: MedicareDependencyScope, id: string): void {
   const key = JSON.stringify([scope, id]);
-  const dependents = dependencies.get(key)?.fork() ?? new PersistentStringIndex<string>();
-  if (dependents.has(month)) return;
+  const previous = dependencies.get(key);
+  if (previous?.has(month)) return;
+  const dependents = previous?.fork() ?? new PersistentStringIndex<string>();
   dependents.set(month, month);
   dependencies.set(key, dependents);
 }
@@ -1553,13 +1554,17 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   const identities = medicareIdentityIndex(state, "externalIdempotencyKeys");
   const references = medicareReferenceKeys.map(key => checkpointIndex(state, key));
   const identityReferences = identityKinds.map(kind => medicareIdentityIndex(state, kind));
+  const mutableReferences = medicareReferenceKeys.some(key => state[key] !== undefined && !indexedRecords.has(state[key]!));
+  if (prior !== undefined && !mutableReferences && fields.every(field => medicareHistoryMaps.has(field!.value)) &&
+      months.sharesRoot(prior.months) && rows.sharesRoot(prior.rows) &&
+      references.every((root, i) => root.sharesRoot(prior.references[i]!)) &&
+      identityReferences.every((root, i) => root.sharesRoot(prior.identityReferences[i]!))) return prior;
   const monthChanges = months.changesSince(prior?.months ?? new PersistentStringIndex()).changes;
   const rowChanges = rows.changesSince(prior?.rows ?? new PersistentStringIndex()).changes;
   requireMedicareHistory(monthChanges.every(c => c.before === undefined) && rowChanges.every(c => c.before === undefined),
     "Committed Medicare archive rows were replaced or removed");
   const identitiesChanged = identities.changesSince(prior?.identities ?? new PersistentStringIndex()).changes
     .filter(c => isMedicareHistoryIdentity(c.key));
-  const mutableReferences = medicareReferenceKeys.some(key => state[key] !== undefined && !indexedRecords.has(state[key]!));
   const commitments = prior?.commitments.fork() ?? new PersistentStringIndex<string>();
   const unique = prior?.unique.fork() ?? new PersistentStringIndex<string>();
   const bankPartClaims = prior?.bankPartClaims.fork() ?? new PersistentStringIndex<PersistentStringIndex<string>>();
@@ -1797,6 +1802,9 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
       if (frozenPaymentValues.has(receipt)) matchedReceipts.set(receipt, original);
       return true;
     },
+    ssaConsumption(receipt: SsaMedicarePaymentRecord) {
+      return matchedReceipts.get(receipt)?.consumption;
+    },
     dependencies(month: MedicareRouteMonthDescriptor, due: MedicareRouteDueExpectation) {
       const prior = dueDependencies.get(due);
       if (prior !== undefined) return prior;
@@ -1810,7 +1818,8 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
       const entries = bank[purpose];
       const prior = entries.get(key);
       if (prior !== undefined) {
-        requireMedicareHistory(samePaymentValue(prior.transaction, transaction) && samePaymentValue(prior.evidence, evidence),
+        requireMedicareHistory((prior.transaction === transaction || samePaymentValue(prior.transaction, transaction)) &&
+          (prior.evidence === evidence || samePaymentValue(prior.evidence, evidence)),
           "Conflicting mixed Medicare BANK evidence in one observation");
       } else {
         const journal = freezePayment(transaction), binding = freezePayment(evidence);
@@ -3709,7 +3718,10 @@ export const applyRetirementDistributionAtomically = (state: AuthoritativeState,
 };
 // A separate commitment inventory binds posting identity to its original
 // operation/source registration. It is consistency evidence, not provider auth.
+const mixedPostingCommitments = new WeakMap<D2PostedTransactionProof, IdempotencyKey>();
 const d2PostingKey = (proof: D2PostedTransactionProof): IdempotencyKey => {
+  const exact = mixedPostingCommitments.get(proof);
+  if (exact !== undefined) return exact;
   const binding = paymentValue({ transactionId: proof.transaction.id, writer: proof.writer, registration: proof.registration });
   // Fixed-loan and v2 paid-expense commitments bind the whole registration
   // without storing a second copy in the identity inventory.
@@ -4419,8 +4431,12 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
     if (!fullyAllocatedWage && (cashLegs.length !== 1 || cashLegs[0]!.accountId !== r.bankAccountId ||
         cashLegs[0]!.posting !== (c.direction === "credit" ? "debit" : "credit") || !cashLegs[0]!.amount.isPositive()))
       d2Invalid("Household route does not match actual BANK direction");
+    // Mixed paid BANK already matched the entire independently owned journal.
+    if (source !== undefined && r.evidence.version === "household-domain-posting/v2" &&
+        r.evidence.originals[0]?.original.family === "medicare") return sourceQualifiedSsa;
     expected = tx.legs.map(({ traceRefs: _trace, ...leg }) => leg) as AccountingTransaction["legs"];
   } else if (r.kind === "ssa_medicare_payment") {
+    if (source !== undefined && state.ssaMedicarePayments?.[r.paymentKey]?.version === "ssa-medicare-payment/v4") return sourceQualifiedSsa;
     expected = tx.legs.map(({ traceRefs: _trace, ...leg }) => leg) as AccountingTransaction["legs"];
   } else if (r.kind === "fsa_paid_reimbursement") expected = r.role === "original"
     ? [createAccountingLeg({ type: "expense", posting: "debit", amount }), cash("credit")]
@@ -5207,6 +5223,9 @@ const validateSsaMedicarePayments = (state: AuthoritativeState,
       const exposed = identityArrays.get(state.identities[kind]);
       return exposed !== undefined && exposed.changesSince(ids[kind]).changes.length === 0;
     });
+  if (prior !== undefined && tracked && ids !== undefined && priorIds !== undefined && payments.sharesRoot(prior.payments) &&
+      accounts.sharesRoot(prior.accounts) && claims.sharesRoot(prior.claims) &&
+      identityKinds.every(kind => ids[kind].sharesRoot(priorIds[kind]))) return prior;
   const delta = payments.changesSince(prior?.payments ?? new PersistentStringIndex<object>()).changes;
   // Exact immutable inherited values, not a digest or source credential. A
   // replacement/removal must never make a previously committed receipt vanish.
@@ -5284,7 +5303,8 @@ const validateSsaMedicarePayments = (state: AuthoritativeState,
         paymentInvalid("Only positive Part B/D same-event obligations are supported");
       settlementIds.set(sid, key); claimIds.set(original.id, key);
     }
-    for (const id of paymentConsumptionKeys(record, record.version)) {
+    const consumption = (exactMixedReceipt ? source?.ssaConsumption(record) : undefined) ?? paymentConsumptionKeys(record, record.version);
+    for (const id of consumption) {
       if (consumed.has(id) || !state.identities.externalIdempotencyKeys.includes(id)) paymentInvalid("Incomplete or duplicate source consumption inventory");
       consumed.set(id, key);
     }
@@ -5345,6 +5365,19 @@ interface MixedMedicareDueEvent extends D2SettlementSourceContext {
   readonly eventAt: Instant;
 }
 
+function mixedWriterOpening(opening: AuthoritativeState): AuthoritativeState {
+  const indexes = identityIndexes.get(opening.identities);
+  if (medicareCandidateRoots.has(opening) && executionStateIndexes.has(opening) && exactMedicareAdmission(opening) !== undefined &&
+      indexes !== undefined && identityKinds.every(kind => identityArrays.get(opening.identities[kind])?.sharesRoot(indexes[kind]))) {
+    // The scheduler retains this opening; every writer below mutates a
+    // separate fork. Validate the opening without building an intermediate
+    // immutable checkpoint. The actual closing candidate still seals one.
+    if (!checkpointSnapshots.has(opening)) validateAuthoritativeState(opening);
+    return opening;
+  }
+  return snapshotAuthoritativeCheckpoint(opening);
+}
+
 /** Append an independently selected inventory or zero row without posting economics. */
 export function stageMixedMedicareNonmonetaryDue(opening: AuthoritativeState, descriptor: MedicareRouteMonthDescriptor,
   event: MixedMedicareDueEvent & { readonly key: string }): AuthoritativeState {
@@ -5362,7 +5395,7 @@ export function stageMixedMedicareNonmonetaryDue(opening: AuthoritativeState, de
   requireMedicareHistory(expected && "record" in expected && expected.record.eventAt === event.eventAt,
     "Mixed Medicare coverage requires the exact independently selected inventory or zero event");
 
-  const before = snapshotAuthoritativeCheckpoint(opening);
+  const before = mixedWriterOpening(opening);
   const history = medicareStructures.get(before);
   const priorDescriptor = history?.months.get(descriptor.monthKey);
   requireMedicareHistory(priorDescriptor === undefined || samePaymentValue(priorDescriptor, descriptor),
@@ -5401,7 +5434,7 @@ export function executeMixedBankMedicarePayment(opening: AuthoritativeState, des
     expected.context.eventId === event.eventId && expected.eventAt === event.eventAt,
   "Mixed BANK execution requires the exact independently selected positive Part");
 
-  const before = snapshotAuthoritativeCheckpoint(opening);
+  const before = mixedWriterOpening(opening);
   const history = medicareStructures.get(before);
   const priorDescriptor = history?.months.get(descriptor.monthKey);
   requireMedicareHistory(priorDescriptor === undefined || samePaymentValue(priorDescriptor, descriptor),
@@ -5480,7 +5513,7 @@ export function executeMixedSsaMedicarePayment(opening: AuthoritativeState, desc
     expected.payment.nativeHousehold.context.eventId === event.eventId && expected.eventAt === event.eventAt,
   "Mixed SSA execution requires the exact independently selected payment event");
 
-  const before = snapshotAuthoritativeCheckpoint(opening);
+  const before = mixedWriterOpening(opening);
   const history = medicareStructures.get(before);
   const priorDescriptor = history?.months.get(descriptor.monthKey);
   requireMedicareHistory(priorDescriptor === undefined || samePaymentValue(priorDescriptor, descriptor),
@@ -5696,13 +5729,17 @@ const stageAccountingTransaction = (
     // Retirement checks the new proof and its matching journal together when
     // the candidate indexes advance below. Native proofs also wait for their
     // attached records to be staged.
-    if (proofRegistration.nativeHousehold === undefined && proofRegistration.kind !== "retirement_cash_distribution")
-      validateD2Posting(candidate, transaction.id, proof, bankStage?.source);
+    // The private mixed BANK stage adds coverage and immediately validates
+    // this same proof with the full state and its live source observation.
+    if (bankStage === undefined && proofRegistration.nativeHousehold === undefined && proofRegistration.kind !== "retirement_cash_distribution")
+      validateD2Posting(candidate, transaction.id, proof);
     generatedD2PostingProofs.add(proof);
     const archive = candidate.d2PostedTransactions ?? createD2PostingRecord(new PersistentStringIndex<D2PostedTransactionProof>());
     archive[transaction.id] = proof;
     candidate.d2PostedTransactions = archive;
-    registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", d2PostingKey(proof));
+    const commitment = d2PostingKey(proof);
+    if (mixed !== undefined) mixedPostingCommitments.set(proof, commitment);
+    registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", commitment);
     if (proof.registration.kind === "retirement_cash_distribution") {
       const d = proof.registration.distribution;
       for (const id of retirementKeys(d)) registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", id);

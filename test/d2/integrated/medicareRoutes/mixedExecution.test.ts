@@ -4,7 +4,7 @@ import { domainId } from "../../../../src/identity/index.js";
 import { claimId } from "../../../../src/semantics/identity.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
 import { applyAccountingTransactionAtomically, assertMedicareRouteHistoryFrontier, assertMedicareRouteHistoryRuntimeInactive,
-  createAuthoritativeState, createIndexedExecutionState, isMixedMedicareAuthorityParticipant,
+  cloneAuthoritativeState, createAuthoritativeState, createIndexedExecutionState, isMixedMedicareAuthorityParticipant,
   medicareRouteDueCommitmentKey, medicareRouteInventoryKey, medicareRouteMonthCommitmentKey,
   observeAuthoritativeSourceHistory, requalifyD2SettlementReceiptHistory, stageMixedMedicareNonmonetaryDue } from "../../../../src/state/index.js";
 import { createMixedMedicareRouteParticipant, medicareRouteRunScopeVersion, prepareMedicareRouteMonthDescriptor,
@@ -177,6 +177,12 @@ describe("scheduled mixed Medicare execution", () => {
       expect(() => observe(state, f.context)).not.toThrow();
     }
     delete fixture.book.controls.medicare;
+    const changed = cloneAuthoritativeState(actual.state);
+    const paid = f.qualified[0]!.descriptor.bank.find(event => actual.state.medicareRouteDueCoverage?.[event.claimId]?.kind === "bank_paid")!;
+    const account = changed.accounts[paid.bankAccountId]!;
+    changed.accounts[paid.bankAccountId] = { ...account, ownerId: person(2) };
+    expect(() => observeAuthoritativeSourceHistory(changed, f.context)).toThrow(/BANK/i);
+    expect(actual.state.accounts[paid.bankAccountId]!.ownerId).toBe(household);
     const archiveOnly = createAuthoritativeState({ ...summary.state });
     fixture.book.removeScope(f.context.runId);
     for (const observe of observers) {
@@ -190,19 +196,39 @@ describe("scheduled mixed Medicare execution", () => {
     const started = performance.now();
     const mixedDate = f.qualified[0]!.descriptor.ssa[0]!.eventAt.slice(0, 10);
     const compiled = { ...request.compiled, cashFlowInput: unrelatedCash(mixedDate) };
+    const readOwners = () => fixture.runs[0]!.months.reduce((reads, month) => ({
+      route: reads.route + month.publishers.meter.route.reads,
+      a1: reads.a1 + month.publishers.meter.a1.reads,
+      legal: reads.legal + Object.entries(month.publishers.meter)
+        .filter(([owner]) => owner !== "route" && owner !== "a1").reduce((sum, [, entry]) => sum + entry.reads, 0),
+      ssa: reads.ssa + month.meter.ssa.reads,
+      medicare: reads.medicare + month.meter.medicare.reads,
+      expense: reads.expense + month.meter.expense.reads,
+      bank: reads.bank + month.meter.bank.reads,
+    }), { route: 0, a1: 0, legal: 0, ssa: 0, medicare: 0, expense: 0, bank: 0 });
+    const ownerDelta = (before: ReturnType<typeof readOwners>, after: ReturnType<typeof readOwners>) =>
+      Object.fromEntries((Object.keys(after) as (keyof typeof after)[]).map(owner => [owner, after[owner] - before[owner]]));
     const run = (evaluate: (input: typeof request, observer: PerformanceObserver) => ReturnType<typeof runCompiledHouseholdProjection>) => {
       const phases: { phase: PerformanceRecord["phase"]; ms: number | undefined }[] = [];
       const scope = fixture.book.scopeMeter;
       const fullBefore = scope.reads, compactBefore = scope.compactReads;
+      const ownersBefore = readOwners();
+      let beforeRelease: { at: number; owners: ReturnType<typeof readOwners> } | undefined;
       const observer: PerformanceObserver = {
         context: { runId: f.context.runId, dataClassification: "synthetic", executionLocation: "local_node",
           modelCounts: {}, cacheState: "not_applicable" },
         clock: { now: () => performance.now() },
-        sink: { record: ({ phase, durationMs }) => { phases.push({ phase, ms: durationMs }); } },
+        sink: { record: ({ phase, durationMs }) => {
+          beforeRelease ??= { at: performance.now(), owners: readOwners() };
+          phases.push({ phase, ms: durationMs });
+        } },
       };
       const started = performance.now();
       const result = evaluate({ ...request, compiled }, observer);
-      return { result, ms: performance.now() - started, phases,
+      const finished = performance.now(), ownersAfter = readOwners();
+      return { result, ms: finished - started, phases, ownerReads: ownerDelta(ownersBefore, ownersAfter),
+        release: beforeRelease === undefined ? undefined : { ms: finished - beforeRelease.at,
+          ownerReads: ownerDelta(beforeRelease.owners, ownersAfter) },
         fullReads: scope.reads - fullBefore, compactReads: scope.compactReads - compactBefore };
     };
     const { result: actual, ...optimized } = run(runCompiledHouseholdProjection);

@@ -164,6 +164,34 @@ describe("native Medicare month observation", () => {
     }
   });
 
+  it("rejects a same-revision edit inside a reused shallow-frozen publisher reply", () => {
+    const { publishers, input } = first;
+    let reply: MedicareRouteOriginalInventory | undefined;
+    let changePremium: (() => void) | undefined;
+    publishers.controls.route = inventory => {
+      if (reply !== undefined) return reply;
+      const publication = inventory.originals[0]!;
+      const premiums = { ...publication.document.request.premiums };
+      const request = Object.freeze({ ...publication.document.request, premiums });
+      const document = Object.freeze({ ...publication.document, request });
+      reply = Object.freeze({ ...inventory, originals: Object.freeze([
+        Object.freeze({ ...publication, document }), ...inventory.originals.slice(1),
+      ]) });
+      changePremium = () => {
+        premiums.coverages = premiums.coverages.map(coverage => ({ ...coverage,
+          quote: { ...coverage.quote, gross: coverage.quote.gross.plus(money("0.01")) },
+        }));
+      };
+      return reply;
+    };
+    try {
+      const { verify } = prepare(input);
+      changePremium!();
+      reject(verify);
+      reject(() => prepare(input));
+    } finally { delete publishers.controls.route; }
+  });
+
   it("refuses a same-revision A1 decimal change on its fresh publisher read", () => {
     const { publishers, input } = exactCola;
     const { verify } = prepare(input);

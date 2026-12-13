@@ -4,10 +4,13 @@ import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeI
   snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
-import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy } from "../../values/index.js";
+import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy, USD } from "../../values/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 
 const configurationSnapshots = new WeakSet<object>();
+const capturedSourceRecords = new WeakSet<object>();
+const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype, DecimalAmount.prototype]);
+export const isImmutableSourceCapture = (value: object): boolean => capturedSourceRecords.has(value);
 
 /** Copy caller configuration; structurally share only snapshots produced by this boundary. */
 export const immutableConfiguration = <T>(value: T): T => {
@@ -30,6 +33,7 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
     return Object.is(captured, fresh) && typeof captured !== "function" && typeof captured !== "symbol" &&
       (typeof captured !== "number" || Number.isFinite(captured));
   if (fresh === null || typeof fresh !== "object") return false;
+  if (captured === fresh && capturedSourceRecords.has(captured)) return true;
   const prototype = Object.getPrototypeOf(captured);
   const observedPrototype = Object.getPrototypeOf(fresh);
   const plain = (p: unknown) => p === Object.prototype || p === null;
@@ -40,7 +44,7 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
   }
   const array = prototype === Array.prototype;
   const record = plain(prototype) || array;
-  if (!record && (![Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype].includes(prototype) ||
+  if (!record && (!sourceScalarPrototypes.has(prototype) ||
       !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
   const keys = Reflect.ownKeys(captured);
   if (captured !== fresh && keys.length !== Reflect.ownKeys(fresh).length || array && keys.length !== (captured as readonly unknown[]).length + 1) return false;
@@ -76,22 +80,47 @@ export function captureSourceData<T>(input: T): T {
   const snapshots = new WeakMap<object, object>();
   const active = new Set<object>();
   const invalid = (): never => { throw new Error("Invalid original publisher data"); };
+  // Only the canonical currency and privately branded scalars can establish
+  // immutable ancestry. Keep checking other supported scalar wrappers from
+  // their own descriptors, even when the publisher returns the same object.
+  const rememberScalar = (value: object): boolean => {
+    if (isImmutableSourceCapture(value)) return true;
+    const prototype = Object.getPrototypeOf(value);
+    if (value !== USD && prototype !== DecimalAmount.prototype && prototype !== Money.prototype) return false;
+    for (const key of Reflect.ownKeys(value)) {
+      const child: unknown = Object.getOwnPropertyDescriptor(value, key)?.value;
+      if (child !== null && typeof child === "object" && !rememberScalar(child)) return false;
+    }
+    capturedSourceRecords.add(value);
+    return true;
+  };
   const capture = (value: unknown): unknown => {
     if (value === null || typeof value !== "object")
       return matchesCapturedSourceData(value, value) ? value : invalid();
+    if (capturedSourceRecords.has(value)) return value;
     const prior = snapshots.get(value);
     if (prior !== undefined) return prior;
     const prototype = Object.getPrototypeOf(value);
     const array = prototype === Array.prototype;
-    if (!array && prototype !== Object.prototype && prototype !== null)
-      return matchesCapturedSourceData(value, value) ? value : invalid();
+    if (!array && prototype !== Object.prototype && prototype !== null) {
+      if (!matchesCapturedSourceData(value, value)) return invalid();
+      rememberScalar(value);
+      return value;
+    }
     if (active.has(value)) return invalid();
     active.add(value);
     const keys = Reflect.ownKeys(value);
+    // Only ordinary frozen records made by this module can be retained. In
+    // particular, a publisher's shallow freeze proves nothing about children.
+    let retain = configurationSnapshots.has(value);
+    let immutable = true;
     const field = (key: PropertyKey) => {
       const entry = Object.getOwnPropertyDescriptor(value, key);
       if (typeof key !== "string" || !entry?.enumerable || !("value" in entry)) return invalid();
-      return capture(entry.value);
+      const child = capture(entry.value);
+      retain &&= Object.is(child, entry.value);
+      immutable &&= child === null || typeof child !== "object" || isImmutableSourceCapture(child);
+      return child;
     };
     let result: object;
     if (array) {
@@ -102,9 +131,10 @@ export function captureSourceData<T>(input: T): T {
       result = items;
     } else result = Object.fromEntries(keys.map(key => [key, field(key)]));
     active.delete(value);
-    Object.freeze(result);
+    result = retain && immutable ? value : Object.freeze(result);
     snapshots.set(value, result);
     configurationSnapshots.add(result);
+    if (immutable) capturedSourceRecords.add(result);
     return result;
   };
   return capture(input) as T;
