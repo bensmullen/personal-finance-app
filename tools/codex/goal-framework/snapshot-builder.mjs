@@ -3,9 +3,12 @@ import { sha256 } from './authorization.mjs';
 import { advisorySubject, checkSavedCorrection, checkStoppedCheckpoint, routeDecision } from './decision-routing.mjs';
 import { reviewEvidenceBytes, reviewEvidenceSchema, validateObservation } from './events.mjs';
 import { reconcile } from './orchestrator.mjs';
-import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete, sha } from './scheduler.mjs';
+import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete, sameRef, sha } from './scheduler.mjs';
 
 const sizeLimit = 512 * 1024;
+const restartLimit = 16 * 1024;
+const maxAge = 60 * 60 * 1000;
+const restartKeyFields = ['repository', 'issue', 'branch', 'head', 'base', 'pr', 'run', 'attempt', 'saved', 'receiptBytesDigest'];
 const stableDigest = (value) => sha256(canonicalJson(value, sizeLimit));
 const sorted = (map) => [...map].sort(([a], [b]) => a - b);
 const taskPlanFields = ['risk', 'required', 'coherent', 'independent', 'priority', 'queuedAt', 'approved', 'steps', 'gates',
@@ -45,6 +48,7 @@ export function projectReviewEvidence({ companionBytes, observation, current, re
     base: subject.base, branch: subject.branch, run: subject.run, attempt: subject.attempt,
     at: current.at, evidence: references.pull } : null;
   return { pr, attachment: { observation, evidence: references.observation }, status, evidence: references.companion,
+    provider: { repositoryId: subject.repository_id, workflowId: subject.workflow_id },
     summary: sha256(canonicalJson({ subject, preparation, status, ...evidence }, reviewEvidenceBytes)) };
 }
 
@@ -87,6 +91,7 @@ function taskAuthority(entry, subjects, ports) {
     'SNAPSHOT_CLOSED_ACCEPTANCE_UNKNOWN');
     task.acceptance = { ...plan.acceptance, current };
   }
+  let ciCorrection;
   if (checkpoint !== null) {
     const corrected = correction == null ? null : checkSavedCorrection(correction, checkpoint, entry, ports);
     const context = corrected?.context ?? checkStoppedCheckpoint(checkpoint, identity, ports);
@@ -97,8 +102,62 @@ function taskAuthority(entry, subjects, ports) {
       clean: true, stopped: true, receipt: 'closed', ...(corrected ? { correction: corrected.link } : {}) };
     if (plan.repair === null) task.continuation = stopped;
     else task.repair = { ...stopped, ...Object.fromEntries(['root', 'sameRootRepairs', 'failure', 'closure'].map((name) => [name, plan.repair[name]])) };
+    if (corrected?.ci) ciCorrection = { ci: corrected.ci, context };
   } else requireInput(plan.repair === null && correction == null, 'SNAPSHOT_REPAIR_WITHOUT_STOPPED_RECEIPT');
-  return { task, results };
+  return { task, results, ciCorrection };
+}
+
+function restartMaterial(entry, planned, pull, observations, now, ports) {
+  const { ci, context } = planned.ciCorrection;
+  const { row: { restart, pr, checkpoint }, identity } = entry;
+  requireInput(fields(restart, ['companionBytes', 'references', 'preparation', 'receiptBytesDigest', 'hostReview', 'reviewedAt']) &&
+    hash(restart.receiptBytesDigest) && ref(restart.hostReview) &&
+    entry.parsed.parser_revision === ci.base &&
+    positive(restart.reviewedAt) && restart.reviewedAt <= now && now - restart.reviewedAt < maxAge &&
+    pull && pull.pr === ci.pr && pull.base === ci.base && pull.run === ci.run && pull.attempt === ci.attempt &&
+    sameRef(restart.references?.companion, ci.companion) && sameRef(restart.references?.pull, pr.evidence), 'CI_RESTART_SUBJECT');
+  const sources = observations.filter(({ observation, evidence }) =>
+    observation?.id === ci.failure.id && sameRef(evidence, restart.references.observation));
+  requireInput(sources.length === 1, 'CI_RESTART_OBSERVATION');
+  const [{ observation }] = sources;
+  const projected = projectReviewEvidence({ companionBytes: restart.companionBytes, observation,
+    current: { repository, pr: pull.pr, head: pull.head, base: pull.base, branch: pull.branch,
+      run: pull.run, attempt: pull.attempt, at: pull.at, preparation: restart.preparation },
+    references: restart.references }, ports);
+  requireInput(projected.pr && canonicalJson(projected.pr) === canonicalJson(pr) &&
+    projected.provider.repositoryId === ci.repositoryId && projected.provider.workflowId === ci.workflowId &&
+    observation.classification === 'REVIEW_FAILURE' && validateObservation(observation) === ci.failure.digest,
+  'CI_RESTART_OBSERVATION');
+  requireInput(authenticated(ports, 'snapshot_ci_restart_failure_closure', { identity, ci, checkpoint: context.checkpoint,
+    amendment: planned.task.repair.correction.amendment, companionStatus: projected.status, companionSummary: projected.summary,
+    reviewedAt: restart.reviewedAt }), 'CI_RESTART_FAILURE_CLOSURE');
+  const host = { identity, original: planned.task.repair.correction.original, checkpoint: context.checkpoint,
+    lineage: planned.task.repair.lineage, receipt: checkpoint.receipt.evidence, workspace: context.workspace_receipt,
+    published: checkpoint.published, ci, receiptBytesDigest: restart.receiptBytesDigest, reviewedAt: restart.reviewedAt,
+    evidence: restart.hostReview };
+  requireInput(authenticated(ports, 'snapshot_ci_restart_host_receipt', host), 'CI_RESTART_HOST_RECEIPT');
+  return { ci, host, pr, sourceConclusion: observation.source.conclusion };
+}
+
+function restartDescriptor(task, material, capacity, now) {
+  const { ci, host, pr, sourceConclusion } = material;
+  const { repair, current } = task;
+  const expiresAt = Math.min(task.at, pr.at, host.reviewedAt, capacity.at) + maxAge;
+  if (expiresAt <= now) return null;
+  const subject = { repository, issue: task.issue, goal: task.goal, branch: task.branch, head: current.candidate, base: current.base,
+    pr: ci.pr, repositoryId: ci.repositoryId, workflowId: ci.workflowId, run: ci.run, attempt: ci.attempt, sourceConclusion,
+    failure: ci.failure, closure: ci.closure, original: repair.correction.original, saved: { revision: current.revision, body: current.body },
+    scopeDigest: stableDigest(task.scope.paths), parser: task.v3.evidence, checkpoint: repair.checkpoint, lineage: repair.lineage,
+    receiptBytesDigest: host.receiptBytesDigest };
+  const payload = { schema: 'GF_MANUAL_CI_RESTART_V1', key: stableDigest(Object.fromEntries(
+    restartKeyFields.map((name) => [name, subject[name]]))),
+    ...subject, companion: ci.companion, amendment: repair.correction.amendment, receipt: host.receipt,
+    workspace: host.workspace, published: host.published, savedReview: repair.correction.evidence,
+    capacity: capacity.evidence, hostReview: host.evidence, reviewedAt: host.reviewedAt, capacityAt: capacity.at,
+    issuedAt: now, expiresAt };
+  const descriptor = { ...payload, digest: sha256(canonicalJson(payload, restartLimit)) };
+  canonicalJson(descriptor, restartLimit);
+  return descriptor;
 }
 
 function currentPull(entry, ports) {
@@ -130,11 +189,13 @@ function capacityFrom(capacity, subjects, main, now, ports) {
 export function buildSnapshot(input, ports) {
   try {
     canonicalJson(input, sizeLimit);
-    const { now, main, issues, capacity, observations, reviews, retained, previous, usage } = input;
+    const { now, main, issues, capacity, observations, reviews, retained, previous, usage, restartKeys = [] } = input;
     requireInput(positive(now) && fields(main, ['sha', 'evidence']) && sha(main.sha) && ref(main.evidence) &&
       authenticated(ports, 'snapshot_current_main', { main, now }) && inventory(issues, (row) => positive(row?.issue?.number)) &&
       inventory(observations, (row) => row && ref(row.evidence)) && inventory(reviews, (row) => positive(row?.pr)) &&
       inventory(retained, (row) => typeof row?.id === 'string') && (previous === null || hash(previous)), 'SNAPSHOT_INPUT_OR_MAIN');
+    requireInput(inventory(restartKeys, hash) && new Set(restartKeys).size === restartKeys.length &&
+      (restartKeys.length === 0 || authenticated(ports, 'snapshot_retained_restart_keys', restartKeys)), 'SNAPSHOT_RESTART_WINDOW');
     const subjects = new Map();
     const incomplete = new Map();
     const groups = Map.groupBy(issues, ({ issue }) => issue.number);
@@ -147,12 +208,14 @@ export function buildSnapshot(input, ports) {
     const technical = new Map();
     const advisories = [];
     const current = [];
+    const restart = new Map();
     for (const [number, entry] of subjects) {
       let task = entry.task;
       try {
         const pull = currentPull(entry, ports);
         if (pull) current.push(pull);
         const planned = taskAuthority(entry, subjects, ports);
+        if (planned.ciCorrection) restart.set(number, restartMaterial(entry, planned, pull, observations, now, ports));
         task = planned.task;
         const result = planned.results.find(({ status }) => status === 'HELD') ??
           planned.results.find(({ status }) => status === 'PM_DECISION_REQUIRED') ??
@@ -186,15 +249,23 @@ export function buildSnapshot(input, ports) {
     for (const [issue, reason] of incomplete) held.set(issue, reason);
     const state = { snapshot, reconciliation: { ...result, held: sorted(held).map(([issue, reason]) => ({ issue, reason })) },
       advisories, usage: observedUsage };
+    const selected = result.next.action === 'repair' ? restart.get(result.next.issue) : null;
+    const selectedTask = selected && tasks.find(({ issue }) => issue === result.next.issue);
+    const descriptor = selectedTask && restartDescriptor(selectedTask, selected, snapshot.capacity, now);
     const summary = stableDigest({ tasks: tasks.map(({ issue, current: pin }) => ({ issue, pin })),
-      reconciliation: { ...state.reconciliation, superseded: 0 }, advisories, usage: observedUsage });
+      reconciliation: { ...state.reconciliation, superseded: 0 }, advisories, usage: observedUsage,
+      ...(descriptor ? { restart: descriptor.key } : {}) });
     const next = result.next.action === 'quiet' && held.size ? { action: 'hold' } : result.next;
-    const action = summary === previous ? 'quiet' : next.action;
+    const action = summary === previous || descriptor && restartKeys.includes(descriptor.key) ? 'quiet' : next.action;
+    const windowFull = descriptor && action !== 'quiet' && restartKeys.length === maxRecords;
+    if (windowFull) return { status: 'HELD', authority: 'NOT_AUTHORIZATION', reason: 'SNAPSHOT_RESTART_WINDOW_FULL',
+      text: 'Review the retained restart keys before issuing another recommendation.' };
     const matches = advisories.filter(({ status }) => status !== 'WORKER_CONTINUE');
     const text = action === 'quiet' ? 'No change in the current recommendations.' :
       action === 'hold' && matches.length ? 'Review the affected contract or controlled decision in the advisory records.' :
       action === 'hold' && result.next.action === 'quiet' ? 'Resolve the missing or stale evidence.' : result.text;
-    const output = { status: 'ADVISORY', authority: 'NOT_AUTHORIZATION', summary, action, next, text, ...state };
+    const output = { status: 'ADVISORY', authority: 'NOT_AUTHORIZATION', summary, action, next, text, ...state,
+      ...(descriptor && action === 'repair' ? { restart: descriptor } : {}) };
     canonicalJson(output, sizeLimit);
     return output;
   } catch {

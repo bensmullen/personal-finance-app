@@ -37,6 +37,11 @@ PROFILE = ('-c', 'approvals_reviewer="auto_review"', '--sandbox', 'workspace-wri
            '--ask-for-approval', 'on-request')
 HASH = r'[a-f0-9]{64}'
 SHA = r'[a-f0-9]{40}'
+RESTART_SCHEMA = 'GF_MANUAL_CI_RESTART_V1'
+RESTART_AGE = 60 * 60 * 1000
+RESTART_KEY_FIELDS = 'repository issue branch head base pr run attempt saved receiptBytesDigest'.split()
+WORKFLOW = '.github/workflows/test.yml'
+FAILED = {'failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'}
 GIT_CONFIG = (r'core\.(repositoryformatversion|filemode|bare|logallrefupdates|ignorecase|precomposeunicode|symlinks)'
               r'|user\.(name|email)|remote\.origin\.(url|fetch)|branch\..+\.(remote|merge)')
 
@@ -67,6 +72,67 @@ def unique(pairs):
 
 def read_json(data):
     return json.loads(data, object_pairs_hook=unique)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(',', ':')).encode('ascii')
+
+
+def positive(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def exact(record, names):
+    return isinstance(record, dict) and set(record) == set(names.split())
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and re.fullmatch(pattern, value) is not None
+
+
+def reference(value):
+    return (exact(value, 'id digest') and matches(r'[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}', value['id'])
+            and matches(HASH, value['digest']))
+
+
+def fresh_restart(record):
+    now = int(time.time() * 1000)
+    require(all(positive(record[name]) for name in ('issuedAt', 'expiresAt', 'reviewedAt', 'capacityAt')) and
+            max(record['reviewedAt'], record['capacityAt']) <= record['issuedAt'] <= now < record['expiresAt'] <=
+            min(record['reviewedAt'], record['capacityAt']) + RESTART_AGE, 'RESTART_STALE')
+
+
+def read_restart(request):
+    if request.restart_descriptor is None and request.restart_sha256 is None:
+        return None
+    require(request.mode == 'resume' and request.transport == 'pointer' and request.restart_descriptor is not None and
+            matches(HASH, request.restart_sha256) and matches(HASH, request.receipt), 'RESTART_PINS_REQUIRED')
+    raw = file_bytes(request.restart_descriptor, 16 * 1024)
+    require(sha256(raw) == request.restart_sha256, 'RESTART_FILE_PIN')
+    record = read_json(raw)
+    subject = ('repository issue goal branch head base pr repositoryId workflowId run attempt sourceConclusion failure closure '
+               'original saved scopeDigest parser checkpoint lineage receiptBytesDigest')
+    refs = 'companion amendment receipt workspace published savedReview capacity hostReview'
+    require(exact(record, f'schema key {subject} {refs} reviewedAt capacityAt issuedAt expiresAt digest') and
+            record['schema'] == RESTART_SCHEMA and raw in (canonical(record), canonical(record) + b'\n') and
+            record['digest'] == sha256(canonical({k: v for k, v in record.items() if k != 'digest'})), 'RESTART_FORMAT')
+    require(all(reference(record[name]) for name in (refs + ' failure closure parser checkpoint lineage').split()) and
+            matches(HASH, record['failure']['id']) and matches(HASH, record['scopeDigest']) and
+            exact(record['goal'], 'issue revision control') and all(positive(record['goal'][k]) for k in ('issue', 'revision')) and
+            matches(HASH, record['goal']['control']) and all(positive(record[k]) for k in
+            ('issue', 'pr', 'repositoryId', 'workflowId', 'run', 'attempt')) and
+            record['sourceConclusion'] in FAILED | {'success', 'skipped', 'neutral'}, 'RESTART_FORMAT')
+    for name in ('original', 'saved'):
+        require(exact(record[name], 'revision body') and positive(record[name]['revision']) and
+                matches(HASH, record[name]['body']), 'RESTART_FORMAT')
+    stable_subject = {key: record[key] for key in RESTART_KEY_FIELDS}
+    require(record['key'] == sha256(canonical(stable_subject)) and
+            record['original']['revision'] + 1 == record['saved']['revision'] and
+            record['original']['body'] != record['saved']['body'] == request.body_sha256 and
+            (record['repository'], record['issue'], record['branch'], record['head'], record['base'], record['receiptBytesDigest']) ==
+            (REPOSITORY, request.issue, request.branch, request.head, request.main, request.receipt), 'RESTART_SUBJECT')
+    fresh_restart(record)
+    return record
 
 
 def exists(path):
@@ -165,14 +231,18 @@ class Local:
     def command(self, argv, cwd, reason, **options):
         return run_bounded(argv, cwd, self.env, reason, **options)
 
-    def issue(self, request):
+    def provider(self, request, route):
         env = dict(self.env, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1')
         for name in ('GH_TOKEN', 'GITHUB_TOKEN'):
             if name in os.environ:
                 env[name] = os.environ[name]
         return read_json(run_bounded([str(request.gh), 'api', '--hostname', 'github.com', '-H',
-                                      'Accept: application/vnd.github+json', f'/repos/{REPOSITORY}/issues/{request.issue}'],
-                                     request.source, env, 'ISSUE_READ_FAILED', limit=1024 * 1024))
+                                      'Accept: application/vnd.github+json', f'/repos/{REPOSITORY}{route}'],
+                                     request.source, env, 'ISSUE_READ_FAILED' if route.startswith('/issues/') else 'GITHUB_READ_FAILED',
+                                     limit=1024 * 1024))
+
+    def issue(self, request):
+        return self.provider(request, f'/issues/{request.issue}')
 
     def helper(self, request, script, local, receipt, preflight):
         env = dict(self.env, PFM_OPERATOR_BOOTSTRAP='1', PFM_OPERATOR_GIT=self.git,
@@ -225,6 +295,71 @@ def issue_body(request, host):
     return body
 
 
+def verify_restart_pull(request, host):
+    record = request.restart
+    if not record:
+        return
+    fresh_restart(record)
+    repo_id = record['repositoryId']
+
+    def same_repo(repo):
+        return isinstance(repo, dict) and repo.get('id') == repo_id and repo.get('full_name') == REPOSITORY
+
+    def same_pull(pull, *, live=False):
+        head, base = pull['head'], pull['base']
+        return (pull['number'] == record['pr'] and (not live or pull['state'] == 'open' and
+                same_repo(head['repo']) and same_repo(base['repo'])) and
+                head['repo']['id'] == base['repo']['id'] == repo_id and
+                (head['sha'], head['ref'], base['sha'], base['ref']) == (request.head, request.branch, request.main, 'main'))
+
+    def read(route):
+        return host.provider(request, route)
+
+    def complete_page(page, key):
+        rows = page.get(key)
+        require(isinstance(rows, list) and 0 < len(rows) <= 100 and type(page.get('total_count')) is int and
+                len(rows) == page['total_count'], 'RESTART_PROVIDER_INVENTORY_UNKNOWN')
+        return rows
+
+    route = f"/pulls/{record['pr']}"
+    require(same_pull(read(route), live=True), 'RESTART_PULL_CHANGED')
+    workflow = read('/actions/workflows/test.yml')
+    require(workflow['id'] == record['workflowId'] and workflow['path'] == WORKFLOW and
+            workflow['name'] == 'test-and-deploy', 'RESTART_WORKFLOW_CHANGED')
+
+    def same_workflow(run):
+        return (positive(run['id']) and positive(run['run_number']) and positive(run['run_attempt']) and
+                run['workflow_id'] == workflow['id'] and run['path'] == WORKFLOW and run['event'] == 'pull_request' and
+                same_repo(run['repository']) and same_repo(run['head_repository']) and run['head_sha'] == request.head)
+
+    def matches_attempt(run):
+        return (same_workflow(run) and run['head_branch'] == request.branch and run['id'] == record['run'] and
+                run['run_attempt'] == record['attempt'] and run['status'] == 'completed' and
+                run['conclusion'] == record['sourceConclusion'])
+
+    run_route = f"/actions/runs/{record['run']}"
+    run = read(run_route)
+    require(matches_attempt(run) and len(run['pull_requests']) == 1 and same_pull(run['pull_requests'][0]),
+            'RESTART_RUN_CHANGED')
+    if run['conclusion'] not in FAILED:
+        jobs = complete_page(read(f"{run_route}/attempts/{record['attempt']}/jobs?per_page=100"), 'jobs')
+        require(all(positive(job['id']) and job['run_id'] == record['run'] and job['run_attempt'] == record['attempt'] and
+                    job['status'] == 'completed' and job['conclusion'] in FAILED | {'success', 'skipped', 'neutral'} for job in jobs) and
+                len({job['id'] for job in jobs}) == len(jobs) and any(job['conclusion'] in FAILED for job in jobs),
+                'RESTART_RUN_NOT_FAILED')
+    runs = complete_page(read(f"/actions/workflows/{workflow['id']}/runs?event=pull_request"
+                              f"&head_sha={request.head}&per_page=100"), 'workflow_runs')
+    require(all(same_workflow(row) and isinstance(row['head_branch'], str) and row['head_branch'] for row in runs),
+            'RESTART_PROVIDER_INVENTORY_UNKNOWN')
+    candidates = [row for row in runs if row['head_branch'] == request.branch]
+    require(candidates and len({row['run_number'] for row in candidates}) == len(candidates) and
+            len({row['id'] for row in candidates}) == len(candidates), 'RESTART_PROVIDER_INVENTORY_UNKNOWN')
+    latest = max(candidates, key=lambda row: row['run_number'])
+    require(matches_attempt(latest) and latest['run_number'] == run['run_number'] and same_pull(read(route), live=True),
+            'RESTART_LATEST_ATTEMPT_CHANGED')
+    fresh_restart(record)
+
+
 def hook_contract(source, body, branch):
     # Same isolated parser selection as verify-goal-framework-plan.py. Never
     # run the hook dispatcher, import a worktree module or mint a receipt.
@@ -256,7 +391,7 @@ def hook_contract(source, body, branch):
     return paths, identity
 
 
-def pin_receipt(target, branch, identity, requested):
+def pin_receipt(target, branch, identity, requested, restart=None):
     runtime = target / '.codex/runtime'
     check_path(runtime, present=False)
     if not exists(runtime):
@@ -300,6 +435,10 @@ def pin_receipt(target, branch, identity, requested):
                     'RECEIPT_FOREIGN_LIVE_OR_AMBIGUOUS')
             if item.name == entry['path']:
                 require(sha256(data) == requested, 'RECEIPT_PIN_MISMATCH')
+                if restart:
+                    issue = state.get('TASK_ISSUE')
+                    require(isinstance(issue, dict) and issue.get('number') == restart['issue'] and
+                            issue.get('sha256') == restart['original']['body'], 'RESTART_RECEIPT_BODY_CHANGED')
                 base = state['BASE_HEAD']
     require(base is not None and raw == file_bytes(pointer, 1024), 'RECEIPT_PIN_MISMATCH')
     return base
@@ -337,7 +476,7 @@ def verify_target(request, host, controls, paths, expected, identity):
     for pattern in paths:
         path = root / pattern.removesuffix('/**')
         require(path.resolve() == path, 'SCOPE_PATH_ALIAS')
-    prior_base = pin_receipt(root, request.branch, identity, request.receipt)
+    prior_base = pin_receipt(root, request.branch, identity, request.receipt, request.restart)
     if prior_base:
         git_read(host, root, 'merge-base', '--is-ancestor', prior_base, expected)
 
@@ -438,6 +577,9 @@ def prepare(request, host):
     verify_controls(host, request.source, request.main, controls)
     require(file_bytes(Path(__file__).resolve(), 512 * 1024) == controls[KICKOFF], 'KICKOFF_VERSION_MISMATCH')
     paths, inline_identity = hook_contract(controls[POLICY], issue_body(request, host), request.branch)
+    if request.restart:
+        require(request.restart['parser'] == {'id': 'parser-' + request.main, 'digest': sha256(controls[POLICY])} and
+                request.restart['scopeDigest'] == sha256(canonical(paths)), 'RESTART_CONTROL_OR_SCOPE_CHANGED')
     identity = f'issue:{REPOSITORY}#{request.issue}' if request.transport == 'pointer' else inline_identity
     verify_remote(request, host, ref)
     check_refs, worktrees, owners = worktree_inventory(request, host, ref)
@@ -450,6 +592,7 @@ def prepare(request, host):
     else:
         require(not exists(request.target) and not check_refs and request.receipt == 'absent', 'TARGET_OR_BRANCH_EXISTS')
         require(request.mode == 'resume' or len(worktrees) == 1, 'ISOLATED_SOURCE_REQUIRED')
+    verify_restart_pull(request, host)
     bootstrap = evidence(host.helper(request, controls[BOOTSTRAP], local, request.receipt, False), request, False)
     expected = request.head or request.main
     verify_target(request, host, controls, paths, expected, identity)
@@ -459,7 +602,9 @@ def prepare(request, host):
             'worktree': str(request.target), 'receipt': 'absent' if request.receipt == 'absent' else 'closed',
             'bootstrap_sha256': bootstrap, 'preflight_sha256': preflight, 'model': MODEL, 'reasoning': request.reasoning,
             'transport': request.transport, 'task_identity': identity, 'cli_sha256': request.cli_sha256}
-    if request.transport == 'pointer':
+    if request.restart:
+        report['restart_key'] = request.restart['key']
+    elif request.transport == 'pointer':
         report['manual_command'] = f'cd -- {shlex.quote(str(request.target))} && {shlex.join(launch_arguments(request))}'
     else:
         report['manual_next'] = 'Open the reported worktree in Codex and submit only the exact saved issue body matching body_sha256.'
@@ -503,6 +648,8 @@ def main(argv=None, host=None):
         parser.add_argument(f'--{name}', type=absolute_argument, required=True)
     parser.add_argument('--head')
     parser.add_argument('--receipt', default='absent')
+    parser.add_argument('--restart-descriptor', type=absolute_argument)
+    parser.add_argument('--restart-sha256')
     parser.add_argument('--reasoning', choices=EFFORTS, default='medium')
     parser.add_argument('--transport', choices=TRANSPORTS, default='pointer')
     for name in ('isolated-source', 'prior-writer-stopped', 'launch'):
@@ -510,6 +657,7 @@ def main(argv=None, host=None):
     request = parser.parse_args(argv)
     host = host or Local()
     try:
+        request.restart = read_restart(request)
         report, controls, paths, identity = prepare(request, host)
         if request.launch and host.can_launch():
             body = issue_body(request, host)
@@ -522,7 +670,10 @@ def main(argv=None, host=None):
                 print(json.dumps(dict(report, launch='PREPARE_ONLY', reason='ARGV_BOUND')))
                 return 0
             verify_cli(request)
+            verify_restart_pull(request, host)
             verify_launch_state(request, host, controls, paths, identity)
+            if request.restart:
+                fresh_restart(request.restart)
             print(json.dumps(report), flush=True)
             try:
                 host.launch(request.target, args)
@@ -531,7 +682,9 @@ def main(argv=None, host=None):
                     raise
                 print('GF_KICKOFF_PREPARE_ONLY ARGV_BOUND. Follow the prepared worktree report.', file=sys.stderr)
         else:
-            report['launch'] = 'MANUAL_COMMAND_REQUIRED' if request.launch else 'PREPARE_ONLY'
+            report['launch'] = 'MANUAL_COMMAND_REQUIRED' if request.launch and not request.restart else 'PREPARE_ONLY'
+            if request.launch and request.restart:
+                report['reason'] = 'FOREGROUND_REQUIRED'
             print(json.dumps(report))
     except (OSError, ValueError, TypeError, AttributeError, KeyError, SyntaxError, RecursionError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, Refused) else 'LOCAL_INPUT_OR_PROCESS_UNAVAILABLE'

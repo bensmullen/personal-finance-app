@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,12 +9,13 @@ const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
 const { createScopeDiscovery, discoveryLimits, queryScope } = await import(new URL("scope-discovery.mjs", tools).href);
 const { decisionInvariants, decisionRecordId, routeDecision } = await import(new URL("decision-routing.mjs", tools).href);
 const { materializeAmendment, planScope, proposeAmendment } = await import(new URL("scope-coordinator.mjs", tools).href);
-const { digest, goalControlDigest } = await import(new URL("contracts.mjs", tools).href);
+const { canonicalJson, digest, goalControlDigest } = await import(new URL("contracts.mjs", tools).href);
 const { mergedV3Parser, sha256 } = await import(new URL("authorization.mjs", tools).href);
 const { censusBoundaries } = await import(new URL("schemas/v1.mjs", tools).href);
-const { buildSnapshot } = await import(new URL("snapshot-builder.mjs", tools).href);
+const { buildSnapshot, projectReviewEvidence } = await import(new URL("snapshot-builder.mjs", tools).href);
 const { schedule } = await import(new URL("scheduler.mjs", tools).href);
 const { observeCI, validateObservation } = await import(new URL("events.mjs", tools).href);
+const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
 const repository = "bensmullen/personal-finance-app";
@@ -353,9 +354,9 @@ function materials(sha = base, analyzed = head, openGate = true) {
   return { plan, issue, current, decision, worker, reviewer, correction };
 }
 
-function authority(denied = new Set<string>()) {
+function authority(denied = new Set<string>(), revision = base) {
   const verify = (boundary: string) => !denied.has(boundary);
-  const parseSaved = mergedV3Parser({ source: readFileSync(policyPath, "utf8"), revision: base, python: "/usr/bin/python3" });
+  const parseSaved = mergedV3Parser({ source: readFileSync(policyPath, "utf8"), revision, python: "/usr/bin/python3" });
   return { parseSaved, verify, approvalAuthority: { verify, now, consumedNonces: new Set() } };
 }
 
@@ -472,27 +473,35 @@ it("proposes one clean stopped-turn sibling amendment with exact original criter
     .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "REVIEW_BINDING_CONTRACT", finding: "CONTRADICTION" });
 });
 
-function reviewedCorrection(openGate = false, repair: unknown = null) {
-  const f = materials(base, head, openGate);
-  const actual = authority();
+function reviewedCorrection(openGate = false, repair: unknown = null, options?: {
+  f: ReturnType<typeof materials>;
+  ciRepair: { ci: unknown; criteria: string[]; additions: string[] };
+  at: number;
+}) {
+  const f = options?.f ?? materials(base, head, openGate);
+  const basePin = f.plan.baseline.commit;
+  const actual = authority(new Set(), basePin);
   const parsedBodies = new Map<string, ReturnType<typeof actual.parseSaved>>();
   const ports = { ...actual, parseSaved(issue: { body: string }) {
     if (!parsedBodies.has(issue.body)) parsedBodies.set(issue.body, actual.parseSaved(issue));
     return structuredClone(parsedBodies.get(issue.body)!);
   } };
   const { checkpoint } = f.correction;
-  expect(planScope(f.plan, ports)).toMatchObject({ status: "REVIEWED_ADVISORY" });
-  expect(routeDecision({ ...f.decision, issue: f.issue, current: f.current }, ports))
-    .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "MISSING_PATH" });
-  const proposal = proposeAmendment(f.correction, ports);
+  if (!options) {
+    expect(planScope(f.plan, ports)).toMatchObject({ status: "REVIEWED_ADVISORY" });
+    expect(routeDecision({ ...f.decision, issue: f.issue, current: f.current }, ports))
+      .toMatchObject({ status: "REVIEWER_RESOLVE", reason: "MISSING_PATH" });
+  }
+  const proposal = proposeAmendment({ ...f.correction, ...(options ? { ciRepair: options.ciRepair } : {}) }, ports);
   const saved = JSON.parse(JSON.stringify({ ...f.issue, body: materializeAmendment(f.issue.body, proposal), evidence: ref("saved-refetch") }));
   const { issueBodyDigest, allowedPaths } = ports.parseSaved(saved);
   expect(issueBodyDigest).toBe(proposal.desired);
   const revision = f.current.revision + 1;
   const identity = { ...f.current, revision, body: issueBodyDigest };
   const savedReview = ref("saved-level-one-review");
-  const subject = { issue: saved, revision, goal: f.current.goal, at: Date.parse(now), routes: [], pr: null as unknown,
-    branchRef: { branch, base, candidate: head, evidence: ref("refs") }, checkpoint,
+  const at = options?.at ?? Date.parse(now);
+  const subject = { issue: saved, revision, goal: f.current.goal, at, routes: [], pr: null as unknown,
+    branchRef: { branch, base: basePin, candidate: f.current.head, evidence: ref("refs") }, checkpoint,
     correction: { originalIssue: f.issue, proposal, savedReview },
     plan: { risk: "cross-cutting", required: true, coherent: true, independent: true, priority: 0, queuedAt: Date.parse(created),
       approved: { goal: f.current.goal.issue, revision: f.current.goal.revision, control: f.current.goal.control,
@@ -504,16 +513,17 @@ function reviewedCorrection(openGate = false, repair: unknown = null) {
   const savedBinding = { identity, savedIssue: saved.evidence, amendment, checkpoint: reference(checkpoint.context.checkpoint),
     lineage: checkpoint.context.checkpoint.lineage_id, workspace: checkpoint.context.checkpoint.workspace_receipt_ref,
     receipt: checkpoint.receipt, published: checkpoint.published, repair, savedReview };
-  const checks = new Map([["closed_turn_level_one_review", digest(binding)], ["snapshot_saved_level_one_correction", digest(savedBinding)]]);
+  const checks = new Map([[options ? "closed_turn_ci_repair_review" : "closed_turn_level_one_review", digest(binding)],
+    ["snapshot_saved_level_one_correction", digest(savedBinding)]]);
   const verified = { ...ports, verify(boundary: string, observed: unknown) {
     return checks.has(boundary) ? checks.get(boundary) === digest(observed) : ports.verify(boundary);
   } };
-  const input = { now: Date.parse(now), main: { sha: base, evidence: ref("main") }, issues: [subject], observations: [] as unknown[],
+  const input = { now: at, main: { sha: basePin, evidence: ref("main") }, issues: [subject], observations: [] as unknown[],
     reviews: [] as unknown[], retained: [], previous: null, usage: null,
-    capacity: { at: Date.parse(now), readers: 0, writers: [], outcomes: [] as unknown[], evidence: ref("independently-released-slot") } };
+    capacity: { at, readers: 0, writers: [], outcomes: [] as unknown[], evidence: ref("independently-released-slot") } };
   const link = { amendment, original: { revision: f.current.revision, body: f.current.body }, workspace: savedBinding.workspace,
     receipt: checkpoint.receipt.evidence, evidence: savedReview };
-  return { input, subject, verified, checkpoint, identity, link };
+  return { input, subject, verified, checkpoint, identity, link, checks };
 }
 
 it("reconciles an exact saved scope correction with the original stopped no-PR WIP", () => {
@@ -576,9 +586,12 @@ it("requires each independent saved no-PR correction authority", () => {
 it("retains the observer failure, closure and independent slot release when a PR has a saved correction", async () => {
   const repo = { id: 1, full_name: repository };
   const pull = { number: 202, state: "open", head: { sha: head, ref: branch, repo }, base: { sha: base, ref: "main", repo } };
+  const association = { number: pull.number, head: { ...pull.head, repo: { id: repo.id } },
+    base: { ...pull.base, repo: { id: repo.id } } };
   const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
   const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
-    repository: repo, head_repository: repo, head_sha: head, head_branch: branch, status: "completed", conclusion: "failure", pull_requests: [pull] };
+    repository: repo, head_repository: repo, head_sha: head, head_branch: branch, status: "completed", conclusion: "failure",
+    pull_requests: [association] };
   const responses: Record<string, unknown> = {
     [`/pulls/${pull.number}`]: pull,
     "/actions/workflows/test.yml": workflow,
@@ -607,6 +620,168 @@ it("retains the observer failure, closure and independent slot release when a PR
   expect(buildSnapshot({ ...input, reviews: [] }, verified)).toMatchObject({ action: "review" });
   expect(buildSnapshot({ ...input, reviews: [{ ...(input.reviews[0] as object), evidence: ref("other-closure") }] }, verified))
     .toMatchObject({ action: "hold", reconciliation: { held: [{ issue: identity.issue, reason: "REPAIR_FAILURE_OR_CLOSURE_MISMATCH" }] } });
+});
+
+async function reviewedCIRestart(additions: string[], pins = { base, head, receiptBytesDigest: digest("actual-closed-bytes") },
+  sourceConclusion: "failure" | "success" = "failure") {
+  const repo = { id: 1, full_name: repository };
+  const pull = { number: 202, state: "open", head: { sha: pins.head, ref: branch, repo }, base: { sha: pins.base, ref: "main", repo } };
+  const association = { number: pull.number, head: { ...pull.head, repo: { id: repo.id } },
+    base: { ...pull.base, repo: { id: repo.id } } };
+  const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
+  const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
+    repository: repo, head_repository: repo, head_sha: pins.head, head_branch: branch, status: "completed", conclusion: sourceConclusion,
+    pull_requests: [association], check_suite_id: 17 };
+  const responses: Record<string, unknown> = {
+    [`/pulls/${pull.number}`]: pull, "/actions/workflows/test.yml": workflow,
+    [`/actions/workflows/${workflow.id}/runs`]: { total_count: 1, workflow_runs: [run] },
+    [`/actions/runs/${run.id}`]: run,
+    [`/actions/runs/${run.id}/attempts/1/jobs`]: { total_count: 2, jobs: [
+      { id: 205, run_id: run.id, run_attempt: 1, name: "test", status: "completed", conclusion: sourceConclusion },
+      { id: 206, run_id: run.id, run_attempt: 1, name: "unit", status: "completed", conclusion: "failure" },
+    ] },
+  };
+  const prepared = await prepareReviewEvidence({ mode: "pr", pr: pull.number }, {
+    token: "fixture", revision: pins.base, clock: () => 0,
+    fetcher: async (address: string) => {
+      const path = new URL(address).pathname.replace(`/repos/${repository}`, "");
+      return Response.json(responses[path] ?? { total_count: 0, workflow_runs: [] });
+    },
+  });
+  expect(prepared.companion).toMatchObject({ status: "PARTIAL", rechecked: true });
+  const at = Date.now();
+  const references = { companion: { id: "retrieved-companion", digest: sha256(prepared.companionBytes) },
+    observation: ref("observer-retrieval"), pull: ref("pr-attempt") };
+  const { observation, companionBytes } = prepared;
+  expect(observation).toMatchObject({ classification: "REVIEW_FAILURE", source: { conclusion: sourceConclusion } });
+  expect(observation.evidence.non_success).toContainEqual(expect.objectContaining({ id: 206, conclusion: "failure" }));
+  const failure = { id: observation.id, digest: validateObservation(observation) };
+  const closure = ref(sourceConclusion === "success" ? "reviewed-sibling-failure-and-reachable-contract" :
+    "reviewed-both-failures-and-reachable-contract");
+  const ci = { pr: pull.number, base: pins.base, run: run.id, attempt: 1, repositoryId: repo.id,
+    workflowId: workflow.id, failure, closure, companion: references.companion };
+  const repair = { root: "c2", sameRootRepairs: 0, failure, closure };
+  const f = materials(pins.base, pins.head, false);
+  if (!additions.length) {
+    const readOnly = [cold, late, reader];
+    f.plan.census.required_write_paths = [writer];
+    f.plan.census.read_only_exclusions = readOnly;
+    for (const row of [...f.plan.locations, ...f.plan.census.rows]) {
+      if (readOnly.includes(row.path)) row.ownership = "read_only";
+    }
+  }
+  const { input, subject, verified, identity, link, checks, checkpoint } = reviewedCorrection(false, repair, {
+    f, ciRepair: { ci, criteria: [sourceConclusion === "success" ? "Cover the failed sibling and replay the correction." :
+      "Cover both failed routes and replay the correction."], additions }, at,
+  });
+  const current = { repository, pr: pull.number, head: pins.head, base: pins.base, branch, run: run.id,
+    attempt: 1, at, preparation: pins.base };
+  const request = { companionBytes, observation, current, references };
+  const projected = projectReviewEvidence(request, verified);
+  checks.set("review_evidence_retrieval", digest({ current, references, observationDigest: failure.digest }));
+  subject.pr = projected.pr;
+  input.observations.push(projected.attachment);
+  input.reviews.push({ issue: identity.issue, pr: pull.number, head: pins.head, base: pins.base, run: run.id,
+    attempt: 1, observation: failure.digest, status: "REPAIR_REVIEWED", evidence: closure, gates: null });
+  const restart = { companionBytes, references, preparation: pins.base, receiptBytesDigest: pins.receiptBytesDigest,
+    hostReview: ref("verified-host-receipt-bytes"), reviewedAt: at };
+  const stopped = reference(checkpoint.context.checkpoint);
+  const context = checkpoint.context;
+  // Bind the exact projected companion and stopped receipt at the independent review seam.
+  checks.set("snapshot_ci_restart_failure_closure", digest({ identity, ci, checkpoint: stopped, amendment: link.amendment,
+    companionStatus: projected.status, companionSummary: projected.summary, reviewedAt: at }));
+  const unrestrictedHost = verified.verify;
+  const capture = buildSnapshot({ ...input, issues: [{ ...subject, restart }] }, { ...verified, verify(name: string, value: unknown) {
+    if (name === "snapshot_ci_restart_host_receipt") {
+      expect(value).toMatchObject({ identity, original: link.original, checkpoint: stopped, lineage: { id: context.checkpoint.lineage_id },
+        receipt: link.receipt, workspace: link.workspace, published: checkpoint.published, ci,
+        receiptBytesDigest: pins.receiptBytesDigest, evidence: restart.hostReview });
+      checks.set(name, digest(value));
+    }
+    return unrestrictedHost(name, value);
+  } });
+  expect(capture).toMatchObject({ action: "repair", restart: { schema: "GF_MANUAL_CI_RESTART_V1", failure, closure, sourceConclusion,
+    checkpoint: stopped, receiptBytesDigest: pins.receiptBytesDigest, saved: { body: identity.body, revision: identity.revision } } });
+  return { input: { ...input, issues: [{ ...subject, restart }] }, subject, restart, verified, correction: subject.correction,
+    original: f.issue.body, approved: capture.restart };
+}
+
+it.each([[], [cold, late]].map((paths) => ({ paths })))("appends reviewed CI criteria with explicit path additions $paths", async ({ paths }) => {
+  const { input, subject, original, approved, verified } = await reviewedCIRestart(paths);
+  expect(subject.issue.body).toContain("Preserve each originally agreed check.\n\n- Reviewed CI repair:");
+  expect(subject.issue.body.slice(subject.issue.body.indexOf("<!--"))).toBe(original.slice(original.indexOf("<!--")));
+  expect(verified.parseSaved(subject.issue).allowedPaths).toEqual([writer, ...paths]);
+  const first = buildSnapshot(input, verified);
+  expect(Buffer.byteLength(canonicalJson(approved))).toBeLessThan(16 * 1024);
+  expect(JSON.stringify(first)).not.toContain(original);
+  const repeated = buildSnapshot({ ...input, now: input.now + 1, previous: first.summary }, verified);
+  expect(repeated.action).toBe("quiet");
+  expect(repeated.restart).toBeUndefined();
+  expect(buildSnapshot({ ...input, restartKeys: [approved.key] }, verified)).toMatchObject({ action: "quiet" });
+});
+
+it("withholds the CI restart when closure, host receipt or live admission evidence is missing or changed", async () => {
+  const { input, restart, verified } = await reviewedCIRestart([]);
+  const [row] = input.issues;
+  if (!row) throw new Error("Expected the reviewed issue and its restart evidence");
+  for (const boundary of ["review_evidence_retrieval", "snapshot_ci_restart_failure_closure", "snapshot_ci_restart_host_receipt",
+    "closed_turn_ci_repair_review", "snapshot_saved_level_one_correction", "snapshot_ci_reviewer_disposition"]) {
+    const result = buildSnapshot(input, { ...verified, verify: (name: string, value: unknown) => name !== boundary && verified.verify(name, value) });
+    expect(result.restart).toBeUndefined();
+  }
+  for (const altered of [
+    { ...row, restart: { ...restart, receiptBytesDigest: digest("different-bytes") } },
+    { ...row, restart: { ...restart, reviewedAt: input.now - 3_600_000 } },
+    { ...row, pr: { ...(row.pr as object), attempt: 2 } },
+    { ...row, issue: { ...row.issue, body: row.issue.body.replace("Preserve each originally agreed check.\n", "") } },
+  ]) expect(buildSnapshot({ ...input, issues: [altered] }, verified).restart).toBeUndefined();
+  const capacity = input.capacity;
+  expect(buildSnapshot({ ...input, capacity: { ...capacity, outcomes: [{ issue: 201, status: "failure", evidence: ref("slot") }] } },
+    verified).restart).toBeUndefined();
+  expect(buildSnapshot({ ...input, capacity: { ...capacity, writers: [{ issue: 201, branch, scope: {
+    paths: [writer], resources: ["source-ledger"], evidence: ref("active-writer"),
+  } }] } }, verified).restart).toBeUndefined();
+});
+
+function restartFixture(mode: string, root: string, value: object) {
+  const file = fileURLToPath(new URL("./fixtures/goalFramework/scheduler/manual-kickoff.py", import.meta.url));
+  return JSON.parse(execFileSync("python3", ["-B", file, mode, root], {
+    input: JSON.stringify(value), encoding: "utf8", maxBuffer: 32 * 1024,
+  }));
+}
+
+it.each([
+  ["launch", 0, 1, "", 4],
+  ["sibling-failure-launch", 0, 1, "", 4],
+  ["sibling-green-at-final", 1, 0, "RESTART_RUN_NOT_FAILED", 3],
+  ["prepare", 0, 0, "", 2],
+  ["no-foreground", 0, 0, "", 2],
+  ["newer-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
+  ["pending-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
+  ["rerun-at-final", 1, 0, "RESTART_RUN_CHANGED", 3],
+  ["tamper", 1, 0, "RESTART_FILE_PIN", 0],
+  ["malformed", 1, 0, "LOCAL_INPUT_OR_PROCESS_UNAVAILABLE", 0],
+  ["oversized", 1, 0, "FILE_BOUND", 0],
+  ["changed-receipt", 1, 0, "RECEIPT_PIN_MISMATCH", 0],
+  ["control", 1, 0, "RESTART_CONTROL_OR_SCOPE_CHANGED", 0],
+  ["original-body", 1, 0, "RESTART_RECEIPT_BODY_CHANGED", 0],
+  ["stale", 1, 0, "RESTART_STALE", 0],
+] as const)("consumes the actual restart descriptor in the disposable kickoff fixture (%s)", async (scenario, code, launches, reason, reads) => {
+  const root = mkdtempSync(join(tmpdir(), "gf07-restart-"));
+  try {
+    // macOS may expose the temporary directory through a symlink.
+    const directory = realpathSync(root);
+    const seed = { branch, issue: 201, original: materials().issue.body, path: writer };
+    const pins = restartFixture("restart-setup", directory, seed);
+    const sourceConclusion = scenario.startsWith("sibling-") ? "success" : "failure";
+    const { subject, approved } = await reviewedCIRestart([], pins, sourceConclusion);
+    const descriptorBytes = canonicalJson(approved);
+    const result = restartFixture("restart-consume", directory, { ...seed, ...pins, saved: subject.issue.body,
+      descriptorBytes, descriptorSha256: sha256(descriptorBytes), scenario });
+    expect(result).toMatchObject({ code, launches, reads });
+    expect(result.error).toContain(reason);
+    if (scenario === "prepare" || scenario === "no-foreground") expect(result.report).toMatchObject({ launch: "PREPARE_ONLY" });
+  } finally { rmSync(root, { force: true, recursive: true }); }
 });
 
 it("runs the reviewer CLI against separately pinned evidence and holds when a worker substitutes owner evidence", async () => {

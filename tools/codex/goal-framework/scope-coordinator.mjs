@@ -3,7 +3,7 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validatePath, validateRecord, validateScopeCensus } from './contracts.mjs';
-import { advisorySubject, checkStoppedCheckpoint, covers, routeDecision, scopeOnlyBody } from './decision-routing.mjs';
+import { advisorySubject, checkStoppedCheckpoint, ciRepairBody, covers, routeDecision, scopeOnlyBody, validCIBinding } from './decision-routing.mjs';
 import { resourceAttest } from './resources.mjs';
 import { fields, hash, inventory, key, ref, requireInput, sha } from './scheduler.mjs';
 import { createScopeDiscovery, queryScope } from './scope-discovery.mjs';
@@ -174,6 +174,7 @@ export function proposeAmendment(input, ports, index = null) {
     const { plan, decision, previous, checkpoint, history, amendmentReview, gateDispositions } = input;
     const { issue, current } = plan;
     const v3 = advisorySubject(issue, current, ports);
+    if (input.ciRepair !== undefined) return proposeCIAmendment(input, ports, index, v3);
     const routed = routeDecision({ ...decision, issue, current }, ports);
     requireInput(routed.status === 'REVIEWER_RESOLVE' && routed.reason !== 'MISSING_EVIDENCE', 'CORRECTION_REVIEW_REQUIRED');
     const stopped = checkStoppedCheckpoint(checkpoint, current, ports);
@@ -220,6 +221,43 @@ export function proposeAmendment(input, ports, index = null) {
   } catch (error) {
     return held(error, 'CORRECTION_AUTHORITY_OR_INPUT_REFUSED');
   }
+}
+
+function proposeCIAmendment(input, ports, index, v3) {
+  const { plan, checkpoint, history, amendmentReview, gateDispositions, ciRepair } = input;
+  const { issue, current } = plan;
+  requireInput(fields(ciRepair, ['ci', 'criteria', 'additions']) && validCIBinding(ciRepair.ci) &&
+    ciRepair.ci.base === plan.baseline?.commit &&
+    inventory(ciRepair.additions, (path) => validPath(path, { pattern: true, taskKind: v3.taskKind }), 128) &&
+    ordered(ciRepair.additions).length === ciRepair.additions.length &&
+    ciRepair.additions.every((path) => !v3.allowedPaths.includes(path)) &&
+    plan.candidate?.commit === current.head && ref(amendmentReview), 'CI_REPAIR_REVIEW_REQUIRED');
+  const stopped = checkStoppedCheckpoint(checkpoint, current, ports);
+  requireInput(checkpoint.receipt.owner === plan.implementer && stopped.open_gates.length === 0 &&
+    Array.isArray(gateDispositions) && gateDispositions.length === 0 && stopped.unresolved_criteria.length > 0 &&
+    stopped.settled_decisions.every((item) => plan.alignment.task.decisions.some((decision) =>
+      canonicalJson(item) === canonicalJson(decision))), 'CI_REPAIR_MANUAL_REVIEW_REQUIRED');
+  requireInput(fields(history, ['root', 'lineage', 'count', 'evidence']) && key(history.root) &&
+    history.lineage === stopped.lineage_id && Number.isSafeInteger(history.count) && history.count >= 0 && ref(history.evidence),
+  'CORRECTION_HISTORY_REQUIRED');
+  resourceAttest(ports.verify, 'advisory_same_root_history', { current, history });
+  if (history.count >= 2) return { status: 'REASSESS_SAME_ROOT', authority: 'NOT_AUTHORIZATION', root: history.root };
+  const paths = [...v3.allowedPaths, ...ciRepair.additions];
+  const scope = planScope(plan, ports, index, { retain: v3.allowedPaths });
+  requireInput(scope.status === 'REVIEWED_ADVISORY' && sameSet(scope.paths, paths), 'CORRECTION_SIBLING_SCOPE_UNRESOLVED');
+  const body = ciRepairBody(issue.body, paths, ciRepair.criteria);
+  const parsed = ports.parseSaved({ ...issue, body });
+  requireInput(parsed.parser_revision === v3.parser_revision && parsed.parser_digest === v3.parser_digest &&
+    parsed.issueBodyDigest === sha256(body) && parsed.branch === v3.branch &&
+    parsed.taskKind === v3.taskKind && parsed.dependencyPolicy === v3.dependencyPolicy &&
+    canonicalJson(parsed.allowedPaths) === canonicalJson(paths), 'CORRECTION_PARSER');
+  const binding = { current, root: history.root, checkpoint: stopped.checkpoint, census: scope.census, paths, expected: current.body,
+    desired: parsed.issueBodyDigest, gateDispositions, history: history.evidence, count: history.count,
+    acceptance: stopped.unresolved_criteria, settled: stopped.settled_decisions, reviewed: amendmentReview,
+    ci: ciRepair.ci, criteria: ciRepair.criteria };
+  resourceAttest(ports.verify, 'closed_turn_ci_repair_review', binding);
+  return { status: 'AMENDMENT_PROPOSED', authority: 'NOT_AUTHORIZATION', id: 'gf07-' + digest(binding), ...binding,
+    next: 'Reviewer saves the amendment on the original issue, re-fetches exact bytes and reruns the pinned parser.' };
 }
 
 async function readInput() {
