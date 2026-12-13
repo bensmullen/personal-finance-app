@@ -2593,8 +2593,12 @@ function snapshotCheckpoint(state: AuthoritativeState, before?: AuthoritativeSta
     if (paymentValue(exact) !== paymentValue(state)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: checkpoint normalization changed history");
     state = forkIndexedExecutionState(exact);
   }
+  // The two private mixed paths seal a freshly validated candidate inside
+  // the same synchronous observation. Rebuilding its structural indexes
+  // would validate the same roots again. Public snapshots and any fallback
+  // materialization still take the full structural validation path.
   if (restored === undefined || !hasHistory) validateAuthoritativeState(state);
-  else validateState(state, undefined, restored.source);
+  else if (state !== original) validateState(state, undefined, restored.source);
   const history = medicareStructures.get(state);
   const admitted = restored ?? exactMedicareAdmission(state);
   const next = forkIndexedExecutionState(state, undefined, true, restored?.source);
@@ -5015,8 +5019,11 @@ const observeD2SettlementReceiptHistory = (state: AuthoritativeState, context: D
     }
     if (proof.registration.kind === "household_domain") {
       const e = proof.registration.evidence;
-      qualifyMedicareBankPosting(proof.transaction, { ...e, context: { ...e.context, asOf: context.asOf, dataCutoff: context.dataCutoff } },
-        state.medicareRouteMonths === undefined ? undefined : medicareObservation);
+      const mixed = state.medicareRouteMonths !== undefined && e.version === "household-domain-posting/v2" &&
+        e.originals[0]?.original.family === "medicare";
+      const observed = mixed && e.context.asOf === context.asOf && e.context.dataCutoff === context.dataCutoff
+        ? e : { ...e, context: { ...e.context, asOf: context.asOf, dataCutoff: context.dataCutoff } };
+      qualifyMedicareBankPosting(proof.transaction, observed, state.medicareRouteMonths === undefined ? undefined : medicareObservation);
     }
     if (proof.registration.kind === "payroll_health_deduction") requalifyPayrollHealthPosting(proof, context);
     if (proof.registration.kind === "heloc_phase_service" && state.d2SettlementReceipts?.[proof.registration.service.id] === undefined) {

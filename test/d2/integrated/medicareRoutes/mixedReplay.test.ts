@@ -294,6 +294,7 @@ describe("portable mixed Medicare replay", () => {
   }
 
   it("preserves actual payroll withholding and independent investment sale receipts in monthly evidence", () => {
+    const started = performance.now();
     const { result, artifact, original, accountId, incomeId } = payrollBasis ??= buildPayrollBasis();
     const { point, message } = mixedEvidenceRequest(result, artifact);
     const detail = monthlyMeasure("payroll and sale cold application reader", () => inspectMonthlyMoney(point, message.source.model));
@@ -306,8 +307,8 @@ describe("portable mixed Medicare replay", () => {
       sourceIds: [`${original.transaction.id}:leg:0`] });
     expect(detail.cashUses).toHaveLength(2);
     const response = monthlyMeasure("payroll and sale warm worker", () => executeForecastWorkerRequest(message, { now: () => performance.now() }));
-    console.info("Mixed Medicare payroll and sale worker phases", response.measurements);
     expect(response).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail });
+    console.info("Mixed Medicare payroll and sale combined workload", { combinedMs: performance.now() - started, worker: response.measurements });
   }, 30_000);
 
   it.each([false, true])("refuses a stale resumed prefix after a preparation publisher callback (performance observer %s)", observed => {
@@ -358,6 +359,7 @@ describe("portable mixed Medicare replay", () => {
   });
 
   it("retains the full scope on an incomplete prefix with terminal-only replay", () => {
+    const started = performance.now();
     const { result, artifact } = incompleteBasis ??= monthlyMeasure("incomplete prefix producer and export", buildIncompleteBasis);
     const samples: ReplayRestoreMeasurement[] = [];
     const restored = monthlyMeasure("incomplete prefix cold restore", () => restorePortableHouseholdReplayArtifact(artifact, {
@@ -366,7 +368,7 @@ describe("portable mixed Medicare replay", () => {
     expect(restored.periods).toHaveLength(1);
     expect(canonicalSerialize(monthlyMeasure("incomplete prefix selected replay", () =>
       replayHouseholdForecastWindow(restored, result.periods[0]!.period)).state)).toBe(canonicalSerialize(result.state));
-    console.info("Mixed Medicare terminal-only cold restore phases", samples[0]);
+    console.info("Mixed Medicare terminal-only restore and replay workload", { combinedMs: performance.now() - started, restore: samples[0] });
   });
 
   it("refuses release if the original one-period prefix loses its configured scope", () => {
