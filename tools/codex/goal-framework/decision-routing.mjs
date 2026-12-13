@@ -50,22 +50,40 @@ export function checkStoppedCheckpoint(checkpoint, current, ports) {
   return context;
 }
 
-export function scopeOnlyBody(body, paths) {
+function reviseAcceptance(body, paths, append) {
   const start = /\r?\nACCEPTANCE:\r?\n/.exec(body);
   requireInput(start, 'CORRECTION_ACCEPTANCE_BOUND');
   const tail = body.slice(start.index + start[0].length);
   const stop = /^(?:[A-Z][A-Z0-9_]*:[ \t]*\r?$|[ \t]*(?:<!--|#{1,6}[ \t]))/m.exec(tail);
   const acceptance = tail.slice(0, stop?.index ?? tail.length).trimEnd().replaceAll('\r\n', '\n');
   requireInput(Buffer.byteLength(acceptance) <= 16 * 1024, 'CORRECTION_ACCEPTANCE_BOUND');
-  const next = levelOneBody(body, { paths, acceptance });
+  return levelOneBody(body, { paths, acceptance: append === undefined ? acceptance : acceptance + '\n\n' + append });
+}
+
+export function scopeOnlyBody(body, paths) {
+  const next = reviseAcceptance(body, paths);
   requireInput(next.slice(next.indexOf('\nOBJECTIVE:')) === body.slice(body.indexOf('\nOBJECTIVE:')),
     'CORRECTION_ORIGINAL_CRITERIA_CHANGED');
   return next;
 }
 
+export function ciRepairBody(body, paths, criteria) {
+  requireInput(inventory(criteria, boundedText, 16) && criteria.length > 0 &&
+    new Set(criteria).size === criteria.length && criteria.every((line) => line === line.trim() && !/[\r\n\0]/.test(line)),
+  'CI_REPAIR_CRITERIA');
+  return reviseAcceptance(body, paths, criteria.map((line) => '- Reviewed CI repair: ' + line).join('\n'));
+}
+
+export function validCIBinding(ci) {
+  return fields(ci, ['pr', 'base', 'run', 'attempt', 'repositoryId', 'workflowId', 'failure', 'closure', 'companion']) &&
+    [ci.pr, ci.run, ci.attempt, ci.repositoryId, ci.workflowId].every(positive) && sha(ci.base) &&
+    ref(ci.failure) && hash(ci.failure.id) && ref(ci.closure) && ref(ci.companion);
+}
+
 export function materializeAmendment(body, proposal) {
   requireInput(proposal?.status === 'AMENDMENT_PROPOSED' && sha256(body) === proposal.expected, 'CORRECTION_STALE_BODY');
-  const next = scopeOnlyBody(body, proposal.paths);
+  const next = proposal.ci === undefined ? scopeOnlyBody(body, proposal.paths) :
+    ciRepairBody(body, proposal.paths, proposal.criteria);
   requireInput(sha256(next) === proposal.desired, 'CORRECTION_PROPOSAL_CHANGED');
   return next;
 }
@@ -76,7 +94,7 @@ export function checkSavedCorrection(correction, checkpoint, entry, ports) {
     'CORRECTION_SAVED_REVIEW_REQUIRED');
   const { originalIssue, proposal, savedReview } = correction;
   const { status, authority, id, next: _next, ...binding } = proposal;
-  const { current: original, expected, desired, paths, reviewed, root, count, history, gateDispositions } = binding;
+  const { current: original, expected, desired, paths, reviewed, root, count, history, gateDispositions, ci } = binding;
   const prior = advisorySubject(originalIssue, original, ports);
   const amendmentDigest = digest(binding);
   requireInput(issue.state === 'open' && status === 'AMENDMENT_PROPOSED' && id === 'gf07-' + amendmentDigest && authority === 'NOT_AUTHORIZATION' &&
@@ -87,7 +105,7 @@ export function checkSavedCorrection(correction, checkpoint, entry, ports) {
     prior.dependencyPolicy === parsed.dependencyPolicy && prior.taskKind === parsed.taskKind &&
     canonicalJson(paths) === canonicalJson(parsed.allowedPaths) &&
     canonicalJson(paths.slice(0, prior.allowedPaths.length)) === canonicalJson(prior.allowedPaths) &&
-    paths.length > prior.allowedPaths.length && materializeAmendment(originalIssue.body, proposal) === issue.body,
+    (ci !== undefined || paths.length > prior.allowedPaths.length) && materializeAmendment(originalIssue.body, proposal) === issue.body,
   'CORRECTION_SAVED_IDENTITY_OR_BODY');
   const context = checkStoppedCheckpoint(checkpoint, original, ports);
   requireInput(sameRef(context.checkpoint, binding.checkpoint) &&
@@ -97,12 +115,17 @@ export function checkSavedCorrection(correction, checkpoint, entry, ports) {
     inventory(gateDispositions, (item) => item.status === 'retain' && ref(item.gate) && ref(item.evidence), 64) &&
     canonicalJson(context.open_gates.map(digest).sort()) === canonicalJson(gateDispositions.map(({ gate }) => digest(gate)).sort()) &&
     (plan.repair === null || plan.repair.root === root), 'CORRECTION_CHECKPOINT_OR_CRITERIA_CHANGED');
-  resourceAttest(ports.verify, 'closed_turn_level_one_review', binding);
+  if (ci !== undefined) {
+    requireInput(validCIBinding(ci) && ci.base === entry.current.base && plan.repair?.root === root &&
+      plan.repair.sameRootRepairs === count && sameRef(ci.failure, plan.repair.failure) && sameRef(ci.closure, plan.repair.closure) &&
+      context.open_gates.length === 0, 'CI_REPAIR_CHECKPOINT_OR_CLOSURE');
+  }
+  resourceAttest(ports.verify, ci === undefined ? 'closed_turn_level_one_review' : 'closed_turn_ci_repair_review', binding);
   const amendment = { id, digest: amendmentDigest };
   resourceAttest(ports.verify, 'snapshot_saved_level_one_correction', { identity, savedIssue: issue.evidence, amendment,
     checkpoint: context.checkpoint, lineage: context.lineage_id, workspace: context.workspace_receipt,
     receipt: checkpoint.receipt, published: checkpoint.published, repair: plan.repair, savedReview });
-  return { context, link: { amendment, original: { revision: original.revision, body: original.body },
+  return { context, ci, link: { amendment, original: { revision: original.revision, body: original.body },
     workspace: context.workspace_receipt, receipt: checkpoint.receipt.evidence, evidence: savedReview } };
 }
 
