@@ -48,6 +48,7 @@ class Host(module.Local):
         self.foreground = False
         self.provider_data = {}
         self.pull_reads = 0
+        self.job_reads = 0
         self.git = str(sandbox / 'git-proxy')
         self.env['GF_FIXTURE_REMOTE'] = str(remote)
         Path(self.git).write_text('''#!/bin/sh
@@ -75,6 +76,8 @@ exec /usr/bin/git "$@"
     def provider(self, request, route):
         if route.startswith('/pulls/'):
             self.pull_reads += 1
+        if '/attempts/' in route and '/jobs?' in route:
+            self.job_reads += 1
         return self.provider_data[route]
 
     def helper(self, request, script, local, receipt, preflight):
@@ -368,30 +371,41 @@ def restart_fixture(mode, root, data):
     source, remote, cli = root / 'source', root / 'remote.git', root / 'codex'
     host = Host(root, remote)
     host.body = data['saved']
-    record = data['descriptor']
     main, head = data['base'], data['head']
     pin = data['receiptBytesDigest']
+    scenario = data['scenario']
+    source_conclusion = 'success' if scenario.startswith('sibling-') else 'failure'
     repo = {'id': 1, 'full_name': module.REPOSITORY}
     pull = {'number': 202, 'state': 'open', 'head': {'ref': BRANCH, 'sha': head, 'repo': repo},
             'base': {'ref': 'main', 'sha': main, 'repo': repo}}
+    association = {'number': 202, 'head': dict(pull['head'], repo={'id': 1}),
+                   'base': dict(pull['base'], repo={'id': 1})}
     workflow = {'id': 203, 'path': module.WORKFLOW, 'name': 'test-and-deploy'}
     run = {'id': 204, 'run_number': 1, 'run_attempt': 1, 'workflow_id': 203, 'path': module.WORKFLOW,
            'event': 'pull_request', 'repository': repo, 'head_repository': repo, 'head_sha': head,
-           'head_branch': BRANCH, 'status': 'completed', 'conclusion': 'failure', 'pull_requests': [pull]}
+           'head_branch': BRANCH, 'status': 'completed', 'conclusion': source_conclusion, 'pull_requests': [association]}
     runs = f'/actions/workflows/203/runs?event=pull_request&head_sha={head}&per_page=100'
     host.provider_data = {'/pulls/202': pull, '/actions/workflows/test.yml': workflow,
                           '/actions/runs/204': run, runs: {'total_count': 1, 'workflow_runs': [run]}}
-    scenario = data['scenario']
+    if source_conclusion == 'success':
+        jobs = [{'id': 205, 'run_id': 204, 'run_attempt': 1, 'name': 'test', 'status': 'completed', 'conclusion': 'success'},
+                {'id': 206, 'run_id': 204, 'run_attempt': 1, 'name': 'unit', 'status': 'completed', 'conclusion': 'failure'}]
+        host.provider_data['/actions/runs/204/attempts/1/jobs?per_page=100'] = {'total_count': len(jobs), 'jobs': jobs}
+        if scenario == 'sibling-green-at-final':
+            def clear_sibling_failure():
+                jobs[1]['conclusion'] = 'success'
+            host.on_final_lookup = clear_sibling_failure
     host.foreground = scenario != 'no-foreground'
     path = root / 'restart.json'
-    raw = module.canonical(record)
-    file_pin = module.sha256(raw)
+    raw = data['descriptorBytes'].encode('utf-8')
+    file_pin = data['descriptorSha256']
     if scenario == 'tamper':
         raw += b'\n'
     elif scenario in ('oversized', 'malformed'):
         raw = b'x' * (17 * 1024 if scenario == 'oversized' else 1)
         file_pin = module.sha256(raw)
     elif scenario in ('control', 'original-body', 'stale'):
+        record = json.loads(raw)
         if scenario == 'control':
             record['parser']['digest'] = 'f' * 64
         elif scenario == 'original-body':
@@ -418,6 +432,8 @@ def restart_fixture(mode, root, data):
     if scenario != 'prepare':
         options.append('--launch')
     code, report, error = call(host, source, main, cli, target, 'resume', head, options, body=host.body)
+    if source_conclusion == 'success':
+        assert host.job_reads == 2, (host.job_reads, error)
     return {'code': code, 'launches': len(host.launches), 'report': report, 'error': error, 'reads': host.pull_reads,
             'helpers': host.helpers}
 

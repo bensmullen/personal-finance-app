@@ -586,9 +586,12 @@ it("requires each independent saved no-PR correction authority", () => {
 it("retains the observer failure, closure and independent slot release when a PR has a saved correction", async () => {
   const repo = { id: 1, full_name: repository };
   const pull = { number: 202, state: "open", head: { sha: head, ref: branch, repo }, base: { sha: base, ref: "main", repo } };
+  const association = { number: pull.number, head: { ...pull.head, repo: { id: repo.id } },
+    base: { ...pull.base, repo: { id: repo.id } } };
   const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
   const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
-    repository: repo, head_repository: repo, head_sha: head, head_branch: branch, status: "completed", conclusion: "failure", pull_requests: [pull] };
+    repository: repo, head_repository: repo, head_sha: head, head_branch: branch, status: "completed", conclusion: "failure",
+    pull_requests: [association] };
   const responses: Record<string, unknown> = {
     [`/pulls/${pull.number}`]: pull,
     "/actions/workflows/test.yml": workflow,
@@ -619,19 +622,22 @@ it("retains the observer failure, closure and independent slot release when a PR
     .toMatchObject({ action: "hold", reconciliation: { held: [{ issue: identity.issue, reason: "REPAIR_FAILURE_OR_CLOSURE_MISMATCH" }] } });
 });
 
-async function reviewedCIRestart(additions: string[], pins = { base, head, receiptBytesDigest: digest("actual-closed-bytes") }) {
+async function reviewedCIRestart(additions: string[], pins = { base, head, receiptBytesDigest: digest("actual-closed-bytes") },
+  sourceConclusion: "failure" | "success" = "failure") {
   const repo = { id: 1, full_name: repository };
   const pull = { number: 202, state: "open", head: { sha: pins.head, ref: branch, repo }, base: { sha: pins.base, ref: "main", repo } };
+  const association = { number: pull.number, head: { ...pull.head, repo: { id: repo.id } },
+    base: { ...pull.base, repo: { id: repo.id } } };
   const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
   const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
-    repository: repo, head_repository: repo, head_sha: pins.head, head_branch: branch, status: "completed", conclusion: "failure",
-    pull_requests: [pull], check_suite_id: 17 };
+    repository: repo, head_repository: repo, head_sha: pins.head, head_branch: branch, status: "completed", conclusion: sourceConclusion,
+    pull_requests: [association], check_suite_id: 17 };
   const responses: Record<string, unknown> = {
     [`/pulls/${pull.number}`]: pull, "/actions/workflows/test.yml": workflow,
     [`/actions/workflows/${workflow.id}/runs`]: { total_count: 1, workflow_runs: [run] },
     [`/actions/runs/${run.id}`]: run,
     [`/actions/runs/${run.id}/attempts/1/jobs`]: { total_count: 2, jobs: [
-      { id: 205, run_id: run.id, run_attempt: 1, name: "test", status: "completed", conclusion: "failure" },
+      { id: 205, run_id: run.id, run_attempt: 1, name: "test", status: "completed", conclusion: sourceConclusion },
       { id: 206, run_id: run.id, run_attempt: 1, name: "unit", status: "completed", conclusion: "failure" },
     ] },
   };
@@ -647,8 +653,11 @@ async function reviewedCIRestart(additions: string[], pins = { base, head, recei
   const references = { companion: { id: "retrieved-companion", digest: sha256(prepared.companionBytes) },
     observation: ref("observer-retrieval"), pull: ref("pr-attempt") };
   const { observation, companionBytes } = prepared;
+  expect(observation).toMatchObject({ classification: "REVIEW_FAILURE", source: { conclusion: sourceConclusion } });
+  expect(observation.evidence.non_success).toContainEqual(expect.objectContaining({ id: 206, conclusion: "failure" }));
   const failure = { id: observation.id, digest: validateObservation(observation) };
-  const closure = ref("reviewed-both-failures-and-reachable-contract");
+  const closure = ref(sourceConclusion === "success" ? "reviewed-sibling-failure-and-reachable-contract" :
+    "reviewed-both-failures-and-reachable-contract");
   const ci = { pr: pull.number, base: pins.base, run: run.id, attempt: 1, repositoryId: repo.id,
     workflowId: workflow.id, failure, closure, companion: references.companion };
   const repair = { root: "c2", sameRootRepairs: 0, failure, closure };
@@ -662,7 +671,8 @@ async function reviewedCIRestart(additions: string[], pins = { base, head, recei
     }
   }
   const { input, subject, verified, identity, link, checks, checkpoint } = reviewedCorrection(false, repair, {
-    f, ciRepair: { ci, criteria: ["Cover both failed routes and replay the correction."], additions }, at,
+    f, ciRepair: { ci, criteria: [sourceConclusion === "success" ? "Cover the failed sibling and replay the correction." :
+      "Cover both failed routes and replay the correction."], additions }, at,
   });
   const current = { repository, pr: pull.number, head: pins.head, base: pins.base, branch, run: run.id,
     attempt: 1, at, preparation: pins.base };
@@ -690,7 +700,7 @@ async function reviewedCIRestart(additions: string[], pins = { base, head, recei
     }
     return unrestrictedHost(name, value);
   } });
-  expect(capture).toMatchObject({ action: "repair", restart: { schema: "GF_MANUAL_CI_RESTART_V1", failure, closure,
+  expect(capture).toMatchObject({ action: "repair", restart: { schema: "GF_MANUAL_CI_RESTART_V1", failure, closure, sourceConclusion,
     checkpoint: stopped, receiptBytesDigest: pins.receiptBytesDigest, saved: { body: identity.body, revision: identity.revision } } });
   return { input: { ...input, issues: [{ ...subject, restart }] }, subject, restart, verified, correction: subject.correction,
     original: f.issue.body, approved: capture.restart };
@@ -713,6 +723,7 @@ it.each([[], [cold, late]].map((paths) => ({ paths })))("appends reviewed CI cri
 it("withholds the CI restart when closure, host receipt or live admission evidence is missing or changed", async () => {
   const { input, restart, verified } = await reviewedCIRestart([]);
   const [row] = input.issues;
+  if (!row) throw new Error("Expected the reviewed issue and its restart evidence");
   for (const boundary of ["review_evidence_retrieval", "snapshot_ci_restart_failure_closure", "snapshot_ci_restart_host_receipt",
     "closed_turn_ci_repair_review", "snapshot_saved_level_one_correction", "snapshot_ci_reviewer_disposition"]) {
     const result = buildSnapshot(input, { ...verified, verify: (name: string, value: unknown) => name !== boundary && verified.verify(name, value) });
@@ -741,6 +752,8 @@ function restartFixture(mode: string, root: string, value: object) {
 
 it.each([
   ["launch", 0, 1, "", 4],
+  ["sibling-failure-launch", 0, 1, "", 4],
+  ["sibling-green-at-final", 1, 0, "RESTART_RUN_NOT_FAILED", 3],
   ["prepare", 0, 0, "", 2],
   ["no-foreground", 0, 0, "", 2],
   ["newer-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
@@ -760,9 +773,11 @@ it.each([
     const directory = realpathSync(root);
     const seed = { branch, issue: 201, original: materials().issue.body, path: writer };
     const pins = restartFixture("restart-setup", directory, seed);
-    const { subject, approved } = await reviewedCIRestart([], pins);
+    const sourceConclusion = scenario.startsWith("sibling-") ? "success" : "failure";
+    const { subject, approved } = await reviewedCIRestart([], pins, sourceConclusion);
+    const descriptorBytes = canonicalJson(approved);
     const result = restartFixture("restart-consume", directory, { ...seed, ...pins, saved: subject.issue.body,
-      descriptor: approved, scenario });
+      descriptorBytes, descriptorSha256: sha256(descriptorBytes), scenario });
     expect(result).toMatchObject({ code, launches, reads });
     expect(result.error).toContain(reason);
     if (scenario === "prepare" || scenario === "no-foreground") expect(result.report).toMatchObject({ launch: "PREPARE_ONLY" });
