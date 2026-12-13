@@ -5,7 +5,7 @@ import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import type { HouseholdBankEventContext, HouseholdEconomicOriginalReference } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { Money } from "../../../../values/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { captureSourceData, immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { evaluateIrmaa, type IrmaaRequest } from "../../health/medicare/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
@@ -156,22 +156,28 @@ export function observeIrmaaLegalOriginal(pin: Pick<MedicareBankIrmaaPin, "query
   const { query } = pin;
   requireIrmaa(provider !== undefined && cutoff >= query.knownAt, "IRMAA legal publisher or historical cutoff unavailable");
   const docs = new Map<string, Original<unknown>>();
-  const checks = new Map<string, { read: () => unknown; digest: string }>();
+  const checks = new Map<string, { read: () => unknown; inventory: OriginalInventory<unknown> }>();
+  const unchanged = (captured: unknown, fresh: unknown) =>
+    matchesCapturedSourceData(captured, fresh) || matchesCapturedSourceData(captured, fresh, true);
   const capture = <T>(kind: string, requested: OriginalQuery,
-    read: (query: OriginalQuery) => OriginalInventory<T> | undefined): OriginalInventory<T> => {
-    const inv = snapshot(read(requested));
-    requireIrmaa(inv !== undefined && inv.complete === true && same(inv.query, requested),
+    read: (query: OriginalQuery) => OriginalInventory<T> | undefined) => {
+    const fresh = read(requested);
+    const key = canonicalSerialize([kind, requested]);
+    const prior = checks.get(key);
+    if (prior !== undefined) {
+      requireIrmaa(unchanged(prior.inventory, fresh), "IRMAA inventory changed during qualification");
+      return { inventory: prior.inventory as OriginalInventory<T>, initial: false };
+    }
+    const inv = captureSourceData(fresh);
+    requireIrmaa(inv !== undefined && inv.complete === true && matchesCapturedSourceData(inv.query, requested),
       "Complete and exact IRMAA original inventory required");
     requireIrmaa(new Set(inv.originals.map(doc => doc.claimId)).size === inv.originals.length &&
       inv.originals.every(doc => [doc.sourceId, doc.version, doc.claimId, doc.publication].every(token) &&
         ["CMS", "SSA", "IRS"].includes(doc.issuer) && doc.supersedes.every(token) &&
         new Set(doc.supersedes).size === doc.supersedes.length && !doc.supersedes.includes(doc.claimId)),
       "IRMAA original inventory has invalid revision or issuer identities");
-    const digest = irmaaOriginalDigest(inv), key = canonicalSerialize([kind, requested]);
-    const prior = checks.get(key);
-    requireIrmaa(prior === undefined || prior.digest === digest, "IRMAA inventory changed during qualification");
-    if (!prior) checks.set(key, { digest, read: () => read(requested) });
-    return inv;
+    checks.set(key, { inventory: inv, read: () => read(requested) });
+    return { inventory: inv, initial: true };
   };
   const known = (inv: OriginalInventory<unknown>, at: Instant) => inv.originals.filter(doc => {
     instant(doc.publishedAt); instant(doc.knownAt);
@@ -180,14 +186,14 @@ export function observeIrmaaLegalOriginal(pin: Pick<MedicareBankIrmaaPin, "query
   });
   const observe = <T>(kind: string, historicalQuery: OriginalQuery,
     read: (requested: OriginalQuery) => OriginalInventory<T> | undefined): OriginalInventory<T> => {
-    const historical = capture(kind, historicalQuery, read);
+    const { inventory: historical, initial } = capture(kind, historicalQuery, read);
     if (cutoff > historicalQuery.knownAt) {
-      const current = capture(kind, Object.freeze({ ...historicalQuery, knownAt: cutoff }), read);
-      requireIrmaa(irmaaOriginalDigest(known(current, cutoff)) ===
-        irmaaOriginalDigest(known(historical, historicalQuery.knownAt)),
-      "Known IRMAA original inventory amended or withdrawn at current cutoff");
+      const { inventory: current } = capture(kind, Object.freeze({ ...historicalQuery, knownAt: cutoff }), read);
+      // Repeat reads have already matched their exact per-query captures.
+      if (initial) requireIrmaa(unchanged(known(historical, historicalQuery.knownAt), known(current, cutoff)),
+        "Known IRMAA original inventory amended or withdrawn at current cutoff");
     }
-    for (const doc of historical.originals) docs.set(irmaaOriginalDigest(doc), doc);
+    if (initial) for (const doc of historical.originals) docs.set(irmaaOriginalDigest(doc), doc);
     return historical;
   };
   const originals: IrmaaOriginals = {
@@ -214,8 +220,8 @@ export function observeIrmaaLegalOriginal(pin: Pick<MedicareBankIrmaaPin, "query
       ({ ...override, qualification: "verified_legal_determination" as const })),
   };
   return { facts, sources: candidate.sources, verify: () => {
-    for (const { read, digest } of checks.values())
-      requireIrmaa(irmaaOriginalDigest(read()) === digest, "IRMAA original inventory changed after reconciliation");
+    for (const { read, inventory } of checks.values())
+      requireIrmaa(unchanged(inventory, read()), "IRMAA original inventory changed after reconciliation");
   } };
 }
 

@@ -302,17 +302,18 @@ function observeRoute(provider: MedicareRouteOriginalProvider, query: MedicareRo
     return { selected, revisions };
   };
   const snapshot = (inventory: MedicareRouteOriginalInventory | undefined) => {
+    if (inventory === undefined) return undefined;
+    // The owning validators classify raw record errors using descriptors.
+    // Only the recursively immutable captures can reuse those checks.
+    fields(inventory, "version publisherId query completeness checkedAt completeThrough activeRevisionId originals");
+    validateQuery(inventory.query);
+    for (const publication of items(inventory.originals)) {
+      fields(publication, "version sourceId revisionId issuer publishedAt knownAt status document");
+      if (!checkedRouteDocuments.has(publication.document)) validateDocumentRecords(publication.document);
+    }
     const captured = captureSourceData(inventory);
-    if (captured !== undefined) {
-      fields(captured, "version publisherId query completeness checkedAt completeThrough activeRevisionId originals");
-      validateQuery(captured.query);
-      for (const publication of items(captured.originals)) {
-        fields(publication, "version sourceId revisionId issuer publishedAt knownAt status document");
-        if (!checkedRouteDocuments.has(publication.document)) {
-          validateDocumentRecords(publication.document);
-          if (isImmutableSourceCapture(publication.document)) checkedRouteDocuments.add(publication.document);
-        }
-      }
+    for (const { document } of captured.originals) {
+      if (isImmutableSourceCapture(document)) checkedRouteDocuments.add(document);
     }
     return captured;
   };

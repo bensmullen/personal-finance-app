@@ -43,6 +43,7 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
       (captured as DecimalAmount).equals(fresh as DecimalAmount);
   }
   const array = prototype === Array.prototype;
+  if (array && (!Array.isArray(captured) || !Array.isArray(fresh))) return false;
   const record = plain(prototype) || array;
   if (!record && (!sourceScalarPrototypes.has(prototype) ||
       !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;

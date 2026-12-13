@@ -11,7 +11,7 @@ import {
   prepareMedicareRouteMonthDescriptor as prepare, qualifyMedicareRouteMonthDescriptor as qualify,
   qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor, type MedicareRouteOriginalInventory,
 } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
-import { irmaaOriginalDigest, proposeOriginalIrmaa } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
+import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
 import type { MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { decimal, money, Ratio } from "../../../../src/values/index.js";
@@ -59,6 +59,8 @@ book.install();
 const reject = (read: () => unknown) => expect(read).toThrow(ValidationError);
 const cold = (d: MedicareRouteMonthDescriptor) => JSON.parse(JSON.stringify(d)) as MedicareRouteMonthDescriptor;
 const shaZero = `sha256:${"0".repeat(64)}`;
+const counterfeitArray = <T>(items: readonly T[]): readonly T[] =>
+  Object.create(Array.prototype, Object.getOwnPropertyDescriptors(items)) as readonly T[];
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
@@ -164,6 +166,32 @@ describe("native Medicare month observation", () => {
     }
   });
 
+  it("requires genuine nested route arrays at initial, current and release observations", () => {
+    const { publishers, input } = first;
+    const { descriptor, verify } = prepare(input, observation);
+    const edit = (asOf: typeof observation.asOf, reorder: boolean, counterfeit: boolean) =>
+      (inventory: MedicareRouteOriginalInventory): MedicareRouteOriginalInventory => {
+        if (inventory.query.asOf !== asOf) return inventory;
+        return { ...inventory, originals: inventory.originals.map(original => {
+          const { document } = original;
+          const irmaaPins = reorder ? [...document.irmaaPins].reverse() : document.irmaaPins;
+          return { ...original, document: { ...document, irmaaPins: counterfeit ? counterfeitArray(irmaaPins) : irmaaPins } };
+        }) };
+      };
+    try {
+      for (const at of [input.reference.query.asOf, observation.asOf]) {
+        publishers.controls.route = edit(at, true, false);
+        expect(qualify(descriptor, observation).descriptor).toEqual(descriptor);
+        expect(verify).not.toThrow();
+        for (const reorder of [false, true]) {
+          publishers.controls.route = edit(at, reorder, true);
+          expect(() => qualify(descriptor, observation)).toThrow("Expected a route original array");
+          expect(verify).toThrow("Expected a route original array");
+        }
+      }
+    } finally { delete publishers.controls.route; }
+  });
+
   it("rejects a same-revision edit inside a reused shallow-frozen publisher reply", () => {
     const { publishers, input } = first;
     let reply: MedicareRouteOriginalInventory | undefined;
@@ -229,6 +257,47 @@ describe("native Medicare month observation", () => {
     expect(dates).toEqual(new Set([collection.eventAt]));
     book.controls.nativeLegal = () => undefined;
     reject(() => prepare(first.input));
+  });
+
+  it("rechecks the current SSA legal inventory through qualification and final release", () => {
+    type ReturnInventory = NonNullable<ReturnType<IrmaaOriginals["returns"]>>;
+    const { input } = first;
+    const pin = first.document.irmaaPins.find(p => p.query.part === "part_d")!;
+    let edit: (inventory: ReturnInventory) => ReturnInventory | undefined = inv => inv;
+    let reads = 0;
+    book.controls.nativeLegal = (q, registered) => q.coverageId === pin.query.coverageId &&
+      q.knownAt === observation.dataCutoff ? { ...registered, returns: (...args) => {
+        reads++;
+        const inv = registered.returns(...args);
+        return inv && edit(inv);
+      } } : registered;
+    const { descriptor, verify } = prepare(input, observation);
+    const forged = (inv: ReturnInventory) => ({ ...inv, originals: counterfeitArray(inv.originals) });
+    for (const at of [1, 2]) {
+      reads = 0;
+      edit = inv => reads === at ? forged(inv) : inv;
+      reject(() => qualify(descriptor, observation));
+      expect(reads).toBe(at);
+    }
+    let accesses = 0;
+    for (const replace of [
+      forged,
+      (inv: ReturnInventory) => ({ ...inv, originals: inv.originals.map(doc => ({ ...doc, value: {
+        ...doc.value, income: { ...doc.value.income, magi: doc.value.income.magi.plus(money("0.01")) },
+      } })) }),
+      (inv: ReturnInventory) => Object.defineProperty({ ...inv }, "originals", {
+        get: () => { accesses++; return inv.originals; },
+      }),
+      () => undefined,
+    ]) {
+      const before = reads;
+      edit = replace;
+      expect(verify).toThrow("IRMAA original inventory changed after reconciliation");
+      expect(reads).toBe(before + 1);
+    }
+    expect(accesses).toBe(0);
+    edit = inv => inv;
+    expect(verify).not.toThrow();
   });
 
   it("supports inverse routes and another named payer, with deterministic native event order", () => {
