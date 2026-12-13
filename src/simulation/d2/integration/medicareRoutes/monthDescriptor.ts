@@ -5,7 +5,7 @@ import { medicareRouteInventoryKey, type HouseholdBankEventContext, type Househo
   type MedicareRouteDueExpectation } from "../../../../state/index.js";
 import { claimId } from "../../../../semantics/identity.js";
 import { instant } from "../../../../time/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { MedicareObligation } from "../../health/medicare/coordination/index.js";
 import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index.js";
@@ -266,7 +266,7 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     reference, runId, scenarioId, eventPlanDigest: plan.digest, ssa: ordered(ssa), bank: ordered(bank) };
   const descriptor = immutableConfiguration({ ...facts,
     digest: irmaaOriginalDigest({ domain: facts.version, orderedDescriptor: canonicalSerialize(facts) }) });
-  need(claimed === undefined || canonicalSerialize(claimed) === canonicalSerialize(descriptor),
+  need(claimed === undefined || matchesCapturedSourceData(descriptor, claimed),
     "Historical native Medicare month descriptor differs from independent reconstruction");
   const monthKey = descriptor.monthKey;
   const due = { version: "medicare-route-due/v1", monthKey } as const;

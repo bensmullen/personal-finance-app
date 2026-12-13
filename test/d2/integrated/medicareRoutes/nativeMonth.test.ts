@@ -135,6 +135,35 @@ describe("native Medicare month observation", () => {
     } finally { delete publishers.controls.route; }
   });
 
+  it("classifies missing and invalid route inventories on independent historical and current rereads", () => {
+    const { publishers, input } = first;
+    const { descriptor } = prepare(input);
+    const check = (read: () => void, message: string, reads: number) => {
+      const before = publishers.meter.route.reads;
+      let failure: unknown;
+      try { read(); } catch (error) { failure = error; }
+      expect(failure).toBeInstanceOf(ValidationError);
+      expect((failure as ValidationError).issues).toEqual([expect.objectContaining({
+        code: "MEDICARE_ROUTE_ORIGINAL_NOT_ADMITTED", entityType: "medicare_route", severity: "error", message,
+      })]);
+      expect(publishers.meter.route.reads).toBe(before + reads);
+    };
+    for (const [at, reads] of [[input.reference.query.asOf, 1], [observation.asOf, 2]] as const) {
+      try {
+        const { verify } = qualify(descriptor, observation);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? undefined : inventory;
+        check(verify, "Complete route publisher inventory required", reads);
+        check(() => qualify(descriptor, observation), "Complete route publisher inventory required", reads);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? { ...inventory, originals: [] } : inventory;
+        check(verify, "Incomplete, foreign or stale original route inventory", reads);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? { ...inventory,
+          originals: inventory.originals.map(original => ({ ...original, status: "withdrawn" })),
+        } : inventory;
+        check(verify, "Competing, ambiguous or withdrawn Medicare route original", reads);
+      } finally { delete publishers.controls.route; }
+    }
+  });
+
   it("refuses a same-revision A1 decimal change on its fresh publisher read", () => {
     const { publishers, input } = exactCola;
     const { verify } = prepare(input);

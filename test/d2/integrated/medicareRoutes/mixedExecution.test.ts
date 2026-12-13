@@ -1,4 +1,5 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest";
+import type { PerformanceObserver, PerformanceRecord } from "../../../../src/diagnostics/index.js";
 import { domainId } from "../../../../src/identity/index.js";
 import { claimId } from "../../../../src/semantics/identity.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
@@ -186,15 +187,33 @@ describe("scheduled mixed Medicare execution", () => {
   }, 30_000);
 
   it("runs actual disjoint ordinary VS2 writers on archive-bearing candidates in both evaluators", () => {
+    const started = performance.now();
     const mixedDate = f.qualified[0]!.descriptor.ssa[0]!.eventAt.slice(0, 10);
     const compiled = { ...request.compiled, cashFlowInput: unrelatedCash(mixedDate) };
-    const actual = runCompiledHouseholdProjection({ ...request, compiled });
-    const independent = reference({ ...request, compiled });
+    const run = (evaluate: (input: typeof request, observer: PerformanceObserver) => ReturnType<typeof runCompiledHouseholdProjection>) => {
+      const phases: { phase: PerformanceRecord["phase"]; ms: number | undefined }[] = [];
+      const scope = fixture.book.scopeMeter;
+      const fullBefore = scope.reads, compactBefore = scope.compactReads;
+      const observer: PerformanceObserver = {
+        context: { runId: f.context.runId, dataClassification: "synthetic", executionLocation: "local_node",
+          modelCounts: {}, cacheState: "not_applicable" },
+        clock: { now: () => performance.now() },
+        sink: { record: ({ phase, durationMs }) => { phases.push({ phase, ms: durationMs }); } },
+      };
+      const started = performance.now();
+      const result = evaluate({ ...request, compiled }, observer);
+      return { result, ms: performance.now() - started, phases,
+        fullReads: scope.reads - fullBefore, compactReads: scope.compactReads - compactBefore };
+    };
+    const { result: actual, ...optimized } = run(runCompiledHouseholdProjection);
+    const { result: independent, ...comparison } = run(reference);
     expect(actual.stoppedAt).toBeUndefined();
     expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(independent.state));
     amount(actual.periods[0]!.cashFlow!.recurringIncomeRecognized, "1530");
     amount(actual.periods[0]!.cashFlow!.recurringExpenseRecognized, "220.17");
     amount(actual.periods[0]!.cashFlow!.expenseCashSettlement, "140.17");
+    console.info("Mixed Medicare disjoint VS2 phases", JSON.stringify({ optimized, reference: comparison,
+      combinedMs: performance.now() - started }));
   });
 
   function canonicalLoanAndValuation() {

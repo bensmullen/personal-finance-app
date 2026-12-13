@@ -25,7 +25,7 @@ import { civilDate, instant } from "../../../../src/time/index.js";
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
 import { money } from "../../../../src/values/index.js";
 import { bank, household, payable, person, source, uuid } from "../medicareBank/scenario.js";
-import { cutoff, published, publishers } from "./scenario.js";
+import { cutoff, publicationByteMeter, published, publishers } from "./scenario.js";
 
 // The isolated portable-evidence process uses the same original inventory,
 // without loading a test runner or wrapping production source registration.
@@ -159,7 +159,8 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     return result;
   };
   const legalBook = new Map<string, IrmaaOriginals>();
-  const monthForEvent = new Map<string, { count: (key: MeterKey, response: unknown) => number }>();
+  const wire = publicationByteMeter();
+  const monthForEvent = new Map<string, { count: (key: MeterKey, byteLength: number) => number }>();
   const paidExpenseForEvent = new Map<string, { reads: number; bytes: number }>();
   const nativeSsa = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"ssa">["originals"] }>();
   const nativeMedicare = new Map<string, { context: HouseholdBankEventContext; originals: Inventory<"medicare">["originals"] }>();
@@ -199,8 +200,8 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     return { event: { householdId, personId, eventId, eventAt }, checkedAt: asOf, completeThrough: dataCutoff,
       completeness: "complete" as const, originals };
   }
-  const counted = (c: HouseholdBankEventContext, kind: MeterKey, response: unknown) =>
-    monthForEvent.get(key(c))!.count(kind, response);
+  const counted = (c: HouseholdBankEventContext, kind: MeterKey, byteLength: number) =>
+    monthForEvent.get(key(c))!.count(kind, byteLength);
 
   function install({ controlPaidExpense = false } = {}) {
     registerSsaMedicareOriginalSources({ ssa: routePublishers.map(p => p.a1), irmaa: legal });
@@ -210,7 +211,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
         const record = nativeSsa.get(key(c));
         if (!record || !before(record, c)) return undefined;
         const inv = envelope(c, record.originals);
-        const count = counted(c, "ssa", inv);
+        const count = counted(c, "ssa", wire.inventory(inv));
         return controls.ssa ? controls.ssa(inv, count) : inv;
       } },
       medicare: { publisherId: medicarePublisherId, readOriginals: c => {
@@ -218,7 +219,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
         const record = nativeMedicare.get(key(c));
         if (!record || !before(record, c)) return undefined;
         const inv = envelope(c, record.originals);
-        const count = counted(c, "medicare", inv);
+        const count = counted(c, "medicare", wire.inventory(inv));
         return controls.medicare ? controls.medicare(inv, count) : inv;
       } },
     });
@@ -228,7 +229,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       if (!entry || !before(entry, c) || query.sourceId !== `permission:${key(c)}`) return undefined;
       const inv: BankInventory = { version: "household-bank-original-inventory/v1", query, publisherId: bankPublisherId,
         checkedAt: c.asOf, completeThrough: c.dataCutoff, completeness: "complete", originals: entry.originals };
-      const count = counted(c, "bank", inv);
+      const count = counted(c, "bank", wire.inventory(inv));
       return controls.bank ? controls.bank(inv, count) : inv;
     } });
     const readExpense = (ref: HouseholdExpenseSourceRef["original"], c: HouseholdBankEventContext) => {
@@ -237,7 +238,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       if (!doc || !before(doc.original, c) || canonicalSerialize(ref) !== canonicalSerialize(doc.original.witness.original)) return undefined;
       const observed = { ...doc, original: { ...doc.original, checkedAt: c.asOf, completeThrough: c.dataCutoff,
         context: { ...doc.original.context, asOf: c.asOf, dataCutoff: c.dataCutoff } } };
-      const count = counted(c, "expense", observed);
+      const count = counted(c, "expense", bytes(observed));
       return controls.expense ? controls.expense(observed, count) : observed;
     };
     // Intercept registration only. The dedicated readers keep their original
@@ -295,17 +296,18 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
         ? { kind: "person" as const, id: c.personId } : { kind: "household" as const, id: household };
       const common = { revisionId: "v1", knownAt: published, publishedAt: published, status: "active" as const,
         effectiveFrom: at("2026-01-01"), effectiveUntil: at("2030-01-01") };
-      bankEvents.set(id, { context: c, originals: [
+      const originals: BankInventory["originals"] = [
         { ...common, kind: "account", sourceId: `account:${c.bankAccountId}`, bankAccountId: c.bankAccountId,
           owner, accountKind: "checking" },
         { ...common, kind: "household", sourceId: "household", householdId: household },
         { ...common, kind: "membership", sourceId: `member:${c.personId}`, personId: c.personId, householdId: household },
         { ...common, kind: "permission", sourceId, personId: c.personId, bankAccountId: c.bankAccountId,
           direction: c.direction, householdId: household },
-      ] });
-      monthForEvent.set(id, { count: (kind, response) => {
+      ];
+      bankEvents.set(id, { context: c, originals: originals.map(original => wire.publish(original)) });
+      monthForEvent.set(id, { count: (kind, byteLength) => {
         reads[kind]++;
-        meter[kind].bytes += bytes(response);
+        meter[kind].bytes += byteLength;
         return ++meter[kind].reads;
       } });
       return { publisherId: bankPublisherId, sourceId };
@@ -348,7 +350,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       const revisions = <T>(family: string, issuer: string, document: T) => {
         const active = { id: `${family}:${c.eventId}`, revision: "v2", issuer, knownAt: published,
           publishedAt: published, status: "active" as const, document };
-        return [{ ...active, revision: "v1", knownAt: earlier, publishedAt: earlier }, active];
+        return [wire.publish({ ...active, revision: "v1", knownAt: earlier, publishedAt: earlier }), wire.publish(active)];
       };
       nativeSsa.set(key(c), { context: c, originals: revisions("ssa", "SSA", ssaOriginal) });
       nativeMedicare.set(key(c), { context: c, originals: revisions("medicare", "CMS", medicare) });

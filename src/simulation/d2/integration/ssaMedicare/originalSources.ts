@@ -1,6 +1,6 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
-import { immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
+import { captureSourceData, immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { bindSsaOriginals, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
@@ -71,8 +71,8 @@ function trackMixedAwardReads(sources: SsaMedicareOriginalAdapter) {
   const capture = <T>(key: string, read: () => T): T => {
     const fresh = read(), prior = reads.get(key);
     if (prior !== undefined && matchesCapturedSourceData(prior.snapshot, fresh)) return prior.snapshot as T;
-    need(prior === undefined ? matchesCapturedSourceData(fresh, fresh) : matchesCapturedSourceData(prior.snapshot, fresh, true));
-    const snapshot = immutableConfiguration(fresh);
+    need(prior === undefined || matchesCapturedSourceData(prior.snapshot, fresh, true));
+    const snapshot = captureSourceData(fresh);
     if (prior === undefined) reads.set(key, { read, snapshot });
     return snapshot;
   };

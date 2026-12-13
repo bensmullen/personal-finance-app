@@ -396,6 +396,7 @@ const runCompiledHouseholdProjectionInternal = (
   request: CompiledHouseholdProjectionRunInput,
   performance: PerformanceSession,
   retainMedicareRelease: (verify: () => void) => void,
+  retainClosingState: (state: AuthoritativeState) => void,
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext, compiled } = request;
   assertRunContext(runContext);
@@ -437,6 +438,11 @@ const runCompiledHouseholdProjectionInternal = (
       : cloneAuthoritativeState(compiled.reconciledOpeningState);
   });
   const medicare = indexHouseholdMedicareFrontier(runContext, state, participants, compiled.cashFlowInput?.householdId);
+  const materializeClosingState = () => {
+    if (medicare === undefined) return createAuthoritativeState(state);
+    retainClosingState(state);
+    return materializeExecutionState(state);
+  };
   const overlap = medicare && mixedMedicareOverlapGuard(medicare, runContext, compiled, participants, state);
   medicare?.observeOpening();
   const additional = medicare === undefined ? [] : participants.filter(participant => !isMixedMedicareAuthorityParticipant(participant));
@@ -1359,7 +1365,7 @@ const runCompiledHouseholdProjectionInternal = (
           : { reachedThrough: committed[committed.length - 1]!.period.end }),
         // Execution ancestry is run-local. A public result must cross cold
         // opening validation when it is resubmitted to another run.
-        state: medicare ? materializeExecutionState(state) : createAuthoritativeState(state),
+        state: materializeClosingState(),
         primitiveState,
         periods: Object.freeze(committed),
         diagnostics: Object.freeze(diagnostics),
@@ -1372,7 +1378,7 @@ const runCompiledHouseholdProjectionInternal = (
     runMetadata,
     requestedHorizon,
     reachedThrough: requestedHorizon.end,
-    state: medicare ? materializeExecutionState(state) : createAuthoritativeState(state),
+    state: materializeClosingState(),
     primitiveState,
     periods: Object.freeze(committed),
     diagnostics: Object.freeze(diagnostics),
@@ -1387,13 +1393,18 @@ export const runCompiledHouseholdProjection = (
   const performance = createPerformanceSession(observer);
   let result: CompiledHouseholdProjectionRunResult;
   let verifyMedicareRelease: (() => void) | undefined;
+  let closingState: AuthoritativeState | undefined;
   try {
-    result = runCompiledHouseholdProjectionInternal(request, performance, verify => { verifyMedicareRelease = verify; });
+    result = runCompiledHouseholdProjectionInternal(request, performance, verify => { verifyMedicareRelease = verify; },
+      state => { closingState = state; });
   } finally {
     performance.finish();
   }
   verifyMedicareRelease?.();
-  observeAuthoritativeSourceHistory(result.state, request.runContext);
+  // After telemetry, release the actual indexed journal that produced the
+  // public copy. Rebuilding its structural proof indexes would cold-import
+  // the same transactions before making the independent outward reads.
+  observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [], request.compiled.cashFlowInput?.householdId).verify();
   return result;
 };

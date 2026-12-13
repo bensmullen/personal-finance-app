@@ -35,7 +35,7 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
   const plain = (p: unknown) => p === Object.prototype || p === null;
   if (observedPrototype !== prototype && !(plain(prototype) && plain(observedPrototype))) return false;
   if (prototype === DecimalAmount.prototype) {
-    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && !Reflect.ownKeys(captured).length &&
+    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && (captured === fresh || !Reflect.ownKeys(captured).length) &&
       (captured as DecimalAmount).equals(fresh as DecimalAmount);
   }
   const array = prototype === Array.prototype;
@@ -43,10 +43,11 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
   if (!record && (![Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype].includes(prototype) ||
       !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
   const keys = Reflect.ownKeys(captured);
-  if (keys.length !== Reflect.ownKeys(fresh).length || array && keys.length !== (captured as readonly unknown[]).length + 1) return false;
+  if (captured !== fresh && keys.length !== Reflect.ownKeys(fresh).length || array && keys.length !== (captured as readonly unknown[]).length + 1) return false;
   const remaining: unknown[] | undefined = unordered && array ? [] : undefined;
   for (const key of keys) {
-    const prior = Object.getOwnPropertyDescriptor(captured, key), next = Object.getOwnPropertyDescriptor(fresh, key);
+    const prior = Object.getOwnPropertyDescriptor(captured, key);
+    const next = captured === fresh ? prior : Object.getOwnPropertyDescriptor(fresh, key);
     if (typeof key !== "string" || !prior || !next || !("value" in prior) || !("value" in next) ||
         prior.enumerable !== !(array && key === "length") || prior.enumerable !== next.enumerable) return false;
     if (array && key !== "length") {
@@ -63,11 +64,50 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
       remaining.splice(match, 1);
     }
   }
-  // A forged frozen object with Money.prototype can have the right public
-  // fields without the class's private brand. Arithmetic checks that brand.
-  if (prototype === Money.prototype && captured !== fresh)
-    Money.prototype.minus.call(fresh as Money, fresh as Money);
+  // An object can imitate Money's public fields without its private brand.
+  // Compare after checking the descriptors without constructing another value.
+  if (prototype === Money.prototype) Money.prototype.compare.call(fresh as Money, fresh as Money);
   return true;
+}
+
+/** Capture only dense own-data records. A repeated field in one reply shares
+ * its checked snapshot. Later publisher reads must still compare actual data. */
+export function captureSourceData<T>(input: T): T {
+  const snapshots = new WeakMap<object, object>();
+  const active = new Set<object>();
+  const invalid = (): never => { throw new Error("Invalid original publisher data"); };
+  const capture = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object")
+      return matchesCapturedSourceData(value, value) ? value : invalid();
+    const prior = snapshots.get(value);
+    if (prior !== undefined) return prior;
+    const prototype = Object.getPrototypeOf(value);
+    const array = prototype === Array.prototype;
+    if (!array && prototype !== Object.prototype && prototype !== null)
+      return matchesCapturedSourceData(value, value) ? value : invalid();
+    if (active.has(value)) return invalid();
+    active.add(value);
+    const keys = Reflect.ownKeys(value);
+    const field = (key: PropertyKey) => {
+      const entry = Object.getOwnPropertyDescriptor(value, key);
+      if (typeof key !== "string" || !entry?.enumerable || !("value" in entry)) return invalid();
+      return capture(entry.value);
+    };
+    let result: object;
+    if (array) {
+      const length = Object.getOwnPropertyDescriptor(value, "length")?.value as number;
+      if (!Array.isArray(value) || length !== keys.length - 1) return invalid();
+      const items = [];
+      for (let index = 0; index < length; index++) items.push(field(String(index)));
+      result = items;
+    } else result = Object.fromEntries(keys.map(key => [key, field(key)]));
+    active.delete(value);
+    Object.freeze(result);
+    snapshots.set(value, result);
+    configurationSnapshots.add(result);
+    return result;
+  };
+  return capture(input) as T;
 }
 
 interface CashSchedule {

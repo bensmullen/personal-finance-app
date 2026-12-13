@@ -1233,6 +1233,17 @@ export function assertOrdinaryWorkPreservesMedicareArchive(before: Authoritative
   const next = medicareIdentityIndex(after, "externalIdempotencyKeys");
   requireMedicareHistory(!next.changesSince(prior).changes.some(change => isMedicareHistoryIdentity(change.key)),
     "Ordinary household work changed a Medicare archive commitment");
+
+  // A scheduler-owned fork can keep the prior structural admission when its
+  // actual changes leave every source-bound dependency intact. The period
+  // frontier and outward release still observe their independent publishers.
+  const root = medicareCandidateRoots.get(before);
+  if (root === undefined || medicareCandidateRoots.get(after) !== root) return;
+  const admission = exactMedicareAdmission(before);
+  if (admission === undefined) return;
+  const structure = medicareHistoryStructure(after);
+  if (structure && medicareAffectedMonths(admission.structure, structure, admission.dependencies).size === 0)
+    medicareAdmissions.set(after, { structure, dependencies: admission.dependencies });
 }
 
 const medicareParts: readonly MedicareRoutePart[] = ["advantage", "medigap", "part_a", "part_b", "part_d", "supplement"];
@@ -1746,6 +1757,8 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
   const bank = { expected: new Map<string, BankObservation>(), posted: new Map<string, BankObservation>() };
   const bankEvidence = new WeakMap<ExpectedMedicareBank, HouseholdDomainPostingEvidence>();
   const ssaEvidence = new WeakMap<ExpectedMedicareSsa, WeakMap<Money, ReturnType<typeof expectedMixedSsaReceipt>>>();
+  const matchedReceipts = new WeakMap<SsaMedicarePaymentRecord, ReturnType<typeof expectedMixedSsaReceipt>>();
+  const dueDependencies = new WeakMap<MedicareRouteDueExpectation, readonly MedicareDependency[]>();
   return {
     observation,
     qualify(descriptor: MedicareRouteMonthDescriptor) {
@@ -1778,6 +1791,19 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
       byOpening.set(bankCashBefore, evidence);
       return evidence;
     },
+    matchesSsaReceipt(receipt: SsaMedicarePaymentRecord, original: ReturnType<typeof expectedMixedSsaReceipt>) {
+      if (matchedReceipts.get(receipt) === original) return true;
+      if (!samePaymentValue(receipt, original.receipt)) return false;
+      if (frozenPaymentValues.has(receipt)) matchedReceipts.set(receipt, original);
+      return true;
+    },
+    dependencies(month: MedicareRouteMonthDescriptor, due: MedicareRouteDueExpectation) {
+      const prior = dueDependencies.get(due);
+      if (prior !== undefined) return prior;
+      const keys = medicareSourceActualKeys(month, due);
+      dueDependencies.set(due, keys);
+      return keys;
+    },
     qualifyBank(purpose: "expected" | "posted", transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence) {
       const { runId, asOf, dataCutoff } = evidence.context;
       const key = JSON.stringify([runId, transaction.id, asOf, dataCutoff]);
@@ -1788,7 +1814,7 @@ function medicareMonthObservation(context?: D2SettlementSourceContext) {
           "Conflicting mixed Medicare BANK evidence in one observation");
       } else {
         const journal = freezePayment(transaction), binding = freezePayment(evidence);
-        const requalify = householdPostingObservation(journal, binding);
+        const requalify = householdPostingObservation(journal, binding, false, true);
         requalify();
         entries.set(key, { transaction: journal, evidence: binding, requalify });
       }
@@ -1845,11 +1871,16 @@ function checkMixedSsaReceipt(state: AuthoritativeState, month: MedicareRouteMon
   const row = state.medicareRouteDueCoverage?.[expected.key];
   const event = month.ssa.find(item => item.paymentClaimId === expected.key);
   const original = source.ssaEvidence(month, expected, receipt.bankCashBefore);
+  const structure = medicareStructures.get(state);
+  // These exact immutable rows have already proved their commitments against
+  // this identity root. Rehash only when there is no such structural proof.
+  const boundCommitments = structure !== undefined && structure.months.get(month.monthKey) === month && structure.rows.get(expected.key) === row &&
+    structure.identities.sharesRoot(medicareIdentityIndex(state, "externalIdempotencyKeys"));
   requireMedicareHistory(receipt.version === "ssa-medicare-payment/v4" && event && row?.kind === "ssa" &&
     samePaymentValue(row, original.row) && state.ssaMedicarePayments?.[row.paymentKey] === receipt &&
-    samePaymentValue(receipt, original.receipt) &&
-    state.identities.externalIdempotencyKeys.includes(medicareRouteMonthCommitmentKey(month.monthKey, month)) &&
-    state.identities.externalIdempotencyKeys.includes(medicareRouteDueCommitmentKey(expected.key, row)) &&
+    source.matchesSsaReceipt(receipt, original) &&
+    (boundCommitments || state.identities.externalIdempotencyKeys.includes(medicareRouteMonthCommitmentKey(month.monthKey, month)) &&
+      state.identities.externalIdempotencyKeys.includes(medicareRouteDueCommitmentKey(expected.key, row))) &&
     original.consumption.every(id => state.identities.externalIdempotencyKeys.includes(id)),
   "Mixed SSA receipt differs from its source, canonical due row or commitments");
   validateMedicareSsaStructure(state, row, event);
@@ -1870,9 +1901,12 @@ function qualifySsaReceiptSources(state: AuthoritativeState, receipt: SsaMedicar
   const month = state.medicareRouteMonths?.[ref.monthKey];
   const row = state.medicareRouteDueCoverage?.[ref.paymentClaimId];
   requireMedicareHistory(month && row?.kind === "ssa", "Mixed SSA requires its retained month and canonical due row");
-  validateRawMedicareValue(month);
-  validateRawMedicareValue(row);
-  validateMedicareMonthEnvelope(month, ref.monthKey);
+  const structure = medicareStructures.get(state);
+  if (structure === undefined || structure.months.get(ref.monthKey) !== month || structure.rows.get(ref.paymentClaimId) !== row) {
+    validateRawMedicareValue(month);
+    validateRawMedicareValue(row);
+    validateMedicareMonthEnvelope(month, ref.monthKey);
+  }
   const source = sharedObservation ?? medicareMonthObservation(observation);
   const expected = source.qualify(month).get(ref.paymentClaimId);
   requireMedicareHistory(expected && !("record" in expected) && expected.kind === "ssa", "No independently sourced mixed SSA event");
@@ -1981,16 +2015,14 @@ function checkMedicareMonthActuals(state: AuthoritativeState, descriptor: Medica
   for (const [id] of rows?.entries() ?? []) requireMedicareHistory(expected.has(id), "Unexpected Medicare due identity");
   for (const [id, due] of expected) {
     const row = rows?.get(id);
-    const keys = medicareSourceActualKeys(descriptor, due);
-    if (dependencies !== undefined) {
-      for (const [scope, key] of keys) bindMedicareDependency(dependencies, descriptor.monthKey, scope, key);
-    }
-    if ("record" in due) {
-      requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
-        "Excluded or zero Medicare Part has a physical obligation or SSA identity");
-    } else if (row === undefined) {
-      requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
-        "Actual Medicare event lacks canonical due coverage");
+    if (dependencies !== undefined || "record" in due || row === undefined) {
+      const keys = source.dependencies(descriptor, due);
+      if (dependencies !== undefined) {
+        for (const [scope, key] of keys) bindMedicareDependency(dependencies, descriptor.monthKey, scope, key);
+      }
+      if ("record" in due || row === undefined) requireMedicareHistory(!keys.some(key => medicareActualContains(state, bankPartClaims, key)),
+        "record" in due ? "Excluded or zero Medicare Part has a physical obligation or SSA identity"
+          : "Actual Medicare event lacks canonical due coverage");
     }
     if (row !== undefined) checkMedicareDueExpectation(state, descriptor, row, due, source);
   }
@@ -2243,7 +2275,12 @@ export function registerMedicareExecutionFork(owner: "household" | "reference",
   install((frontier, context, opening, periodStart) => {
     requireMedicareHistory(isQualifiedHouseholdMedicareFrontier(frontier, context), "Invalid Medicare execution frontier");
     frontier.assertCandidate(opening, periodStart);
-    const state = cloneAuthoritativeState(opening);
+    // An admitted immutable checkpoint has already validated all its exact
+    // roots and has no pending identity normalization. Fork its indexes
+    // directly, retaining the full path for ordinary mutable candidates.
+    const state = checkpointSnapshots.has(opening) && exactMedicareAdmission(opening) &&
+      executionStateIndexes.get(opening)?.validatedSsa?.nativeOriginalsOnly === true
+      ? forkIndexedExecutionState(opening) : cloneAuthoritativeState(opening);
     const admission: MedicareWriterAdmission = { active: true };
     medicareWriterAdmissions.set(state, admission);
     return Object.freeze({ state, revoke: () => { admission.active = false; } });
@@ -3889,7 +3926,7 @@ const vs2ExpenseRecognition = (settlement: AccountingTransaction, c: HouseholdBa
   });
 };
 const householdPostingObservation = (transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence,
-  currentCutoffCheck = false): (() => HouseholdPayrollHealthEvidence | undefined) => {
+  currentCutoffCheck = false, sealedMedicareExpense = false): (() => HouseholdPayrollHealthEvidence | undefined) => {
   const { context: c, route, originals } = freezePayment(evidence);
   if (originals.length > 8 || !samePaymentValue(evidence, compactHouseholdEvidence(evidence)))
     d2Invalid("Household evidence permits only bounded typed references and event context");
@@ -3905,6 +3942,15 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
       c.dataCutoff > c.asOf || transaction.date !== c.eventAt || !["credit", "debit"].includes(c.direction) ||
       route.personOwnerId !== undefined && (route.personOwnerId !== c.personId || c.direction !== "credit" ||
         !originals.some(w => w.original.family === "wage"))) d2Invalid("Household BANK route original unavailable or changed");
+  let captured: HouseholdPaidExpenseOriginal | undefined;
+  const checkExpense = sealedMedicareExpense ? (fresh: HouseholdPaidExpenseOriginal) => {
+    // This closure belongs to one expected or posted observation at one
+    // clock. Reuse only the pure journal/commitment work. Each call still
+    // reads and qualifies the independent BANK and economic originals.
+    if (captured !== undefined && matchingPaymentFields(captured, fresh)) return;
+    validateQualifiedPaidExpense(fresh, transaction, c, evidence.paidExpenseBinding);
+    captured = fresh;
+  } : undefined;
   return () => {
     if (!householdBankRouteAuthority?.qualify(route, c)) d2Invalid("Household BANK route original unavailable or changed");
     if (originals.length < 1 || originals.length > 8 || new Set(originals.map(o => o.original.family)).size !== originals.length)
@@ -3913,15 +3959,23 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
         (originals.length !== 2 || !originals.some(witness => witness.original.family === "wage") ||
           route.personOwnerId !== undefined || transaction.type !== "payroll_income" || c.direction !== "credit"))
       d2Invalid("Composite payroll requires wage and payroll health originals and a Household BANK");
-    return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding);
+    return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding, checkExpense);
   };
 };
+function validateQualifiedPaidExpense(expense: HouseholdPaidExpenseOriginal, transaction: AccountingTransaction,
+  context: HouseholdBankEventContext, binding: string | undefined): void {
+  if (!samePaymentValue(expense.settlement, transaction) ||
+      !samePaymentValue(expense.recognition, vs2ExpenseRecognition(transaction, context, expense)) ||
+      (binding !== undefined && householdPaidExpenseBinding(expense) !== binding))
+    d2Invalid("Independent paid VS2 expense ORIGINAL occurrence, period or recognition changed");
+}
 const qualifyHouseholdPosting = (transaction: AccountingTransaction, evidence: HouseholdDomainPostingEvidence,
   currentCutoffCheck = false): HouseholdPayrollHealthEvidence | undefined =>
   householdPostingObservation(transaction, evidence, currentCutoffCheck)();
 const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: HouseholdBankEventContext,
   originals: readonly HouseholdEconomicWitness[], nativeSource?: NativeHouseholdOriginalSource,
-  currentCutoffCheck = false, paidExpenseBinding?: string): HouseholdPayrollHealthEvidence | undefined => {
+  currentCutoffCheck = false, paidExpenseBinding?: string,
+  checkExpense?: (expense: HouseholdPaidExpenseOriginal) => void): HouseholdPayrollHealthEvidence | undefined => {
   if (originals.length < 1 || originals.length > 8 || new Set(originals.map(o => o.original.family)).size !== originals.length)
     d2Invalid("Household posting requires distinct economic ORIGINAL families");
   const families = originals.map(o => o.original.family).sort();
@@ -3943,10 +3997,9 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
       d2Invalid("Independent economic ORIGINAL missing, amended, withdrawn or journal changed");
     if (transaction.type === "expense_settlement") {
       const expense = freezePayment(qualified!.paidExpense);
-      if (!expense || !samePaymentValue(expense.settlement, transaction) ||
-          !samePaymentValue(expense.recognition, vs2ExpenseRecognition(transaction, c, expense)) ||
-          (paidExpenseBinding !== undefined && householdPaidExpenseBinding(expense) !== paidExpenseBinding))
-        d2Invalid("Independent paid VS2 expense ORIGINAL occurrence, period or recognition changed");
+      if (!expense) return d2Invalid("Independent paid VS2 expense ORIGINAL occurrence, period or recognition changed");
+      if (checkExpense === undefined) validateQualifiedPaidExpense(expense, transaction, c, paidExpenseBinding);
+      else checkExpense(expense);
     }
     if (nativeSource !== undefined && !samePaymentValue(qualified!.nativeSource, nativeSource))
       d2Invalid("Independent native plan/member or issuer/liability source identity changed");
@@ -4328,8 +4381,8 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
     const payment = state.ssaMedicarePayments?.[r.paymentKey];
     if (!r.nativeHousehold || r.role !== "original" || r.operationId !== r.nativeHousehold.context.eventId ||
         !payment || (payment.version !== "ssa-medicare-payment/v3" && payment.version !== "ssa-medicare-payment/v4") ||
-        paymentKey(payment.payable) !== r.paymentKey || paymentValue(payment.nativeHousehold) !== paymentValue(r.nativeHousehold) ||
-        paymentValue(payment.transaction) !== paymentValue(tx) || tx.type !== "ssa_medicare_same_event")
+        paymentKey(payment.payable) !== r.paymentKey || !samePaymentValue(payment.nativeHousehold, r.nativeHousehold) ||
+        !samePaymentValue(payment.transaction, tx) || tx.type !== "ssa_medicare_same_event")
       return d2Invalid("Native SSA posting must bind its actual payment");
     if (payment.version === "ssa-medicare-payment/v4" || isMixedSsaSource(payment.sourceInputs) ||
         isNativeSsaMedicareOriginalInput(payment.sourceInputs)) sourceQualifiedSsa = qualifySsaReceiptSources(state, payment, undefined, source);
@@ -5175,23 +5228,27 @@ const validateSsaMedicarePayments = (state: AuthoritativeState,
       || record.bankCashBefore.currency.code !== "USD" || !record.bankCashBefore.amount.fitsScale(2) || record.bankCashBefore.isNegative())
       paymentInvalid("Malformed versioned payment receipt");
     const sourceQualifiedSsa = qualifySsaReceiptSources(state, record, undefined, source);
-    const batch = paymentBatch(record);
+    // The v4 source check matched the entire independently constructed
+    // receipt, including its recognition, exact net and signed journal.
+    // The legacy receipt paths still reconstruct their own batch and journal.
+    const exactMixedReceipt = record.version === "ssa-medicare-payment/v4" && sourceQualifiedSsa;
+    const batch = exactMixedReceipt ? undefined : paymentBatch(record);
     const bank = state.accounts[record.bankAccountId];
-    const expected = ssaMedicarePaymentJournal(record);
+    const expected = batch === undefined ? record.transaction : ssaMedicareJournal(record, batch.conditionalNetPayable, batch.deductionAmount);
     nativeOriginalsOnly = nativeOriginalsOnly && sourceQualifiedSsa;
     const bankOwner = record.nativeHousehold
       ? (sourceQualifiedSsa ? record.nativeHousehold.route?.personOwnerId : undefined) ?? record.payable.householdId
       : record.payable.recipientId;
     if (!bank || !["checking", "savings"].includes(bank.kind) || bank.ownerId !== bankOwner
-      || bank.cash.currency.code !== "USD" || !record.netBank.equals(batch.conditionalNetPayable)
-      || paymentValue(record.transaction) !== paymentValue(expected)
-      || !state.identities.postedTransactionIds.includes(expected.id) || transactions.has(expected.id)
-      || paymentValue(record.recognitions) !== paymentValue(paymentRecognitions(record)))
+      || bank.cash.currency.code !== "USD" || batch !== undefined && (!record.netBank.equals(batch.conditionalNetPayable)
+        || paymentValue(record.transaction) !== paymentValue(expected)
+        || paymentValue(record.recognitions) !== paymentValue(paymentRecognitions(record)))
+      || !state.identities.postedTransactionIds.includes(expected.id) || transactions.has(expected.id))
       paymentInvalid("Receipt must match owned BANK and the actually posted gross/expense/net journal");
     if (record.nativeHousehold) {
       const proof = state.d2PostedTransactions?.[expected.id];
       if (!proof || proof.registration.kind !== "ssa_medicare_payment" || proof.registration.paymentKey !== key ||
-          paymentValue(proof.transaction) !== paymentValue(expected) || paymentValue(proof.registration.nativeHousehold) !== paymentValue(record.nativeHousehold) ||
+          !samePaymentValue(proof.transaction, expected) || !samePaymentValue(proof.registration.nativeHousehold, record.nativeHousehold) ||
           bank!.id !== record.bankAccountId || bank!.kind !== record.nativeHousehold.route?.accountKind ||
           (!sourceQualifiedSsa &&
             (record.sourceInputs as { readonly originalSources?: unknown } | null)?.originalSources === undefined))
@@ -5567,7 +5624,7 @@ const stageAccountingTransaction = (
       (proofRegistration === undefined
         ? !recognized && samePaymentValue(transaction, expense.recognition)
         : recognized && proofRegistration.kind === "household_domain" &&
-          samePaymentValue(proofRegistration.evidence, mixedBankEvidence(mixed.expected)) &&
+          samePaymentValue(proofRegistration.evidence, mixed.source.bankEvidence(mixed.expected)) &&
           samePaymentValue(transaction, expense.settlement)),
     "Archive staging is limited to the selected BANK recognition and optional full settlement");
   }

@@ -372,6 +372,13 @@ State validation shares a private month census within each candidate, cold
 archive admission, or outward observation. Its clocks are fixed for the
 duration of the check. The census keeps the expected expense and actual paid
 proof qualifications distinct and rereads their owners before release.
+Within one census, exact immutable receipt and journal matches can reuse
+structural work. A scheduler-owned fork keeps its admitted archive ancestry
+when ordinary work leaves every bound dependency intact. Both evaluators
+independently observe the actual committed indexed journal at release.
+An absent reply on any route publisher read receives the missing complete
+inventory diagnostic. Present replies are checked against the inventory
+contract and the captured values.
 Terminal-only imports check their exact committed prefix directly. Cold
 replay independently executes that prefix and compares the actual journal,
 identities, summaries and runtime, then reobserves the full configured scope
