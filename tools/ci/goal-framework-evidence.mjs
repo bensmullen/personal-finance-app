@@ -272,7 +272,8 @@ export function githubEvidenceProvider(token, fetcher = fetch, budget = limits) 
     async download(id) {
       requireEvidence(positive(id), 'ARTIFACT_ID');
       return download('/actions/artifacts/' + id + '/zip',
-        Math.min(limits.archiveBytes, limits.totalArchiveBytes - archiveBytes), (size) => { archiveBytes += size; });
+        Math.min(budget.archiveBytes ?? limits.archiveBytes, limits.archiveBytes,
+          limits.totalArchiveBytes - archiveBytes), (size) => { archiveBytes += size; });
     },
     async jobLog(id) {
       requireEvidence(positive(id), 'JOB_ID');
@@ -468,27 +469,40 @@ export function validateRun(run, original, workflow, candidate, pull) {
 
 const caseKey = (path, title) => digest([path, title]);
 const inventoryDigest = (ids) => bytesDigest(JSON.stringify([...ids].sort()));
+const unitTitleBytes = 16 * 1024;
 
-function unitFailureLog(bytes) {
+function unitFailureLog(bytes, reportHeaders) {
   const failures = new Map();
   if (!bytes || bytes.length === limits.fileBytes) return failures;
-  let key;
-  let reporterFailures = false;
-  for (const line of bytes.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)) {
-    if (/^\s*⎯+ Failed Tests \d+ ⎯+\s*$/.test(line)) reporterFailures = true;
-    if (!reporterFailures) continue;
-    const header = /^\s*FAIL\s+(test\/[^ >]+)\s+>\s+(.+?)\s*$/.exec(line);
-    if (header && header[2].length <= 512 && failures.size < 256) {
-      key = caseKey(header[1], header[2].split(' > ').join(' › '));
-      failures.set(key, failures.has(key) ? 'INCOMPLETE' : 'FAIL');
-    } else if (key) {
-      if (/^Error: Test timed out in [1-9]\d{0,7}ms\.?$/.test(line.trim()) && failures.get(key) === 'FAIL') {
-        failures.set(key, 'TIMEOUT');
+  let log;
+  try { log = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return failures; }
+  let row;
+  let expected = 0, seen = 0;
+  for (const line of log.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/)) {
+    const section = /^\s*⎯+ Failed Tests ([1-9]\d{0,2}) ⎯+\s*$/.exec(line);
+    if (section) {
+      if (expected || Number(section[1]) > 256) return new Map();
+      expected = Number(section[1]);
+      continue;
+    }
+    if (!expected) continue;
+    // Match the exact rendered title, including spaces and literal delimiters.
+    // A rendered header can name multiple structured report cases.
+    const header = /^[ \t]*FAIL[ \t]+(test\/[^ >]+) > (.*)$/.exec(line);
+    if (/^[ \t]*FAIL\b/.test(line)) {
+      row = undefined;
+      if (++seen > expected) return new Map();
+      if (!header || !safePath(header[1]) || Buffer.byteLength(header[2]) > unitTitleBytes) return new Map();
+      row = reportHeaders.get(caseKey(header[1], header[2]));
+      if (row) failures.set(row, failures.has(row) ? 'INCOMPLETE' : 'FAIL');
+    } else if (row && line.trim()) {
+      if (/^Error: Test timed out in [1-9]\d{0,7}ms\.?$/.test(line.trim()) && failures.get(row) === 'FAIL') {
+        failures.set(row, 'TIMEOUT');
       }
-      if (line.trim()) key = undefined;
+      row = undefined;
     }
   }
-  return failures;
+  return seen === expected ? failures : new Map();
 }
 
 function inspectHouseholdExecution(execution, candidate, run, ref, files) {
@@ -690,31 +704,59 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses, 
     failures.push({ test_digest: bytesDigest(id), attempt: retry, outcome: status });
   };
   let valid;
+  let caseCount;
   const cases = [];
   if (kind === 'unit') {
     const hostedRoot = hostedUnitRoot + '/';
     const files = report?.testResults ?? [];
+    requireEvidence(Array.isArray(files), 'UNIT_CASE_IDENTITY');
     for (const file of files) {
-      requireEvidence(typeof file.name === 'string' && file.name.startsWith(hostedRoot) &&
+      requireEvidence(typeof file?.name === 'string' && file.name.startsWith(hostedRoot) &&
         safePath(file.name.slice(hostedRoot.length)), 'UNIT_REPORT_PATH');
       file.name = root + '/' + file.name.slice(hostedRoot.length);
     }
-    valid = validateVitest(report, selected);
-    const logged = unitFailureLog(runnerLog);
-    for (const file of report?.testResults ?? []) {
-      for (const test of file.assertionResults ?? []) {
-        const path = file.name.slice(root.length + 1);
-        const titles = [...(test.ancestorTitles ?? []), test.title];
-        requireEvidence(titles.length <= 12 && titles.every((title) => typeof title === 'string' && title.length <= 512),
-          'UNIT_CASE_IDENTITY');
-        const key = caseKey(path, titles.join(' › '));
-        cases.push({ key, id: path + ' › ' + titles.join(' › ') });
-        if (test.status !== 'passed') {
-          const sanitized = test.failureMessages?.every((message) => message === 'STACK_TRACE_ERROR');
-          const status = ['pending', 'todo', 'skipped'].includes(test.status) ? 'SKIP' :
-            logged.get(key) ?? (sanitized && test.failureMessages?.length ? 'INCOMPLETE' : 'FAIL');
-          retain(key, 0, status);
+    const headerKeys = new Map();
+    const reportCases = [];
+    const correlate = runnerLog?.length && (!passedShard(execution) || report?.numFailedTests !== 0) &&
+      unique(files.map(({ name }) => name));
+    for (const file of files) {
+      requireEvidence(Array.isArray(file.assertionResults), 'UNIT_CASE_IDENTITY');
+      const path = file.name.slice(root.length + 1);
+      const headers = [];
+      let displaySupported = true;
+      for (const test of file.assertionResults) {
+        const ancestors = test?.ancestorTitles;
+        requireEvidence(Array.isArray(ancestors) && ancestors.length < 12, 'UNIT_CASE_IDENTITY');
+        const titles = [...ancestors, test.title];
+        requireEvidence(titles.every((title) => typeof title === 'string' && title.length <= 4096 &&
+          title.isWellFormed() && Buffer.byteLength(title) <= 4096), 'UNIT_CASE_IDENTITY');
+        const title = titles.join(' › ');
+        requireEvidence(Buffer.byteLength(title) <= unitTitleBytes, 'UNIT_CASE_IDENTITY');
+        const key = caseKey(path, title);
+        if (witnesses.has(key)) cases.push({ key, id: path + ' › ' + title });
+        const row = { key, test };
+        if (correlate) {
+          if (titles.some((part) => /[\x00-\x1f\x7f\u2028\u2029]/.test(part))) displaySupported = false;
+          headers.push([caseKey(path, titles.join(' > ')), row]);
         }
+        reportCases.push(row);
+      }
+      for (const [display, row] of headers) {
+        headerKeys.set(display, !displaySupported || headerKeys.has(display) || row.test.status !== 'failed' ? null : row);
+      }
+    }
+    valid = validateVitest(report, selected);
+    caseCount = reportCases.length;
+    const logged = correlate ? unitFailureLog(runnerLog, headerKeys) : new Map();
+    for (const row of reportCases) {
+      const { key, test } = row;
+      if (test.status !== 'passed') {
+        requireEvidence(test.failureMessages === undefined || Array.isArray(test.failureMessages),
+          'UNIT_CASE_IDENTITY');
+        const sanitized = test.failureMessages?.every((message) => message === 'STACK_TRACE_ERROR');
+        const status = ['pending', 'todo', 'skipped'].includes(test.status) ? 'SKIP' :
+          logged.get(row) ?? (sanitized && test.failureMessages?.length ? 'INCOMPLETE' : 'FAIL');
+        retain(key, 0, status);
       }
     }
   } else {
@@ -740,7 +782,8 @@ function inspectTestEvidence(check, json, runnerLog, candidate, run, witnesses, 
   requireEvidence(unique(matched.map(({ key }) => key)), 'AMBIGUOUS_WITNESS_CASE');
   return {
     assignment_digest, failures,
-    ...(compact ? { report_valid: valid, cases: cases.length, assigned: selected.length, inventory: proof.inventory.length,
+    ...(compact ? { report_valid: valid, cases: caseCount ?? cases.length,
+      assigned: selected.length, inventory: proof.inventory.length,
       failure_count: failureCount,
       execution: { passed, claimed_report_valid: execution.reportValid === true } } : {}),
     ...(ordinary_inventory ? { ordinary_inventory } : {}),
