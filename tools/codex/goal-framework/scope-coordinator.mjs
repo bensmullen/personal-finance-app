@@ -1,7 +1,7 @@
 import { readSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { isCliEntrypoint } from './cli-entrypoint.mjs';
-import { pinnedV3Parser, sha256 } from './authorization.mjs';
+import { parserPythonOptions, pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validatePath, validateRecord, validateScopeCensus } from './contracts.mjs';
 import { advisorySubject, checkStoppedCheckpoint, ciRepairBody, covers, routeDecision, scopeOnlyBody, validCIBinding } from './decision-routing.mjs';
 import { resourceAttest } from './resources.mjs';
@@ -311,8 +311,10 @@ function pinnedFile(path, expected, limit) {
   } finally { closeSync(fd); }
 }
 
-async function cli([mode, evidencePath, evidenceDigest, parserPath, parserDigest, revision, directory]) {
+async function cli([mode, evidencePath, evidenceDigest, parserPath, parserDigest, revision, ...rest]) {
   requireInput(['plan', 'amend', 'route', 'snapshot'].includes(mode), 'COORDINATOR_MODE');
+  const directory = rest[0] === '--python-pin' ? null : rest.shift();
+  const options = parserPythonOptions(rest);
   const evidence = readJson(pinnedFile(evidencePath, evidenceDigest, byteLimit));
   requireInput(fields(evidence, ['attestations', 'now', 'consumedNonces']) &&
     evidence.attestations && !Array.isArray(evidence.attestations) && typeof evidence.attestations === 'object' &&
@@ -322,7 +324,7 @@ async function cli([mode, evidencePath, evidenceDigest, parserPath, parserDigest
   const verified = new Map(Object.entries(evidence.attestations).map(([boundary, digests]) => [boundary, new Set(digests)]));
   const verify = (boundary, value) => verified.get(boundary)?.has(digestBounded(value)) === true;
   const source = new TextDecoder('utf-8', { fatal: true }).decode(pinnedFile(parserPath, parserDigest, 256 * 1024));
-  const ports = { verify, parseSaved: pinnedV3Parser({ source, revision, verify, python: '/usr/bin/python3' }),
+  const ports = { verify, parseSaved: pinnedV3Parser({ source, revision, verify, ...options }),
     approvalAuthority: { now: evidence.now, verify, consumedNonces: new Set(evidence.consumedNonces) } };
   const input = await readInput();
   if (mode === 'route') return routeDecision(input, ports);

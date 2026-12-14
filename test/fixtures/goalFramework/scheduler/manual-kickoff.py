@@ -506,7 +506,9 @@ def restart_fixture(mode, root, data):
         host.on_final_lookup = change
     path.write_bytes(raw)
     options = ['--receipt', pin, '--restart-descriptor', str(path), '--restart-sha256', file_pin]
-    if scenario != 'prepare':
+    if scenario == 'verify-prepared':
+        options.append('--verify-prepared')
+    elif scenario != 'prepare':
         options.append('--launch')
     code, report, error = call(host, source, main, cli, target, 'resume', head, options, body=host.body)
     if source_conclusion == 'success':
@@ -522,6 +524,27 @@ def reseal(record):
     return record
 
 
+def exec_fixture(root):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    code, prepared, error = call(host, source, main, cli, target)
+    assert code == 0, error
+    code, report, error = call(host, source, main, cli, target, options=['--verify-prepared'])
+    assert code == 0, error
+    assert host.helpers == [False, True] and not host.launches
+    return {'prepared': prepared, 'report': report, 'remote': str(remote), 'body': BODY,
+            'configDigest': module.sha256((source / module.CONFIG).read_bytes())}
+
+
+if sys.argv[1] == 'exec-setup':
+    print(json.dumps(exec_fixture(Path(sys.argv[2]))))
+    sys.exit(0)
+
+if sys.argv[1] == 'exec-read':
+    exec_root = Path(sys.argv[2])
+    sys.exit(module.main(sys.argv[3:], Host(exec_root, exec_root / 'remote.git')))
+
+
 if sys.argv[1] in ('restart-setup', 'restart-consume'):
     print(json.dumps(restart_fixture(sys.argv[1], Path(sys.argv[2]), json.load(sys.stdin))))
     sys.exit(0)
@@ -532,6 +555,8 @@ with TemporaryDirectory(prefix='pfm-manual-') as directory:
     mode = sys.argv[1]
     if mode == 'round-trip':
         result = prepare_and_resume(root)
+    elif mode == 'verify-prepared':
+        result = exec_fixture(root)['report']
     elif mode == 'refusals':
         result = refusals(root)
     elif mode in ('high', 'low'):

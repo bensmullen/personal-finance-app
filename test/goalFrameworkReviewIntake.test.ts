@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { expect, it } from "vitest";
 import { alternate, api, approval, base, branch, head, now, publisherFixture, reply, repo, savedBody }
   from "./fixtures/goalFramework/evidence/observerPublisher.js";
@@ -6,6 +10,42 @@ import { alternate, api, approval, base, branch, head, now, publisherFixture, re
 const { prepareReviewEvidence } = await import(new URL("../tools/codex/goal-framework/review-evidence.mjs", import.meta.url).href);
 const { reviewIntake } = await import(new URL("../tools/codex/goal-framework/review-intake.mjs", import.meta.url).href);
 const { canonicalJson } = await import(new URL("../tools/codex/goal-framework/contracts.mjs", import.meta.url).href);
+const { mergedV3Parser, parserFailureCategory, sha256 } = await import(
+  new URL("../tools/codex/goal-framework/authorization.mjs", import.meta.url).href
+);
+
+const policy = readFileSync(new URL("../.codex/hooks/pfm-policy.py", import.meta.url), "utf8");
+const reviewedPython = realpathSync("/usr/bin/python3");
+const pythonPin = { path: reviewedPython, digest: sha256(readFileSync(reviewedPython)) };
+
+it("composes the exact archived #432 V3 with the actual reviewed hook and a pinned interpreter offline", () => {
+  const packed = readFileSync(new URL("./fixtures/goalFramework/exec/pr-432-v3.gz.b64", import.meta.url), "ascii");
+  const body = gunzipSync(Buffer.from(packed.trim(), "base64"));
+  expect(body.byteLength).toBe(5747);
+  expect(sha256(body)).toBe("6276324f0a6c32285459f039cf4df70f497ef7175aa507b94e958e89d4887b19");
+  expect(sha256(policy)).toBe("eb605a6cfe69b5b9609e4f525510fcb655068da1c54c93e0e97e2f6cd82bf2e1");
+  const parse = mergedV3Parser({ source: policy, revision: base, pythonPin });
+  expect(parse({ body: body.toString("utf8") })).toMatchObject({
+    issueBodyDigest: sha256(body), parser_revision: base, parser_digest: sha256(policy), taskKind: "framework",
+  });
+});
+
+it("classifies a real hook disagreement and an unavailable interpreter without exposing parser input", () => {
+  const disagreement = savedBody.replace(/^TASK_KIND: .*$/m, "TASK_KIND: product")
+    .replace(/^- .*$/m, "- tools/roadmap/reviewer-private.ts");
+  for (const [options, body, category] of [
+    [{ pythonPin }, disagreement, "PARSER_DISAGREEMENT"],
+    [{ python: "/does-not-exist/pfm-python" }, savedBody, "PARSER_SPAWN"],
+  ] as const) {
+    const parse = mergedV3Parser({ source: policy, revision: base, ...options });
+    try {
+      parse({ body });
+      throw new Error("expected refusal");
+    } catch (error) {
+      expect(parserFailureCategory(error)).toBe(category);
+    }
+  }
+});
 
 const ordinaryPath = ".github/workflows/test.yml";
 type SourceFault = "newer" | "attempt" | "pending" | "initial-pending" | "head" | "base" | "page-limit";
@@ -50,6 +90,24 @@ function source(fault?: SourceFault, olderRun?: Record<string, unknown>) {
 const prepared = await prepareReviewEvidence({ mode: "pr", pr: 51 }, {
   token: "fixture-token", fetcher: source(), revision: base, now: () => now,
 });
+
+it.each(["PARSER_RESPONSE", "PARSER_EXIT", "PYTHON_PIN"] as const)(
+  "retains the parser hold with a private %s diagnostic", async (category) => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "pfm-intake-parser-")));
+    try {
+      const path = join(directory, "parser");
+      const script = "#!/bin/sh\necho PRIVATE_PARSER_STDERR >&2\necho PRIVATE_PARSER_STDOUT\n" +
+        (category === "PARSER_EXIT" ? "exit 7\n" : "");
+      writeFileSync(path, script, { mode: 0o700 });
+      const result = await reviewIntake(approval, { ...publisherFixture(prepared, source()),
+        pythonPin: { path, digest: category === "PYTHON_PIN" ? "0".repeat(64) : sha256(script) } });
+      expect(result).toMatchObject({ status: "HELD", issues: ["SAVED_V3_PARSER"], parserDiagnostic: category });
+      expect(JSON.stringify(result)).not.toContain("PRIVATE_PARSER");
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 it("projects a valid partial archive and compares evidence quietly across publisher transports", async () => {
   const first = publisherFixture(prepared, source());

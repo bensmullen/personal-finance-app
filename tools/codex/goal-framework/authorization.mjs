@@ -1,16 +1,65 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { isAbsolute, resolve } from 'node:path';
 import { canonicalJson, digest, inspectV3Body, planAlignedTask, validateGoal, validateScopeCensus } from './contracts.mjs';
 import { resourceAttest, resourceRef, requireResource } from './resources.mjs';
 
 const maxIssueBytes = 256 * 1024;
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+export const defaultParserPython = '/usr/bin/python3';
+
+class ParserFailure extends Error {}
+export const parserFailureCategory = (error) => error instanceof ParserFailure ? error.message : 'PARSER_INPUT';
+
+// The caller obtains the expected digest through independent host review.
+// Verify the canonical, single-link file and detect replacement during hashing.
+export function verifyHostFile(path, expected, {
+  executable = false, maxBytes = 128 * 1024 ** 2, deadline = performance.now() + 5000,
+} = {}) {
+  requireResource(typeof path === 'string' && isAbsolute(path) && resolve(path) === path &&
+    realpathSync(path) === path && /^[a-f0-9]{64}$/.test(expected), 'HOST_FILE_PIN');
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd);
+    const same = (file) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((name) => before[name] === file[name]);
+    requireResource(before.isFile() && before.nlink === 1 && before.size > 0 && before.size <= maxBytes &&
+      !(before.mode & 0o022) && (!executable || (before.mode & 0o100) !== 0) &&
+      (before.uid === 0 || before.uid === process.getuid()), 'HOST_FILE_IDENTITY');
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    const hash = createHash('sha256');
+    let remaining = before.size;
+    while (remaining > 0) {
+      const read = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+      requireResource(read > 0 && performance.now() < deadline, 'HOST_FILE_BOUND');
+      hash.update(buffer.subarray(0, read));
+      remaining -= read;
+    }
+    requireResource(same(fstatSync(fd)) && same(lstatSync(path)) && hash.digest('hex') === expected, 'HOST_FILE_PIN');
+  } finally { closeSync(fd); }
+}
+
+export function parserPythonOptions(args) {
+  if (args.length === 0) return {};
+  if (args.length !== 3 || args[0] !== '--python-pin') throw new ParserFailure('PYTHON_PIN');
+  return { pythonPin: { path: args[1], digest: args[2] } };
+}
+
+function selectedPython(python, pythonPin, deadline) {
+  if (pythonPin === undefined) return python;
+  try {
+    requireResource(python === defaultParserPython, 'PYTHON_PIN');
+    verifyHostFile(pythonPin.path, pythonPin.digest, { executable: true, deadline });
+    return pythonPin.path;
+  } catch { throw new ParserFailure('PYTHON_PIN'); }
+}
 
 // The supervisor supplies the immutable merged source, never a worker path.
 // Execute only after the exact reviewed source and interpreter are attested.
 const parserBridge = `
 import json, sys
+if sys.version_info < (3, 9):
+    sys.exit(78)
 source, body, include_inline_identity = json.load(sys.stdin)
 scope = {'__name__': 'pfm_pinned_policy'}
 exec(compile(source, '<trusted-pfm-policy>', 'exec'), scope)
@@ -21,9 +70,10 @@ if include_inline_identity and not errors:
 print(json.dumps(result))
 `;
 
-export function pinnedV3Parser({ source, revision, python, verify }) {
-  const parse = mergedV3Parser({ source, revision, python });
-  const pin = { revision, digest: sha256(source), python };
+export function pinnedV3Parser({ source, revision, python = defaultParserPython, pythonPin, verify }) {
+  const parse = mergedV3Parser({ source, revision, python, pythonPin });
+  const pin = { revision, digest: sha256(source), python: pythonPin?.path ?? python,
+    ...(pythonPin === undefined ? {} : { python_digest: pythonPin.digest }) };
   return (issue) => {
     resourceAttest(verify, 'merged_v3_parser', pin);
     return parse(issue);
@@ -31,22 +81,41 @@ export function pinnedV3Parser({ source, revision, python, verify }) {
 }
 
 // Facts only: the operator establishes merged source and interpreter identity.
-export function mergedV3Parser({ source, revision, python, includeInlineIdentity = false }) {
+export function mergedV3Parser({ source, revision, python = defaultParserPython, pythonPin, includeInlineIdentity = false }) {
   requireResource(typeof source === 'string' && Buffer.byteLength(source) <= maxIssueBytes
     && /^[a-f0-9]{40}$/.test(revision) && isAbsolute(python), 'PINNED_PARSER_INPUT');
   const pin = { revision, digest: sha256(source), python };
   return (issue) => {
-    const offline = inspectV3Body(issue.body);
-    requireResource(!offline.allowedPaths.some((path) => /^\.codex\/logs(?:\/|$)/i.test(path)), 'PROTECTED_RUNTIME_PATH');
-    const result = spawnSync(python, ['-I', '-B', '-c', parserBridge], {
-      input: JSON.stringify([source, issue.body, includeInlineIdentity]), encoding: 'utf8', timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+    const deadline = performance.now() + 2000;
+    let offline;
+    try {
+      offline = inspectV3Body(issue.body);
+      requireResource(!offline.allowedPaths.some((path) => /^\.codex\/logs(?:\/|$)/i.test(path)), 'PROTECTED_RUNTIME_PATH');
+    } catch { throw new ParserFailure('V3_INSPECTION'); }
+    const interpreter = selectedPython(python, pythonPin, deadline);
+    const timeout = Math.floor(deadline - performance.now());
+    if (timeout <= 0) throw new ParserFailure('PARSER_TIMEOUT');
+    const result = spawnSync(interpreter, ['-I', '-B', '-c', parserBridge], {
+      input: JSON.stringify([source, issue.body, includeInlineIdentity]), encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
       env: { LC_ALL: 'C' },
     });
-    requireResource(!result.error && result.status === 0, 'PINNED_PARSER_UNAVAILABLE');
-    const { errors, values, writes, inline_identity } = JSON.parse(result.stdout);
-    requireResource(errors.length === 0 && values.TARGET_BRANCH === offline.branch
-      && values.TASK_KIND === offline.taskKind && values.DEPENDENCY_POLICY === offline.dependencyPolicy
-      && canonicalJson(writes) === canonicalJson(offline.allowedPaths), 'PINNED_PARSER_DISAGREEMENT');
+    if (result.error) {
+      const category = { ETIMEDOUT: 'PARSER_TIMEOUT', ENOBUFS: 'PARSER_OUTPUT_BOUND' }[result.error.code];
+      throw new ParserFailure(category ?? 'PARSER_SPAWN');
+    }
+    if (result.status !== 0) throw new ParserFailure(result.status === 78 ? 'PYTHON_INCOMPATIBLE' : 'PARSER_EXIT');
+    let response;
+    try {
+      response = JSON.parse(result.stdout);
+      const { errors, values, writes } = response;
+      requireResource(Array.isArray(errors) && errors.every((error) => typeof error === 'string') &&
+        values && typeof values === 'object' && !Array.isArray(values) &&
+        Array.isArray(writes) && writes.every((path) => typeof path === 'string'), 'PARSER_RESPONSE');
+    } catch { throw new ParserFailure('PARSER_RESPONSE'); }
+    const { errors, values, writes, inline_identity } = response;
+    if (errors.length || values.TARGET_BRANCH !== offline.branch ||
+        values.TASK_KIND !== offline.taskKind || values.DEPENDENCY_POLICY !== offline.dependencyPolicy ||
+        canonicalJson(writes) !== canonicalJson(offline.allowedPaths)) throw new ParserFailure('PARSER_DISAGREEMENT');
     const parsed = { ...offline, parser_revision: revision, parser_digest: pin.digest };
     if (!includeInlineIdentity) return parsed;
     requireResource(typeof inline_identity === 'string' && /^contract:[a-f0-9]{64}$/.test(inline_identity), 'INLINE_IDENTITY');

@@ -1,11 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { dispatchProvider } from "./fixtures/goalFramework/evidence/dispatchProvider.js";
 import { alternate, approval, base, branch, head, now, publisherFixture, repository, savedBody }
   from "./fixtures/goalFramework/evidence/observerPublisher.js";
+import { executeSupervisedCodex, harness, pin } from "./fixtures/goalFramework/exec/harness.js";
 
 const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
@@ -88,6 +91,39 @@ function publisher(publication = green, source: Parameters<typeof dispatchProvid
     return reader.fetcher(String(address), init);
   } };
 }
+
+it("uses one explicitly pinned parser interpreter through live intake and snapshot composition", async () => {
+  const input = pinned(green);
+  const source = readFileSync(new URL("../.codex/hooks/pfm-policy.py", import.meta.url), "utf8");
+  const pythonPin = pin(realpathSync("/usr/bin/python3"));
+  const ports = authority(input);
+  ports.checks.set("merged_v3_parser", digest({ revision: base, digest: approval.parserDigest,
+    python: pythonPin.path, python_digest: pythonPin.digest }));
+  const selected = { ...ports, parser: { source, revision: base }, parseSaved: () => {
+    throw new Error("Legacy parser port used for selected interpreter");
+  } };
+  const result = await prepareReviewDispatch(input, selected, { ...publisher(), pythonPin });
+  expect(result).toMatchObject({ status: "READY", item: { subject: { parser: { digest: approval.parserDigest } } } });
+  const refusal = await prepareReviewDispatch(input, selected,
+    { ...publisher(), pythonPin: { ...pythonPin, digest: "0".repeat(64) } });
+  expect(refusal).toMatchObject({ status: "HELD", intakeIssues: ["SAVED_V3_PARSER"], parserDiagnostic: "PYTHON_PIN" });
+
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pfm-dispatch-exec-")));
+  try {
+    vi.setSystemTime(now);
+    const bridge = harness(root, "review");
+    const reservation = bridge.request.allocation.reservation;
+    Object.assign(reservation, { goal_issue: goal.issue, goal_revision: goal.revision, goal_control_digest: goal.control,
+      task_issue: issue.number, task_revision: revision });
+    Object.assign(bridge.request.runtime, { reviewer: roles.reviewer.id, principal: roles.reviewer.id });
+    Object.assign(bridge.request, { advisory: result });
+    expect(await executeSupervisedCodex(bridge.request, bridge.host, AbortSignal.timeout(10_000)))
+      .toMatchObject({ status: "RECOMMENDATION", outcome: { recommendation: "HUMAN_REVIEW" } });
+  } finally {
+    vi.useRealTimers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.each([
   ["green", green, {}, "PREPARED", "CI_REVIEW_CANDIDATE"],

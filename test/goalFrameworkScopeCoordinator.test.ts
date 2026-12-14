@@ -755,6 +755,7 @@ it.each([
   ["sibling-failure-launch", 0, 1, "", 4],
   ["sibling-green-at-final", 1, 0, "RESTART_RUN_NOT_FAILED", 3],
   ["prepare", 0, 0, "", 2],
+  ["verify-prepared", 0, 0, "", 2],
   ["no-foreground", 0, 0, "", 2],
   ["newer-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
   ["pending-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
@@ -781,16 +782,23 @@ it.each([
     expect(result).toMatchObject({ code, launches, reads });
     expect(result.error).toContain(reason);
     if (scenario === "prepare" || scenario === "no-foreground") expect(result.report).toMatchObject({ launch: "PREPARE_ONLY" });
+    if (scenario === "verify-prepared") {
+      expect(result).toMatchObject({ helpers: [], report: { status: "VERIFIED_PREPARED", restart_key: approved.key,
+        receipt_sha256: pins.receiptBytesDigest, restart_subject: { run: approved.run, attempt: approved.attempt } } });
+    }
   } finally { rmSync(root, { force: true, recursive: true }); }
 });
 
-it("runs the reviewer CLI against separately pinned evidence and holds when a worker substitutes owner evidence", async () => {
+it.each([false, true])("runs the reviewer CLI with separately pinned evidence (explicit Python %s)", async (selected) => {
   await synthetic(async (directory, write) => {
     const f = materials();
     const request = { ...f.decision, issue: f.issue, current: f.current };
     const source = readFileSync(policyPath, "utf8");
+    const python = selected ? realpathSync("/usr/bin/python3") : "/usr/bin/python3";
+    const pythonDigest = selected ? sha256(readFileSync(python)) : undefined;
     const attestations: Record<string, string[]> = {
-      merged_v3_parser: [digest({ revision: base, digest: sha256(source), python: "/usr/bin/python3" })],
+      merged_v3_parser: [digest({ revision: base, digest: sha256(source), python,
+        ...(selected ? { python_digest: pythonDigest } : {}) })],
     };
     const ports = authority();
     routeDecision(request, { ...ports, verify(boundary: string, binding: unknown) {
@@ -802,6 +810,7 @@ it("runs the reviewer CLI against separately pinned evidence and holds when a wo
     const file = join(directory, "review-evidence.json");
     write("review-evidence.json", evidence);
     const argv = [fileURLToPath(new URL("scope-coordinator.mjs", tools)), "route", file, sha256(evidence), policyPath, sha256(source), base];
+    if (pythonDigest) argv.push("--python-pin", python, pythonDigest);
     const cli = (input: unknown) => JSON.parse(execFileSync(process.execPath, argv, { encoding: "utf8", input: JSON.stringify(input) }));
     expect(cli(request)).toMatchObject({ status: "REVIEWER_RESOLVE" });
     const forged = { ...f.reviewer, detail: { ...f.reviewer.detail, owners: [ref("worker-self-appointed-source")] } };
