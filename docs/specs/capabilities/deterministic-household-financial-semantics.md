@@ -1,6 +1,6 @@
 # Deterministic Household Financial Semantics Readiness
 
-**Version:** 0.3.3-draft  
+**Version:** 0.3.4-draft  
 **Status:** Pre-stochastic/private-alpha gate  
 **Requirement prefix:** PFA-DET
 
@@ -395,6 +395,12 @@ RMD is first a dated **annual obligation** using eligible prior-year balance, bi
 Existing P22/VS4 supplies the authoritative fixed, nominal-annual/12, monthly, fully amortizing, no-recast, no-capitalization, all-or-nothing **mortgage/auto/standard-student** engine. Family-specific recognition/claim/transaction labeling is required, but a second amortization formula is forbidden. Canonical admission of auto/student into standalone liability forecasts does **not** authorize full combined-household debt integration or user-editable UI. Required service precedes voluntary extra principal; interest, principal, cash, missed service, payoff and net worth reconcile exactly.
 
 Credit cards require issuer-quoted or issuer-formula statement minimums (with dated APR/accrual convention, transaction cycle, grace terms, purchase/refund/payment events and allocation); no invented universal minimum payment. HELOCs require draw availability/line cap, explicit draw authorization, effective rate index+spread, reset dates, caps/floors, draw/repayment phase, interest-only/amortization and balloon/payoff terms. A draw adds equal bank cash and liability, not income; principal service reduces both, and interest is expense. A missing statement quote/index/reset/contract variant cannot be treated as a fixed forever rate. Specialty student IDR/forgiveness, promotions, unusual HELOC features and unsupported capitalizations remain capability-gated, not silently simulated.
+
+#### 5.5.1 Independent issuer recognition and BANK settlement — PM-approved B1 boundary (2026-12-13)
+
+For ordinary deterministic B1 execution under [#426](https://github.com/bensmullen/personal-finance-app/issues/426) and #149, issuer/lender originals and actual BANK debit/credit permissions SHALL remain independently authenticated and bound to the real run, source, owner, scenario, effective time and as-of/data-cutoff. A conditional quote, consumer-supplied digest or copied receipt alone does not establish original recognition or payment authority. Apply the independently source-observed boundary in PFA-DET-023 and ADR-023; this is not authorization for external transactions.
+
+A separately authenticated actual issuer charge (including supported purchase, interest and fee events) SHALL recognize the expense and corresponding liability once even when no payment document or BANK authorization is available. A source-qualified refund SHALL reverse the corresponding admitted expense/liability without inventing income or unsupported credit balances. Already-recognized events require matching actual journal/history; proposed recognition alone is not a posted event. The original charge authority SHALL NOT depend on a future payment approval. A valid separately authorized payment below the issuer's minimum, with exact issuer allocation and independently permitted available BANK funds, SHALL settle only that authorized amount and leave the unpaid minimum and remaining liability/claim explicit. Explicitly authorized partial funding follows the same rule; when partial funding is forbidden and funds are insufficient, settle zero. Do not invent late fees, default, additional borrowing, overdraft, or a BANK debit from a quote. Repayment never re-recognizes the underlying expense. Missing material source/contract evidence remains incomplete; actually detected original withdrawal or contradiction fails closed under PFA-DET-023. This clarification preserves executable semantics §§3.4–3.5 and 4.2–4.4.1 and ADR-021, including required-before-extra fixed servicing, authenticated economic ordering, refusal of unresolved same-instant contention and prohibition of later cash funding earlier proposals. It does not expand the supported rare debt variants, tax deductions, user priority rules, or UI/UAT commitments.
 
 ### 5.6 B2 — Treasury TIPS and Series EE (PFA-DET-021, PFA-INV-027, PFA-TAX-015)
 
