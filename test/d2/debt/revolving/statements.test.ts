@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { civilDate } from "../../../../src/time/index.js";
 import { Currency, decimal, money, type Money } from "../../../../src/values/index.js";
-import { proposeCreditCardStatements, type CardPosting, type CreditCardStatement, type IssuerSource,
+import { proposeCreditCardRecognition, proposeCreditCardStatements, type CardPosting, type CreditCardStatement, type IssuerSource,
   type RevolvingRequest, type StatementCharge } from "../../../../src/simulation/d2/debt/revolving/index.js";
 import { catalogSchema } from "../../../fixtures/d2/schema.js";
 
@@ -59,6 +59,30 @@ const rejected = (c: CreditCardStatement, code: string) => {
 };
 
 describe("D2-B ordinary credit-card statement proposals", () => {
+  it("reconciles statement recognition with no payment or allocation evidence", () => {
+    const { payment, allocationPolicy, ...original } = card();
+    const recognition = proposeCreditCardRecognition({ period: cycle, cards: [original] });
+    expect(recognition.statementCoverage).toBe("complete");
+    expect(recognition.diagnostics).toEqual([]);
+    const p = recognition.proposals[0]!;
+    expect(p.statementLiability.equals(money("1020"))).toBe(true);
+    expect(p.claim.outstandingAmount.equals(money("1020"))).toBe(true);
+    expect(p.recognitionProposals.map(row => [row.sourcePostingId, row.grossAmount.amount.toString()]))
+      .toEqual([["interest-card", "20"]]);
+
+    const supersededPayment = { ...original, allocationPolicy, payment: { ...payment, payerId: "other" } };
+    expect(proposeCreditCardRecognition({ period: cycle, cards: [supersededPayment] })).toEqual(recognition);
+    rejected(supersededPayment, "IDENTITY_REQUIRED");
+  });
+
+  it("requires the issuer posting to reconcile even in the absence of a payment", () => {
+    const { payment: _payment, allocationPolicy: _allocation, ...original } = card();
+    const result = proposeCreditCardRecognition({ period: cycle, cards: [{ ...original, charges: [] }] });
+    expect(result.statementCoverage).toBe("incomplete");
+    expect(result.proposals).toEqual([]);
+    expect(result.diagnostics.map(row => row.diagnosticCode)).toContain("STATEMENT_MISMATCH");
+  });
+
   it("uses conditional credit_card_revolve economics with separate synthetic minimum evidence", () => {
     const f = catalog.cases.find(c => c.id === "credit_card_revolve")!;
     const c = card(); const principal = cents(f.input.amounts.openingPrincipalCents!);
