@@ -703,11 +703,14 @@ class HostElfTests(unittest.TestCase):
 
     def test_host_tree_cannot_resolve_outside_the_private_output(self):
         with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            stage_host_elf(work)
+            work = Path(directory).resolve(strict=True)
             host = work / "output/host"
-            host.rename(work / "other-host")
-            host.symlink_to(work / "other-host", target_is_directory=True)
+            host.mkdir(parents=True)
+            other_host = host.rename(work / "other-host")
+            host.symlink_to(other_host, target_is_directory=True)
+            self.assertTrue(host.is_symlink())
+            self.assertTrue(host.is_dir())
+            self.assertEqual(host.resolve(strict=True), other_host)
             with self.assertRaisesRegex(ValueError, "unsafe private host ELF tree"):
                 audit.check_host_elf(work)
 
