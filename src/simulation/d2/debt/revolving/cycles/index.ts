@@ -1,6 +1,6 @@
 import { civilDate, type CivilDate } from "../../../../../time/index.js";
 import { Currency, Money } from "../../../../../values/index.js";
-import { proposeCreditCardStatements, type CardPosting, type CardProposal, type CreditCardStatement,
+import { proposeCreditCardStatements, subtractCardPayment, type CardPosting, type CardProposal, type CreditCardStatement,
   type IssuerSource, type PaymentSplit, type RevolvingRequest, type StatementCharge, type StatementCycle } from "../index.js";
 
 type Event = CardPosting | StatementCharge;
@@ -305,7 +305,7 @@ export function reconcileCreditCardCycles(input: CreditCardContinuityRequest): C
         if (!bad) links.push({ fromStatementId: previous.card.statementId, toStatementId: c.statementId,
           effectiveAt: c.cycle.start, components: opening.components });
       } else if (verified.length > 0) fail("HISTORY_REQUIRED", "No continuity across a rejected predecessor");
-      const balances = { ...proposal.statementComponents };
+      let balances = proposal.statementComponents;
       let paid = Money.zero(c.currency);
       for (const p of boundary) {
         if (!checkPayment(p)) continue;
@@ -318,7 +318,7 @@ export function reconcileCreditCardCycles(input: CreditCardContinuityRequest): C
           fail("PAYMENT_MISMATCH", "Cutoff payment must match original operation/date/account/source, potential amount and allocation; later payments cannot reduce an earlier opening"); continue;
         }
         paid = paid.plus(e.amount);
-        for (const k of keys) balances[k] = balances[k].minus(e.allocation[k]);
+        balances = subtractCardPayment(balances, e.allocation);
         if (keys.some(k => balances[k].isNegative())) fail("PAYMENT_MISMATCH", "Payment cannot exceed a remaining component");
       }
       if (paid.compare(proposal.potentialPayment) > 0) fail("PAYMENT_MISMATCH", "Observed payments cannot exceed original funding authorization");

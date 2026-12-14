@@ -46,9 +46,13 @@ export function postFixedLoanJournal(
     try {
       const bank = state.accounts[domainId("account", payment.bank.accountId)]!;
       const admission = qualifyFixedLoanBankDebit(payment, event, bank.kind, amount, allocations, contract.reference);
+      const authorizationId = "authorizationId" in admission ? admission.authorizationId : undefined;
+      if (contract.reference.version === "fixed-loan-original-reference/v2" && typeof authorizationId !== "string")
+        rejectFixedLoanOriginal("Bound fixed-loan debit is missing its BANK authorization identity");
       return { kind: posting.kind, settlementId: posting.settlement.id, route: admission.pin,
         bankInventoryDigest: admission.inventoryDigest,
-        ...("authorizationId" in admission ? { bankAuthorizationId: admission.authorizationId } : {}) };
+        ...(contract.reference.version === "fixed-loan-original-reference/v2" && typeof authorizationId === "string"
+          ? { bankAuthorizationId: authorizationId } : {}) };
     } catch (error) {
       if (fixedLoanDebitDenial(error) !== undefined) {
         const reread = qualifyFixedLoanOriginal({ reference: contract.reference, runId: run.runId, scenarioId: run.scenarioId,

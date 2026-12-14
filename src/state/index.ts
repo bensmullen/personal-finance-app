@@ -229,9 +229,10 @@ export function registerFixedLoanPostingAuthority(authority: NonNullable<typeof 
 }
 
 export interface ConsumerDebtPostingEvidence {
-  readonly version: "b1-debt-posting/v1";
+  readonly version: "b1-debt-posting/v1" | "b1-debt-posting/v2";
   readonly query: import("../simulation/d2/integration/b1Shared/references.js").ConsumerDebtOriginalQuery;
   readonly issuerDigest: string;
+  readonly obligationDigest?: string;
   readonly issuerAuthorizationId?: string;
   readonly eventId: string;
   readonly liabilityId: LiabilityId;
@@ -272,7 +273,11 @@ function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPo
 function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction,
   r: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>): void {
   const e = r.evidence, { binding, run, eventAt } = e.query;
-  if (e.version !== "b1-debt-posting/v1" || e.query.version !== "b1-debt-original-query/v1" || r.nativeHousehold !== undefined ||
+  const separateHeloc = e.version === "b1-debt-posting/v2" && binding.family === "heloc" &&
+    (e.role === "original" ? e.query.issuerPurpose === "heloc_service" && e.obligationDigest === undefined
+      : e.query.issuerPurpose === "heloc_payment" && /^sha256:[a-f0-9]{64}$/.test(e.obligationDigest ?? ""));
+  if (!(separateHeloc || e.version === "b1-debt-posting/v1" && e.obligationDigest === undefined && e.query.issuerPurpose !== "heloc_payment") ||
+      e.query.version !== "b1-debt-original-query/v1" || r.nativeHousehold !== undefined ||
       r.role !== e.role || r.operationId !== e.eventId || r.householdId !== binding.householdId ||
       r.personId !== binding.personId || r.bankAccountId !== binding.bankAccountId || eventAt !== tx.date ||
       run.scenarioId !== binding.scenarioId || eventAt < run.simulationStart || eventAt >= run.simulationEnd ||
@@ -775,6 +780,11 @@ export const isOwnedHouseholdCallbackParticipant = (participant: object): boolea
   isSsaMedicareAuthorityParticipant(participant) || [...householdCallbackOwners.values()].some(owns => owns(participant));
 export const isMixedMedicareAuthorityParticipant = (participant: object): boolean =>
   householdCallbackOwners.get("medicare_routes")?.(participant) === true;
+export const isConsumerDebtOriginalParticipant = (participant: object): boolean =>
+  householdCallbackOwners.get("b1_card_original")?.(participant) === true ||
+  householdCallbackOwners.get("b1_heloc_original")?.(participant) === true;
+export const isCanonicalTaxParticipant = (participant: object): boolean =>
+  householdCallbackOwners.get("tax")?.(participant) === true;
 // Only the canonical domain-mechanics composition root installs this predicate.
 // Its separate slot leaves ordinary callback ownership and dispatch unchanged.
 let ownsDomainMechanicsParticipant: ((participant: object) => boolean) | undefined;
@@ -4636,6 +4646,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     readonly recognized: boolean; readonly settled: Money; readonly settlements: number;
   }>();
   const changedConsumerClaims = new Set<string>();
+  let consumerProofVisits = 0;
   const cardRefundTotals = previous?.cardRefundTotals.fork() ?? new PersistentStringIndex<Money>();
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
@@ -4682,6 +4693,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
       consumerBankEvents.set(key, JSON.stringify(["consumer_debt_original", proof.transaction.id]));
     }
     if (r.kind === "consumer_debt_original") {
+      consumerProofVisits++;
       const e = r.evidence, { binding } = e.query;
       const key = JSON.stringify([r.kind, binding.issuer.publisherId, binding.issuerAccountId, e.eventId]);
       if (sources.has(key)) d2Invalid("Consumer debt original reused");
@@ -4844,6 +4856,12 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
           !claim.outstandingAmount.equals(claim.originalAmount.minus(history.settled)))
         d2Invalid("Consumer debt outstanding claim differs from canonical recognition and actual posted settlements");
     }
+  }
+  if (consumerProofVisits > 0 || changedConsumerClaims.size > 0) {
+    try {
+      executionStateIndexes.get(state)?.historyMeter?.({ consumerDebtProofsValidated: consumerProofVisits,
+        consumerDebtClaimsValidated: changedConsumerClaims.size });
+    } catch { /* Instrumentation cannot change journal admission. */ }
   }
   d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, consumerIssuerAuthorizations,
     helocPrincipalCounts, consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,

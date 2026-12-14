@@ -84,10 +84,12 @@ export interface DatedPayment {
   readonly funding: { readonly fundingId: string; readonly effectiveAt: CivilDate;
     readonly amount: Money; readonly source: Source } | null;
 }
-export interface PhaseServicingRequest {
+export interface PhaseObligationRequest {
   readonly line: HelocRequest;
   readonly checkpoint: PrincipalCheckpoint;
   readonly terms: InstallmentTerms | null;
+}
+export interface PhaseServicingRequest extends PhaseObligationRequest {
   readonly payment: DatedPayment;
 }
 export type PhaseDiagnosticCode = "SOURCE_UNAVAILABLE" | "IDENTITY_MISMATCH" | "INVALID_MONEY"
@@ -105,7 +107,7 @@ export interface PhaseDiagnostic {
   readonly traceRefs: readonly string[];
 }
 interface Conditional { readonly committed: false; readonly postable: false }
-export interface PhaseProposal extends Conditional {
+export interface PhaseObligationProposal extends Conditional {
   readonly contractVersion: "d2-shared/v1";
   readonly instrumentFamily: "heloc";
   readonly householdId: string;
@@ -122,22 +124,25 @@ export interface PhaseProposal extends Conditional {
   readonly fees_due: Money;
   readonly gross_due: Money;
   readonly interestEvidence: "b1_computed" | "issuer_quoted_b1_reconciled" | "issuer_quoted_uncomputed";
-  readonly paymentStatus: DatedPayment["status"];
   readonly finalBalanceIntent: Conditional & { readonly opening: Money; readonly closingIfExecuted: Money };
+  readonly evidence: PhaseObligationRequest;
+  readonly traceRefs: readonly string[];
+}
+export interface PhaseProposal extends PhaseObligationProposal {
+  readonly paymentStatus: DatedPayment["status"];
   readonly movements: readonly (Conditional & { readonly operationId: string; readonly authorizationId: string;
     readonly sourceAccountId: string; readonly destinationAccountId: string;
     readonly principal: Money; readonly gross: Money; readonly recognition: "none" })[];
   readonly evidence: PhaseServicingRequest;
-  readonly traceRefs: readonly string[];
 }
-export interface PhaseServicingResult extends Conditional {
+export interface PhaseServicingResult<Proposal = PhaseProposal> extends Conditional {
   readonly coverage: "incomplete";
   readonly obligationCoverage: "complete" | "incomplete";
   readonly cashCoverage: "incomplete";
   readonly netWorthCoverage: "incomplete";
   readonly taxCoverage: "incomplete";
   readonly settlementCoverage: "incomplete";
-  readonly proposals: readonly PhaseProposal[];
+  readonly proposals: readonly Proposal[];
   readonly diagnostics: readonly PhaseDiagnostic[];
 }
 const freeze = <T>(v: T): T => {
@@ -152,16 +157,31 @@ const sameWindow = (a: Window, b: Window): boolean => a.start === b.start && a.e
 /** One sourced period-end installment. No calendar generation, recast, arrears,
  * capitalization, cash reservation, recognition or canonical state mutation. */
 export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseServicingResult {
-  const { line: r, checkpoint: c, payment: p, terms: t } = input;
+  const { line, terms, checkpoint, payment } = input;
+  return evaluatePhase<PhaseProposal>({ line, terms, checkpoint }, proposal => ({
+    ...proposal, paymentStatus: payment.status, evidence: { ...proposal.evidence, payment },
+    movements: payment.authorization ? [{ committed: false, postable: false, operationId: payment.operationId,
+      authorizationId: payment.authorization.authorizationId, sourceAccountId: line.bankAccountId,
+      destinationAccountId: line.liabilityAccountId, principal: proposal.principal_due, gross: proposal.gross_due, recognition: "none" }] : [],
+  }), payment);
+}
+
+export function proposeHelocPhaseObligation(input: PhaseObligationRequest): PhaseServicingResult<PhaseObligationProposal> {
+  return evaluatePhase(input, proposal => proposal);
+}
+
+function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (proposal: PhaseObligationProposal) => Proposal,
+  p?: DatedPayment): PhaseServicingResult<Proposal> {
+  const { line: r, checkpoint: c, terms: t } = input;
   const diagnostics: PhaseDiagnostic[] = [];
   const fail = (diagnosticCode: PhaseDiagnosticCode | "B1_INCOMPLETE", fact: string, s = r.source): void => {
     diagnostics.push({ diagnosticCode, sourceEntityPath: `heloc/${r.lineId}`, period: r.period,
       affectedOutput: "heloc_phase_servicing", coverage: "incomplete", missingFacts: [fact],
       ruleSnapshotId: s.ruleSnapshotId, traceRefs: [r.lineId, s.sourcePublication] });
   };
-  const result = (proposals: readonly PhaseProposal[] = []): PhaseServicingResult => {
+  const result = (proposals: readonly Proposal[] = []): PhaseServicingResult<Proposal> => {
     if (proposals.length) fail("PHYSICAL_INTEGRATION_REQUIRED", "#149 must independently admit funding, post bank/liability settlement and interest recognition, and complete cash/net-worth/tax effects");
-    return freeze<PhaseServicingResult>({
+    return freeze<PhaseServicingResult<Proposal>>({
       committed: false, postable: false, coverage: "incomplete", obligationCoverage: proposals.length ? "complete" : "incomplete",
       cashCoverage: "incomplete", netWorthCoverage: "incomplete", taxCoverage: "incomplete", settlementCoverage: "incomplete",
       proposals, diagnostics: diagnostics.sort((a, b) => {
@@ -230,12 +250,14 @@ export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseS
   if (!t) { fail("INSTALLMENT_TERMS_REQUIRED", "Verified installment calendar, allocation method and rounding required"); return result(); }
   source(t.source, r.period.start, r.period);
   source(t.source, t.dueAt);
-  source(p.source, p.effectiveAt);
-  reserve(p.operationId); reserve(p.claimId);
-  if (p.claimId !== `heloc/${r.lineId}/${r.period.start}/${r.period.endExclusive}/service`)
-    fail("DUPLICATE_CLAIM", "Servicing claim identity must be stable for this line and accrual period");
-  if (p.actorId !== r.borrowerId || p.bankAccountId !== r.bankAccountId) fail("IDENTITY_MISMATCH", "Payment must name the source-qualified borrower and bank");
-  if (!dateOK(p.effectiveAt) || !dateOK(t.dueAt) || p.effectiveAt !== t.dueAt || t.dueAt !== r.period.endExclusive
+  const serviceClaimId = `heloc/${r.lineId}/${r.period.start}/${r.period.endExclusive}/service`;
+  if (p) {
+    source(p.source, p.effectiveAt);
+    reserve(p.operationId); reserve(p.claimId);
+    if (p.claimId !== serviceClaimId) fail("DUPLICATE_CLAIM", "Servicing claim identity must be stable for this line and accrual period");
+    if (p.actorId !== r.borrowerId || p.bankAccountId !== r.bankAccountId) fail("IDENTITY_MISMATCH", "Payment must name the source-qualified borrower and bank");
+  } else reserve(serviceClaimId);
+  if (p && (!dateOK(p.effectiveAt) || p.effectiveAt !== t.dueAt) || !dateOK(t.dueAt) || t.dueAt !== r.period.endExclusive
     || r.interest.dueAt !== t.dueAt || !sameWindow(t.accrualPeriod, r.period))
     fail("INVALID_PAYMENT_DATE", "Only explicit period-end installments with matching accrual period and due dates are supported");
   if (t.convention !== "fixed_per_installment" || !["b1_daily_simple", "issuer_quoted"].includes(t.method)
@@ -243,11 +265,11 @@ export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseS
     || !r.phases.some(phase => phase.kind === t.phase.kind && sameWindow(phase, t.phase))
     || !["amortizing", "balloon"].includes(t.phase.kind))
     fail("UNSUPPORTED_SERVICING", "Sourced fixed installment with B1 rounding in an explicit repayment phase required; recast, intraperiod activity and other conventions are unsupported");
-  if (!["scheduled", "authorized", "settled"].includes(p.status)) fail("UNSUPPORTED_SERVICING", "Known payment status required");
-  if (p.status === "scheduled") {
+  if (p && !["scheduled", "authorized", "settled"].includes(p.status)) fail("UNSUPPORTED_SERVICING", "Known payment status required");
+  if (p?.status === "scheduled") {
     if (p.authorization !== null || p.funding !== null || p.observed !== null)
       fail("UNSUPPORTED_SERVICING", "Merely scheduled payments carry no authorization, funding or settlement evidence");
-  } else {
+  } else if (p) {
     if (!p.authorization || !p.funding) fail("UNFUNDED_PAYMENT", "Explicit authorization and independent sufficient gross funding evidence required");
     if (p.authorization) { reserve(p.authorization.authorizationId); source(p.authorization.source, p.effectiveAt); }
     if (p.funding) {
@@ -332,7 +354,7 @@ export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseS
   const principal = total - interest - fee;
   if (principal < 0n || principal > balance || (t.finalQuote !== null && principal !== balance)
     || (principal === 0n && balance > 0n)) fail("QUOTE_MISMATCH", "No negative amortization, over-credit, arrears or unpaid final principal permitted");
-  if (cents(t.openingPrincipal) !== balance || cents(t.closingPrincipal) !== balance - principal || cents(p.amount) !== total)
+  if (cents(t.openingPrincipal) !== balance || cents(t.closingPrincipal) !== balance - principal || p && cents(p.amount) !== total)
     fail("QUOTE_MISMATCH", "Sourced original installment cash, opening and closing balance must reconcile exactly");
   if (t.method === "issuer_quoted" && !t.allocation) fail("INSTALLMENT_TERMS_REQUIRED", "Issuer quoted principal and interest allocation with source lineage required");
   if (t.allocation) {
@@ -342,19 +364,16 @@ export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseS
   }
   if (diagnostics.length) return result();
   const evidence = { ...input, checkpoint: { ...c, history }, line: b1?.evidence ?? r };
-  return result([{ committed: false, postable: false, contractVersion: "d2-shared/v1", instrumentFamily: "heloc",
+  return result([project({ committed: false, postable: false, contractVersion: "d2-shared/v1", instrumentFamily: "heloc",
     householdId: r.householdId, personId: r.borrowerId, lineId: r.lineId, liabilityAccountId: r.liabilityAccountId, period: r.period,
-    claimId: p.claimId, interestClaimId, dueAt: t.dueAt,
+    claimId: serviceClaimId, interestClaimId, dueAt: t.dueAt,
     principal_due: money(principal), interest_due: money(interest), fees_due: money(fee), gross_due: money(total),
     interestEvidence: quotedWithoutComputation ? "issuer_quoted_uncomputed"
-      : t.method === "issuer_quoted" ? "issuer_quoted_b1_reconciled" : "b1_computed", paymentStatus: p.status,
+      : t.method === "issuer_quoted" ? "issuer_quoted_b1_reconciled" : "b1_computed",
     finalBalanceIntent: { committed: false, postable: false, opening: money(balance), closingIfExecuted: money(balance - principal) },
-    movements: p.authorization ? [{ committed: false, postable: false, operationId: p.operationId,
-      authorizationId: p.authorization.authorizationId, sourceAccountId: r.bankAccountId, destinationAccountId: r.liabilityAccountId,
-      principal: money(principal), gross: money(total), recognition: "none" }] : [],
     evidence, traceRefs: [...new Set([interestClaimId,
       ...(b1?.traceRefs ?? [r.source.ruleSnapshotId, r.interest.source.ruleSnapshotId]),
       ...(quote ? [quote.documentId, quote.source.sourcePublication] : []), ...history.map(h => h.postingId),
-      t.source.sourcePublication, p.source.sourcePublication, c.source.sourcePublication])].sort(),
-  }]);
+      t.source.sourcePublication, ...(p ? [p.source.sourcePublication] : []), c.source.sourcePublication])].sort(),
+  })]);
 }

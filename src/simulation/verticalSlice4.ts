@@ -1,4 +1,5 @@
 import { assertFixedLoanBankAllocation, postFixedLoanJournal } from "./d2/integration/fixedLoanOriginalBridge/posting.js";
+import { fixedLoanFundingBalances, observeFixedLoanBankSequence, prepareFixedLoanBankSequence } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
 import { qualifyCalculatedFixedLoanService, qualifyFixedLoanExtra, type FixedLoanOriginalReference } from "./d2/integration/fixedLoanOriginalBridge/source.js";
 import { observeStandaloneFixedLoanRun } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import { evidenceBuffer, type SummaryOperationSink } from "./r3/summarySink.js";
@@ -17,7 +18,8 @@ import { utcMonthDifference, utcMonthlyOccurrences, utcMonthlyPeriods, type Inst
 import { Money, RateBasis, RoundingPolicy, sumMoney, type Currency, type Rate } from "../values/index.js";
 import { createPrimitiveRuntimeStateStore, executePeriodWorkCandidate, type PeriodWork, type PrimitiveRuntimeStateStore } from "./period.js";
 import { createInputFingerprint, createRunMetadata, type RunContext, type RunMetadata } from "./run.js";
-import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
+import { assertConsumerDebtContention, buildHouseholdScheduledPlan, type HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
+import { indexReachability } from "./r3/ordering.js";
 
 export type HouseholdId = DomainId<"household">;
 export type PersonId = DomainId<"person">;
@@ -341,11 +343,14 @@ export const prepareVerticalSlice4Period = (
   for (const operation of operations) byInstant.set(operation.scheduledAt, [...(byInstant.get(operation.scheduledAt) ?? []), operation]);
   const descriptors = new Map(operations.map((operation) => [operation.descriptor.id, operation.descriptor]));
   for (const extra of operations.filter((operation): operation is Extract<PreparedVerticalSlice4Operation, { readonly kind: "extra_principal" }> => operation.kind === "extra_principal")) {
-    const requiredIds = operations.filter((operation): operation is Extract<PreparedVerticalSlice4Operation, { readonly kind: "required_service" }> => operation.kind === "required_service" && operation.scheduledAt === extra.scheduledAt).map((operation) => operation.descriptor.id);
+    const requiredIds = operations.filter(operation => operation.kind === "required_service" && operation.scheduledAt === extra.scheduledAt &&
+      (operation.loan === extra.loan || (operation.loan.originalSource?.version !== "fixed-loan-original-reference/v2" &&
+        extra.loan.originalSource?.version !== "fixed-loan-original-reference/v2"))).map(operation => operation.descriptor.id);
     descriptors.set(extra.descriptor.id, householdDescriptor({ ...descriptors.get(extra.descriptor.id)!, dependsOn: [...descriptors.get(extra.descriptor.id)!.dependsOn, ...requiredIds] }));
   }
   for (const instantOperations of byInstant.values()) for (const phase of ["required_service", "extra_principal"] as const) {
-    const phaseOperations = instantOperations.filter((operation) => operation.kind === phase).sort((left, right) => {
+    const phaseOperations = instantOperations.filter(operation => operation.kind === phase &&
+      operation.loan.originalSource?.version !== "fixed-loan-original-reference/v2").sort((left, right) => {
       const priority = right.loan.settlementPriority - left.loan.settlementPriority;
       return priority || left.descriptor.id.localeCompare(right.descriptor.id);
     });
@@ -357,7 +362,11 @@ export const prepareVerticalSlice4Period = (
       }
     }
   }
-  const prepared = operations.map((operation) => Object.freeze({ ...operation, descriptor: descriptors.get(operation.descriptor.id)! }));
+  const prepared = operations.map(operation => {
+    const descriptor = prepareFixedLoanBankSequence(operation.loan.originalSource, descriptors.get(operation.descriptor.id)!,
+      currentState.liabilities[operation.loan.principalLiabilityId]!.balance, runContext);
+    return Object.freeze({ ...operation, descriptor });
+  });
   return Object.freeze({ period: Object.freeze({ ...period }), state: currentState, primitiveState, descriptors: Object.freeze(prepared.map((operation) => operation.descriptor)), operations: Object.freeze(prepared), traceRefs: Object.freeze(mergeTraceRefs(traceRefs) ?? []) });
 };
 
@@ -376,6 +385,7 @@ export function executePreparedVerticalSlice4Operation(
   runContext: RunContext,
   summary?: SummaryOperationSink,
 ): ExecutedVerticalSlice4Operation | (DebtCandidate & { readonly summary?: DebtOperationSummary }) {
+  observeFixedLoanBankSequence(operation.descriptor);
   if (operation.kind === "required_service") {
     const filteredLoan: FixedAmortizingLoan = { ...operation.loan, extraPrincipalPayments: [] };
     const request: VerticalSlice4RunInput = {
@@ -409,10 +419,13 @@ export function executePreparedVerticalSlice4Operation(
   const provenanceValue: FactProvenance = createFactProvenance({ factKind: "model_generated", sourceType: "model", sourceId: operation.instruction.primitiveInstanceId, effectiveAt: operation.scheduledAt, generatedOccurrenceKey: occurrenceId });
   const right = createRight({ id: claimId(`right:extra-principal:${operation.instruction.id}:${operation.scheduledAt}`), category: classification(operation.loan).extraOption, originatingRecognitionId: recognitionId(`recognition:extra-principal-option:${operation.instruction.id}:${operation.scheduledAt}`), economicOwnerId: operation.loan.ownerId, balanceEntityId: operation.loan.principalLiabilityId, originalAmount: amount, recognizedAt: operation.scheduledAt, dueAt: operation.scheduledAt, traceRefs }, authoritativeClaimHistory(candidateState));
   const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${right.id}`), claimId: right.id, requestedAmount: amount, requestedAt: operation.scheduledAt, fundingPolicyId: operation.instruction.fundingPolicy.id, provenance: provenanceValue, traceRefs }, right);
-  const funding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(operation.loan).identityPrefix}-extra:${operation.instruction.id}:${operation.scheduledAt}`), [{ proposal, claim: right }], operation.instruction.fundingPolicy, balances(candidateState), operation.scheduledAt);
+  const boundOriginal = operation.loan.originalSource?.version === "fixed-loan-original-reference/v2"
+    ? qualifyFixedLoanExtra(operation.loan, input, runContext, operation.instruction) : undefined;
+  const debit = fixedLoanFundingBalances(candidateState, balances(candidateState), boundOriginal, operation.descriptor.id, amount);
+  const funding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(operation.loan).identityPrefix}-extra:${operation.instruction.id}:${operation.scheduledAt}`), [{ proposal, claim: right }], operation.instruction.fundingPolicy, debit.balances, operation.scheduledAt);
   const outcomes = [funding.outcome];
   const shortfalls: VerticalSlice4LiquidityShortfall[] = funding.liquidityShortfall === undefined ? [] : [{ ...funding.liquidityShortfall, origin: "extra_principal" }];
-  const diagnostics: ValidationIssue[] = funding.liquidityShortfall === undefined ? [] : [validationIssue({ severity: "warning", code: issueCodes.liquidityShortfall, message: `Voluntary extra principal could not be funded for instruction ${operation.instruction.id}`, entityType: "funding_constraint", entityId: funding.outcome.constraintId, relatedIds: [operation.instruction.fundingPolicy.id] })];
+  const diagnostics: ValidationIssue[] = funding.liquidityShortfall === undefined ? [] : [validationIssue({ severity: "warning", code: debit.debitDenied ? "FIXED_LOAN_DEBIT_PERMISSION_DENIED" : issueCodes.liquidityShortfall, message: debit.debitDenied ? "Independent BANK authorization for optional extra principal is unavailable." : `Voluntary extra principal could not be funded for instruction ${operation.instruction.id}`, entityType: "funding_constraint", entityId: funding.outcome.constraintId, relatedIds: [operation.instruction.fundingPolicy.id] })];
   if (funding.liquidityShortfall !== undefined) return Object.freeze({ state: candidateState, primitiveState, transactions: Object.freeze([]), recognitions: Object.freeze([]), settlementProposals: Object.freeze([proposal]), settlements: Object.freeze([]), effects: Object.freeze([]), constraintOutcomes: Object.freeze(outcomes), liquidityShortfalls: Object.freeze(shortfalls), diagnostics: Object.freeze(diagnostics), traceRefs });
   const resolvedFunding = resolveFunding(proposal, right, operation.instruction.fundingPolicy, balances(candidateState), operation.scheduledAt);
   const acceptedFunding = isAcceptedFundingResolution(resolvedFunding) ? resolvedFunding : periodFailure("Accepted prepayment constraint did not produce accepted funding", operation.instruction.id);
@@ -424,7 +437,7 @@ export function executePreparedVerticalSlice4Operation(
   const isAccepted = acceptedFunding;
   const effects = [createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: classification(operation.loan).extraOption, amount, occurredAt: operation.scheduledAt, sourceOccurrenceKey: occurrenceId, recognitionId: recognition.id, provenance: provenanceValue, traceRefs }), createSemanticEffect({ id: semanticEffectId(`effect:${right.id}`), kind: "claim", category: classification(operation.loan).extraOption, amount, occurredAt: operation.scheduledAt, sourceOccurrenceKey: occurrenceId, recognitionId: recognition.id, claimId: right.id, provenance: provenanceValue, traceRefs }), createSemanticEffect({ id: semanticEffectId(`effect:${settlement.id}`), kind: "settlement", category: classification(operation.loan).extraOption, amount: settlement.amount, occurredAt: operation.scheduledAt, sourceOccurrenceKey: occurrenceId, claimId: settlement.claimId, settlementId: settlement.id, provenance: provenanceValue, traceRefs })];
   const extraTx = transaction(`tx:extra-principal:${operation.instruction.id}:${operation.scheduledAt}`, operation.scheduledAt, classification(operation.loan).extraPayment, [{ posting: "debit", type: "liability", amount: settlement.amount, entityId: operation.loan.principalLiabilityId }, ...isAccepted.fundingAllocations.map((allocation): AccountingLegDraft => ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: "financing" }))], traceRefs);
-  const original = qualifyFixedLoanExtra(operation.loan, input, runContext, operation.instruction);
+  const original = boundOriginal ?? qualifyFixedLoanExtra(operation.loan, input, runContext, operation.instruction);
   postFixedLoanJournal(candidateState, extraTx, prepared.period, runContext, original, right, { kind: "extra_principal", occurrenceId, settlement });
   if (summary !== undefined) {
     summary.transaction(extraTx);
@@ -435,13 +448,20 @@ export function executePreparedVerticalSlice4Operation(
 }
 
 /** Executes every prepared VS4 operation in dependency order for one period. */
-export const executePreparedVerticalSlice4Period = (
+const executePreparedVerticalSlice4PeriodCandidate = (
   prepared: PreparedVerticalSlice4Period,
   state: AuthoritativeState,
   primitiveState: PrimitiveRuntimeStateStore,
   input: VerticalSlice4Input,
   runContext: RunContext,
 ): { readonly state: AuthoritativeState; readonly primitiveState: PrimitiveRuntimeStateStore; readonly period: VerticalSlice4PeriodResult } => {
+  if (prepared.operations.some(operation => operation.loan.originalSource?.version === "fixed-loan-original-reference/v2")) {
+    const plan = buildHouseholdScheduledPlan(prepared.descriptors, undefined);
+    if (plan.status === "invalid_model") throw new ValidationError(plan.diagnostics);
+    const reaches = indexReachability(plan.value.dependencies);
+    for (const at of new Set(prepared.descriptors.map(descriptor => descriptor.sequencingInstant)))
+      assertConsumerDebtContention(prepared.descriptors.filter(descriptor => descriptor.sequencingInstant === at), reaches);
+  }
   let finalState = state;
   let finalPrimitiveState = primitiveState;
   const executed = new Set<string>();
@@ -460,13 +480,32 @@ export const executePreparedVerticalSlice4Period = (
     const result = executePreparedVerticalSlice4Operation(prepared, next, finalState, finalPrimitiveState, input, runContext);
     finalState = result.state; finalPrimitiveState = result.primitiveState; transactions.push(...result.transactions); recognitions.push(...result.recognitions); proposals.push(...result.settlementProposals); settlements.push(...result.settlements); effects.push(...result.effects); outcomes.push(...result.constraintOutcomes); shortfalls.push(...result.liquidityShortfalls); diagnostics.push(...result.diagnostics); traceRefs.push(...result.traceRefs);
     if (result.period !== undefined) { const liability = result.period.liabilities[0]; if (liability !== undefined) { requiredResults.set(next.descriptor.id, { ...liability }); interestExpense = interestExpense.plus(result.period.interestExpense); principalReduction = principalReduction.plus(result.period.principalReduction); } }
-    if (next.kind === "extra_principal") { const required = prepared.operations.find((operation) => operation.kind === "required_service" && operation.loan.id === next.loan.id && operation.scheduledAt === next.scheduledAt); const requiredResult = required === undefined ? undefined : requiredResults.get(required.descriptor.id); const paid = principalBeforeOperation === undefined ? Money.zero(input.baseCurrency) : principalBeforeOperation.minus(finalState.liabilities[next.loan.principalLiabilityId]!.balance); if (requiredResult !== undefined && paid.isPositive()) { requiredResult.extraPrincipalPaid = requiredResult.extraPrincipalPaid.plus(paid); requiredResult.endingPrincipal = finalState.liabilities[next.loan.principalLiabilityId]!.balance; principalReduction = principalReduction.plus(paid); } }
+    if (next.kind === "extra_principal") {
+      const required = prepared.operations.find(operation => operation.kind === "required_service" &&
+        operation.loan.id === next.loan.id && operation.scheduledAt === next.scheduledAt);
+      const requiredResult = required === undefined ? undefined : requiredResults.get(required.descriptor.id);
+      const paid = principalBeforeOperation!.minus(finalState.liabilities[next.loan.principalLiabilityId]!.balance);
+      if (requiredResult !== undefined) {
+        const status = result.constraintOutcomes[0]?.status ?? (paid.isPositive() ? "fully_satisfied" : undefined);
+        if (status !== undefined) requiredResult.extraFundingStatus = status;
+        if (paid.isPositive()) {
+          requiredResult.extraPrincipalPaid = requiredResult.extraPrincipalPaid.plus(paid);
+          requiredResult.endingPrincipal = finalState.liabilities[next.loan.principalLiabilityId]!.balance;
+          principalReduction = principalReduction.plus(paid);
+        }
+      }
+    }
     executed.add(next.descriptor.id);
   }
   const liabilities = [...requiredResults.values()].map((item) => Object.freeze({ ...item }));
   const period: VerticalSlice4PeriodResult = Object.freeze({ period: Object.freeze({ ...prepared.period }), liabilities: Object.freeze(liabilities), interestExpense, principalReduction, endingPrincipal: totalLiability(finalState, input.loans, "principal", input.baseCurrency), outstandingInterest: totalLiability(finalState, input.loans, "interest", input.baseCurrency), transactions: Object.freeze(transactions), recognitions: Object.freeze(recognitions), settlementProposals: Object.freeze(proposals), settlements: Object.freeze(settlements), effects: Object.freeze(effects), constraintOutcomes: Object.freeze(outcomes), liquidityShortfalls: Object.freeze(shortfalls), statements: deriveStatements(finalState, transactions, input.baseCurrency), diagnostics: Object.freeze(diagnostics), traceRefs: Object.freeze(mergeTraceRefs(traceRefs) ?? []) });
-  observeAuthoritativeSourceHistory(finalState, runContext);
   return Object.freeze({ state: finalState, primitiveState: finalPrimitiveState, period });
+};
+
+export const executePreparedVerticalSlice4Period = (...args: Parameters<typeof executePreparedVerticalSlice4PeriodCandidate>) => {
+  const result = executePreparedVerticalSlice4PeriodCandidate(...args);
+  observeAuthoritativeSourceHistory(result.state, args[4]);
+  return result;
 };
 
 /** A sufficient all-orders first-source funding margin, using shared financial rules. */
@@ -563,7 +602,9 @@ function executeLoanPeriodCandidate(
         if (newlyDuePrincipal.isPositive()) { const recognition = createRecognitionFact({ id: recognitionId(`recognition:${classification(loan).identityPrefix}-principal-due:${loan.id}:${at}`), category: classification(loan).principalDue, amount: newlyDuePrincipal, recognizedAt: at, sourceOccurrenceKey: occurrenceId, provenance: generatedProvenance, traceRefs }, candidateState.identities.recognitionIds); registerAuthoritativeIdentity(candidateState.identities, "recognitionIds", recognition.id); recognitions.push(recognition); const obligation = createObligation({ id: claimId(`obligation:${classification(loan).identityPrefix}-principal:${loan.id}:${at}`), category: classification(loan).principalDue, originatingRecognitionId: recognition.id, economicOwnerId: loan.ownerId, balanceEntityId: loan.principalLiabilityId, originalAmount: newlyDuePrincipal, recognizedAt: at, dueAt: at, traceRefs }, authoritativeClaimHistory(candidateState)); candidateState.obligations[obligation.id] = obligation; effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: classification(loan).principalDue, amount: newlyDuePrincipal, occurredAt: at, sourceOccurrenceKey: occurrenceId, recognitionId: recognition.id, provenance: generatedProvenance, traceRefs }), createSemanticEffect({ id: semanticEffectId(`effect:${obligation.id}`), kind: "claim", category: classification(loan).principalDue, amount: newlyDuePrincipal, occurredAt: at, sourceOccurrenceKey: occurrenceId, recognitionId: recognition.id, claimId: obligation.id, provenance: generatedProvenance, traceRefs })); }
         const interestClaims = claimsFor(candidateState, loan.interestPayableLiabilityId, classification(loan).interestPayable); const principalClaims = claimsFor(candidateState, loan.principalLiabilityId, classification(loan).principalDue); const requiredClaims = [...interestClaims, ...principalClaims]; const requiredAmount = claimTotal(requiredClaims, request.input.baseCurrency); if (!requiredAmount.isPositive()) periodFailure(`Loan ${loan.id} has debt activity without required debt service`, loan.id);
         const requiredProposals = requiredClaims.map((claim) => { const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${classification(loan).identityPrefix}-required:${claim.id}:${at}`), claimId: claim.id, requestedAmount: claim.outstandingAmount, requestedAt: at, fundingPolicyId: loan.fundingPolicy.id, provenance: generatedProvenance, traceRefs }, claim); proposals.push(proposal); return { claim, proposal }; });
-        const groupFunding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(loan).identityPrefix}-required:${loan.id}:${at}`), requiredProposals, loan.fundingPolicy, balances(candidateState), at); outcomes.push(groupFunding.outcome); if (groupFunding.liquidityShortfall !== undefined) { shortfalls.push(Object.freeze({ ...groupFunding.liquidityShortfall, origin: "required_debt_service" as const })); diagnostics.push(validationIssue({ severity: "warning", code: issueCodes.liquidityShortfall, message: `Scheduled debt service could not be funded in full for loan ${loan.id}`, entityType: "funding_constraint", entityId: groupFunding.outcome.constraintId, relatedIds: [loan.fundingPolicy.id] })); }
+        const debit = fixedLoanFundingBalances(candidateState, balances(candidateState), original,
+          requiredDescriptorId(request.runContext, loan, at), requiredAmount);
+        const groupFunding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(loan).identityPrefix}-required:${loan.id}:${at}`), requiredProposals, loan.fundingPolicy, debit.balances, at); outcomes.push(groupFunding.outcome); if (groupFunding.liquidityShortfall !== undefined) { shortfalls.push(Object.freeze({ ...groupFunding.liquidityShortfall, origin: "required_debt_service" as const })); diagnostics.push(validationIssue({ severity: "warning", code: debit.debitDenied ? "FIXED_LOAN_DEBIT_PERMISSION_DENIED" : issueCodes.liquidityShortfall, message: debit.debitDenied ? "Required service is unpaid because independent BANK authorization is unavailable." : `Scheduled debt service could not be funded in full for loan ${loan.id}`, entityType: "funding_constraint", entityId: groupFunding.outcome.constraintId, relatedIds: [loan.fundingPolicy.id] })); }
         if (groupFunding.outcome.status === "fully_satisfied") assertFixedLoanBankAllocation(candidateState, original, groupFunding.potentialAllocations);
         let scheduledPrincipalPaid = Money.zero(request.input.baseCurrency);
         if (groupFunding.outcome.status === "fully_satisfied") for (const { claim, proposal } of requiredProposals) { const funding = resolveFunding(proposal, claim, loan.fundingPolicy, balances(candidateState), at); const acceptedFunding = isAcceptedFundingResolution(funding) ? funding : periodFailure("Accepted debt-service group did not produce accepted component funding", loan.id); const accepted = createSettlement({ id: settlementId(`settlement:${claim.id}:${at}`), settledAt: at, provenance: generatedProvenance, traceRefs }, acceptedFunding, claim, candidateState.identities.settlementIds); registerAuthoritativeIdentity(candidateState.identities, "settlementIds", accepted.id); settlements.push(accepted); candidateState.obligations[claim.id] = applySettlement(claim, accepted) as Obligation; const isInterest = claim.balanceEntityId === loan.interestPayableLiabilityId; effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${accepted.id}`), kind: "settlement", category: isInterest ? classification(loan).interestPayable : classification(loan).principalDue, amount: accepted.amount, occurredAt: at, claimId: accepted.claimId, settlementId: accepted.id, provenance: generatedProvenance, traceRefs })); const settlementTx = transaction(`tx:settlement:${classification(loan).identityPrefix}-${isInterest ? "interest" : "principal"}:${claim.id}:${at}`, at, isInterest ? classification(loan).interestSettlement : classification(loan).principalPayment, [{ posting: "debit", type: "liability", amount: accepted.amount, entityId: isInterest ? loan.interestPayableLiabilityId : loan.principalLiabilityId }, ...acceptedFunding.fundingAllocations.map((allocation): AccountingLegDraft => ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: isInterest ? "operating" : "financing" }))], traceRefs); postFixedLoanJournal(candidateState, settlementTx, period, request.runContext, original, claim, { kind: isInterest ? "interest_settlement" : "principal_settlement", occurrenceId, settlement: accepted }); transactions.push(settlementTx); if (!isInterest) scheduledPrincipalPaid = scheduledPrincipalPaid.plus(accepted.amount); }
@@ -579,8 +620,11 @@ function executeLoanPeriodCandidate(
       pendingExtras.sort((left, right) => right.loan.settlementPriority - left.loan.settlementPriority || left.loan.id.localeCompare(right.loan.id));
       for (const pending of pendingExtras) {
         const { loan, instruction, traceRefs, result } = pending; const principal = candidateState.liabilities[loan.principalLiabilityId]!.balance; const amount = pending.proposedAmount.compare(principal) > 0 ? principal : pending.proposedAmount; if (amount.isZero()) continue;
-        const provisionalRight = createRight({ id: claimId(`right:extra-principal:${instruction.id}:${at}`), category: classification(loan).extraOption, originatingRecognitionId: recognitionId(`recognition:extra-principal-option:${instruction.id}:${at}`), economicOwnerId: loan.ownerId, balanceEntityId: loan.principalLiabilityId, originalAmount: amount, recognizedAt: at, dueAt: at, traceRefs }, authoritativeClaimHistory(candidateState)); const provisionalProposal = createSettlementProposal({ id: settlementProposalId(`proposal:${provisionalRight.id}`), claimId: provisionalRight.id, requestedAmount: amount, requestedAt: at, fundingPolicyId: instruction.fundingPolicy.id, provenance: provenance(loan, at, result.occurrenceId), traceRefs }, provisionalRight); const prepaymentFunding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(loan).identityPrefix}-extra:${instruction.id}:${at}`), [{ proposal: provisionalProposal, claim: provisionalRight }], instruction.fundingPolicy, balances(candidateState), at); outcomes.push(prepaymentFunding.outcome); result.extraFundingStatus = prepaymentFunding.outcome.status;
-        if (prepaymentFunding.liquidityShortfall !== undefined) { shortfalls.push(Object.freeze({ ...prepaymentFunding.liquidityShortfall, origin: "extra_principal" as const })); diagnostics.push(validationIssue({ severity: "warning", code: issueCodes.liquidityShortfall, message: `Voluntary extra principal could not be funded for instruction ${instruction.id}`, entityType: "funding_constraint", entityId: prepaymentFunding.outcome.constraintId, relatedIds: [instruction.fundingPolicy.id] })); continue; }
+        const provisionalRight = createRight({ id: claimId(`right:extra-principal:${instruction.id}:${at}`), category: classification(loan).extraOption, originatingRecognitionId: recognitionId(`recognition:extra-principal-option:${instruction.id}:${at}`), economicOwnerId: loan.ownerId, balanceEntityId: loan.principalLiabilityId, originalAmount: amount, recognizedAt: at, dueAt: at, traceRefs }, authoritativeClaimHistory(candidateState)); const provisionalProposal = createSettlementProposal({ id: settlementProposalId(`proposal:${provisionalRight.id}`), claimId: provisionalRight.id, requestedAmount: amount, requestedAt: at, fundingPolicyId: instruction.fundingPolicy.id, provenance: provenance(loan, at, result.occurrenceId), traceRefs }, provisionalRight);
+        const debit = fixedLoanFundingBalances(candidateState, balances(candidateState), pending.original,
+          extraDescriptorId(request.runContext, loan, instruction, at), amount);
+        const prepaymentFunding = resolveAllOrNothingFunding(fundingConstraintId(`${classification(loan).identityPrefix}-extra:${instruction.id}:${at}`), [{ proposal: provisionalProposal, claim: provisionalRight }], instruction.fundingPolicy, debit.balances, at); outcomes.push(prepaymentFunding.outcome); result.extraFundingStatus = prepaymentFunding.outcome.status;
+        if (prepaymentFunding.liquidityShortfall !== undefined) { shortfalls.push(Object.freeze({ ...prepaymentFunding.liquidityShortfall, origin: "extra_principal" as const })); diagnostics.push(validationIssue({ severity: "warning", code: debit.debitDenied ? "FIXED_LOAN_DEBIT_PERMISSION_DENIED" : issueCodes.liquidityShortfall, message: debit.debitDenied ? "Independent BANK authorization for optional extra principal is unavailable." : `Voluntary extra principal could not be funded for instruction ${instruction.id}`, entityType: "funding_constraint", entityId: prepaymentFunding.outcome.constraintId, relatedIds: [instruction.fundingPolicy.id] })); continue; }
         const extraOccurrenceId = generatedOccurrenceKey({ scenarioId: request.runContext.scenarioId, primitiveInstanceId: instruction.primitiveInstanceId, scheduledAt: at, semanticEffectType: "extra-principal-payment", economicTargetId: loan.principalLiabilityId }); registerAuthoritativeIdentity(candidateState.identities, "generatedOccurrenceKeys", extraOccurrenceId); const extraProvenance: FactProvenance = createFactProvenance({ factKind: "model_generated", sourceType: "model", sourceId: instruction.primitiveInstanceId, effectiveAt: at, generatedOccurrenceKey: extraOccurrenceId }); const recognition = createRecognitionFact({ id: recognitionId(`recognition:extra-principal-option:${instruction.id}:${at}`), category: classification(loan).extraOption, amount, recognizedAt: at, sourceOccurrenceKey: extraOccurrenceId, provenance: extraProvenance, traceRefs }, candidateState.identities.recognitionIds); registerAuthoritativeIdentity(candidateState.identities, "recognitionIds", recognition.id); recognitions.push(recognition); const right = createRight({ id: claimId(`right:extra-principal:${instruction.id}:${at}`), category: classification(loan).extraOption, originatingRecognitionId: recognition.id, economicOwnerId: loan.ownerId, balanceEntityId: loan.principalLiabilityId, originalAmount: amount, recognizedAt: at, dueAt: at, traceRefs }, authoritativeClaimHistory(candidateState)); candidateState.obligations[right.id] = right; const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${right.id}`), claimId: right.id, requestedAmount: amount, requestedAt: at, fundingPolicyId: instruction.fundingPolicy.id, provenance: extraProvenance, traceRefs }, right); proposals.push(proposal); effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: classification(loan).extraOption, amount, occurredAt: at, sourceOccurrenceKey: extraOccurrenceId, recognitionId: recognition.id, provenance: extraProvenance, traceRefs }), createSemanticEffect({ id: semanticEffectId(`effect:${right.id}`), kind: "claim", category: classification(loan).extraOption, amount, occurredAt: at, sourceOccurrenceKey: extraOccurrenceId, recognitionId: recognition.id, claimId: right.id, provenance: extraProvenance, traceRefs })); const funding = resolveFunding(proposal, right, instruction.fundingPolicy, balances(candidateState), at); const acceptedFunding = isAcceptedFundingResolution(funding) ? funding : periodFailure("Accepted prepayment constraint did not produce accepted funding", instruction.id); const accepted = createSettlement({ id: settlementId(`settlement:${right.id}`), settledAt: at, provenance: extraProvenance, traceRefs }, acceptedFunding, right, candidateState.identities.settlementIds); registerAuthoritativeIdentity(candidateState.identities, "settlementIds", accepted.id); settlements.push(accepted); candidateState.obligations[right.id] = applySettlement(right, accepted) as Right; effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${accepted.id}`), kind: "settlement", category: classification(loan).extraOption, amount: accepted.amount, occurredAt: at, sourceOccurrenceKey: extraOccurrenceId, claimId: accepted.claimId, settlementId: accepted.id, provenance: extraProvenance, traceRefs })); const extraTx = transaction(`tx:extra-principal:${instruction.id}:${at}`, at, classification(loan).extraPayment, [{ posting: "debit", type: "liability", amount: accepted.amount, entityId: loan.principalLiabilityId }, ...acceptedFunding.fundingAllocations.map((allocation): AccountingLegDraft => ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: "financing" }))], traceRefs); postFixedLoanJournal(candidateState, extraTx, period, request.runContext, pending.original, right, { kind: "extra_principal", occurrenceId: extraOccurrenceId, settlement: accepted }); transactions.push(extraTx); result.extraPrincipalPaid = accepted.amount; result.endingPrincipal = candidateState.liabilities[loan.principalLiabilityId]!.balance; principalReduction = principalReduction.plus(accepted.amount);
       }
     }
@@ -598,7 +642,9 @@ const runVerticalSlice4Internal = (request: VerticalSlice4RunInput): VerticalSli
   let state = cloneAuthoritativeState(request.openingState); let primitiveState = initialPrimitiveState; const committed: VerticalSlice4PeriodResult[] = []; const runDiagnostics: ValidationIssue[] = [];
   for (const period of periods) try {
     const prepared = prepareVerticalSlice4Period(request.runContext, request.input, period, state, primitiveState);
-    const candidate = executeLoanPeriodCandidate(request, period, state, primitiveState, prepared);
+    const candidate = request.input.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2")
+      ? executePreparedVerticalSlice4PeriodCandidate(prepared, state, primitiveState, request.input, request.runContext)
+      : executeLoanPeriodCandidate(request, period, state, primitiveState, prepared);
     state = candidate.state; primitiveState = candidate.primitiveState;
     committed.push(candidate.period); runDiagnostics.push(...candidate.period.diagnostics);
   } catch (error) { if (!(error instanceof ValidationError)) throw error; runDiagnostics.push(...error.issues);

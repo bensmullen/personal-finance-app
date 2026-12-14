@@ -24,7 +24,7 @@ const day = civilDate;
 const at = (date: string) => instant(`${date}T00:00:00.000Z`);
 const start = "2026-01-01", end = "2026-03-01";
 const line = uuid(701), card = uuid(702), student = uuid(703);
-const lineBank = bank(6), cardBank = bank(7), studentBank = bank(8);
+const lineBank = bank(6), separateCardBank = bank(7), studentBank = bank(8);
 
 it("runs compiled issuer debt alongside mixed Medicare for two canonical members", () => {
   const identity = runId(uuid(7010));
@@ -39,20 +39,32 @@ it("runs compiled issuer debt alongside mixed Medicare for two canonical members
     issuer: "synthetic-route-run-publisher", status: "active", publishedAt: published, knownAt: published,
     selection: { ...run, householdId: household, baseCurrency: "USD", months: months.map(({ monthKey, digest }) => ({ monthKey, descriptorDigest: digest })) } }]);
   const medicare = createMixedMedicareRouteParticipant({ scope: readMedicareRouteRunScope(context).reference!, descriptors: months });
+  for (const mode of ["separate", "shared_dependency", "shared_contention", "later_draw"] as const)
+    runCombinedCase(mode, context, medicare);
+});
+
+function runCombinedCase(mode: "separate" | "shared_dependency" | "shared_contention" | "later_draw",
+  context: ReturnType<typeof createRunContext>, medicare: ReturnType<typeof createMixedMedicareRouteParticipant>) {
+  const shared = mode !== "separate";
+  const cardBank = shared ? lineBank : separateCardBank;
+  const { runId: identity, baseCurrency: _currency, versions: _versions, ...rest } = context;
+  const run = { ...rest, runId: identity };
   const sourceRef = (family: ConsumerDebtSourceBinding["family"], id: string, owner: string, account: string): ConsumerDebtSourceBinding => ({
     version: "b1-debt-source/v1", family, liabilityId: id, householdId: household, personId: owner, legalOwnerId: owner, bankAccountId: account,
     scenarioId: context.scenarioId, issuerId: `combined-issuer-${family}`, issuerAccountId: `combined-account-${family}`,
-    issuer: { publisherId: `combined-issuer-${family}`, locator: "original", revisionId: "1" },
-    bank: { publisherId: `combined-bank-${family}`, locator: "permission", revisionId: "1" },
+    issuer: { publisherId: `combined-issuer-${family}:${mode}`, locator: "original", revisionId: "1" },
+    bank: { publisherId: `combined-bank-${family}:${mode}`, locator: "permission", revisionId: "1" },
   });
   const lineRef = sourceRef("heloc", line, person(0), lineBank), cardRef = sourceRef("credit_card", card, person(0), cardBank);
   const studentRef = sourceRef("student", student, person(1), studentBank);
-  installWorkerPublishers(lineRef, identity, context.simulationEnd);
+  installWorkerPublishers(lineRef, identity, context.simulationEnd,
+    shared ? { drawDay: mode === "later_draw" ? "12" : "11", time: "00:00:00.000Z" } : false);
   let model = addPersonalObject(createEmptyPersonalDraft(uuid(700)), "Household", household, { name: "Two member fixture",
     household_type: "couple", formation_date: "2000-01-01", members: [person(0), person(1)], filing_status: "married_joint", primary_jurisdiction: "US-NY" });
   for (const [index, id] of [person(0), person(1)].entries()) model = addPersonalObject(model, "Person", id, { first_name: `Member ${index}`,
     last_name: "Synthetic", household_id: household, date_of_birth: "1950-01-02", residence_jurisdiction: "US-NY" });
-  for (const [id, owner, cash] of [[lineBank, person(0), "2000"], [cardBank, person(0), "100"], [studentBank, person(1), "1000"]] as const)
+  for (const [id, owner, cash] of [[lineBank, person(0), shared ? "0" : "2000"],
+    ...(shared ? [] : [[separateCardBank, person(0), "100"]] as const), [studentBank, person(1), "1000"]] as const)
     model = addPersonalObject(model, "Account", id, { name: `Debt funding ${id}`, account_type: "checking", owner_id: owner, opening_date: start, opening_balance: cash });
   for (const [binding, opening] of [[lineRef, "0"], [cardRef, "1000"], [studentRef, "1000"]] as const)
     model = addPersonalObject(model, "Liability", binding.liabilityId, { name: binding.family, liability_type: binding.family,
@@ -103,6 +115,7 @@ it("runs compiled issuer debt alongside mixed Medicare for two canonical members
     start: day(start), endExclusive: day(end), ruleSnapshotId: "combined:card-statement", asOf: day(start) };
   const cycle = { start: day(start), endExclusive: day("2026-02-01") };
   const chargeAt = at("2026-01-30"), serviceAt = at("2026-02-11");
+  const debitAmount = money(shared ? "600" : "20");
   const original: ConsumerCardCycleOriginal = { version: "b1-card-cycle-document/v1", postingInstants: [{ postingId: "charge", effectiveAt: chargeAt }],
     statement: { statementId: "combined-card-month", instrumentFamily: "credit_card", cycle, statementDate: day("2026-02-01"), dueDate: day("2026-02-20"),
       householdId: household, personId: person(0), issuerId: cardRef.issuerId, cardAccountId: cardRef.issuerAccountId, currency: USD, statementSource: cardSource,
@@ -114,13 +127,14 @@ it("runs compiled issuer debt alongside mixed Medicare for two canonical members
   const payment: ConsumerCardPaymentOriginal = { version: "b1-card-payment-document/v1", statementEventAt: chargeAt, statementId: original.statement.statementId,
     effectiveAt: serviceAt, issuerAuthorizationId: "combined-issuer-payment", payment: { operationId: "combined-card-service", payerId: person(0),
       sourceAccountId: cardBank, effectiveAt: day("2026-02-11"), source: cardSource, balanceConvention: "statement_only_no_intervening_activity",
-      funding: { kind: "requested", amount: money("20") } }, allocationPolicy: { kind: "issuer_order", order: ["interest", "fees", "principal"], source: cardSource },
-    authorizedAllocation: { principal: money("0"), interest: money("20"), fees: money("0") } };
+      funding: { kind: "requested", amount: debitAmount } }, allocationPolicy: { kind: "issuer_order", order: ["interest", "fees", "principal"], source: cardSource },
+    authorizedAllocation: { principal: money(shared ? "580" : "0"), interest: money("20"), fees: money("0") } };
   publisher(cardRef, "issuer", query => query.issuerPurpose === "card_payment" ? query.eventAt >= at("2026-02-01") ? payment : undefined
     : query.eventAt < at("2026-02-01") ? original : undefined);
   publisher(cardRef, "bank", query => query.eventAt === serviceAt ? { householdId: household, personId: person(0), accountId: cardBank,
     accountOwnerId: person(0), accountKind: "checking", authorization: { authorizationId: "combined-bank-payment", direction: "debit",
-      eventId: payment.payment.operationId, eventAt: serviceAt, amount: money("20") } } : undefined);
+      eventId: payment.payment.operationId, eventAt: serviceAt, amount: debitAmount,
+      ...(mode === "shared_dependency" ? { dependsOn: ["worker-draw-500:2026-02"] } : {}) } } : undefined);
   const compiled = compileHouseholdKernelForRun(model, compiler, context);
   if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
   const opening = compiled.value.executable.reconciledOpeningState;
@@ -138,15 +152,34 @@ it("runs compiled issuer debt alongside mixed Medicare for two canonical members
     const detail = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
     const summary = runHouseholdKernel({ kernel, runContext: context });
     const reference = runReference({ compiled: kernel.executable, runContext: context });
-    expect(detail.periods, JSON.stringify(detail.diagnostics)).toHaveLength(2);
-    expect([lineBank, cardBank, studentBank].map(id => detail.state.accounts[id]!.cash.amount.toString())).toEqual(["2500", "80", "0"]);
-    expect([line, card, student].map(id => detail.state.liabilities[id]!.balance.amount.toString())).toEqual(["500", "1000", "0"]);
+    const contention = mode === "shared_contention";
+    expect(detail.periods, JSON.stringify(detail.diagnostics)).toHaveLength(contention ? 1 : 2);
+    const expected = {
+      separate: { cash: ["2500", "80", "0"], debt: ["500", "1000", "0"] },
+      shared_dependency: { cash: ["400", "400", "0"], debt: ["1000", "420", "0"] },
+      shared_contention: { cash: ["500", "500", "500"], debt: ["500", "1020", "500"] },
+      later_draw: { cash: ["1000", "1000", "0"], debt: ["1000", "1020", "0"] },
+    }[mode];
+    expect([lineBank, cardBank, studentBank].map(id => detail.state.accounts[id]!.cash.amount.toString())).toEqual(expected.cash);
+    expect([line, card, student].map(id => detail.state.liabilities[id]!.balance.amount.toString())).toEqual(expected.debt);
     expect(detail.state.medicareRouteMonths).toBeDefined();
     expect(detail.periods[0]!.statements.financingCashFlow.equals(money("0"))).toBe(true);
     const observed = canonicalSerialize({ state: detail.state, statements: detail.periods.map(period => period.statements) });
     if (signature !== undefined) expect(observed).toBe(signature);
     signature = observed;
     for (const result of [summary, reference]) expect(canonicalSerialize({ state: result.state, statements: result.periods.map(period => period.statements) })).toBe(observed);
-    expect(detail.state.liabilities[domainId("liability", student)]!.balance.isZero()).toBe(true);
+    expect(detail.state.liabilities[domainId("liability", student)]!.balance.isZero()).toBe(!contention);
+    if (contention) expect(detail.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "HOUSEHOLD_CONTENTION_UNRESOLVED" }),
+    ]));
   }
-});
+  if (mode === "separate") {
+    for (const id of ["b1_card_original", "tax"]) {
+      expect(participants.some(participant => participant.id === id)).toBe(true);
+      const forged = participants.map(participant => participant.id === id ? { ...participant } : participant);
+      expect(() => runHouseholdKernel({ kernel: applyHouseholdExecutionOverlay(compiled.value.kernel,
+        { participants: forged, reconciledOpeningState: state }, context), runContext: context, resultTier: "detail" }))
+        .toThrow(/independently owned canonical participants/);
+    }
+  }
+}

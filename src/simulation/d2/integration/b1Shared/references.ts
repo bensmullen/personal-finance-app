@@ -46,7 +46,7 @@ export interface ConsumerDebtOriginalQuery {
   readonly binding: ConsumerDebtSourceBinding;
   readonly run: ConsumerDebtRunScope;
   readonly eventAt: Instant;
-  readonly issuerPurpose?: "card_payment" | "heloc_service";
+  readonly issuerPurpose?: "card_payment" | "heloc_service" | "heloc_payment";
   readonly bankEvent?: { readonly eventId: string; readonly direction: "credit" | "debit" };
 }
 

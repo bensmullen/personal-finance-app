@@ -190,6 +190,10 @@ const snapshot = <T>(v: T): T => {
   return Object.freeze(Object.fromEntries(Object.entries(v).map(([k, item]) => [k, snapshot(item)]))) as T;
 };
 const components: readonly Component[] = ["principal", "interest", "fees"];
+export function subtractCardPayment(balance: PaymentSplit, allocation: PaymentSplit): PaymentSplit {
+  return { principal: balance.principal.minus(allocation.principal), interest: balance.interest.minus(allocation.interest),
+    fees: balance.fees.minus(allocation.fees) };
+}
 const total = (s: PaymentSplit): Money => s.principal.plus(s.interest).plus(s.fees);
 const min = (a: Money, b: Money): Money => a.compare(b) < 0 ? a : b;
 const postingOrder = (a: Posting, b: Posting): number => ordered(a.effectiveAt, b.effectiveAt)
@@ -216,17 +220,22 @@ export function proposeCreditCardRecognition(request: { readonly period: Stateme
     statementCoverage: diagnostics.length ? "incomplete" as const : "complete" as const });
 }
 
-function evaluateStatements(request: { readonly period: StatementCycle; readonly cards: readonly CreditCardStatementOriginal[] },
+function hasCardService(card: CreditCardStatementOriginal): card is CreditCardStatement {
+  return "payment" in card && typeof card.payment === "object" && card.payment !== null &&
+    "allocationPolicy" in card && typeof card.allocationPolicy === "object" && card.allocationPolicy !== null;
+}
+
+function evaluateStatements(request: RevolvingRequest | { readonly period: StatementCycle; readonly cards: readonly CreditCardStatementOriginal[] },
   includePayment: boolean): { proposals: readonly CardProposal[]; originals: readonly CardRecognitionProposal[]; diagnostics: readonly RevolvingDiagnostic[] } {
   if (!periodOK(request.period)) throw new Error("Evaluation period must be a valid half-open civil-date cycle");
   const proposals: CardProposal[] = [];
   const originals: CardRecognitionProposal[] = [];
   const diagnostics: RevolvingDiagnostic[] = [];
   const cards = [...request.cards].sort((a, b) => ordered(a.cardAccountId, b.cardAccountId) || ordered(a.statementId, b.statementId));
-  const paymentIds = includePayment ? (cards as readonly CreditCardStatement[]).map(c => c.payment?.operationId ?? "") : [];
+  const paymentIds = includePayment ? cards.filter(hasCardService).map(c => c.payment.operationId) : [];
   const proposedRecognitionIds = cards.flatMap(c => recognitionIds(c));
   for (const c of cards) {
-    const service = includePayment ? c as CreditCardStatement : undefined;
+    const service = includePayment && hasCardService(c) ? c : undefined;
     const payment = service?.payment;
     const allocationPolicy = service?.allocationPolicy;
     const errors = new Set<RevolvingDiagnosticCode>();
@@ -335,7 +344,7 @@ function evaluateStatements(request: { readonly period: StatementCycle; readonly
         case "ordinary_fee": balances.fees = balances.fees.plus(p.amount); break;
         case "payment":
           if (!total(p.allocation).equals(p.amount)) fail("STATEMENT_MISMATCH", "prior issuer payment split must equal payment", p.source);
-          for (const k of components) balances[k] = balances[k].minus(p.allocation[k]);
+          Object.assign(balances, subtractCardPayment(balances, p.allocation));
           break;
       }
       if (components.some(k => balances[k].isNegative())) fail("NEGATIVE_BALANCE", "refund/payment cannot exceed outstanding component; credit balances unsupported", p.source);

@@ -125,9 +125,10 @@ describe("D2-B phase 1 canonical fixed consumer-loan admission", () => {
       { authorizationId: "optional", eventId: `liability-extra:${instruction.id}:${optional}`, amount: money("25") },
     ];
     let bankDay = at;
+    let bankPermission = true;
     registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => {
       if (query.run.runId !== identity || query.eventAt !== at) return undefined;
-      const auth = authorizations.find(row => row.eventId === query.bankEvent?.eventId);
+      const auth = bankPermission ? authorizations.find(row => row.eventId === query.bankEvent?.eventId) : undefined;
       return { version: "b1-debt-original-inventory/v1", query, kind: "bank", checkedAt: asOf, completeThrough: dataCutoff,
         completeness: "complete", revisions: [{ ...revision, original: { householdId: ids.household, personId: ids.person,
           accountId: ids.cash, accountOwnerId: preview.openingState.accounts[ids.cash]!.ownerId, accountKind: "checking",
@@ -138,12 +139,19 @@ describe("D2-B phase 1 canonical fixed consumer-loan admission", () => {
     expect(issuerReads).toBe(0);
     const result = runPersonalForecast(draft, configured);
     expect(result).toMatchObject({ status: "completed", scope: "liabilities", liabilityOccurrences: [{
-      contractualPayment: { amount: "444.24" }, currentInterestExpense: { amount: "50" },
-      scheduledPrincipalPaid: { amount: expected.paid }, extraPrincipalPaid: { amount: expected.extraPaid },
-      endingPrincipal: { amount: expected.ending }, outstandingInterest: { amount: expected.payable },
+      contractualPayment: { exact: "444.24", currency: "USD" }, currentInterestExpense: { exact: "50", currency: "USD" },
+      scheduledPrincipalPaid: { exact: expected.paid, currency: "USD" }, extraPrincipalPaid: { exact: expected.extraPaid, currency: "USD" },
+      endingPrincipal: { exact: expected.ending, currency: "USD" }, outstandingInterest: { exact: expected.payable, currency: "USD" },
     }] });
     expect(issuerReads).toBeGreaterThan(0);
     if (expected.cash === "1000") {
+      bankPermission = false;
+      expect(runPersonalForecast(draft, configured)).toMatchObject({ scope: "liabilities", liabilityOccurrences: [{
+        currentInterestExpense: { exact: "50", currency: "USD" }, outstandingInterest: { exact: "50", currency: "USD" },
+        scheduledPrincipalPaid: { exact: "0", currency: "USD" }, extraPrincipalPaid: { exact: "0", currency: "USD" },
+        endingPrincipal: { exact: "5000", currency: "USD" },
+      }], diagnostics: expect.arrayContaining([expect.objectContaining({ code: "FIXED_LOAN_DEBIT_PERMISSION_DENIED" })]) });
+      bankPermission = true;
       bankDay = instant("2026-01-16T00:00:00.000Z");
       expect(runPersonalForecast(draft, configured)).toMatchObject({ status: "incomplete", liabilityOccurrences: [],
         diagnostics: expect.arrayContaining([expect.objectContaining({ code: "B1_DEBT_ORIGINAL_NOT_ADMITTED" })]) });

@@ -21,7 +21,8 @@ const open = date("2026-01-01"), close = date("2026-02-01");
 const at = instant("2026-01-10T15:00:00.000Z");
 const opening = instant(`${open}T00:00:00.000Z`), end = instant(`${close}T00:00:00.000Z`);
 
-export function installWorkerPublishers(binding = workerBinding, runIdentity = identity, horizonEnd = end): void {
+export function installWorkerPublishers(binding = workerBinding, runIdentity = identity, horizonEnd = end,
+  repeat: boolean | { readonly drawDay: string; readonly time: string } = false) {
   const source: Source = { householdId: binding.householdId, personId: binding.personId, lineId: binding.issuerAccountId,
     liabilityAccountId: binding.liabilityId, bankAccountId: binding.bankAccountId, ruleSnapshotId: "signed-worker-heloc/v1",
     jurisdiction: "US-test", sourcePublication: "Independent synthetic publisher fixture", publishedAt: date("2025-12-01"),
@@ -47,20 +48,47 @@ export function installWorkerPublishers(binding = workerBinding, runIdentity = i
     query.run.simulationStart === opening && query.run.simulationEnd === horizonEnd;
   const revision = { status: "active" as const, revisionId: "1", effectiveFrom: opening, effectiveUntil: horizonEnd,
     publishedAt: instant("2025-12-02T14:00:00.000Z"), knownAt: instant("2025-12-02T14:01:00.000Z") };
+  const byMonth = new Map([[opening.slice(0, 7), original]]);
+  if (repeat) {
+    const lastStart = new Date(horizonEnd);
+    lastStart.setUTCMonth(lastStart.getUTCMonth() - 1);
+    for (let index = 1, start = new Date(end); start <= lastStart; index++, start.setUTCMonth(start.getUTCMonth() + 1)) {
+      const month = start.toISOString().slice(0, 7);
+      const period = utcMonthlyPeriods(instant(start.toISOString()), 1)[0]!;
+      const day = date(`${month}-${repeat === true ? "10" : repeat.drawDay}`);
+      const first = date(period.start.slice(0, 10)), next = date(period.end.slice(0, 10));
+      const operationId = `worker-draw-500:${month}`;
+      byMonth.set(month, { ...original, drawInstants: [{ operationId, effectiveAt: instant(`${day}T${repeat === true ? "15:00:00.000Z" : repeat.time}`) }],
+        request: { ...original.request, period: { start: first, endExclusive: next },
+          creditLimit: money("20000"), openingPrincipal: money(String(index * 500)),
+          rate: { ...original.request.rate!, priorResetAt: first }, interest: { ...original.request.interest, dueAt: next },
+          events: [{ ...original.request.events[0]!, operationId, effectiveAt: day, authorizationId: `issuer:${operationId}` }],
+        } });
+    }
+  }
+  const counts = { issuer: 0, bank: 0 };
+  const withdrawn = new Set<string>();
   registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
-    if (!matches(query) || query.binding.issuer.locator !== binding.issuer.locator || query.issuerPurpose !== undefined ||
-        (query.eventAt !== opening && query.eventAt !== at)) return undefined;
+    counts.issuer++;
+    const original = byMonth.get(query.eventAt.slice(0, 7));
+    if (!original || !matches(query) || query.binding.issuer.locator !== binding.issuer.locator || query.issuerPurpose !== undefined ||
+        withdrawn.has(query.eventAt.slice(0, 7)) || (query.eventAt.slice(8) !== "01T00:00:00.000Z" &&
+        query.eventAt !== original.drawInstants[0]!.effectiveAt)) return undefined;
     return { version: "b1-debt-original-inventory/v1", kind: "issuer", query, checkedAt: opening, completeThrough: opening,
       completeness: "complete", revisions: [{ ...revision, original }] };
   } });
   registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => {
-    if (!matches(query) || query.binding.bank.locator !== binding.bank.locator || query.eventAt !== at || query.bankEvent?.eventId !== "worker-draw-500") return undefined;
+    counts.bank++;
+    const draw = byMonth.get(query.eventAt.slice(0, 7))?.drawInstants[0];
+    if (!draw || !matches(query) || query.binding.bank.locator !== binding.bank.locator ||
+        query.eventAt !== draw.effectiveAt || query.bankEvent?.eventId !== draw.operationId) return undefined;
     return { version: "b1-debt-original-inventory/v1", kind: "bank", query, checkedAt: opening, completeThrough: opening, completeness: "complete",
       revisions: [{ ...revision, original: { householdId: binding.householdId, personId: binding.personId, accountId: binding.bankAccountId,
-        accountOwnerId: binding.personId, accountKind: "checking", authorization: { authorizationId: "worker-bank-credit", eventId: "worker-draw-500",
-          eventAt: at, direction: "credit", amount: money("500") } } }],
+        accountOwnerId: binding.personId, accountKind: "checking", authorization: { authorizationId: `bank:${draw.operationId}`, eventId: draw.operationId,
+          eventAt: draw.effectiveAt, direction: "credit", amount: money("500") } } }],
     };
   } });
+  return { counts, originals: [...byMonth.values()], withdraw: (month: string) => { withdrawn.add(month); } };
 }
 
 export function workerRequest(months = 1, distinctPublishers = false): ForecastWorkerRequest {

@@ -1,8 +1,11 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
 import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
-import { restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact, type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
+import { hasBoundConsumerDebt, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
+  type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
 import { observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
+import { canonicalSerialize } from "../simulation/run.js";
+import type { ConsumerDebtPostingEvidence } from "../state/index.js";
 import { instant } from "../time/index.js";
 import { Currency, Money, decimal, RoundingPolicy } from "../values/index.js";
 import { createForecastDiagnosticEquality, createForecastDiagnosticTransport, validateForecastCatalogTable, type ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
@@ -45,7 +48,8 @@ export interface HouseholdEvidenceRequest extends HouseholdEvidenceSelection {
 
 type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
 type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
-type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"] };
+type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
+  readonly consumerDebtFor: (transaction: EvidenceReplay["periods"][number]["transactions"][number]) => ConsumerDebtPostingEvidence | undefined };
 // At most 24 detailed periods per verified source. Keep only the closing loan
 // balances, not the replay's full closing state or identity/posting archives.
 // Readers restore/check the exact portable wire before looking up this cache.
@@ -61,7 +65,16 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
   if (cached) { cache.delete(key); cache.set(key, cached); evidencePhase(observation, "replay_cached"); observeHouseholdForecastSources(basis); return cached; }
   const replay = replayHouseholdForecastWindow(basis, { start: instant(start), end: instant(end) }, undefined,
     (phase, counts) => { try { observation?.phase?.(phase, counts); } catch { /* Observation only. */ } });
-  const boundedReplay = Object.freeze({ periods: replay.periods, closingLiabilities: replay.state.liabilities });
+  const debt = new WeakMap<EvidenceReplay["periods"][number]["transactions"][number], ConsumerDebtPostingEvidence>();
+  for (const period of replay.periods) for (const transaction of period.transactions) {
+    const proof = replay.state.d2PostedTransactions?.[transaction.id];
+    if (proof?.registration.kind !== "consumer_debt_original") continue;
+    if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction))
+      throw new Error("Selected debt transaction does not match its admitted journal");
+    debt.set(transaction, proof.registration.evidence);
+  }
+  const boundedReplay = Object.freeze({ periods: replay.periods, closingLiabilities: replay.state.liabilities,
+    consumerDebtFor: (transaction: EvidenceReplay["periods"][number]["transactions"][number]) => debt.get(transaction) });
   if (cache.size === 2) cache.delete(cache.keys().next().value!);
   cache.set(key, boundedReplay);
   evidenceWindows.set(basis, cache);
@@ -70,11 +83,21 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
 
 /** Monthly and mortgage readers share only already verified original detail. */
 export function householdEvidenceMonth(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver): EvidenceReplay["periods"] {
+  return householdEvidenceMonthWithJournal(basis, start, end, observation).periods;
+}
+
+export function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver):
+  Pick<EvidenceWindow, "periods" | "consumerDebtFor"> {
   for (const boundedReplay of evidenceWindows.get(basis)?.values() ?? []) {
     const period = boundedReplay.periods.find(period => period.period.start === start && period.period.end === end);
-    if (period) { evidencePhase(observation, "replay_cached"); observeHouseholdForecastSources(basis); return Object.freeze([period]); }
+    if (period) {
+      evidencePhase(observation, "replay_cached");
+      observeHouseholdForecastSources(basis);
+      return { periods: Object.freeze([period]), consumerDebtFor: boundedReplay.consumerDebtFor };
+    }
   }
-  return evidenceWindow(basis, start, end, observation).periods;
+  const { periods, consumerDebtFor } = evidenceWindow(basis, start, end, observation);
+  return { periods, consumerDebtFor };
 }
 
 export function householdEvidenceProof(points: readonly HouseholdForecastPoint[]): HouseholdEvidenceProof | undefined {
@@ -195,7 +218,12 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   const measurements = evidenceSelectionMeasurements(original, startIndex, restored.length);
   observeHouseholdForecastSources(original);
   assertProof();
-  return { points: restored, measurements, original, version, assertProof };
+  const reobserveConsumerDebt = hasBoundConsumerDebt(original.replay.kernel.executable) ? () => {
+    assertProof();
+    observeHouseholdForecastSources(original);
+    assertProof();
+  } : undefined;
+  return { points: restored, measurements, original, version, assertProof, reobserveConsumerDebt };
 }
 
 export interface MortgageMonth {
@@ -266,15 +294,17 @@ export function inspectMortgageWindow(points: readonly HouseholdForecastPoint[],
 /** Worker composition keeps the decoded basis inside the application reader. */
 export function inspectSelectedMortgageWindow(proof: HouseholdEvidenceProof, request: HouseholdEvidenceRequest,
   catalogs: ForecastCatalogTable | undefined, observation: HouseholdEvidenceObserver, model: PortableModelEnvelope | undefined,
-  onRestored: (measurements: HouseholdEvidenceMeasurements) => void): MortgageWindow {
+  onRestored: (measurements: HouseholdEvidenceMeasurements, reobserveConsumerDebt?: () => void) => void): MortgageWindow {
   const liabilityId = request.liabilityId;
-  const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
+  const { points, measurements, original, version, assertProof, reobserveConsumerDebt } = restoreHouseholdEvidenceSelection(proof, request, request.points,
     request.fingerprint, catalogs, observation, model);
-  onRestored(measurements);
+  onRestored(measurements, reobserveConsumerDebt);
+  reobserveConsumerDebt?.();
   assertProof();
   const mortgageWindow = projectMortgageWindow(points, liabilityId, { ...observation, record() {} }, model,
     version === "household-replay/v4" ? original : undefined);
   assertProof();
+  reobserveConsumerDebt?.();
   return mortgageWindow;
 }
 

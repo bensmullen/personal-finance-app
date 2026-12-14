@@ -45,7 +45,7 @@ const proposal = (c = card()) => {
 const pay = (amount: string): CreditCardStatement => {
   const c = card(); return { ...c, payment: { ...c.payment, funding: { kind: "requested", amount: money(amount) } } };
 };
-const posting = (kind: "purchase" | "refund", amount: string, at = "2025-12-10", sequence = 0): CardPosting => ({
+const posting = (kind: "purchase" | "refund", amount: string, at = "2025-12-10", sequence = 0): Extract<CardPosting, { kind: "purchase" | "refund" }> => ({
   kind, amount: money(amount), effectiveAt: civilDate(at), postingId: `${kind}-${at}-${sequence}`, sequence,
   source: source(), recognition: "propose_expense",
 });

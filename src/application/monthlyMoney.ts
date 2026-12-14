@@ -1,6 +1,6 @@
 import type { HouseholdForecastPoint } from "./householdProjection.js";
 import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
-import { householdEvidenceMonth, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
+import { householdEvidenceMonthWithJournal, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
   type HouseholdEvidenceObserver, type HouseholdEvidenceProof, type HouseholdEvidenceRequest } from "./mortgageChartData.js";
 import type { ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { observeHouseholdForecastSources } from "../simulation/householdExecution.js";
@@ -40,7 +40,7 @@ interface SelectedMonthlyEvidence {
   readonly catalogs: ForecastCatalogTable | undefined;
   readonly observation: HouseholdEvidenceObserver;
   readonly model: PortableModelEnvelope | undefined;
-  readonly onRestored: (measurements: HouseholdEvidenceMeasurements) => void;
+  readonly onRestored: (measurements: HouseholdEvidenceMeasurements, reobserveConsumerDebt?: () => void) => void;
 }
 
 /** Read-only budgeting comparison. Posted cash uses do not establish cash origin. */
@@ -54,13 +54,15 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint | SelectedMont
 }
 
 function inspectSelectedMonthlyMoney({ proof, request, catalogs, observation, model, onRestored }: SelectedMonthlyEvidence) {
-  const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
+  const { points, measurements, original, version, assertProof, reobserveConsumerDebt } = restoreHouseholdEvidenceSelection(proof, request, request.points,
     request.fingerprint, catalogs, observation, model);
-  onRestored(measurements);
+  onRestored(measurements, reobserveConsumerDebt);
+  reobserveConsumerDebt?.();
   assertProof();
   const detail = projectMonthlyMoney(points[0]!, model, { ...observation, record() {} },
     version === "household-replay/v4" ? original : undefined);
   assertProof();
+  reobserveConsumerDebt?.();
   return detail;
 }
 
@@ -74,7 +76,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
+  const { periods, consumerDebtFor } = householdEvidenceMonthWithJournal(basis, address.start, address.end, observation);
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -106,8 +108,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
-    const registration = basis.state.d2PostedTransactions?.[tx.id]?.registration;
-    const debt = registration?.kind === "consumer_debt_original" ? registration.evidence : undefined;
+    const debt = consumerDebtFor(tx);
     const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
     const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
     const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";

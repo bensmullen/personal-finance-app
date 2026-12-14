@@ -11,6 +11,7 @@ import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/b
 import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "./d2/integration/b1Shared/references.js";
 import { revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
+import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
@@ -203,6 +204,7 @@ const ownedParticipantInputs = new WeakMap<object, HouseholdPreparationAttempt>(
 let mixedExecutionFork: Parameters<Parameters<typeof registerMedicareExecutionFork>[1]>[0];
 registerMedicareExecutionFork("household", fork => { mixedExecutionFork = fork; });
 export const householdPreparationAttempt = (input: object): HouseholdPreparationAttempt | undefined => ownedParticipantInputs.get(input);
+registerConsumerDebtPreparationReader(householdPreparationAttempt);
 
 interface PreparedExpenseBinding {
   readonly householdId: VerticalSlice2Input["householdId"];
@@ -446,7 +448,7 @@ const runCompiledHouseholdProjectionInternal = (
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext } = request;
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
-  const observeBoundDebt = hasBoundConsumerDebt(request.compiled);
+  const observeBoundDebt = hasBoundConsumerDebt(request.compiled) || hasBoundConsumerDebt({ participants: request.participants ?? [] });
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
   if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);

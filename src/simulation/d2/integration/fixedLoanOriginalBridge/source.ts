@@ -132,7 +132,10 @@ registerFixedLoanPostingAuthority((e, tx) => {
       ? qualifyConsumerDebtBank(e.original.binding, e.original.run, c, bankAmount)
       : checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, c);
     if (bank.kind !== "qualified" || bank.inventoryDigest !== k.bankInventoryDigest || !same(bank.pin, k.route)) return false;
-    if (("authorizationId" in bank ? bank.authorizationId : undefined) !== k.bankAuthorizationId) return false;
+    const authorizationId = "authorizationId" in bank ? bank.authorizationId : undefined;
+    if (e.original.version === "fixed-loan-original-reference/v2"
+      ? typeof authorizationId !== "string" || authorizationId !== k.bankAuthorizationId
+      : k.bankAuthorizationId !== undefined) return false;
     if (k.kind === "extra_principal") return payment.extra !== undefined &&
       c.eventId === `liability-extra:${payment.extra.instructionId}:${e.occurrenceId}` &&
       tx.id === `tx:extra-principal:${payment.extra.instructionId}:${c.eventAt}` &&

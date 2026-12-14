@@ -4,7 +4,9 @@ import { installWorkerPublishers } from "./workerFixture.js";
 import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
 
-const { request, install, coldBasis }: { request: ForecastWorkerRequest; install: boolean; coldBasis?: unknown } = JSON.parse(readFileSync(0, "utf8"));
+const input = process.env.PFM_B1_TEST_REQUEST_PATH;
+if (input === undefined) throw new Error("Expected a fresh-worker fixture request");
+const { request, install, coldBasis }: { request: ForecastWorkerRequest; install: boolean; coldBasis?: unknown } = JSON.parse(readFileSync(input, "utf8"));
 if (install) installWorkerPublishers();
 const port = globalThis as unknown as { onmessage: (event: { data: ForecastWorkerRequest }) => void; postMessage: (data: unknown) => void };
 port.postMessage = data => process.stdout.write(JSON.stringify(data));

@@ -1,16 +1,17 @@
 import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
-import { cloneAuthoritativeState, consumerHelocChargeLiabilityId, isOwnedHouseholdCallbackParticipant, observeAuthoritativeSourceHistory,
+import { cloneAuthoritativeState, consumerHelocChargeLiabilityId, isConsumerDebtOriginalParticipant, observeAuthoritativeSourceHistory,
   type AuthoritativeState } from "../../../../state/index.js";
 import type { Period } from "../../../../time/index.js";
 import { USD } from "../../../../values/index.js";
 import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
-import { householdPreparationAttempt, type ExecutableHouseholdProjection, type HouseholdKernelParticipant } from "../../../householdExecution.js";
+import type { ExecutableHouseholdProjection, HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { canonicalSerialize } from "../../../run.js";
 import { captureFixedLoanReplayObservations, observeFixedLoanOriginal } from "../fixedLoanOriginalBridge/observation.js";
 import { readConsumerDebtOriginal } from "./originals.js";
-import { consumerCardOriginalCodec, consumerDebtOriginalQuery, consumerHelocDrawCodec, rejectConsumerDebtSource, type ConsumerDebtOriginalQuery,
+import { isScheduledConsumerDebtPreparation } from "./preparation.js";
+import { consumerDebtOriginalQuery, rejectConsumerDebtSource, type ConsumerDebtOriginalQuery,
   type ConsumerDebtRunScope, type ConsumerDebtSourceBinding } from "./references.js";
 
 export interface ConsumerDebtParticipantConfiguration {
@@ -18,7 +19,8 @@ export interface ConsumerDebtParticipantConfiguration {
   readonly run: ConsumerDebtRunScope;
 }
 
-export const sameConsumerDebtData = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
+export const sameConsumerDebtData = (a: unknown, b: unknown): boolean =>
+  a === undefined || b === undefined ? a === b : canonicalSerialize(a) === canonicalSerialize(b);
 export const consumerDebtTraceRefs = (liabilityId: string, sourceRuleId: string) => [
   calculationTraceRef(calculationTraceId(`compiler:canonical:Liability:${liabilityId}`)),
   calculationTraceRef(calculationTraceId(sourceRuleId)),
@@ -58,7 +60,7 @@ export function incompleteConsumerDebt(entityId: string, code: string, message: 
 
 export function consumerDebtPreparation(prepare: HouseholdKernelParticipant["prepare"]): HouseholdKernelParticipant["prepare"] {
   return (context, period, opening, work, tier) => {
-    if (householdPreparationAttempt(opening) !== undefined) return prepare(context, period, opening, work, tier);
+    if (isScheduledConsumerDebtPreparation(opening)) return prepare(context, period, opening, work, tier);
     observeAuthoritativeSourceHistory(opening.state, context);
     const prepared = captureFixedLoanReplayObservations(() => prepare(context, period, opening, work, tier));
     prepared.recheck();
@@ -80,8 +82,7 @@ export function consumerDebtPreparation(prepare: HouseholdKernelParticipant["pre
 
 export function revolvingDebtBalances(executable: ExecutableHouseholdProjection, state: AuthoritativeState) {
   const balances = (executable.participants ?? []).flatMap(participant => {
-    if ((participant.portableCodec !== consumerCardOriginalCodec && participant.portableCodec !== consumerHelocDrawCodec) ||
-        !isOwnedHouseholdCallbackParticipant(participant)) return [];
+    if (!isConsumerDebtOriginalParticipant(participant)) return [];
     const { bindings } = participant.economicInputs as ConsumerDebtParticipantConfiguration;
     return bindings.map(({ liabilityId, family }) => {
       const balance = state.liabilities[liabilityId]?.balance ?? rejectConsumerDebtSource("Source-bound revolving liability is missing from closing state");

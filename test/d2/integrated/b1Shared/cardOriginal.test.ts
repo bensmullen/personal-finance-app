@@ -11,7 +11,7 @@ import { createConsumerCardOriginalParticipant, type ConsumerCardCycleOriginal, 
   from "../../../../src/simulation/d2/integration/b1Shared/cardOriginal.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
 import type { ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
-import type { IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
+import type { CardPosting, IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
 
 const day = civilDate;
 const at = (date: string) => instant(`${date}T14:00:00.000Z`);
@@ -98,10 +98,18 @@ describe("source-owned card recognition and selected charge service", () => {
     ["missing issuer payment", null, "100", "1020", "100", "20"],
     ["nonpartial shortfall", "20", "19.99", "1020", "19.99", "20"],
     ["authorized below minimum", "10", "100", "1010", "90", "10"],
+    ["principal-only below minimum", "10", "100", "1010", "90", "20"],
     ["authorized full service", "20", "100", "1000", "80", "0"],
+    ["boundary carry after full service", "20", "100", "1000", "80", "0"],
     ["linked purchase and refund", null, "100", "1070", "100", "0"],
+    ["cross-cycle refund to exact original", null, "100", "1000", "100", "0"],
+    ["cross-cycle refund beyond original", null, "100", "1070", "100", "0"],
   ] as const)("reconciles the original and actual funding for %s", (name, paid, cash, debt, remainingCash, outstanding) => {
-    const refundCase = name === "linked purchase and refund";
+    const crossCycle = name.startsWith("cross-cycle");
+    const overRefund = name === "cross-cycle refund beyond original";
+    const refundCase = name === "linked purchase and refund" || crossCycle;
+    const boundaryPayment = name === "boundary carry after full service";
+    const principalOnly = name === "principal-only below minimum";
     const issuerCycle: ConsumerCardCycleOriginal = refundCase ? { ...cycleOriginal, statement: { ...cycleOriginal.statement,
       statementPrincipal: money("1070"), statementInterest: money("0"), statementTotal: money("1070"), charges: [],
       transactions: [{ kind: "purchase", postingId: "purchase-100", effectiveAt: day("2026-01-12"), sequence: 0, amount: money("100"),
@@ -117,20 +125,43 @@ describe("source-owned card recognition and selected charge service", () => {
       issuer: { publisherId: `registered-card:${name}`, locator: "card/cycles", revisionId: "1" },
       serviceIssuer: { publisherId: `registered-card:${name}`, locator: "card/payments", revisionId: "2" },
       bank: { publisherId: `registered-bank:${name}`, locator: "bank/card-debits", revisionId: "1" } };
-    const effectiveAt = at("2026-02-12");
+    const effectiveAt = boundaryPayment ? boundary("2026-02-01") : at("2026-02-12");
+    const paymentDay = day(effectiveAt.slice(0, 10));
+    const successorSource = { ...source, start: day("2026-02-01"), endExclusive: day("2026-04-01") };
+    const successor: ConsumerCardCycleOriginal | undefined = boundaryPayment || crossCycle ? {
+      version: "b1-card-cycle-document/v1", postingInstants: [], statement: { ...cycleOriginal.statement,
+        statementId: "second-cycle", cycle: { start: day("2026-02-01"), endExclusive: day("2026-03-01") },
+        statementDate: day("2026-03-01"), dueDate: day("2026-03-20"), statementSource: successorSource,
+        statementInterest: money("0"), statementTotal: money("1000"), charges: [],
+        minimum: { kind: "issuer_quote", amount: money("0"), source: successorSource },
+        postingPolicy: { ...cycleOriginal.statement.postingPolicy, source: successorSource },
+      },
+    } : undefined;
+    const refund = overRefund ? "71" : "70";
+    const earlierPurchase: CardPosting = { kind: "purchase", postingId: "rolled-back-purchase", effectiveAt: day("2026-02-07"),
+      sequence: 0, amount: money("5"), recognition: "propose_expense", source: successorSource };
+    const secondCycle = !crossCycle || successor === undefined ? successor : {
+      ...successor, postingInstants: [...(overRefund ? [{ postingId: earlierPurchase.postingId, effectiveAt: at("2026-02-07") }] : []),
+        { postingId: "february-refund", effectiveAt: at("2026-02-08") }],
+      statement: { ...successor.statement, openingPrincipal: money("1070"), statementPrincipal: money(overRefund ? "1004" : "1000"),
+        statementTotal: money(overRefund ? "1004" : "1000"), transactions: [...(overRefund ? [earlierPurchase] : []), {
+          kind: "refund" as const, postingId: "february-refund", effectiveAt: day("2026-02-08"), sequence: 0,
+          amount: money(refund), recognition: "propose_expense" as const, originalPurchasePostingId: "purchase-100", source: successorSource,
+        }] },
+    };
     const payment: ConsumerCardPaymentOriginal | undefined = paid === null ? undefined : {
       version: "b1-card-payment-document/v1", statementEventAt: at("2026-01-31"), statementId: "first-cycle", effectiveAt,
       issuerAuthorizationId: "issuer-allocation-1", payment: { operationId: "payment", sourceAccountId: bank, payerId: person,
-        effectiveAt: day("2026-02-12"), funding: { kind: "requested", amount: money(paid) },
+        effectiveAt: paymentDay, funding: { kind: "requested", amount: money(paid) },
         balanceConvention: "statement_only_no_intervening_activity", source },
-      allocationPolicy: { kind: "issuer_order", order: ["interest", "fees", "principal"], source },
-      authorizedAllocation: { principal: money("0"), interest: money(paid), fees: money("0") },
+      allocationPolicy: { kind: "issuer_order", order: principalOnly ? ["principal", "interest", "fees"] : ["interest", "fees", "principal"], source },
+      authorizedAllocation: { principal: money(principalOnly ? paid : "0"), interest: money(principalOnly ? "0" : paid), fees: money("0") },
     };
     const revision = { status: "active" as const, revisionId: "1", publishedAt: at("2026-02-05"), knownAt: at("2026-02-05"),
       effectiveFrom: run.simulationStart, effectiveUntil: run.simulationEnd };
     registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
       const original = query.issuerPurpose === "card_payment" ? (query.eventAt >= boundary("2026-02-01") ? payment : undefined)
-        : query.eventAt < boundary("2026-02-01") ? issuerCycle : undefined;
+        : query.eventAt < boundary("2026-02-01") ? issuerCycle : secondCycle;
       return original === undefined ? undefined : { version: "b1-debt-original-inventory/v1", query, kind: "issuer",
         checkedAt: run.asOf, completeThrough: run.dataCutoff, completeness: "complete", revisions: [{ ...revision,
           revisionId: query.issuerPurpose === "card_payment" ? "2" : "1", original }] };
@@ -149,14 +180,25 @@ describe("source-owned card recognition and selected charge service", () => {
     const kernel = compileHouseholdKernel(executable, run.simulationStart);
     const optimized = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
     const reference = runReference({ compiled: executable, runContext: context });
-    expect(optimized.periods).toHaveLength(2);
-    expect(optimized.periods.map(period => period.statements.expenses.amount.toString())).toEqual([refundCase ? "70" : "20", "0"]);
+    expect(optimized.periods).toHaveLength(overRefund ? 1 : 2);
+    expect(optimized.periods.map(period => period.statements.expenses.amount.toString())).toEqual(overRefund ? ["70"]
+      : [refundCase ? "70" : "20", crossCycle ? "-70" : "0"]);
     expect(optimized.periods.every(period => period.statements.income.isZero())).toBe(true);
-    expect(optimized.periods.at(-1)!.netWorth.amount.toString()).toBe(money(cash).minus(money(refundCase ? "1070" : "1020")).amount.toString());
+    expect(optimized.periods.at(-1)!.netWorth.amount.toString()).toBe(money(cash).minus(money(crossCycle && !overRefund ? "1000" : refundCase ? "1070" : "1020")).amount.toString());
     expect(optimized.state.liabilities[liability]!.balance.amount.toString()).toBe(debt);
     expect(optimized.state.accounts[bank]!.cash.amount.toString()).toBe(remainingCash);
     expect(Object.values(optimized.state.obligations).map(claim => claim.outstandingAmount.amount.toString())).toEqual(refundCase ? [] : [outstanding]);
-    expect(optimized.state.identities.settlementIds).toHaveLength(outstanding === "20" || refundCase ? 0 : 1);
+    expect(optimized.state.identities.settlementIds).toHaveLength(outstanding === "20" && !principalOnly || refundCase ? 0 : 1);
+    if (principalOnly) expect(optimized.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "B1_CARD_S7_INCOMPLETE", message: "Issuer minimum unpaid amount is 10 USD." }),
+    ]));
+    if (overRefund) {
+      expect(optimized.diagnostics).toEqual(expect.arrayContaining([
+        expect.objectContaining({ message: "Card refund exceeds the unreversed original expense" }),
+      ]));
+      expect(Object.keys(optimized.state.d2PostedTransactions ?? {})).toHaveLength(2);
+      expect(optimized.state.identities.recognitionIds).toHaveLength(2);
+    }
     if (refundCase) expect(optimized.periods[0]!.transactions[1]!.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()]))
       .toEqual([["expense", "credit", "30"], ["liability", "debit", "30"]]);
     expect(reference.state).toEqual(optimized.state);

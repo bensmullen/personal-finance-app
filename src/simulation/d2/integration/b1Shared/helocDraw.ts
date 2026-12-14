@@ -90,7 +90,8 @@ function deriveMovements(request: HelocRequest) {
 }
 
 registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening) => {
-  if (evidence.query.issuerPurpose === "heloc_service") return qualifyHelocServicePosting(evidence, transaction, opening);
+  if (evidence.query.issuerPurpose === "heloc_service" || evidence.query.issuerPurpose === "heloc_payment")
+    return qualifyHelocServicePosting(evidence, transaction, opening);
   if (evidence.query.issuerPurpose !== undefined || evidence.chargeLiabilityId !== undefined || evidence.cardRecognition !== undefined ||
       evidence.helocServiceAllocation !== undefined) return false;
   if (evidence.claim !== undefined || evidence.bank === undefined) return false;
@@ -155,7 +156,8 @@ export function createConsumerHelocDrawParticipant(configuration: ConsumerDebtPa
           operations.push({ descriptor: markConsumerDebtWork({ id: movement.operationId, domain: "liabilities",
             operationClass: draw ? "liabilities:heloc_draw" : "liabilities:heloc_principal_repayment",
             sequencingInstant: transaction.date, dependsOn: [...new Set([...(predecessor === undefined ? [] : [predecessor]), ...(preparedBank?.dependsOn ?? [])])],
-            resourceAccesses: [{ kind: "account_cash", accountId: bankId, mode: draw ? "produce" : "consume" }], traceRefs: transaction.traceRefs ?? [] }),
+            resourceAccesses: preparedBank === undefined ? [] : [{ kind: "account_cash", accountId: bankId, mode: draw ? "produce" : "consume" }],
+            traceRefs: transaction.traceRefs ?? [] }),
           execute: candidate => {
             if (readDrawOriginal(event)?.digest !== selected.digest)
               rejectConsumerDebtSource("Issuer original changed or is unavailable for the selected draw");

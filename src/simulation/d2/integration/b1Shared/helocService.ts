@@ -6,7 +6,8 @@ import { applyConsumerDebtPosting, consumerHelocChargeLiabilityId, postedHelocPr
 import { instant, type Instant, type Period } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
 import { proposeHeloc, type HelocRequest } from "../../debt/heloc/index.js";
-import { proposeHelocPhaseServicing, type DatedPayment, type PhaseServicingRequest, type PrincipalCheckpoint } from "../../debt/heloc/phaseServicing.js";
+import { proposeHelocPhaseObligation, proposeHelocPhaseServicing, type DatedPayment, type PhaseObligationRequest,
+  type PhaseServicingRequest, type PrincipalCheckpoint } from "../../debt/heloc/phaseServicing.js";
 import { markConsumerDebtWork } from "../../../intraperiodScheduler.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { qualifyConsumerDebtBank } from "./bank.js";
@@ -14,56 +15,87 @@ import { consumerDebtJournalFacts, consumerDebtTraceRefs, incompleteConsumerDebt
 import { consumerDebtOriginalQuery, rejectConsumerDebtSource, type ConsumerDebtOriginalQuery } from "./references.js";
 
 interface ServiceDocument {
-  readonly version: "b1-heloc-service-document/v1";
   readonly issuerId: string;
   readonly effectiveAt: Instant;
   readonly feeNature: "none" | "documented_service_expense";
 }
-export type ConsumerHelocServiceOriginal = ServiceDocument & (
+export type ConsumerHelocServiceOriginal = ServiceDocument & { readonly version: "b1-heloc-service-document/v1" } & (
   { readonly phase?: "amortizing" | "balloon"; readonly request: PhaseServicingRequest } |
   { readonly phase: "interest_only_draw"; readonly request: {
       readonly line: HelocRequest; readonly checkpoint: PrincipalCheckpoint; readonly payment: DatedPayment; readonly terms?: never;
     } }
 );
-
-function document(value: unknown): value is ConsumerHelocServiceOriginal {
-  if (value === null || typeof value !== "object") return false;
-  const row = value as Partial<ConsumerHelocServiceOriginal>;
-  return row.version === "b1-heloc-service-document/v1" && row.request != null && typeof row.request === "object" &&
-    typeof row.issuerId === "string";
+type DrawInterestObligation = { readonly line: HelocRequest; readonly checkpoint: PrincipalCheckpoint; readonly terms?: never };
+export type ConsumerHelocObligationOriginal = ServiceDocument & { readonly version: "b1-heloc-obligation-document/v1" } & (
+  { readonly phase?: "amortizing" | "balloon"; readonly request: PhaseObligationRequest } |
+  { readonly phase: "interest_only_draw"; readonly request: DrawInterestObligation }
+);
+export interface ConsumerHelocPaymentOriginal {
+  readonly version: "b1-heloc-payment-document/v1";
+  readonly effectiveAt: Instant;
+  readonly issuerId: string;
+  readonly payment: DatedPayment;
 }
 
-function interestOnly(original: Extract<ConsumerHelocServiceOriginal, { phase: "interest_only_draw" }>) {
-  const { line, checkpoint, payment } = original.request;
+function document(value: unknown): value is ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Partial<ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal>;
+  return (row.version === "b1-heloc-service-document/v1" || row.version === "b1-heloc-obligation-document/v1") &&
+    row.request != null && typeof row.request === "object" && typeof row.issuerId === "string" &&
+    (row.version === "b1-heloc-obligation-document/v1" ? !("payment" in row.request) : "payment" in row.request && row.request.payment != null);
+}
+
+function paymentDocument(value: unknown): value is ConsumerHelocPaymentOriginal {
+  if (value === null || typeof value !== "object") return false;
+  const row = value as Partial<ConsumerHelocPaymentOriginal>;
+  return row.version === "b1-heloc-payment-document/v1" && typeof row.issuerId === "string" &&
+    row.payment != null && typeof row.payment === "object";
+}
+
+function interestOnly({ line, checkpoint }: DrawInterestObligation) {
   const proposal = proposeHeloc(line).proposals[0];
   if (!proposal) return undefined;
   const interest = proposal.interestExpenseProposal.amount;
-  if (payment.effectiveAt !== proposal.claim.dueAt || payment.claimId !== proposal.claim.claimId || !payment.amount.equals(interest) ||
-      payment.actorId !== line.borrowerId || payment.bankAccountId !== line.bankAccountId ||
-      checkpoint.closingAt !== line.period.endExclusive || !checkpoint.closingPrincipal.equals(proposal.closingPrincipalIfExecuted) ||
+  if (checkpoint.closingAt !== line.period.endExclusive || !checkpoint.closingPrincipal.equals(proposal.closingPrincipalIfExecuted) ||
       !proposal.movements.every(movement => checkpoint.history.some(row => row.operationId === movement.operationId &&
         row.authorizationId === movement.authorizationId && row.effectiveAt === movement.effectiveAt && row.kind === movement.kind &&
         row.principal.equals(movement.liabilityDelta.isNegative() ? movement.liabilityDelta.negated() : movement.liabilityDelta))))
     rejectConsumerDebtSource("Interest-only installment differs from the line's rederived B1 accrual and principal movements");
-  return { interest_due: interest, fees_due: Money.zero(USD), principal_due: Money.zero(USD), gross_due: interest,
-    interestClaimId: proposal.claim.claimId, finalBalanceIntent: { opening: proposal.closingPrincipalIfExecuted } };
+  return { interest_due: interest, fees_due: Money.zero(USD), principal_due: Money.zero(USD), gross_due: interest, dueAt: proposal.claim.dueAt,
+    claimId: proposal.claim.claimId, interestClaimId: proposal.claim.claimId, finalBalanceIntent: { opening: proposal.closingPrincipalIfExecuted } };
 }
 
-function serviceOriginal(query: ConsumerDebtOriginalQuery) {
-  const source = readObservedIssuer(query, document);
+function serviceOriginal(query: ConsumerDebtOriginalQuery, includePayment = true) {
+  const separatePaymentQuery = consumerDebtOriginalQuery(query.binding, query.run, query.eventAt, undefined, "heloc_payment");
+  const dueQuery = query.issuerPurpose === "heloc_payment"
+    ? consumerDebtOriginalQuery(query.binding, query.run, query.eventAt, undefined, "heloc_service") : query;
+  const source = readObservedIssuer(dueQuery, document);
   if (!source) return undefined;
-  const { issuerId, request, effectiveAt, feeNature } = source.original;
-  const { line, payment, terms } = request;
+  const original = source.original;
+  const { issuerId, request, effectiveAt, feeNature } = original;
+  const { line, terms } = request;
   const { binding, run } = query;
-  if (instant(effectiveAt) !== effectiveAt || effectiveAt.slice(0, 10) !== payment.effectiveAt ||
+  if (instant(effectiveAt) !== effectiveAt ||
       binding.family !== "heloc" || issuerId !== binding.issuerId || line.lineId !== binding.issuerAccountId ||
       line.householdId !== binding.householdId || line.ownerId !== binding.legalOwnerId || line.borrowerId !== binding.personId ||
       line.liabilityAccountId !== binding.liabilityId || line.bankAccountId !== binding.bankAccountId || !line.currency.equals(USD) ||
       line.evaluatedAsOf > run.dataCutoff.slice(0, 10) || (terms?.issuerQuote && terms.issuerQuote.issuerId !== issuerId))
     rejectConsumerDebtSource("HELOC installment conflicts with its actual run, issuer or canonical parties");
-  const original = source.original;
-  const proposal = original.phase === "interest_only_draw" ? interestOnly(original) : proposeHelocPhaseServicing(original.request).proposals[0];
+  const separate = original.version === "b1-heloc-obligation-document/v1";
+  const independent = separate && includePayment ? readObservedIssuer(separatePaymentQuery, paymentDocument) : undefined;
+  if (independent && (independent.original.issuerId !== issuerId || independent.original.effectiveAt !== effectiveAt))
+    rejectConsumerDebtSource("HELOC payment names a different due original");
+  const payment = separate ? independent?.original.payment : original.request.payment;
+  const proposal = original.phase === "interest_only_draw" ? interestOnly(original.request)
+    : separate ? proposeHelocPhaseObligation(original.request).proposals[0] : proposeHelocPhaseServicing(original.request).proposals[0];
   if (!proposal) return { source, effectiveAt };
+  if (effectiveAt.slice(0, 10) !== proposal.dueAt || (payment && (payment.effectiveAt !== proposal.dueAt ||
+      payment.claimId !== proposal.claimId || !payment.amount.equals(proposal.gross_due) ||
+      payment.actorId !== line.borrowerId || payment.bankAccountId !== line.bankAccountId)))
+    rejectConsumerDebtSource("HELOC payment or charge conflicts with the exact installment or parties");
+  if (independent && payment && original.phase !== "interest_only_draw" &&
+      !proposeHelocPhaseServicing({ ...original.request, payment }).proposals[0])
+    rejectConsumerDebtSource("HELOC payment does not qualify against the independent obligation");
   if (feeNature !== (proposal.fees_due.isPositive() ? "documented_service_expense" : "none"))
     rejectConsumerDebtSource("HELOC charge lacks independently documented fee character");
   const charge = proposal.interest_due.plus(proposal.fees_due), principal = proposal.principal_due;
@@ -75,12 +107,12 @@ function serviceOriginal(query: ConsumerDebtOriginalQuery) {
   const recognition = charge.isZero() ? undefined : createAccountingTransaction({ id: accountingTransactionId(recognitionKey),
     type: "heloc_interest", date: effectiveAt, traceRefs, legs: [createAccountingLeg({ type: "expense", posting: "debit", amount: charge }),
       createAccountingLeg({ type: "liability", posting: "credit", entityId: chargeLiabilityId, amount: charge })] });
-  const debit = proposal.gross_due.isZero() || payment.status === "scheduled" || !payment.authorization ? undefined :
+  const debit = proposal.gross_due.isZero() || !payment || payment.status === "scheduled" || !payment.authorization ? undefined :
     createAccountingTransaction({ id: accountingTransactionId(`heloc-service-posting:${payment.operationId}`), type: "heloc_service", date: effectiveAt, traceRefs,
       legs: [...(principal.isPositive() ? [createAccountingLeg({ type: "liability", posting: "debit", entityId: liabilityId, amount: principal })] : []),
         ...(charge.isPositive() ? [createAccountingLeg({ type: "liability", posting: "debit", entityId: chargeLiabilityId, amount: charge })] : []),
         createAccountingLeg({ type: "cash", posting: "credit", accountId: bankId, amount: proposal.gross_due, cashFlowClass: "operating" })] });
-  return { source, effectiveAt, service: { proposal, liabilityId, chargeLiabilityId, bankId, claim, recognition, debit, payment } };
+  return { source, effectiveAt, independent, separate, service: { proposal, liabilityId, chargeLiabilityId, bankId, claim, recognition, debit, payment } };
 }
 
 /** The publisher's opening checkpoint is conditional until each included
@@ -122,12 +154,14 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
   const service = selected.service;
   if (!service) return undefined;
   const { recognition, claim, liabilityId, chargeLiabilityId, proposal, payment } = service;
-  const base = { version: "b1-debt-posting/v1" as const, query, issuerDigest: selected.source.digest, role, liabilityId,
+  const base = { version: selected.separate ? "b1-debt-posting/v2" as const : "b1-debt-posting/v1" as const,
+    query, issuerDigest: selected.source.digest, role, liabilityId,
     balanceBefore: proposal.finalBalanceIntent.opening };
   if (role === "original") return recognition && { ...base, eventId: recognition.id, chargeLiabilityId, claim };
-  if (!service.debit || !payment.authorization) return undefined;
+  if (!service.debit || !payment?.authorization) return undefined;
   const authority = bank(query, payment.operationId, proposal.gross_due)?.proof;
-  return authority && { ...base, eventId: payment.operationId, issuerAuthorizationId: payment.authorization.authorizationId, bank: authority,
+  return authority && { ...base, ...(selected.independent ? { issuerDigest: selected.independent.digest, obligationDigest: selected.source.digest } : {}),
+    eventId: payment.operationId, issuerAuthorizationId: payment.authorization.authorizationId, bank: authority,
     helocServiceAllocation: { interest: proposal.interest_due, fee: proposal.fees_due },
     ...(recognition === undefined ? { principalSettlementId: settlementId(`heloc-service-posting:${payment.operationId}`) } : { chargeLiabilityId, priorTransactionId: recognition.id,
       claim: { ...claim, settlementId: settlementId(`heloc-service-posting:${payment.operationId}`) } }) };
@@ -135,8 +169,8 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
 
 export function qualifyHelocServicePosting(evidence: ConsumerDebtPostingEvidence, transaction: AccountingTransaction,
   opening?: AuthoritativeState): boolean {
-  const selected = serviceOriginal(evidence.query);
-  if (!selected?.service || selected.source.digest !== evidence.issuerDigest ||
+  const selected = serviceOriginal(evidence.query, evidence.role === "settlement");
+  if (!selected?.service ||
       (opening !== undefined && !actualPrincipalHistory(opening, selected, evidence.query))) return false;
   return same(evidence.role === "original" ? selected.service.recognition : selected.service.debit, transaction) &&
     same(proof(evidence.query, selected, evidence.role), evidence);
@@ -164,7 +198,9 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
   if (service.recognition) {
     const transaction = service.recognition;
     operations.push({ descriptor: { id: transaction.id, sequencingInstant: effectiveAt, domain: "liabilities", operationClass: "liabilities:heloc_interest",
-      dependsOn: [], resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
+      dependsOn: selected.source.original.request.checkpoint.history.filter(row =>
+        row.effectiveAt >= period.start.slice(0, 10) && row.effectiveAt <= effectiveAt.slice(0, 10) &&
+        row.postingId === row.operationId).map(row => row.postingId), resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
     execute: candidate => {
       if (readObservedIssuer(serviceEvent, document)?.digest !== selected.source.digest)
         rejectConsumerDebtSource("HELOC charge original is unavailable or changed at recognition");
@@ -174,17 +210,22 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
   }
   const debit = service.debit;
   if (service.proposal.gross_due.isZero()) return { operations, covered: true };
-  const event = consumerDebtOriginalQuery(binding, run, effectiveAt, { eventId: service.payment.operationId, direction: "debit" }, "heloc_service");
-  const preparedBank = debit === undefined ? undefined : bank(event, service.payment.operationId, service.proposal.gross_due);
-  operations.push({ descriptor: markConsumerDebtWork({ id: debit?.id ?? `b1:heloc-service:unfunded:${service.payment.operationId}`,
+  const paymentId = service.payment?.operationId;
+  const paymentPurpose = selected.separate ? "heloc_payment" : "heloc_service";
+  const event = consumerDebtOriginalQuery(binding, run, effectiveAt, paymentId === undefined ? undefined :
+    { eventId: paymentId, direction: "debit" }, paymentPurpose);
+  const preparedBank = debit === undefined || paymentId === undefined ? undefined : bank(event, paymentId, service.proposal.gross_due);
+  operations.push({ descriptor: markConsumerDebtWork({ id: debit?.id ?? `b1:heloc-service:unfunded:${service.proposal.claimId}`,
     sequencingInstant: effectiveAt, domain: "liabilities", operationClass: "liabilities:heloc_service",
     dependsOn: [...new Set([...(service.recognition === undefined ? [] : [service.recognition.id]), ...(preparedBank?.dependsOn ?? [])])],
     traceRefs: debit?.traceRefs ?? [],
-    resourceAccesses: debit === undefined ? [] : [{ kind: "account_cash", accountId: service.bankId, mode: "consume" }] }),
+    resourceAccesses: preparedBank === undefined ? [] : [{ kind: "account_cash", accountId: service.bankId, mode: "consume" }] }),
   execute: candidate => {
     if (readObservedIssuer(serviceEvent, document)?.digest !== selected.source.digest)
       rejectConsumerDebtSource("HELOC installment original is unavailable or changed at service");
-    const selectedBank = debit === undefined ? undefined : bank(event, service.payment.operationId, service.proposal.gross_due);
+    if (selected.separate && readObservedIssuer(event, paymentDocument)?.digest !== selected.independent?.digest)
+      rejectConsumerDebtSource("Independent HELOC payment changed after preparation");
+    const selectedBank = debit === undefined || paymentId === undefined ? undefined : bank(event, paymentId, service.proposal.gross_due);
     if (!same(preparedBank, selectedBank)) rejectConsumerDebtSource("BANK authorization or sequencing changed after HELOC service preparation");
     const evidence = debit === undefined ? undefined : proof(event, selected, "settlement");
     if (!debit || !evidence || candidate.state.accounts[service.bankId]!.cash.compare(service.proposal.gross_due) < 0)

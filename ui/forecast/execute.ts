@@ -107,7 +107,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       counts?: EvidenceWorkerResponse["verification"]) => { if (counts) verification = counts; report(phase); },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
     const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };
-    const onRestored = (measurements: HouseholdEvidenceMeasurements) => {
+    const onRestored = (measurements: HouseholdEvidenceMeasurements, observeConsumerDebt?: () => void) => {
+      if (observeConsumerDebt !== undefined) reobserveProgress = observeConsumerDebt;
       admitted.selection = measurements;
       sourceIdentityMatched = true;
       admitted.restoredAt = now();
@@ -128,7 +129,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     report("projected");
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
     assertProof();
-    restoreHouseholdForecastEvidence(basis, model);
+    if (reobserveProgress === undefined) restoreHouseholdForecastEvidence(basis, model);
+    else reobserveProgress();
     assertProof();
     return response;
   } catch {

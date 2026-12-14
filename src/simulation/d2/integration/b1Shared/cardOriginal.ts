@@ -3,13 +3,13 @@ import { domainId } from "../../../../identity/index.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
 import { applyConsumerDebtPosting, registerConsumerDebtPostingAuthority, registerHouseholdCallbackOwner,
   type AuthoritativeState, type ConsumerDebtPostingEvidence } from "../../../../state/index.js";
-import { instant, type Instant } from "../../../../time/index.js";
+import { instant, subtractMilliseconds, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { markConsumerDebtWork } from "../../../intraperiodScheduler.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
-import { cardPostingRecognitionId, proposeCreditCardRecognition, proposeCreditCardStatements, type CardPosting,
+import { cardPostingRecognitionId, proposeCreditCardRecognition, proposeCreditCardStatements, subtractCardPayment, type CardPosting,
   type CreditCardStatement, type CreditCardStatementOriginal, type PaymentSplit, type StatementCharge } from "../../debt/revolving/index.js";
 import { qualifyConsumerDebtBank } from "./bank.js";
 import { assertConsumerDebtRun, consumerDebtJournalFacts, consumerDebtPreparation, consumerDebtTraceRefs, incompleteConsumerDebt, readObservedIssuer,
@@ -134,6 +134,10 @@ function requireObservedPayment(state: AuthoritativeState, liabilityId: string, 
     rejectConsumerDebtSource("Observed card cycle payment lacks matching actually funded journal and allocation");
 }
 
+function sameComponents(actual: PaymentSplit, expected: PaymentSplit): boolean {
+  return actual.principal.equals(expected.principal) && actual.interest.equals(expected.interest) && actual.fees.equals(expected.fees);
+}
+
 function cardService(query: ConsumerDebtOriginalQuery) {
   const source = readObservedIssuer(query, paymentDocument);
   if (!source) return undefined;
@@ -183,7 +187,7 @@ function cardService(query: ConsumerDebtOriginalQuery) {
       settlementId: settlementId(`issuer-card-payment:${JSON.stringify([eventId, row.postingId])}`), settledAmount: row.amount };
   });
   const originals = original.postings.flatMap(row => row.transaction === undefined ? [] : [row.transaction]);
-  return { source, effectiveAt, proposal, service: { eventId, issuerAuthorizationId, bankId, liabilityId,
+  return { source, effectiveAt, proposal, statementId, service: { eventId, issuerAuthorizationId, bankId, liabilityId,
     charges, chargeRows, settledId, transaction, gross, originals, payments: original.payments ?? [], allocation: authorizedAllocation } };
 }
 
@@ -218,9 +222,11 @@ registerConsumerDebtPostingAuthority("credit_card", (evidence, transaction, open
       for (const allocation of service.charges) {
         const proof = opening.d2PostedTransactions?.[accountingTransactionId(allocation.recognitionId)];
         const claim = opening.obligations[allocation.claimId];
-        if (proof?.registration.kind !== "consumer_debt_original" || proof.registration.evidence.claim?.claimId !== allocation.claimId ||
-            !claim || claim.outstandingAmount.compare(allocation.settledAmount) < 0 || proof.registration.evidence.cardRecognition?.kind !==
-            (service.chargeRows.find(row => row.postingId === proof.registration.evidence.eventId)!.component === "interest" ? "interest" : "ordinary_fee"))
+        const original = proof?.registration.kind === "consumer_debt_original" ? proof.registration.evidence : undefined;
+        const row = service.chargeRows.find(row => row.postingId === original?.eventId);
+        if (original?.claim?.claimId !== allocation.claimId || !row || !claim ||
+            claim.outstandingAmount.compare(allocation.settledAmount) < 0 || original.cardRecognition?.kind !==
+            (row.component === "interest" ? "interest" : "ordinary_fee"))
           rejectConsumerDebtSource("Issuer allocation conflicts with the actual unsettled charge and its component");
       }
     }
@@ -244,6 +250,8 @@ registerConsumerDebtPostingAuthority("credit_card", (evidence, transaction, open
 });
 
 const incomplete = (id: string, message: string) => incompleteConsumerDebt(id, "B1_CARD_S7_INCOMPLETE", message);
+const unpaidMinimum = (id: string, amount: Money) =>
+  incomplete(id, `Issuer minimum unpaid amount is ${amount.amount.toString()} USD.`);
 
 export function createConsumerCardOriginalParticipant(configuration: ConsumerDebtParticipantConfiguration): HouseholdKernelParticipant {
   const input = immutableConfiguration(configuration);
@@ -255,6 +263,7 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
       assertConsumerDebtRun(run, context, period);
       const operations: ReturnType<HouseholdKernelParticipant["prepare"]>["operations"][number][] = [];
       for (const binding of input.bindings) {
+        const operationStart = operations.length;
         const query = consumerDebtOriginalQuery(binding, run, period.start);
         const selected = amountsAndPostings(query);
         const serviceQuery = consumerDebtOriginalQuery(binding, run, period.start, undefined, "card_payment");
@@ -264,6 +273,17 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
         const previousAt = instant(previousStart.toISOString());
         const previousQuery = previousAt < run.simulationStart ? undefined : consumerDebtOriginalQuery(binding, run, previousAt);
         const previous = previousQuery === undefined ? undefined : amountsAndPostings(previousQuery);
+        const previousServiceQuery = previousQuery === undefined ? undefined :
+          consumerDebtOriginalQuery(binding, run, previousAt, undefined, "card_payment");
+        const previousPayment = previousServiceQuery === undefined ? undefined : cardService(previousServiceQuery);
+        const postedCarry = previousPayment?.service && previousPayment.statementId === previous?.statement.statementId &&
+          previousPayment.effectiveAt < period.start ? previousPayment.service : undefined;
+        const postedCarryProof = postedCarry && opening.state.d2PostedTransactions?.[postedCarry.transaction.id];
+        if (postedCarryProof !== undefined && (postedCarryProof.registration.kind !== "consumer_debt_original" ||
+            postedCarryProof.registration.role !== "settlement" || !same(postedCarryProof.transaction, postedCarry?.transaction) ||
+            !same(postedCarryProof.registration.evidence.cardPaymentAllocation, postedCarry?.allocation) ||
+            postedCarryProof.registration.evidence.issuerDigest !== previousPayment?.source.digest))
+          rejectConsumerDebtSource("Carried issuer payment differs from the actual canonical debit");
         if (selected && (midnight(selected.statement.cycle.start) !== period.start || midnight(selected.statement.cycle.endExclusive) !== period.end))
           rejectConsumerDebtSource("Issuer activity must cover the exact card period boundary");
         const liabilityId = domainId("liability", binding.liabilityId);
@@ -276,12 +296,22 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
             rejectConsumerDebtSource("Issuer payment changed after card preparation");
           if (previousQuery !== undefined && readObservedIssuer(previousQuery, document)?.digest !== previous?.source.digest)
             rejectConsumerDebtSource("Prior issuer cycle changed after card preparation");
+          if (previousServiceQuery !== undefined && readObservedIssuer(previousServiceQuery, paymentDocument)?.digest !== previousPayment?.source.digest)
+            rejectConsumerDebtSource("Prior issuer payment changed after card preparation");
           const dueDay = previous?.proposal?.dueDate;
           const dueThisPeriod = dueDay !== undefined && dueDay >= period.start.slice(0, 10) && dueDay < period.end.slice(0, 10);
-          return { ...candidate, facts: !selected?.proposal
-            ? incomplete(binding.liabilityId, "Independently authenticated card cycle evidence is unavailable or insufficient.")
-            : dueThisPeriod && previous?.proposal?.requiredService.isPositive() && payment?.service === undefined
-              ? incomplete(binding.liabilityId, "Issuer minimum service is unposted.") : {} };
+          const required = previous?.proposal?.requiredService;
+          const eligiblePayment = payment?.service !== undefined && payment.statementId === previous?.statement.statementId &&
+            dueDay !== undefined && payment.effectiveAt.slice(0, 10) <= dueDay;
+          const credited = postedCarryProof === undefined ? Money.zero(USD) : postedCarry!.gross;
+          const unpaid = required?.minus(credited);
+          const missingMinimum = dueThisPeriod && !eligiblePayment && unpaid?.isPositive()
+            ? unpaidMinimum(binding.liabilityId, unpaid) : undefined;
+          const missingCycle = selected?.proposal === undefined
+            ? incomplete(binding.liabilityId, "Independently authenticated card cycle evidence is unavailable or insufficient.") : undefined;
+          const facts = missingCycle ?? missingMinimum;
+          return { ...candidate, facts: facts === undefined ? {} : { ...facts,
+            diagnostics: [...(missingCycle?.diagnostics ?? []), ...(missingMinimum?.diagnostics ?? [])] } };
         } });
         if (payment && (payment.effectiveAt < period.start || payment.effectiveAt >= period.end))
           rejectConsumerDebtSource("Issuer payment effective instant lies outside its selected period");
@@ -294,7 +324,8 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
           operations.push({ descriptor: markConsumerDebtWork({ id: transaction.id, domain: "liabilities", operationClass: "liabilities:issuer_card_payment",
             sequencingInstant: transaction.date, dependsOn: [...new Set([...service.originals.filter(tx => tx.date >= period.start).map(tx => tx.id),
               ...(preparedBank?.dependsOn ?? [])])],
-            resourceAccesses: [{ kind: "account_cash", accountId: service.bankId, mode: "consume" }], traceRefs: transaction.traceRefs ?? [] }),
+            resourceAccesses: preparedBank === undefined ? [] : [{ kind: "account_cash", accountId: service.bankId, mode: "consume" }],
+            traceRefs: transaction.traceRefs ?? [] }),
           execute: candidate => {
             if (cardService(event)?.source.digest !== payment.source.digest)
               rejectConsumerDebtSource("Independent issuer payment changed after card preparation");
@@ -303,35 +334,58 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
             if (!same(selectedBank, preparedBank)) rejectConsumerDebtSource("BANK authorization or sequencing changed after card preparation");
             const bank = selectedBank?.proof;
             if (!bank || candidate.state.accounts[service.bankId]!.cash.compare(service.gross) < 0)
-              return { ...candidate, facts: incomplete(binding.liabilityId, "Issuer minimum remains unpaid after BANK funding or authorization was unavailable.") };
+              return { ...candidate, facts: proposal.requiredService.isPositive()
+                ? unpaidMinimum(binding.liabilityId, proposal.requiredService)
+                : incomplete(binding.liabilityId, "Independently authorized issuer payment was unposted.") };
             applyConsumerDebtPosting(candidate.state, transaction, { version: "b1-debt-posting/v1", query: event, issuerDigest: payment.source.digest,
               issuerAuthorizationId: service.issuerAuthorizationId, eventId, liabilityId, balanceBefore: proposal.statementLiability,
               bank, role: "settlement", cardPaymentAllocation: service.allocation, ...(service.charges.length === 0 ? { principalSettlementId: service.settledId }
                 : { cardChargeSettlements: service.charges }) });
             return { ...candidate, facts: { ...consumerDebtJournalFacts(transaction, tier), ...(proposal.minimumUnfunded.isPositive()
-              ? incomplete(binding.liabilityId, `Issuer minimum unpaid amount is ${proposal.minimumUnfunded.amount.toString()} USD.`) : {}) } };
+              ? unpaidMinimum(binding.liabilityId, proposal.minimumUnfunded) : {}) } };
           } });
         }
         if (!selected?.postings) continue;
+        let boundaryPaymentWork: string | undefined;
+        let boundaryPaymentAmount = Money.zero(USD);
         if (previous?.proposal && previous.statement.cycle.endExclusive === selected.statement.cycle.start) {
-          const carried = previous.proposal.statementComponents;
-          if (!selected.statement.openingPrincipal.equals(carried.principal) ||
-              !(selected.statement.openingCharges?.interest ?? Money.zero(USD)).equals(carried.interest) ||
-              !(selected.statement.openingCharges?.fees ?? Money.zero(USD)).equals(carried.fees))
-            rejectConsumerDebtSource("Successive issuer cycles must preserve principal and each unpaid charge component");
+          const priorComponents = previous.proposal.statementComponents;
+          const carried = postedCarryProof === undefined ? priorComponents : subtractCardPayment(priorComponents, postedCarry!.allocation);
+          const nextComponents = { principal: selected.statement.openingPrincipal,
+            interest: selected.statement.openingCharges?.interest ?? Money.zero(USD),
+            fees: selected.statement.openingCharges?.fees ?? Money.zero(USD) };
+          if (!sameComponents(nextComponents, carried)) {
+            const boundaryService = payment?.statementId === previous.statement.statementId && payment.effectiveAt === period.start
+              ? payment.service : undefined;
+            if (!boundaryService || !sameComponents(nextComponents, subtractCardPayment(carried, boundaryService.allocation)) ||
+                selected.payments?.some(row => row.transactionId === boundaryService.transaction.id))
+              rejectConsumerDebtSource("Successive issuer cycles must preserve principal and each unpaid charge component");
+            boundaryPaymentAmount = boundaryService.gross;
+            boundaryPaymentWork = `b1:card:carry:${binding.liabilityId}:${period.start}`;
+            operations.push({ descriptor: { id: boundaryPaymentWork, domain: "liabilities", operationClass: "liabilities:issuer_card_coverage",
+              sequencingInstant: period.start, dependsOn: [boundaryService.transaction.id], resourceAccesses: [], traceRefs: [] },
+            execute: candidate => {
+              requireObservedPayment(candidate.state, liabilityId, { transactionId: boundaryService.transaction.id, date: period.start,
+                allocation: boundaryService.allocation, amount: boundaryService.gross, predecessor: undefined });
+              if (!candidate.state.liabilities[liabilityId]?.balance.equals(selected.openingBalance!))
+                rejectConsumerDebtSource("Issuer cutoff payment does not reconcile to the canonical opening components");
+              return { ...candidate, facts: {} };
+            } });
+          }
         }
         const observedAtOpening = selected.postings.filter(row => row.transaction && row.posting.recognition === "already_recognized");
         const prefix = selected.postings.filter(row => row.transaction).slice(0, observedAtOpening.length);
-        if (prefix.some((row, index) => row !== observedAtOpening[index]))
+        if (prefix.some((row, index) => row !== observedAtOpening[index]) || boundaryPaymentWork !== undefined && observedAtOpening.length > 0)
           rejectConsumerDebtSource("Observed card journals must form a prefix of the selected cycle");
         const openingBalance = observedAtOpening.reduce((balance, row) => row.posting.kind === "refund"
           ? balance.minus(row.posting.amount) : balance.plus(row.posting.amount), selected.openingBalance!);
-        if (!opening.state.liabilities[liabilityId]?.balance.equals(openingBalance))
+        if (!opening.state.liabilities[liabilityId]?.balance.equals(openingBalance.plus(boundaryPaymentAmount)))
           rejectConsumerDebtSource("Issuer cycle opening liability differs from the canonical balance");
         for (const observed of selected.payments ?? []) {
           operations.push({ descriptor: { id: `b1:card:observe:${observed.transactionId}`, domain: "liabilities",
             operationClass: "liabilities:issuer_card_coverage", sequencingInstant: observed.date,
             dependsOn: [...(payment?.service?.transaction.id === observed.transactionId ? [observed.transactionId] : []),
+              ...(boundaryPaymentWork === undefined ? [] : [boundaryPaymentWork]),
               ...(observed.predecessor === undefined ? [] : [observed.predecessor])], resourceAccesses: [], traceRefs: [] },
           execute: candidate => {
             requireObservedPayment(candidate.state, liabilityId, observed);
@@ -343,7 +397,8 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
           if (!transaction) continue;
           const event = consumerDebtOriginalQuery(binding, run, date);
           operations.push({ descriptor: { id: transaction.id, domain: "liabilities", operationClass: "liabilities:issuer_card_charge",
-            sequencingInstant: date, dependsOn: predecessor === undefined ? [] : [predecessor], resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
+            sequencingInstant: date, dependsOn: [...(predecessor === undefined ? [] : [predecessor]),
+              ...(boundaryPaymentWork === undefined ? [] : [boundaryPaymentWork])], resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
           execute: candidate => {
             if (readObservedIssuer(event, document)?.digest !== selected.source.digest)
               rejectConsumerDebtSource("Original issuer activity is unavailable or changed for the selected charge");
@@ -363,6 +418,15 @@ export function createConsumerCardOriginalParticipant(configuration: ConsumerDeb
             return { ...candidate, facts: consumerDebtJournalFacts(transaction, tier) };
           } });
         }
+        operations.push({ descriptor: { id: `b1:card:closing:${binding.liabilityId}:${period.start}`, domain: "liabilities",
+          operationClass: "liabilities:issuer_card_coverage", sequencingInstant: subtractMilliseconds(period.end, 1),
+          dependsOn: operations.slice(operationStart).map(operation => operation.descriptor.id),
+          resourceAccesses: [], traceRefs: [] },
+        execute: candidate => {
+          if (!candidate.state.liabilities[liabilityId]?.balance.equals(selected.statement.statementTotal))
+            rejectConsumerDebtSource("Issuer cycle closing liability differs from the actual canonical balance");
+          return { ...candidate, facts: {} };
+        } });
       }
       return { id, operations };
     }),
