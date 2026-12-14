@@ -1,13 +1,16 @@
 import { executeForecastWorkerRequest as calculate } from "../../src/application/interactiveForecast.js";
 import { inspectMonthlyMoney } from "../../src/application/monthlyMoney.js";
-import { householdEvidenceProof, householdEvidenceSelectionMeasurements, restoreHouseholdEvidencePoints, inspectMortgageWindow, type HouseholdEvidenceProof, type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
+import { householdEvidenceProof, inspectSelectedMortgageWindow, type HouseholdEvidenceMeasurements, type HouseholdEvidenceProof,
+  type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
 import { runPersonalForecast } from "../../src/application/personalMvp.js";
 import type { PerformanceClock } from "../../src/application/performance.js";
 import { sampledJsHeapBytes } from "../../src/application/performance.js";
 import { restoreHouseholdForecastEvidence } from "../../src/application/householdProjection.js";
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse, StandaloneWorkerRequest, StandaloneWorkerResponse } from "./protocol.js";
 
-let source: EvidenceWorkerRequest["source"];
+type TransportedSource = NonNullable<EvidenceWorkerRequest["source"]>;
+let source: { readonly basis: HouseholdEvidenceProof; readonly model: TransportedSource["model"];
+  readonly diagnosticCatalogs: TransportedSource["diagnosticCatalogs"]; readonly assertProof: () => void } | undefined;
 let generatedBasis: HouseholdEvidenceProof | undefined;
 
 /** Restore/checkpoint validation and financial replay stay off the UI thread.
@@ -38,7 +41,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   }
   const boundary = { operation: message.operation, requestId: message.requestId, fingerprint: message.fingerprint, startIndex: message.startIndex, liabilityId: message.liabilityId };
   const now = () => { try { return clock.now(); } catch { return undefined; } };
-  const started = now();
+  let started: number | undefined;
   const timing = () => { const end = now(); return started !== undefined && end !== undefined && Number.isFinite(end - started) && end >= started ? { durationMs: end - started } : {}; };
   let ownership: NonNullable<EvidenceWorkerResponse["ownership"]> = "missing_source";
   let sourceIdentityMatched = false;
@@ -52,45 +55,67 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     catch { /* Telemetry cannot change evidence execution. */ }
   };
   try {
-    report("received");
+    // Bind the bounded request and the actual retained or transported source
+    // before the first clock or progress callback can reenter the worker.
+    const { points, source: offeredSource } = message;
+    if (!points.length || points.length > (boundary.operation === "monthly_evidence" ? 1 : 12))
+      throw new Error("Selected forecast period is unavailable.");
+    const request = { ...boundary, points: structuredClone(points.map(point => ({ ...point, traceRefs: point.traceRefs.map(ref => {
+      if (ref.replayArtifact === undefined) return ref;
+      const { start, end } = ref.replayArtifact as { start: string; end: string };
+      return { ...ref, replayArtifact: { start, end } };
+    }) }))) };
+    const retainedBasis = generatedBasis;
     boundSource = source;
-    if (message.source) {
-      const basis = message.source.basis ?? generatedBasis;
+    const transportedBasis = offeredSource?.basis;
+    if (offeredSource) {
+      const basis = transportedBasis ?? retainedBasis;
       if (!basis) throw new Error("Missing original proof");
-      boundSource = source = { ...message.source, basis };
-      ownership = message.source.basis ? "transported_source" : "retained_source";
-    } else if (boundSource?.basis) {
-      ownership = boundSource.basis === generatedBasis ? "retained_source" : "transported_source";
+      const { version, encoded, integrity } = basis;
+      const assertProof = () => {
+        if (basis.version !== version || basis.encoded !== encoded || basis.integrity !== integrity)
+          throw new Error("Evidence proof changed during the request");
+      };
+      const { model, diagnosticCatalogs } = offeredSource;
+      const catalogs = diagnosticCatalogs && { source: { ...diagnosticCatalogs.source },
+        entries: diagnosticCatalogs.entries.map(entry => ({ ...entry })) };
+      boundSource = source = { basis, assertProof, model: structuredClone(model), diagnosticCatalogs: catalogs };
     }
-    if (!boundSource?.basis) throw new Error("Selected forecast evidence is unavailable.");
-    // Callbacks can synchronously replace the worker's retained source.
-    const { basis, model, diagnosticCatalogs } = boundSource;
+    started = now();
+    report("received");
+    if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
+    const { basis, model, diagnosticCatalogs, assertProof } = boundSource;
+    ownership = (offeredSource ? transportedBasis === undefined : basis === retainedBasis) ? "retained_source" : "transported_source";
     report("source_bound");
+    assertProof();
     let restore: ReplayRestoreMeasurement | undefined;
     const observation = { now: () => clock.now(), phase: (phase: import("../../src/application/mortgageChartData.js").HouseholdEvidencePhase,
       counts?: EvidenceWorkerResponse["verification"]) => { if (counts) verification = counts; report(phase); },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
-    const points = restoreHouseholdEvidencePoints(basis, message, message.points, message.fingerprint, diagnosticCatalogs,
-      observation, model);
-    sourceIdentityMatched = true;
-    const restoredAt = now();
-    report("restored", { ...householdEvidenceSelectionMeasurements(basis, message, message.points.length, model),
-      ...(restore === undefined ? {} : { restore }) });
-    const point = points[0];
-    if (!point) throw new Error("Selected forecast period is unavailable.");
-    const result = message.operation === "monthly_evidence"
-      ? { detail: inspectMonthlyMoney(point, model, { ...observation, record() {} }) }
-      : { window: inspectMortgageWindow(points, message.liabilityId, { ...observation, record() {} }, model) };
+    const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };
+    const onRestored = (measurements: HouseholdEvidenceMeasurements) => {
+      admitted.selection = measurements;
+      sourceIdentityMatched = true;
+      admitted.restoredAt = now();
+      report("restored", { ...measurements, ...(restore === undefined ? {} : { restore }) });
+    };
+    const result = request.operation === "monthly_evidence"
+      ? { detail: inspectMonthlyMoney({ proof: basis, request, catalogs: diagnosticCatalogs, observation, model, onRestored }) }
+      : { window: inspectSelectedMortgageWindow(basis, request, diagnosticCatalogs, observation, model, onRestored) };
+    const { selection, restoredAt } = admitted;
+    if (selection === undefined) throw new Error("Selected forecast period is unavailable.");
     const projectedAt = now();
     const heap = sampledJsHeapBytes();
-    const measurements = { ...householdEvidenceSelectionMeasurements(basis, message, points.length, model),
+    const measurements = { ...selection,
       ...(restore === undefined ? {} : { restore }),
       ...(started === undefined || restoredAt === undefined ? {} : { restoreAndSourceValidationMs: Math.max(0, restoredAt - started) }),
       ...(restoredAt === undefined || projectedAt === undefined ? {} : { replayAndProjectionMs: Math.max(0, projectedAt - restoredAt) }),
       ...(heap === undefined ? {} : { workerHeapAfterBytes: heap }) };
     report("projected");
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
+    assertProof();
     restoreHouseholdForecastEvidence(basis, model);
+    assertProof();
     return response;
   } catch {
     if (source === boundSource) source = undefined;

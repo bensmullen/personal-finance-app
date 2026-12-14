@@ -1,8 +1,8 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { captureSourceData, immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
-import { bindSsaOriginals, ssaOriginalDigest, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
+import { bindSsaOriginals, type SsaOriginalPin, type SsaOriginalProvider } from "../../retirement/benefits/ssaOriginalBinding/index.js";
 import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals, type Original,
   type OriginalQuery, type SourcedIrmaaCandidate } from "../../health/medicare/originalBinding/index.js";
 import type { SsaMedicarePaymentFacts } from "./index.js";
@@ -21,14 +21,25 @@ export interface SsaMedicareOriginalAdapter {
   readonly irmaa: IrmaaOriginals;
 }
 let adapter: SsaMedicareOriginalAdapter | undefined;
+let registeredSsaPublishers: ReadonlyMap<string, readonly SsaOriginalProvider[]>;
 /** Composition-root only, once per process. No default or portable provider. */
 export function registerSsaMedicareOriginalSources(value: SsaMedicareOriginalAdapter): void {
   if (adapter) throw new Error("SSA_MEDICARE_ORIGINAL_ADAPTER_DUPLICATE");
-  adapter = Object.freeze({ ssa: Object.freeze(value.ssa.map(p => Object.freeze({
+  const ssa = Object.freeze(value.ssa.map(p => Object.freeze({
     publisherId: p.publisherId, readOriginals: p.readOriginals.bind(p),
-  }))), irmaa: Object.freeze({ rules: value.irmaa.rules.bind(value.irmaa),
+  })));
+  const publishers = new Map<string, SsaOriginalProvider[]>();
+  for (const provider of ssa) {
+    const entries = publishers.get(provider.publisherId) ?? [];
+    // Two entries are enough for bindSsaOriginals to refuse ambiguity.
+    if (entries.length < 2) entries.push(provider);
+    publishers.set(provider.publisherId, entries);
+  }
+  const sources = Object.freeze({ ssa, irmaa: Object.freeze({ rules: value.irmaa.rules.bind(value.irmaa),
     enrollments: value.irmaa.enrollments.bind(value.irmaa), returns: value.irmaa.returns.bind(value.irmaa),
     determinations: value.irmaa.determinations.bind(value.irmaa), lifeEvents: value.irmaa.lifeEvents.bind(value.irmaa) }) });
+  registeredSsaPublishers = publishers;
+  adapter = sources;
 }
 const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
 function need(ok: boolean): asserts ok {
@@ -53,16 +64,39 @@ function trackReads(sources: SsaMedicareOriginalAdapter) {
   } };
 }
 
+function trackMixedAwardReads(sources: SsaMedicareOriginalAdapter) {
+  const reads = new Map<string, { read: () => unknown; snapshot: unknown }>();
+  const unchanged = (snapshot: unknown, fresh: unknown) =>
+    matchesCapturedSourceData(snapshot, fresh) || matchesCapturedSourceData(snapshot, fresh, true);
+  const capture = <T>(key: string, read: () => T): T => {
+    const fresh = read(), prior = reads.get(key);
+    if (prior !== undefined && matchesCapturedSourceData(prior.snapshot, fresh)) return prior.snapshot as T;
+    need(prior === undefined || matchesCapturedSourceData(prior.snapshot, fresh, true));
+    const snapshot = captureSourceData(fresh);
+    if (prior === undefined) reads.set(key, { read, snapshot });
+    return snapshot;
+  };
+  return { capture, finish: () => {
+    need(adapter === sources);
+    for (const { read, snapshot } of reads.values()) need(unchanged(snapshot, read()));
+  } };
+}
+
 function reviewAward(sources: SsaMedicareOriginalAdapter, capture: Capture,
   pins: Pick<SsaMedicareOriginalSources, "ssa" | "dataCutoff">, native: boolean,
   householdId: string, eventAt: Instant, period: SsaMedicarePaymentFacts["c2"]["premiums"]["period"],
   a1: SsaMedicarePaymentFacts["a1"], award: SsaMedicarePaymentFacts["award"], observation?: OriginalObservation,
   mixed = false) {
   let recipient: unknown;
-  const providers = sources.ssa.map(p => ({ publisherId: p.publisherId, readOriginals: (query: Parameters<SsaOriginalProvider["readOriginals"]>[0]) => {
+  const pinPeriod = pins.ssa.eventPeriod;
+  const registered = mixed ? registeredSsaPublishers.get(pins.ssa.publisherId) ?? [] : sources.ssa;
+  const providers = registered.map(p => ({ publisherId: p.publisherId, readOriginals: (query: Parameters<SsaOriginalProvider["readOriginals"]>[0]) => {
     const h = capture(`ssa:${native ? p.publisherId : ""}:${canonicalSerialize(query)}`, () => p.readOriginals(query));
+    // For mixed mode the binder validates the digest of the unique original
+    // for this exact period against both freshly observed replies.
     const original = h?.originals.find(o => o.originalId === pins.ssa.originalId && (!mixed ||
-      o.sourceId === pins.ssa.sourceId && o.version === pins.ssa.sourceVersion && ssaOriginalDigest(o) === pins.ssa.digest));
+      o.sourceId === pins.ssa.sourceId && o.version === pins.ssa.sourceVersion &&
+      o.eventPeriod.start === pinPeriod.start && o.eventPeriod.endExclusive === pinPeriod.endExclusive));
     if (original) recipient = original.recipient;
     return h;
   } }));
@@ -101,7 +135,7 @@ export function observeMixedSsaLegalOriginals(input: {
   readonly irmaa: SsaMedicareOriginalSources["irmaa"];
 }, observation: OriginalObservation) {
   need(adapter !== undefined && input.ssa.dataCutoff === input.context.dataCutoff.slice(0, 10));
-  const { capture, finish } = trackReads(adapter!);
+  const { capture, finish } = trackMixedAwardReads(adapter!);
   const { householdId, eventAt, dataCutoff } = input.context;
   const cutoff = reviewAward(adapter!, capture, { ssa: input.ssa, dataCutoff }, true, householdId, eventAt,
     input.a1.horizon, input.a1, input.award, observation, true);

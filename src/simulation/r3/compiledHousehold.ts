@@ -1,11 +1,16 @@
 import type { ExecutableHouseholdProjection } from "../householdExecution.js";
-import { canonicalSerialize } from "../run.js";
-import { assertMedicareRouteHistoryRuntimeInactive, cloneAuthoritativeState } from "../../state/index.js";
+import { canonicalSerialize, type RunContext } from "../run.js";
+import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeInactive, cloneAuthoritativeState, indexHouseholdMedicareFrontier,
+  snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
+import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy, USD } from "../../values/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 
 const configurationSnapshots = new WeakSet<object>();
+const capturedSourceRecords = new WeakSet<object>();
+const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype, DecimalAmount.prototype]);
+export const isImmutableSourceCapture = (value: object): boolean => capturedSourceRecords.has(value);
 
 /** Copy caller configuration; structurally share only snapshots produced by this boundary. */
 export const immutableConfiguration = <T>(value: T): T => {
@@ -20,6 +25,121 @@ export const immutableConfiguration = <T>(value: T): T => {
   }
   return value;
 };
+
+/** Compare an observed reply with validated data without reading properties
+ * through getters. The owning inventory decides when array order is a set. */
+export function matchesCapturedSourceData(captured: unknown, fresh: unknown, unordered = false): boolean {
+  if (captured === null || typeof captured !== "object")
+    return Object.is(captured, fresh) && typeof captured !== "function" && typeof captured !== "symbol" &&
+      (typeof captured !== "number" || Number.isFinite(captured));
+  if (fresh === null || typeof fresh !== "object") return false;
+  if (captured === fresh && capturedSourceRecords.has(captured)) return true;
+  const prototype = Object.getPrototypeOf(captured);
+  const observedPrototype = Object.getPrototypeOf(fresh);
+  const plain = (p: unknown) => p === Object.prototype || p === null;
+  if (observedPrototype !== prototype && !(plain(prototype) && plain(observedPrototype))) return false;
+  if (prototype === DecimalAmount.prototype) {
+    return Object.isFrozen(fresh) && !Reflect.ownKeys(fresh).length && (captured === fresh || !Reflect.ownKeys(captured).length) &&
+      (captured as DecimalAmount).equals(fresh as DecimalAmount);
+  }
+  const array = prototype === Array.prototype;
+  if (array && (!Array.isArray(captured) || !Array.isArray(fresh))) return false;
+  const record = plain(prototype) || array;
+  if (!record && (!sourceScalarPrototypes.has(prototype) ||
+      !Object.isFrozen(fresh) || !Object.isFrozen(captured))) return false;
+  const keys = Reflect.ownKeys(captured);
+  if (captured !== fresh && keys.length !== Reflect.ownKeys(fresh).length || array && keys.length !== (captured as readonly unknown[]).length + 1) return false;
+  const remaining: unknown[] | undefined = unordered && array ? [] : undefined;
+  for (const key of keys) {
+    const prior = Object.getOwnPropertyDescriptor(captured, key);
+    const next = captured === fresh ? prior : Object.getOwnPropertyDescriptor(fresh, key);
+    if (typeof key !== "string" || !prior || !next || !("value" in prior) || !("value" in next) ||
+        prior.enumerable !== !(array && key === "length") || prior.enumerable !== next.enumerable) return false;
+    if (array && key !== "length") {
+      const index = Number(key);
+      if (!Number.isSafeInteger(index) || index < 0 || index >= keys.length - 1 || String(index) !== key) return false;
+    }
+    if (remaining && key !== "length") remaining.push(next.value);
+    else if (!matchesCapturedSourceData(prior.value, next.value, unordered)) return false;
+  }
+  if (remaining?.length) {
+    for (const item of captured as readonly unknown[]) {
+      const match = remaining.findIndex(value => matchesCapturedSourceData(item, value, true));
+      if (match === -1) return false;
+      remaining.splice(match, 1);
+    }
+  }
+  // An object can imitate Money's public fields without its private brand.
+  // Compare after checking the descriptors without constructing another value.
+  if (prototype === Money.prototype) Money.prototype.compare.call(fresh as Money, fresh as Money);
+  return true;
+}
+
+/** Capture only dense own-data records. A repeated field in one reply shares
+ * its checked snapshot. Later publisher reads must still compare actual data. */
+export function captureSourceData<T>(input: T): T {
+  const snapshots = new WeakMap<object, object>();
+  const active = new Set<object>();
+  const invalid = (): never => { throw new Error("Invalid original publisher data"); };
+  // Only the canonical currency and privately branded scalars can establish
+  // immutable ancestry. Keep checking other supported scalar wrappers from
+  // their own descriptors, even when the publisher returns the same object.
+  const rememberScalar = (value: object): boolean => {
+    if (isImmutableSourceCapture(value)) return true;
+    const prototype = Object.getPrototypeOf(value);
+    if (value !== USD && prototype !== DecimalAmount.prototype && prototype !== Money.prototype) return false;
+    for (const key of Reflect.ownKeys(value)) {
+      const child: unknown = Object.getOwnPropertyDescriptor(value, key)?.value;
+      if (child !== null && typeof child === "object" && !rememberScalar(child)) return false;
+    }
+    capturedSourceRecords.add(value);
+    return true;
+  };
+  const capture = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object")
+      return matchesCapturedSourceData(value, value) ? value : invalid();
+    if (capturedSourceRecords.has(value)) return value;
+    const prior = snapshots.get(value);
+    if (prior !== undefined) return prior;
+    const prototype = Object.getPrototypeOf(value);
+    const array = prototype === Array.prototype;
+    if (!array && prototype !== Object.prototype && prototype !== null) {
+      if (!matchesCapturedSourceData(value, value)) return invalid();
+      rememberScalar(value);
+      return value;
+    }
+    if (active.has(value)) return invalid();
+    active.add(value);
+    const keys = Reflect.ownKeys(value);
+    // Only ordinary frozen records made by this module can be retained. In
+    // particular, a publisher's shallow freeze proves nothing about children.
+    let retain = configurationSnapshots.has(value);
+    let immutable = true;
+    const field = (key: PropertyKey) => {
+      const entry = Object.getOwnPropertyDescriptor(value, key);
+      if (typeof key !== "string" || !entry?.enumerable || !("value" in entry)) return invalid();
+      const child = capture(entry.value);
+      retain &&= Object.is(child, entry.value);
+      immutable &&= child === null || typeof child !== "object" || isImmutableSourceCapture(child);
+      return child;
+    };
+    let result: object;
+    if (array) {
+      const length = Object.getOwnPropertyDescriptor(value, "length")?.value as number;
+      if (!Array.isArray(value) || length !== keys.length - 1) return invalid();
+      const items = [];
+      for (let index = 0; index < length; index++) items.push(field(String(index)));
+      result = items;
+    } else result = Object.fromEntries(keys.map(key => [key, field(key)]));
+    active.delete(value);
+    result = retain && immutable ? value : Object.freeze(result);
+    snapshots.set(value, result);
+    configurationSnapshots.add(result);
+    if (immutable) capturedSourceRecords.add(result);
+    return result;
+  };
+  return capture(input) as T;
+}
 
 interface CashSchedule {
   readonly id: string;
@@ -105,7 +225,6 @@ const assemble = (
   investments: CompiledHouseholdKernel["investments"],
   liabilities: CompiledHouseholdKernel["liabilities"],
 ): CompiledHouseholdKernel => {
-  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
   const { executionKernel: _executionKernel, ...economic } = executable;
   const snapshot = Object.freeze({
     ...economic,
@@ -128,12 +247,12 @@ const assemble = (
 
 /** Reusable engine seam. No browser, sampling, planning, or tax execution assumptions. */
 export const compileHouseholdKernel = (
-  executable: ExecutableHouseholdProjection, start: Instant,
+  executable: ExecutableHouseholdProjection, start: Instant, context?: RunContext,
 ): CompiledHouseholdKernel => {
-  assertMedicareRouteHistoryRuntimeInactive(executable.reconciledOpeningState);
+  const opening = snapshotOpening(executable, start, context);
   return assemble({
     ...executable,
-    reconciledOpeningState: immutableConfiguration(cloneAuthoritativeState(executable.reconciledOpeningState)),
+    reconciledOpeningState: opening,
     reconciledPrimitiveState: createPrimitiveRuntimeStateStore(executable.reconciledPrimitiveState),
   }, Object.freeze({ start, months: executable.executionMonths,
     periods: Object.freeze(utcMonthlyPeriods(start, executable.executionMonths).map(period => Object.freeze({ ...period }))),
@@ -142,12 +261,30 @@ export const compileHouseholdKernel = (
   executable.liabilityInput === undefined ? undefined : liabilityDomain(executable.liabilityInput));
 };
 
+function snapshotOpening(executable: ExecutableHouseholdProjection, start: Instant, context?: RunContext) {
+  const state = executable.reconciledOpeningState;
+  if (state.medicareRouteMonths !== undefined && context?.simulationStart === start) {
+    const opening = snapshotAuthoritativeCheckpoint(state);
+    indexHouseholdMedicareFrontier(context, opening, executable.participants ?? [], executable.cashFlowInput?.householdId);
+    return opening;
+  }
+  assertMedicareRouteHistoryRuntimeInactive(state);
+  return immutableConfiguration(cloneAuthoritativeState(state));
+}
+
 export const applyHouseholdExecutionOverlay = (
-  kernel: CompiledHouseholdKernel, overlay: HouseholdExecutionOverlay,
+  kernel: CompiledHouseholdKernel, overlay: HouseholdExecutionOverlay, context?: RunContext,
 ): CompiledHouseholdKernel => {
   const next = { ...kernel.executable, ...overlay };
-  assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
-  assertMedicareRouteHistoryRuntimeInactive(next.reconciledOpeningState);
+  if (kernel.executable.reconciledOpeningState.medicareRouteMonths !== undefined && context === undefined)
+    assertMedicareRouteHistoryRuntimeInactive(kernel.executable.reconciledOpeningState);
+  if (kernel.executable.reconciledOpeningState.medicareRouteMonths !== undefined &&
+    next.reconciledOpeningState !== kernel.executable.reconciledOpeningState)
+    assertMedicareRouteHistoryPreserved(kernel.executable.reconciledOpeningState, next.reconciledOpeningState);
+  const archive = next.reconciledOpeningState.medicareRouteMonths !== undefined;
+  const opening = archive || next.reconciledOpeningState !== kernel.executable.reconciledOpeningState
+    ? snapshotOpening(next, kernel.horizon.start, context) : next.reconciledOpeningState;
+  if (!archive) assertMedicareRouteHistoryRuntimeInactive(opening);
   if (next.cashFlowInput === kernel.cash?.input && next.investmentInput === kernel.investments?.input &&
       next.liabilityInput === kernel.liabilities?.input && next.executionMonths === kernel.horizon.months &&
       next.reconciledOpeningState === kernel.executable.reconciledOpeningState &&
@@ -165,8 +302,7 @@ export const applyHouseholdExecutionOverlay = (
   });
   return assemble({
     ...next,
-    reconciledOpeningState: next.reconciledOpeningState === kernel.executable.reconciledOpeningState
-      ? next.reconciledOpeningState : immutableConfiguration(cloneAuthoritativeState(next.reconciledOpeningState)),
+    reconciledOpeningState: opening,
     reconciledPrimitiveState: next.reconciledPrimitiveState === kernel.executable.reconciledPrimitiveState
       ? next.reconciledPrimitiveState : createPrimitiveRuntimeStateStore(next.reconciledPrimitiveState),
   }, horizon,
