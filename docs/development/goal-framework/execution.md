@@ -6,11 +6,13 @@
 
 Run the kickoff from outside an active implementation turn. Select the clean canonical source at the reviewed current `main` SHA. Use physical absolute paths with no symlink components for the source, target, installed CLI and `gh`. Obtain the SHA-256 of the exact saved UTF-8 issue body and the installed CLI from the reviewed inputs. Use `--prior-writer-stopped` after positively establishing that any prior writer has stopped. On a new attempt after squash, use a separate clean clone with its own Git directory and a new target path. Preserve the old checkout, branch and receipts. A new kickoff requires an unused local and remote branch and the `--isolated-source` confirmation. Use a standard Git clone of the canonical origin without local config rewrites or shared object storage.
 
+Manual kickoff, including supervised restart, requires Python 3.9 or newer. Set `installed_python` to the absolute path of an already installed compatible interpreter. An `UNSUPPORTED_PYTHON_RUNTIME` refusal occurs before host preparation or bootstrap. Check the selected interpreter before invoking kickoff again. The V3 hook keeps its own Python compatibility.
+
 Set `reviewed_source`, `target_worktree`, `installed_cli`, `installed_gh`, `issue_number`, `body_sha256`, `cli_sha256`, `planned_branch` and `main_sha` to the reviewed values. A typical preparation uses one command.
 
 ```bash
 cd -- "$reviewed_source" &&
-python3 tools/codex/goal-framework/manual-kickoff.py new \
+"$installed_python" tools/codex/goal-framework/manual-kickoff.py new \
   --source "$reviewed_source" --target "$target_worktree" \
   --cli "$installed_cli" --cli-sha256 "$cli_sha256" --gh "$installed_gh" \
   --issue "$issue_number" --body-sha256 "$body_sha256" --branch "$planned_branch" \
@@ -20,6 +22,8 @@ python3 tools/codex/goal-framework/manual-kickoff.py new \
 For a published candidate select `resume`, omit `--isolated-source`, and pass `--head` with the exact reviewed remote feature SHA. If the worktree has a closed receipt, pass `--receipt` with its independently observed SHA-256. An existing target must already be clean, linked, on the exact published head and tracking the same origin feature branch. A fresh resume target must have no prior local branch, registered owner or receipt. The helper preserves existing state on refusal. Diagnose mismatches using the existing operator workflow and keep the stopped checkpoint intact.
 
 The report binds bootstrap and read-only preflight by digest. The default profile is `gpt-6.2-sol`, medium reasoning, `auto_review`, `workspace-write`, `on-request`, `no-daemon`, and `--transport pointer`. The operator can explicitly select `--reasoning low` or `--reasoning high`. `--launch` requests one foreground execution. For either transport, kickoff performs one final bounded saved-body lookup and verifies the exact digest and paths with the actual hook parser. Then it rechecks the executable, reviewed source and controls, pinned remote and tracking refs, exact clean linked target and upstream, and receipt and lock state before exec. These observations are non-atomic and state can change before exec. The V3 hook owns write admission and fetches the issue in pointer mode.
+
+For `LOCAL_INPUT_OR_PROCESS_UNAVAILABLE`, the `GF_KICKOFF_DIAGNOSTIC` line identifies the phase and a fixed error category. `REQUEST_VALIDATION` is before bootstrap. `BOOTSTRAP` means the helper was attempted and its result is uncertain, including when helper output could not be read. At `POST_BOOTSTRAP_VALIDATION`, `READ_ONLY_PREFLIGHT`, `PREPARED_REPORT`, or `FINAL_RECHECK`, bootstrap has already returned matching evidence and may have created the target. `FOREGROUND_EXEC` can fail after a `PREPARED` report was printed. Treat a nonzero exit or missing output as unresolved and require independent evidence of readiness and stopped ownership before continuing. Preserve the target, refs, and receipts. Use the existing read-only operator diagnosis to inspect the exact linked worktree, refs, locks, and receipt state before choosing a recovery path.
 
 For a known runtime issue-lookup DNS failure, add `--transport inline` to the same invocation. The host fetches the same saved issue and supplies the exact UTF‑8 body, including line endings, as one argument. The report identifies the profile, transport, body digest and task identity, with the body omitted. Inline receipts use the actual hook's contract identity. A prior closed pointer receipt, or a different inline contract identity, requires operator diagnosis and separately validated preparation. Keep old receipt history intact.
 
@@ -109,7 +113,7 @@ Read the work item in the existing independent review process. Its semantic key 
 
 ```bash
 cd -- "$reviewed_source" &&
-python3 tools/codex/goal-framework/manual-kickoff.py resume \
+"$installed_python" tools/codex/goal-framework/manual-kickoff.py resume \
   --issue "$task_issue" --body-sha256 "$saved_body_sha256" \
   --branch "$target_branch" --head "$published_head" --main "$reviewed_main" \
   --source "$reviewed_source" --target "$stopped_worktree" \

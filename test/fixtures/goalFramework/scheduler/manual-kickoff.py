@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 
 REPO = Path(__file__).resolve().parents[4]
@@ -293,6 +294,82 @@ def final_lookup_refusal(root, scenario):
     return error.split()[1].removesuffix('.')
 
 
+def diagnostic_refusal(root, scenario):
+    host, source, remote, main, cli = setup(root)
+    target = root / 'target'
+    runtime = target / '.codex/runtime'
+    options = ['--launch']
+    mode, head = 'new', None
+    if scenario in ('final', 'exec'):
+        code, _, error = call(host, source, main, cli, target)
+        assert code == 0, error
+        mode, head = 'resume', publish(target, remote)
+        options += ['--receipt', receipt(target, main)]
+        host.helpers.clear()
+        host.issue_reads = 0
+
+    def refs(repo):
+        return set(git(repo, 'for-each-ref', '--format=%(refname) %(objectname)').splitlines())
+
+    def receipts():
+        return {file.name: file.read_bytes() for file in runtime.glob('*.json')}
+
+    local_refs, remote_refs = refs(source), refs(remote)
+    inventory = git(source, 'worktree', 'list', '--porcelain')
+    prior_receipts = receipts()
+    host.foreground = True
+    secret = 'sentinel-secret\nforged phase and exception message'
+    if scenario == 'unsupported':
+        with patch.object(module.sys, 'version_info', (3, 8, 5)), \
+                patch.object(module, 'Local', side_effect=AssertionError('host preparation attempted')):
+            code, report, error = call(None, source, main, cli, target, options=options)
+    else:
+        helper = host.helper
+
+        def lose_result(*args):
+            # Run the pinned helper and then simulate a lost response to kickoff.
+            output = helper(*args)
+            if scenario == 'bootstrap' or args[-1]:
+                raise subprocess.TimeoutExpired(['helper', secret], 1, output=secret, stderr=secret)
+            return output
+
+        faults = {
+            'request': (host, 'issue', ValueError(secret)),
+            'bootstrap': (host, 'helper', lose_result),
+            'post-bootstrap': (module, 'verify_target', AttributeError(secret)),
+            'preflight': (host, 'helper', lose_result),
+            'final': (module, 'verify_launch_state', OSError(secret)),
+            'exec': (host, 'launch', FileNotFoundError(secret)),
+        }
+        owner, method, fault = faults[scenario]
+        with patch.object(owner, method, side_effect=fault) as injected:
+            code, report, error = call(host, source, main, cli, target, mode, head, options)
+            assert injected.call_count == (2 if scenario == 'preflight' else 1)
+
+    assert code == 1 and not host.launches
+    assert not any(value in error + json.dumps(report) for value in secret.splitlines())
+    assert host.helpers == {
+        'unsupported': [], 'request': [], 'bootstrap': [False], 'post-bootstrap': [False],
+        'preflight': [False, True], 'final': [False, True], 'exec': [False, True],
+    }[scenario]
+    assert refs(remote) == remote_refs and receipts() == prior_receipts
+    assert git(source, 'rev-parse', 'HEAD') == main and not git(source, 'status', '--porcelain')
+    if mode == 'resume' or not host.helpers:
+        assert refs(source) == local_refs and git(source, 'worktree', 'list', '--porcelain') == inventory
+    else:
+        assert refs(source) == local_refs | {f'refs/heads/{BRANCH} {main}', f'refs/remotes/origin/main {main}'}
+        assert f'worktree {target}\nHEAD {main}\nbranch refs/heads/{BRANCH}' in git(source, 'worktree', 'list', '--porcelain')
+    if host.helpers:
+        assert git(target, 'rev-parse', 'HEAD') == (head or main) and not git(target, 'status', '--porcelain')
+    else:
+        assert not target.exists()
+    if scenario == 'exec':
+        assert report['status'] == 'PREPARED' and report['authority'] == 'MANUAL_V3_HOOK_REQUIRED'
+    else:
+        assert report is None
+    return error
+
+
 def inline_round_trip(root, effort):
     host, source, remote, main, cli = setup(root)
     target = root / 'target'
@@ -461,6 +538,8 @@ with TemporaryDirectory(prefix='pfm-manual-') as directory:
         result = inline_round_trip(root, mode)
     elif mode == 'arguments':
         result = argument_refusals(root)
+    elif mode.startswith('diagnostic-'):
+        result = diagnostic_refusal(root, mode.removeprefix('diagnostic-'))
     else:
         result = final_lookup_refusal(root, mode)
     print(json.dumps(result))

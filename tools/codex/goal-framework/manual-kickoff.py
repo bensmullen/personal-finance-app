@@ -220,9 +220,9 @@ def check_argument_bound(args):
 class Local:
     git = '/usr/bin/git'
     bash = '/bin/bash'
-    python = str(Path(sys.executable).resolve())
 
     def __init__(self):
+        self.python = str(Path(sys.executable).resolve())
         # No environment-driven Git redirects, hooks, fixture overrides or shell startup scripts.
         self.env = {key: os.environ[key] for key in ('HOME', 'SSH_AUTH_SOCK') if key in os.environ}
         self.env.update(LC_ALL='C', PATH='/usr/bin:/bin', GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
@@ -554,7 +554,7 @@ def verify_launch_state(request, host, controls, paths, identity):
     verify_target(request, host, controls, paths, request.head or request.main, identity)
 
 
-def prepare(request, host):
+def prepare(request, host, set_phase):
     require(request.issue > 0 and request.issue <= (2**53 - 1) and re.fullmatch(HASH, request.body_sha256) and
             re.fullmatch(HASH, request.cli_sha256) and request.prior_writer_stopped and
             re.fullmatch(SHA, request.main) and re.fullmatch(r'(?:codex|agent)/[a-zA-Z0-9_./-]{1,180}', request.branch) and
@@ -593,10 +593,14 @@ def prepare(request, host):
         require(not exists(request.target) and not check_refs and request.receipt == 'absent', 'TARGET_OR_BRANCH_EXISTS')
         require(request.mode == 'resume' or len(worktrees) == 1, 'ISOLATED_SOURCE_REQUIRED')
     verify_restart_pull(request, host)
+    set_phase('BOOTSTRAP')
     bootstrap = evidence(host.helper(request, controls[BOOTSTRAP], local, request.receipt, False), request, False)
+    set_phase('POST_BOOTSTRAP_VALIDATION')
     expected = request.head or request.main
     verify_target(request, host, controls, paths, expected, identity)
+    set_phase('READ_ONLY_PREFLIGHT')
     preflight = evidence(host.helper(request, controls[BOOTSTRAP], expected, request.receipt, True), request, True)
+    set_phase('PREPARED_REPORT')
     report = {'status': 'PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED', 'issue': request.issue,
             'body_sha256': request.body_sha256, 'branch': request.branch, 'head': expected, 'main': request.main,
             'worktree': str(request.target), 'receipt': 'absent' if request.receipt == 'absent' else 'closed',
@@ -638,7 +642,7 @@ def absolute_argument(value):
     return path
 
 
-def main(argv=None, host=None):
+def parse_request(argv):
     parser = KickoffArguments(description=__doc__, allow_abbrev=False)
     parser.add_argument('mode', choices=('new', 'resume'))
     parser.add_argument('--issue', type=int, required=True)
@@ -654,11 +658,28 @@ def main(argv=None, host=None):
     parser.add_argument('--transport', choices=TRANSPORTS, default='pointer')
     for name in ('isolated-source', 'prior-writer-stopped', 'launch'):
         parser.add_argument(f'--{name}', action='store_true')
-    request = parser.parse_args(argv)
-    host = host or Local()
+    return parser.parse_args(argv)
+
+
+def main(argv=None, host=None):
+    if sys.version_info < (3, 9):
+        print('GF_KICKOFF_REFUSED UNSUPPORTED_PYTHON_RUNTIME. Select an already installed Python 3.9 or newer.',
+              file=sys.stderr)
+        return 1
+
+    phase = 'REQUEST_VALIDATION'
+
+    def set_phase(value):
+        nonlocal phase
+        phase = value
+
     try:
+        request = parse_request(argv)
+        host = host or Local()
         request.restart = read_restart(request)
-        report, controls, paths, identity = prepare(request, host)
+        report, controls, paths, identity = prepare(request, host, set_phase)
+        if request.launch:
+            set_phase('FINAL_RECHECK')
         if request.launch and host.can_launch():
             body = issue_body(request, host)
             final_paths, inline_identity = hook_contract(controls[POLICY], body, request.branch)
@@ -667,6 +688,7 @@ def main(argv=None, host=None):
             try:
                 check_argument_bound(args)
             except Refused:
+                set_phase('PREPARED_REPORT')
                 print(json.dumps(dict(report, launch='PREPARE_ONLY', reason='ARGV_BOUND')))
                 return 0
             verify_cli(request)
@@ -674,7 +696,9 @@ def main(argv=None, host=None):
             verify_launch_state(request, host, controls, paths, identity)
             if request.restart:
                 fresh_restart(request.restart)
+            set_phase('PREPARED_REPORT')
             print(json.dumps(report), flush=True)
+            set_phase('FOREGROUND_EXEC')
             try:
                 host.launch(request.target, args)
             except OSError as error:
@@ -682,6 +706,7 @@ def main(argv=None, host=None):
                     raise
                 print('GF_KICKOFF_PREPARE_ONLY ARGV_BOUND. Follow the prepared worktree report.', file=sys.stderr)
         else:
+            set_phase('PREPARED_REPORT')
             report['launch'] = 'MANUAL_COMMAND_REQUIRED' if request.launch and not request.restart else 'PREPARE_ONLY'
             if request.launch and request.restart:
                 report['reason'] = 'FOREGROUND_REQUIRED'
@@ -689,6 +714,16 @@ def main(argv=None, host=None):
     except (OSError, ValueError, TypeError, AttributeError, KeyError, SyntaxError, RecursionError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, Refused) else 'LOCAL_INPUT_OR_PROCESS_UNAVAILABLE'
         print(f'GF_KICKOFF_REFUSED {reason}. Preserve existing work and receipts.', file=sys.stderr)
+        if not isinstance(error, Refused):
+            if isinstance(error, OSError):
+                category = 'OS_ERROR'
+            elif isinstance(error, subprocess.SubprocessError):
+                category = 'SUBPROCESS_ERROR'
+            else:
+                category = 'DATA_OR_RUNTIME_ERROR'
+            effect = ('Bootstrap was not attempted.' if phase == 'REQUEST_VALIDATION' else
+                      'Bootstrap may already have created the target. Use read-only operator diagnosis.')
+            print(f'GF_KICKOFF_DIAGNOSTIC phase={phase} category={category}. {effect}', file=sys.stderr)
         return 1
     return 0
 
