@@ -9,7 +9,7 @@ const { canonicalJson } = await import(new URL("../tools/codex/goal-framework/co
 
 const ordinaryPath = ".github/workflows/test.yml";
 type SourceFault = "newer" | "attempt" | "pending" | "initial-pending" | "head" | "base" | "page-limit";
-function source(fault?: SourceFault) {
+function source(fault?: SourceFault, olderRun?: Record<string, unknown>) {
   let pulls = 0;
   return async (address: string) => {
     const path = new URL(address).pathname;
@@ -20,16 +20,22 @@ function source(fault?: SourceFault) {
     }
     const after = pulls > 1;
     const pending = fault === "initial-pending" || after && fault === "pending";
+    const association = { number: 51, head: { sha: head, ref: branch, repo: { id: repo.id } },
+      base: { sha: base, ref: "main", repo: { id: repo.id } } };
     const run = { id: after && fault === "newer" ? 25 : 24, run_number: after && fault === "newer" ? 12 : 11,
       run_attempt: after && fault === "attempt" ? 2 : 1, event: "pull_request",
       path: ordinaryPath, workflow_id: 20, repository: repo, head_repository: repo, head_sha: head, head_branch: branch,
-      pull_requests: [{ number: 51, head: { sha: head, ref: branch, repo }, base: { sha: base, ref: "main", repo } }],
+      pull_requests: [association],
       status: pending ? "queued" : "completed", conclusion: pending ? null : "success", check_suite_id: 18 };
     if (path.endsWith("/actions/workflows/test.yml")) return Response.json({
       id: 20, path: ordinaryPath, name: "test-and-deploy",
     });
-    if (path.endsWith("/workflows/20/runs")) return fault === "page-limit" ?
-      Response.json({ total_count: 201, workflow_runs: [] }) : reply("workflow_runs", [run]);
+    if (path.endsWith("/workflows/20/runs")) {
+      if (fault === "page-limit") return Response.json({ total_count: 201, workflow_runs: [] });
+      const previous = { ...run, id: 23, run_number: 10,
+        pull_requests: [{ ...association, base: { ...association.base, sha: alternate } }], ...olderRun };
+      return reply("workflow_runs", olderRun ? [previous, run] : [run]);
+    }
     if (path.endsWith("/actions/runs/" + run.id)) return Response.json(run);
     if (path.endsWith("/attempts/1/jobs")) return reply("jobs", [{
       name: "test", id: 404, run_id: run.id, run_attempt: 1, head_sha: head, status: "completed", conclusion: "success", steps: [],
@@ -104,6 +110,17 @@ it.each([
   expect(intake).not.toHaveProperty("restart");
 });
 
+it.each([
+  ["callback", "wrong-publisher-ref", false], ["callback", "wrong-publisher-revision", false],
+  ["manual", "wrong-publisher-ref", true], ["manual", "wrong-publisher-revision", true],
+] as const)("rejects the %s publisher before checkout for %s", async (_event, fault, manual) => {
+  const publisher = publisherFixture(prepared, source(), { manual, fault });
+  const intake = await reviewIntake(approval, publisher);
+  expect(intake).toMatchObject({ status: "HELD", review: "NOT_REVIEWED", issues: ["PUBLISHER_IDENTITY_OR_ATTEMPT"],
+    snapshot: { pr: null, observations: [] } });
+  expect(publisher.paths.at(-1)).toBe("/actions/runs/88");
+});
+
 it.each(["different bytes", "wrong branch", "invalid V3"] as const)("does not derive task authority from %s", async (kind) => {
   const issueBody = kind === "wrong branch" ? savedBody.replace(branch, "codex/other-branch") :
     kind === "invalid V3" ? savedBody.replace("PFM_TASK_V3", "CANDIDATE_STDOUT_FIXTURE") : savedBody + "\n";
@@ -123,6 +140,34 @@ it.each([
 ] as const)("refuses to project an unbound or superseded current read (%s)", async (fault, reason) => {
   const intake = await reviewIntake(approval, publisherFixture(prepared, source(fault)));
   expect(intake).toMatchObject({ status: "HELD", issues: [reason], snapshot: { pr: null, observations: [] } });
+});
+
+it("accepts a well-formed earlier run with a historical base without reading its detail", async () => {
+  const publisher = publisherFixture(prepared, source(undefined, {}));
+  const intake = await reviewIntake(approval, publisher);
+  expect(intake).toMatchObject({ status: "PARTIAL", review: "NOT_REVIEWED",
+    snapshot: { pr: { base, run: 24, attempt: 1 } } });
+  expect(publisher.paths.filter((path) => /^\/actions\/runs\/(23|24)$/.test(path)))
+    .toEqual(["/actions/runs/24", "/actions/runs/24"]);
+});
+
+it.each([
+  ["run ID", { id: 0 }, "RUN_LIST_IDENTITY"], ["run order", { run_number: 0 }, "RUN_LIST_IDENTITY"],
+  ["duplicate ID", { id: 24 }, "RUN_ORDER_UNKNOWN"], ["duplicate order", { run_number: 11 }, "RUN_ORDER_UNKNOWN"],
+  ["attempt", { run_attempt: 0 }, "RUN_LIST_IDENTITY"], ["event", { event: "push" }, "RUN_LIST_IDENTITY"],
+  ["workflow ID", { workflow_id: 80 }, "RUN_LIST_IDENTITY"], ["workflow path", { path: "other.yml" }, "RUN_LIST_IDENTITY"],
+  ["repository", { repository: { ...repo, id: 7 } }, "RUN_LIST_IDENTITY"],
+  ["head repository", { head_repository: { ...repo, full_name: "other/repo" } }, "RUN_LIST_IDENTITY"],
+  ["head SHA", { head_sha: alternate }, "RUN_LIST_UNBOUND"],
+  ["status", { status: "unknown", conclusion: null }, "RUN_LIST_IDENTITY"],
+  ["conclusion", { conclusion: "unknown" }, "RUN_LIST_IDENTITY"],
+  ["premature conclusion", { status: "queued" }, "RUN_LIST_IDENTITY"],
+] as const)("holds intake before selecting the latest run if an earlier row has invalid %s", async (_field, delta, reason) => {
+  const publisher = publisherFixture(prepared, source(undefined, delta));
+  const intake = await reviewIntake(approval, publisher);
+  expect(intake).toMatchObject({ status: "HELD", review: "NOT_REVIEWED", issues: [reason],
+    snapshot: { pr: null, observations: [] } });
+  expect(publisher.paths).toEqual(["/actions/workflows/test.yml", "/pulls/51", "/actions/workflows/20/runs"]);
 });
 
 it("preserves the observation reference when the trusted publisher only has the observation", async () => {

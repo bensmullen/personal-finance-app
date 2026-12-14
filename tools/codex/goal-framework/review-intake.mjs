@@ -19,6 +19,8 @@ const artifactName = 'ordinary-ci-observation';
 const observationFile = 'observation.json';
 const companionFile = 'review-evidence.json';
 const failedConclusions = ['failure', 'cancelled', 'timed_out', 'action_required', 'startup_failure', 'stale'];
+const completedConclusions = ['success', 'skipped', 'neutral', ...failedConclusions];
+const pendingStatuses = ['queued', 'in_progress', 'requested', 'waiting', 'pending'];
 const gateNames = ['spec', 'architecture', 'tooling', 'typecheck', 'unit', 'build', 'feasibility', 'e2e'];
 const relatedNames = ['goal-framework-plan.yml', 'issue-milestone-traceability.yml'];
 
@@ -50,17 +52,21 @@ async function readSubject(provider, number, workflowId) {
     'RUN_LIST_UNBOUND');
   const branchRuns = runs.filter((run) => run.head_branch === pr.ref);
   check(branchRuns.length > 0, 'RUN_MISSING');
-  check(branchRuns.every((run) => positive(run.id) && positive(run.run_number)) &&
-    new Set(branchRuns.map((run) => run.id)).size === branchRuns.length &&
+  // Match the observer's run metadata checks before ordering. The current
+  // PR/base association applies to the selected run, which is read separately.
+  check(branchRuns.every((run) => positive(run.id) && positive(run.run_number) && positive(run.run_attempt) &&
+    run.path === ordinaryPath && run.event === 'pull_request' && run.workflow_id === workflowId &&
+    repoMatches(run.repository, repoId) && repoMatches(run.head_repository, repoId) &&
+    (run.status === 'completed' ? completedConclusions.includes(run.conclusion) :
+      pendingStatuses.includes(run.status) && run.conclusion === null)), 'RUN_LIST_IDENTITY');
+  check(new Set(branchRuns.map((run) => run.id)).size === branchRuns.length &&
     new Set(branchRuns.map((run) => run.run_number)).size === branchRuns.length, 'RUN_ORDER_UNKNOWN');
   const [latest] = branchRuns.sort((a, b) => b.run_number - a.run_number);
   const actual = await provider.json('/actions/runs/' + latest.id);
   let run;
   try { run = associatedRun(actual, workflowId, pr); }
   catch { throw new IntakeError('RUN_PR_ASSOCIATION'); }
-  check(latest.path === ordinaryPath && latest.event === 'pull_request' && latest.workflow_id === workflowId &&
-    repoMatches(latest.repository, repoId) && repoMatches(latest.head_repository, repoId) &&
-    latest.id === run.id && latest.run_number === run.number && latest.run_attempt === run.attempt &&
+  check(latest.id === run.id && latest.run_number === run.number && latest.run_attempt === run.attempt &&
     latest.status === run.status && latest.conclusion === run.conclusion &&
     positive(actual.check_suite_id) && latest.check_suite_id === actual.check_suite_id, 'RUN_CHANGED');
   return { pr, run: { ...run, workflowId, checkSuite: actual.check_suite_id } };
@@ -72,9 +78,9 @@ async function readPublisher(provider, approved, workflowId, repoId) {
   // attributable only on the first publisher attempt.
   check(run?.id === approved.publisher && run.workflow_id === workflowId && run.path === publisherPath &&
     run.status === 'completed' && ['success', 'failure'].includes(run.conclusion) && run.run_attempt === 1 &&
-    positive(run.check_suite_id) && sha(run.head_sha) && repoMatches(run.repository, repoId) &&
-    repoMatches(run.head_repository, repoId) && (run.event === 'workflow_run' ||
-      (run.event === 'workflow_dispatch' && run.head_branch === 'main' && run.head_sha === approved.preparation)),
+    positive(run.check_suite_id) && repoMatches(run.repository, repoId) && repoMatches(run.head_repository, repoId) &&
+    ['workflow_run', 'workflow_dispatch'].includes(run.event) && run.head_branch === 'main' &&
+    run.head_sha === approved.preparation,
   'PUBLISHER_IDENTITY_OR_ATTEMPT');
   return { id: run.id, workflowId, path: publisherPath, checkSuite: run.check_suite_id, event: run.event,
     status: run.status, conclusion: run.conclusion, head: run.head_sha, attempt: run.run_attempt };
@@ -157,7 +163,7 @@ function companionHistory(archive, publisher, subject, observationRef) {
   check(companion.prior.length <= 7 && companion.prior.every((row, index, rows) =>
     fields(row, ['number', 'conclusion', 'adverse']) && positive(row.number) && row.number < Math.min(run.attempt, 8) &&
     (index === 0 || rows[index - 1].number < row.number) &&
-    ['success', 'skipped', 'neutral', ...failedConclusions].includes(row.conclusion) &&
+    completedConclusions.includes(row.conclusion) &&
     Array.isArray(row.adverse) && row.adverse.length <= 200 &&
     new Set(row.adverse.map((job) => job?.id)).size === row.adverse.length &&
     row.adverse.every((job) => fields(job, ['id', 'conclusion']) && positive(job.id) &&

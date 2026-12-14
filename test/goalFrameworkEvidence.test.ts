@@ -279,8 +279,8 @@ function provider(options: {
   });
   const ordinaryRun = (number: number) => ({
     id: 24, run_number: 11, workflow_id: ordinary.id, path: ordinary.path, event: "pull_request", head_sha: head, head_branch: branch,
-    pull_requests: [{ number: 51, head: { sha: head, ref: branch, repo: repoData },
-      base: { sha: options.wrongAssociation ? head : base, ref: "main", repo: repoData } }],
+    pull_requests: [{ number: 51, head: { sha: head, ref: branch, repo: { id: repoData.id } },
+      base: { sha: options.wrongAssociation ? head : base, ref: "main", repo: { id: repoData.id } } }],
     repository: repoData, head_repository: repoData, check_suite_id: 18, run_attempt: number,
     status: "completed", conclusion: (options.unitFailure || options.ordinaryOutcome) && number === 1 ? "failure" : "success",
   });
@@ -611,28 +611,50 @@ it.each(["head-drift", "base-drift", "run-drift", "attempt-drift", "time-bound"]
   expect(projectReviewEvidence(entry.request, entry).pr).toBeNull();
 });
 
-it("retains multiple sibling failures and keeps earlier failures on an overwritten rerun", async () => {
-  const failed = await prepareReviewEvidence(manual, hosted({ noBrowser: true, unitFailure: "assertion" }, "two-failures"));
-  expect(failed.observation).toMatchObject({ classification: "REVIEW_FAILURE", evidence: { non_success: expect.arrayContaining([
-    expect.objectContaining({ name: "unit (shard 2/6)", conclusion: "failure" }),
-    expect.objectContaining({ name: "unit (shard 3/6)", conclusion: "failure" }),
-  ]) } });
-  expect(failed.companion.gates.unit[1].receipt.failures[0]).toMatchObject({ outcome: "FAIL" });
-  const red = await reviewIntake(approval, publisherFixture(failed, hosted({ noBrowser: true, unitFailure: "assertion" }).fetcher));
-  expect(red).toMatchObject({ review: "NOT_REVIEWED", status: "PARTIAL",
-    failures: [{ run: 24, attempt: 1, jobs: expect.arrayContaining([410, 411]), conclusion: "failure" }],
-    snapshot: { pr: { run: 24, attempt: 1 }, observations: [{ observation: { classification: "REVIEW_FAILURE" } }] } });
-  const rerun = hosted({ noBrowser: true, unitFailure: "assertion", ordinaryAttempts: 2 }, "two-failures");
-  const overwritten = await prepareReviewEvidence(manual, rerun);
-  expect(overwritten.companion).toMatchObject({ status: "PARTIAL", prior: [{ number: 1, conclusion: "failure",
-    adverse: [expect.objectContaining({ conclusion: "failure" })] }],
-    gates: { unit: Array.from({ length: 6 }, () => expect.objectContaining({ receipt_issue: "ARTIFACT_ATTEMPT_UNKNOWN" })) } });
-  expect(rerun.requests).not.toContain("/actions/runs/24/artifacts");
-  const green = await reviewIntake(approval, publisherFixture(overwritten,
-    hosted({ noBrowser: true, unitFailure: "assertion", ordinaryAttempts: 2 }).fetcher));
-  expect(green).toMatchObject({ review: "NOT_REVIEWED", status: "PARTIAL",
+function siblingFailureSource(attempt: 1 | 2) {
+  return hosted({ noBrowser: true, unitFailure: "assertion", ordinaryAttempts: attempt }, "two-failures");
+}
+
+async function receiveSiblingFailureAttempt(attempt: 1 | 2) {
+  const producer = siblingFailureSource(attempt);
+  const publication = await prepareReviewEvidence(manual, producer);
+  const publisher = publisherFixture(publication, siblingFailureSource(attempt).fetcher);
+  const intake = await reviewIntake(approval, publisher);
+  expect(intake).toMatchObject({ review: "NOT_REVIEWED", status: "PARTIAL",
     failures: [{ run: 24, attempt: 1, jobs: [410, 411], conclusion: "failure" }],
-    snapshot: { pr: { run: 24, attempt: 2 }, observations: [{ observation: { classification: "CI_REVIEW_CANDIDATE" } }] } });
+    snapshot: { pr: { run: 24, attempt }, observations: [{ observation: publication.observation }] } });
+  expect(publisher.paths.filter((route) => route.endsWith("/zip"))).toEqual(["/actions/artifacts/600/zip"]);
+  expect(publisher.paths).not.toContain("/actions/runs/24/artifacts");
+  return { intake, publication, producer };
+}
+
+it("intakes both sibling failures from the red attempt", async () => {
+  const { publication } = await receiveSiblingFailureAttempt(1);
+  expect(publication.observation).toMatchObject({ attempt: 1, classification: "REVIEW_FAILURE", evidence: {
+    non_success: expect.arrayContaining([
+      expect.objectContaining({ id: 410, name: "unit (shard 2/6)", conclusion: "failure" }),
+      expect.objectContaining({ id: 411, name: "unit (shard 3/6)", conclusion: "failure" }),
+    ]),
+  } });
+  expect(publication.companion.gates.unit[1].receipt.failures[0]).toMatchObject({ outcome: "FAIL" });
+});
+
+it("intakes the later green attempt with both prior failures and holds all six overwritten receipts", async () => {
+  const { publication, producer, intake } = await receiveSiblingFailureAttempt(2);
+  expect(publication.observation).toMatchObject({ attempt: 2, classification: "CI_REVIEW_CANDIDATE" });
+  expect(publication.companion.prior).toEqual([{ number: 1, conclusion: "failure",
+    adverse: [{ id: 410, conclusion: "failure" }, { id: 411, conclusion: "failure" }] }]);
+  expect(publication.companion.gates.unit.map((row: { receipt_issue?: string }) => row.receipt_issue))
+    .toEqual(Array(6).fill("ARTIFACT_ATTEMPT_UNKNOWN"));
+  expect(intake.proof.unresolvedGates).toContain("unit");
+  expect(producer.requests).not.toContain("/actions/runs/24/artifacts");
+  expect(producer.requests.filter((route) => route.endsWith("/zip"))).toEqual([]);
+});
+
+it("gives a later green review request a distinct key while preserving the red request's failure links", async () => {
+  const { intake: red } = await receiveSiblingFailureAttempt(1);
+  const { intake: green } = await receiveSiblingFailureAttempt(2);
+  expect(green.failures).toEqual(red.failures);
   expect(green.key).not.toBe(red.key);
 });
 
@@ -906,7 +928,10 @@ it("preserves exact witness identity for legacy and equal-prefix long titles", a
   const api = provider({ ordinary: true, noBrowser: true, unitTitle: "long" });
   const run = await api.json("/actions/runs/24");
   const artifacts = await api.list("/actions/runs/24/artifacts", "artifacts");
-  const test = ordinarySelection(false).plan.find(({ job }) => job === "unit (shard 2/6)")!;
+  const test = ordinarySelection(false).plan.find(({ job, selection }) => job === "unit (shard 2/6)" && selection === "selected");
+  if (!test || !("artifact" in test) || typeof test.artifact !== "string" || test.artifact.length === 0) {
+    throw new Error("Expected a selected unit shard with an artifact name");
+  }
   const witnesses = [
     ["test/fixture-1-1.test.ts", "synthetic test case"],
     ...longTitles.map((title) => ["test/fixture-1-0.test.ts", "parameterized > data › " + title]),

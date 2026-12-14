@@ -70,6 +70,7 @@ type PublicationOptions = {
   fault?: "missing" | "expired" | "duplicate" | "wrong-digest" | "wrong-size" | "wrong-archive-run" |
     "wrong-archive-head" | "bad-crc" | "extra-file" | "zip-budget" | "too-big" | "stream-too-big" |
     "wrong-workflow" | "wrong-publisher-repo" | "publisher-rerun" | "publisher-in-progress" | "publisher-changed" |
+    "wrong-publisher-ref" | "wrong-publisher-revision" |
     "wrong-checkout" | "wrong-issue" | "closed-issue" | "wrong-parser" | "wrong-parser-ref" | "api-budget";
   issueBody?: string;
 };
@@ -87,9 +88,9 @@ export function publisherFixture(publication: Publication, source: Fetcher, opti
     const byte = archive.indexOf(Buffer.from("observation.json")) + "observation.json".length;
     archive[byte] = archive[byte]! ^ 1;
   }
-  const publisherHead = manual ? base : head;
+  const publisherHead = fault === "wrong-publisher-revision" ? alternate : base;
   const identity = { id: 88, workflow_id: fault === "wrong-workflow" ? 42 : 80, head_sha: publisherHead,
-    path: ".github/workflows/goal-framework-events.yml", head_branch: manual ? "main" : branch,
+    path: ".github/workflows/goal-framework-events.yml", head_branch: fault === "wrong-publisher-ref" ? branch : "main",
     repository: repo, head_repository: fault === "wrong-publisher-repo" ? { ...repo, id: 7 } : repo,
     event: manual ? "workflow_dispatch" : "workflow_run", check_suite_id: 188,
     status: fault === "publisher-in-progress" ? "in_progress" : "completed",
