@@ -3,8 +3,9 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import type { Money } from "../../../../values/index.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { checkHouseholdBankDebitAdmission, type HouseholdBankEventContext } from "../householdBank/index.js";
-import { rejectFixedLoanOriginal, type FixedLoanPaymentOriginal } from "./source.js";
+import { rejectFixedLoanOriginal, type FixedLoanOriginalReference, type FixedLoanPaymentOriginal } from "./source.js";
 import { observeFixedLoanOriginal } from "./observation.js";
+import { qualifyConsumerDebtBank } from "../b1Shared/bank.js";
 
 /** Only this seam can produce a policy-sensitive denial for fixed-loan work. */
 class FixedLoanDebitPermissionDenied extends ValidationError {
@@ -24,6 +25,7 @@ export function qualifyFixedLoanBankDebit(
   accountKind: string,
   amount: Money,
   allocations: readonly { readonly accountId: AccountId; readonly amount: Money }[],
+  reference?: FixedLoanOriginalReference,
 ) {
   const allocation = allocations[0];
   if (allocations.length !== 1 || allocation === undefined || allocation.accountId !== payment.bank.accountId ||
@@ -31,13 +33,24 @@ export function qualifyFixedLoanBankDebit(
     return rejectFixedLoanOriginal("Expected one actual BANK allocation matching the payment original");
   const { publisherId, sourceId } = payment.bank;
   const query = { ...context, bankAccountId: allocation.accountId, direction: "debit" as const };
-  const read = () => checkHouseholdBankDebitAdmission(publisherId, sourceId, query);
+  const read = () => readFixedLoanBankDebit(reference, payment, query);
   const admission = read();
-  if ((admission.kind === "qualified" ? admission.pin.accountKind : admission.accountKind) !== accountKind)
+  const admittedKind = admission.kind === "qualified" ? admission.pin.accountKind : admission.accountKind;
+  if (admittedKind !== undefined && admittedKind !== accountKind)
     return rejectFixedLoanOriginal("Actual BANK account kind differs from the original");
   const digest = ({ kind, inventoryDigest }: ReturnType<typeof read>) => `${kind}:${inventoryDigest}`;
   observeFixedLoanOriginal("bank", canonicalSerialize({ publisherId, sourceId, query }),
     digest(admission), () => digest(read()));
   if (admission.kind === "debit_permission_denied") throw new FixedLoanDebitPermissionDenied(admission.inventoryDigest);
   return admission;
+}
+
+export function readFixedLoanBankDebit(reference: FixedLoanOriginalReference | undefined, payment: FixedLoanPaymentOriginal,
+  query: HouseholdBankEventContext & { readonly direction: "debit" }) {
+  if (reference?.version !== "fixed-loan-original-reference/v2")
+    return checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, query);
+  const amount = query.eventId.startsWith("liability-extra:") ? payment.extra?.authorizedAmount :
+    payment.interestDue.plus(payment.principalDue);
+  if (amount === undefined) rejectFixedLoanOriginal("BANK prepayment has no matching issuer authorization");
+  return qualifyConsumerDebtBank(reference.binding, reference.run, query, amount);
 }

@@ -36,11 +36,21 @@ export interface ConsumerDebtOriginalQuery {
   readonly eventAt: Instant;
 }
 
+export interface BoundFixedLoanSource {
+  readonly version: "fixed-loan-original-reference/v2";
+  readonly publisherId: string;
+  readonly lenderId: string;
+  readonly lenderAccountId: string;
+  readonly contractSourceId: string;
+  readonly binding: ConsumerDebtSourceBinding;
+  readonly run: ConsumerDebtRunScope;
+}
+
 export function rejectConsumerDebtSource(message: string): never {
   return failValidation({ severity: "error", code: "B1_DEBT_ORIGINAL_NOT_ADMITTED", entityType: "consumer_debt_source", message });
 }
 
-export function consumerDebtOriginalQuery(binding: ConsumerDebtSourceBinding, context: RunContext, eventAt: Instant): ConsumerDebtOriginalQuery {
+export function consumerDebtOriginalQuery(binding: ConsumerDebtSourceBinding, context: ConsumerDebtRunScope, eventAt: Instant): ConsumerDebtOriginalQuery {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   if (binding.scenarioId !== scenarioId || dataCutoff > asOf || eventAt < simulationStart || eventAt >= simulationEnd ||
       [eventAt, asOf, dataCutoff, simulationStart, simulationEnd].some(value => instant(value) !== value))

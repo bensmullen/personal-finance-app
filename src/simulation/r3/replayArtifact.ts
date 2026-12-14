@@ -39,7 +39,7 @@ import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
-  readonly version: "modeled-payroll-replay/v1";
+  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1";
   readonly issuer: string;
   readonly payload: unknown;
 }
@@ -53,13 +53,19 @@ export function registerModeledPayrollReplayAuthority(issuer: "application-house
 function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executable: ExecutableHouseholdProjection,
   context: RunContext, independentSource: unknown): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
-  if (!basis && !modeled) return executable;
-  const authority = basis?.version === "modeled-payroll-replay/v1" ? modelRequalifiers.get(basis.issuer) : undefined;
-  if (!basis || !modeled || !authority || independentSource === undefined)
+  const boundDebt = hasBoundConsumerDebt(executable);
+  if (!basis && !modeled && !boundDebt) return executable;
+  const expected = boundDebt ? "b1-household-model-replay/v1" : "modeled-payroll-replay/v1";
+  const authority = basis?.version === expected ? modelRequalifiers.get(basis.issuer) : undefined;
+  if (!basis || (!modeled && !boundDebt) || !authority || independentSource === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent authored model is required");
   if (canonicalSerialize(basis).length > 262144)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: model proposal exceeds bounded replay extension");
   return authority(basis, executable, context, independentSource);
+}
+
+export function hasBoundConsumerDebt(executable: ExecutableHouseholdProjection): boolean {
+  return executable.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
 }
 
 type Wire = null | boolean | number | string | { readonly kind: string; readonly value: unknown };

@@ -1,5 +1,7 @@
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
-import type { ConsumerDebtOriginalAddress, ConsumerDebtSourceBinding } from "../../simulation/d2/integration/b1Shared/references.js";
+import { rejectConsumerDebtSource, type ConsumerDebtOriginalAddress, type ConsumerDebtSourceBinding,
+  type ConsumerDebtRunScope } from "../../simulation/d2/integration/b1Shared/references.js";
+import type { VerticalSlice4Input } from "../../simulation/verticalSlice4.js";
 import { UUID, canonicalId, objects, type HouseholdScope } from "./shared.js";
 import type { CompileResult } from "./types.js";
 
@@ -69,4 +71,29 @@ export function compileConsumerDebtSourceBindings(model: PortableModelEnvelope, 
   }
   return { status: "compiled", value: Object.freeze(bindings.sort((a, b) => a.scenarioId.localeCompare(b.scenarioId) ||
     a.liabilityId.localeCompare(b.liabilityId))), diagnostics: [] };
+}
+
+export function bindConsumerFixedLoans(input: VerticalSlice4Input, bindings: readonly ConsumerDebtSourceBinding[],
+  run: ConsumerDebtRunScope): VerticalSlice4Input {
+  if (bindings.length === 0) return input;
+  const fixed = bindings.filter(row => row.family === "auto" || row.family === "student");
+  const configured = new Set(fixed.map(row => row.liabilityId));
+  const selected = new Map(fixed.filter(row => row.scenarioId === run.scenarioId).map(row => [row.liabilityId, row]));
+  return Object.freeze({ ...input, loans: Object.freeze(input.loans.map(loan => {
+    if (!configured.has(loan.principalLiabilityId)) return loan;
+    const binding = selected.get(loan.principalLiabilityId);
+    if (binding === undefined) return rejectConsumerDebtSource("Selected scenario lacks a matching fixed loan original reference");
+    if (loan.ownerId !== binding.legalOwnerId || input.householdId !== binding.householdId || loan.debtFamily !== binding.family ||
+        loan.fundingPolicy.orderedSources.length !== 1 ||
+        loan.fundingPolicy.orderedSources[0]?.accountId !== binding.bankAccountId ||
+        loan.extraPrincipalPayments?.some(payment => payment.fundingPolicy.orderedSources.length !== 1 ||
+          payment.fundingPolicy.orderedSources[0]?.accountId !== binding.bankAccountId))
+      return rejectConsumerDebtSource("Selected fixed loan and BANK funding differ from the canonical original reference");
+    return Object.freeze({ ...loan, originalSource: {
+      version: "fixed-loan-original-reference/v2" as const,
+      publisherId: binding.issuer.publisherId, lenderId: binding.issuerId, lenderAccountId: binding.issuerAccountId,
+      contractSourceId: binding.issuer.locator, binding, run: Object.freeze({ runId: run.runId, scenarioId: run.scenarioId,
+        asOf: run.asOf, dataCutoff: run.dataCutoff, simulationStart: run.simulationStart, simulationEnd: run.simulationEnd }),
+    } });
+  })) });
 }

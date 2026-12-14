@@ -40,7 +40,7 @@ import {
 } from "../simulation/run.js";
 import type { CalculationTraceRef } from "../lineage/index.js";
 import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } from "../lineage/index.js";
-import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { instant } from "../time/index.js";
@@ -55,6 +55,7 @@ import type {
   InvestmentTransferExecutionInstruction,
 } from "./compiler/investments.js";
 import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
+import { bindConsumerFixedLoans, type ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import type { RetirementTerminationBinding } from "./compiler/cashFlow.js";
 import type { CapabilityDiagnostic, CompileResult } from "./compiler/types.js";
 import {
@@ -91,6 +92,7 @@ export interface PersonalHouseholdSessionExecutionConfiguration {
   readonly investmentPurchaseInstructions: readonly InvestmentPurchaseExecutionInstruction[];
   readonly liabilityExecutionOwnerId: string;
   readonly liabilityExecutionProfiles: readonly LiabilityExecutionProfile[];
+  readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
   readonly retirementBindings: readonly RetirementTerminationBinding[];
   readonly selectedRootScenarioId?: string;
   readonly contentionPolicy?: HouseholdContentionPolicy;
@@ -147,6 +149,7 @@ export const createHouseholdForecastRequest = (
         executionProfiles: Object.freeze([
           ...configuration.liabilityExecutionProfiles,
         ]),
+        ...(configuration.consumerDebtSources === undefined ? {} : { consumerDebtSources: immutableConfiguration(configuration.consumerDebtSources) }),
       }),
       ...(configuration.contentionPolicy === undefined
         ? {}
@@ -174,7 +177,7 @@ const issueForecastSalary = (binding: ModeledPayrollBinding): NonNullable<Execut
 type ForecastTemplate = Pick<import("../simulation/run.js").RunContext, "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd" | "baseCurrency">;
 function forecastExecutable(compiled: CompiledHouseholdProjection, model: PortableModelEnvelope,
   compiler: HouseholdProjectionCompilerRequest, template: ForecastTemplate, runIdentity: string, resolved?: ResolvedScenario): ExecutableHouseholdProjection {
-  const executable = resolved === undefined ? compiled : {
+  const selected = resolved === undefined ? compiled : {
     ...compiled,
     cashFlowInput: compiled.cashFlowInput === undefined ? undefined : !scenarioChangesDomain(resolved, scenarioKinds.cash)
       ? compiled.cashFlowInput : applyVerticalSlice2Scenario(compiled.cashFlowInput, filteredScenario(resolved, scenarioKinds.cash), template),
@@ -183,6 +186,11 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     liabilityInput: compiled.liabilityInput === undefined ? undefined : !scenarioChangesDomain(resolved, scenarioKinds.liabilities)
       ? compiled.liabilityInput : applyVerticalSlice4Scenario(compiled.liabilityInput, filteredScenario(resolved, scenarioKinds.liabilities), template),
     scenarioIdentity: String(resolved.scenario.scenarioId),
+  };
+  const executable = selected.liabilityInput === undefined || compiled.consumerDebtSources === undefined ? selected : {
+    ...selected,
+    liabilityInput: bindConsumerFixedLoans(selected.liabilityInput, compiled.consumerDebtSources,
+      { ...template, runId: runId(runIdentity), scenarioId: scenarioId(selected.scenarioIdentity) }),
   };
   if (!executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined)) return executable;
   const sourceFingerprint = modeledPayrollKey({ model, compiler, resolved, runIdentity, template: {
@@ -228,7 +236,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
   if (!model?.objects || !payload || !payload.request?.compiler ||
     payload.modelFingerprint !== modeledPayrollKey(model) || payload.contextFingerprint !== modeledPayrollKey(context) ||
-    !Array.isArray(payload.manifest) || payload.manifest.length < 1 || payload.manifest.length > 1200 ||
+    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable)) || payload.manifest.length > 1200 ||
     canonicalSerialize(payload.manifest) !== canonicalSerialize(payrollManifest(executable)) ||
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
@@ -249,6 +257,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const reconstructed = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
   if (reconstructed.scenarioIdentity !== context.scenarioId || canonicalSerialize(payrollManifest(reconstructed)) !== canonicalSerialize(payload.manifest) ||
     replayModelSignature(reconstructed) !== signature) mismatch();
+  if (payload.manifest.length === 0) return reconstructed;
   const canonical = new Map((reconstructed.cashFlowInput?.incomes ?? []).filter(stream => stream.modeledPayroll !== undefined)
     .map(stream => [stream.id, stream.modeledPayroll!] as const));
   // The portable address is never independent authority. Only a token freshly
@@ -1011,8 +1020,9 @@ const executeInternal = (
       : executable.executionKernel;
     const result = runHouseholdForecastSummary({ kernel, overlay: executable, runContext: context }, observer);
     const manifest = payrollManifest(executable);
-    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 ? undefined : immutableConfiguration({
-      version: "modeled-payroll-replay/v1", issuer: "application-household/v1", payload: {
+    const boundDebt = hasBoundConsumerDebt(executable);
+    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt ? undefined : immutableConfiguration({
+      version: boundDebt ? "b1-household-model-replay/v1" : "modeled-payroll-replay/v1", issuer: "application-household/v1", payload: {
         modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler },
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,
       },

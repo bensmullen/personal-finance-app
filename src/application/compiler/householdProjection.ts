@@ -15,6 +15,7 @@ import { compileHouseholdCashFlow, type CashFlowCompilerRequest, type CashFlowSc
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { compileInvestments, type InvestmentCompilerRequest, type CompiledInvestments } from "./investments.js";
 import { compileLiabilities, type LiabilityCompilerRequest, type CompiledLiabilities } from "./liabilities.js";
+import type { ConsumerDebtSourceBinding } from "./b1Sources.js";
 import type { CapabilityDiagnostic, CompileResult } from "./types.js";
 import { compileHouseholdTax, type HouseholdTaxCompilerRequest } from "./tax.js";
 import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simulation/tax.js";
@@ -54,6 +55,7 @@ export interface CompiledHouseholdProjection {
   readonly cashFlowInput?: CompiledCashFlow["input"] | undefined;
   readonly investmentInput?: CompiledInvestments["input"] | undefined;
   readonly liabilityInput?: CompiledLiabilities["input"] | undefined;
+  readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
   readonly reconciledOpeningState: CompiledCashFlow["openingState"];
   readonly reconciledPrimitiveState: CompiledInvestments["primitiveState"];
   readonly standaloneAssets: readonly CompiledStandaloneAsset[];
@@ -177,7 +179,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   }
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
-  if (scope.value.memberIds.length !== 1 && !spouseHsaScope) return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported explicit spouse-family HSA allocation contract.", "household_projection", "Household", scope.value.householdId, "members")]);
+  if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0)
+    return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported explicit spouse-family HSA allocation contract.", "household_projection", "Household", scope.value.householdId, "members")]);
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
   const inScope = (type: "Income" | "Expense" | "Investment" | "Liability") => objects(model, type).some((item) => { const id = canonicalId(item, `${type.toLowerCase()}_id`); return id !== undefined && activeOwner(model, item, scope.value, type, id); });
@@ -261,6 +264,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     }) } }),
     ...(investments === undefined ? {} : { investmentInput: { ...investments.value.input, purchases: investments.value.input.purchases.map(purchase => ({ ...purchase, ...(purchase.contribution === undefined ? {} : { contribution: annualPolicy(purchase.contribution) }) })) } }),
     ...(liabilities === undefined ? {} : { liabilityInput: liabilities.value.input }),
+    ...(liabilities?.value.consumerDebtSources === undefined ? {} : { consumerDebtSources: liabilities.value.consumerDebtSources }),
     reconciledOpeningState: opening.value,
     reconciledPrimitiveState: primitive.value,
     standaloneAssets: Object.freeze([...standalone.value]),

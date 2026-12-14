@@ -51,6 +51,7 @@ import {
   type CanonicalObject,
 } from "./shared.js";
 import type { CapabilityDiagnostic, CompileResult } from "./types.js";
+import { compileConsumerDebtSourceBindings, type ConsumerDebtSourceBinding } from "./b1Sources.js";
 
 export interface ExtraPrincipalExecutionInstruction {
   readonly id: string;
@@ -78,10 +79,12 @@ export interface LiabilityCompilerRequest {
   readonly months?: number;
   readonly executionOwnerId: string;
   readonly executionProfiles: readonly LiabilityExecutionProfile[];
+  readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
   readonly scenarioId?: string;
 }
 
 export interface CompiledLiabilities {
+  readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
   readonly input: VerticalSlice4Input;
   readonly openingState: AuthoritativeState;
   readonly primitiveState: PrimitiveRuntimeStateStore;
@@ -224,6 +227,8 @@ export const compileLiabilities = (
   const scopeResult = resolveHouseholdScope(model);
   if (scopeResult.status !== "compiled") return scopeResult;
   const scope = scopeResult.value;
+  const sourceBindings = compileConsumerDebtSourceBindings(model, scope, request.consumerDebtSources);
+  if (sourceBindings.status !== "compiled") return sourceBindings;
   const simulationStart = utcDate(request.simulationStart);
   const asOf = utcDate(request.asOf);
   const simulationEnd = utcDate(request.simulationEnd);
@@ -288,6 +293,8 @@ export const compileLiabilities = (
   const scenarioResult = selectScenario(model, { capabilityName: "liability_forecast", executionLabel: "Liability", ...(request.scenarioId === undefined ? {} : { scenarioId: request.scenarioId }), simulationStart: request.simulationStart, simulationEnd: request.simulationEnd });
   if (scenarioResult.status !== "compiled") return scenarioResult;
   const selectedScenario = scenarioResult.value;
+  const fixedSources = new Map(sourceBindings.value.filter(row => row.scenarioId === selectedScenario.id &&
+    (row.family === "auto" || row.family === "student")).map(row => [row.liabilityId, row]));
   const consumerIds = new Set(objects(model, "Liability")
     .filter(liability => liability.liability_type === "auto" || liability.liability_type === "student")
     .map(liability => canonicalId(liability, "liability_id")!));
@@ -514,7 +521,7 @@ export const compileLiabilities = (
       continue;
     }
     const ownerId = String(liability.owner_id).toLowerCase();
-    if (ownerId !== scope.householdId && ownerId !== executionOwnerId)
+    if (ownerId !== scope.householdId && ownerId !== executionOwnerId && !fixedSources.has(id))
       reject(diagnostic("LIABILITY_OWNER_UNSUPPORTED", `Liability ${id} belongs to a different Household member than executionOwnerId.`, "Liability", id, "owner_id", [executionOwnerId]));
     if (simulationStart !== asOf) {
       gate(diagnostic("LIABILITY_OPENING_BOUNDARY_UNSUPPORTED", `Liability ${id} cannot be rolled between observed as-of ${request.asOf} and simulation opening ${request.simulationStart} in PR 16.`, "Liability", id, "current_balance"));
@@ -846,6 +853,7 @@ export const compileLiabilities = (
     status: "compiled",
     value: Object.freeze({
       input,
+      ...(sourceBindings.value.length === 0 ? {} : { consumerDebtSources: sourceBindings.value }),
       openingState: createAuthoritativeState({ accounts: prunedAccounts, liabilities: prunedLiabilities }),
       primitiveState: createPrimitiveRuntimeStateStore(prunedPrimitiveEntries),
       scenarioIdentity: selectedScenario.id,

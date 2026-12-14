@@ -17,8 +17,11 @@ export function assertFixedLoanBankAllocation(state: AuthoritativeState, origina
   if (original === undefined) return;
   const allocation = allocations[0];
   const bank = allocation && state.accounts[allocation.accountId];
+  const contract = original.contract.original;
+  const matchesOwner = bank?.ownerId === contract.householdId ||
+    contract.reference.version === "fixed-loan-original-reference/v2" && bank?.ownerId === contract.borrowerId;
   if (allocations.length !== 1 || !allocation || !bank || allocation.accountId !== original.payment.original.bank.accountId ||
-      bank.id !== allocation.accountId || bank.ownerId !== original.contract.original.householdId ||
+      bank.id !== allocation.accountId || !matchesOwner ||
       (bank.kind !== "checking" && bank.kind !== "savings") || !bank.cash.currency.equals(USD) ||
       bank.cash.compare(allocation.amount) < 0)
     rejectFixedLoanOriginal("Required actual funding must use the one household-owned BANK named by the lender");
@@ -42,7 +45,7 @@ export function postFixedLoanJournal(
     assertFixedLoanBankAllocation(state, original, allocations);
     try {
       const bank = state.accounts[domainId("account", payment.bank.accountId)]!;
-      const { pin, inventoryDigest } = qualifyFixedLoanBankDebit(payment, event, bank.kind, amount, allocations);
+      const { pin, inventoryDigest } = qualifyFixedLoanBankDebit(payment, event, bank.kind, amount, allocations, contract.reference);
       return { kind: posting.kind, settlementId: posting.settlement.id, route: pin, bankInventoryDigest: inventoryDigest };
     } catch (error) {
       if (fixedLoanDebitDenial(error) !== undefined) {
@@ -53,7 +56,8 @@ export function postFixedLoanJournal(
       throw error;
     }
   })();
-  applyFixedLoanOriginalPosting(state, transaction, { version: "fixed-loan-posting/v1",
+  applyFixedLoanOriginalPosting(state, transaction, { version: contract.reference.version === "fixed-loan-original-reference/v2"
+    ? "fixed-loan-posting/v2" : "fixed-loan-posting/v1",
     context: { ...event, direction: "debit", bankAccountId: domainId("account", payment.bank.accountId) }, period,
     loanId: contract.loanId, occurrenceId: posting.occurrenceId, family: contract.debtFamily, legalOwnerId: contract.legalOwnerId,
     liabilityId: posting.kind === "interest_recognition" || posting.kind === "interest_settlement" ?

@@ -8,14 +8,17 @@ import { canonicalSerialize, runId, scenarioId, type RunContext } from "../../..
 import type { ExtraPrincipalPayment, FixedAmortizingLoan, VerticalSlice4Input } from "../../../verticalSlice4.js";
 import { checkHouseholdBankDebitAdmission } from "../householdBank/index.js";
 import { observeFixedLoanOriginal } from "./observation.js";
+import { consumerDebtOriginalQuery, type BoundFixedLoanSource } from "../b1Shared/references.js";
+import { readConsumerDebtOriginal } from "../b1Shared/originals.js";
+import { qualifyConsumerDebtBank } from "../b1Shared/bank.js";
 
-export interface FixedLoanOriginalReference {
+export type FixedLoanOriginalReference = BoundFixedLoanSource | {
   readonly version: "fixed-loan-original-reference/v1";
   readonly publisherId: string;
   readonly lenderId: string;
   readonly lenderAccountId: string;
   readonly contractSourceId: string;
-}
+};
 
 export interface FixedLoanOriginalQuery {
   readonly reference: FixedLoanOriginalReference;
@@ -82,6 +85,16 @@ export interface FixedLoanOriginalProvider {
   readonly readOriginals: (query: FixedLoanOriginalQuery) => FixedLoanOriginalInventory | undefined;
 }
 
+export interface BoundFixedLoanOriginal {
+  readonly contractHistory: FixedLoanOriginalInventory["contractHistory"];
+  readonly paymentHistory: FixedLoanOriginalInventory["paymentHistory"];
+}
+
+function isBoundOriginal(value: unknown): value is BoundFixedLoanOriginal {
+  return value !== null && typeof value === "object" && "contractHistory" in value && Array.isArray(value.contractHistory) &&
+    "paymentHistory" in value && Array.isArray(value.paymentHistory);
+}
+
 const providers = new Map<string, FixedLoanOriginalProvider["readOriginals"]>();
 const named = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
@@ -96,7 +109,10 @@ function requireOriginal(condition: boolean, message: string): asserts condition
 
 export function registerFixedLoanOriginalProvider(provider: FixedLoanOriginalProvider): void {
   requireOriginal(named(provider.publisherId) && !providers.has(provider.publisherId), "Expected a unique lender original publisher");
-  if (providers.size === 0) registerFixedLoanPostingAuthority((e, tx) => {
+  providers.set(provider.publisherId, provider.readOriginals.bind(provider));
+}
+
+registerFixedLoanPostingAuthority((e, tx) => {
     const c = e.context;
     const qualified = qualifyFixedLoanOriginal({ reference: e.original, runId: runId(c.runId), scenarioId: scenarioId(c.scenarioId),
       asOf: c.asOf, dataCutoff: c.dataCutoff, eventAt: c.eventAt });
@@ -111,7 +127,11 @@ export function registerFixedLoanOriginalProvider(provider: FixedLoanOriginalPro
     if (e.liabilityId !== (interest ? contract.interestPayableLiabilityId : contract.principalLiabilityId)) return false;
     if (k.kind === "interest_recognition") return e.amount.equals(payment.currentInterest) && e.authorizedTotal.equals(payment.currentInterest);
     if (k.route.publisherId !== payment.bank.publisherId || k.route.sourceId !== payment.bank.sourceId) return false;
-    const bank = checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, c);
+    const bankAmount = k.kind === "extra_principal" ? payment.extra?.authorizedAmount : payment.interestDue.plus(payment.principalDue);
+    if (bankAmount === undefined) return false;
+    const bank = e.original.version === "fixed-loan-original-reference/v2"
+      ? qualifyConsumerDebtBank(e.original.binding, e.original.run, c, bankAmount)
+      : checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, c);
     if (bank.kind !== "qualified" || bank.inventoryDigest !== k.bankInventoryDigest || !same(bank.pin, k.route)) return false;
     if (k.kind === "extra_principal") return payment.extra !== undefined &&
       c.eventId === `liability-extra:${payment.extra.instructionId}:${e.occurrenceId}` &&
@@ -120,9 +140,7 @@ export function registerFixedLoanOriginalProvider(provider: FixedLoanOriginalPro
       e.recognitionId === `recognition:extra-principal-option:${payment.extra.instructionId}:${c.eventAt}` &&
       e.authorizedTotal.equals(payment.extra.authorizedAmount);
     return e.authorizedTotal.equals(interest ? payment.interestDue : payment.principalDue);
-  });
-  providers.set(provider.publisherId, provider.readOriginals.bind(provider));
-}
+});
 
 function selectRevision<T>(history: readonly HistoryEntry<T>[], query: FixedLoanOriginalQuery): HistoryEntry<T> & { readonly status: "active" } {
   requireOriginal(Array.isArray(history) && history.length > 0, "Missing original revision history");
@@ -148,17 +166,32 @@ const postedUsd = (amount: Money): boolean => amount instanceof Money && amount.
 
 function readFixedLoanOriginal(query: FixedLoanOriginalQuery) {
   const { reference } = query;
-  requireOriginal(reference.version === "fixed-loan-original-reference/v1" &&
+  requireOriginal((reference.version === "fixed-loan-original-reference/v1" || reference.version === "fixed-loan-original-reference/v2") &&
     [reference.publisherId, reference.lenderId, reference.lenderAccountId, reference.contractSourceId, query.runId, query.scenarioId].every(named) &&
     [query.eventAt, query.asOf, query.dataCutoff].every(at => instant(at) === at) && query.dataCutoff <= query.asOf,
   "Invalid fixed loan original query");
-  const read = providers.get(reference.publisherId);
-  requireOriginal(read !== undefined, "Lender original publisher unavailable");
   let fetched: FixedLoanOriginalInventory | undefined;
-  try {
-    fetched = read(immutableConfiguration(query));
-  } catch {
-    return rejectFixedLoanOriginal("Lender original publisher read failed");
+  let bindingDigest: string | undefined;
+  if (reference.version === "fixed-loan-original-reference/v2") {
+    const { binding, run } = reference;
+    requireOriginal(query.runId === run.runId && query.scenarioId === run.scenarioId &&
+      query.asOf === run.asOf && query.dataCutoff === run.dataCutoff &&
+      reference.publisherId === binding.issuer.publisherId && reference.contractSourceId === binding.issuer.locator &&
+      reference.lenderId === binding.issuerId && reference.lenderAccountId === binding.issuerAccountId,
+    "Fixed loan original conflicts with its actual run and issuer binding");
+    const selected = readConsumerDebtOriginal("issuer", consumerDebtOriginalQuery(binding, run, query.eventAt), isBoundOriginal);
+    requireOriginal(selected.status === "qualified", "Lender originals unavailable");
+    bindingDigest = selected.digest;
+    fetched = { ...selected.original, version: "fixed-loan-original-inventory/v1", query, checkedAt: query.asOf,
+      completeThrough: query.dataCutoff, completeness: "complete" };
+  } else {
+    const read = providers.get(reference.publisherId);
+    requireOriginal(read !== undefined, "Lender original publisher unavailable");
+    try {
+      fetched = read(immutableConfiguration(query));
+    } catch {
+      return rejectFixedLoanOriginal("Lender original publisher read failed");
+    }
   }
   requireOriginal(fetched !== undefined, "Lender originals unavailable");
   const inventory = immutableConfiguration(fetched);
@@ -172,6 +205,14 @@ function readFixedLoanOriginal(query: FixedLoanOriginalQuery) {
     requireOriginal(same(revision.original, contract.original), "Contract history changed fixed loan identity or terms");
   }
   const scheduled = payment.original;
+  if (reference.version === "fixed-loan-original-reference/v2") {
+    const b = reference.binding;
+    requireOriginal(contract.original.householdId === b.householdId && contract.original.borrowerId === b.personId &&
+      contract.original.legalOwnerId === b.legalOwnerId && contract.original.principalLiabilityId === b.liabilityId &&
+      contract.original.debtFamily === b.family && scheduled.bank.accountId === b.bankAccountId &&
+      scheduled.bank.publisherId === b.bank.publisherId && scheduled.bank.sourceId === b.bank.locator,
+    "Fixed loan original conflicts with its canonical debt or BANK binding");
+  }
   for (const revision of inventory.paymentHistory) {
     if (revision.status === "withdrawn") continue;
     const original = revision.original;
@@ -189,6 +230,7 @@ function readFixedLoanOriginal(query: FixedLoanOriginalQuery) {
   const byPublication = <T>(a: HistoryEntry<T>, b: HistoryEntry<T>): number => a.publishedAt < b.publishedAt ? -1 : 1;
   const digest = `sha256:${sha256(canonicalSerialize({
     contract: [...inventory.contractHistory].sort(byPublication), payment: [...inventory.paymentHistory].sort(byPublication),
+    ...(bindingDigest === undefined ? {} : { bindingDigest }),
   }))}`;
   return Object.freeze({ contract, payment, digest });
 }
@@ -232,7 +274,8 @@ function qualifyFixedLoanTerms(reference: FixedLoanOriginalReference, context: R
     scenarioId: context.scenarioId, asOf: context.asOf, dataCutoff: context.dataCutoff });
   const contract = original.contract.original;
   requireOriginal(input.baseCurrency.equals(USD) && context.baseCurrency.equals(USD) &&
-    contract.householdId === input.householdId && contract.borrowerId === input.ownerId &&
+    contract.householdId === input.householdId && contract.borrowerId ===
+      (reference.version === "fixed-loan-original-reference/v2" ? reference.binding.personId : input.ownerId) &&
     contract.loanId === loan.id && contract.legalOwnerId === loan.ownerId &&
     contract.principalLiabilityId === loan.principalLiabilityId && contract.interestPayableLiabilityId === loan.interestPayableLiabilityId &&
     contract.debtFamily === (loan.debtFamily ?? "mortgage") && contract.originalPrincipal.equals(loan.originalPrincipal) &&

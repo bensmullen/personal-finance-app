@@ -165,6 +165,7 @@ export type D2PostingRegistration = D2PostingRegistrationBase & (
   | { readonly kind: "household_domain"; readonly evidence: HouseholdDomainPostingEvidence }
   | { readonly kind: "ssa_medicare_payment"; readonly paymentKey: string }
   | { readonly kind: "fixed_loan_original"; readonly evidence: FixedLoanPostingEvidence }
+  | { readonly kind: "consumer_debt_original"; readonly evidence: ConsumerDebtPostingEvidence }
   | { readonly kind: "payroll_health_deduction"; readonly deduction: PayrollHealthDeductionEvidence });
 
 /** Opt-in source/state seam. Composition registers publishers; generic state
@@ -190,7 +191,7 @@ export interface HouseholdBankRoutePin {
 }
 
 export interface FixedLoanPostingEvidence {
-  readonly version: "fixed-loan-posting/v1";
+  readonly version: "fixed-loan-posting/v1" | "fixed-loan-posting/v2";
   readonly context: HouseholdBankEventContext & { readonly scenarioId: string; readonly direction: "debit" };
   readonly period: { readonly start: Instant; readonly end: Instant };
   readonly loanId: string;
@@ -202,7 +203,7 @@ export interface FixedLoanPostingEvidence {
   readonly recognitionId: RecognitionId;
   readonly amount: Money;
   readonly authorizedTotal: Money;
-  readonly original: {
+  readonly original: import("../simulation/d2/integration/b1Shared/references.js").BoundFixedLoanSource | {
     readonly version: "fixed-loan-original-reference/v1";
     readonly publisherId: string;
     readonly lenderId: string;
@@ -224,6 +225,79 @@ let fixedLoanPostingAuthority: ((evidence: FixedLoanPostingEvidence, transaction
 export function registerFixedLoanPostingAuthority(authority: NonNullable<typeof fixedLoanPostingAuthority>): void {
   if (fixedLoanPostingAuthority !== undefined) throw new Error("FIXED_LOAN_POSTING_AUTHORITY_DUPLICATE");
   fixedLoanPostingAuthority = authority;
+}
+
+export interface ConsumerDebtPostingEvidence {
+  readonly version: "b1-debt-posting/v1";
+  readonly query: import("../simulation/d2/integration/b1Shared/references.js").ConsumerDebtOriginalQuery;
+  readonly issuerDigest: string;
+  readonly eventId: string;
+  readonly liabilityId: LiabilityId;
+  readonly role: "original" | "settlement";
+  readonly bank?: { readonly digest: string; readonly authorizationId: string; readonly ownerId: string; readonly accountKind: "checking" | "savings" };
+  readonly priorTransactionId?: AccountingTransactionId;
+  readonly claim?: { readonly claimId: ClaimId; readonly recognitionId: RecognitionId; readonly settlementId?: SettlementId };
+}
+
+const consumerDebtAuthorities = new Map<string, (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction) => boolean>();
+export function registerConsumerDebtPostingAuthority(family: "heloc" | "credit_card",
+  authority: (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction) => boolean): void {
+  if (consumerDebtAuthorities.has(family)) throw new Error("B1_DEBT_POSTING_AUTHORITY_DUPLICATE");
+  consumerDebtAuthorities.set(family, authority);
+}
+
+const approvedConsumerDebtRegistrations = new WeakSet<D2PostingRegistration>();
+
+function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence): void {
+  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx))
+    d2Invalid("Consumer debt original or BANK authorization unavailable or changed");
+}
+
+function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction,
+  r: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>): void {
+  const e = r.evidence, { binding, run, eventAt } = e.query;
+  if (e.version !== "b1-debt-posting/v1" || e.query.version !== "b1-debt-original-query/v1" || r.nativeHousehold !== undefined ||
+      r.role !== e.role || r.operationId !== e.eventId || r.householdId !== binding.householdId ||
+      r.personId !== binding.personId || r.bankAccountId !== binding.bankAccountId || eventAt !== tx.date ||
+      run.scenarioId !== binding.scenarioId || eventAt < run.simulationStart || eventAt >= run.simulationEnd ||
+      run.dataCutoff > run.asOf || !/^sha256:[a-f0-9]{64}$/.test(e.issuerDigest) ||
+      !state.liabilities[e.liabilityId]?.balance.currency.equals(USD) || state.liabilities[e.liabilityId]!.balance.isNegative() ||
+      tx.legs.some(leg => !leg.amount.currency.equals(USD) || !leg.amount.isPositive() || !leg.amount.amount.fitsScale(USD.minorUnitScale)))
+    d2Invalid("Consumer debt posting does not match canonical run, parties or amounts");
+  assertBalanced(tx);
+  const cash = tx.legs.filter(leg => leg.type === "cash");
+  if (e.bank) {
+    const bank = state.accounts[r.bankAccountId];
+    if (cash.length !== 1 || cash[0]!.accountId !== r.bankAccountId || bank?.id !== r.bankAccountId ||
+        bank.kind !== e.bank.accountKind || bank.ownerId !== e.bank.ownerId ||
+        (bank.ownerId !== r.householdId && bank.ownerId !== r.personId) || bank.cash.isNegative())
+      d2Invalid("Consumer debt journal does not match the independently authorized BANK");
+  } else if (cash.length > 0 || r.role === "settlement") d2Invalid("Consumer debt cash movement requires BANK authorization");
+  if (e.priorTransactionId) {
+    const prior = state.d2PostedTransactions?.[e.priorTransactionId];
+    if (!prior || prior.registration.kind !== r.kind || prior.registration.evidence.query.binding.liabilityId !== binding.liabilityId ||
+        prior.transaction.date > tx.date || prior.transaction.id === tx.id)
+      d2Invalid("Consumer debt posting lacks its prior canonical proof");
+  }
+  if (e.claim) {
+    const claim = state.obligations[e.claim.claimId];
+    if (!claim || claim.originatingRecognitionId !== e.claim.recognitionId || claim.economicOwnerId !== binding.legalOwnerId ||
+        claim.balanceEntityId !== e.liabilityId || !state.identities.recognitionIds.includes(e.claim.recognitionId) ||
+        (e.claim.settlementId !== undefined && (!claim.settlementIds.includes(e.claim.settlementId) ||
+          !state.identities.settlementIds.includes(e.claim.settlementId))))
+      d2Invalid("Consumer debt posting lacks its canonical claim lifecycle");
+  }
+  qualifyConsumerDebtPosting(tx, e);
+}
+
+export function applyConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction, evidence: ConsumerDebtPostingEvidence): void {
+  const { binding } = evidence.query;
+  const registration: D2PostingRegistration = { kind: "consumer_debt_original", evidence, role: evidence.role,
+    operationId: evidence.eventId, householdId: domainId("household", binding.householdId),
+    personId: domainId("person", binding.personId), bankAccountId: domainId("account", binding.bankAccountId) };
+  validateConsumerDebtPosting(state, tx, registration);
+  approvedConsumerDebtRegistrations.add(registration);
+  applyAccountingTransactionAtomically(state, tx, registration);
 }
 export type HouseholdEconomicFamily = "wage" | "payroll_health" | "ssa" | "pension" | "retirement"
   | "fsa" | "card" | "heloc" | "medicare" | "health_premium" | "education" | "fixed_income";
@@ -4311,7 +4385,8 @@ function qualifyFixedLoanPosting(tx: AccountingTransaction, e: FixedLoanPostingE
 function validateFixedLoanPosting(state: AuthoritativeState, tx: AccountingTransaction, r: Extract<D2PostingRegistration, { kind: "fixed_loan_original" }>): void {
   const e = r.evidence, c = e.context, k = e.classification;
   const prefix = e.family === "mortgage" ? "mortgage" : `${e.family}_loan`;
-  if (e.version !== "fixed-loan-posting/v1" || !["mortgage", "auto", "student"].includes(e.family) ||
+  const expectedVersion = e.original.version === "fixed-loan-original-reference/v2" ? "fixed-loan-posting/v2" : "fixed-loan-posting/v1";
+  if (e.version !== expectedVersion || !["mortgage", "auto", "student"].includes(e.family) ||
       r.nativeHousehold !== undefined || r.operationId !== c.eventId || r.householdId !== c.householdId ||
       r.personId !== c.personId || r.bankAccountId !== c.bankAccountId || c.direction !== "debit" || tx.date !== c.eventAt ||
       !state.identities.generatedOccurrenceKeys.includes(e.occurrenceId) ||
@@ -4342,9 +4417,11 @@ function validateFixedLoanPosting(state: AuthoritativeState, tx: AccountingTrans
     suffix = "interest_recognition";
   } else {
     const bank = state.accounts[c.bankAccountId];
+    const bankOwner = e.version === "fixed-loan-posting/v2" ? k.route.personOwnerId ?? c.householdId : c.householdId;
     const settlementId = k.kind === "extra_principal" ? `settlement:${claim.id}` : `settlement:${claim.id}:${c.eventAt}`;
-    if (r.role !== "settlement" || bank?.id !== c.bankAccountId || bank.ownerId !== c.householdId ||
-        bank.kind !== k.route.accountKind || k.route.personOwnerId !== undefined || !bank.cash.currency.equals(USD) ||
+    if (r.role !== "settlement" || bank?.id !== c.bankAccountId || bank.ownerId !== bankOwner ||
+        bank.kind !== k.route.accountKind || (k.route.personOwnerId !== undefined &&
+        (e.version === "fixed-loan-posting/v1" || k.route.personOwnerId !== c.personId)) || !bank.cash.currency.equals(USD) ||
         k.settlementId !== settlementId ||
         !claim.settlementIds.includes(k.settlementId) || !state.identities.settlementIds.includes(k.settlementId) ||
         (k.kind !== "extra_principal" && tx.id !== `tx:settlement:${prefix}-${interest ? "interest" : "principal"}:${claim.id}:${c.eventAt}`) ||
@@ -4376,7 +4453,11 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
   const { registration: r, transaction: tx } = proof;
   if (proof.schemaVersion !== "d2-shared/posted-transaction/v1" || proof.writer !== "applyAccountingTransactionAtomically/v1" ||
       key !== tx.id || !["original", "settlement"].includes(r.role) ||
-      !["fsa_paid_reimbursement", "card_interest_payment", "retirement_cash_distribution", "heloc_phase_service", "payroll_health_deduction", "household_domain", "ssa_medicare_payment", "fixed_loan_original"].includes(r.kind)) d2Invalid("Invalid posting proof schema, writer or identity");
+      !["fsa_paid_reimbursement", "card_interest_payment", "retirement_cash_distribution", "heloc_phase_service", "payroll_health_deduction", "household_domain", "ssa_medicare_payment", "fixed_loan_original", "consumer_debt_original"].includes(r.kind)) d2Invalid("Invalid posting proof schema, writer or identity");
+  if (r.kind === "consumer_debt_original") {
+    validateConsumerDebtPosting(state, tx, r);
+    return false;
+  }
   if (r.kind === "fixed_loan_original") {
     assertBalanced(tx);
     validateFixedLoanPosting(state, tx, r);
@@ -4515,11 +4596,21 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
           d2Invalid("Native retirement source unavailable on cold import");
       }
     }
-    if (proof.registration.nativeHousehold || proof.registration.kind === "heloc_phase_service" || proof.registration.kind === "payroll_health_deduction" || proof.registration.kind === "household_domain" || proof.registration.kind === "fixed_loan_original" || personBankOriginalKind(proof) !== undefined)
+    if (proof.registration.nativeHousehold || proof.registration.kind === "heloc_phase_service" || proof.registration.kind === "payroll_health_deduction" || proof.registration.kind === "household_domain" || proof.registration.kind === "fixed_loan_original" || proof.registration.kind === "consumer_debt_original" || personBankOriginalKind(proof) !== undefined)
       sourceProofs.set(proof.transaction.id, proof);
     if (isS4Posting(proof)) s4Proofs.set(proof.transaction.id, proof);
     inventory.set(commitment, proof.transaction.id);
     const r = proof.registration;
+    if (r.kind === "consumer_debt_original") {
+      const e = r.evidence, { binding } = e.query;
+      const keys = [JSON.stringify([r.kind, binding.issuer.publisherId, binding.issuerAccountId, e.eventId]),
+        ...(e.bank === undefined ? [] : [JSON.stringify([r.kind, "bank", binding.bank.publisherId, e.bank.authorizationId])])];
+      for (const key of keys) {
+        if (sources.has(key)) d2Invalid("Consumer debt original or BANK authorization reused");
+        sources.set(key, r);
+      }
+      continue;
+    }
     if (r.kind === "fixed_loan_original") {
       const e = r.evidence, k = e.classification;
       const postingKey = JSON.stringify([r.kind, e.context.runId, e.context.scenarioId, e.loanId, e.context.eventAt,
@@ -5011,6 +5102,13 @@ const observeD2SettlementReceiptHistory = (state: AuthoritativeState, context: D
       if (e.context.asOf !== context.asOf || e.context.dataCutoff !== context.dataCutoff)
         d2Invalid("Fixed loan replay source observation differs from the committed run");
       qualifyFixedLoanPosting(proof.transaction, e);
+      continue;
+    }
+    if (proof.registration.kind === "consumer_debt_original") {
+      const e = proof.registration.evidence;
+      if (e.query.run.asOf !== context.asOf || e.query.run.dataCutoff !== context.dataCutoff)
+        d2Invalid("Consumer debt replay source observation differs from the committed run");
+      qualifyConsumerDebtPosting(proof.transaction, e);
       continue;
     }
     if (isS4Posting(proof)) {
@@ -5682,6 +5780,8 @@ const stageAccountingTransaction = (
     d2Invalid("HELOC posting requires independently qualified source and actual BANK evidence");
   if (proofRegistration?.kind === "fixed_loan_original" && !approvedFixedLoanRegistrations.delete(proofRegistration))
     d2Invalid("Fixed loan posting requires independently qualified original evidence");
+  if (proofRegistration?.kind === "consumer_debt_original" && !approvedConsumerDebtRegistrations.delete(proofRegistration))
+    d2Invalid("Consumer debt posting requires independently qualified original evidence");
   assertBalanced(transaction);
   const candidate = mixed === undefined ? cloneAuthoritativeState(state) : forkIndexedExecutionState(state, undefined, false);
   registerAuthoritativeIdentity(candidate.identities, "postedTransactionIds", transaction.id);
