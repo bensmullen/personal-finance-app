@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest } from './contracts.mjs';
 import { reviewIntake } from './review-intake.mjs';
@@ -294,7 +294,7 @@ async function cli([mode, path, pin, ...extra]) {
   { token: process.env.GITHUB_TOKEN });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   let result;
   try {
     result = await cli(process.argv.slice(2));

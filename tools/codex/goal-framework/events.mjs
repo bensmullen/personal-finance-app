@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { appendFileSync, writeFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { canonicalJson, digest } from './contracts.mjs';
 
 const repository = 'bensmullen/personal-finance-app';
@@ -396,7 +396,7 @@ async function main() {
   if (env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, renderReviewEvidence(companion));
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   main().catch(() => {
     process.stderr.write('Ordinary CI observation or companion publication failed.\n');
     process.exitCode = 1;

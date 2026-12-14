@@ -103,6 +103,18 @@ The driver calls the existing intake once and supplies its matching pull and obs
 
 Read the work item in the existing independent review process. Its semantic key is stable across equivalent publisher artifacts and reviewer conversations. When the operator records an actual intent to hand off the item, retain the key and authenticated intent reference in the existing reviewer window and add the item's observation reference alongside the previous observations. Retain the original artifacts by reference. The CLI writes only to stdout and supplies no reservation, acknowledgement, reviewer disposition, slot release or execution grant. The saved V3 and supervised repair restart continue through [manual kickoff](#manual-v3-kickoff) and the [existing restart procedure](#supervised-ci-repair-restart).
 
+### Verify CLI output before operator handoff
+
+For intake, dispatch preparation, scope coordination, reconciliation, event publication and CI evidence collection, use the canonical physical script path in independently reviewed trusted source as the operational fallback. These six entrypoints resolve symlinks for direct invocation. Source, subject and permission checks still use their existing authorities and pins.
+
+Before treating exit success as completion, require the exact expected nonempty result for the selected mode and validate its schema, subject and disposition against the approved inputs. For event publication, check for both `observation.json` and `review-evidence.json` and verify the companion's observation ID and digest. Include the expected summary when `GITHUB_STEP_SUMMARY` is configured. For file-producing evidence modes, check their expected file inventory and contents. A held result or controlled refusal retains its existing disposition.
+
+If an invocation silently returns without its result, preserve the exit status, stdout, stderr and actual output inventory, including empty output. Retain the invoked and resolved paths, installed Node version, reviewed source revision and approved subject pins. Keep private inputs and credentials out of the record. Report the invocation as unresolved and have the reviewer reconcile it against the reviewed source before any retry.
+
+The next naturally eligible open PR supplies the reviewer-owned live intake and authenticated dispatch-preparation witness. PR #431 has already merged. Avoid repeat provider reads or workflow dispatch for demonstration. Retain only evidence of the actual read, subject and resulting disposition.
+
+The observed installed `codex exec` 0.172.0 supports noninteractive execution, read-only mode, JSONL events and structured output. One invocation establishes no model-call or token/cost ceiling. Live reviewer launch still requires a PM-approved finite GF-05 resource policy, independent reviewer role and credentials, and durable evidence of intent, terminal outcome and cancellation behavior. The native qualification work on #368 stays paused.
+
 ### Supervised CI repair restart
 
 1. The reviewer retrieves and projects the failed attempt and companion. Review all known sibling failures and the reachable contract independently, including any missing evidence from a partial companion. Record the exact `REPAIR_REVIEWED` disposition when the closure is complete. Verify the original saved issue and published stopped checkpoint, authenticate same-root history, and establish that the original objective, decisions and unfinished criteria can carry forward coherently. Refer stale readiness, contradictory requirements and unresolved gates to the existing reviewer rewrite process.

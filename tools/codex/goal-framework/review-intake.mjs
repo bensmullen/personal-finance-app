@@ -1,4 +1,4 @@
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { codeOf, githubEvidenceProvider, inspectEvidenceZip, pinContents, readCheckoutObservation } from '../../ci/goal-framework-evidence.mjs';
 import { shardCounts } from '../../ci/test-shard-config.mjs';
 import { mergedV3Parser, sha256 } from './authorization.mjs';
@@ -318,7 +318,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
   return request;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   try {
     const [issue, pr, publisher, preparation, issueDigest, parserDigest] = process.argv.slice(2);
     const id = (value) => /^[1-9]\d{0,15}$/.test(value ?? '') ? Number(value) : null;
