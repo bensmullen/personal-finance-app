@@ -106,6 +106,9 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const registration = basis.state.d2PostedTransactions?.[tx.id]?.registration;
+    const debt = registration?.kind === "consumer_debt_original" ? registration.evidence : undefined;
+    const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
     const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
     const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
@@ -144,7 +147,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
         const internalTransfer = tx.legs.every(item => item.type === "cash") && tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
         if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
-          receipts.push({ id: `${tx.id}:leg:${index}`, label: tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
+          receipts.push({ id: `${tx.id}:leg:${index}`, label: debt && tx.type === "heloc_draw" ? "HELOC draw" : tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
         }
         if (leg.posting === "credit" && !internalTransfer) {
@@ -156,7 +159,8 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
           const expenseStream = executable.cashFlowInput?.expenses.find(item => tx.legs.some(value => value.type === "liability" && value.entityId === item.payableLiabilityId));
           const expense = model && objects(model, "Expense").find(item => item.expense_id === expenseStream?.id);
           const policy = model && objects(model, "Insurance").find(item => tx.traceRefs?.some(ref => ref.traceId === `compiler:canonical:Insurance:${item.insurance_id}`));
-          if (tx.type.startsWith("mortgage_") && loan) addUse("mortgage", "Mortgage payment", id, leg.amount, { accountIds, liabilityIds: [String(loan.principalLiabilityId)] });
+          if (debt && debtPaymentLabel) addUse("other", debtPaymentLabel, id, leg.amount, { accountIds, liabilityIds: [debt.liabilityId] });
+          else if (tx.type.startsWith("mortgage_") && loan) addUse("mortgage", "Mortgage payment", id, leg.amount, { accountIds, liabilityIds: [String(loan.principalLiabilityId)] });
           else if (tx.type === "expense_settlement") addUse("living", String(expense?.category ?? "Living costs"), id, leg.amount, { accountIds, expenseIds: expense ? [String(expense.expense_id)] : [] });
           else if (tx.type === "insurance_premium") addUse("living", typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
           else if (tx.type === "investment_purchase" || tx.type === "purchase" && holdings.length > 0) addUse(purchase?.contribution?.character.endsWith("_ira") ? "ira" : "brokerage",
@@ -188,7 +192,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     if (tx.type !== "investment_purchase" && tx.type !== "insurance_premium" && !tx.type.startsWith("mortgage_")) for (const leg of tx.legs) {
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
-        label: tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement" });
+        label: debtPaymentLabel ?? (tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement") });
     }
     if (incomeJournal) {
       for (const leg of tx.legs) {

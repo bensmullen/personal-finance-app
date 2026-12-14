@@ -75,6 +75,23 @@ describe("D2-B ordinary credit-card statement proposals", () => {
     rejected(supersededPayment, "IDENTITY_REQUIRED");
   });
 
+  it("keeps carried charges itemized through recognition and the issuer's next allocation", () => {
+    const initial = card();
+    const next: CreditCardStatement = { ...initial, openingBasis: "principal_and_unpaid_charges/v1",
+      openingCharges: { interest: money("10"), fees: money("5") }, statementInterest: money("30"),
+      statementFees: money("5"), statementTotal: money("1035"), payment: { ...initial.payment,
+        funding: { kind: "requested", amount: money("12") } } };
+    const recognized = proposeCreditCardRecognition({ period: cycle, cards: [next] });
+    expect(recognized.statementCoverage).toBe("complete");
+    expect(recognized.proposals[0]?.recognitionProposals.map(row => row.grossAmount.amount.toString())).toEqual(["20"]);
+    const paid = proposal(next);
+    expect(paid.potentialAllocation.interest.amount.toString()).toBe("12");
+    expect(paid.remainingIfSettled.interest.amount.toString()).toBe("18");
+    expect(paid.remainingIfSettled.fees.amount.toString()).toBe("5");
+    expect(paid.remainingIfSettled.principal.amount.toString()).toBe("1000");
+    expect(paid.remainingRevolvingIfSettled.amount.toString()).toBe("1023");
+  });
+
   it("requires the issuer posting to reconcile even in the absence of a payment", () => {
     const { payment: _payment, allocationPolicy: _allocation, ...original } = card();
     const result = proposeCreditCardRecognition({ period: cycle, cards: [{ ...original, charges: [] }] });

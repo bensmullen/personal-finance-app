@@ -50,7 +50,8 @@ export function readConsumerDebtOriginal<T>(kind: SourceKind, query: ConsumerDeb
   validate: (data: unknown) => data is T):
   | { readonly status: "unavailable" }
   | { readonly status: "qualified"; readonly original: T; readonly revision: Revision; readonly digest: string } {
-  const reference = query.binding[kind];
+  const reference = kind === "issuer" && query.issuerPurpose !== undefined
+    ? query.binding.serviceIssuer ?? query.binding.issuer : query.binding[kind];
   const publisher = publishers.get(reference.publisherId);
   if (publisher === undefined) return { status: "unavailable" };
   if (publisher.kind !== kind) rejectConsumerDebtSource("Source address does not belong to the requested publisher family");

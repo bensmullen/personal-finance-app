@@ -28,9 +28,13 @@ function address(value: unknown): value is ConsumerDebtOriginalAddress {
 }
 
 function binding(value: unknown): value is ConsumerDebtSourceBinding {
-  if (!ownRecord(value, bindingFields) || value.version !== "b1-debt-source/v1" ||
+  const fields = value !== null && typeof value === "object" && Object.hasOwn(value, "serviceIssuer")
+    ? [...bindingFields, "serviceIssuer"] : bindingFields;
+  if (!ownRecord(value, fields) || value.version !== "b1-debt-source/v1" ||
       !address(value.issuer) || !address(value.bank) || value.issuer.publisherId === value.bank.publisherId ||
       !text(value.issuerId) || !text(value.issuerAccountId)) return false;
+  if (fields !== bindingFields && (!address(value.serviceIssuer) || value.serviceIssuer.publisherId !== value.issuer.publisherId ||
+      (value.family !== "heloc" && value.family !== "credit_card"))) return false;
   return ["liabilityId", "householdId", "personId", "legalOwnerId", "bankAccountId", "scenarioId"].every(key => {
     const id = value[key];
     return typeof id === "string" && UUID.test(id) && id.toLowerCase() === id;
@@ -67,7 +71,8 @@ export function compileConsumerDebtSourceBindings(model: PortableModelEnvelope, 
       return invalid("Consumer debt source reference conflicts with canonical scenario, family, ownership, or BANK account", row.liabilityId);
     }
     keys.add(key);
-    bindings.push(Object.freeze({ ...row, issuer: Object.freeze({ ...row.issuer }), bank: Object.freeze({ ...row.bank }) }));
+    bindings.push(Object.freeze({ ...row, issuer: Object.freeze({ ...row.issuer }), bank: Object.freeze({ ...row.bank }),
+      ...(row.serviceIssuer === undefined ? {} : { serviceIssuer: Object.freeze({ ...row.serviceIssuer }) }) }));
   }
   return { status: "compiled", value: Object.freeze(bindings.sort((a, b) => a.scenarioId.localeCompare(b.scenarioId) ||
     a.liabilityId.localeCompare(b.liabilityId))), diagnostics: [] };

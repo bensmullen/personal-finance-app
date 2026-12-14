@@ -12,6 +12,7 @@ type TransportedSource = NonNullable<EvidenceWorkerRequest["source"]>;
 let source: { readonly basis: HouseholdEvidenceProof; readonly model: TransportedSource["model"];
   readonly diagnosticCatalogs: TransportedSource["diagnosticCatalogs"]; readonly assertProof: () => void } | undefined;
 let generatedBasis: HouseholdEvidenceProof | undefined;
+let generatedDebtBasis: HouseholdEvidenceProof | undefined;
 
 /** Restore/checkpoint validation and financial replay stay off the UI thread.
  * The worker owns only one source and returns small exact read models. */
@@ -25,9 +26,11 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   if (message.operation === "baseline_forecast" || message.operation === "scenario_comparison" || message.operation === "major_asset_debt_comparison") {
     source = undefined;
     generatedBasis = undefined;
+    generatedDebtBasis = undefined;
     const response = calculate(message, clock);
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
+      if (response.result.requiresConsumerDebtObservation) generatedDebtBasis = generatedBasis;
     }
     return response;
   }
@@ -49,12 +52,17 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   let sourceIdentityMatched = false;
   let verification: EvidenceWorkerResponse["verification"];
   let boundSource: typeof source;
+  let reobserveProgress: (() => void) | undefined;
   const report = (phase: Extract<EvidenceWorkerResponse, { outcome: "progress" }>["phase"], measurements?: EvidenceWorkerResponse["measurements"]) => {
     const heap = sampledJsHeapBytes();
-    try { progress?.({ ...boundary, outcome: "progress", phase, ownership, sourceIdentityMatched,
+    if (!progress) return;
+    const event = { ...boundary, outcome: "progress" as const, phase, ownership, sourceIdentityMatched,
       ...(verification ? { verification } : {}), ...(heap === undefined ? {} : { workerHeapBytes: heap }),
-      ...(measurements ? { measurements } : {}), ...timing() }); }
+      ...(measurements ? { measurements } : {}), ...timing() };
+    reobserveProgress?.();
+    try { progress(event); }
     catch { /* Telemetry cannot change evidence execution. */ }
+    reobserveProgress?.();
   };
   try {
     // Bind the bounded request and the actual retained or transported source
@@ -84,6 +92,10 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       boundSource = source = { basis, assertProof, model: structuredClone(model), diagnosticCatalogs: catalogs };
     }
     started = now();
+    if (boundSource && boundSource.basis === generatedDebtBasis) {
+      const { basis, model, assertProof } = boundSource;
+      reobserveProgress = () => { assertProof(); restoreHouseholdForecastEvidence(basis, model); };
+    }
     report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;

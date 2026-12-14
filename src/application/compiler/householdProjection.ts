@@ -204,6 +204,15 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const currencies = new Set(compiled.map((value) => value.input.baseCurrency.code));
   const households = new Set(compiled.map((value) => String(value.input.householdId)));
   const owners = new Set(compiled.map((value) => String(value.input.ownerId)));
+  if (scope.value.memberIds.length !== 1 && !spouseHsaScope) {
+    const scenario = compiled[0]!.scenarioIdentity;
+    const participants = new Set((liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
+      .map(binding => binding.personId));
+    const owner = String(compiled[0]!.input.ownerId);
+    if (scope.value.memberIds.some(member => member !== owner && !participants.has(member)))
+      return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Additional household members need a selected consumer debt source binding or the supported spouse-family HSA contract.",
+        "household_projection", "Household", scope.value.householdId, "members")]);
+  }
   const requests = [request.cashFlow, request.investments, request.liabilities].filter((value): value is CashFlowCompilerRequest | InvestmentCompilerRequest | LiabilityCompilerRequest => value !== undefined);
   const starts = new Set(requests.map((value) => value.simulationStart));
   const ends = new Set(requests.map((value) => value.simulationEnd));

@@ -24,16 +24,29 @@ export interface ConsumerDebtSourceBinding {
   readonly issuerId: string;
   readonly issuerAccountId: string;
   readonly issuer: ConsumerDebtOriginalAddress;
+  /** Optional separate publication series for issuer service or allocation originals. */
+  readonly serviceIssuer?: ConsumerDebtOriginalAddress;
   readonly bank: ConsumerDebtOriginalAddress;
 }
 
 export type ConsumerDebtRunScope = Pick<RunContext, "runId" | "scenarioId" | "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd">;
+
+export const consumerHelocDrawCodec = "b1-heloc-draw-original/v1";
+export const consumerCardOriginalCodec = "b1-card-cycle-original/v1";
+
+export function hasBoundConsumerDebt(executable: Pick<import("../../../householdExecution.js").ExecutableHouseholdProjection,
+  "liabilityInput" | "participants">): boolean {
+  return executable.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true ||
+    executable.participants?.some(participant => participant.portableCodec === consumerHelocDrawCodec ||
+      participant.portableCodec === consumerCardOriginalCodec) === true;
+}
 
 export interface ConsumerDebtOriginalQuery {
   readonly version: "b1-debt-original-query/v1";
   readonly binding: ConsumerDebtSourceBinding;
   readonly run: ConsumerDebtRunScope;
   readonly eventAt: Instant;
+  readonly issuerPurpose?: "card_payment" | "heloc_service";
   readonly bankEvent?: { readonly eventId: string; readonly direction: "credit" | "debit" };
 }
 
@@ -52,12 +65,13 @@ export function rejectConsumerDebtSource(message: string): never {
 }
 
 export function consumerDebtOriginalQuery(binding: ConsumerDebtSourceBinding, context: ConsumerDebtRunScope, eventAt: Instant,
-  bankEvent?: ConsumerDebtOriginalQuery["bankEvent"]): ConsumerDebtOriginalQuery {
+  bankEvent?: ConsumerDebtOriginalQuery["bankEvent"], issuerPurpose?: ConsumerDebtOriginalQuery["issuerPurpose"]): ConsumerDebtOriginalQuery {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   if (binding.scenarioId !== scenarioId || dataCutoff > asOf || eventAt < simulationStart || eventAt >= simulationEnd ||
       [eventAt, asOf, dataCutoff, simulationStart, simulationEnd].some(value => instant(value) !== value))
     rejectConsumerDebtSource("Original query must match the selected scenario and actual run observation");
   return Object.freeze({ version: "b1-debt-original-query/v1", binding,
     run: Object.freeze({ runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd }), eventAt,
+    ...(issuerPurpose === undefined ? {} : { issuerPurpose }),
     ...(bankEvent === undefined ? {} : { bankEvent: Object.freeze({ eventId: bankEvent.eventId, direction: bankEvent.direction }) }) });
 }

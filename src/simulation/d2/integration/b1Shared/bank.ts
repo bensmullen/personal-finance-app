@@ -12,6 +12,7 @@ export interface ConsumerDebtBankAuthorization {
   readonly eventAt: Instant;
   readonly direction: "credit" | "debit";
   readonly amount: Money;
+  readonly dependsOn?: readonly string[];
 }
 
 export interface ConsumerDebtBankOriginal {
@@ -32,12 +33,16 @@ function bankDocument(value: unknown): value is ConsumerDebtBankOriginal {
     typeof entry.authorizationId === "string" && entry.authorizationId.trim().length > 0 && entry.authorizationId.length <= 256 &&
     typeof entry.eventId === "string" && entry.eventId.trim().length > 0 && instant(entry.eventAt) === entry.eventAt &&
     (entry.direction === "credit" || entry.direction === "debit") && entry.amount instanceof Money &&
-    entry.amount.currency.equals(USD) && entry.amount.amount.fitsScale(USD.minorUnitScale) && entry.amount.isPositive());
+    entry.amount.currency.equals(USD) && entry.amount.amount.fitsScale(USD.minorUnitScale) && entry.amount.isPositive() &&
+    (entry.dependsOn === undefined || (Array.isArray(entry.dependsOn) && entry.dependsOn.length <= 32 &&
+      new Set(entry.dependsOn).size === entry.dependsOn.length && entry.dependsOn.every((id: unknown) => typeof id === "string" &&
+        id.trim() === id && id.length > 0 && id.length <= 512))));
 }
 
 export function qualifyConsumerDebtBank(binding: ConsumerDebtSourceBinding, run: ConsumerDebtRunScope,
   event: HouseholdBankEventContext, amount: Money):
-  | { readonly kind: "qualified"; readonly pin: HouseholdBankRoutePin; readonly inventoryDigest: string; readonly authorizationId: string }
+  | { readonly kind: "qualified"; readonly pin: HouseholdBankRoutePin; readonly inventoryDigest: string; readonly authorizationId: string;
+      readonly dependsOn: readonly string[] }
   | { readonly kind: "debit_permission_denied"; readonly inventoryDigest: string; readonly accountKind?: "checking" | "savings" } {
   if (event.runId !== run.runId || event.asOf !== run.asOf || event.dataCutoff !== run.dataCutoff ||
       event.householdId !== binding.householdId || event.personId !== binding.personId || event.bankAccountId !== binding.bankAccountId)
@@ -58,6 +63,7 @@ export function qualifyConsumerDebtBank(binding: ConsumerDebtSourceBinding, run:
       authorization.direction !== event.direction || !authorization.amount.equals(amount))
     rejectConsumerDebtSource("BANK original conflicts with the authorized occurrence, direction or exact amount");
   return { kind: "qualified", authorizationId: authorization.authorizationId, inventoryDigest: result.digest,
+    dependsOn: Object.freeze([...(authorization.dependsOn ?? [])].sort()),
     pin: { version: "household-bank-route/v1", accountKind: document.accountKind, publisherId: binding.bank.publisherId,
       sourceId: binding.bank.locator, revisionId: result.revision.revisionId, digest: result.digest,
       ...(document.accountOwnerId === event.personId ? { personOwnerId: event.personId } : {}) } };

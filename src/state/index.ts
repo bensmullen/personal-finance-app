@@ -9,7 +9,7 @@ import {
   type PositionId,
 } from "../accounting/index.js";
 import { failValidation, issueCodes } from "../diagnostics/index.js";
-import { isAcceptedFundingResolution, resolveFunding, type FundingPolicy } from "../funding/index.js";
+import { createFundingPolicy, fundingPolicyId, isAcceptedFundingResolution, resolveFunding, type FundingPolicy } from "../funding/index.js";
 import { domainId, generatedOccurrenceKey, idempotencyKey, type DomainId, type GeneratedOccurrenceKey, type IdempotencyKey } from "../identity/index.js";
 import { assertClaimInvariant, normalizeExecutionClaim, materializeClaimLifecycle, settlementIdentityAppendsSince, type SettlementHistoryMeter, type ObligationOrRight } from "../semantics/claim.js";
 import { prepareSsaMedicareDeductionProposals, prepareSourcedSsaWithoutMedicare,
@@ -232,25 +232,40 @@ export interface ConsumerDebtPostingEvidence {
   readonly version: "b1-debt-posting/v1";
   readonly query: import("../simulation/d2/integration/b1Shared/references.js").ConsumerDebtOriginalQuery;
   readonly issuerDigest: string;
+  readonly issuerAuthorizationId?: string;
   readonly eventId: string;
   readonly liabilityId: LiabilityId;
+  readonly balanceBefore: Money;
+  readonly chargeLiabilityId?: LiabilityId;
   readonly role: "original" | "settlement";
   readonly bank?: { readonly digest: string; readonly authorizationId: string; readonly ownerId: string; readonly accountKind: "checking" | "savings" };
   readonly priorTransactionId?: AccountingTransactionId;
-  readonly claim?: { readonly claimId: ClaimId; readonly recognitionId: RecognitionId; readonly settlementId?: SettlementId };
+  readonly cardRecognition?: { readonly kind: "purchase" | "refund" | "interest" | "ordinary_fee"; readonly id: RecognitionId };
+  readonly principalSettlementId?: SettlementId;
+  readonly cardChargeSettlements?: readonly { readonly claimId: ClaimId; readonly recognitionId: RecognitionId;
+    readonly settlementId: SettlementId; readonly settledAmount: Money }[];
+  readonly cardPaymentAllocation?: import("../simulation/d2/debt/revolving/index.js").PaymentSplit;
+  readonly helocServiceAllocation?: { readonly interest: Money; readonly fee: Money };
+  readonly claim?: { readonly claimId: ClaimId; readonly recognitionId: RecognitionId; readonly settlementId?: SettlementId;
+    readonly settledAmount?: Money };
 }
 
-const consumerDebtAuthorities = new Map<string, (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction) => boolean>();
+const consumerDebtAuthorities = new Map<string, (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction, opening?: AuthoritativeState) => boolean>();
 export function registerConsumerDebtPostingAuthority(family: "heloc" | "credit_card",
-  authority: (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction) => boolean): void {
+  authority: (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction, opening?: AuthoritativeState) => boolean): void {
   if (consumerDebtAuthorities.has(family)) throw new Error("B1_DEBT_POSTING_AUTHORITY_DUPLICATE");
   consumerDebtAuthorities.set(family, authority);
 }
 
 const approvedConsumerDebtRegistrations = new WeakSet<D2PostingRegistration>();
 
-function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence): void {
-  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx))
+export function consumerHelocChargeLiabilityId(liabilityId: string): LiabilityId {
+  const digest = sha256(`b1:heloc-charge:${liabilityId}`);
+  return domainId("liability", `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`);
+}
+
+function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence, opening?: AuthoritativeState): void {
+  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx, opening))
     d2Invalid("Consumer debt original or BANK authorization unavailable or changed");
 }
 
@@ -267,26 +282,57 @@ function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTr
     d2Invalid("Consumer debt posting does not match canonical run, parties or amounts");
   assertBalanced(tx);
   const cash = tx.legs.filter(leg => leg.type === "cash");
+  const liability = state.liabilities[e.liabilityId]!;
+  const obligations = tx.legs.filter(leg => leg.type === "liability");
+  if (e.liabilityId !== binding.liabilityId || liability.id !== binding.liabilityId || obligations.length === 0 ||
+      new Set(obligations.map(leg => leg.entityId)).size !== obligations.length ||
+      obligations.some(leg => leg.entityId !== e.liabilityId && leg.entityId !== e.chargeLiabilityId) ||
+      (e.chargeLiabilityId !== undefined && (binding.family !== "heloc" ||
+        e.chargeLiabilityId !== consumerHelocChargeLiabilityId(binding.liabilityId) || !state.liabilities[e.chargeLiabilityId])))
+    d2Invalid("Consumer debt journal must address its canonical liability");
   if (e.bank) {
     const bank = state.accounts[r.bankAccountId];
     if (cash.length !== 1 || cash[0]!.accountId !== r.bankAccountId || bank?.id !== r.bankAccountId ||
         bank.kind !== e.bank.accountKind || bank.ownerId !== e.bank.ownerId ||
-        (bank.ownerId !== r.householdId && bank.ownerId !== r.personId) || bank.cash.isNegative())
+        (bank.ownerId !== r.householdId && bank.ownerId !== r.personId) || bank.cash.isNegative() ||
+        e.query.bankEvent?.eventId !== e.eventId ||
+        e.query.bankEvent?.direction !== (cash[0]!.posting === "debit" ? "credit" : "debit"))
       d2Invalid("Consumer debt journal does not match the independently authorized BANK");
-  } else if (cash.length > 0 || r.role === "settlement") d2Invalid("Consumer debt cash movement requires BANK authorization");
+  } else if (cash.length > 0 || r.role === "settlement" || e.query.bankEvent !== undefined)
+    d2Invalid("Consumer debt cash movement requires BANK authorization");
   if (e.priorTransactionId) {
     const prior = state.d2PostedTransactions?.[e.priorTransactionId];
     if (!prior || prior.registration.kind !== r.kind || prior.registration.evidence.query.binding.liabilityId !== binding.liabilityId ||
         prior.transaction.date > tx.date || prior.transaction.id === tx.id)
       d2Invalid("Consumer debt posting lacks its prior canonical proof");
   }
+  if (e.cardRecognition !== undefined && (binding.family !== "credit_card" || r.role !== "original" || e.bank !== undefined ||
+      String(e.cardRecognition.id) !== tx.id || !state.identities.recognitionIds.includes(e.cardRecognition.id) ||
+      (e.cardRecognition.kind === "refund" && e.priorTransactionId === undefined)))
+    d2Invalid("Card recognition must bind exactly one original expense occurrence");
+  if (e.principalSettlementId !== undefined && (e.claim !== undefined || r.role !== "settlement" ||
+      e.cardChargeSettlements !== undefined || !state.identities.settlementIds.includes(e.principalSettlementId)))
+    d2Invalid("Principal-only debit lacks its canonical settlement identity");
+  if (e.cardChargeSettlements !== undefined) {
+    if (binding.family !== "credit_card" || r.role !== "settlement" || e.claim !== undefined || e.cardChargeSettlements.length === 0 ||
+        new Set(e.cardChargeSettlements.map(entry => entry.claimId)).size !== e.cardChargeSettlements.length)
+      d2Invalid("Card charge allocation requires distinct recognized claims and an actual debit");
+    for (const entry of e.cardChargeSettlements) {
+      const claim = state.obligations[entry.claimId];
+      if (!claim || claim.originatingRecognitionId !== entry.recognitionId || claim.economicOwnerId !== binding.legalOwnerId ||
+          claim.balanceEntityId !== e.liabilityId || !claim.settlementIds.includes(entry.settlementId) ||
+          !state.identities.settlementIds.includes(entry.settlementId)) d2Invalid("Card allocation lacks its settled original charge");
+    }
+  }
   if (e.claim) {
-    const claim = state.obligations[e.claim.claimId];
-    if (!claim || claim.originatingRecognitionId !== e.claim.recognitionId || claim.economicOwnerId !== binding.legalOwnerId ||
-        claim.balanceEntityId !== e.liabilityId || !state.identities.recognitionIds.includes(e.claim.recognitionId) ||
+    const claim = state.obligations[e.claim.claimId] ?? d2Invalid("Consumer debt posting lacks its canonical claim");
+    if (claim.originatingRecognitionId !== e.claim.recognitionId || claim.economicOwnerId !== binding.legalOwnerId ||
+        claim.balanceEntityId !== (e.chargeLiabilityId ?? e.liabilityId) || !state.identities.recognitionIds.includes(e.claim.recognitionId) ||
         (e.claim.settlementId !== undefined && (!claim.settlementIds.includes(e.claim.settlementId) ||
           !state.identities.settlementIds.includes(e.claim.settlementId))))
       d2Invalid("Consumer debt posting lacks its canonical claim lifecycle");
+    if (r.role === "original" && (!claim.originalAmount.equals(tx.legs[0]!.amount) || claim.recognizedAt !== tx.date))
+      d2Invalid("Debt claim does not match the amount and instant of its recognized charge");
   }
   qualifyConsumerDebtPosting(tx, e);
 }
@@ -296,7 +342,15 @@ export function applyConsumerDebtPosting(state: AuthoritativeState, tx: Accounti
   const registration: D2PostingRegistration = { kind: "consumer_debt_original", evidence, role: evidence.role,
     operationId: evidence.eventId, householdId: domainId("household", binding.householdId),
     personId: domainId("person", binding.personId), bankAccountId: domainId("account", binding.bankAccountId) };
-  validateConsumerDebtPosting(state, tx, registration);
+  qualifyConsumerDebtPosting(tx, evidence, state);
+  if (!state.liabilities[evidence.liabilityId]?.balance.equals(evidence.balanceBefore))
+    d2Invalid("Consumer debt original differs from the actual pre-posting balance");
+  for (const leg of tx.legs) {
+    if (leg.type === "cash" && leg.posting === "credit" && state.accounts[leg.accountId]!.cash.compare(leg.amount) < 0)
+      d2Invalid("Consumer debt settlement exceeds available BANK cash");
+    if (leg.type === "liability" && leg.posting === "debit" && state.liabilities[leg.entityId]!.balance.compare(leg.amount) < 0)
+      d2Invalid("Consumer debt posting exceeds the liability balance");
+  }
   approvedConsumerDebtRegistrations.add(registration);
   applyAccountingTransactionAtomically(state, tx, registration);
 }
@@ -707,10 +761,10 @@ export const registerSsaMedicareSourceAuthority = (qualify: NonNullable<typeof s
 export const isSsaMedicareAuthorityParticipant = (participant: object): boolean => ownsSsaMedicareParticipant?.(participant) === true;
 /** Bounded composition-root ports. Factories install private identity
  * predicates once, never a participant ID or codec declaration. */
-type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "tax";
+type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "b1_heloc_original" | "b1_card_original" | "tax";
 const householdCallbackOwners = new Map<HouseholdCallbackOwner, (participant: object) => boolean>();
 const callbackOwnerNames: readonly HouseholdCallbackOwner[] = Object.freeze([
-  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "tax",
+  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "b1_heloc_original", "b1_card_original", "tax",
 ]);
 export const registerHouseholdCallbackOwner = (owner: HouseholdCallbackOwner, owns: (participant: object) => boolean): void => {
   if (!callbackOwnerNames.includes(owner) || householdCallbackOwners.has(owner))
@@ -3832,12 +3886,21 @@ interface D2PostingHistory {
   /** References into the same archive; legacy families need no additional scan. */
   readonly sourceProofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly consumerBankEvents: PersistentStringIndex<string>;
+  readonly consumerIssuerAuthorizations: PersistentStringIndex<string>;
+  readonly helocPrincipalCounts: PersistentStringIndex<number>;
+  readonly consumerClaimTotals: PersistentStringIndex<{ readonly recognized: boolean; readonly settled: Money; readonly settlements: number }>;
+  readonly consumerClaimRoot?: PersistentStringIndex<object>;
+  readonly cardRefundTotals: PersistentStringIndex<Money>;
   readonly s4Proofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly payrollIntervals: PersistentStringIndex<IndexNode<PayrollPostingInterval>>;
   readonly fixedLoanTotals: PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>;
   readonly identities: AuthoritativeIdentityRegistry;
 }
 const d2PostingHistories = new WeakMap<AuthoritativeState, D2PostingHistory>();
+export const postedHelocPrincipalCount = (state: AuthoritativeState, id: LiabilityId): number => {
+  if (!d2PostingHistories.has(state)) validateD2PostingHistory(state);
+  return d2PostingHistories.get(state)?.helocPrincipalCounts.get(id) ?? 0;
+};
 interface PayrollPostingInterval {
   readonly proof: D2PostedTransactionProof;
   readonly start: Instant;
@@ -4567,6 +4630,13 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const sources = previous?.sources.fork() ?? new PersistentStringIndex<D2PostingRegistration>();
   const sourceProofs = previous?.sourceProofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const consumerBankEvents = previous?.consumerBankEvents.fork() ?? new PersistentStringIndex<string>();
+  const consumerIssuerAuthorizations = previous?.consumerIssuerAuthorizations.fork() ?? new PersistentStringIndex<string>();
+  const helocPrincipalCounts = previous?.helocPrincipalCounts.fork() ?? new PersistentStringIndex<number>();
+  const consumerClaimTotals = previous?.consumerClaimTotals.fork() ?? new PersistentStringIndex<{
+    readonly recognized: boolean; readonly settled: Money; readonly settlements: number;
+  }>();
+  const changedConsumerClaims = new Set<string>();
+  const cardRefundTotals = previous?.cardRefundTotals.fork() ?? new PersistentStringIndex<Money>();
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
   const fixedLoanTotals = previous?.fixedLoanTotals.fork() ?? new PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>();
@@ -4616,6 +4686,37 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
       const key = JSON.stringify([r.kind, binding.issuer.publisherId, binding.issuerAccountId, e.eventId]);
       if (sources.has(key)) d2Invalid("Consumer debt original reused");
       sources.set(key, r);
+      if (e.issuerAuthorizationId !== undefined) {
+        const authorizationKey = JSON.stringify([binding.issuerId, binding.issuerAccountId, e.issuerAuthorizationId]);
+        if (consumerIssuerAuthorizations.has(authorizationKey)) d2Invalid("Consumer debt issuer authorization reused");
+        consumerIssuerAuthorizations.set(authorizationKey, proof.transaction.id);
+      }
+      if (binding.family === "heloc" && proof.transaction.legs.some(leg => leg.type === "liability" && leg.entityId === e.liabilityId))
+        helocPrincipalCounts.set(e.liabilityId, (helocPrincipalCounts.get(e.liabilityId) ?? 0) + 1);
+      const allocations = e.cardChargeSettlements ?? (e.claim === undefined ? [] : [e.claim]);
+      for (const claim of allocations) {
+        const prior = consumerClaimTotals.get(claim.claimId) ?? { recognized: false, settled: Money.zero(USD), settlements: 0 };
+        if (r.role === "original") {
+          if (prior.recognized) d2Invalid("Consumer debt claim original appears more than once");
+          consumerClaimTotals.set(claim.claimId, { ...prior, recognized: true });
+        } else {
+          const settled = claim.settledAmount ?? proof.transaction.legs.find(leg =>
+            leg.type === "liability" && leg.entityId === (e.chargeLiabilityId ?? e.liabilityId))?.amount ?? d2Invalid("Consumer debt claim allocation missing");
+          consumerClaimTotals.set(claim.claimId, { ...prior, settled: prior.settled.plus(settled), settlements: prior.settlements + 1 });
+        }
+        changedConsumerClaims.add(claim.claimId);
+      }
+      if (e.cardRecognition?.kind === "refund") {
+        const purchaseId = e.priorTransactionId!;
+        const purchase = state.d2PostedTransactions?.[purchaseId];
+        if (purchase?.registration.kind !== "consumer_debt_original" || purchase.registration.evidence.cardRecognition?.kind !== "purchase" ||
+            purchase.registration.evidence.query.binding.issuerId !== binding.issuerId ||
+            purchase.registration.evidence.query.binding.issuerAccountId !== binding.issuerAccountId)
+          return d2Invalid("Card refund requires the preceding canonical issuer purchase");
+        const refunded = (cardRefundTotals.get(purchaseId) ?? Money.zero(USD)).plus(proof.transaction.legs[0]!.amount);
+        if (refunded.compare(purchase.transaction.legs[0]!.amount) > 0) d2Invalid("Card refund exceeds the unreversed original expense");
+        cardRefundTotals.set(purchaseId, refunded);
+      }
       continue;
     }
     if (r.kind === "fixed_loan_original") {
@@ -4733,7 +4834,20 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
         (r.kind === "card_interest_payment" && !state.liabilities[r.liabilityId] || r.kind === "heloc_phase_service" && !state.liabilities[r.service.liabilityId]))
       d2Invalid("Archived resource removed");
   }
-  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
+  const consumerClaimRoot = consumerClaimTotals.size > 0 ? checkpointIndex(state, "obligations") : undefined;
+  if (consumerClaimRoot !== undefined) {
+    for (const change of consumerClaimRoot.changesSince(previous?.consumerClaimRoot ?? new PersistentStringIndex<object>()).changes)
+      if (consumerClaimTotals.has(change.key)) changedConsumerClaims.add(change.key);
+    for (const id of changedConsumerClaims) {
+      const claim = state.obligations[id], history = consumerClaimTotals.get(id)!;
+      if (!claim || !history.recognized || claim.settlementIds.length !== history.settlements ||
+          !claim.outstandingAmount.equals(claim.originalAmount.minus(history.settled)))
+        d2Invalid("Consumer debt outstanding claim differs from canonical recognition and actual posted settlements");
+    }
+  }
+  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, consumerIssuerAuthorizations,
+    helocPrincipalCounts, consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,
+    s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {
   if (previous !== undefined && (next === undefined || paymentValue(previous) !== paymentValue(next)))
@@ -5800,6 +5914,53 @@ const stageAccountingTransaction = (
   assertBalanced(transaction);
   const candidate = mixed === undefined ? cloneAuthoritativeState(state) : forkIndexedExecutionState(state, undefined, false);
   registerAuthoritativeIdentity(candidate.identities, "postedTransactionIds", transaction.id);
+  if (proofRegistration?.kind === "consumer_debt_original" && proofRegistration.evidence.cardRecognition !== undefined)
+    registerAuthoritativeIdentity(candidate.identities, "recognitionIds", proofRegistration.evidence.cardRecognition.id);
+  if (proofRegistration?.kind === "consumer_debt_original" && proofRegistration.role === "original" &&
+      proofRegistration.evidence.claim !== undefined) {
+    const { claim, liabilityId, chargeLiabilityId, query, cardRecognition } = proofRegistration.evidence;
+    if (claim.settlementId !== undefined || String(claim.recognitionId) !== transaction.id ||
+        (chargeLiabilityId === undefined && claim.recognitionId !== cardRecognition?.id))
+      d2Invalid("An original charge must create its own unsettled recognition claim");
+    if (cardRecognition === undefined) registerAuthoritativeIdentity(candidate.identities, "recognitionIds", claim.recognitionId);
+    const owner = query.binding.legalOwnerId;
+    candidate.obligations[claim.claimId] = createObligation({ id: claim.claimId, originatingRecognitionId: claim.recognitionId,
+      category: chargeLiabilityId === undefined ? "issuer_card_charge" : "issuer_heloc_charge",
+      economicOwnerId: domainId(owner === query.binding.householdId ? "household" : "person", owner),
+      balanceEntityId: chargeLiabilityId ?? liabilityId, originalAmount: transaction.legs[0]!.amount, recognizedAt: transaction.date,
+      ...(transaction.traceRefs === undefined ? {} : { traceRefs: transaction.traceRefs }) }, authoritativeClaimHistory(candidate));
+  }
+  if (proofRegistration?.kind === "consumer_debt_original" && proofRegistration.role === "settlement") {
+    const proof = proofRegistration.evidence;
+    const cash = transaction.legs.find(leg => leg.type === "cash") ?? d2Invalid("Debt settlement requires the authorized cash leg");
+    if (cash.type !== "cash") return d2Invalid("Debt settlement requires a BANK debit");
+    const at = transaction.date;
+    const allocations = proof.cardChargeSettlements ?? (proof.claim === undefined ? [] : [proof.claim]);
+    let unallocated = cash.amount;
+    let available = candidate.accounts[cash.accountId]!.cash;
+    for (const allocation of allocations) {
+      const claim = candidate.obligations[allocation.claimId] ?? d2Invalid("Debt settlement lacks its original claim");
+      const id = allocation.settlementId ?? d2Invalid("Debt settlement lacks its settlement identity");
+      const chargeLegAmount = transaction.legs.find(leg => leg.type === "liability" && leg.entityId === claim.balanceEntityId)?.amount
+        ?? d2Invalid("Debt settlement must debit its original charge balance");
+      const claimAmount = allocation.settledAmount ?? chargeLegAmount;
+      if (claimAmount.compare(chargeLegAmount) > 0 || claimAmount.compare(unallocated) > 0)
+        return d2Invalid("Debt settlement allocation exceeds its liability or BANK debit");
+      const policy = createFundingPolicy({ id: fundingPolicyId(`issuer-debt-service:${id}`),
+        orderedSources: [{ kind: "cash_account", accountId: cash.accountId }], allowPartial: false, insufficientFundsBehavior: "unfunded" });
+      const proposal = createSettlementProposal({ id: settlementProposalId(`issuer-debt-service:${id}`), claimId: claim.id,
+        requestedAmount: claimAmount, requestedAt: at, fundingPolicyId: policy.id }, claim);
+      const funded = resolveFunding(proposal, claim, policy, { [cash.accountId]: available }, at);
+      if (!isAcceptedFundingResolution(funded)) return d2Invalid("Debt settlement lacks sufficient selected BANK funding");
+      const settlement = createSettlement({ id, settledAt: at }, funded, claim, candidate.identities.settlementIds);
+      candidate.obligations[claim.id] = applySettlement(claim, settlement);
+      registerAuthoritativeIdentity(candidate.identities, "settlementIds", settlement.id);
+      available = available.minus(claimAmount);
+      unallocated = unallocated.minus(claimAmount);
+    }
+  }
+  if (proofRegistration?.kind === "consumer_debt_original" && proofRegistration.evidence.principalSettlementId !== undefined)
+    registerAuthoritativeIdentity(candidate.identities, "settlementIds", proofRegistration.evidence.principalSettlementId);
 
   for (const leg of transaction.legs) {
     const signedAmount = leg.posting === "debit" ? leg.amount : leg.amount.negated();

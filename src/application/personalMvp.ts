@@ -912,6 +912,8 @@ export const runPersonalForecast = (
           compilation.diagnostics,
         );
       const compiled = compilation.value;
+      if (compiled.consumerDebtSources?.some(source => source.family === "heloc" || source.family === "credit_card"))
+        return unavailableForecast(request, "Source-backed revolving debt requires the household forecast.");
       if (compiled.input.loans.length === 0)
         return deepFreeze({
           ...forecastBoundary(request),
@@ -1389,6 +1391,8 @@ export const comparePersonalScenarios = (
           compiled.diagnostics.map((item) => item.message).join("; "),
           compiled.diagnostics,
         );
+      if (compiled.value.consumerDebtSources?.some(source => source.family === "heloc" || source.family === "credit_card"))
+        return unavailable("Source-backed revolving debt requires household scenario comparison.");
       base = {
         scope: "liabilities",
         compiled: compiled.value,

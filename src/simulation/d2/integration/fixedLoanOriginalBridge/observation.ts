@@ -5,7 +5,7 @@ let active: Map<string, string> | undefined;
 let replayCapture: ((key: string, observation: ReplayObservation) => void) | undefined;
 
 interface ReplayObservation {
-  readonly owner: "lender" | "bank";
+  readonly owner: "lender" | "bank" | "issuer";
   readonly digest: string;
   readonly readDigest: () => string;
   readonly eventAt?: Instant;
@@ -28,14 +28,15 @@ export function observeFixedLoanOriginal(owner: ReplayObservation["owner"], quer
   const key = `${owner}:${queryKey}`;
   const previous = active?.get(key);
   if (previous !== undefined && previous !== digest)
-    changed();
+    changed(owner);
   active?.set(key, digest);
   replayCapture?.(key, { owner, digest, readDigest, ...(eventAt === undefined ? {} : { eventAt }) });
 }
 
-function changed(): never {
-  return failValidation({ severity: "error", code: "FIXED_LOAN_ORIGINAL_CHANGED", entityType: "fixed_loan_original",
-    message: "Fixed loan source changed during execution or since replay admission" });
+function changed(owner: ReplayObservation["owner"]): never {
+  const original = owner === "issuer" ? "consumer_debt_original" : "fixed_loan_original";
+  return failValidation({ severity: "error", code: owner === "issuer" ? "B1_DEBT_ORIGINAL_CHANGED" : "FIXED_LOAN_ORIGINAL_CHANGED",
+    entityType: original, message: "Source original changed during execution or since replay admission" });
 }
 
 /** Retain one private recheck per exact query reconstructed from the execution
@@ -49,15 +50,15 @@ export function captureFixedLoanReplayObservations<T>(execute: () => T,
     const inventory = observation.owner === "bank" ? bank : lender;
     const prior = inventory.get(key);
     if (prior === undefined) inventory.set(key, observation);
-    else if (prior.digest !== observation.digest) changed();
+    else if (prior.digest !== observation.digest) changed(observation.owner);
     previous?.(key, observation);
   };
   try {
     const result = execute();
     const observations = [...bank.values(), ...lender.values()].filter(row => keep?.(result, row.eventAt) ?? true);
     return { result, recheck: () => {
-      for (const { digest, readDigest } of observations)
-        if (readDigest() !== digest) changed();
+      for (const { digest, readDigest, owner } of observations)
+        if (readDigest() !== digest) changed(owner);
     } };
   } finally {
     replayCapture = previous;

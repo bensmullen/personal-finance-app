@@ -9,6 +9,8 @@ import type {
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
 import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
+import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
+import { revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
 import { registerReferenceParticipantInputs, type HouseholdKernelParticipant } from "../householdExecution.js";
@@ -48,6 +50,7 @@ import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.j
 import { Money } from "../../values/index.js";
 import { deriveHouseholdClosingMetrics } from "../householdProjection.js";
 import {
+  assertConsumerDebtContention,
   buildHouseholdScheduledPlan,
   type HouseholdContentionPolicy,
   type HouseholdWorkDescriptor,
@@ -402,7 +405,7 @@ const runCompiledHouseholdProjectionInternal = (
   retainConsumerDebtRelease: (verify: () => void) => void,
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext, compiled } = request;
-  const observeBoundDebt = compiled.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
+  const observeBoundDebt = hasBoundConsumerDebt(compiled);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
   if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
@@ -919,6 +922,7 @@ const runCompiledHouseholdProjectionInternal = (
           before: edge.before,
           after: edge.after,
         }));
+        assertConsumerDebtContention(sameInstant, (before, after) => reaches(explicitEdges, before, after));
         const contenders = sameInstant.filter((item) =>
           sameInstant.some(
             (other) =>
@@ -1341,6 +1345,7 @@ const runCompiledHouseholdProjectionInternal = (
         investmentValue: metrics.investmentValue,
         assets: metrics.totalAssets,
         liabilities: metrics.totalLiabilities,
+        ...revolvingDebtBalances(compiled, candidateState),
         netWorth: metrics.netWorth,
         transactions,
         constraintOutcomes: Object.freeze([
@@ -1360,6 +1365,7 @@ const runCompiledHouseholdProjectionInternal = (
             ...investmentPeriods.map((item) => item.traceRefs),
             ...liabilityPeriods.map((item) => item.traceRefs),
             extraPrincipalTraceRefs,
+            ...(observeBoundDebt ? extensionFacts.map(fact => fact.traceRefs) : []),
           ) ?? Object.freeze([]),
         ...(cashFlow === undefined ? {} : { cashFlow }),
         ...(investments === undefined ? {} : { investments }),

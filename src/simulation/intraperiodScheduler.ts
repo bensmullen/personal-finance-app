@@ -1,4 +1,5 @@
 import type { ValidationIssue } from "../diagnostics/index.js";
+import { failValidation } from "../diagnostics/index.js";
 import type { AccountId } from "../accounting/index.js";
 import type { DomainId, GeneratedOccurrenceKey } from "../identity/index.js";
 import type { CalculationTraceRef } from "../lineage/index.js";
@@ -46,6 +47,31 @@ export interface HouseholdWorkDescriptor {
   readonly primitiveInstanceId?: PrimitiveInstanceId;
   readonly occurrenceIdentity?: GeneratedOccurrenceKey;
   readonly traceRefs: readonly CalculationTraceRef[];
+}
+
+const consumerDebtWork = new WeakSet<HouseholdWorkDescriptor>();
+
+export function markConsumerDebtWork(descriptor: HouseholdWorkDescriptor): HouseholdWorkDescriptor {
+  consumerDebtWork.add(descriptor);
+  return descriptor;
+}
+
+/** Debt originals may affect whether competing work can pay. Explicit source
+ * dependencies must resolve that conflict before executing either item. */
+export function assertConsumerDebtContention(descriptors: readonly HouseholdWorkDescriptor[], reaches: (before: string, after: string) => boolean): void {
+  const conflicts = new Set<string>();
+  for (const descriptor of descriptors) {
+    if (!consumerDebtWork.has(descriptor)) continue;
+    for (const other of descriptors) {
+      if (other.id === descriptor.id || reaches(descriptor.id, other.id) || reaches(other.id, descriptor.id)) continue;
+      if (descriptor.resourceAccesses.some(access => other.resourceAccesses.some(row => row.accountId === access.accountId))) {
+        conflicts.add(descriptor.id);
+        conflicts.add(other.id);
+      }
+    }
+  }
+  if (conflicts.size) failValidation({ severity: "error", code: "HOUSEHOLD_CONTENTION_UNRESOLVED", entityType: "household_projection",
+    message: "Same-instant BANK operations require a shared source ordering or an explicit dependency.", relatedIds: [...conflicts].sort() });
 }
 
 export interface HouseholdScheduledPlan {

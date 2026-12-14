@@ -56,6 +56,9 @@ import type {
 } from "./compiler/investments.js";
 import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { bindConsumerFixedLoans, type ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
+import { createConsumerHelocDrawParticipant } from "../simulation/d2/integration/b1Shared/helocDraw.js";
+import { createConsumerCardOriginalParticipant } from "../simulation/d2/integration/b1Shared/cardOriginal.js";
+import { rejectConsumerDebtSource } from "../simulation/d2/integration/b1Shared/references.js";
 import type { RetirementTerminationBinding } from "./compiler/cashFlow.js";
 import type { CapabilityDiagnostic, CompileResult } from "./compiler/types.js";
 import {
@@ -187,10 +190,23 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
       ? compiled.liabilityInput : applyVerticalSlice4Scenario(compiled.liabilityInput, filteredScenario(resolved, scenarioKinds.liabilities), template),
     scenarioIdentity: String(resolved.scenario.scenarioId),
   };
-  const executable = selected.liabilityInput === undefined || compiled.consumerDebtSources === undefined ? selected : {
-    ...selected,
-    liabilityInput: bindConsumerFixedLoans(selected.liabilityInput, compiled.consumerDebtSources,
-      { ...template, runId: runId(runIdentity), scenarioId: scenarioId(selected.scenarioIdentity) }),
+  const run = { asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
+    simulationEnd: template.simulationEnd, runId: runId(runIdentity), scenarioId: scenarioId(selected.scenarioIdentity) };
+  const sources = compiled.consumerDebtSources ?? [];
+  const revolving = sources.filter(row => row.family === "heloc" || row.family === "credit_card");
+  const selectedRevolving = revolving.filter(row => row.scenarioId === run.scenarioId);
+  if (selectedRevolving.length !== new Set(revolving.map(row => row.liabilityId)).size)
+    rejectConsumerDebtSource("Selected scenario lacks matching revolving debt original references");
+  const helocs = selectedRevolving.filter(row => row.family === "heloc");
+  const cards = selectedRevolving.filter(row => row.family === "credit_card");
+  const executable = { ...selected,
+    ...(selected.liabilityInput === undefined || sources.length === 0 ? {} : {
+      liabilityInput: bindConsumerFixedLoans(selected.liabilityInput, sources, run),
+    }),
+    ...(selectedRevolving.length === 0 ? {} : { participants: [...(selected.participants ?? []),
+      ...(helocs.length === 0 ? [] : [createConsumerHelocDrawParticipant({ bindings: helocs, run })]),
+      ...(cards.length === 0 ? [] : [createConsumerCardOriginalParticipant({ bindings: cards, run })]),
+    ] }),
   };
   if (!executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined)) return executable;
   const sourceFingerprint = modeledPayrollKey({ model, compiler, resolved, runIdentity, template: {
@@ -340,6 +356,8 @@ export interface HouseholdForecastPoint {
   readonly fees: HouseholdMoneyReadModel;
   readonly unrealizedGain: HouseholdMoneyReadModel;
   readonly debtBalances: readonly HouseholdDebtBalance[];
+  readonly revolvingDebtBalances?: readonly { readonly liabilityId: string; readonly family: string;
+    readonly balance: HouseholdMoneyReadModel; readonly chargeBalance?: HouseholdMoneyReadModel }[];
   readonly liquidityShortfalls: readonly HouseholdLiquidityShortfallReadModel[];
   readonly traceIds: readonly string[];
   readonly traceRefs: readonly CalculationTraceRef[];
@@ -818,6 +836,10 @@ const toReadModel = (
       totalAssets: moneyDto(period.assets),
       liabilities: moneyDto(period.liabilities),
       totalLiabilities: moneyDto(period.liabilities),
+      ...(period.revolvingDebtBalances === undefined ? {} : { revolvingDebtBalances: Object.freeze(period.revolvingDebtBalances.map(row => Object.freeze({
+        liabilityId: row.liabilityId, family: row.family, balance: moneyDto(row.balance),
+        ...(row.chargeBalance === undefined ? {} : { chargeBalance: moneyDto(row.chargeBalance) }),
+      }))) }),
       netWorth: moneyDto(period.netWorth),
       debtPrincipalReduction: moneyDto(
         period.principalReduction ?? Money.zero(currency),

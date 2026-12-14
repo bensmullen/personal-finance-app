@@ -9,6 +9,8 @@ import { firstDependencyOrder, indexReachability, indexSequencingInstants } from
 import { compareReachableStates, createReachableStateCounters } from "./r3/reachableStates.js";
 import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
 import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
+import { hasBoundConsumerDebt } from "./d2/integration/b1Shared/references.js";
+import { revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
@@ -60,6 +62,7 @@ import { type Instant, type Period } from "../time/index.js";
 import { Money } from "../values/index.js";
 import { householdExecutionMetrics } from "./r3/metrics.js";
 import {
+  assertConsumerDebtContention,
   buildHouseholdScheduledPlan,
   type HouseholdContentionPolicy,
   type HouseholdWorkDescriptor,
@@ -115,6 +118,8 @@ export interface HouseholdProjectionPeriodResult {
   readonly investmentValue: Money;
   readonly assets: Money;
   readonly liabilities: Money;
+  readonly revolvingDebtBalances?: readonly { readonly liabilityId: string; readonly family: string; readonly balance: Money;
+    readonly chargeBalance?: Money }[];
   readonly netWorth: Money;
   readonly transactions: readonly AccountingTransaction[];
   readonly constraintOutcomes: readonly (
@@ -441,7 +446,7 @@ const runCompiledHouseholdProjectionInternal = (
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext } = request;
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
-  const observeBoundDebt = request.compiled.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
+  const observeBoundDebt = hasBoundConsumerDebt(request.compiled);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
   if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);
@@ -862,6 +867,7 @@ const runCompiledHouseholdProjectionInternal = (
       ]);
       let eventRuntimeCommitted = prepared.cash === undefined;
       for (const { at, descriptors: sameInstant } of instantGroups) {
+        assertConsumerDebtContention(sameInstant, explicitReaches);
         if (
           !eventRuntimeCommitted &&
           at >= prepared.cash!.primitiveStateFrontier
@@ -1285,6 +1291,7 @@ const runCompiledHouseholdProjectionInternal = (
         investmentValue: metrics.investmentValue,
         assets: metrics.totalAssets,
         liabilities: metrics.totalLiabilities,
+        ...revolvingDebtBalances(compiled, candidateState),
         netWorth: metrics.netWorth,
         transactions,
         constraintOutcomes: Object.freeze([
@@ -1621,8 +1628,8 @@ const collectHouseholdForecastSummary = (
   } finally {
     performance.finish();
   }
-  if (!privateComparison && verifyMedicareRelease) {
-    verifyMedicareRelease();
+  if (!privateComparison && (verifyMedicareRelease || verifyConsumerDebtRelease)) {
+    verifyMedicareRelease?.();
     verifyConsumerDebtRelease?.();
     observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
   }
@@ -1645,18 +1652,19 @@ export const assertHouseholdReplayRegenerates = (
   forecast: Pick<HouseholdForecastSummaryResult, "replay" | "periods" | "runMetadata">,
   terminal: AuthoritativeState,
   checkpoints: readonly HouseholdReplayCheckpoint[],
-  includesFixedLoans: boolean,
+  includesDebtOriginals: boolean,
   terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">,
 ): void => {
   const { kernel, runContext } = forecast.replay;
   const mixed = isMixedReplayKernel(kernel);
+  const boundDebt = hasBoundConsumerDebt(kernel.executable);
   const expected = collectHouseholdForecastSummary({ kernel, runContext }, undefined, true,
     mixed ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
   const mismatch = (boundary: string): never => {
     // Regeneration may stop on a missing original. Observe the actual
     // archived postings before classifying the result as a replay mismatch.
     observeAuthoritativeSourceHistory(terminal, runContext);
-    throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${includesFixedLoans ? "fixed loan " : ""}committed history differs from independent execution (${boundary})`);
+    throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${boundDebt ? "consumer debt " : includesDebtOriginals ? "fixed loan " : ""}committed history differs from independent execution (${boundary})`);
   };
   if (canonicalSerialize(expected.runMetadata) !== canonicalSerialize(forecast.runMetadata)) mismatch("run metadata");
   if (!equalHouseholdReplaySummaries(expected.periods, forecast.periods)) mismatch("period summaries");
@@ -1671,7 +1679,7 @@ export const assertHouseholdReplayRegenerates = (
     const oldAdds = new Set(actual.identities.externalIdempotencyKeys?.add);
     const newAdds = new Set(regenerated.identities.externalIdempotencyKeys?.add);
     const recordKeys = Object.keys(regenerated.records);
-    for (const key of mixed ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
+    for (const key of mixed || boundDebt ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
       const old = actual.records[key]!, next = regenerated.records[key]!;
       if (equal(old, next)) continue;
       if (mixed || !old || !next || key !== "d2PostedTransactions" || old.present !== next.present || !equal(old.remove, next.remove) ||
@@ -1687,7 +1695,8 @@ export const assertHouseholdReplayRegenerates = (
         newKeys.add(pair.regenerated);
       }
     }
-    for (const key of Object.keys(regenerated.identities)) {
+    const identityKeys = Object.keys(regenerated.identities);
+    for (const key of boundDebt ? new Set([...identityKeys, ...Object.keys(actual.identities)]) : identityKeys) {
       const old = actual.identities[key]!, next = regenerated.identities[key]!;
       if (key === "externalIdempotencyKeys" && legacyKeys.size) {
         if (!equal(old.remove, next.remove) ||
@@ -1820,6 +1829,7 @@ export const replayHouseholdForecastWindow = (
   let result: CompiledHouseholdProjectionRunResult | undefined;
   let replayedRoot: AuthoritativeState | undefined;
   let verifyMedicareRelease: (() => void) | undefined;
+  let verifyConsumerDebtRelease: (() => void) | undefined;
   try {
     const admission = restoredReplayAdmission.get(forecast.replay);
     // Mixed replay admits the execution sources below and independently
@@ -1834,7 +1844,7 @@ export const replayHouseholdForecastWindow = (
       ...(checkpoint === undefined ? {} : { resume: checkpoint }), stopAfter: selectedWindow.end,
       retainDiagnostics: period => period.start >= selectedWindow.start,
       checkpoint: (_period, state) => { replayedRoot = state; } }, undefined, false,
-      verify => { verifyMedicareRelease = verify; });
+      verify => { verifyMedicareRelease = verify; }, verify => { verifyConsumerDebtRelease = verify; });
     report("replay_executed");
     performance.counters({ replayCheckpointResumes: checkpoint === undefined ? 0 : 1,
       replayDetailPeriodsMaterialized: replay.periods.length });
@@ -1847,7 +1857,8 @@ export const replayHouseholdForecastWindow = (
       // lender occurrence that had no funded posting in the archived state.
       // Reobserve the archived basis before classifying an economic mismatch.
       observeForecastSourceRoot(forecast);
-      const sourceDenial = replay.diagnostics.find(issue => issue.code === "FIXED_LOAN_ORIGINAL_NOT_ADMITTED");
+      const sourceDenial = replay.diagnostics.find(issue => issue.code === "FIXED_LOAN_ORIGINAL_NOT_ADMITTED" ||
+        issue.code === "B1_DEBT_ORIGINAL_NOT_ADMITTED" || issue.code === "B1_DEBT_ORIGINAL_CHANGED");
       if (sourceDenial !== undefined) throw new ValidationError(sourceDenial);
       report("replay_mismatched");
       throw new ValidationError({ severity: "error", code: "HOUSEHOLD_REPLAY_BASIS_MISMATCH",
@@ -1859,6 +1870,7 @@ export const replayHouseholdForecastWindow = (
     performance.finish();
   }
   const archivedRoot = observeForecastSourceRoot(forecast);
+  verifyConsumerDebtRelease?.();
   const selectedRoot = replayedRoot ?? result.state;
   if (archivedRoot === undefined || !equalAuthoritativeSourceHistory(archivedRoot, selectedRoot)) {
     verifyMedicareRelease?.();

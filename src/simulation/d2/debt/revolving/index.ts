@@ -57,7 +57,9 @@ export interface CreditCardStatement {
   readonly statementSource: IssuerSource;
   /** Principal only, already recognized, before this cycle's activity. */
   readonly openingPrincipal: Money;
-  readonly openingBasis: "principal_only_no_unpaid_charges";
+  readonly openingBasis: "principal_only_no_unpaid_charges" | "principal_and_unpaid_charges/v1";
+  /** Itemized unpaid charges carried from the independently reconciled prior cycle. */
+  readonly openingCharges?: Pick<PaymentSplit, "interest" | "fees">;
   readonly statementPrincipal: Money;
   readonly statementInterest: Money;
   readonly statementFees: Money;
@@ -192,8 +194,9 @@ const total = (s: PaymentSplit): Money => s.principal.plus(s.interest).plus(s.fe
 const min = (a: Money, b: Money): Money => a.compare(b) < 0 ? a : b;
 const postingOrder = (a: Posting, b: Posting): number => ordered(a.effectiveAt, b.effectiveAt)
   || a.sequence - b.sequence || ordered(a.postingId, b.postingId);
-const recognitionId = (c: CreditCardStatementOriginal, p: Posting): string =>
-  JSON.stringify(["card_recognition", c.issuerId, c.cardAccountId, p.postingId]);
+export const cardPostingRecognitionId = (c: Pick<CreditCardStatementOriginal, "issuerId" | "cardAccountId">, postingId: string): string =>
+  JSON.stringify(["card_recognition", c.issuerId, c.cardAccountId, postingId]);
+const recognitionId = (c: CreditCardStatementOriginal, p: Posting): string => cardPostingRecognitionId(c, p.postingId);
 const recognitionIds = (c: CreditCardStatementOriginal): readonly string[] => [...c.transactions, ...c.charges]
   .filter(p => p.kind !== "payment" && p.recognition === "propose_expense").map(p => recognitionId(c, p));
 
@@ -257,7 +260,9 @@ function evaluateStatements(request: { readonly period: StatementCycle; readonly
     if (payment && (proposedRecognitionIds.includes(payment.operationId) || recognitionIds(c).some(id => paymentIds.includes(id))))
       fail("DUPLICATE_POSTING", "settlement and recognition operations must have distinct identities");
     if (c.instrumentFamily !== "credit_card" || c.interestPolicy !== "issuer_statement_quote"
-      || c.balanceBasis !== "principal_plus_itemized_charges" || c.openingBasis !== "principal_only_no_unpaid_charges"
+      || c.balanceBasis !== "principal_plus_itemized_charges" ||
+      !(c.openingBasis === "principal_only_no_unpaid_charges" && c.openingCharges === undefined ||
+        c.openingBasis === "principal_and_unpaid_charges/v1" && !!c.openingCharges)
       || c.charges.some(x => !["interest", "ordinary_fee"].includes(x.kind))
       || c.transactions.some(x => !["purchase", "refund", "payment"].includes(x.kind)))
       fail("UNSUPPORTED_CAPABILITY", "ordinary card statement quote only; HELOC, APR/accrual/grace, late fees and promotions require another capability");
@@ -297,13 +302,14 @@ function evaluateStatements(request: { readonly period: StatementCycle; readonly
     }
     const f = payment?.funding;
     const amounts = [c.openingPrincipal, c.statementPrincipal, c.statementInterest, c.statementFees, c.statementTotal, c.minimum.amount,
+      ...(c.openingCharges === undefined ? [] : [c.openingCharges.interest, c.openingCharges.fees]),
       ...(f === undefined ? [] : [f.amount]), ...(f?.kind === "insufficient" ? [f.available] : []),
       ...postings.flatMap(p => [p.amount, ...(p.kind === "payment" ? components.map(k => p.allocation[k]) : [])])];
     if (!amounts.every(moneyOK)) fail("MONEY_INVALID", "nonnegative exact currency minor-unit amounts throughout");
     if (f && !["requested", "insufficient"].includes(f.kind)) fail("PAYMENT_FACT_REQUIRED", "requested amount or insufficient-funding fact");
     if (errors.size) continue;
     const zero = Money.zero(c.currency);
-    const balances = { principal: c.openingPrincipal, interest: zero, fees: zero };
+    const balances = { principal: c.openingPrincipal, interest: c.openingCharges?.interest ?? zero, fees: c.openingCharges?.fees ?? zero };
     const refundablePurchases = new Map<string, Money>();
     for (const p of postings) {
       switch (p.kind) {

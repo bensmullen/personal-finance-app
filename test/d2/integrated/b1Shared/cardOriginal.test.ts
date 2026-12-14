@@ -1,0 +1,165 @@
+import { describe, expect, it } from "vitest";
+import { domainId } from "../../../../src/identity/index.js";
+import { createAuthoritativeState } from "../../../../src/state/index.js";
+import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
+import { decimal, money, USD } from "../../../../src/values/index.js";
+import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
+import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { compileHouseholdKernel, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { createConsumerCardOriginalParticipant, type ConsumerCardCycleOriginal, type ConsumerCardPaymentOriginal }
+  from "../../../../src/simulation/d2/integration/b1Shared/cardOriginal.js";
+import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
+import type { ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
+import type { IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
+
+const day = civilDate;
+const at = (date: string) => instant(`${date}T14:00:00.000Z`);
+const boundary = (date: string) => instant(`${date}T00:00:00.000Z`);
+const uuid = (suffix: number) => `149c0000-0000-4000-8000-${String(suffix).padStart(12, "0")}`;
+const person = domainId("person", uuid(1));
+const household = domainId("household", uuid(2));
+const bank = domainId("account", uuid(3));
+const liability = domainId("liability", uuid(4));
+const externalCard = "issuer-card-account";
+const cycle = { start: day("2026-01-01"), endExclusive: day("2026-02-01") };
+const source: IssuerSource = { issuerId: "synthetic-card-publisher", cardAccountId: externalCard, personId: person,
+  start: cycle.start, endExclusive: day("2026-03-01"), ruleSnapshotId: "issuer:ordinary-card/v1", jurisdiction: "US-test",
+  ruleFamily: "synthetic_card_statement", sourcePublication: "Synthetic original card and account fixture",
+  projectionStatus: "verified", asOf: day("2026-02-05"), version: "1" };
+const cycleOriginal: ConsumerCardCycleOriginal = { version: "b1-card-cycle-document/v1", statement: {
+  instrumentFamily: "credit_card", householdId: household, personId: person, issuerId: source.issuerId, cardAccountId: externalCard,
+  currency: USD, statementId: "first-cycle", cycle, statementDate: day("2026-02-01"), dueDate: day("2026-02-20"),
+  statementSource: source, openingPrincipal: money("1000"), openingBasis: "principal_only_no_unpaid_charges",
+  statementPrincipal: money("1000"), statementInterest: money("20"), statementFees: money("0"), statementTotal: money("1020"),
+  balanceBasis: "principal_plus_itemized_charges", interestPolicy: "issuer_statement_quote", transactions: [],
+  charges: [{ kind: "interest", postingId: "january-interest", effectiveAt: day("2026-01-31"), sequence: 0, amount: money("20"),
+    source, recognition: "propose_expense" }], postingPolicy: { convention: "posted_date_end_exclusive", completeCycleActivity: true, source },
+  minimum: { kind: "issuer_quote", amount: money("20"), source },
+}, postingInstants: [{ postingId: "january-interest", effectiveAt: at("2026-01-31") }] };
+
+describe("source-owned card recognition and selected charge service", () => {
+  it("keeps monthly original reads and canonical claim and journal growth bounded", () => {
+    const sizes = ([1, 12, 24] as const).map(months => {
+      const start = boundary("2026-01-01"), periods = utcMonthlyPeriods(start, months), end = periods.at(-1)!.end;
+      const run = { runId: runId(uuid(100 + months)), scenarioId: scenarioId(uuid(6)), asOf: end, dataCutoff: end,
+        simulationStart: start, simulationEnd: end };
+      const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "credit_card", liabilityId: liability,
+        householdId: household, personId: person, legalOwnerId: person, bankAccountId: bank, scenarioId: run.scenarioId,
+        issuerId: source.issuerId, issuerAccountId: externalCard, issuer: { publisherId: `growth-issuer-${months}`, locator: "cycle", revisionId: "1" },
+        bank: { publisherId: `growth-bank-${months}`, locator: "permission", revisionId: "1" } };
+      const documents = new Map(periods.map((period, index) => {
+        const statement = { ...cycleOriginal.statement };
+        const start = day(period.start.slice(0, 10)), end = day(period.end.slice(0, 10));
+        const postingId = `growth-interest-${index}`, openingInterest = money("20").times(decimal(String(index)));
+        const interest = openingInterest.plus(money("20"));
+        const actorSource = { ...source, start, endExclusive: day("2030-01-01"), asOf: end };
+        const original: ConsumerCardCycleOriginal = { version: "b1-card-cycle-document/v1", statement: { ...statement,
+          cycle: { start, endExclusive: end }, statementDate: end, dueDate: day(`${end.slice(0, 7)}-20`),
+          statementId: `growth-statement-${index}`, openingBasis: "principal_and_unpaid_charges/v1", openingCharges: { interest: openingInterest, fees: money("0") },
+          statementInterest: interest, statementTotal: money("1000").plus(interest), statementSource: actorSource,
+          minimum: { ...statement.minimum, source: actorSource }, postingPolicy: { ...statement.postingPolicy, source: actorSource },
+          charges: [{ ...statement.charges[0]!, source: actorSource, postingId, effectiveAt: start }],
+        }, postingInstants: [{ postingId, effectiveAt: at(start) }] };
+        return [period.start.slice(0, 7), original] as const;
+      }));
+      let reads = 0;
+      registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
+        reads++;
+        const original = documents.get(query.eventAt.slice(0, 7));
+        if (!original || query.issuerPurpose !== undefined) return undefined;
+        const observedAt = boundary(original.statement.statementDate);
+        return { version: "b1-debt-original-inventory/v1", query, kind: "issuer", checkedAt: end, completeThrough: end,
+          completeness: "complete", revisions: [{ status: "active", revisionId: "1", publishedAt: observedAt,
+            knownAt: observedAt, effectiveFrom: start, effectiveUntil: end, original }] };
+      } });
+      const state = createAuthoritativeState({ accounts: { [bank]: { id: bank, ownerId: person, kind: "checking", cash: money("100") } },
+        liabilities: { [liability]: { id: liability, balance: money("1000") } } });
+      const kernel = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(),
+        scenarioIdentity: run.scenarioId, executionMonths: months, scenarioBindings: {}, participants: [createConsumerCardOriginalParticipant({ bindings: [binding], run })] }, start);
+      const result = runHouseholdKernel({ kernel, runContext: createRunContext({ ...run, baseCurrency: USD }) });
+      expect(result.periods).toHaveLength(months);
+      expect(Object.keys(result.state.obligations)).toHaveLength(months);
+      expect(Object.keys(result.state.d2PostedTransactions ?? {})).toHaveLength(months);
+      const balance = result.state.liabilities[liability]!.balance.amount.toString();
+      expect(balance).toBe({ 1: "1020", 12: "1240", 24: "1480" }[months]);
+      const bytes = new TextEncoder().encode(canonicalSerialize({ archive: result.state.d2PostedTransactions, periods: result.periods })).byteLength;
+      return { reads, bytes };
+    });
+    for (const field of ["reads", "bytes"] as const) {
+      expect(sizes[1]![field]).toBeGreaterThan(sizes[0]![field]);
+      expect(sizes[2]![field]).toBeGreaterThan(sizes[1]![field]);
+      expect(sizes[1]![field]).toBeLessThan(sizes[0]![field] * 18);
+      expect(sizes[2]![field]).toBeLessThan(sizes[1]![field] * 2.3);
+    }
+  });
+
+  it.each([
+    ["missing issuer payment", null, "100", "1020", "100", "20"],
+    ["nonpartial shortfall", "20", "19.99", "1020", "19.99", "20"],
+    ["authorized below minimum", "10", "100", "1010", "90", "10"],
+    ["authorized full service", "20", "100", "1000", "80", "0"],
+    ["linked purchase and refund", null, "100", "1070", "100", "0"],
+  ] as const)("reconciles the original and actual funding for %s", (name, paid, cash, debt, remainingCash, outstanding) => {
+    const refundCase = name === "linked purchase and refund";
+    const issuerCycle: ConsumerCardCycleOriginal = refundCase ? { ...cycleOriginal, statement: { ...cycleOriginal.statement,
+      statementPrincipal: money("1070"), statementInterest: money("0"), statementTotal: money("1070"), charges: [],
+      transactions: [{ kind: "purchase", postingId: "purchase-100", effectiveAt: day("2026-01-12"), sequence: 0, amount: money("100"),
+        recognition: "propose_expense", source }, { kind: "refund", postingId: "refund-30", effectiveAt: day("2026-01-18"), sequence: 0,
+        amount: money("30"), recognition: "propose_expense", originalPurchasePostingId: "purchase-100", source }],
+    }, postingInstants: [{ postingId: "purchase-100", effectiveAt: at("2026-01-12") }, { postingId: "refund-30", effectiveAt: at("2026-01-18") }] } : cycleOriginal;
+    const run = { runId: runId(uuid(5)), scenarioId: scenarioId(uuid(6)),
+      simulationStart: boundary(cycle.start), simulationEnd: boundary("2026-03-01"),
+      asOf: at("2026-02-10"), dataCutoff: at("2026-02-10") };
+    const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "credit_card", liabilityId: liability,
+      householdId: household, personId: person, legalOwnerId: person, bankAccountId: bank, scenarioId: run.scenarioId,
+      issuerId: source.issuerId, issuerAccountId: externalCard,
+      issuer: { publisherId: `registered-card:${name}`, locator: "card/cycles", revisionId: "1" },
+      serviceIssuer: { publisherId: `registered-card:${name}`, locator: "card/payments", revisionId: "2" },
+      bank: { publisherId: `registered-bank:${name}`, locator: "bank/card-debits", revisionId: "1" } };
+    const effectiveAt = at("2026-02-12");
+    const payment: ConsumerCardPaymentOriginal | undefined = paid === null ? undefined : {
+      version: "b1-card-payment-document/v1", statementEventAt: at("2026-01-31"), statementId: "first-cycle", effectiveAt,
+      issuerAuthorizationId: "issuer-allocation-1", payment: { operationId: "payment", sourceAccountId: bank, payerId: person,
+        effectiveAt: day("2026-02-12"), funding: { kind: "requested", amount: money(paid) },
+        balanceConvention: "statement_only_no_intervening_activity", source },
+      allocationPolicy: { kind: "issuer_order", order: ["interest", "fees", "principal"], source },
+      authorizedAllocation: { principal: money("0"), interest: money(paid), fees: money("0") },
+    };
+    const revision = { status: "active" as const, revisionId: "1", publishedAt: at("2026-02-05"), knownAt: at("2026-02-05"),
+      effectiveFrom: run.simulationStart, effectiveUntil: run.simulationEnd };
+    registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
+      const original = query.issuerPurpose === "card_payment" ? (query.eventAt >= boundary("2026-02-01") ? payment : undefined)
+        : query.eventAt < boundary("2026-02-01") ? issuerCycle : undefined;
+      return original === undefined ? undefined : { version: "b1-debt-original-inventory/v1", query, kind: "issuer",
+        checkedAt: run.asOf, completeThrough: run.dataCutoff, completeness: "complete", revisions: [{ ...revision,
+          revisionId: query.issuerPurpose === "card_payment" ? "2" : "1", original }] };
+    } });
+    if (paid !== null) registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => ({
+      version: "b1-debt-original-inventory/v1", kind: "bank", query, checkedAt: run.asOf, completeThrough: run.dataCutoff,
+      completeness: "complete", revisions: [{ ...revision, original: { householdId: household, personId: person, accountId: bank,
+        accountOwnerId: person, accountKind: "checking", authorization: { authorizationId: "bank-payment", direction: "debit",
+          eventId: "payment", eventAt: effectiveAt, amount: money(paid) } } }],
+    }) });
+    const context = createRunContext({ ...run, baseCurrency: USD });
+    const opening = createAuthoritativeState({ accounts: { [bank]: { id: bank, kind: "checking", ownerId: person, cash: money(cash) } },
+      liabilities: { [liability]: { id: liability, balance: money("1000") } } });
+    const executable = { reconciledOpeningState: opening, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(),
+      scenarioIdentity: run.scenarioId, executionMonths: 2, scenarioBindings: {}, participants: [createConsumerCardOriginalParticipant({ bindings: [binding], run })] };
+    const kernel = compileHouseholdKernel(executable, run.simulationStart);
+    const optimized = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+    const reference = runReference({ compiled: executable, runContext: context });
+    expect(optimized.periods).toHaveLength(2);
+    expect(optimized.periods.map(period => period.statements.expenses.amount.toString())).toEqual([refundCase ? "70" : "20", "0"]);
+    expect(optimized.periods.every(period => period.statements.income.isZero())).toBe(true);
+    expect(optimized.periods.at(-1)!.netWorth.amount.toString()).toBe(money(cash).minus(money(refundCase ? "1070" : "1020")).amount.toString());
+    expect(optimized.state.liabilities[liability]!.balance.amount.toString()).toBe(debt);
+    expect(optimized.state.accounts[bank]!.cash.amount.toString()).toBe(remainingCash);
+    expect(Object.values(optimized.state.obligations).map(claim => claim.outstandingAmount.amount.toString())).toEqual(refundCase ? [] : [outstanding]);
+    expect(optimized.state.identities.settlementIds).toHaveLength(outstanding === "20" || refundCase ? 0 : 1);
+    if (refundCase) expect(optimized.periods[0]!.transactions[1]!.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()]))
+      .toEqual([["expense", "credit", "30"], ["liability", "debit", "30"]]);
+    expect(reference.state).toEqual(optimized.state);
+    expect(reference.periods.map(period => period.statements)).toEqual(optimized.periods.map(period => period.statements));
+  });
+});

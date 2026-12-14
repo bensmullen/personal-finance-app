@@ -14,6 +14,7 @@ import {
   type PrimitiveRuntimeStateStore,
 } from "../../simulation/period.js";
 import {
+  consumerHelocChargeLiabilityId,
   createAuthoritativeState,
   type AuthoritativeState,
 } from "../../state/index.js";
@@ -295,8 +296,16 @@ export const compileLiabilities = (
   const selectedScenario = scenarioResult.value;
   const fixedSources = new Map(sourceBindings.value.filter(row => row.scenarioId === selectedScenario.id &&
     (row.family === "auto" || row.family === "student")).map(row => [row.liabilityId, row]));
+  const revolvingSources = new Map<string, ConsumerDebtSourceBinding[]>();
+  for (const row of sourceBindings.value) {
+    if (row.family !== "heloc" && row.family !== "credit_card") continue;
+    const sources = revolvingSources.get(row.liabilityId) ?? [];
+    sources.push(row);
+    revolvingSources.set(row.liabilityId, sources);
+  }
   const consumerIds = new Set(objects(model, "Liability")
-    .filter(liability => liability.liability_type === "auto" || liability.liability_type === "student")
+    .filter(liability => liability.liability_type === "auto" || liability.liability_type === "student" ||
+      revolvingSources.has(canonicalId(liability, "liability_id")!))
     .map(liability => canonicalId(liability, "liability_id")!));
   // Keep every event targeting a consumer loan (including multi-effect
   // events) out of the mortgage-only adapter. The per-liability validation
@@ -469,6 +478,8 @@ export const compileLiabilities = (
   const diagnostics: CapabilityDiagnostic[] = [];
   const inactiveLiabilityIds: string[] = [];
   const loans: FixedAmortizingLoan[] = [];
+  const sourcedRevolvingIds = new Set<string>();
+  const sourcedRevolvingBankIds = new Set<string>();
   const accountStates: AuthoritativeState["accounts"] = {};
   const liabilityStates: AuthoritativeState["liabilities"] = {};
   const primitiveEntries: Record<string, PrimitiveRuntimeStateStore[string]> = {};
@@ -514,6 +525,47 @@ export const compileLiabilities = (
     const origination = utcDate(liability.origination_date)!;
     if (origination > simulationStart) {
       reject(diagnostic("LIABILITY_FUTURE_ORIGINATION_UNSUPPORTED", `Liability ${id} originates after the forecast opening and requires issuance/new-draw semantics.`, "Liability", id, "origination_date"));
+      continue;
+    }
+    const revolving = revolvingSources.get(id);
+    if (revolving !== undefined) {
+      if (simulationStart !== asOf || currency.code !== "USD" || !currentPrincipal.amount.fitsScale(currency.minorUnitScale) ||
+          profiles.has(id) || [liability.amortization_model_id, liability.fee_rule_id, liability.prepayment_rule_id].some(value => value != null) ||
+          [liability.scheduled_payment, liability.extra_payment].some(value => value != null && exactMoney(value, currency)!.isPositive()) ||
+          objects(model, "Event").some(event => event.enabled === true && Array.isArray(event.effect_ids) && event.effect_ids.some(effectId =>
+            String(effectsById.get(String(effectId).toLowerCase())?.target_entity_id).toLowerCase() === id))) {
+        reject(diagnostic("B1_REVOLVING_OPENING_UNSUPPORTED", `Liability ${id} requires an exact as-of opening and independently sourced execution without a second authored operation.`, "Liability", id));
+        continue;
+      }
+      for (const binding of revolving) {
+        const account = accountById.get(binding.bankAccountId)!;
+        const cash = exactMoney(account.opening_balance, currency);
+        const opening = utcDate(account.opening_date);
+        const closing = account.closing_date == null ? undefined : utcDate(account.closing_date);
+        const behavior = inspectAccountBalanceBehavior(model, account);
+        if (behavior.status === "invalid_model") return behavior;
+        if (!cash || cash.isNegative() || !cash.amount.fitsScale(currency.minorUnitScale) || !opening ||
+            (account.closing_date != null && !closing) ||
+            fundingCapabilityReasons(account, "in_scope", opening, closing, behavior).length > 0) {
+          reject(diagnostic("B1_REVOLVING_BANK_OPENING_UNSUPPORTED", `Liability ${id} needs a reconciled checking or savings account for the horizon.`, "Account", binding.bankAccountId));
+          continue;
+        }
+        const bankId = domainId("account", binding.bankAccountId);
+        const ownerId = String(account.owner_id).toLowerCase();
+        accountStates[bankId] = { id: bankId, cash, kind: account.account_type as "checking" | "savings",
+          ownerId: domainId(ownerId === scope.householdId ? "household" : "person", ownerId) };
+        sourcedRevolvingBankIds.add(bankId);
+      }
+      const liabilityId = domainId("liability", id);
+      liabilityStates[liabilityId] = { id: liabilityId, balance: currentPrincipal };
+      sourcedRevolvingIds.add(id);
+      if (liability.liability_type === "heloc") {
+        const payable = consumerHelocChargeLiabilityId(id);
+        if (liabilityById.has(payable) || liabilityStates[payable] !== undefined || [...generated.values()].includes(payable))
+          return invalidResult("LIABILITY_STABLE_ID_COLLISION", `HELOC ${id} charge payable conflicts with another liability or runtime identity.`, "Liability", id);
+        liabilityStates[payable] = { id: payable, balance: money("0", currency) };
+        sourcedRevolvingIds.add(payable);
+      }
       continue;
     }
     if (currentPrincipal.isZero()) {
@@ -831,7 +883,7 @@ export const compileLiabilities = (
     return !inactiveLiabilityIds.includes(id) &&
       (String(liability.owner_id).toLowerCase() === scope.householdId || scope.memberIds.includes(String(liability.owner_id).toLowerCase()));
   }).length;
-  if (executableLoans.length === 0 && activeCount > 0)
+  if (executableLoans.length === 0 && sourcedRevolvingIds.size === 0 && activeCount > 0)
     return { status: "unsupported", diagnostics: Object.freeze([...diagnostics].sort((a, b) => a.code.localeCompare(b.code) || String(a.entityId).localeCompare(String(b.entityId)))) };
 
   const input: VerticalSlice4Input = Object.freeze({
@@ -840,11 +892,11 @@ export const compileLiabilities = (
     baseCurrency: currency,
     loans: Object.freeze([...executableLoans].sort((a, b) => a.id.localeCompare(b.id))),
   });
-  const retainedLiabilities = new Set<string>(input.loans.flatMap((loan) => [loan.principalLiabilityId, loan.interestPayableLiabilityId]));
-  const retainedAccounts = new Set<string>(input.loans.flatMap((loan) => [
+  const retainedLiabilities = new Set<string>([...sourcedRevolvingIds, ...input.loans.flatMap((loan) => [loan.principalLiabilityId, loan.interestPayableLiabilityId])]);
+  const retainedAccounts = new Set<string>([...sourcedRevolvingBankIds, ...input.loans.flatMap((loan) => [
     ...loan.fundingPolicy.orderedSources.map((source) => source.accountId),
     ...(loan.extraPrincipalPayments ?? []).flatMap((extra) => extra.fundingPolicy.orderedSources.map((source) => source.accountId)),
-  ]));
+  ])]);
   const retainedPrimitives = new Set<string>(input.loans.flatMap((loan) => [loan.primitiveIds.amortization, loan.primitiveIds.accrual]));
   const prunedAccounts = Object.fromEntries(Object.entries(accountStates).filter(([id]) => retainedAccounts.has(id)));
   const prunedLiabilities = Object.fromEntries(Object.entries(liabilityStates).filter(([id]) => retainedLiabilities.has(id)));

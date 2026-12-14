@@ -36,6 +36,10 @@ import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanO
 import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
+import "../d2/integration/b1Shared/helocDraw.js";
+import "../d2/integration/b1Shared/cardOriginal.js";
+import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
+export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
@@ -64,10 +68,6 @@ function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executa
   return authority(basis, executable, context, independentSource);
 }
 
-export function hasBoundConsumerDebt(executable: ExecutableHouseholdProjection): boolean {
-  return executable.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
-}
-
 type Wire = null | boolean | number | string | { readonly kind: string; readonly value: unknown };
 // These are graph tags, never keys from an authoritative record. The record
 // encoder puts user keys in entry pairs. Keep the verbose tags readable on
@@ -85,8 +85,8 @@ const expandGraphTag = (value: Wire): Wire => {
   if ("t" in value && Array.isArray(value.t) && value.t.length === 2) return { kind: value.t[0], value: value.t[1] };
   return value;
 };
-const usesFixedLoanOriginals = (executable: ExecutableHouseholdProjection): boolean =>
-  executable.liabilityInput?.loans.some(loan => loan.originalSource !== undefined) === true;
+const usesConsumerDebtOriginals = (executable: ExecutableHouseholdProjection): boolean =>
+  executable.liabilityInput?.loans.some(loan => loan.originalSource !== undefined) === true || hasBoundConsumerDebt(executable);
 
 interface EncodingGraph { readonly identities: Map<object, Wire>; readonly content: Map<string, Wire>; readonly active: Set<object>; encodedValues: number }
 const graphEdge = (wire: Wire): Wire =>
@@ -356,7 +356,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   if (!mixed) assertMedicareRouteHistoryRuntimeInactive(terminal);
   const terminalDelta = encodeStateDelta(terminal,
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
-  const sourcedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
+  const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
@@ -364,7 +364,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
       terminalExecution: { primitiveState: forecast.primitiveState, runtime: operationRuntime(terminal) } } : {}),
     ...(inheritedAddresses.length ? { inheritedMedicareAddresses: inheritedAddresses } : {}),
     checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }) }, graph);
-  const encoded = sourcedLoans || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
+  const encoded = sourcedDebt || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
   // Change detection, like the run fingerprint; this is not authentication.
   const integrity = createInputFingerprint({ runContext: forecast.replay.runContext, openingState: encoded });
   const artifact = Object.freeze({ version: mixed ? "household-replay/v4" as const : "household-replay/v3" as const, encoded, integrity });
@@ -378,9 +378,9 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     checkpointEqualityComparisons: comparisons, encodedValues: graph.encodedValues, encodedBytes: new TextEncoder().encode(encoded).byteLength,
     materializedCheckpointStates: materialized }); } catch { /* Measurement only. */ }
   if (mixed && modeledPayroll !== undefined) qualifyModelBasis(modeledPayroll, kernel.executable, runContext, independentSource);
-  const recheckSsa = retainPrivateBasis && !sourcedLoans && mixed ? retainedMixedSsaRecheck(forecast, terminal, roots) : undefined;
+  const recheckSsa = retainPrivateBasis && !sourcedDebt && mixed ? retainedMixedSsaRecheck(forecast, terminal, roots) : undefined;
   observeHouseholdForecastSources(forecast);
-  if (retainPrivateBasis && !sourcedLoans) {
+  if (retainPrivateBasis && !sourcedDebt) {
     restoredArtifacts.set(artifact, { version: artifact.version, encoded, integrity, forecast, modeledPayroll,
       sourceHistoryState: terminal, checkpoints: roots, ...(recheckSsa === undefined ? {} : { recheckSsa }) });
   }
@@ -426,12 +426,12 @@ function validateReplaySsaOccurrences(forecast: Pick<HouseholdForecastSummaryRes
 function admitConfiguredReplayHistory(forecast: Pick<HouseholdForecastSummaryResult, "replay" | "periods" | "runMetadata">,
   state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], verifyFullInventory: boolean,
   terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">): (() => void) | undefined {
-  const fixedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
-  if (!fixedLoans && !verifyFullInventory) return undefined;
+  const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
+  if (!sourcedDebt && !verifyFullInventory) return undefined;
   // Independently regenerate the dated occurrence inventory on cold admission.
   // Warm admissions keep the admitted journal and reobserve its actual sources.
-  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, fixedLoans, terminalExecution);
-  if (fixedLoans) return captureFixedLoanReplayObservations(regenerate).recheck;
+  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, sourcedDebt, terminalExecution);
+  if (sourcedDebt) return captureFixedLoanReplayObservations(regenerate).recheck;
   regenerate();
   return undefined;
 }
@@ -496,8 +496,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   // Decoded objects are immutable; attach only independently recompiled model
   // payroll references to a fresh executable before kernel/checkpoint admission.
   const admittedExecutable = qualifyModelBasis(restored.modeledPayroll, executable, restored.runContext, independentSource);
-  if (!hasDeltas && usesFixedLoanOriginals(admittedExecutable))
-    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: fixed loan originals require committed checkpoint and terminal history");
+  if (!hasDeltas && usesConsumerDebtOriginals(admittedExecutable))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: debt originals require committed checkpoint and terminal history");
   try { observer?.phase?.("participants_restored"); } catch { /* Observation is optional. */ }
   let checkpoints: readonly HouseholdReplayCheckpoint[] = [];
   const kernel = measure("kernelCompileMs", () => compileHouseholdKernel(admittedExecutable, restored.runContext.simulationStart, restored.runContext));
