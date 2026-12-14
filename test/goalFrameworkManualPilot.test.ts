@@ -67,3 +67,26 @@ Another line.
 it("refuses invalid options and an oversize body, then prepares safely when the OS argument bound is too small", () => {
   expect(fixture("arguments")).toBe("ARGV_BOUND");
 });
+
+it("refuses Python 3.8.5 before host preparation or Git effects", () => {
+  expect(fixture("diagnostic-unsupported")).toBe(
+    "GF_KICKOFF_REFUSED UNSUPPORTED_PYTHON_RUNTIME. Select an already installed Python 3.9 or newer.\n",
+  );
+});
+
+it.each([
+  ["request", "REQUEST_VALIDATION", "DATA_OR_RUNTIME_ERROR"],
+  ["bootstrap", "BOOTSTRAP", "SUBPROCESS_ERROR"],
+  ["post-bootstrap", "POST_BOOTSTRAP_VALIDATION", "DATA_OR_RUNTIME_ERROR"],
+  ["preflight", "READ_ONLY_PREFLIGHT", "SUBPROCESS_ERROR"],
+  ["final", "FINAL_RECHECK", "OS_ERROR"],
+  ["exec", "FOREGROUND_EXEC", "OS_ERROR"],
+])("reports a bounded %s failure and preserves Git and receipt evidence", (scenario, phase, category) => {
+  const effect = scenario === "request"
+    ? "Bootstrap was not attempted."
+    : "Bootstrap may already have created the target. Use read-only operator diagnosis.";
+  expect(fixture(`diagnostic-${scenario}`)).toBe(
+    "GF_KICKOFF_REFUSED LOCAL_INPUT_OR_PROCESS_UNAVAILABLE. Preserve existing work and receipts.\n" +
+    `GF_KICKOFF_DIAGNOSTIC phase=${phase} category=${category}. ${effect}\n`,
+  );
+});

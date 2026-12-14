@@ -6,11 +6,13 @@
 
 Run the kickoff from outside an active implementation turn. Select the clean canonical source at the reviewed current `main` SHA. Use physical absolute paths with no symlink components for the source, target, installed CLI and `gh`. Obtain the SHA-256 of the exact saved UTF-8 issue body and the installed CLI from the reviewed inputs. Use `--prior-writer-stopped` after positively establishing that any prior writer has stopped. On a new attempt after squash, use a separate clean clone with its own Git directory and a new target path. Preserve the old checkout, branch and receipts. A new kickoff requires an unused local and remote branch and the `--isolated-source` confirmation. Use a standard Git clone of the canonical origin without local config rewrites or shared object storage.
 
+Manual kickoff, including supervised restart, requires Python 3.9 or newer. Set `installed_python` to the absolute path of an already installed compatible interpreter. An `UNSUPPORTED_PYTHON_RUNTIME` refusal occurs before host preparation or bootstrap. Check the selected interpreter before invoking kickoff again. The V3 hook keeps its own Python compatibility.
+
 Set `reviewed_source`, `target_worktree`, `installed_cli`, `installed_gh`, `issue_number`, `body_sha256`, `cli_sha256`, `planned_branch` and `main_sha` to the reviewed values. A typical preparation uses one command.
 
 ```bash
 cd -- "$reviewed_source" &&
-python3 tools/codex/goal-framework/manual-kickoff.py new \
+"$installed_python" tools/codex/goal-framework/manual-kickoff.py new \
   --source "$reviewed_source" --target "$target_worktree" \
   --cli "$installed_cli" --cli-sha256 "$cli_sha256" --gh "$installed_gh" \
   --issue "$issue_number" --body-sha256 "$body_sha256" --branch "$planned_branch" \
@@ -20,6 +22,8 @@ python3 tools/codex/goal-framework/manual-kickoff.py new \
 For a published candidate select `resume`, omit `--isolated-source`, and pass `--head` with the exact reviewed remote feature SHA. If the worktree has a closed receipt, pass `--receipt` with its independently observed SHA-256. An existing target must already be clean, linked, on the exact published head and tracking the same origin feature branch. A fresh resume target must have no prior local branch, registered owner or receipt. The helper preserves existing state on refusal. Diagnose mismatches using the existing operator workflow and keep the stopped checkpoint intact.
 
 The report binds bootstrap and read-only preflight by digest. The default profile is `gpt-6.2-sol`, medium reasoning, `auto_review`, `workspace-write`, `on-request`, `no-daemon`, and `--transport pointer`. The operator can explicitly select `--reasoning low` or `--reasoning high`. `--launch` requests one foreground execution. For either transport, kickoff performs one final bounded saved-body lookup and verifies the exact digest and paths with the actual hook parser. Then it rechecks the executable, reviewed source and controls, pinned remote and tracking refs, exact clean linked target and upstream, and receipt and lock state before exec. These observations are non-atomic and state can change before exec. The V3 hook owns write admission and fetches the issue in pointer mode.
+
+For `LOCAL_INPUT_OR_PROCESS_UNAVAILABLE`, the `GF_KICKOFF_DIAGNOSTIC` line identifies the phase and a fixed error category. `REQUEST_VALIDATION` is before bootstrap. `BOOTSTRAP` means the helper was attempted and its result is uncertain, including when helper output could not be read. At `POST_BOOTSTRAP_VALIDATION`, `READ_ONLY_PREFLIGHT`, `PREPARED_REPORT`, or `FINAL_RECHECK`, bootstrap has already returned matching evidence and may have created the target. `FOREGROUND_EXEC` can fail after a `PREPARED` report was printed. Treat a nonzero exit or missing output as unresolved and require independent evidence of readiness and stopped ownership before continuing. Preserve the target, refs, and receipts. Use the existing read-only operator diagnosis to inspect the exact linked worktree, refs, locks, and receipt state before choosing a recovery path.
 
 For a known runtime issue-lookup DNS failure, add `--transport inline` to the same invocation. The host fetches the same saved issue and supplies the exact UTF‑8 body, including line endings, as one argument. The report identifies the profile, transport, body digest and task identity, with the body omitted. Inline receipts use the actual hook's contract identity. A prior closed pointer receipt, or a different inline contract identity, requires operator diagnosis and separately validated preparation. Keep old receipt history intact.
 
@@ -75,6 +79,30 @@ Preparation runs once inside the existing three-minute job. It preserves the ori
 
 For an issue saved after a scope-only amendment, supply `correction` on the snapshot issue row with `originalIssue` (the archived original saved issue evidence and body), `proposal` (the reviewed `amend` output) and `savedReview` (an independent reference to the re-fetched correction). Use the next task revision on the same issue, branch, head and goal control. The reviewer attests `snapshot_saved_level_one_correction` after verifying the exact saved bytes, original checkpoint and lineage, closed receipt and owner, and retained criteria, decisions and gates. The earlier subject and `closed_turn_level_one_review` attestations stay bound to the original bytes and amendment. For a PR, the saved review also binds the repair record, and reconciliation still requires the exact failed attempt, independent closure, and released review slot. The recommendation references the current V3 and original checkpoint. Fresh hook admission is required, including separately reviewed manual preparation if the transport identity disagrees with the prior receipt.
 
+### Prepare one independent review handoff
+
+From the trusted reviewer checkout, prepare an advisory for the approved original issue and PR using the publisher run selected by the operator. Supply one private canonical JSON file and its independently obtained SHA-256. Use existing read-only GitHub credentials in `GITHUB_TOKEN`. The checkout and file must be outside worker control.
+
+```bash
+cd -- "$trusted_reviewer_checkout" &&
+node tools/codex/goal-framework/review-dispatch.mjs prepare \
+  "$absolute_pinned_reviewer_input" "$reviewer_input_sha256"
+```
+
+Encode the file with `canonicalJson(value, 1024 * 1024)` without a trailing newline. Its four fields are `input`, `attestations`, `parser` (reviewed merged V3 parser `source` and commit `revision` at the PR base), and `consumedNonces` from the existing approval authority. Use the same attestation map as snapshot mode. Each key is a verification boundary and each value is an array of SHA-256 digests of canonical bindings established by the independent authority. The file pin protects the export in transit. The reviewer must establish the facts before attesting them.
+
+| Field of `input` | Reviewer-owned evidence |
+| --- | --- |
+| `intake` | The `reviewIntake` pins `issue`, `pr`, `publisher`, `preparation`, `issueDigest` and `parserDigest`. |
+| `association` | `{ subject, evidence }`. Bind the original issue and PR to the exact `repository`, `repositoryId`, ordinary `workflowId`, `publisherWorkflowId`, task `revision`, `goal` (issue, revision and control digest), `branch`, `head`, `base`, `run`, `attempt` and canonical `observation` reference (ID and semantic digest). Get the observation identity from the reviewed publisher evidence. Attest `review_dispatch_association` over `{ intake, association }`. |
+| `snapshot` | The usual snapshot-mode data and verification ports, including independently observed current `main`, branch refs, exact saved V3 bytes, approved task plan, routes, applicable gates, current capacity and dispositions. Set the selected issue row's `pr` to null and omit the selected observation from `observations` so the driver can attach its one live read. Leave unrelated rows and prior retained observations intact. Set `now` from the current reviewer evidence. |
+| `roles` | `{ reviewer, implementer, active, evidence }`, with each principal a stable `{ id, evidence }` from the same independently authenticated identity namespace. Verify the independent review assignment and confirm that no review of this subject is active. Attest `review_dispatch_roles` over `{ subject, at, capacity, roles }`, using snapshot `now` for `at` and the capacity evidence reference for `capacity`. |
+| `window` | `{ intents, evidence }` for this original issue and PR. Each intent is an existing reviewer-owned `{ key, evidence }` reference to a prior delivery intent. Authenticate each reference and the completeness of the finite window, including an explicitly observed empty window. Attest `review_dispatch_retained_window` over `{ repository, issue, pr, at, reviews, retained, previous, window }` using the exact snapshot inventory and time. Preserve prior failed observations. A missing or full window requires reviewer resolution. |
+
+The driver calls the existing intake once and supplies its matching pull and observation to the authenticated snapshot. It uses the intake read budget and the snapshot's current-ref, scope, capacity, dependency and reconciliation rules. The CLI emits one JSON result of at most 16 KiB. `READY` includes a human-readable next action, the exact CI attempt and task pins, evidence references and open obligations. Treat partial evidence as unresolved and verify every applicable gate separately. `HELD` exits with status 1 and `QUIET` exits successfully without a work item. Delivery remains `UNAVAILABLE` in each case.
+
+Read the work item in the existing independent review process. Its semantic key is stable across equivalent publisher artifacts and reviewer conversations. When the operator records an actual intent to hand off the item, retain the key and authenticated intent reference in the existing reviewer window and add the item's observation reference alongside the previous observations. Retain the original artifacts by reference. The CLI writes only to stdout and supplies no reservation, acknowledgement, reviewer disposition, slot release or execution grant. The saved V3 and supervised repair restart continue through [manual kickoff](#manual-v3-kickoff) and the [existing restart procedure](#supervised-ci-repair-restart).
+
 ### Supervised CI repair restart
 
 1. The reviewer retrieves and projects the failed attempt and companion. Review all known sibling failures and the reachable contract independently, including any missing evidence from a partial companion. Record the exact `REPAIR_REVIEWED` disposition when the closure is complete. Verify the original saved issue and published stopped checkpoint, authenticate same-root history, and establish that the original objective, decisions and unfinished criteria can carry forward coherently. Refer stale readiness, contradictory requirements and unresolved gates to the existing reviewer rewrite process.
@@ -85,7 +113,7 @@ For an issue saved after a scope-only amendment, supply `correction` on the snap
 
 ```bash
 cd -- "$reviewed_source" &&
-python3 tools/codex/goal-framework/manual-kickoff.py resume \
+"$installed_python" tools/codex/goal-framework/manual-kickoff.py resume \
   --issue "$task_issue" --body-sha256 "$saved_body_sha256" \
   --branch "$target_branch" --head "$published_head" --main "$reviewed_main" \
   --source "$reviewed_source" --target "$stopped_worktree" \
