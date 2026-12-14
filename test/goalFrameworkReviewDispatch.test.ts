@@ -83,9 +83,9 @@ function publisher(publication = green, source: Parameters<typeof dispatchProvid
   options: Parameters<typeof publisherFixture>[2] = {}) {
   const reader = publisherFixture(publication, dispatchProvider(source).fetcher, options);
   const methods: string[] = [];
-  return { ...reader, methods, fetcher(address: string, init: RequestInit) {
+  return { ...reader, methods, fetcher(address: string | URL, init: RequestInit) {
     methods.push(init.method ?? "GET");
-    return reader.fetcher(address, init);
+    return reader.fetcher(String(address), init);
   } };
 }
 
@@ -123,12 +123,13 @@ it("uses one semantic intent across artifacts and carries prior failed attempts 
   const first = await prepareReviewDispatch(initial, authority(initial), publisher(red, { red: true }));
   const equivalent = publisher(red, { red: true }, { artifactId: 610, manual: true, at: now + 1000 });
   const exchange: unknown[] = [];
-  const observedRead = { ...equivalent, async fetcher(address: string, init: RequestInit) {
+  const observedRead = { ...equivalent, async fetcher(address: string | URL, init: RequestInit) {
     const response = await equivalent.fetcher(address, init);
     const headers: Record<string, string> = {};
     response.headers.forEach((value, name) => { headers[name] = value; });
-    exchange.push({ address, status: response.status, headers,
-      body: Buffer.from(await response.clone().arrayBuffer()).toString("base64") });
+    exchange.push({ address: String(address), method: init.method ?? "GET", redirect: init.redirect,
+      authorization: new Headers(init.headers).get("authorization"), status: response.status, headers,
+      body: response.body === null ? null : Buffer.from(await response.clone().arrayBuffer()).toString("base64") });
     return response;
   } };
   expect(await prepareReviewDispatch(initial, authority(initial), observedRead)).toMatchObject({
@@ -146,10 +147,13 @@ const { digest } = await import(tools + 'contracts.mjs');
 const source = readFileSync(new URL('../../../.codex/hooks/pfm-policy.py', tools), 'utf8');
 const parseSaved = mergedV3Parser({ source, revision: input.association.subject.base, python: '/usr/bin/python3' });
 const result = await prepareReviewDispatch(input, { parseSaved, verify: (name, binding) => checks[name] === digest(binding) },
-  { token: 'fixture-token', now: () => at, clock: () => 0, async fetcher(address) {
+  { token: 'fixture-token', now: () => at, clock: () => 0, async fetcher(address, init) {
     const row = exchange.shift();
-    if (row?.address !== address) throw new Error('Unexpected provider read');
-    return new Response(row.body ? Buffer.from(row.body, 'base64') : null, row);
+    if (row?.address !== String(address) || row.method !== (init.method ?? 'GET') ||
+        row.redirect !== init.redirect || row.authorization !== new Headers(init.headers).get('authorization')) {
+      throw new Error('Unexpected provider read');
+    }
+    return new Response(row.body === null ? null : Buffer.from(row.body, 'base64'), row);
   } });
 if (exchange.length) throw new Error('Incomplete provider reads');
 process.stdout.write(JSON.stringify(result));
@@ -328,12 +332,12 @@ with tempfile.TemporaryDirectory() as directory:
     subject = Path(directory) / "advisory.json"
     subject.write_bytes(record)
     request = SimpleNamespace(
-        mode="resume", transport="pointer", restart_descriptor=str(subject),
+        mode="resume", transport="pointer", restart_descriptor=subject,
         restart_sha256=hashlib.sha256(record).hexdigest(), receipt="0" * 64,
     )
     try:
         helper["read_restart"](request)
-    except Exception as error:
+    except helper["Refused"] as error:
         print(str(error))
 `;
   expect(execFileSync("python3", ["-B", "-c", reject, kickoff], {

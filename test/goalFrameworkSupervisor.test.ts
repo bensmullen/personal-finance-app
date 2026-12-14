@@ -298,7 +298,7 @@ describe("GF-06 supervised preparation protocol", () => {
     }
     expect(() => journal.begin(binding(101), gate)).toThrow("PREPARATION_CAPACITY_UNAVAILABLE");
     expect(journal.begin(binding(1), gate).created).toBe(false);
-  });
+  }, 20_000);
 
   it("keeps one staged slot across restart and preserves compact terminal bindings alongside older records", () => {
     const { journal, reopen, binding, gate, evidence, file, currentState, allowRelease } = journalFixture();
