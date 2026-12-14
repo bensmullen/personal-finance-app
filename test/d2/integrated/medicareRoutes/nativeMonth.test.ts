@@ -60,7 +60,7 @@ const reject = (read: () => unknown) => expect(read).toThrow(ValidationError);
 const cold = (d: MedicareRouteMonthDescriptor) => JSON.parse(JSON.stringify(d)) as MedicareRouteMonthDescriptor;
 const shaZero = `sha256:${"0".repeat(64)}`;
 const counterfeitArray = <T>(items: readonly T[]): readonly T[] =>
-  Object.create(Array.prototype, Object.getOwnPropertyDescriptors(items)) as readonly T[];
+  Object.create(Array.prototype, Object.getOwnPropertyDescriptors(items as object)) as readonly T[];
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
