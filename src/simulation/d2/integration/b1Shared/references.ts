@@ -34,6 +34,7 @@ export interface ConsumerDebtOriginalQuery {
   readonly binding: ConsumerDebtSourceBinding;
   readonly run: ConsumerDebtRunScope;
   readonly eventAt: Instant;
+  readonly bankEvent?: { readonly eventId: string; readonly direction: "credit" | "debit" };
 }
 
 export interface BoundFixedLoanSource {
@@ -50,11 +51,13 @@ export function rejectConsumerDebtSource(message: string): never {
   return failValidation({ severity: "error", code: "B1_DEBT_ORIGINAL_NOT_ADMITTED", entityType: "consumer_debt_source", message });
 }
 
-export function consumerDebtOriginalQuery(binding: ConsumerDebtSourceBinding, context: ConsumerDebtRunScope, eventAt: Instant): ConsumerDebtOriginalQuery {
+export function consumerDebtOriginalQuery(binding: ConsumerDebtSourceBinding, context: ConsumerDebtRunScope, eventAt: Instant,
+  bankEvent?: ConsumerDebtOriginalQuery["bankEvent"]): ConsumerDebtOriginalQuery {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   if (binding.scenarioId !== scenarioId || dataCutoff > asOf || eventAt < simulationStart || eventAt >= simulationEnd ||
       [eventAt, asOf, dataCutoff, simulationStart, simulationEnd].some(value => instant(value) !== value))
     rejectConsumerDebtSource("Original query must match the selected scenario and actual run observation");
   return Object.freeze({ version: "b1-debt-original-query/v1", binding,
-    run: Object.freeze({ runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd }), eventAt });
+    run: Object.freeze({ runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd }), eventAt,
+    ...(bankEvent === undefined ? {} : { bankEvent: Object.freeze({ eventId: bankEvent.eventId, direction: bankEvent.direction }) }) });
 }

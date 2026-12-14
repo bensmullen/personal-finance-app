@@ -28,6 +28,7 @@ import { normalizeContributionLimitRuleIds } from "./compiler/contributionBindin
 import { createRunContext, runId, scenarioId } from "../simulation/run.js";
 import { selectScenario } from "./compiler/scenarioSelection.js";
 import { qualifyCashFlowScenario } from "./compiler/cashFlow.js";
+import { bindConsumerFixedLoans, type ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import {
   compareVerticalSlice2Scenarios,
   compareVerticalSlice3Scenarios,
@@ -37,6 +38,8 @@ import {
 import { runVerticalSlice2 } from "../simulation/verticalSlice2.js";
 import { runVerticalSlice3 } from "../simulation/verticalSlice3.js";
 import { runVerticalSlice4 } from "../simulation/verticalSlice4.js";
+import { reobserveStandaloneFixedLoanRun } from "../simulation/d2/integration/fixedLoanOriginalBridge/observation.js";
+import { observeAuthoritativeSourceHistory } from "../state/index.js";
 import type { ConstraintOutcome } from "../funding/index.js";
 import {
   instant,
@@ -252,6 +255,7 @@ export interface ForecastRequest {
   readonly cashFlowExecutionAccountId?: string;
   readonly executionOwnerId?: string;
   readonly liabilityExecutionProfiles?: readonly LiabilityExecutionProfile[];
+  readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
   readonly investmentTransferInstructions?: readonly InvestmentTransferExecutionInstruction[];
   readonly investmentPurchaseInstructions?: readonly InvestmentPurchaseExecutionInstruction[];
   readonly scenarioId?: string;
@@ -768,6 +772,11 @@ export const sessionSettingsFromHorizon = (
 export const isForecastStartDate = (value: string): boolean =>
   utcDateOnlyInstant(value) !== undefined && value.endsWith("-01");
 
+const standaloneSourceAdmissions = new WeakMap<PersonalForecastReadModel, () => void>();
+export const observePersonalForecastSources = (read: PersonalForecastReadModel): void => {
+  standaloneSourceAdmissions.get(read)?.();
+};
+
 export const runPersonalForecast = (
   draft: PersonalDraft,
   request: ForecastRequest,
@@ -891,6 +900,7 @@ export const runPersonalForecast = (
         months: request.months,
         executionOwnerId: request.executionOwnerId,
         executionProfiles: request.liabilityExecutionProfiles ?? [],
+        ...(request.consumerDebtSources === undefined ? {} : { consumerDebtSources: request.consumerDebtSources }),
         ...(request.scenarioId === undefined
           ? {}
           : { scenarioId: request.scenarioId }),
@@ -926,9 +936,10 @@ export const runPersonalForecast = (
         simulationEnd: iso(request.simulationEnd),
         baseCurrency: currency,
       });
+      const input = bindConsumerFixedLoans(compiled.input, compiled.consumerDebtSources ?? [], runContext);
       const result = runVerticalSlice4({
         runContext,
-        input: compiled.input,
+        input,
         openingState: compiled.openingState,
         primitiveState: compiled.primitiveState,
         months: compiled.executionMonths,
@@ -999,7 +1010,7 @@ export const runPersonalForecast = (
               : "Insufficient modeled liquidity; optional extra principal was not funded. This is not a missed contractual payment.",
         })),
       );
-      return deepFreeze({
+      const read = deepFreeze({
         ...forecastBoundary(request),
         scope: "liabilities" as const,
         status: result.status,
@@ -1021,6 +1032,15 @@ export const runPersonalForecast = (
           ...result.diagnostics,
         ]),
       });
+      if (input.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2")) {
+        const admit = () => {
+          observeAuthoritativeSourceHistory(result.state, runContext);
+          reobserveStandaloneFixedLoanRun(result);
+        };
+        admit();
+        standaloneSourceAdmissions.set(read, admit);
+      }
+      return read;
     } catch (error) {
       if (error instanceof ValidationError)
         return unavailableForecast(
@@ -1361,6 +1381,7 @@ export const comparePersonalScenarios = (
         asOf: request.asOf,
         executionOwnerId: request.executionOwnerId,
         executionProfiles: request.liabilityExecutionProfiles ?? [],
+        ...(request.consumerDebtSources === undefined ? {} : { consumerDebtSources: request.consumerDebtSources }),
       };
       const compiled = compileLiabilities(draft, compilerRequest);
       if (compiled.status !== "compiled")
@@ -1401,7 +1422,7 @@ export const comparePersonalScenarios = (
         input: compiled.value.input,
         months: executionMonths,
         primitiveState: compiled.value.primitiveState,
-      });
+      }, (input, run) => bindConsumerFixedLoans(input, compiled.value.consumerDebtSources ?? [], run));
     }
     const preferredMetric =
       comparisonRequest.scope === "cash_flow"

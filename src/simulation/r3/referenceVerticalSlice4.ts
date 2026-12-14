@@ -3,6 +3,7 @@
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
 import { assertFixedLoanBankAllocation, postFixedLoanJournal } from "../d2/integration/fixedLoanOriginalBridge/posting.js";
 import { qualifyCalculatedFixedLoanService, qualifyFixedLoanExtra, type FixedLoanOriginalReference } from "../d2/integration/fixedLoanOriginalBridge/source.js";
+import { observeStandaloneFixedLoanRun } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction, type AccountingLegDraft, type AccountingTransaction, type LiabilityId } from "../../accounting/index.js";
 import { ValidationError, failValidation, issueCodes, validationIssue, type ValidationIssue } from "../../diagnostics/index.js";
 import { createFundingPolicy, fundingConstraintId, isAcceptedFundingResolution, resolveAllOrNothingFunding, resolveFunding, type AllOrNothingConstraintOutcome, type AllOrNothingLiquidityShortfall, type ConstraintOutcome, type FundingPolicy, type LiquidityShortfall } from "../../funding/index.js";
@@ -438,7 +439,7 @@ const runVerticalSlice4Internal = <Metadata extends Partial<Pick<VerticalSlice4R
   return finish({ status: "completed", requestedHorizon, reachedThrough: requestedHorizon.end, state, primitiveState, periods: Object.freeze(committed), diagnostics: Object.freeze(runDiagnostics) });
 };
 
-export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlice4RunResult =>
+const runStandaloneVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlice4RunResult =>
   runVerticalSlice4Internal(request, (months, primitiveState) => ({
     runMetadata: createRunMetadata(request.runContext, createInputFingerprint({
       runContext: request.runContext,
@@ -448,6 +449,10 @@ export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlic
       executionPlan: { months },
     })),
   }));
+
+export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlice4RunResult =>
+  request.input.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2")
+    ? observeStandaloneFixedLoanRun(() => runStandaloneVerticalSlice4(request)) : runStandaloneVerticalSlice4(request);
 
 /** Executes VS4 mechanics for one household candidate period. */
 export const executeVerticalSlice4PeriodCandidate = (

@@ -45,8 +45,10 @@ export function postFixedLoanJournal(
     assertFixedLoanBankAllocation(state, original, allocations);
     try {
       const bank = state.accounts[domainId("account", payment.bank.accountId)]!;
-      const { pin, inventoryDigest } = qualifyFixedLoanBankDebit(payment, event, bank.kind, amount, allocations, contract.reference);
-      return { kind: posting.kind, settlementId: posting.settlement.id, route: pin, bankInventoryDigest: inventoryDigest };
+      const admission = qualifyFixedLoanBankDebit(payment, event, bank.kind, amount, allocations, contract.reference);
+      return { kind: posting.kind, settlementId: posting.settlement.id, route: admission.pin,
+        bankInventoryDigest: admission.inventoryDigest,
+        ...("authorizationId" in admission ? { bankAuthorizationId: admission.authorizationId } : {}) };
     } catch (error) {
       if (fixedLoanDebitDenial(error) !== undefined) {
         const reread = qualifyFixedLoanOriginal({ reference: contract.reference, runId: run.runId, scenarioId: run.scenarioId,

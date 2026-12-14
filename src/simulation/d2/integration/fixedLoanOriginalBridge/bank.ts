@@ -33,24 +33,27 @@ export function qualifyFixedLoanBankDebit(
     return rejectFixedLoanOriginal("Expected one actual BANK allocation matching the payment original");
   const { publisherId, sourceId } = payment.bank;
   const query = { ...context, bankAccountId: allocation.accountId, direction: "debit" as const };
-  const read = () => readFixedLoanBankDebit(reference, payment, query);
+  const read = () => readFixedLoanBankDebit(reference, payment, query, amount);
   const admission = read();
   const admittedKind = admission.kind === "qualified" ? admission.pin.accountKind : admission.accountKind;
   if (admittedKind !== undefined && admittedKind !== accountKind)
     return rejectFixedLoanOriginal("Actual BANK account kind differs from the original");
   const digest = ({ kind, inventoryDigest }: ReturnType<typeof read>) => `${kind}:${inventoryDigest}`;
-  observeFixedLoanOriginal("bank", canonicalSerialize({ publisherId, sourceId, query }),
-    digest(admission), () => digest(read()));
+  if (reference?.version !== "fixed-loan-original-reference/v2")
+    observeFixedLoanOriginal("bank", canonicalSerialize({ publisherId, sourceId, query }),
+      digest(admission), () => digest(read()), query.eventAt);
   if (admission.kind === "debit_permission_denied") throw new FixedLoanDebitPermissionDenied(admission.inventoryDigest);
   return admission;
 }
 
 export function readFixedLoanBankDebit(reference: FixedLoanOriginalReference | undefined, payment: FixedLoanPaymentOriginal,
-  query: HouseholdBankEventContext & { readonly direction: "debit" }) {
+  query: HouseholdBankEventContext & { readonly direction: "debit" }, actualAmount: Money) {
   if (reference?.version !== "fixed-loan-original-reference/v2")
     return checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, query);
-  const amount = query.eventId.startsWith("liability-extra:") ? payment.extra?.authorizedAmount :
+  const extra = query.eventId.startsWith("liability-extra:");
+  const amount = extra ? payment.extra?.authorizedAmount :
     payment.interestDue.plus(payment.principalDue);
-  if (amount === undefined) rejectFixedLoanOriginal("BANK prepayment has no matching issuer authorization");
-  return qualifyConsumerDebtBank(reference.binding, reference.run, query, amount);
+  if (amount === undefined || actualAmount.compare(amount) > 0)
+    rejectFixedLoanOriginal("Actual BANK debit exceeds matching issuer authorization");
+  return qualifyConsumerDebtBank(reference.binding, reference.run, query, extra ? actualAmount : amount);
 }

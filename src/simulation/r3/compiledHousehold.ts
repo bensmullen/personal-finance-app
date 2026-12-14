@@ -4,12 +4,12 @@ import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeI
   snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
-import { Currency, DecimalAmount, Money, Ratio, RoundingPolicy, USD } from "../../values/index.js";
+import { Currency, DecimalAmount, Money, Rate, Ratio, RoundingPolicy, USD } from "../../values/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 
 const configurationSnapshots = new WeakSet<object>();
 const capturedSourceRecords = new WeakSet<object>();
-const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Ratio.prototype, RoundingPolicy.prototype, DecimalAmount.prototype]);
+const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Rate.prototype, Ratio.prototype, RoundingPolicy.prototype, DecimalAmount.prototype]);
 export const isImmutableSourceCapture = (value: object): boolean => capturedSourceRecords.has(value);
 
 /** Copy caller configuration; structurally share only snapshots produced by this boundary. */
@@ -103,6 +103,22 @@ export function captureSourceData<T>(input: T): T {
     if (prior !== undefined) return prior;
     const prototype = Object.getPrototypeOf(value);
     const array = prototype === Array.prototype;
+    if (prototype === Rate.prototype) {
+      // Rate freezes its wrapper but accepts the convention by reference.
+      // Snapshot the convention before retaining a publisher's fixed terms.
+      const amount = Object.getOwnPropertyDescriptor(value, "value");
+      const convention = Object.getOwnPropertyDescriptor(value, "convention");
+      if (active.has(value) || !Object.isFrozen(value) || Reflect.ownKeys(value).length !== 2 ||
+          !amount?.enumerable || !(amount.value instanceof DecimalAmount) || !convention?.enumerable ||
+          !("value" in convention) || convention.value === null || typeof convention.value !== "object" ||
+          Object.getPrototypeOf(convention.value) !== Object.prototype) return invalid();
+      active.add(value);
+      const result = new Rate(capture(amount.value) as DecimalAmount, capture(convention.value) as Rate["convention"]);
+      active.delete(value);
+      snapshots.set(value, result);
+      capturedSourceRecords.add(result);
+      return result;
+    }
     if (!array && prototype !== Object.prototype && prototype !== null) {
       if (!matchesCapturedSourceData(value, value)) return invalid();
       rememberScalar(value);

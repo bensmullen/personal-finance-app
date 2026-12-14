@@ -8,7 +8,7 @@ import type {
 } from "../../funding/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
-import { withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
+import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
 import { registerReferenceParticipantInputs, type HouseholdKernelParticipant } from "../householdExecution.js";
@@ -31,7 +31,9 @@ import {
   createAuthoritativeState,
   createIndexedExecutionState,
   indexHouseholdMedicareFrontier,
+  isDomainMechanicsParticipant,
   isMixedMedicareAuthorityParticipant,
+  isOwnedHouseholdCallbackParticipant,
   outstandingExpenseClaimsAmount,
   materializeExecutionState,
   registerMedicareExecutionFork,
@@ -397,8 +399,13 @@ const runCompiledHouseholdProjectionInternal = (
   performance: PerformanceSession,
   retainMedicareRelease: (verify: () => void) => void,
   retainClosingState: (state: AuthoritativeState) => void,
+  retainConsumerDebtRelease: (verify: () => void) => void,
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext, compiled } = request;
+  const observeBoundDebt = compiled.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
+  const committedDebtChecks: (() => void)[] = [];
+  const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
   assertRunContext(runContext);
   const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   if (String(runContext.scenarioId) !== compiled.scenarioIdentity)
@@ -446,7 +453,9 @@ const runCompiledHouseholdProjectionInternal = (
   const overlap = medicare && mixedMedicareOverlapGuard(medicare, runContext, compiled, participants, state);
   medicare?.observeOpening();
   const additional = medicare === undefined ? [] : participants.filter(participant => !isMixedMedicareAuthorityParticipant(participant));
-  const attempt = Object.freeze({ hasExternalParticipants: false });
+  const externalParticipants = new Set(additional.filter(participant =>
+    !isOwnedHouseholdCallbackParticipant(participant) && !isDomainMechanicsParticipant(participant)));
+  const attempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
   const withWriter = <T extends { readonly state: AuthoritativeState }>(opening: AuthoritativeState, period: Period, execute: (state: AuthoritativeState) => T): T => {
     if (medicare === undefined) return execute(opening);
     const fork = mixedExecutionFork(medicare, runContext, opening, period.start);
@@ -524,18 +533,28 @@ const runCompiledHouseholdProjectionInternal = (
     const periodContext = Object.freeze({ ...runContext, simulationStart: period.start, simulationEnd: period.end });
     const extensions = new Map(mixed?.operations.map(operation => [operation.descriptor.id, operation]));
     for (const participant of additional) {
+      const external = externalParticipants.has(participant);
+      if (external) {
+        observeAuthoritativeSourceHistory(investmentOpening, runContext);
+        observeCommittedDebt();
+      }
       const input = { state: cloneAuthoritativeState(investmentOpening), primitiveState: createPrimitiveRuntimeStateStore(investmentPrimitiveOpening),
         runtime: operationRuntime(opening) };
-      const release = bindParticipantInput(input, attempt, expenseFor);
+      const release = external ? undefined : bindParticipantInput(input, attempt, expenseFor);
       try {
         const prepared = participant.prepare(periodContext, period, input, work, "detail");
         if (prepared.id !== participant.id) throw new Error("HOUSEHOLD_PARTICIPANT_MISMATCH");
         for (const operation of prepared.operations) {
           if (extensions.has(operation.descriptor.id)) throw new Error("HOUSEHOLD_WORK_PLAN_INVALID: duplicate operation");
-          extensions.set(operation.descriptor.id, { ...operation, execute: (opening: OperationState, statuses: Map<string, string>) =>
-            withWriter(opening.state, period, state => operation.execute({ ...opening, state }, statuses)) });
+          extensions.set(operation.descriptor.id, { ...operation, execute: (opening: OperationState, statuses: Map<string, string>) => {
+            if (external) {
+              observeAuthoritativeSourceHistory(opening.state, runContext);
+              observeCommittedDebt();
+            }
+            return withWriter(opening.state, period, state => operation.execute({ ...opening, state }, statuses));
+          } });
         }
-      } finally { release(); }
+      } finally { release?.(); }
     }
     const descriptors = Object.freeze([...builtins, ...[...extensions.values()].map(operation => operation.descriptor)]);
     if (medicare) assertMixedMedicareCashContention(descriptors);
@@ -685,6 +704,7 @@ const runCompiledHouseholdProjectionInternal = (
       if (scheduled.status === "invalid_model")
         throw new ValidationError(scheduled.diagnostics);
       const originalObservations = new Map<string, string>();
+      const pendingDebtChecks: (() => void)[] = [];
       const executeAt = (
         at: Instant,
         order: readonly HouseholdWorkDescriptor[],
@@ -716,10 +736,16 @@ const runCompiledHouseholdProjectionInternal = (
         const observe = (descriptor: HouseholdWorkDescriptor, facts: HouseholdOperationFacts) => {
           for (const participant of additional) {
             if (!participant.observe) continue;
+            const external = externalParticipants.has(participant);
+            if (external) {
+              observeAuthoritativeSourceHistory(nextState, runContext);
+              observeCommittedDebt();
+              for (const check of pendingDebtChecks) check();
+            }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
-            const release = bindParticipantInput(observation, attempt, prepared.expenseFor);
+            const release = external ? undefined : bindParticipantInput(observation, attempt, prepared.expenseFor);
             try { runtime = participant.observe(descriptor, facts, runtime, observation); }
-            finally { release(); }
+            finally { release?.(); }
           }
           if (medicare) restoreOperationRuntime(nextState, runtime);
         };
@@ -1070,12 +1096,13 @@ const runCompiledHouseholdProjectionInternal = (
             entityType: "household_projection",
             relatedIds: sameInstant.map((item) => item.id),
           });
-        const executed = performance.measure("engine.execute", () => executeAt(
-          at,
-          finalOrder,
-          candidateState,
-          candidatePrimitiveState,
-        ));
+        const executed = performance.measure("engine.execute", () => {
+          const dispatch = () => executeAt(at, finalOrder, candidateState, candidatePrimitiveState);
+          if (!observeBoundDebt) return dispatch();
+          const { result, recheck } = captureFixedLoanReplayObservations(dispatch);
+          pendingDebtChecks.push(recheck);
+          return result;
+        });
         candidateState = executed.state;
         candidatePrimitiveState = executed.primitiveState;
         cashPeriods.push(...executed.cashPeriods);
@@ -1340,6 +1367,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       });
       overlap?.verifyWages(period);
+      for (const check of pendingDebtChecks) check();
       medicare?.advance(state, candidateState, period);
       outputCapabilities = periodCapabilities;
       diagnostics.push(
@@ -1349,6 +1377,7 @@ const runCompiledHouseholdProjectionInternal = (
         ...extensionFacts.flatMap(fact => fact.diagnostics ?? []),
       );
       state = candidateState;
+      committedDebtChecks.push(...pendingDebtChecks);
       primitiveState = candidatePrimitiveState;
       committed.push(periodResult);
     } catch (error) {
@@ -1393,14 +1422,16 @@ export const runCompiledHouseholdProjection = (
   const performance = createPerformanceSession(observer);
   let result: CompiledHouseholdProjectionRunResult;
   let verifyMedicareRelease: (() => void) | undefined;
+  let verifyConsumerDebtRelease: (() => void) | undefined;
   let closingState: AuthoritativeState | undefined;
   try {
     result = runCompiledHouseholdProjectionInternal(request, performance, verify => { verifyMedicareRelease = verify; },
-      state => { closingState = state; });
+      state => { closingState = state; }, verify => { verifyConsumerDebtRelease = verify; });
   } finally {
     performance.finish();
   }
   verifyMedicareRelease?.();
+  verifyConsumerDebtRelease?.();
   // After telemetry, release the actual indexed journal that produced the
   // public copy. Rebuilding its structural proof indexes would cold-import
   // the same transactions before making the independent outward reads.

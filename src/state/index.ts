@@ -186,7 +186,7 @@ export interface HouseholdBankRoutePin {
   readonly sourceId: string;
   readonly revisionId: string;
   readonly digest: string;
-  /** Present only on original-backed wage credits to the recipient's BANK. */
+  /** Person-owned routes are admitted only by the applicable original-backed writer. */
   readonly personOwnerId?: DomainId<"person">;
 }
 
@@ -217,7 +217,8 @@ export interface FixedLoanPostingEvidence {
   readonly classification:
     | { readonly kind: "interest_recognition" }
     | { readonly kind: "interest_settlement" | "principal_settlement" | "extra_principal";
-        readonly settlementId: SettlementId; readonly route: HouseholdBankRoutePin; readonly bankInventoryDigest: string };
+        readonly settlementId: SettlementId; readonly route: HouseholdBankRoutePin; readonly bankInventoryDigest: string;
+        readonly bankAuthorizationId?: string };
 }
 
 let fixedLoanPostingAuthority: ((evidence: FixedLoanPostingEvidence, transaction: AccountingTransaction) => boolean) | undefined;
@@ -3830,6 +3831,7 @@ interface D2PostingHistory {
   readonly sources: PersistentStringIndex<D2PostingRegistration>;
   /** References into the same archive; legacy families need no additional scan. */
   readonly sourceProofs: PersistentStringIndex<D2PostedTransactionProof>;
+  readonly consumerBankEvents: PersistentStringIndex<string>;
   readonly s4Proofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly payrollIntervals: PersistentStringIndex<IndexNode<PayrollPostingInterval>>;
   readonly fixedLoanTotals: PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>;
@@ -4419,7 +4421,8 @@ function validateFixedLoanPosting(state: AuthoritativeState, tx: AccountingTrans
     const bank = state.accounts[c.bankAccountId];
     const bankOwner = e.version === "fixed-loan-posting/v2" ? k.route.personOwnerId ?? c.householdId : c.householdId;
     const settlementId = k.kind === "extra_principal" ? `settlement:${claim.id}` : `settlement:${claim.id}:${c.eventAt}`;
-    if (r.role !== "settlement" || bank?.id !== c.bankAccountId || bank.ownerId !== bankOwner ||
+    if ((e.version === "fixed-loan-posting/v2" ? typeof k.bankAuthorizationId !== "string" || k.bankAuthorizationId.length === 0
+      : k.bankAuthorizationId !== undefined) || r.role !== "settlement" || bank?.id !== c.bankAccountId || bank.ownerId !== bankOwner ||
         bank.kind !== k.route.accountKind || (k.route.personOwnerId !== undefined &&
         (e.version === "fixed-loan-posting/v1" || k.route.personOwnerId !== c.personId)) || !bank.cash.currency.equals(USD) ||
         k.settlementId !== settlementId ||
@@ -4563,6 +4566,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const bindings = previous?.bindings.fork() ?? new PersistentStringIndex<D2PostingRegistration & { readonly currency: Currency }>();
   const sources = previous?.sources.fork() ?? new PersistentStringIndex<D2PostingRegistration>();
   const sourceProofs = previous?.sourceProofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
+  const consumerBankEvents = previous?.consumerBankEvents.fork() ?? new PersistentStringIndex<string>();
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
   const fixedLoanTotals = previous?.fixedLoanTotals.fork() ?? new PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>();
@@ -4601,18 +4605,29 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     if (isS4Posting(proof)) s4Proofs.set(proof.transaction.id, proof);
     inventory.set(commitment, proof.transaction.id);
     const r = proof.registration;
+    if (r.kind === "consumer_debt_original" && r.evidence.bank !== undefined) {
+      const e = r.evidence;
+      const key = JSON.stringify([e.query.binding.bank.publisherId, r.evidence.bank.authorizationId]);
+      if (consumerBankEvents.has(key)) d2Invalid("Consumer debt BANK authorization reused");
+      consumerBankEvents.set(key, JSON.stringify(["consumer_debt_original", proof.transaction.id]));
+    }
     if (r.kind === "consumer_debt_original") {
       const e = r.evidence, { binding } = e.query;
-      const keys = [JSON.stringify([r.kind, binding.issuer.publisherId, binding.issuerAccountId, e.eventId]),
-        ...(e.bank === undefined ? [] : [JSON.stringify([r.kind, "bank", binding.bank.publisherId, e.bank.authorizationId])])];
-      for (const key of keys) {
-        if (sources.has(key)) d2Invalid("Consumer debt original or BANK authorization reused");
-        sources.set(key, r);
-      }
+      const key = JSON.stringify([r.kind, binding.issuer.publisherId, binding.issuerAccountId, e.eventId]);
+      if (sources.has(key)) d2Invalid("Consumer debt original reused");
+      sources.set(key, r);
       continue;
     }
     if (r.kind === "fixed_loan_original") {
       const e = r.evidence, k = e.classification;
+      if (k.kind !== "interest_recognition" && k.bankAuthorizationId !== undefined) {
+        const key = JSON.stringify([k.route.publisherId, k.bankAuthorizationId]);
+        // One independently authorized required debit can fund multiple canonical claim legs.
+        const debit = JSON.stringify([r.kind, e.context.runId, e.context.eventId, e.context.eventAt]);
+        const prior = consumerBankEvents.get(key);
+        if (prior !== undefined && prior !== debit) d2Invalid("Fixed loan BANK authorization reused for a different debit");
+        consumerBankEvents.set(key, debit);
+      }
       const postingKey = JSON.stringify([r.kind, e.context.runId, e.context.scenarioId, e.loanId, e.context.eventAt,
         k.kind === "interest_recognition" ? e.recognitionId : k.settlementId]);
       if (sources.has(postingKey)) d2Invalid("Fixed loan recognition or settlement proof reused");
@@ -4718,7 +4733,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
         (r.kind === "card_interest_payment" && !state.liabilities[r.liabilityId] || r.kind === "heloc_phase_service" && !state.liabilities[r.service.liabilityId]))
       d2Invalid("Archived resource removed");
   }
-  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
+  d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {
   if (previous !== undefined && (next === undefined || paymentValue(previous) !== paymentValue(next)))

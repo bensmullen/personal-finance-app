@@ -216,9 +216,17 @@ const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], 
   for (const proof of rows("d2PostedTransactions")) {
     if (proof.transaction.date >= end) mismatch();
     if (proof.registration.kind === "fixed_loan_original") {
-      const event = proof.registration.evidence.context;
+      const { context: event, original } = proof.registration.evidence;
       if (event.runId !== context.runId || event.scenarioId !== context.scenarioId || event.asOf !== context.asOf ||
           event.dataCutoff !== context.dataCutoff || event.eventAt < context.simulationStart) mismatch();
+      if (original.version === "fixed-loan-original-reference/v2" &&
+          (original.run.simulationStart !== context.simulationStart || original.run.simulationEnd !== context.simulationEnd)) mismatch();
+    }
+    if (proof.registration.kind === "consumer_debt_original") {
+      const { run, eventAt } = proof.registration.evidence.query;
+      if (run.runId !== context.runId || run.scenarioId !== context.scenarioId || run.asOf !== context.asOf ||
+          run.dataCutoff !== context.dataCutoff || run.simulationStart !== context.simulationStart ||
+          run.simulationEnd !== context.simulationEnd || eventAt < context.simulationStart) mismatch();
     }
     if (proof.registration.kind === "household_domain") {
       const event = proof.registration.evidence.context;

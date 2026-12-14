@@ -1,5 +1,6 @@
 import { assertFixedLoanBankAllocation, postFixedLoanJournal } from "./d2/integration/fixedLoanOriginalBridge/posting.js";
 import { qualifyCalculatedFixedLoanService, qualifyFixedLoanExtra, type FixedLoanOriginalReference } from "./d2/integration/fixedLoanOriginalBridge/source.js";
+import { observeStandaloneFixedLoanRun } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import { evidenceBuffer, type SummaryOperationSink } from "./r3/summarySink.js";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction, type AccountId, type AccountingLegDraft, type AccountingTransaction, type LiabilityId } from "../accounting/index.js";
 import { ValidationError, failValidation, issueCodes, validationIssue, type ValidationIssue } from "../diagnostics/index.js";
@@ -591,7 +592,7 @@ function executeLoanPeriodCandidate(
     return Object.freeze({ state: candidateState, primitiveState: candidatePrimitiveState, period: result });
 }
 
-export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlice4RunResult => {
+const runVerticalSlice4Internal = (request: VerticalSlice4RunInput): VerticalSlice4RunResult => {
   const months = request.months ?? utcMonthDifference(request.runContext.simulationStart, request.runContext.simulationEnd); const periods = utcMonthlyPeriods(request.runContext.simulationStart, months); const initialPrimitiveState = createPrimitiveRuntimeStateStore(request.primitiveState); validate({ ...request, primitiveState: initialPrimitiveState }, periods);
   const requestedHorizon = Object.freeze({ start: periods[0]!.start, end: periods[periods.length - 1]!.end }); const runMetadata = createRunMetadata(request.runContext, createInputFingerprint({ runContext: request.runContext, openingState: request.openingState, primitiveState: initialPrimitiveState, model: canonicalInput(request.input), executionPlan: { months } }));
   let state = cloneAuthoritativeState(request.openingState); let primitiveState = initialPrimitiveState; const committed: VerticalSlice4PeriodResult[] = []; const runDiagnostics: ValidationIssue[] = [];
@@ -606,6 +607,10 @@ export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlic
   observeAuthoritativeSourceHistory(state, request.runContext);
   return Object.freeze({ status: "completed", runMetadata, requestedHorizon, reachedThrough: requestedHorizon.end, state, primitiveState, periods: Object.freeze(committed), diagnostics: Object.freeze(runDiagnostics) });
 };
+
+export const runVerticalSlice4 = (request: VerticalSlice4RunInput): VerticalSlice4RunResult =>
+  request.input.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2")
+    ? observeStandaloneFixedLoanRun(() => runVerticalSlice4Internal(request)) : runVerticalSlice4Internal(request);
 
 /** Executes VS4 mechanics for one household candidate period. */
 export const executeVerticalSlice4PeriodCandidate = (

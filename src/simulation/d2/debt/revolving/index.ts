@@ -33,7 +33,9 @@ interface Posting {
   readonly source: IssuerSource;
 }
 export type CardPosting = Posting & (
-  | { readonly kind: "purchase" | "refund"; readonly recognition: "already_recognized" | "propose_expense" }
+  | { readonly kind: "purchase"; readonly recognition: "already_recognized" | "propose_expense" }
+  | { readonly kind: "refund"; readonly recognition: "already_recognized" | "propose_expense";
+      readonly originalPurchasePostingId?: string }
   | { readonly kind: "payment"; readonly allocation: PaymentSplit }
 );
 export type StatementCharge = Posting & {
@@ -104,7 +106,7 @@ export type RevolvingDiagnosticCode =
   | "IDENTITY_REQUIRED" | "DUPLICATE_ACCOUNT" | "SOURCE_REQUIRED" | "MONEY_INVALID"
   | "STATEMENT_UNAVAILABLE" | "TRANSACTION_WINDOW_AMBIGUOUS" | "DUPLICATE_POSTING"
   | "UNSUPPORTED_CAPABILITY" | "MINIMUM_POLICY_REQUIRED" | "ALLOCATION_POLICY_REQUIRED"
-  | "STATEMENT_MISMATCH" | "NEGATIVE_BALANCE" | "PAYMENT_EXCEEDS_DUE" | "PAYMENT_FACT_REQUIRED";
+  | "STATEMENT_MISMATCH" | "NEGATIVE_BALANCE" | "PAYMENT_EXCEEDS_DUE" | "PAYMENT_FACT_REQUIRED" | "REFUND_ORIGINAL_REQUIRED";
 export interface RevolvingDiagnostic {
   readonly diagnosticCode: RevolvingDiagnosticCode;
   readonly sourceEntityPath: string;
@@ -151,6 +153,7 @@ export interface CardProposal {
     readonly effectiveAt: CivilDate;
     readonly grossAmount: Money;
     readonly sourcePostingId: string;
+    readonly originalPurchasePostingId?: string;
     readonly ruleSnapshotId: string;
     readonly claimId: string;
   }[];
@@ -301,10 +304,27 @@ function evaluateStatements(request: { readonly period: StatementCycle; readonly
     if (errors.size) continue;
     const zero = Money.zero(c.currency);
     const balances = { principal: c.openingPrincipal, interest: zero, fees: zero };
+    const refundablePurchases = new Map<string, Money>();
     for (const p of postings) {
       switch (p.kind) {
-        case "purchase": balances.principal = balances.principal.plus(p.amount); break;
-        case "refund": balances.principal = balances.principal.minus(p.amount); break;
+        case "purchase":
+          if (!includePayment) refundablePurchases.set(p.postingId, p.amount);
+          balances.principal = balances.principal.plus(p.amount);
+          break;
+        case "refund": {
+          const original = p.originalPurchasePostingId;
+          if (!includePayment && p.amount.isPositive()) {
+            if (!original || !text(original)) fail("REFUND_ORIGINAL_REQUIRED", "Issuer refund must name the original purchase posting", p.source);
+            else if (postingIds.has(original)) {
+              const refundable = refundablePurchases.get(original);
+              if (refundable === undefined || refundable.compare(p.amount) < 0)
+                fail("REFUND_ORIGINAL_REQUIRED", "Refund requires a preceding purchase with sufficient unreversed expense", p.source);
+              else refundablePurchases.set(original, refundable.minus(p.amount));
+            }
+          }
+          balances.principal = balances.principal.minus(p.amount);
+          break;
+        }
         case "interest": balances.interest = balances.interest.plus(p.amount); break;
         case "ordinary_fee": balances.fees = balances.fees.plus(p.amount); break;
         case "payment":
@@ -323,7 +343,9 @@ function evaluateStatements(request: { readonly period: StatementCycle; readonly
     for (const p of postings) if (p.kind !== "payment" && p.recognition === "propose_expense" && p.amount.isPositive())
       recognitionProposals.push({ operationId: recognitionId(c, p),
         kind: p.kind === "refund" ? "uncommitted_expense_reversal" : "uncommitted_expense", actorId: c.personId,
-        effectiveAt: p.effectiveAt, grossAmount: p.amount, sourcePostingId: p.postingId, ruleSnapshotId: p.source.ruleSnapshotId, claimId });
+        effectiveAt: p.effectiveAt, grossAmount: p.amount, sourcePostingId: p.postingId, ruleSnapshotId: p.source.ruleSnapshotId, claimId,
+        ...(!includePayment && p.kind === "refund" && p.originalPurchasePostingId !== undefined
+          ? { originalPurchasePostingId: p.originalPurchasePostingId } : {}) });
     const statement: CardRecognitionProposal = { instrumentFamily: "credit_card", householdId: c.householdId,
       personId: c.personId, cardAccountId: c.cardAccountId, statementId: c.statementId, cycle: c.cycle,
       statementDate: c.statementDate, dueDate: c.dueDate, statementLiability: c.statementTotal, statementComponents: balances,

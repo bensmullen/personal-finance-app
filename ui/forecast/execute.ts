@@ -2,7 +2,7 @@ import { executeForecastWorkerRequest as calculate } from "../../src/application
 import { inspectMonthlyMoney } from "../../src/application/monthlyMoney.js";
 import { householdEvidenceProof, inspectSelectedMortgageWindow, type HouseholdEvidenceMeasurements, type HouseholdEvidenceProof,
   type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
-import { runPersonalForecast } from "../../src/application/personalMvp.js";
+import { observePersonalForecastSources, runPersonalForecast } from "../../src/application/personalMvp.js";
 import type { PerformanceClock } from "../../src/application/performance.js";
 import { sampledJsHeapBytes } from "../../src/application/performance.js";
 import { restoreHouseholdForecastEvidence } from "../../src/application/householdProjection.js";
@@ -36,7 +36,9 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     try {
       const start = clock.now();
       const result = runPersonalForecast(message.model, message.request);
-      return { ...boundary, outcome: "result", result, durationMs: clock.now() - start };
+      const durationMs = clock.now() - start;
+      observePersonalForecastSources(result);
+      return { ...boundary, outcome: "result", result, durationMs };
     } catch { return { ...boundary, outcome: "error", error: "Standalone execution failed. Run the forecast again to retry." }; }
   }
   const boundary = { operation: message.operation, requestId: message.requestId, fingerprint: message.fingerprint, startIndex: message.startIndex, liabilityId: message.liabilityId };

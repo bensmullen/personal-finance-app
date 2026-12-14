@@ -8,7 +8,7 @@ import { SummaryOperationSink, type SummaryAccountingEvidence } from "./r3/summa
 import { firstDependencyOrder, indexReachability, indexSequencingInstants } from "./r3/ordering.js";
 import { compareReachableStates, createReachableStateCounters } from "./r3/reachableStates.js";
 import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
-import { withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
+import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
@@ -437,9 +437,14 @@ const runCompiledHouseholdProjectionInternal = (
   retainClosingState?: (state: AuthoritativeState) => void,
   privateComparison = false,
   retainMedicareRelease?: (verify: () => void) => void,
+  retainConsumerDebtRelease?: (verify: () => void) => void,
 ): CompiledHouseholdProjectionRunResult => {
   const { runContext } = request;
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
+  const observeBoundDebt = request.compiled.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true;
+  const committedDebtChecks: (() => void)[] = [];
+  const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);
   performance.counters({ summaryOperationsExecuted: 0, detailedPeriodResultsMaterialized: 0,
     detailedObjectsRetainedBySummary: 0, summaryTraceUnionsMaterialized: 0 });
   assertRunContext(runContext);
@@ -601,7 +606,10 @@ const runCompiledHouseholdProjectionInternal = (
         continue;
       }
       const external = externalParticipants.has(participant);
-      if (external) observeAuthoritativeSourceHistory(investmentOpening, runContext);
+      if (external) {
+        observeAuthoritativeSourceHistory(investmentOpening, runContext);
+        observeCommittedDebt();
+      }
       const participantOpening: OperationState = {
         state: cloneAuthoritativeState(investmentOpening),
         primitiveState: createPrimitiveRuntimeStateStore(investmentPrimitiveOpening),
@@ -625,7 +633,10 @@ const runCompiledHouseholdProjectionInternal = (
       additional.push({ id: prepared.id, operations: prepared.operations.map(operation => ({
         ...operation,
         execute: (opening: OperationState, statuses: Map<string, string>) => {
-          if (external) observeAuthoritativeSourceHistory(opening.state, runContext);
+          if (external) {
+            observeAuthoritativeSourceHistory(opening.state, runContext);
+            observeCommittedDebt();
+          }
           return operation.execute({
             state: cloneAuthoritativeState(opening.state),
             primitiveState: createPrimitiveRuntimeStateStore(opening.primitiveState),
@@ -704,6 +715,7 @@ const runCompiledHouseholdProjectionInternal = (
     (periodRetention?.resume === undefined || period.start >= periodRetention.resume.at) &&
     (periodRetention?.stopAfter === undefined || period.end <= periodRetention.stopAfter)))
     try {
+      const pendingDebtChecks: (() => void)[] = [];
       if (period === periods[0] && firstMixedPreparationError) throw firstMixedPreparationError;
       performance.counters({ householdPeriodsExecuted: 1 });
       // Domain operations return candidates; keep the previous committed authority for rollback.
@@ -805,7 +817,11 @@ const runCompiledHouseholdProjectionInternal = (
             if (participant.observe === undefined) continue;
             performance.counters({ [`participant.${participant.id}.observations`]: 1 });
             const external = externalParticipants.has(participant);
-            if (external) observeAuthoritativeSourceHistory(nextState, runContext);
+            if (external) {
+              observeAuthoritativeSourceHistory(nextState, runContext);
+              observeCommittedDebt();
+              for (const check of pendingDebtChecks) check();
+            }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
             if (!external) {
               ownedParticipantInputs.set(observation, preparationAttempt);
@@ -1027,12 +1043,13 @@ const runCompiledHouseholdProjectionInternal = (
             entityType: "household_projection",
             relatedIds: sameInstant.map((item) => item.id),
           });
-        const executed = performance.measure("engine.execute", () => executeAt(
-          at,
-          finalOrder,
-          candidateState,
-          candidatePrimitiveState,
-        ));
+        const executed = performance.measure("engine.execute", () => {
+          const dispatch = () => executeAt(at, finalOrder, candidateState, candidatePrimitiveState);
+          if (!observeBoundDebt) return dispatch();
+          const { result, recheck } = captureFixedLoanReplayObservations(dispatch);
+          pendingDebtChecks.push(recheck);
+          return result;
+        });
         candidateState = executed.state;
         candidatePrimitiveState = executed.primitiveState;
         cashPeriods.push(...executed.cashPeriods);
@@ -1056,12 +1073,14 @@ const runCompiledHouseholdProjectionInternal = (
         const periodCapabilities = performance.measure("engine.capabilities", () => mergeOutputCapabilities([outputCapabilities, currentSummary.outputCapabilities]));
         const summary = Object.freeze({ ...currentSummary, ...(periodCapabilities === undefined ? {} : { outputCapabilities: periodCapabilities }) });
         medicareOverlap?.verifyWages(period);
+        for (const check of pendingDebtChecks) check();
         medicare?.advance(state, candidateState, period);
         outputCapabilities = periodCapabilities;
         diagnostics.push(...(prepared.cash?.diagnostics ?? []), ...additionalFacts.flatMap(fact => [
           ...(fact.summary?.cash?.diagnostics ?? []), ...(fact.summary?.debt?.diagnostics ?? []), ...(fact.diagnostics ?? []),
         ]));
         state = candidateState; primitiveState = candidatePrimitiveState; reachedThrough = period.end;
+        committedDebtChecks.push(...pendingDebtChecks);
         performance.measure("engine.checkpoint", () => periodRetention?.checkpoint?.(period, state, primitiveState, runMetadata, outputCapabilities));
         periodRetention?.acceptSummary?.(summary);
         continue;
@@ -1292,6 +1311,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       });
       medicareOverlap?.verifyWages(period);
+      for (const check of pendingDebtChecks) check();
       medicare?.advance(state, candidateState, period);
       if (periodRetention?.retainDiagnostics === undefined || periodRetention.retainDiagnostics(period)) diagnostics.push(
         ...(prepared.cash?.diagnostics ?? []),
@@ -1300,6 +1320,7 @@ const runCompiledHouseholdProjectionInternal = (
         ...additionalFacts.flatMap(facts => facts.diagnostics ?? []),
       );
       state = candidateState;
+      committedDebtChecks.push(...pendingDebtChecks);
       outputCapabilities = periodResult.outputCapabilities ?? outputCapabilities;
       primitiveState = candidatePrimitiveState;
       reachedThrough = period.end;
@@ -1345,16 +1366,18 @@ export const runCompiledHouseholdProjection = (
   let result: CompiledHouseholdProjectionRunResult | undefined;
   let closingState: AuthoritativeState | undefined;
   let verifyMedicareRelease: (() => void) | undefined;
+  let verifyConsumerDebtRelease: (() => void) | undefined;
   try {
     result = runCompiledHouseholdProjectionInternal(request, performance, undefined, state => {
       closingState = state;
-    }, false, verify => { verifyMedicareRelease = verify; });
+    }, false, verify => { verifyMedicareRelease = verify; }, verify => { verifyConsumerDebtRelease = verify; });
   } finally {
     performance.finish();
   }
   // The materialized copy is private until release and has the same journal.
   // Use its indexed parent for observation after the performance callbacks.
   verifyMedicareRelease?.();
+  verifyConsumerDebtRelease?.();
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
     request.compiled.cashFlowInput?.householdId).verify();
@@ -1384,6 +1407,7 @@ export interface HouseholdReplayCheckpoint {
 const forecastCheckpoints = new WeakMap<object, readonly HouseholdReplayCheckpoint[]>();
 const forecastTerminalRoots = new WeakMap<object, AuthoritativeState>();
 const mixedReplayWageObservers = new WeakMap<object, () => void>();
+const consumerDebtReplayObservers = new WeakMap<object, () => void>();
 interface RestoredSourceHistory {
   readonly state: AuthoritativeState;
   readonly admitModel?: () => void;
@@ -1431,6 +1455,7 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
   }
   const state = forecastTerminalRoots.get(forecast.replay);
   if (state === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing source history root");
+  consumerDebtReplayObservers.get(forecast.replay)?.();
   observeSources(state);
   return state;
 };
@@ -1567,6 +1592,7 @@ const collectHouseholdForecastSummary = (
   let terminalRoot: AuthoritativeState | undefined;
   let forecast: HouseholdForecastSummaryResult | undefined;
   let verifyMedicareRelease: (() => void) | undefined;
+  let verifyConsumerDebtRelease: (() => void) | undefined;
   try {
     const result = runCompiledHouseholdProjectionInternal({
       compiled: { ...kernel.executable, executionKernel: kernel }, runContext,
@@ -1584,18 +1610,20 @@ const collectHouseholdForecastSummary = (
           runtime: operationRuntime(state),
           state: cloneAuthoritativeState(state), primitiveState: createPrimitiveRuntimeStateStore(primitiveState) }));
       },
-    }, undefined, privateComparison, verify => { verifyMedicareRelease = verify; });
+    }, undefined, privateComparison, verify => { verifyMedicareRelease = verify; }, verify => { verifyConsumerDebtRelease = verify; });
     forecast = Object.freeze({ ...result, resultTier: "summary", periods: Object.freeze(summaries),
       replay: Object.freeze({ kernel, runContext }) });
     forecastCheckpoints.set(forecast, Object.freeze(checkpoints));
     forecastTerminalRoots.set(forecast.replay, terminalRoot ?? cloneAuthoritativeState(result.state));
     if (verifyMedicareRelease) mixedReplayWageObservers.set(forecast.replay, verifyMedicareRelease);
+    if (verifyConsumerDebtRelease) consumerDebtReplayObservers.set(forecast.replay, verifyConsumerDebtRelease);
     performance.counters({ replayCheckpointsRetained: checkpoints.length, summaryPeriodsRetained: summaries.length });
   } finally {
     performance.finish();
   }
   if (!privateComparison && verifyMedicareRelease) {
     verifyMedicareRelease();
+    verifyConsumerDebtRelease?.();
     observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
   }
   return forecast;

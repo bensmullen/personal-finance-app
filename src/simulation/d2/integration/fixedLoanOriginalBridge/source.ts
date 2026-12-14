@@ -127,12 +127,12 @@ registerFixedLoanPostingAuthority((e, tx) => {
     if (e.liabilityId !== (interest ? contract.interestPayableLiabilityId : contract.principalLiabilityId)) return false;
     if (k.kind === "interest_recognition") return e.amount.equals(payment.currentInterest) && e.authorizedTotal.equals(payment.currentInterest);
     if (k.route.publisherId !== payment.bank.publisherId || k.route.sourceId !== payment.bank.sourceId) return false;
-    const bankAmount = k.kind === "extra_principal" ? payment.extra?.authorizedAmount : payment.interestDue.plus(payment.principalDue);
-    if (bankAmount === undefined) return false;
+    const bankAmount = k.kind === "extra_principal" ? e.amount : payment.interestDue.plus(payment.principalDue);
     const bank = e.original.version === "fixed-loan-original-reference/v2"
       ? qualifyConsumerDebtBank(e.original.binding, e.original.run, c, bankAmount)
       : checkHouseholdBankDebitAdmission(payment.bank.publisherId, payment.bank.sourceId, c);
     if (bank.kind !== "qualified" || bank.inventoryDigest !== k.bankInventoryDigest || !same(bank.pin, k.route)) return false;
+    if (("authorizationId" in bank ? bank.authorizationId : undefined) !== k.bankAuthorizationId) return false;
     if (k.kind === "extra_principal") return payment.extra !== undefined &&
       c.eventId === `liability-extra:${payment.extra.instructionId}:${e.occurrenceId}` &&
       tx.id === `tx:extra-principal:${payment.extra.instructionId}:${c.eventAt}` &&
@@ -238,7 +238,7 @@ function readFixedLoanOriginal(query: FixedLoanOriginalQuery) {
 export function qualifyFixedLoanOriginal(query: FixedLoanOriginalQuery) {
   const original = readFixedLoanOriginal(query);
   observeFixedLoanOriginal("lender", canonicalSerialize(query), original.digest,
-    () => readFixedLoanOriginal(query).digest);
+    () => readFixedLoanOriginal(query).digest, query.eventAt);
   return original;
 }
 

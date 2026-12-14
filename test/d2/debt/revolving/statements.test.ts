@@ -83,6 +83,26 @@ describe("D2-B ordinary credit-card statement proposals", () => {
     expect(result.diagnostics.map(row => row.diagnosticCode)).toContain("STATEMENT_MISMATCH");
   });
 
+  it("keeps independent refunds linked to earlier issuer purchases", () => {
+    const { payment: _payment, allocationPolicy: _allocation, ...original } = card();
+    const purchase = { ...posting("purchase", "100"), kind: "purchase" as const };
+    const refund = { ...posting("refund", "30", "2025-12-11"), kind: "refund" as const, originalPurchasePostingId: purchase.postingId };
+    const evaluateOriginal = (transactions: readonly CardPosting[], total = "1070") => proposeCreditCardRecognition({ period: cycle,
+      cards: [{ ...original, transactions, charges: [], statementPrincipal: money(total), statementTotal: money(total), statementInterest: money("0") }] });
+    const recognized = evaluateOriginal([refund, purchase]);
+    expect(recognized.statementCoverage).toBe("complete");
+    expect(recognized.proposals[0]?.recognitionProposals.map(row => [row.kind, row.grossAmount.amount.toString(), row.originalPurchasePostingId])).toEqual([
+      ["uncommitted_expense", "100", undefined], ["uncommitted_expense_reversal", "30", purchase.postingId],
+    ]);
+    const { originalPurchasePostingId: _link, ...unmatched } = refund;
+    for (const invalid of [evaluateOriginal([unmatched, purchase]),
+      evaluateOriginal([{ ...refund, effectiveAt: civilDate("2025-12-09") }, purchase]),
+      evaluateOriginal([purchase, { ...refund, amount: money("100.01") }], "999.99")]) {
+      expect(invalid.proposals).toEqual([]);
+      expect(invalid.diagnostics.map(row => row.diagnosticCode)).toContain("REFUND_ORIGINAL_REQUIRED");
+    }
+  });
+
   it("uses conditional credit_card_revolve economics with separate synthetic minimum evidence", () => {
     const f = catalog.cases.find(c => c.id === "credit_card_revolve")!;
     const c = card(); const principal = cents(f.input.amounts.openingPrincipalCents!);

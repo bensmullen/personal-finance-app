@@ -1,14 +1,18 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { assertBalanced } from "../../../src/accounting/index.js";
+import { generatedOccurrenceKey } from "../../../src/identity/index.js";
 import { comparePersonalScenarios, createSyntheticPersonalDraft, runPersonalForecast, type PersonalDraft } from "../../../src/application/index.js";
 import { compileLiabilities, type LiabilityExecutionProfile } from "../../../src/application/compiler/index.js";
 import { mortgageFundingContext } from "../../../src/application/compiler/mortgageFundingPresentation.js";
 import { authorMortgageExtra, authorMortgageRefinance } from "../../../src/application/compiler/mortgageLifecycle.js";
 import { createRunContext, runId, scenarioId } from "../../../src/simulation/run.js";
+import { registerConsumerDebtPublisher } from "../../../src/simulation/d2/integration/b1Shared/originals.js";
+import type { ConsumerDebtSourceBinding } from "../../../src/simulation/d2/integration/b1Shared/references.js";
 import { runVerticalSlice4 } from "../../../src/simulation/verticalSlice4.js";
 import { instant, utcMonthlyPeriods } from "../../../src/time/index.js";
 import { USD, money, sumMoney } from "../../../src/values/index.js";
+import { executeForecastWorkerRequest } from "../../../ui/forecast/execute.js";
 import { catalogSchema } from "../../fixtures/d2/schema.js";
 
 const catalog = catalogSchema.parse(JSON.parse(readFileSync(new URL("../../fixtures/d2/catalog.json", import.meta.url), "utf8")));
@@ -73,6 +77,87 @@ const expectGate = (draft: PersonalDraft, code: string, profiles = [profile()], 
 };
 
 describe("D2-B phase 1 canonical fixed consumer-loan admission", () => {
+  it.each([
+    { family: "auto", cash: "1000", ending: "4580.76", paid: "394.24", extraPaid: "25", payable: "0" },
+    { family: "student", cash: "444.23", ending: "5000", paid: "0", extraPaid: "0", payable: "50" },
+    { family: "auto", cash: "469.23", ending: "4605.76", paid: "394.24", extraPaid: "0", payable: "0" },
+  ] as const)("binds $family originals and exact BANK permissions through the standalone application", expected => {
+    const draft = model(expected.family, "5000", "0.12", expected.cash);
+    const profileWithExtra = profile({ totalPayments: 12, extraPrincipalPayments: [extra("25")] });
+    const preview = compile(draft, [profileWithExtra]);
+    const loan = preview.input.loans[0]!;
+    const run = { ...context(), runId: runId(draft.modelId) };
+    const at = instant("2026-01-15T00:00:00.000Z");
+    const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: expected.family,
+      liabilityId: ids.debt, householdId: ids.household, personId: ids.person, legalOwnerId: loan.ownerId,
+      bankAccountId: ids.cash, scenarioId: ids.scenario, issuerId: "test-servicer", issuerAccountId: ids.debt,
+      issuer: { publisherId: `fixed-test-lender-${expected.family}-${expected.cash}`, locator: "test-contract", revisionId: "1" },
+      bank: { publisherId: `fixed-test-bank-${expected.family}-${expected.cash}`, locator: "test-bank", revisionId: "1" } };
+    const { runId: identity, scenarioId: selected, asOf, dataCutoff, simulationStart, simulationEnd } = run;
+    const runScope = { runId: identity, scenarioId: selected, asOf, dataCutoff, simulationStart, simulationEnd };
+    const reference = { version: "fixed-loan-original-reference/v2", publisherId: binding.issuer.publisherId,
+      lenderId: binding.issuerId, lenderAccountId: binding.issuerAccountId, contractSourceId: binding.issuer.locator, binding, run: runScope };
+    const revision = { revisionId: "1", status: "active" as const, publishedAt: instant("2025-12-20T11:17:00.000Z"),
+      knownAt: instant("2025-12-20T13:38:00.000Z"), effectiveFrom: simulationStart, effectiveUntil: simulationEnd };
+    let revoked = false;
+    let issuerReads = 0;
+    registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
+      issuerReads++;
+      if (query.run.runId !== identity || query.eventAt !== at) return undefined;
+      return { version: "b1-debt-original-inventory/v1", query, kind: "issuer", checkedAt: asOf, completeThrough: dataCutoff,
+        completeness: "complete", revisions: revoked ? [{ ...revision, status: "revoked" }] : [{ ...revision, original: {
+          contractHistory: [{ ...revision, original: { reference, householdId: ids.household, borrowerId: ids.person,
+            loanId: loan.id, legalOwnerId: loan.ownerId, principalLiabilityId: ids.debt, interestPayableLiabilityId: loan.interestPayableLiabilityId,
+            debtFamily: expected.family, originalPrincipal: money("5000"), annualRate: loan.annualRate, totalPayments: 12, paymentSchedule: loan.paymentSchedule } }],
+          paymentHistory: [{ ...revision, original: { sourceId: "first-payment", contractSourceId: "test-contract", eventAt: at, taxYear: 2026,
+            contractualPayment: money("444.24"), currentInterest: money("50"), interestDue: money("50"), principalDue: money("394.24"),
+            bank: { publisherId: binding.bank.publisherId, sourceId: "test-bank", accountId: ids.cash },
+            extra: { instructionId: uuid(80), authorizedAmount: money("25") } } }],
+        } }] };
+    } });
+    const instruction = loan.extraPrincipalPayments![0]!;
+    const scheduled = generatedOccurrenceKey({ scenarioId: selected, primitiveInstanceId: loan.primitiveIds.schedule,
+      scheduledAt: at, semanticEffectType: "liability-payment", economicTargetId: loan.principalLiabilityId });
+    const optional = generatedOccurrenceKey({ scenarioId: selected, primitiveInstanceId: instruction.primitiveInstanceId,
+      scheduledAt: at, semanticEffectType: "extra-principal-payment", economicTargetId: loan.principalLiabilityId });
+    const authorizations = [
+      { authorizationId: "required", eventId: `liability-required:${loan.id}:${scheduled}`, amount: money("444.24") },
+      { authorizationId: "optional", eventId: `liability-extra:${instruction.id}:${optional}`, amount: money("25") },
+    ];
+    let bankDay = at;
+    registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => {
+      if (query.run.runId !== identity || query.eventAt !== at) return undefined;
+      const auth = authorizations.find(row => row.eventId === query.bankEvent?.eventId);
+      return { version: "b1-debt-original-inventory/v1", query, kind: "bank", checkedAt: asOf, completeThrough: dataCutoff,
+        completeness: "complete", revisions: [{ ...revision, original: { householdId: ids.household, personId: ids.person,
+          accountId: ids.cash, accountOwnerId: preview.openingState.accounts[ids.cash]!.ownerId, accountKind: "checking",
+          ...(auth === undefined ? {} : { authorization: { ...auth, eventAt: bankDay, direction: "debit" } }) } }] };
+    } });
+    const configured = { ...forecastRequest([profileWithExtra]), consumerDebtSources: [binding] };
+    expect(compileLiabilities(draft, { ...request([profileWithExtra]), consumerDebtSources: [binding] }).status).toBe("compiled");
+    expect(issuerReads).toBe(0);
+    const result = runPersonalForecast(draft, configured);
+    expect(result).toMatchObject({ status: "completed", scope: "liabilities", liabilityOccurrences: [{
+      contractualPayment: { amount: "444.24" }, currentInterestExpense: { amount: "50" },
+      scheduledPrincipalPaid: { amount: expected.paid }, extraPrincipalPaid: { amount: expected.extraPaid },
+      endingPrincipal: { amount: expected.ending }, outstandingInterest: { amount: expected.payable },
+    }] });
+    expect(issuerReads).toBeGreaterThan(0);
+    if (expected.cash === "1000") {
+      bankDay = instant("2026-01-16T00:00:00.000Z");
+      expect(runPersonalForecast(draft, configured)).toMatchObject({ status: "incomplete", liabilityOccurrences: [],
+        diagnostics: expect.arrayContaining([expect.objectContaining({ code: "B1_DEBT_ORIGINAL_NOT_ADMITTED" })]) });
+      bankDay = at;
+    }
+    let clockReads = 0;
+    const response = executeForecastWorkerRequest({ operation: "standalone_forecast", requestId: 1, model: draft, request: configured }, {
+      now: () => { if (++clockReads === 2) revoked = true; return clockReads; },
+    });
+    expect(response.outcome).toBe("error");
+    expect(runPersonalForecast(draft, configured)).toMatchObject({ status: "incomplete",
+      liabilityOccurrences: [], diagnostics: expect.arrayContaining([expect.objectContaining({ code: "B1_DEBT_ORIGINAL_NOT_ADMITTED" })]) });
+  });
+
   it.each(["auto_zero_rate", "student_standard", "auto_final_interest", "consumer_extra_payoff"])("matches independent %s accounting for identical terms", id => {
     const fixture = catalog.cases.find(item => item.id === id)!;
     const { amounts, terms } = fixture.input;

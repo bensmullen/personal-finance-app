@@ -387,6 +387,7 @@ export type PersonalHouseholdForecastReadModel =
   | ({
       readonly scope: "household";
       readonly status: "completed" | "incomplete";
+      readonly requiresConsumerDebtObservation?: true;
       readonly projectedLaw?: CompiledHouseholdProjection["projectedLaw"];
       readonly diagnosticCatalogs?: ForecastCatalogTable;
       readonly points: readonly HouseholdForecastPoint[];
@@ -854,6 +855,7 @@ const toReadModel = (
   return Object.freeze({
     scope: "household",
     status: result.status,
+    ...(modeledPayroll?.version === "b1-household-model-replay/v1" ? { requiresConsumerDebtObservation: true as const } : {}),
     diagnosticCatalogs: transport.table(),
     requestedHorizon: result.requestedHorizon,
     ...(result.reachedThrough === undefined
