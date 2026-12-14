@@ -1,6 +1,6 @@
 import { readSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validatePath, validateRecord, validateScopeCensus } from './contracts.mjs';
 import { advisorySubject, checkStoppedCheckpoint, ciRepairBody, covers, routeDecision, scopeOnlyBody, validCIBinding } from './decision-routing.mjs';
@@ -334,7 +334,7 @@ async function cli([mode, evidencePath, evidenceDigest, parserPath, parserDigest
   return index?.reason ? { ...result, discoveryReason: index.reason } : result;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   try {
     const result = await cli(process.argv.slice(2));
     process.stdout.write(canonicalJson(result, byteLimit) + '\n');
