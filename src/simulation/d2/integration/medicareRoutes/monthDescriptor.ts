@@ -5,7 +5,7 @@ import { medicareRouteInventoryKey, type HouseholdBankEventContext, type Househo
   type MedicareRouteDueExpectation } from "../../../../state/index.js";
 import { claimId } from "../../../../semantics/identity.js";
 import { instant } from "../../../../time/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { immutableConfiguration, matchesCapturedSourceData } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { MedicareObligation } from "../../health/medicare/coordination/index.js";
 import { irmaaOriginalDigest } from "../../health/medicare/originalBinding/index.js";
@@ -65,6 +65,8 @@ export interface MedicareRouteMonthDescriptor extends Omit<MedicareRouteNativeMo
 }
 export interface QualifiedMedicareRouteMonth extends QualifiedMedicareRouteEventPlan {
   readonly descriptor: MedicareRouteMonthDescriptor;
+  readonly expenseLineage: readonly string[];
+  readonly expected: readonly MedicareRouteDueExpectation[];
 }
 
 type Observation = Pick<RunContext, "asOf" | "dataCutoff">;
@@ -264,7 +266,7 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     reference, runId, scenarioId, eventPlanDigest: plan.digest, ssa: ordered(ssa), bank: ordered(bank) };
   const descriptor = immutableConfiguration({ ...facts,
     digest: irmaaOriginalDigest({ domain: facts.version, orderedDescriptor: canonicalSerialize(facts) }) });
-  need(claimed === undefined || canonicalSerialize(claimed) === canonicalSerialize(descriptor),
+  need(claimed === undefined || matchesCapturedSourceData(descriptor, claimed),
     "Historical native Medicare month descriptor differs from independent reconstruction");
   const monthKey = descriptor.monthKey;
   const due = { version: "medicare-route-due/v1", monthKey } as const;
@@ -310,6 +312,9 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     for (const check of checks) check();
     verifyRoute();
   };
-  verify();
-  return Object.freeze({ descriptor, plan, verify, expected });
+  const expenseLineage = Object.freeze([...new Set([
+    ...source.document.request.premiums.coverages.flatMap(coverage => [coverage.id, coverage.quote.quoteId]),
+    ...source.obligations.flatMap(obligation => [obligation.claimId, `d2:medicare-bank-key:${obligation.claimId}`]),
+  ])]);
+  return Object.freeze({ descriptor, plan, verify, expected: immutableConfiguration(expected), expenseLineage });
 }

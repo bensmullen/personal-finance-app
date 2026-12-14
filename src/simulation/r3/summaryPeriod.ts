@@ -1,4 +1,4 @@
-import type { AuthoritativeState } from "../../state/index.js";
+import { isMixedMedicareAuthorityParticipant, outstandingExpenseClaimsAmount, type AuthoritativeState } from "../../state/index.js";
 import { createStatementFlowAccumulator, deriveStatementsFromFlows } from "../../statements/index.js";
 import { mergeTraceRefs } from "../../lineage/index.js";
 import { Money, type Currency } from "../../values/index.js";
@@ -18,6 +18,7 @@ export const createHouseholdSummaryPeriod = (period: Period, opening: Authoritat
   mergeCapabilitiesForRun = mergeOutputCapabilities): HouseholdForecastSummaryPeriod => {
   const operations = facts.flatMap(fact => fact.summary === undefined ? [] : [fact.summary]);
   const cash = operations.flatMap(op => op.cash === undefined ? [] : [op.cash]);
+  const mixed = kernel.executable.participants?.some(isMixedMedicareAuthorityParticipant) === true;
   const investments = operations.flatMap(op => op.investment === undefined ? [] : [op.investment]);
   const debts = operations.flatMap(op => op.debt === undefined ? [] : [op.debt]);
   const flows = createStatementFlowAccumulator(currency);
@@ -55,9 +56,9 @@ export const createHouseholdSummaryPeriod = (period: Period, opening: Authoritat
     liquidityShortfalls: Object.freeze([...cash.flatMap(op => op.liquidityShortfalls), ...debts.flatMap(op => op.liquidityShortfalls), ...facts.flatMap(op => op.liquidityShortfalls ?? [])]),
     explanationBindings: Object.freeze({ sources: mergeTraceRefs(...operations.map(op => op.evidence.sources), extension.sources) ?? Object.freeze([]),
       rules: Object.freeze(rules), assumptions: Object.freeze(assumptions), events: Object.freeze(events) }),
-    ...(cash.length === 0 ? {} : { recurringIncomeRecognized: sum(cash.map(op => op.recurringIncomeRecognized)),
+    ...(cash.length === 0 && !mixed ? {} : { recurringIncomeRecognized: sum(cash.map(op => op.recurringIncomeRecognized)),
       recurringExpenseRecognized: sum(cash.map(op => op.recurringExpenseRecognized)), expenseCashSettlement: sum(cash.map(op => op.expenseCashSettlement)),
-      outstandingExpenseObligations: cash[cash.length - 1]!.outstandingExpenseObligations }),
+      outstandingExpenseObligations: mixed ? outstandingExpenseClaimsAmount(closing, currency) : cash.at(-1)!.outstandingExpenseObligations }),
     ...(investments.length === 0 ? {} : { contributionPrincipal: sum(investments.map(op => op.contributionPrincipal)),
       investmentFees: sum(investments.map(op => op.fees)), unrealizedGain: sum(investments.map(op => op.unrealizedGain)) }),
     ...(debts.length === 0 ? {} : { interestExpense: sum(debts.map(op => op.interestExpense)), principalReduction: principalBefore.minus(principalAfter),

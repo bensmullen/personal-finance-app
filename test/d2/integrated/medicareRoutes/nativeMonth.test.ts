@@ -9,12 +9,12 @@ import { runHouseholdKernel } from "../../../../src/simulation/householdExecutio
 import { attachMedicareBank, type MedicareBankInput } from "../../../../src/simulation/d2/integration/medicareBank/index.js";
 import {
   prepareMedicareRouteMonthDescriptor as prepare, qualifyMedicareRouteMonthDescriptor as qualify,
-  qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor,
+  qualifyMedicareRouteOriginal, type MedicareRouteMonthDescriptor, type MedicareRouteOriginalInventory,
 } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
-import { irmaaOriginalDigest, proposeOriginalIrmaa } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
+import { irmaaOriginalDigest, proposeOriginalIrmaa, type IrmaaOriginals } from "../../../../src/simulation/d2/health/medicare/originalBinding/index.js";
 import type { MedicareCoordinationRequest } from "../../../../src/simulation/d2/health/medicare/coordination/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
-import { money } from "../../../../src/values/index.js";
+import { decimal, money, Ratio } from "../../../../src/values/index.js";
 import { bank, fixture, household, person, uuid } from "../medicareBank/scenario.js";
 import { nativeIrmaaFixture } from "../medicareBank/irmaaScenario.js";
 import { bankOnCollectionDay, nativeMonthBook } from "./nativeMonthScenario.js";
@@ -25,6 +25,7 @@ const first = book.author();
 const inverse = book.author("2026-06", [{ ssaParts: ["part_d"], bankPayer: 1 }, { grant: true }]);
 const none = book.author("2026-06", [{ elected: [] }]);
 const noEvents = book.author("2026-06", [{ elected: [], award: false }]);
+const exactCola = book.author("2026-06", [{ elected: [], ssaColaFactor: "1" }]);
 const excludedRoster = (memberId: string) => (r: MedicareCoordinationRequest): MedicareCoordinationRequest => ({
   ...r, premiums: { ...r.premiums, memberIds: [memberId] }, irmaa: { ...r.irmaa, personIds: [memberId] },
   inventories: r.inventories.map(row => ({ ...row, personId: memberId })),
@@ -58,6 +59,8 @@ book.install();
 const reject = (read: () => unknown) => expect(read).toThrow(ValidationError);
 const cold = (d: MedicareRouteMonthDescriptor) => JSON.parse(JSON.stringify(d)) as MedicareRouteMonthDescriptor;
 const shaZero = `sha256:${"0".repeat(64)}`;
+const counterfeitArray = <T>(items: readonly T[]): readonly T[] =>
+  Object.create(Array.prototype, Object.getOwnPropertyDescriptors(items as object)) as readonly T[];
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
@@ -93,6 +96,152 @@ describe("native Medicare month observation", () => {
     expect(encoded).not.toMatch(/"recognition"|"settlement"|"journal"|"paidExpenseBinding"|"taxReturnRef"|"surchargeOriginals"|"deductionTerms"/);
   });
 
+  it("reobserves exact route values and validates reordered or malformed publisher replies", () => {
+    const { publishers, input } = first;
+    const { verify } = prepare(input);
+    const control = (edit: (quote: MedicareCoordinationRequest["premiums"]["coverages"][number]["quote"]) => unknown) =>
+      (inventory: MedicareRouteOriginalInventory): MedicareRouteOriginalInventory => ({ ...inventory,
+        originals: inventory.originals.map(original => {
+          const { document } = original, { request } = document, { premiums } = request;
+          return { ...original, document: { ...document, request: { ...request, premiums: { ...premiums,
+            coverages: premiums.coverages.map(coverage => ({ ...coverage, quote: edit(coverage.quote) as typeof coverage.quote })),
+          } } } };
+        }),
+      });
+    publishers.controls.route = inventory => ({ ...inventory, originals: inventory.originals.map(original => {
+      const { document } = original, { request } = document;
+      return { ...original, document: { ...document, irmaaPins: [...document.irmaaPins].reverse(), request: { ...request,
+        premiums: { ...request.premiums, coverages: [...request.premiums.coverages].reverse() },
+      } } };
+    }) });
+    expect(verify).not.toThrow();
+    publishers.controls.route = control(quote => ({ ...quote, gross: money(quote.gross.amount.toString()) }));
+    expect(verify).not.toThrow();
+    let accesses = 0;
+    try {
+      for (const edit of [
+        control(quote => ({ ...quote, gross: quote.gross.plus(money("0.00001")) })),
+        control(quote => ({ ...quote, extra: true })),
+        control(quote => ({ ...quote, [Symbol("extra")]: true })),
+        control(quote => Object.defineProperty({ ...quote }, "hidden", { value: true })),
+        control(quote => Object.defineProperty({ ...quote }, "gross", { get: () => { accesses++; return quote.gross; } })),
+        control(quote => ({ ...quote, gross: { amount: quote.gross.amount, currency: quote.gross.currency } })),
+        control(quote => ({ ...quote, gross: Object.freeze(Object.assign(Object.create(Object.getPrototypeOf(quote.gross)), quote.gross)) })),
+      ]) {
+        const before = publishers.meter.route.reads;
+        publishers.controls.route = edit;
+        reject(verify);
+        expect(publishers.meter.route.reads).toBe(before + 1);
+      }
+      expect(accesses).toBe(0);
+    } finally { delete publishers.controls.route; }
+  });
+
+  it("classifies missing and invalid route inventories on independent historical and current rereads", () => {
+    const { publishers, input } = first;
+    const { descriptor } = prepare(input);
+    const check = (read: () => void, message: string, reads: number) => {
+      const before = publishers.meter.route.reads;
+      let failure: unknown;
+      try { read(); } catch (error) { failure = error; }
+      expect(failure).toBeInstanceOf(ValidationError);
+      expect((failure as ValidationError).issues).toEqual([expect.objectContaining({
+        code: "MEDICARE_ROUTE_ORIGINAL_NOT_ADMITTED", entityType: "medicare_route", severity: "error", message,
+      })]);
+      expect(publishers.meter.route.reads).toBe(before + reads);
+    };
+    for (const [at, reads] of [[input.reference.query.asOf, 1], [observation.asOf, 2]] as const) {
+      try {
+        const { verify } = qualify(descriptor, observation);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? undefined : inventory;
+        check(verify, "Complete route publisher inventory required", reads);
+        check(() => qualify(descriptor, observation), "Complete route publisher inventory required", reads);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? { ...inventory, originals: [] } : inventory;
+        check(verify, "Incomplete, foreign or stale original route inventory", reads);
+        publishers.controls.route = inventory => inventory.query.asOf === at ? { ...inventory,
+          originals: inventory.originals.map(original => ({ ...original, status: "withdrawn" })),
+        } : inventory;
+        check(verify, "Competing, ambiguous or withdrawn Medicare route original", reads);
+      } finally { delete publishers.controls.route; }
+    }
+  });
+
+  it("requires genuine nested route arrays at initial, current and release observations", () => {
+    const { publishers, input } = first;
+    const { descriptor, verify } = prepare(input, observation);
+    const edit = (asOf: typeof observation.asOf, reorder: boolean, counterfeit: boolean) =>
+      (inventory: MedicareRouteOriginalInventory): MedicareRouteOriginalInventory => {
+        if (inventory.query.asOf !== asOf) return inventory;
+        return { ...inventory, originals: inventory.originals.map(original => {
+          const { document } = original;
+          const irmaaPins = reorder ? [...document.irmaaPins].reverse() : document.irmaaPins;
+          return { ...original, document: { ...document, irmaaPins: counterfeit ? counterfeitArray(irmaaPins) : irmaaPins } };
+        }) };
+      };
+    try {
+      for (const at of [input.reference.query.asOf, observation.asOf]) {
+        publishers.controls.route = edit(at, true, false);
+        expect(qualify(descriptor, observation).descriptor).toEqual(descriptor);
+        expect(verify).not.toThrow();
+        for (const reorder of [false, true]) {
+          publishers.controls.route = edit(at, reorder, true);
+          expect(() => qualify(descriptor, observation)).toThrow("Expected a route original array");
+          expect(verify).toThrow("Expected a route original array");
+        }
+      }
+    } finally { delete publishers.controls.route; }
+  });
+
+  it("rejects a same-revision edit inside a reused shallow-frozen publisher reply", () => {
+    const { publishers, input } = first;
+    let reply: MedicareRouteOriginalInventory | undefined;
+    let changePremium: (() => void) | undefined;
+    publishers.controls.route = inventory => {
+      if (reply !== undefined) return reply;
+      const publication = inventory.originals[0]!;
+      const premiums = { ...publication.document.request.premiums };
+      const request = Object.freeze({ ...publication.document.request, premiums });
+      const document = Object.freeze({ ...publication.document, request });
+      reply = Object.freeze({ ...inventory, originals: Object.freeze([
+        Object.freeze({ ...publication, document }), ...inventory.originals.slice(1),
+      ]) });
+      changePremium = () => {
+        premiums.coverages = premiums.coverages.map(coverage => ({ ...coverage,
+          quote: { ...coverage.quote, gross: coverage.quote.gross.plus(money("0.01")) },
+        }));
+      };
+      return reply;
+    };
+    try {
+      const { verify } = prepare(input);
+      changePremium!();
+      reject(verify);
+      reject(() => prepare(input));
+    } finally { delete publishers.controls.route; }
+  });
+
+  it("refuses a same-revision A1 decimal change on its fresh publisher read", () => {
+    const { publishers, input } = exactCola;
+    const { verify } = prepare(input);
+    const edit = (change: string) => (history: NonNullable<ReturnType<typeof publishers.a1.readOriginals>>) => ({ ...history,
+      originals: history.originals.map(original => ({ ...original, recipient: { ...original.recipient,
+        quotes: original.recipient.quotes.map(quote => {
+          const cola = quote.award.cola!;
+          expect(cola.changes).toHaveLength(1);
+          return { ...quote, award: { ...quote.award, cola: { ...cola, changes: cola.changes.map(entry => ({
+            ...entry, factor: new Ratio(entry.factor.value.plus(decimal(change))),
+          })) } } };
+        }),
+      } })),
+    });
+    try {
+      publishers.controls.a1 = edit("0");
+      expect(verify).not.toThrow();
+      publishers.controls.a1 = edit("0.000001");
+      reject(verify);
+    } finally { delete publishers.controls.a1; }
+  });
+
   it("observes legal originals on both event dates with separate candidate digests and the same selected sources", () => {
     const premiumPin = first.document.irmaaPins.find(p => p.query.part === "part_d")!;
     const collection = { ...premiumPin.query, eventAt: instant("2026-06-15T00:00:00.000Z") };
@@ -103,9 +252,52 @@ describe("native Medicare month observation", () => {
     expect(irmaaOriginalDigest(byDate[1])).not.toBe(premiumPin.candidateDigest);
     expect(byDate[0]!.sources).toEqual(byDate[1]!.sources);
     const dates = new Set<string>();
-    book.controls.nativeLegal = query => { dates.add(query.eventAt); return undefined; };
+    book.controls.nativeLegal = (query, registered) => { dates.add(query.eventAt); return registered; };
     prepare(first.input);
     expect(dates).toEqual(new Set([collection.eventAt]));
+    book.controls.nativeLegal = () => undefined;
+    reject(() => prepare(first.input));
+  });
+
+  it("rechecks the current SSA legal inventory through qualification and final release", () => {
+    type ReturnInventory = NonNullable<ReturnType<IrmaaOriginals["returns"]>>;
+    const { input } = first;
+    const pin = first.document.irmaaPins.find(p => p.query.part === "part_d")!;
+    let edit: (inventory: ReturnInventory) => ReturnInventory | undefined = inv => inv;
+    let reads = 0;
+    book.controls.nativeLegal = (q, registered) => q.coverageId === pin.query.coverageId &&
+      q.knownAt === observation.dataCutoff ? { ...registered, returns: (...args) => {
+        reads++;
+        const inv = registered.returns(...args);
+        return inv && edit(inv);
+      } } : registered;
+    const { descriptor, verify } = prepare(input, observation);
+    const forged = (inv: ReturnInventory) => ({ ...inv, originals: counterfeitArray(inv.originals) });
+    for (const at of [1, 2]) {
+      reads = 0;
+      edit = inv => reads === at ? forged(inv) : inv;
+      reject(() => qualify(descriptor, observation));
+      expect(reads).toBe(at);
+    }
+    let accesses = 0;
+    for (const replace of [
+      forged,
+      (inv: ReturnInventory) => ({ ...inv, originals: inv.originals.map(doc => ({ ...doc, value: {
+        ...doc.value, income: { ...doc.value.income, magi: doc.value.income.magi.plus(money("0.01")) },
+      } })) }),
+      (inv: ReturnInventory) => Object.defineProperty({ ...inv }, "originals", {
+        get: () => { accesses++; return inv.originals; },
+      }),
+      () => undefined,
+    ]) {
+      const before = reads;
+      edit = replace;
+      expect(verify).toThrow("IRMAA original inventory changed after reconciliation");
+      expect(reads).toBe(before + 1);
+    }
+    expect(accesses).toBe(0);
+    edit = inv => inv;
+    expect(verify).not.toThrow();
   });
 
   it("supports inverse routes and another named payer, with deterministic native event order", () => {
@@ -356,7 +548,7 @@ describe("native Medicare month observation", () => {
     for (const legal of [changedReturns, changedEnrollment]) {
       const candidate = proposeOriginalIrmaa({ events: [collection], originals: legal, deaths: [] }).candidates[0]!;
       expect(candidate.monthlySurcharge).toEqual(money("30"));
-      book.controls.nativeLegal = q => q.coverageId === query.coverageId ? legal : undefined;
+      book.controls.nativeLegal = (q, registered) => q.coverageId === query.coverageId ? legal : registered;
       book.controls.medicare = inv => ({ ...inv, originals: inv.originals.map(o => ({ ...o, document: { ...o.document,
         surchargeOriginals: o.document.surchargeOriginals.map(pin => pin.query.part === "part_d"
           ? { ...pin, candidateDigest: irmaaOriginalDigest(candidate) } : pin) } })) });

@@ -3,7 +3,7 @@ import { ValidationError } from "../diagnostics/index.js";
 import { domainId } from "../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../lineage/index.js";
 import { emptyTaxIncome, taxBalanceIds } from "./tax/participant.js";
-import { applyAccountingTransactionAtomically, cloneAuthoritativeState } from "../state/index.js";
+import { applyAccountingTransactionAtomically, cloneAuthoritativeState, registerDomainMechanicsOwnership } from "../state/index.js";
 import { instant } from "../time/index.js";
 import { effectiveCompoundingPeriodReturn } from "../primitives/evaluation.js";
 import { decimal, Currency, Money, Quantity, Rate, rateConvention, RoundingPolicy, SHARE, Unit } from "../values/index.js";
@@ -304,6 +304,9 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
       ...(operation.kind === "indirect_deposit" && (transactions.length || taxDiagnostics.length) ? { resolvedTaxDiagnosticSourceIds: [operation.linkedOperationId!] } : {}) } };
 };
 
+const ownedDomainMechanicsParticipants = new WeakSet<object>();
+registerDomainMechanicsOwnership(participant => ownedDomainMechanicsParticipants.has(participant));
+
 export const createDomainMechanicsParticipant = (configuration: DomainMechanicsInput): HouseholdKernelParticipant => {
   const input = immutableConfiguration(configuration);
   if (new Set(input.operations.map(item => item.id)).size !== input.operations.length) fail("DOMAIN_ID_DUPLICATE", "Each operation requires one stable identity.");
@@ -313,7 +316,7 @@ export const createDomainMechanicsParticipant = (configuration: DomainMechanicsI
     holdings: [...input.holdings].sort((a, b) => a.id.localeCompare(b.id)),
     operations: [...input.operations].sort((a, b) => a.id.localeCompare(b.id)),
   });
-  return Object.freeze({ id: "domain_mechanics", version: "d1b-v1", portableCodec: "domain-mechanics/v1", economicInputs,
+  const participant: HouseholdKernelParticipant = Object.freeze({ id: "domain_mechanics", version: "d1b-v1", portableCodec: "domain-mechanics/v1", economicInputs,
     observe: (_descriptor, facts, runtime) => {
       if (!facts.acquiredLots?.length) return runtime;
       const prior = (runtime.domainMechanics as DomainRuntime | undefined) ?? openingRuntime(input);
@@ -329,6 +332,8 @@ export const createDomainMechanicsParticipant = (configuration: DomainMechanicsI
       execute: opening => executeDomainOperation(opening, input, operation),
     })) }),
   } satisfies HouseholdKernelParticipant);
+  ownedDomainMechanicsParticipants.add(participant);
+  return participant;
 };
 registerHouseholdParticipantCodec({ codec: "domain-mechanics/v1", restore: input => createDomainMechanicsParticipant(input as DomainMechanicsInput) });
 
