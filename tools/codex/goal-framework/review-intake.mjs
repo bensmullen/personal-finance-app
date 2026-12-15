@@ -1,7 +1,7 @@
 import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { codeOf, githubEvidenceProvider, inspectEvidenceZip, pinContents, readCheckoutObservation } from '../../ci/goal-framework-evidence.mjs';
 import { shardCounts } from '../../ci/test-shard-config.mjs';
-import { mergedV3Parser, sha256 } from './authorization.mjs';
+import { defaultParserPython, mergedV3Parser, parserFailureCategory, parserPythonOptions, sha256 } from './authorization.mjs';
 import { canonicalJson, digest } from './contracts.mjs';
 import { associatedRun, reviewEvidenceBytes, reviewEvidenceSchema, validateObservation } from './events.mjs';
 import { fields, hash, positive, repository, reviewGates, sha } from './scheduler.mjs';
@@ -194,19 +194,24 @@ function companionProof(companion, { pr }) {
     issues: companion.issues.length, selectionConflict: companion.issues.includes('GATE_SELECTION_CONFLICT') };
 }
 
-async function savedIssue(provider, approved, pr, python, checkTime) {
+async function savedIssue(provider, approved, pr, { python, pythonPin }, checkTime) {
   const issue = await provider.json('/issues/' + approved.issue);
   check(issue?.number === approved.issue && issue.state === 'open' && !issue.pull_request &&
     issue.repository_url === repositoryApi && typeof issue.body === 'string' &&
     Buffer.byteLength(issue.body) <= 256 * 1024 && sha256(issue.body) === approved.issueDigest, 'SAVED_ISSUE_IDENTITY_OR_DIGEST');
   const source = await pinContents(provider, pr.base, { path: parserPath, digest: approved.parserDigest });
   checkTime(2000);
+  if (python !== defaultParserPython && python !== pythonPin?.path) {
+    throw Object.assign(new IntakeError('SAVED_V3_PARSER'), { parserDiagnostic: 'PYTHON_PIN' });
+  }
   let parsed;
   try {
     const parseSaved = mergedV3Parser({ source: new TextDecoder('utf-8', { fatal: true }).decode(source),
-      revision: pr.base, python });
+      revision: pr.base, pythonPin });
     parsed = parseSaved(issue);
-  } catch { throw new IntakeError('SAVED_V3_PARSER'); }
+  } catch (error) {
+    throw Object.assign(new IntakeError('SAVED_V3_PARSER'), { parserDiagnostic: parserFailureCategory(error) });
+  }
   check(parsed.issueBodyDigest === approved.issueDigest && parsed.parser_digest === approved.parserDigest &&
     parsed.parser_revision === pr.base && parsed.branch === pr.ref, 'SAVED_V3_BRANCH_OR_PIN');
   return { body: { id: 'github-issue:' + issue.number, digest: parsed.issueBodyDigest }, branch: parsed.branch,
@@ -214,7 +219,7 @@ async function savedIssue(provider, approved, pr, python, checkTime) {
     revision: parsed.parser_revision, taskKind: parsed.taskKind, dependencyPolicy: parsed.dependencyPolicy };
 }
 
-export async function reviewIntake(approved, { token, fetcher = fetch, python = '/usr/bin/python3',
+export async function reviewIntake(approved, { token, fetcher = fetch, python = defaultParserPython, pythonPin,
   now = Date.now, clock = () => performance.now() } = {}) {
   check(fields(approved, ['issue', 'pr', 'publisher', 'preparation', 'issueDigest', 'parserDigest']) &&
     [approved.issue, approved.pr, approved.publisher].every(positive) && sha(approved.preparation) &&
@@ -223,7 +228,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
   const checkTime = (reserve = 0) => check(clock() - started + reserve < budget.deadlineMs, 'TIMEOUT');
   const provider = githubEvidenceProvider(token, fetcher, { ...budget, expired: () => clock() - started >= budget.deadlineMs });
   let subject, saved, publisher, archive, observationRef, projected, proof, companionSummary, timer;
-  let status = 'HELD';
+  let status = 'HELD', parserDiagnostic;
   let historical = [];
   const issues = [];
   // Return facts accumulated in this invocation. Only the final projection can
@@ -243,7 +248,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
       historical = companionHistory(archive, publisher, subject, observationRef);
       proof = companionProof(archive.companion, subject);
     }
-    saved = await savedIssue(provider, approved, subject.pr, python, checkTime);
+    saved = await savedIssue(provider, approved, subject.pr, { python, pythonPin }, checkTime);
     let final;
     try { final = await readSubject(provider, approved.pr, workflowId); }
     catch (error) {
@@ -282,6 +287,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
       timer = setTimeout(() => reject(new IntakeError('TIMEOUT')), budget.deadlineMs);
     })]);
   } catch (error) {
+    if (error instanceof IntakeError && error.message === 'SAVED_V3_PARSER') parserDiagnostic = error.parserDiagnostic;
     issues.push(clock() - started >= budget.deadlineMs ? 'TIMEOUT' :
       error instanceof IntakeError ? error.message : codeOf(error));
   } finally { clearTimeout(timer); }
@@ -304,6 +310,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
     `${status}${issues.length ? ' (' + issues.join(', ') + ')' : ''}. ${action}`;
   const request = { schema: 'GF_CI_REVIEW_REQUEST_V1', key: digest(semantic), status, summary, next: action,
     delivery: 'UNAVAILABLE', review: 'NOT_REVIEWED', applicableGates: reviewGates, issues, failures,
+    ...(parserDiagnostic && { parserDiagnostic }),
     jobUrlTemplate: web + '/actions/runs/{run}/job/{job}',
     subject: { repository, issue: approved.issue, pr: approved.pr, preparation: approved.preparation,
       pull: subject?.pr ?? null, run: subject?.run ?? null },
@@ -320,11 +327,11 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
 
 if (isCliEntrypoint(import.meta.url)) {
   try {
-    const [issue, pr, publisher, preparation, issueDigest, parserDigest] = process.argv.slice(2);
+    const [issue, pr, publisher, preparation, issueDigest, parserDigest, ...options] = process.argv.slice(2);
     const id = (value) => /^[1-9]\d{0,15}$/.test(value ?? '') ? Number(value) : null;
-    check(process.argv.length === 8, 'APPROVED_INTAKE_INPUT');
+    check(parserDigest, 'APPROVED_INTAKE_INPUT');
     const result = await reviewIntake({ issue: id(issue), pr: id(pr), publisher: id(publisher), preparation,
-      issueDigest, parserDigest }, { token: process.env.GITHUB_TOKEN });
+      issueDigest, parserDigest }, { token: process.env.GITHUB_TOKEN, ...parserPythonOptions(options) });
     process.stdout.write(canonicalJson(result, requestBytes) + '\n');
     process.stderr.write(result.summary + '\n');
     if (result.status === 'HELD') process.exitCode = 1;
