@@ -11,6 +11,16 @@ interface ReplayObservation {
   readonly eventAt?: Instant;
 }
 
+type OriginalRecheck = (issuerReads?: Map<string, string>) => void;
+
+/** An exact issuer query can occur in multiple dispatches. Reuse its fresh
+ * answer only within this synchronous validation pass. BANK and lender reads
+ * retain their own boundaries. Each callback or release starts a new pass. */
+export function recheckDebtObservationPhase(checks: readonly OriginalRecheck[]): void {
+  const issuerReads = new Map<string, string>();
+  for (const check of checks) check(issuerReads);
+}
+
 /** Execution is synchronous. The scheduler shares period-local observations
  * of each exact event query across speculative work and final dispatch. */
 export function withFixedLoanOriginalObservations<T>(observations: Map<string, string>, execute: () => T): T {
@@ -44,7 +54,7 @@ function changed(owner: ReplayObservation["owner"]): never {
  * observed in discarded alternatives. Never take this inventory from the wire. */
 export function captureFixedLoanReplayObservations<T>(execute: () => T,
   keep?: (result: T, eventAt: Instant | undefined) => boolean,
-  bindActive?: (observe: (() => void) | undefined) => void): { readonly result: T; readonly recheck: () => void } {
+  bindActive?: (observe: (() => void) | undefined) => void): { readonly result: T; readonly recheck: OriginalRecheck } {
   const bank = new Map<string, ReplayObservation>(), lender = new Map<string, ReplayObservation>();
   const previous = replayCapture;
   replayCapture = (key, observation) => {
@@ -54,15 +64,20 @@ export function captureFixedLoanReplayObservations<T>(execute: () => T,
     else if (prior.digest !== observation.digest) changed(observation.owner);
     previous?.(key, observation);
   };
-  const reobserve = (observations: Iterable<ReplayObservation>) => {
-    for (const { digest, readDigest, owner } of observations)
-      if (readDigest() !== digest) changed(owner);
+  const reobserve = (observations: Iterable<readonly [string, ReplayObservation]>, issuerReads?: Map<string, string>) => {
+    for (const [key, { digest, readDigest, owner }] of observations) {
+      if (owner !== "issuer") issuerReads?.clear();
+      const reusable = owner === "issuer" ? issuerReads : undefined;
+      const actual = reusable?.get(key) ?? readDigest();
+      if (actual !== digest) changed(owner);
+      reusable?.set(key, actual);
+    }
   };
   try {
-    bindActive?.(() => { reobserve(bank.values()); reobserve(lender.values()); });
+    bindActive?.(() => { reobserve(bank); reobserve(lender); });
     const result = execute();
-    const observations = [...bank.values(), ...lender.values()].filter(row => keep?.(result, row.eventAt) ?? true);
-    return { result, recheck: () => reobserve(observations) };
+    const observations = [...bank, ...lender].filter(([, row]) => keep?.(result, row.eventAt) ?? true);
+    return { result, recheck: issuerReads => reobserve(observations, issuerReads) };
   } finally {
     replayCapture = previous;
     bindActive?.(undefined);

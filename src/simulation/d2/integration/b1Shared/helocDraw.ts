@@ -105,7 +105,10 @@ registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening, p
   const index = proposal!.movements.indexOf(movement);
   const prior = proposal!.movements[index - 1]?.operationId;
   const balanceBefore = proposal!.movements.slice(0, index).reduce((balance, row) => balance.plus(row.liabilityDelta), selected.request.openingPrincipal);
+  const fundingId = evidence.version === "b1-debt-posting/v3"
+    ? selected.request.events.find(row => row.operationId === movement.operationId)?.funding?.fundingId : undefined;
   return evidence.priorTransactionId === prior && evidence.issuerAuthorizationId === movement.authorizationId &&
+    evidence.helocFundingId === fundingId && evidence.helocServiceClaimId === undefined &&
     evidence.principalSettlementId === (movement.kind === "draw" ? undefined : settlementId(`heloc-principal:${movement.operationId}`)) &&
     evidence.balanceBefore.equals(balanceBefore) && same(evidence.bank, bankEvidence(query, movement)?.proof);
 });
@@ -157,6 +160,7 @@ function helocParticipant(configuration: ConsumerDebtParticipantConfiguration, c
           principal = principal.plus(movement.liabilityDelta);
           prior = movement.operationId;
           const transaction = principalTransaction(binding, movement, selected.dates.get(movement.operationId)!);
+          const fundingId = orderedPrincipalArchive ? selected.request.events.find(row => row.operationId === movement.operationId)?.funding?.fundingId : undefined;
           const event = consumerDebtOriginalQuery(binding, run, transaction.date, { eventId: movement.operationId, direction: draw ? "credit" : "debit" });
           const preparedBank = bankEvidence(event, movement);
           operations.push({ descriptor: markConsumerDebtWork({ id: movement.operationId, domain: "liabilities",
@@ -178,6 +182,7 @@ function helocParticipant(configuration: ConsumerDebtParticipantConfiguration, c
             applyConsumerDebtPosting(candidate.state, transaction, { version: orderedPrincipalArchive ? "b1-debt-posting/v3" : "b1-debt-posting/v1", query: event,
               eventId: movement.operationId, issuerDigest: selected.digest, liabilityId, balanceBefore: expectedPrincipal, bank, role: draw ? "original" : "settlement",
               issuerAuthorizationId: movement.authorizationId,
+              ...(fundingId === undefined ? {} : { helocFundingId: fundingId }),
               ...(draw ? {} : { principalSettlementId: settlementId(`heloc-principal:${movement.operationId}`) }),
               ...(predecessor === undefined ? {} : { priorTransactionId: accountingTransactionId(predecessor) }) });
             return { ...candidate, facts: consumerDebtJournalFacts(transaction, tier) };

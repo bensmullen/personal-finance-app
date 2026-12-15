@@ -7,10 +7,11 @@ import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/per
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { compileHouseholdKernel, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { createConsumerCardOriginalParticipant, type ConsumerCardCycleOriginal, type ConsumerCardPaymentOriginal }
   from "../../../../src/simulation/d2/integration/b1Shared/cardOriginal.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
-import type { ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
+import { legacyConsumerCardOriginalCodec, type ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import type { CardPosting, IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
 
 const day = civilDate;
@@ -40,13 +41,13 @@ const cycleOriginal: ConsumerCardCycleOriginal = { version: "b1-card-cycle-docum
 
 describe("source-owned card recognition and selected charge service", () => {
   it("keeps monthly original reads and canonical claim and journal growth bounded", () => {
-    const sizes = ([1, 12, 24] as const).map(months => {
+    const sample = (months: 1 | 12 | 24, legacy: boolean) => {
       const start = boundary("2026-01-01"), periods = utcMonthlyPeriods(start, months), end = periods.at(-1)!.end;
       const run = { runId: runId(uuid(100 + months)), scenarioId: scenarioId(uuid(6)), asOf: end, dataCutoff: end,
         simulationStart: start, simulationEnd: end };
       const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "credit_card", liabilityId: liability,
         householdId: household, personId: person, legalOwnerId: person, bankAccountId: bank, scenarioId: run.scenarioId,
-        issuerId: source.issuerId, issuerAccountId: externalCard, issuer: { publisherId: `growth-issuer-${months}`, locator: "cycle", revisionId: "1" },
+        issuerId: source.issuerId, issuerAccountId: externalCard, issuer: { publisherId: `growth-issuer-${legacy}-${months}`, locator: "cycle", revisionId: "1" },
         bank: { publisherId: `growth-bank-${months}`, locator: "permission", revisionId: "1" } };
       const documents = new Map(periods.map((period, index) => {
         const statement = { ...cycleOriginal.statement };
@@ -64,10 +65,15 @@ describe("source-owned card recognition and selected charge service", () => {
         return [period.start.slice(0, 7), original] as const;
       }));
       let reads = 0;
+      const cycleReads = new Map<string, number>();
+      let paymentReads = 0;
       registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => {
         reads++;
-        const original = documents.get(query.eventAt.slice(0, 7));
-        if (!original || query.issuerPurpose !== undefined) return undefined;
+        if (query.issuerPurpose !== undefined) { paymentReads++; return undefined; }
+        const month = query.eventAt.slice(0, 7);
+        cycleReads.set(month, (cycleReads.get(month) ?? 0) + 1);
+        const original = documents.get(month);
+        if (!original) return undefined;
         const observedAt = boundary(original.statement.statementDate);
         return { version: "b1-debt-original-inventory/v1", query, kind: "issuer", checkedAt: end, completeThrough: end,
           completeness: "complete", revisions: [{ status: "active", revisionId: "1", publishedAt: observedAt,
@@ -75,22 +81,46 @@ describe("source-owned card recognition and selected charge service", () => {
       } });
       const state = createAuthoritativeState({ accounts: { [bank]: { id: bank, ownerId: person, kind: "checking", cash: money("100") } },
         liabilities: { [liability]: { id: liability, balance: money("1000") } } });
+      const economicInputs = { bindings: [binding], run };
+      const participant = legacy ? restoreHouseholdParticipant({ id: "b1_card_original", version: "1",
+        codec: legacyConsumerCardOriginalCodec, economicInputs }) : createConsumerCardOriginalParticipant(economicInputs);
       const kernel = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(),
-        scenarioIdentity: run.scenarioId, executionMonths: months, scenarioBindings: {}, participants: [createConsumerCardOriginalParticipant({ bindings: [binding], run })] }, start);
+        scenarioIdentity: run.scenarioId, executionMonths: months, scenarioBindings: {}, participants: [participant] }, start);
       const result = runHouseholdKernel({ kernel, runContext: createRunContext({ ...run, baseCurrency: USD }) });
       expect(result.periods).toHaveLength(months);
       expect(Object.keys(result.state.obligations)).toHaveLength(months);
       expect(Object.keys(result.state.d2PostedTransactions ?? {})).toHaveLength(months);
       const balance = result.state.liabilities[liability]!.balance.amount.toString();
       expect(balance).toBe({ 1: "1020", 12: "1240", 24: "1480" }[months]);
+      const minimums = result.periods.flatMap(period => period.issuerCardMinimums ?? []);
+      expect(minimums.filter(row => row.stage === "statement")).toHaveLength(legacy ? 0 : months);
+      expect(minimums.filter(row => row.stage === "due")).toHaveLength(legacy ? 0 : months - 1);
       const bytes = new TextEncoder().encode(canonicalSerialize({ archive: result.state.d2PostedTransactions, periods: result.periods })).byteLength;
-      return { reads, bytes };
+      return { reads, bytes, cycleReads, paymentReads };
+    };
+    const months = [1, 12, 24] as const;
+    const controls = months.map(count => sample(count, true));
+    const sizes = months.map((count, index) => {
+      const legacy = controls[index]!;
+      const current = sample(count, false);
+      expect(current.paymentReads).toBe(legacy.paymentReads);
+      expect([...current.cycleReads.keys()]).toEqual([...legacy.cycleReads.keys()]);
+      for (const [offset, [month, reads]] of [...current.cycleReads].entries()) {
+        // A due fact reads its own statement at dispatch. Allow its commit and
+        // terminal rechecks as distinct phases, with no extra read for the last
+        // statement because its due date falls outside the half-open horizon.
+        expect(reads - legacy.cycleReads.get(month)!).toBeLessThanOrEqual(offset < count - 1 ? 3 : 0);
+      }
+      expect(current.reads).toBeLessThanOrEqual(legacy.reads + 3 * (count - 1));
+      return current;
     });
+    for (const field of ["reads", "bytes"] as const)
+      expect(controls[1]![field]).toBeLessThan(controls[0]![field] * 18);
     for (const field of ["reads", "bytes"] as const) {
       expect(sizes[1]![field]).toBeGreaterThan(sizes[0]![field]);
       expect(sizes[2]![field]).toBeGreaterThan(sizes[1]![field]);
-      expect(sizes[1]![field]).toBeLessThan(sizes[0]![field] * 18);
       expect(sizes[2]![field]).toBeLessThan(sizes[1]![field] * 2.3);
+      expect(controls[2]![field]).toBeLessThan(controls[1]![field] * 2.3);
     }
   });
 
@@ -118,7 +148,7 @@ describe("source-owned card recognition and selected charge service", () => {
     }, postingInstants: [{ postingId: "purchase-100", effectiveAt: at("2026-01-12") }, { postingId: "refund-30", effectiveAt: at("2026-01-18") }] } : cycleOriginal;
     const run = { runId: runId(uuid(5)), scenarioId: scenarioId(uuid(6)),
       simulationStart: boundary(cycle.start), simulationEnd: boundary("2026-03-01"),
-      asOf: at("2026-02-10"), dataCutoff: at("2026-02-10") };
+      asOf: at("2026-03-01"), dataCutoff: at("2026-03-01") };
     const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "credit_card", liabilityId: liability,
       householdId: household, personId: person, legalOwnerId: person, bankAccountId: bank, scenarioId: run.scenarioId,
       issuerId: source.issuerId, issuerAccountId: externalCard,
@@ -127,7 +157,7 @@ describe("source-owned card recognition and selected charge service", () => {
       bank: { publisherId: `registered-bank:${name}`, locator: "bank/card-debits", revisionId: "1" } };
     const effectiveAt = boundaryPayment ? boundary("2026-02-01") : at("2026-02-12");
     const paymentDay = day(effectiveAt.slice(0, 10));
-    const successorSource = { ...source, start: day("2026-02-01"), endExclusive: day("2026-04-01") };
+    const successorSource = { ...source, start: day("2026-02-01"), endExclusive: day("2026-04-01"), asOf: day("2026-03-01") };
     const successor: ConsumerCardCycleOriginal | undefined = boundaryPayment || crossCycle ? {
       version: "b1-card-cycle-document/v1", postingInstants: [], statement: { ...cycleOriginal.statement,
         statementId: "second-cycle", cycle: { start: day("2026-02-01"), endExclusive: day("2026-03-01") },
@@ -164,6 +194,7 @@ describe("source-owned card recognition and selected charge service", () => {
         : query.eventAt < boundary("2026-02-01") ? issuerCycle : secondCycle;
       return original === undefined ? undefined : { version: "b1-debt-original-inventory/v1", query, kind: "issuer",
         checkedAt: run.asOf, completeThrough: run.dataCutoff, completeness: "complete", revisions: [{ ...revision,
+          ...(original === secondCycle ? { publishedAt: boundary("2026-03-01"), knownAt: boundary("2026-03-01") } : {}),
           revisionId: query.issuerPurpose === "card_payment" ? "2" : "1", original }] };
     } });
     if (paid !== null) registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => ({
@@ -214,7 +245,7 @@ describe("source-owned card recognition and selected charge service", () => {
       expect(row).toEqual([expect.objectContaining(expected)]);
       expect(row![0]!.paymentTransactionIds).toHaveLength(credited === "0" ? 0 : 1);
       expect(reference.periods[1]!.issuerCardMinimums).toEqual(evidence);
-      expect(runHouseholdKernel({ kernel, runContext }).periods[1]!.issuerCardMinimums).toEqual(evidence);
+      expect(runHouseholdKernel({ kernel, runContext: context }).periods[1]!.issuerCardMinimums).toEqual(evidence);
     }
   });
 });

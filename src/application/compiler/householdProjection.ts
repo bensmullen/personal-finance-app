@@ -25,6 +25,8 @@ import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canoni
 
 /** Application boundary for the one reconciled PR20 execution input. */
 export interface HouseholdProjectionCompilerRequest {
+  /** Opening balances are authored at simulationStart. Publisher evidence is observed by the run. */
+  readonly openingMode?: "b1-historical-opening/v1";
   readonly forecastLawPolicy?: "projected_current_law";
   readonly tax?: HouseholdTaxCompilerRequest;
   readonly cashFlow?: CashFlowCompilerRequest;
@@ -184,6 +186,16 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
   const inScope = (type: "Income" | "Expense" | "Investment" | "Liability") => objects(model, type).some((item) => { const id = canonicalId(item, `${type.toLowerCase()}_id`); return id !== undefined && activeOwner(model, item, scope.value, type, id); });
+  if (request.openingMode !== undefined && (request.openingMode !== "b1-historical-opening/v1" ||
+      [request.cashFlow, request.investments, request.liabilities].some(boundary =>
+        boundary !== undefined && boundary.asOf !== firstBoundary.simulationStart)))
+    return invalid("B1_HISTORICAL_OPENING_INVALID", "Every compiler must use the authored simulation opening as its asOf in B1 historical mode.");
+  if (request.openingMode === "b1-historical-opening/v1" && (
+      inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
+      request.tax !== undefined || request.forecastLawPolicy !== undefined ||
+      request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
+      request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true)))
+    return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
   const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [["cashFlow", "cash flow", inScope("Income") || inScope("Expense")], ["investments", "investments", inScope("Investment")], ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
   if (missing.length) return unsupported(missing);
@@ -221,6 +233,10 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (scenarios.size !== 1 || horizons.size !== 1 || currencies.size !== 1 || households.size !== 1 || owners.size !== 1 || starts.size !== 1 || ends.size !== 1 || asOfs.size > 1) return invalid("HOUSEHOLD_COMPILER_DISAGREEMENT", "Participating compilers must agree on Household, execution owner, currency, scenario, as-of boundary, and exact horizon.");
   const standalone = compileStandaloneAssets(model, firstBoundary.baseCurrency, firstBoundary.simulationStart, firstBoundary.simulationEnd);
   if (standalone.status !== "compiled") return standalone;
+  if (request.openingMode === "b1-historical-opening/v1" && (standalone.value.length > 0 ||
+      !liabilities?.value.consumerDebtSources?.length ||
+      liabilities.value.input.loans.some(loan => !liabilities.value.consumerDebtSources?.some(source => source.liabilityId === loan.principalLiabilityId))))
+    return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires independently addressed B1 liabilities and associated opening cash.");
   const tax = compileHouseholdTax(model, { ...request.tax, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     ...(request.forecastLawPolicy === "projected_current_law" ? { projectedCurrentLawThrough: firstBoundary.simulationEnd } : {}) });

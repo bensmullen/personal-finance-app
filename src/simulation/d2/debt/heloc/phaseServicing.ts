@@ -159,11 +159,11 @@ const named = (s: string): boolean => typeof s === "string" && s.trim().length >
 const dateOK = (d: CivilDate): boolean => { try { return civilDate(d) === d; } catch { return false; } };
 const sameWindow = (a: Window, b: Window): boolean => a.start === b.start && a.endExclusive === b.endExclusive;
 
-export function helocServiceSourceCovers(line: HelocRequest, source: Source, at: CivilDate, window?: Window): boolean {
+export function helocServiceSourceCovers(line: HelocRequest, source: Source, at: CivilDate, coverageWindow?: Window): boolean {
   return dateOK(source.start) && dateOK(source.endExclusive) && source.start < source.endExclusive &&
     dateOK(source.publishedAt) && dateOK(source.asOf) && source.publishedAt <= source.asOf &&
-    source.asOf <= at && source.asOf <= line.evaluatedAsOf && source.start <= (window?.start ?? at) &&
-    (window ? source.endExclusive >= window.endExclusive : source.endExclusive > at) &&
+    source.asOf <= at && source.asOf <= line.evaluatedAsOf && source.start <= (coverageWindow?.start ?? at) &&
+    (coverageWindow ? source.endExclusive >= coverageWindow.endExclusive : source.endExclusive > at) &&
     source.projectionStatus === "verified" && [source.ruleSnapshotId, source.sourcePublication, source.version, source.jurisdiction].every(named) &&
     source.householdId === line.householdId && source.personId === line.borrowerId && source.lineId === line.lineId &&
     source.bankAccountId === line.bankAccountId && source.liabilityAccountId === line.liabilityAccountId;

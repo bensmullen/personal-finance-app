@@ -21,7 +21,7 @@ const expected = {
 };
 
 function fixedFixture(months: 1 | 12 | 24) {
-  const base = workerRequest(months, true, { start: "2026-01-01", balance: "240", observeAtEnd: true });
+  const base = workerRequest(months, true, { start: "2026-01-01", balance: "240", observeAtEnd: false });
   const baseCompiler = base.request.compiler.liabilities!;
   const original = baseCompiler.consumerDebtSources![0]!;
   const binding: ConsumerDebtSourceBinding = { ...original, family: "auto", issuerId: "synthetic-auto-servicer",
@@ -40,7 +40,7 @@ function fixedFixture(months: 1 | 12 | 24) {
   const loan = preview.value.input.loans[0]!;
   const start = instant("2026-01-01T00:00:00.000Z"), end = instant(`${baseCompiler.simulationEnd}T00:00:00.000Z`);
   const run = { runId: request.runIdentity as BoundFixedLoanSource["run"]["runId"],
-    scenarioId: binding.scenarioId as BoundFixedLoanSource["run"]["scenarioId"], simulationStart: start, simulationEnd: end, asOf: end, dataCutoff: end };
+    scenarioId: binding.scenarioId as BoundFixedLoanSource["run"]["scenarioId"], simulationStart: start, simulationEnd: end, asOf: start, dataCutoff: start };
   const revision = { status: "active" as const, revisionId: "1", effectiveFrom: start, effectiveUntil: end,
     publishedAt: instant("2025-12-26T16:00:00.000Z"), knownAt: instant("2025-12-26T17:00:00.000Z") };
   const reference: BoundFixedLoanSource = { version: "fixed-loan-original-reference/v2", publisherId: binding.issuer.publisherId,
@@ -72,7 +72,7 @@ function fixedFixture(months: 1 | 12 | 24) {
         query.run.simulationStart !== run.simulationStart || query.run.simulationEnd !== run.simulationEnd ||
         (withdrawn && query.eventAt === instant("2026-01-15T00:00:00.000Z")) ||
         (kind === "bank" && data.bank.authorization.eventId !== query.bankEvent?.eventId)) return undefined;
-    return { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: end, completeThrough: end, completeness: "complete",
+    return { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: start, completeThrough: start, completeness: "complete",
       revisions: [{ ...revision, original: data[kind] }] };
   } });
   return { message: { ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, reads,

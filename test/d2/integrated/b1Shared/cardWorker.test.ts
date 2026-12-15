@@ -1,6 +1,6 @@
 import { serialize } from "node:v8";
 import { expect, it } from "vitest";
-import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
@@ -10,6 +10,7 @@ import type { ConsumerCardCycleOriginal, ConsumerCardPaymentOriginal } from "../
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
 import type { ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
+import { createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
@@ -21,12 +22,12 @@ const expected = {
   24: { cash: "1770", liability: "3170" },
 };
 
-function cardFixture(months: 1 | 12 | 24) {
+function cardFixture(months: 1 | 12 | 24, latePublication = false) {
   const base = workerRequest(months, true, { start: "2026-01-01", balance: "1000", observeAtEnd: true });
   const original = base.request.compiler.liabilities!.consumerDebtSources![0]!;
   const binding: ConsumerDebtSourceBinding = { ...original, family: "credit_card", issuerId: "synthetic-card-issuer",
-    issuerAccountId: "card-service-fixture", issuer: { ...original.issuer, publisherId: `card-service-issuer-${months}` },
-    bank: { ...original.bank, publisherId: `card-service-bank-${months}` } };
+    issuerAccountId: "card-service-fixture", issuer: { ...original.issuer, publisherId: `card-service-issuer-${months}-${latePublication}` },
+    bank: { ...original.bank, publisherId: `card-service-bank-${months}-${latePublication}` } };
   const model = { ...base.model, objects: { ...base.model.objects,
     Liability: [{ ...(base.model.objects.Liability?.[0] as object), liability_type: "credit_card", rate_type: "fixed" }] as never } };
   const request = { ...base.request, compiler: { ...base.request.compiler,
@@ -79,7 +80,8 @@ function cardFixture(months: 1 | 12 | 24) {
     const publishedAt = instant(`${kind === "issuer" && query.issuerPurpose === undefined ? cycle!.statement.statementDate : date}T00:00:00.000Z`);
     return { version: "b1-debt-original-inventory/v1", query, kind, checkedAt: end, completeThrough: end,
       completeness: "complete", revisions: [{ status: "active", revisionId: "1", publishedAt,
-        knownAt: publishedAt, effectiveFrom: start, effectiveUntil: end, original }] };
+        knownAt: latePublication && kind === "issuer" ? instant("2026-02-01T12:00:00.000Z") : publishedAt,
+        effectiveFrom: start, effectiveUntil: end, original }] };
   } });
   return { message: { ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) },
     reads, withdraw: () => { withdrawn = true; }, originalBytes: serialize([cycles, payments]).byteLength };
@@ -90,6 +92,7 @@ it.each([1, 12, 24] as const)("transports exact independent card purchases and m
   const response = executeForecastWorkerRequest(fixture.message, { now: () => 0 });
   if (response.outcome !== "result" || !("points" in response.result)) throw new Error(JSON.stringify(response));
   const { points } = response.result;
+  expect(response.result.openingSnapshot?.authoredOpening).toEqual({ version: "b1-historical-opening/v1", effectiveAt: "2026-01-01T00:00:00.000Z" });
   expect(points).toHaveLength(months);
   const last = points.at(-1)!;
   expect(last).toMatchObject({ cash: { amount: expected[months].cash }, liabilities: { amount: expected[months].liability },
@@ -120,4 +123,40 @@ it.each([1, 12, 24] as const)("transports exact independent card purchases and m
   expect(Object.values(replay.state.obligations)).toHaveLength(0);
   fixture.withdraw();
   expect(() => replayHouseholdForecastWindow(restored, tail)).toThrow();
+});
+
+it("requires the versioned opening mode, exact authored snapshot, completed horizon and selected debt scope", () => {
+  const { model, request } = workerRequest(1, true, { start: "2026-01-01", balance: "1000", observeAtEnd: true });
+  const { openingMode: _historical, ...ordinaryCompiler } = request.compiler;
+  expect(runPersonalHouseholdForecast(model, { ...request, compiler: ordinaryCompiler })).toMatchObject({
+    status: "unavailable", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_AS_OF_MISMATCH" })],
+  });
+  expect(runPersonalHouseholdForecast(model, { ...request, dataCutoff: "2026-01-31" })).toMatchObject({
+    status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
+  });
+  const compiler = { ...request.compiler, liabilities: { ...request.compiler.liabilities!, asOf: request.asOf } };
+  expect(runPersonalHouseholdForecast(model, { ...request, compiler })).toMatchObject({
+    status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
+  });
+  const context = createRunContext({ runId: runId(request.runIdentity), scenarioId: scenarioId("149c0000-0000-4000-8000-000000000091"),
+    simulationStart: instant("2026-01-01T00:00:00.000Z"), simulationEnd: instant("2026-02-01T00:00:00.000Z"),
+    asOf: instant("2026-02-01T00:00:00.000Z"), dataCutoff: instant("2026-02-01T00:00:00.000Z"), baseCurrency: USD });
+  expect(compileHouseholdKernelForRun(model, request.compiler, context)).toMatchObject({
+    status: "invalid_model", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH" })],
+  });
+  expect(runPersonalHouseholdForecast(model, { ...request,
+    compiler: { ...request.compiler, cashFlow: { ...request.compiler.cashFlow!, retirementBindings: [{
+      incomeId: "149c0000-0000-4000-8000-000000000092", terminationEventId: "149c0000-0000-4000-8000-000000000093",
+      baselineDate: "2026-01-01",
+    }] } } })).toMatchObject({
+    status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_SCOPE_INVALID" })],
+  });
+});
+
+it("fails closed on a historical original known only after the actual cutoff", () => {
+  const { message, reads } = cardFixture(1, true);
+  const response = executeForecastWorkerRequest(message, { now: () => 0 });
+  expect(reads.issuer).toBeGreaterThan(0);
+  expect(response).toMatchObject({ outcome: "result", result: { status: "incomplete", points: [],
+    diagnostics: expect.arrayContaining([expect.objectContaining({ code: "B1_DEBT_ORIGINAL_NOT_ADMITTED" })]) } });
 });

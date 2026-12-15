@@ -51,7 +51,7 @@ for (const mode of ["separate", "shared_dependency", "shared_contention", "later
   };
   let forward: ReturnType<ReturnType<typeof combinedCase>["detail"]> | undefined;
   const baseline = () => forward ??= setup().detail(false);
-  const signature = (result: Pick<ReturnType<ReturnType<typeof combinedCase>["detail"]>, "state" | "periods">) =>
+  const signature = (result: ReturnType<ReturnType<typeof combinedCase>["detail" | "summary" | "reference"]>) =>
     canonicalSerialize({ state: result.state, statements: result.periods.map(period => period.statements) });
   it("posts exact household balances and preserves the committed prefix", () => setup().assertDetail(baseline()));
   it("preserves detail postings in reverse participant order", () => {

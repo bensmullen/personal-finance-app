@@ -167,6 +167,9 @@ export const baselineResultMatchesRequest = (result: PersonalHouseholdForecastRe
   if (!boundary) return false;
   const start = `${boundary.simulationStart}T00:00:00.000Z`, end = `${boundary.simulationEnd}T00:00:00.000Z`;
   if (result.requestedHorizon.start !== start || result.requestedHorizon.end !== end || result.asOf !== `${request.asOf}T00:00:00.000Z` || result.dataCutoff !== `${request.dataCutoff}T00:00:00.000Z`) return false;
+  const authoredOpening = result.openingSnapshot?.authoredOpening;
+  if (request.compiler.openingMode === "b1-historical-opening/v1" ?
+    authoredOpening?.version !== request.compiler.openingMode || authoredOpening.effectiveAt !== start : authoredOpening !== undefined) return false;
   let through = start;
   for (const point of result.points) {
     const next = new Date(through);

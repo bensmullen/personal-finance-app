@@ -8,7 +8,7 @@ import { SummaryOperationSink, type SummaryAccountingEvidence } from "./r3/summa
 import { firstDependencyOrder, indexReachability, indexSequencingInstants } from "./r3/ordering.js";
 import { compareReachableStates, createReachableStateCounters } from "./r3/reachableStates.js";
 import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
-import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
+import { captureFixedLoanReplayObservations, recheckDebtObservationPhase, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/b1Shared/references.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
@@ -451,7 +451,7 @@ const runCompiledHouseholdProjectionInternal = (
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
   const observeBoundDebt = hasBoundConsumerDebt(request.compiled) || hasBoundConsumerDebt({ participants: request.participants ?? [] });
   const committedDebtChecks: (() => void)[] = [];
-  const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
   let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);
   performance.counters({ summaryOperationsExecuted: 0, detailedPeriodResultsMaterialized: 0,
@@ -837,7 +837,7 @@ const runCompiledHouseholdProjectionInternal = (
             if (external) {
               observeAuthoritativeSourceHistory(nextState, runContext);
               observeCommittedDebt();
-              for (const check of pendingDebtChecks) check();
+              recheckDebtObservationPhase(pendingDebtChecks);
               observeActiveDebt?.();
             }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
@@ -1095,7 +1095,7 @@ const runCompiledHouseholdProjectionInternal = (
         const periodCapabilities = performance.measure("engine.capabilities", () => mergeOutputCapabilities([outputCapabilities, currentSummary.outputCapabilities]));
         const summary = Object.freeze({ ...currentSummary, ...(periodCapabilities === undefined ? {} : { outputCapabilities: periodCapabilities }) });
         medicareOverlap?.verifyWages(period);
-        for (const check of pendingDebtChecks) check();
+        recheckDebtObservationPhase(pendingDebtChecks);
         medicare?.advance(state, candidateState, period);
         outputCapabilities = periodCapabilities;
         diagnostics.push(...(prepared.cash?.diagnostics ?? []), ...additionalFacts.flatMap(fact => [
@@ -1335,7 +1335,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       });
       medicareOverlap?.verifyWages(period);
-      for (const check of pendingDebtChecks) check();
+      recheckDebtObservationPhase(pendingDebtChecks);
       medicare?.advance(state, candidateState, period);
       if (periodRetention?.retainDiagnostics === undefined || periodRetention.retainDiagnostics(period)) diagnostics.push(
         ...(prepared.cash?.diagnostics ?? []),

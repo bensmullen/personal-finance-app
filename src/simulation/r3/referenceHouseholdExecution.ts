@@ -8,7 +8,7 @@ import type {
 } from "../../funding/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
-import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
+import { captureFixedLoanReplayObservations, recheckDebtObservationPhase, withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -410,7 +410,7 @@ const runCompiledHouseholdProjectionInternal = (
   const observeBoundDebt = hasBoundConsumerDebt({ ...compiled,
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
   const committedDebtChecks: (() => void)[] = [];
-  const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
   let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
   assertRunContext(runContext);
@@ -757,7 +757,7 @@ const runCompiledHouseholdProjectionInternal = (
             if (external) {
               observeAuthoritativeSourceHistory(nextState, runContext);
               observeCommittedDebt();
-              for (const check of pendingDebtChecks) check();
+              recheckDebtObservationPhase(pendingDebtChecks);
               observeActiveDebt?.();
             }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
@@ -1391,7 +1391,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       });
       overlap?.verifyWages(period);
-      for (const check of pendingDebtChecks) check();
+      recheckDebtObservationPhase(pendingDebtChecks);
       medicare?.advance(state, candidateState, period);
       outputCapabilities = periodCapabilities;
       diagnostics.push(

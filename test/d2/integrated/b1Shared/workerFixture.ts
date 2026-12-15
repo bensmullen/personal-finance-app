@@ -108,6 +108,7 @@ export function workerRequest(months = 1, distinctPublishers = false,
       payment_frequency: "monthly", origination_date: "2024-01-01" }] as never,
   } };
   const request = createHouseholdForecastRequest({ baseCurrency: "USD", asOf, dataCutoff: asOf, simulationStart: start, simulationEnd: horizonEnd.slice(0, 10),
+    ...(options?.observeAtEnd ? { openingMode: "b1-historical-opening/v1" as const } : {}),
     sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: binding.bankAccountId, investmentExecutionOwnerId: binding.personId,
     investmentTransferInstructions: [], investmentPurchaseInstructions: [], liabilityExecutionOwnerId: binding.personId, liabilityExecutionProfiles: [],
     consumerDebtSources: [binding], retirementBindings: [], selectedRootScenarioId: binding.scenarioId }, identity);

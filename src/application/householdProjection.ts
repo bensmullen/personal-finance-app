@@ -80,6 +80,7 @@ type HouseholdOutputCapabilities = ForecastOutputCapabilities | import("../simul
 type HouseholdDiagnostic = ForecastDiagnostic<ValidationIssue | CapabilityDiagnostic | import("../simulation/tax/contracts.js").TaxCapabilityDiagnostic>;
 
 export interface PersonalHouseholdSessionExecutionConfiguration {
+  readonly openingMode?: HouseholdProjectionCompilerRequest["openingMode"];
   readonly forecastLawPolicy?: "projected_current_law";
   readonly taxSettlementSetup?: TaxForecastSettlementSetup;
   readonly baseCurrency: string;
@@ -112,7 +113,7 @@ export const createHouseholdForecastRequest = (
   );
   const common = {
     baseCurrency: configuration.baseCurrency,
-    asOf: configuration.asOf,
+    asOf: configuration.openingMode === "b1-historical-opening/v1" ? configuration.simulationStart : configuration.asOf,
     simulationStart: configuration.simulationStart,
     simulationEnd: configuration.simulationEnd,
     months,
@@ -125,6 +126,7 @@ export const createHouseholdForecastRequest = (
     dataCutoff: configuration.dataCutoff,
     runIdentity,
     compiler: Object.freeze({
+      ...(configuration.openingMode === undefined ? {} : { openingMode: configuration.openingMode }),
       ...(configuration.forecastLawPolicy === undefined ? {} : { forecastLawPolicy: configuration.forecastLawPolicy }),
       ...(configuration.taxSettlementSetup === undefined ? {} : { tax: compileForecastTaxSettlements(configuration.taxSettlementSetup, configuration.simulationStart, configuration.simulationEnd) }),
       cashFlow: Object.freeze({
@@ -178,9 +180,40 @@ const issueForecastSalary = (binding: ModeledPayrollBinding): NonNullable<Execut
   issuedForecastSalaries.set(reference, snapshot);
   return { ...snapshot.stream, modeledPayroll: reference };
 };
-type ForecastTemplate = Pick<import("../simulation/run.js").RunContext, "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd" | "baseCurrency">;
+type ForecastTemplate = Pick<RunContext, "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd" | "baseCurrency">;
+const atMidnight = (date: string) => `${date}T00:00:00.000Z`;
+function validateForecastBoundary(compiler: HouseholdProjectionCompilerRequest, run: ForecastTemplate): void {
+  const historical = compiler.openingMode === "b1-historical-opening/v1";
+  const boundaries = [compiler.cashFlow, compiler.investments, compiler.liabilities].filter(item => item !== undefined);
+  if (boundaries.length === 0 || boundaries.some(item => atMidnight(item.simulationStart) !== run.simulationStart ||
+      atMidnight(item.simulationEnd) !== run.simulationEnd || item.baseCurrency !== run.baseCurrency.code)) {
+    throw new ValidationError({ severity: "error", code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH", entityType: "household_projection",
+      message: "Run context must match the compiled horizon and currency." });
+  }
+  if (compiler.openingMode !== undefined && !historical || historical &&
+      (run.simulationEnd > run.dataCutoff || run.dataCutoff > run.asOf || boundaries.some(item =>
+        item.asOf === undefined || atMidnight(item.asOf) !== run.simulationStart))) {
+    throw new ValidationError({ severity: "error", code: "B1_HISTORICAL_OPENING_INVALID", entityType: "household_projection",
+      message: "B1 historical mode requires an authored opening at simulationStart and observation through the entire horizon." });
+  }
+  if (!historical && boundaries.some(item => item.asOf !== undefined && atMidnight(item.asOf) !== run.asOf)) {
+    throw new ValidationError({ severity: "error", code: "HOUSEHOLD_AS_OF_MISMATCH", entityType: "household_projection",
+      message: "Household asOf must match every participating compiler boundary." });
+  }
+}
+
 function forecastExecutable(compiled: CompiledHouseholdProjection, model: PortableModelEnvelope,
   compiler: HouseholdProjectionCompilerRequest, template: ForecastTemplate, runIdentity: string, resolved?: ResolvedScenario): ExecutableHouseholdProjection {
+  const selectedScenario = resolved?.scenario.scenarioId ?? scenarioId(compiled.scenarioIdentity);
+  const sources = compiled.consumerDebtSources ?? [];
+  if (compiler.openingMode === "b1-historical-opening/v1") {
+    const bound = new Map(sources.filter(source => source.scenarioId === selectedScenario).map(source => [source.liabilityId, source]));
+    const banks = new Set([...bound.values()].map(source => source.bankAccountId));
+    if (bound.size === 0 || Object.keys(resolved?.effectiveChanges ?? {}).length > 0 ||
+        Object.keys(compiled.reconciledOpeningState.accounts).some(id => !banks.has(id)) ||
+        compiled.liabilityInput?.loans.some(loan => !bound.has(loan.principalLiabilityId) || loan.extraPrincipalPayments?.length))
+      rejectConsumerDebtSource("B1 historical execution requires a matching selection of independently addressed debt and opening cash without scenario operations.");
+  }
   const selected = resolved === undefined ? compiled : {
     ...compiled,
     cashFlowInput: compiled.cashFlowInput === undefined ? undefined : !scenarioChangesDomain(resolved, scenarioKinds.cash)
@@ -192,8 +225,7 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     scenarioIdentity: String(resolved.scenario.scenarioId),
   };
   const run = { asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
-    simulationEnd: template.simulationEnd, runId: runId(runIdentity), scenarioId: scenarioId(selected.scenarioIdentity) };
-  const sources = compiled.consumerDebtSources ?? [];
+    simulationEnd: template.simulationEnd, runId: runId(runIdentity), scenarioId: selectedScenario };
   const revolving = sources.filter(row => row.family === "heloc" || row.family === "credit_card");
   const selectedRevolving = revolving.filter(row => row.scenarioId === run.scenarioId);
   if (selectedRevolving.length !== new Set(revolving.map(row => row.liabilityId)).size)
@@ -258,6 +290,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
     context.dataCutoff !== `${payload.request.dataCutoff}T00:00:00.000Z`) mismatch();
+  validateForecastBoundary(payload.request.compiler, context);
   const key = modeledPayrollKey({ payload, context });
   const signature = replayModelSignature(executable);
   // A warm, still-owned kernel retains its exact compiler-issued object tokens.
@@ -268,9 +301,6 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
   const compiled = compileHouseholdProjection(model, payload.request.compiler);
   if (compiled.status !== "compiled") return mismatch();
-  const selected = boundary(payload.request.compiler);
-  if (!selected || context.simulationStart !== `${selected.simulationStart}T00:00:00.000Z` ||
-    context.simulationEnd !== `${selected.simulationEnd}T00:00:00.000Z` || context.baseCurrency.code !== selected.baseCurrency) mismatch();
   const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
   // Recover the published participant contract from the archive while taking
   // all economic inputs from the independent model compiler.
@@ -375,6 +405,7 @@ export interface HouseholdForecastPoint {
   readonly traceRefs: readonly CalculationTraceRef[];
 }
 export interface HouseholdOpeningSnapshot {
+  readonly authoredOpening?: { readonly version: "b1-historical-opening/v1"; readonly effectiveAt: string };
   readonly outputCapabilities?: HouseholdOutputCapabilities;
   readonly cash: HouseholdMoneyReadModel;
   readonly investmentValue: HouseholdMoneyReadModel;
@@ -642,18 +673,13 @@ export function compileHouseholdKernelForRun(
 ): CompileResult<{ readonly executable: ExecutableHouseholdProjection; readonly kernel: ReturnType<typeof compileHouseholdKernel> }> {
   const result = compileHouseholdProjection(model, compiler);
   if (result.status !== "compiled") return result;
-  const selected = boundary(compiler)!;
   try {
     const context = createRunContext({ ...runContext, runId: runId(runContext.runId), scenarioId: scenarioId(runContext.scenarioId) });
-    if (result.value.scenarioIdentity !== context.scenarioId ||
-        context.simulationStart !== `${selected.simulationStart}T00:00:00.000Z` ||
-        context.simulationEnd !== `${selected.simulationEnd}T00:00:00.000Z` ||
-        context.baseCurrency.code !== selected.baseCurrency ||
-        [compiler.cashFlow?.asOf, compiler.investments?.asOf, compiler.liabilities?.asOf]
-          .some(asOf => asOf !== undefined && `${asOf}T00:00:00.000Z` !== context.asOf)) {
+    validateForecastBoundary(compiler, context);
+    if (result.value.scenarioIdentity !== context.scenarioId) {
       throw new ValidationError({
         severity: "error", code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH", entityType: "household_projection",
-        message: "Run context must match the compiled scenario, horizon, currency and asOf.",
+        message: "Run context must match the compiled scenario.",
       });
     }
     const executable = forecastExecutable(result.value, model, compiler, context, context.runId);
@@ -763,6 +789,7 @@ const toReadModel = (
   dataCutoff: string,
   performance?: PerformanceSession,
   modeledPayroll?: ModeledPayrollReplayBasis,
+  openingMode?: HouseholdProjectionCompilerRequest["openingMode"],
 ): PersonalHouseholdForecastReadModel => {
   const opening = deriveHouseholdClosingMetrics(
     compiled.reconciledOpeningState,
@@ -770,6 +797,7 @@ const toReadModel = (
     compiled.standaloneAssets,
   );
   const openingSnapshot: HouseholdOpeningSnapshot = Object.freeze({
+    ...(openingMode === undefined ? {} : { authoredOpening: Object.freeze({ version: openingMode, effectiveAt: result.requestedHorizon.start }) }),
     outputCapabilities: Object.freeze(Object.fromEntries(["cash", "investmentValue", "totalAssets", "totalLiabilities", "netWorth"].map(field => [field, Object.freeze({ dependency: "tax_independent" as const, status: "complete" as const, diagnostics: Object.freeze([]) })]))),
     cash: moneyDto(opening.cash),
     investmentValue: moneyDto(opening.investmentValue),
@@ -1037,19 +1065,7 @@ const executeInternal = (
       simulationEnd: instant(`${selected.simulationEnd}T00:00:00.000Z`),
       baseCurrency: Currency.of(selected.baseCurrency),
     };
-    const compilerAsOf = [
-      request.compiler.cashFlow?.asOf,
-      request.compiler.investments?.asOf,
-      request.compiler.liabilities?.asOf,
-    ].filter((value): value is string => value !== undefined);
-    if (compilerAsOf.some((value) => value !== request.asOf))
-      throw new ValidationError({
-        severity: "error",
-        code: "HOUSEHOLD_AS_OF_MISMATCH",
-        message:
-          "Household asOf must match every participating compiler boundary.",
-        entityType: "household_projection",
-      });
+    validateForecastBoundary(compiler, template);
     const context = createRunContext({
       runId: runId(request.runIdentity),
       scenarioId: resolved?.scenario.scenarioId ?? scenarioId(compiled.scenarioIdentity),
@@ -1082,6 +1098,7 @@ const executeInternal = (
         context.dataCutoff,
         performance,
         modeledPayroll,
+        compiler.openingMode,
       )),
     };
   } catch (error) {

@@ -5,6 +5,8 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import { idempotencyKey } from "../../../../src/identity/index.js";
+import { createAuthoritativeState, observeAuthoritativeSourceHistory, type D2PostedTransactionProof } from "../../../../src/state/index.js";
 import type { ConsumerDebtBankOriginal } from "../../../../src/simulation/d2/integration/b1Shared/bank.js";
 import type { ConsumerHelocDrawOriginal } from "../../../../src/simulation/d2/integration/b1Shared/helocDraw.js";
 import type { CompactConsumerHelocObligationOriginal, ConsumerHelocObligationOriginal, ConsumerHelocPaymentOriginal }
@@ -15,7 +17,7 @@ import type { PostedPrincipal } from "../../../../src/simulation/d2/debt/heloc/p
 import { replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
-import { money, USD } from "../../../../src/values/index.js";
+import { money, Money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { original } from "../helocServicePort/scenario.js";
 import { workerRequest } from "./workerFixture.js";
@@ -29,7 +31,8 @@ const expected = {
 };
 
 function installFixture(months: 1 | 12 | 24,
-  mode: "compact" | "legacy" | "omitted" | "substituted" | "wrong_boundary" | "no_bank" | "short_cent" | "principal_only" | "balloon" | "commit_change",
+  mode: "compact" | "legacy" | "omitted" | "substituted" | "wrong_boundary" | "no_bank" | "no_payment" | "short_cent" |
+    "principal_only" | "balloon" | "commit_change" | "reused_funding",
   series = mode as string) {
   const message = workerRequest(months, true, { start: "2026-02-01", balance: "1000", observeAtEnd: true,
     ...(mode === "short_cent" ? { bankOpening: "15.09" } : {}) });
@@ -97,7 +100,7 @@ function installFixture(months: 1 | 12 | 24,
       payment: { ...raw.payment, operationId, claimId: `heloc/${binding.issuerAccountId}/${period.start}/${period.endExclusive}/service`,
         actorId: binding.personId, bankAccountId: binding.bankAccountId, amount: gross, source,
         authorization: { authorizationId: issuerAuthorizationId, source },
-        funding: { ...raw.payment.funding!, source, fundingId: `funding:${i}`, amount: gross } } };
+        funding: { ...raw.payment.funding!, source, fundingId: `funding:${mode === "reused_funding" ? 0 : i}`, amount: gross } } };
     const bank: ConsumerDebtBankOriginal = { householdId: binding.householdId, personId: binding.personId, accountId: binding.bankAccountId,
       accountOwnerId: binding.legalOwnerId, accountKind: "checking", authorization: { authorizationId: bankId, eventId: operationId,
         eventAt: postedAt, direction: "debit", amount: gross } };
@@ -113,21 +116,24 @@ function installFixture(months: 1 | 12 | 24,
   }
   const read = { issuer: 0, bank: 0 };
   let withdrawal = false;
+  let revisedPayment = false;
   for (const kind of ["issuer", "bank"] as const) registerConsumerDebtPublisher({ kind, publisherId: binding[kind].publisherId,
     read(query: ConsumerDebtOriginalQuery) {
       read[kind]++;
       const selected = documents.get(query.eventAt.slice(0, 10));
       if (selected === undefined || (withdrawal && query.eventAt === start) || query.run.runId !== request.runIdentity ||
           query.run.simulationStart !== start || query.run.simulationEnd !== end || query.run.asOf !== end || query.run.dataCutoff !== end) return undefined;
+      const payment = revisedPayment ? { ...selected.payment, payment: { ...selected.payment.payment,
+        funding: { ...selected.payment.payment.funding!, fundingId: "revised-payment-funding" } } } : selected.payment;
       const data = kind === "bank" ? mode === "no_bank" ? undefined : selected.bank :
-        query.issuerPurpose === "heloc_service" ? selected.due : query.issuerPurpose === "heloc_payment" ? selected.payment : undefined;
+        query.issuerPurpose === "heloc_service" ? selected.due : query.issuerPurpose === "heloc_payment" && mode !== "no_payment" ? payment : undefined;
       if (mode === "commit_change" && kind === "bank" && read.bank === 2) withdrawal = true;
       return data === undefined ? undefined : { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: end,
         completeThrough: end, completeness: "complete", revisions: [revision(data, selected.publishedAt)] };
     } });
   return { message: { ...message, request, fingerprint: calculationFingerprint("baseline_forecast", message.model, request) },
     read, offeredRows, originalBytes: bytes(canonicalSerialize([...documents.values()])),
-    withdraw: () => { withdrawal = true; } };
+    withdraw: () => { withdrawal = true; }, revisePayment: () => { revisedPayment = true; } };
 }
 
 function execute(fixture: ReturnType<typeof installFixture>) {
@@ -174,6 +180,7 @@ describe("independent compact HELOC principal checkpoints", () => {
 
   it.each([
     ["no_bank", "2000", "1005.1", "5.1"],
+    ["no_payment", "2000", "1005.1", "5.1"],
     ["short_cent", "15.09", "1005.1", "5.1"],
     ["principal_only", "1990", "990", "0"],
     ["balloon", "992.9", "0", "7.1"],
@@ -181,6 +188,58 @@ describe("independent compact HELOC principal checkpoints", () => {
     const { points } = execute(installFixture(1, mode));
     expect(points).toHaveLength(1);
     expect(points[0]).toMatchObject({ cash: { amount: cash }, liabilities: { amount: liability }, statementExpenses: { amount: expense } });
+  });
+
+  it("rolls back a later installment that reuses prior issuer funding identity", () => {
+    const { points } = execute(installFixture(12, "reused_funding"));
+    expect(points).toHaveLength(1);
+    expect(points[0]).toMatchObject({ cash: { amount: "1984.9" }, liabilities: { amount: "990" } });
+  });
+
+  it("requalifies the committed original independently of an unposted payment revision", () => {
+    const fixture = installFixture(1, "no_bank", "unposted-payment-revision");
+    const { points } = execute(fixture);
+    const restored = restoreHouseholdForecastEvidence(householdEvidenceProof(points), fixture.message.model);
+    const period = restored.periods[0]!.period;
+    const { state } = replayHouseholdForecastWindow(restored, period);
+    const proofs = Object.values(state.d2PostedTransactions ?? {});
+    expect(proofs).toHaveLength(1);
+    expect(proofs[0]!.registration).toMatchObject({ kind: "consumer_debt_original", role: "original" });
+    expect(proofs[0]!.transaction.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()])).toEqual([
+      ["expense", "debit", "5.1"], ["liability", "credit", "5.1"],
+    ]);
+    expect(Object.values(state.obligations).map(claim => claim.outstandingAmount.amount.toString())).toEqual(["5.1"]);
+    expect(state.identities.settlementIds).toHaveLength(0);
+    fixture.revisePayment();
+    expect(() => observeAuthoritativeSourceHistory(state, restored.replay.runContext)).not.toThrow();
+    expect(() => replayHouseholdForecastWindow(restored, period)).toThrow();
+  });
+
+  it("rejects reordered same-instant HELOC postings even with recomputed archive commitments", () => {
+    const fixture = installFixture(1, "compact", "cold-ordinal");
+    const { points } = execute(fixture);
+    const restored = restoreHouseholdForecastEvidence(householdEvidenceProof(points), fixture.message.model);
+    const { state } = replayHouseholdForecastWindow(restored, restored.periods[0]!.period);
+    const copy = { ...state, d2PostedTransactions: { ...state.d2PostedTransactions } };
+    expect(Object.keys(createAuthoritativeState(copy).d2PostedTransactions ?? {})).toHaveLength(2);
+    const archiveKey = ({ transaction, writer, registration }: D2PostedTransactionProof) => {
+      const encode = (value: unknown): unknown => value instanceof Money ? ["USD-money", value.currency.code, value.amount.toString()] :
+        typeof value === "object" && value !== null ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, encode(item)])) : value;
+      return idempotencyKey("d2-shared:posted-proof", hash(canonicalSerialize(encode({ transactionId: transaction.id, writer, registration }))));
+    };
+    const replacements = new Map(Object.values(copy.d2PostedTransactions).map(proof => {
+      const registration = proof.registration;
+      if (registration.kind !== "consumer_debt_original" || registration.helocJournalOrdinal === undefined)
+        throw new Error("Expected ordered HELOC archive");
+      const reordered = { ...proof, registration: { ...registration, helocJournalOrdinal: 3 - registration.helocJournalOrdinal } };
+      copy.d2PostedTransactions[proof.transaction.id] = reordered;
+      return [archiveKey(proof), archiveKey(reordered)] as const;
+    }));
+    expect(replacements.size).toBe(2);
+    expect([...replacements.keys()].every(key => state.identities.externalIdempotencyKeys.includes(key))).toBe(true);
+    expect(() => createAuthoritativeState({ ...copy, identities: { ...state.identities,
+      externalIdempotencyKeys: state.identities.externalIdempotencyKeys.map(key => replacements.get(key) ?? key),
+    } })).toThrow(/precedes its canonical predecessor/);
   });
 
   it("rolls back an installment when the issuer withdraws the due during the selected BANK read", () => {

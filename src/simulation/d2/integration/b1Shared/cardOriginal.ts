@@ -138,7 +138,7 @@ function sameComponents(actual: PaymentSplit, expected: PaymentSplit): boolean {
   return actual.principal.equals(expected.principal) && actual.interest.equals(expected.interest) && actual.fees.equals(expected.fees);
 }
 
-function cardService(query: ConsumerDebtOriginalQuery) {
+function cardService(query: ConsumerDebtOriginalQuery, preparedCycles?: Map<Instant, ReturnType<typeof amountsAndPostings>>) {
   const source = readObservedIssuer(query, paymentDocument);
   if (!source) return undefined;
   const { binding, run } = query;
@@ -147,7 +147,8 @@ function cardService(query: ConsumerDebtOriginalQuery) {
       statementEventAt >= effectiveAt || payment.sourceAccountId !== binding.bankAccountId)
     rejectConsumerDebtSource("Issuer payment conflicts with the selected original statement or BANK account");
   const statementQuery = consumerDebtOriginalQuery(binding, run, statementEventAt);
-  const original = amountsAndPostings(statementQuery);
+  const original = preparedCycles?.has(statementEventAt) ? preparedCycles.get(statementEventAt) : amountsAndPostings(statementQuery);
+  preparedCycles?.set(statementEventAt, original);
   if (!original?.proposal || !original.postings) return { source, effectiveAt };
   if (original.statement.statementId !== statementId) rejectConsumerDebtSource("Issuer payment names a different original statement");
   const statement = { ...original.statement, payment, allocationPolicy };
@@ -272,16 +273,17 @@ function cardParticipant(configuration: ConsumerDebtParticipantConfiguration, co
         const operationStart = operations.length;
         const query = consumerDebtOriginalQuery(binding, run, period.start);
         const selected = amountsAndPostings(query);
-        const serviceQuery = consumerDebtOriginalQuery(binding, run, period.start, undefined, "card_payment");
-        const payment = cardService(serviceQuery);
         const previousStart = new Date(period.start);
         previousStart.setUTCMonth(previousStart.getUTCMonth() - 1);
         const previousAt = instant(previousStart.toISOString());
         const previousQuery = previousAt < run.simulationStart ? undefined : consumerDebtOriginalQuery(binding, run, previousAt);
         const previous = previousQuery === undefined ? undefined : amountsAndPostings(previousQuery);
+        const preparedCycles = new Map([[period.start, selected], ...(previousQuery === undefined ? [] : [[previousAt, previous] as const])]);
+        const serviceQuery = consumerDebtOriginalQuery(binding, run, period.start, undefined, "card_payment");
+        const payment = cardService(serviceQuery, preparedCycles);
         const previousServiceQuery = previousQuery === undefined ? undefined :
           consumerDebtOriginalQuery(binding, run, previousAt, undefined, "card_payment");
-        const previousPayment = previousServiceQuery === undefined ? undefined : cardService(previousServiceQuery);
+        const previousPayment = previousServiceQuery === undefined ? undefined : cardService(previousServiceQuery, preparedCycles);
         const postedCarry = previousPayment?.service && previousPayment.statementId === previous?.statement.statementId &&
           previousPayment.effectiveAt < period.start ? previousPayment.service : undefined;
         const postedCarryProof = postedCarry && opening.state.d2PostedTransactions?.[postedCarry.transaction.id];

@@ -2,7 +2,7 @@ import { accountingTransactionId, createAccountingLeg, createAccountingTransacti
 import { domainId } from "../../../../identity/index.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
 import { applyConsumerDebtPosting, consumerHelocChargeLiabilityId, helocPrincipalGenesis, measureHelocPrincipalHistory,
-  postedHelocPrincipalCount, postedHelocPrincipalPrefix,
+  postedHelocPrincipalCount, postedHelocPrincipalPrefix, sameHelocPrincipalRun,
   type AuthoritativeState, type ConsumerDebtPostingEvidence, type HelocPrincipalHistoryView } from "../../../../state/index.js";
 import { instant, type Instant, type Period } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
@@ -193,6 +193,7 @@ function actualCompactPrincipalHistory(history: HelocPrincipalHistoryView, origi
   const prefix = history.prefix(count);
   if (count === 0 ? commitment !== genesis || !originalPrincipal.equals(closingPrincipal) :
     !prefix?.valid || prefix.genesis !== genesis || prefix.commitment !== commitment ||
+    prefix.run.scenarioId !== query.run.scenarioId || (prefix.date >= query.run.simulationStart && !sameHelocPrincipalRun(prefix.run, query.run)) ||
     prefix.date > boundary || prefix.firstDate.slice(0, 10) < originalAt ||
     !prefix.original.equals(originalPrincipal) || !prefix.balance.equals(closingPrincipal) || prefix.peak.compare(line.creditLimit) > 0 ||
     (prefix.firstDraw !== undefined && prefix.firstDraw.slice(0, 10) < line.drawWindow.start) ||
@@ -236,13 +237,15 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
   const compact = selected.source.original.version === "b1-heloc-obligation-document/v2" ? selected.source.original.request.checkpoint : undefined;
   const base = { version: compact !== undefined ? "b1-debt-posting/v3" as const : selected.separate ? "b1-debt-posting/v2" as const : "b1-debt-posting/v1" as const,
     query, issuerDigest: selected.source.digest, role, liabilityId,
-    ...(compact === undefined ? {} : { helocPrincipalPrefix: { count: compact.count, commitment: compact.commitment } }),
+    ...(compact === undefined ? {} : { helocPrincipalPrefix: { count: compact.count, commitment: compact.commitment },
+      helocServiceClaimId: proposal.claimId }),
     balanceBefore: proposal.finalBalanceIntent.opening };
   if (role === "original") return recognition && { ...base, eventId: recognition.id, chargeLiabilityId, claim };
   if (!service.debit || !payment?.authorization) return undefined;
   const authority = bank(query, payment.operationId, proposal.gross_due)?.proof;
   return authority && { ...base, ...(selected.independent ? { issuerDigest: selected.independent.digest, obligationDigest: selected.source.digest } : {}),
     eventId: payment.operationId, issuerAuthorizationId: payment.authorization.authorizationId, bank: authority,
+    ...(compact !== undefined && payment.funding ? { helocFundingId: payment.funding.fundingId } : {}),
     helocServiceAllocation: { interest: proposal.interest_due, fee: proposal.fees_due },
     ...(recognition === undefined ? { principalSettlementId: settlementId(`heloc-service-posting:${payment.operationId}`) } : { chargeLiabilityId, priorTransactionId: recognition.id,
       claim: { ...claim, settlementId: settlementId(`heloc-service-posting:${payment.operationId}`) } }) };
