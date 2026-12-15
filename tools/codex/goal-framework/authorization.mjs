@@ -9,8 +9,17 @@ const maxIssueBytes = 256 * 1024;
 export const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 export const defaultParserPython = '/usr/bin/python3';
 
-class ParserFailure extends Error {}
-export const parserFailureCategory = (error) => error instanceof ParserFailure ? error.message : 'PARSER_INPUT';
+class ParserFailure extends Error {
+  constructor(category, code = 'PINNED_PARSER_UNAVAILABLE') {
+    super(code);
+    this.category = category;
+  }
+}
+export const parserFailureCategory = (error, fallback = 'PARSER_INPUT') =>
+  error instanceof ParserFailure ? error.category : fallback;
+
+// These are fixed codes from the restrictive inspection and path checks.
+const inspectionCode = /^(?:ISSUE_BOUND|ISSUE_LINE_ENDINGS|V3_MARKER|V3_SCALARS|V3_PATH_LINE|V3_PATHS_BOUND|V3_DUPLICATE_PATH|UNSAFE_PATH|UNSAFE_BRANCH|UNSAFE_PATTERN|PROTECTED_RUNTIME_PATH|PROTECTED_FRAMEWORK_PATH|V3_(?:HEADER|SECTION) (?:TASK_KIND|TARGET_BRANCH|DEPENDENCY_POLICY|OBJECTIVE|ACCEPTANCE|ALLOWED_PATHS))$/;
 
 // The caller obtains the expected digest through independent host review.
 // Verify the canonical, single-link file and detect replacement during hashing.
@@ -82,8 +91,10 @@ export function pinnedV3Parser({ source, revision, python = defaultParserPython,
 
 // Facts only: the operator establishes merged source and interpreter identity.
 export function mergedV3Parser({ source, revision, python = defaultParserPython, pythonPin, includeInlineIdentity = false }) {
-  requireResource(typeof source === 'string' && Buffer.byteLength(source) <= maxIssueBytes
-    && /^[a-f0-9]{40}$/.test(revision) && isAbsolute(python), 'PINNED_PARSER_INPUT');
+  if (!(typeof source === 'string' && Buffer.byteLength(source) <= maxIssueBytes
+    && /^[a-f0-9]{40}$/.test(revision) && typeof python === 'string' && isAbsolute(python))) {
+    throw new ParserFailure('PARSER_INPUT', 'PINNED_PARSER_INPUT');
+  }
   const pin = { revision, digest: sha256(source), python };
   return (issue) => {
     const deadline = performance.now() + 2000;
@@ -91,14 +102,20 @@ export function mergedV3Parser({ source, revision, python = defaultParserPython,
     try {
       offline = inspectV3Body(issue.body);
       requireResource(!offline.allowedPaths.some((path) => /^\.codex\/logs(?:\/|$)/i.test(path)), 'PROTECTED_RUNTIME_PATH');
-    } catch { throw new ParserFailure('V3_INSPECTION'); }
+    } catch (error) {
+      const code = inspectionCode.test(error?.message) ? error.message : 'PINNED_PARSER_INPUT';
+      throw new ParserFailure('V3_INSPECTION', code);
+    }
     const interpreter = selectedPython(python, pythonPin, deadline);
     const timeout = Math.floor(deadline - performance.now());
     if (timeout <= 0) throw new ParserFailure('PARSER_TIMEOUT');
-    const result = spawnSync(interpreter, ['-I', '-B', '-c', parserBridge], {
-      input: JSON.stringify([source, issue.body, includeInlineIdentity]), encoding: 'utf8', timeout, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
-      env: { LC_ALL: 'C' },
-    });
+    let result;
+    try {
+      result = spawnSync(interpreter, ['-I', '-B', '-c', parserBridge], {
+        input: JSON.stringify([source, issue.body, includeInlineIdentity]), encoding: 'utf8', timeout,
+        killSignal: 'SIGKILL', maxBuffer: 64 * 1024, env: { LC_ALL: 'C' },
+      });
+    } catch { throw new ParserFailure('PARSER_SPAWN'); }
     if (result.error) {
       const category = { ETIMEDOUT: 'PARSER_TIMEOUT', ENOBUFS: 'PARSER_OUTPUT_BOUND' }[result.error.code];
       throw new ParserFailure(category ?? 'PARSER_SPAWN');
@@ -115,10 +132,14 @@ export function mergedV3Parser({ source, revision, python = defaultParserPython,
     const { errors, values, writes, inline_identity } = response;
     if (errors.length || values.TARGET_BRANCH !== offline.branch ||
         values.TASK_KIND !== offline.taskKind || values.DEPENDENCY_POLICY !== offline.dependencyPolicy ||
-        canonicalJson(writes) !== canonicalJson(offline.allowedPaths)) throw new ParserFailure('PARSER_DISAGREEMENT');
+        writes.length !== offline.allowedPaths.length || writes.some((path, index) => path !== offline.allowedPaths[index])) {
+      throw new ParserFailure('PARSER_DISAGREEMENT', 'PINNED_PARSER_DISAGREEMENT');
+    }
     const parsed = { ...offline, parser_revision: revision, parser_digest: pin.digest };
     if (!includeInlineIdentity) return parsed;
-    requireResource(typeof inline_identity === 'string' && /^contract:[a-f0-9]{64}$/.test(inline_identity), 'INLINE_IDENTITY');
+    if (typeof inline_identity !== 'string' || !/^contract:[a-f0-9]{64}$/.test(inline_identity)) {
+      throw new ParserFailure('PARSER_RESPONSE', 'INLINE_IDENTITY');
+    }
     return { ...parsed, inline_identity };
   };
 }

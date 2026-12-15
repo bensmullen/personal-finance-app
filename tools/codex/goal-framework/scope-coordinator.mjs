@@ -1,7 +1,7 @@
 import { readSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import { isCliEntrypoint } from './cli-entrypoint.mjs';
-import { parserPythonOptions, pinnedV3Parser, sha256 } from './authorization.mjs';
+import { parserFailureCategory, parserPythonOptions, pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validatePath, validateRecord, validateScopeCensus } from './contracts.mjs';
 import { advisorySubject, checkStoppedCheckpoint, ciRepairBody, covers, routeDecision, scopeOnlyBody, validCIBinding } from './decision-routing.mjs';
 import { resourceAttest } from './resources.mjs';
@@ -165,7 +165,10 @@ export function planScope(input, ports, index = null, { retain = [] } = {}) {
 
 function held(error, fallback) {
   const code = error?.message;
-  return { status: 'HELD', authority: 'NOT_AUTHORIZATION', reason: /^[A-Z][A-Z_0-9]+$/.test(code) ? code : fallback };
+  const parserDiagnostic = parserFailureCategory(error, null);
+  return { status: 'HELD', authority: 'NOT_AUTHORIZATION',
+    reason: parserDiagnostic || /^[A-Z][A-Z_0-9]+$/.test(code) ? code : fallback,
+    ...(parserDiagnostic && { parserDiagnostic }) };
 }
 
 export function proposeAmendment(input, ports, index = null) {

@@ -432,6 +432,46 @@ def argument_refusals(root):
     return report['reason']
 
 
+def restart_host(root, data):
+    host = Host(root, root / 'remote.git')
+    host.body = data['saved']
+    main, head = data['base'], data['head']
+    scenario = data['scenario']
+    attempt = data.get('attempt', 1)
+    source_conclusion = 'success' if scenario.startswith('sibling-') else 'failure'
+    repo = {'id': 1, 'full_name': module.REPOSITORY}
+    pull = {'number': 202, 'state': 'open', 'head': {'ref': BRANCH, 'sha': head, 'repo': repo},
+            'base': {'ref': 'main', 'sha': main, 'repo': repo}}
+    association = {'number': 202, 'head': dict(pull['head'], repo={'id': 1}),
+                   'base': dict(pull['base'], repo={'id': 1})}
+    workflow = {'id': 203, 'path': module.WORKFLOW, 'name': 'test-and-deploy'}
+    run = {'id': 204, 'run_number': 1, 'run_attempt': attempt, 'workflow_id': 203, 'path': module.WORKFLOW,
+           'event': 'pull_request', 'repository': repo, 'head_repository': repo, 'head_sha': head,
+           'head_branch': BRANCH, 'status': 'completed', 'conclusion': source_conclusion, 'pull_requests': [association]}
+    runs = f'/actions/workflows/203/runs?event=pull_request&head_sha={head}&per_page=100'
+    host.provider_data = {'/pulls/202': pull, '/actions/workflows/test.yml': workflow,
+                          '/actions/runs/204': run, runs: {'total_count': 1, 'workflow_runs': [run]}}
+    if source_conclusion == 'success':
+        jobs = [{'id': 205, 'run_id': 204, 'run_attempt': attempt, 'name': 'test', 'status': 'completed', 'conclusion': 'success'},
+                {'id': 206, 'run_id': 204, 'run_attempt': attempt, 'name': 'unit', 'status': 'completed', 'conclusion': 'failure'}]
+        host.provider_data[f'/actions/runs/204/attempts/{attempt}/jobs?per_page=100'] = {'total_count': len(jobs), 'jobs': jobs}
+        if scenario == 'sibling-green-at-final':
+            def clear_sibling_failure():
+                jobs[1]['conclusion'] = 'success'
+            host.on_final_lookup = clear_sibling_failure
+    host.foreground = scenario != 'no-foreground'
+    if scenario in ('newer-at-final', 'pending-at-final', 'rerun-at-final'):
+        def change():
+            if scenario == 'rerun-at-final':
+                run['run_attempt'] = attempt + 1
+            else:
+                newer = dict(run, id=206, run_number=2, status='queued' if scenario == 'pending-at-final' else 'completed',
+                             conclusion=None if scenario == 'pending-at-final' else 'success')
+                host.provider_data[runs] = {'total_count': 2, 'workflow_runs': [run, newer]}
+        host.on_final_lookup = change
+    return host, source_conclusion
+
+
 def restart_fixture(mode, root, data):
     global BRANCH, ISSUE
     BRANCH, ISSUE = data['branch'], data['issue']
@@ -445,34 +485,11 @@ def restart_fixture(mode, root, data):
         pin = receipt(target, main, TASK_ISSUE={'number': ISSUE, 'sha256': module.sha256(host.body.encode())})
         return {'head': head, 'base': main, 'receiptBytesDigest': pin}
 
-    source, remote, cli = root / 'source', root / 'remote.git', root / 'codex'
-    host = Host(root, remote)
-    host.body = data['saved']
+    source, cli = root / 'source', root / 'codex'
+    host, source_conclusion = restart_host(root, data)
     main, head = data['base'], data['head']
     pin = data['receiptBytesDigest']
     scenario = data['scenario']
-    source_conclusion = 'success' if scenario.startswith('sibling-') else 'failure'
-    repo = {'id': 1, 'full_name': module.REPOSITORY}
-    pull = {'number': 202, 'state': 'open', 'head': {'ref': BRANCH, 'sha': head, 'repo': repo},
-            'base': {'ref': 'main', 'sha': main, 'repo': repo}}
-    association = {'number': 202, 'head': dict(pull['head'], repo={'id': 1}),
-                   'base': dict(pull['base'], repo={'id': 1})}
-    workflow = {'id': 203, 'path': module.WORKFLOW, 'name': 'test-and-deploy'}
-    run = {'id': 204, 'run_number': 1, 'run_attempt': 1, 'workflow_id': 203, 'path': module.WORKFLOW,
-           'event': 'pull_request', 'repository': repo, 'head_repository': repo, 'head_sha': head,
-           'head_branch': BRANCH, 'status': 'completed', 'conclusion': source_conclusion, 'pull_requests': [association]}
-    runs = f'/actions/workflows/203/runs?event=pull_request&head_sha={head}&per_page=100'
-    host.provider_data = {'/pulls/202': pull, '/actions/workflows/test.yml': workflow,
-                          '/actions/runs/204': run, runs: {'total_count': 1, 'workflow_runs': [run]}}
-    if source_conclusion == 'success':
-        jobs = [{'id': 205, 'run_id': 204, 'run_attempt': 1, 'name': 'test', 'status': 'completed', 'conclusion': 'success'},
-                {'id': 206, 'run_id': 204, 'run_attempt': 1, 'name': 'unit', 'status': 'completed', 'conclusion': 'failure'}]
-        host.provider_data['/actions/runs/204/attempts/1/jobs?per_page=100'] = {'total_count': len(jobs), 'jobs': jobs}
-        if scenario == 'sibling-green-at-final':
-            def clear_sibling_failure():
-                jobs[1]['conclusion'] = 'success'
-            host.on_final_lookup = clear_sibling_failure
-    host.foreground = scenario != 'no-foreground'
     path = root / 'restart.json'
     raw = data['descriptorBytes'].encode('utf-8')
     file_pin = data['descriptorSha256']
@@ -495,15 +512,6 @@ def restart_fixture(mode, root, data):
         file_pin = module.sha256(raw)
     elif scenario == 'changed-receipt':
         receipt(target, main)
-    elif scenario in ('newer-at-final', 'pending-at-final', 'rerun-at-final'):
-        def change():
-            if scenario == 'rerun-at-final':
-                run['run_attempt'] = 2
-            else:
-                newer = dict(run, id=206, run_number=2, status='queued' if scenario == 'pending-at-final' else 'completed',
-                             conclusion=None if scenario == 'pending-at-final' else 'success')
-                host.provider_data[runs] = {'total_count': 2, 'workflow_runs': [run, newer]}
-        host.on_final_lookup = change
     path.write_bytes(raw)
     options = ['--receipt', pin, '--restart-descriptor', str(path), '--restart-sha256', file_pin]
     if scenario == 'verify-prepared':
@@ -542,7 +550,14 @@ if sys.argv[1] == 'exec-setup':
 
 if sys.argv[1] == 'exec-read':
     exec_root = Path(sys.argv[2])
-    sys.exit(module.main(sys.argv[3:], Host(exec_root, exec_root / 'remote.git')))
+    restart_input = exec_root / 'restart-provider.json'
+    if restart_input.exists():
+        data = json.loads(restart_input.read_bytes())
+        BRANCH, ISSUE = data['branch'], data['issue']
+        host, _ = restart_host(exec_root, data)
+    else:
+        host = Host(exec_root, exec_root / 'remote.git')
+    sys.exit(module.main(sys.argv[3:], host))
 
 
 if sys.argv[1] in ('restart-setup', 'restart-consume'):

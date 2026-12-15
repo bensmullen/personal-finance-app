@@ -33,15 +33,19 @@ it("composes the exact archived #432 V3 with the actual reviewed hook and a pinn
 it("classifies a real hook disagreement and an unavailable interpreter without exposing parser input", () => {
   const disagreement = savedBody.replace(/^TASK_KIND: .*$/m, "TASK_KIND: product")
     .replace(/^- .*$/m, "- tools/roadmap/reviewer-private.ts");
-  for (const [options, body, category] of [
-    [{ pythonPin }, disagreement, "PARSER_DISAGREEMENT"],
-    [{ python: "/does-not-exist/pfm-python" }, savedBody, "PARSER_SPAWN"],
+  const runtimePath = savedBody.replace(/^- .*$/m, "- .codex/logs/fixture.json");
+  for (const [options, body, code, category] of [
+    [{ pythonPin }, disagreement, "PINNED_PARSER_DISAGREEMENT", "PARSER_DISAGREEMENT"],
+    [{ python: "/does-not-exist/pfm-python" }, savedBody, "PINNED_PARSER_UNAVAILABLE", "PARSER_SPAWN"],
+    [{ pythonPin }, "\n" + savedBody, "V3_MARKER", "V3_INSPECTION"],
+    [{ pythonPin }, runtimePath, "PROTECTED_RUNTIME_PATH", "V3_INSPECTION"],
   ] as const) {
     const parse = mergedV3Parser({ source: policy, revision: base, ...options });
     try {
       parse({ body });
       throw new Error("expected refusal");
     } catch (error) {
+      expect(error).toHaveProperty("message", code);
       expect(parserFailureCategory(error)).toBe(category);
     }
   }

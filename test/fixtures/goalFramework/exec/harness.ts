@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const tools = new URL("../../../../tools/codex/goal-framework/", import.meta.url);
 export const { executeSupervisedCodex, reviewerOutputSchema } = await import(new URL("adapters/codex-exec.mjs", tools).href);
@@ -9,6 +11,18 @@ export const { sha256 } = await import(new URL("authorization.mjs", tools).href)
 export const { reviewGates, repository } = await import(new URL("scheduler.mjs", tools).href);
 export const ref = (id: string) => ({ id, digest: digest(id) });
 export const pin = (path: string) => ({ path, digest: sha256(readFileSync(path)) });
+
+export function pinKickoffProxy(root: string, gitRoot: string) {
+  const fixture = fileURLToPath(new URL("../scheduler/manual-kickoff.py", import.meta.url));
+  const python = realpathSync(execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim());
+  const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const shim = join(root, "python");
+  // Only the test host's provider/origin reads are redirected. Kickoff's
+  // actual read-only preflight still checks live Git, files and receipt bytes.
+  writeFileSync(shim, "#!/bin/sh\nshift 3\nexec " +
+    [python, "-B", fixture, "exec-read", gitRoot].map(quote).join(" ") + ' "$@"\n', { mode: 0o700 });
+  return pin(shim);
+}
 
 const actual = { model: "gpt-6.2-sol", reasoning: "medium", surface: "local", runtime: "codex-exec-0.172.0" };
 const profile = { ...actual, id: "fixture-profile", status: "verified", operations: ["review", "implementation"],
@@ -85,9 +99,9 @@ export function harness(root: string, role: "implementation" | "review", mode = 
     verify,
     foreground: () => ref("fixture-foreground"),
     workerGitHubToken: () => "fixture-credential",
-    start: ({ pid, thread }: { pid: number; thread: string }) => {
+    start: ({ binding, pid, thread }: { binding: { reservationId: string }; pid: number; thread: string }) => {
       if (!pid || thread !== "fixture-thread") return null;
-      return { nativeRunId: "fixture-native", actual, evidence: ref("start-evidence") };
+      return { nativeRunId: "native-" + binding.reservationId, actual, evidence: ref("start-evidence") };
     },
     reconcile: ({ facts }: { facts: { pid: number | null; code: number | null; reason: string | null;
       terminal: string | null; reaped: boolean } }) => {
@@ -95,13 +109,13 @@ export function harness(root: string, role: "implementation" | "review", mode = 
       if (facts.pid === null) return { terminal: { nativeRunId: null, outcome: "not_started", evidence: ref("no-start") },
         settlement: { billed: 0, evidence: ref("no-start-cost") } };
       if (facts.terminal !== "turn.completed" || facts.reason !== null && facts.reason !== "DEADLINE") return null;
-      return { terminal: { nativeRunId: "fixture-native", turn: "fixture-turn", evidence: ref("terminal-evidence"),
+      return { terminal: { nativeRunId: "native-" + reservation.id, turn: "fixture-turn", evidence: ref("terminal-evidence"),
         outcome: facts.reason === "DEADLINE" ? "stopped" : facts.code === 0 ? "completed" : "failed" },
       settlement: { billed: 4, evidence: ref("provider-cost") },
       observation: { usage: { repository: reservation.repository, goal_issue: reservation.goal_issue,
         goal_revision: reservation.goal_revision, goal_control_digest: reservation.goal_control_digest,
         task_issue: reservation.task_issue, task_revision: reservation.task_revision, lineage_id: reservation.lineage_id,
-        schema: "USAGE_OBSERVATION_V1", producer, references: [], id: "fixture-usage",
+        schema: "USAGE_OBSERVATION_V1", producer, references: [], id: "usage-" + reservation.id,
         revision: 1, created_at: reservation.created_at, ...pool, account_epoch: 1,
         source: "fixture-meter", value: 4, quality: "observed", coverage: "complete",
         observed_at: new Date().toISOString(), reset_at: null, model: actual.model, reasoning: actual.reasoning,

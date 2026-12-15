@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,13 +14,19 @@ if (mode === 'empty') process.exit(0);
 if (mode === 'stderr') process.stderr.write('PRIVATE_STDERR'.repeat(6000));
 if (mode === 'malformed') process.stdout.write('PRIVATE_UNPARSEABLE\n');
 if (mode === 'oversize') process.stdout.write('Z'.repeat(140 * 1024));
-if (mode === 'descendant') {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+if (['descendant', 'descendant-pipes', 'exit-on-term'].includes(mode)) {
+  const pipe = mode === 'descendant' ? 'ignore' : 'inherit';
+  const child = spawn(process.execPath, ['-e',
+    "process.on('SIGTERM', () => {}); setTimeout(() => {}, 1800); process.send('ready'); process.disconnect();"], {
+    stdio: ['ignore', pipe, pipe, 'ipc'],
+  });
+  await once(child, 'message');
   child.unref();
 }
-if (mode === 'timeout') {
+if (mode === 'timeout' || mode === 'exit-on-term') {
   process.on('SIGTERM', () => {});
-  setInterval(() => {}, 1000);
+  const keepAlive = setTimeout(() => {}, 2500);
+  if (mode === 'exit-on-term') process.on('SIGTERM', () => clearTimeout(keepAlive));
 }
 emit('thread.started', { thread_id: 'fixture-thread' });
 if (mode === 'multiple') emit('thread.started', { thread_id: 'unexpected-thread' });
@@ -27,6 +34,17 @@ emit('turn.started');
 if (input.startsWith('PFM_TASK_ISSUE:')) {
   if (mode !== 'missing-receipt') {
     const state = JSON.parse(readFileSync(join(root, 'receipt'), 'utf8'));
+    if (mode === 'publish-repair') {
+      const { path, remote } = JSON.parse(readFileSync(join(root, 'repair-publication'), 'utf8'));
+      const git = (...args) => execFileSync('/usr/bin/git', args, { timeout: 3000, env: {
+        PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      } });
+      appendFileSync(path, 'fixture repair\n');
+      git('add', '--', path);
+      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Fixture repair');
+      git('push', remote, state.TARGET_BRANCH);
+      git('fetch', remote, 'refs/heads/' + state.TARGET_BRANCH + ':refs/remotes/origin/' + state.TARGET_BRANCH);
+    }
     const runtime = join(process.cwd(), '.codex/runtime');
     mkdirSync(runtime, { recursive: true });
     const data = JSON.stringify(state);

@@ -133,8 +133,10 @@ it.each([
     const workItem = { id: "gf-review-item-" + item.key, digest: digest(item) };
     const authorityRef = ref("independent-partial-review");
     const diagnostic = { authority: authorityRef, workItem, companion: item.evidence.files["review-evidence.json"] };
-    const approvedInvocation = { slot: item.key, role: "review", allocation: request.allocation,
-      runtime: request.runtime, approval: request.approval, diagnostic };
+    const { repository, repositoryId, workflowId, pr, head, base, run: runId, attempt } = item.subject;
+    const slot = digest({ role: "review", repository, repositoryId, workflowId, pr, head, base, run: runId, attempt });
+    const approvedInvocation = { slot, role: "review", allocation: request.allocation,
+      runtime: request.runtime, approval: request.approval, diagnostic, workItem };
     const host = { ...bridge.host, verify(boundary: string, binding: Record<string, unknown>) {
       if (boundary === "supervised_exec_current_review_item") return digest(binding.item) === workItem.digest;
       if (boundary === "supervised_exec_partial_review") {

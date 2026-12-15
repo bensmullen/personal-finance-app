@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, it } from "vitest";
-import { executeSupervisedCodex, harness, pin, ref } from "./fixtures/goalFramework/exec/harness.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { digest, executeSupervisedCodex, harness, pin, pinKickoffProxy, ref } from "./fixtures/goalFramework/exec/harness.js";
 
 const roots: string[] = [];
 const newRoot = () => {
@@ -18,7 +18,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-it("starts and settles one review turn and refuses the same slot under a new reservation", async () => {
+it("settles one review per exact ordinary outcome across refreshed advisory and reservation identities", async () => {
   const root = newRoot();
   const f = harness(root, "review");
   const result = await run(f);
@@ -26,11 +26,45 @@ it("starts and settles one review turn and refuses the same slot under a new res
     observedTokenUsage: { input_tokens: 12, cached_input_tokens: 2, output_tokens: 3 },
     outcome: { recommendation: "HUMAN_REVIEW", evidence: [ref("run")] } });
   expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "terminal", billed: 4 });
+  const item = f.request.advisory!.item;
+  const { repository, repositoryId, workflowId, pr, head, base, run: runId, attempt } = item.subject;
+  const slot = digest({ role: "review", repository, repositoryId, workflowId, pr, head, base, run: runId, attempt });
   expect(f.ledger.lookup("fixture-reservation").reservation.references)
-    .toEqual([expect.objectContaining({ id: "gf-subject-" + f.request.advisory?.item.key })]);
+    .toEqual([expect.objectContaining({ id: "gf-subject-" + slot })]);
   f.request.allocation.reservation.id = "fresh-reservation";
-  expect(await run(f)).toMatchObject({ status: "HELD" });
+  expect(await run(f)).toMatchObject({ status: "HELD", phase: "RESERVATION" });
+
+  const originalKey = item.key;
+  const authenticate = () => {
+    const { publisherWorkflowId: _publisher, parser, ...current } = item.subject;
+    item.key = digest({ ...current, parser: parser.digest });
+    const exact = digest(item);
+    f.host.verify = vi.fn((boundary: string, binding?: unknown) => {
+      if (boundary === "supervised_exec_current_review_item") {
+        return digest((binding as { item: unknown }).item) === exact;
+      }
+      if (boundary === "supervised_exec_pilot_approval") {
+        return (binding as { workItem: { digest: string } }).workItem.digest === exact;
+      }
+      return true;
+    });
+  };
+  item.evidence.issue = { id: item.evidence.issue.id, digest: digest("refreshed-saved-body") };
+  Object.assign(item.subject, { body: item.evidence.issue.digest, revision: 2,
+    observation: { id: digest("refreshed-observation-id"), digest: digest("refreshed-observation") } });
+  f.request.allocation.reservation.task_revision = item.subject.revision;
+  authenticate();
+  expect(item.key).not.toBe(originalKey);
+  expect(await run(f)).toMatchObject({ status: "HELD", phase: "RESERVATION" });
+  expect(f.host.verify).toHaveBeenCalledWith("supervised_exec_current_review_item", expect.objectContaining({ item }));
   expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\n");
+
+  item.subject.attempt += 1;
+  item.subject.observation = { id: digest("rerun-id"), digest: digest("rerun-observation") };
+  authenticate();
+  expect(await run(f)).toMatchObject({ status: "RECOMMENDATION" });
+  expect(f.ledger.lookup("fresh-reservation")).toMatchObject({ status: "terminal", billed: 4 });
+  expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\nchild\n");
 });
 
 it.each(["trust", "role", "stale", "partial-without-authority", "contradictory-partial", "held", "quiet", "head", "pin", "capacity", "budget"])(
@@ -58,7 +92,7 @@ it.each(["trust", "role", "stale", "partial-without-authority", "contradictory-p
   },
 );
 
-it.each(["empty", "malformed", "oversize", "stderr", "multiple", "two-terminals", "nonzero", "timeout", "descendant"])(
+it.each(["empty", "malformed", "oversize", "stderr", "multiple", "two-terminals", "nonzero", "timeout"])(
   "holds %s output or exit, with at most one actual child and no retained raw log", async (mode) => {
     const root = newRoot();
     const f = harness(root, "review", mode);
@@ -67,9 +101,35 @@ it.each(["empty", "malformed", "oversize", "stderr", "multiple", "two-terminals"
     expect(JSON.stringify(result)).not.toMatch(/PRIVATE_STDERR|PRIVATE_UNPARSEABLE/);
     expect(await run(f)).toMatchObject({ status: "HELD" });
     expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\n");
-    if (["empty", "multiple", "descendant", "malformed"].includes(mode)) {
+    if (["empty", "multiple", "malformed"].includes(mode)) {
       expect(f.ledger.lookup("fixture-reservation").liability).toBe(12);
     }
+  },
+);
+
+it.each(["descendant", "descendant-pipes", "exit-on-term"])(
+  "retains the fence after leader exit with uncertain descendants (%s)", async (mode) => {
+    const root = newRoot();
+    const f = harness(root, "review", mode);
+    const signals = vi.spyOn(process, "kill");
+    try {
+      const operator = new AbortController();
+      if (mode === "exit-on-term") {
+        const start = f.host.start;
+        f.host.start = (binding) => {
+          queueMicrotask(() => operator.abort());
+          return start(binding);
+        };
+      }
+      expect(await run(f, operator.signal)).toMatchObject({ status: "HELD", reason: "CLEANUP_UNKNOWN",
+        processReaped: false });
+      expect(signals.mock.calls.filter(([pid, sig]) => pid < 0 && sig !== 0).map(([, sig]) => sig))
+        .toEqual(mode === "exit-on-term" ? ["SIGTERM"] : []);
+      expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "stop_requested", billed: null, liability: 12 });
+      f.request.allocation.reservation.id = "fresh-reservation";
+      expect(await run(f)).toMatchObject({ status: "HELD" });
+      expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\n");
+    } finally { signals.mockRestore(); }
   },
 );
 
@@ -85,12 +145,16 @@ it("requests stop for the identified child on operator cancellation and retains 
   const root = newRoot();
   const f = harness(root, "review", "timeout");
   const operator = new AbortController();
+  const reconcile = vi.spyOn(f.host, "reconcile");
   const start = f.host.start;
   f.host.start = (binding) => {
     queueMicrotask(() => operator.abort());
     return start(binding);
   };
   expect(await run(f, operator.signal)).toMatchObject({ status: "HELD" });
+  expect(reconcile).toHaveBeenCalledWith(expect.objectContaining({
+    facts: expect.objectContaining({ reaped: true, reason: "OPERATOR_STOP", exitSignal: "SIGKILL" }),
+  }));
   expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "stop_requested", billed: null, liability: 12 });
   expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\n");
 });
@@ -129,18 +193,8 @@ it.each(["normal", "missing-receipt", "stale-body"])(
     const evidence = JSON.parse(execFileSync("python3", ["-B", fixture, "exec-setup", gitRoot],
       { encoding: "utf8", maxBuffer: 32 * 1024, timeout: 20_000 }));
     const { report, configDigest } = evidence;
-    // The disposable host redirects only provider/origin reads to its own
-    // fixture data. The actual kickoff verifier still reads the scoped Git
-    // worktree, controls, issue and receipt using the real verification code.
-    const shim = join(root, "python");
-    const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
-    writeFileSync(shim, "#!/bin/sh\nshift 3\nexec /usr/bin/env python3 -B " +
-      quote(fixture) + " exec-read " + quote(gitRoot) + ' "$@"\n', { mode: 0o700 });
-    const pinnedPython = realpathSync(execFileSync("python3", ["-c", "import sys; print(sys.executable)"],
-      { encoding: "utf8" }).trim());
-    writeFileSync(shim, readFileSync(shim, "utf8").replace("/usr/bin/env python3", quote(pinnedPython)));
     Object.assign(f.request.runtime, {
-      source: report.source, cwd: report.worktree, python: pin(shim), gh: f.request.runtime.cli,
+      source: report.source, cwd: report.worktree, python: pinKickoffProxy(root, gitRoot), gh: f.request.runtime.cli,
       kickoff: pin(join(report.source, "tools/codex/goal-framework/manual-kickoff.py")),
     });
     const { body_sha256: bodyDigest, parser_sha256: parserDigest } = report;
