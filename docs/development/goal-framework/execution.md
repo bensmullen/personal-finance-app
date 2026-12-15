@@ -145,6 +145,48 @@ Each admitted intent can create one Codex process. The bridge bounds output byte
 
 One exec turn can incur several provider calls. The reservation is an approved allowance, JSONL usage is an observation, and final billing requires independent evidence. This foreground PM-approved exception leaves GF-A01 hard enforcement for unattended use in force. A `RECOMMENDATION` is advisory evidence for independent review. A `CHECKPOINT` records validated V3 closure and publication or a preserved block. PM approval, slot release, CI acceptance, native activation and merge follow their existing authorities. The native qualification work on #368 stays paused.
 
+### Run one foreground supervised pilot
+
+Run the operator-owned module with Node 22 in the foreground using `node /absolute/path/to/operator-pilot.mjs`. Keep the module and its credential source outside the source and target worktrees. Import the supervisor from the exact reviewed source checkout. The host module must supply real authenticated evidence from the operator, reviewer and providers and honor the same stop signal. The invocation uses the ordinary GitHub transport.
+
+```js
+import { runSupervisedPilot } from '/absolute/reviewed/source/tools/codex/goal-framework/supervised-pilot.mjs';
+import { approvedPilot, trustedHost } from './approved-pilot-host.mjs';
+
+const stop = new AbortController();
+const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+const interrupt = () => stop.abort();
+for (const signal of signals) process.on(signal, interrupt);
+try {
+  const result = await runSupervisedPilot(approvedPilot, trustedHost, stop.signal);
+  process.stdout.write(JSON.stringify(result) + '\n');
+  if (result.status !== 'PM_MERGE_HANDOFF') process.exitCode = 1;
+} finally {
+  for (const signal of signals) process.off(signal, interrupt);
+}
+```
+
+Assemble these inputs from the independently admitted goal, live saved issue and approved activation record.
+
+| Input | Required data |
+| --- | --- |
+| `task` | Issue and revision, approved `goal` with issue, revision and control digest, fixed `lineage` and `branch`, pinned `base` and same initial `head`, `mode: 'new'`, `receipt: 'absent'`, exact body and parser references, kickoff `configDigest`, model and reasoning. Kickoff supplies the preparation reference. |
+| `runtimes` | `implementation` and `review` descriptors from the one-shot bridge. Use separate principals and homes. The worker's target is initially absent. The reviewer reads from the reviewed source and uses a pinned file containing the exact bytes of the bridge's `diagnosticReviewerOutputSchema`. |
+| `approval`, `ledger`, `pythonPin`, `workflows` | Independent activation reference, one existing operator-owned GF-05 ledger with policy and profile registry, the reviewed parser interpreter path and digest, and the live numeric `ordinary` and `publisher` workflow IDs. |
+| `limits` | Positive integer milliseconds for `wallMs`, `requestMs`, `intervalMs`, `workerMs`, `reviewMs`, `prepareMs` and `cleanupMs`. Set cumulative numeric limits for `ciPolls`, `callbackPolls`, `requests` and `bytes`. These limits cover one invocation across the initial turn and both repairs. Report a separate GF-05 reservation and independent bill for each admitted turn. |
+
+The trusted host supplies bounded synchronous facts. `verify` authenticates each binding against live evidence and revocation status. `foreground`, `workerGitHubToken`, `start`, `reconcile` and `checkpoint` have the one-shot bridge contracts. `allocation` returns an independently approved `{ approval, allocation }` for the exact role, task revision and same ledger lineage. `preparationState` returns an authenticated reference at `armed`, `started` and `drained`. It must prove that the host owns the kickoff process and its tools even when they create separate process groups, and can account for them through cancellation and cleanup. A zero exit status or an empty leader process group alone does not establish that fact.
+
+`readCredential` supplies a separate read credential. `publication` returns the exact draft PR number and the independently verified association reference for the closed V3 checkpoint. `reviewContext` supplies the current snapshot, association and role references, retained intent window, and diagnostic authority where applicable. `retainReview` records the retrieved observation and companion once in the existing review evidence process and records the later recommendation against that retrieval. Both calls return retained references.
+
+`disposition` supplies the independently authenticated outcome for the actual recommendation and current work item. It may return no record when human review is pending. A partial-companion review is diagnostic. A disposition that resolves missing companion evidence needs independent evidence for each gap, in addition to affected-contract and sibling-failure closure and applicable gate dispositions. A red repair requires `REPAIR_REVIEWED`, slot-release evidence, reviewed scope and acceptance inputs for `proposeAmendment`, and saved-correction and stopped-receipt review references. `snapshot` supplies the current task, plan, checkpoint and capacity facts for acceptance or repair. The supervisor binds the retrieved PR, observation, disposition and saved body into that snapshot and uses its reconciliation result.
+
+`issueWriter` supplies the independently authorized serialized control-plane principal, credential and evidence for one exact materialized correction on the original issue. The supervisor rechecks the issue, main, draft PR, refs and exact ordinary attempt before the PATCH and independently fetches and parses the saved bytes after acknowledgement. The GitHub write is non-atomic with those reads. Keep the write credential outside both model environments. Scope changes that need any new grant, controlled decision or unresolved gate go to the reviewer or PM.
+
+The ordinary observer waits only while the exact source run is pending or absent. The callback title locates the publisher for that run and attempt. Intake separately verifies the current subject, publisher job and checkout, and archive bytes. A completed ordinary success stops repairs. `CI_GREEN_REVIEW_PENDING` retains the observed outcome and reason for a hold. `PM_MERGE_HANDOFF` records the exact independently accepted reconciliation for the PM's merge decision. Merge, issue closure and native activation remain separately controlled.
+
+On any hold, preserve the exact issue, PR, ordinary attempt, ledger intent and closed receipt shown by the available references. Treat an uncertain issue write as potentially applied and independently re-fetch the original issue before doing anything else. Treat unknown start, usage, cleanup or publication as unresolved and reconcile it with the existing GF-05 and V3 procedures. A retained temporary restart descriptor is a pinned recovery witness. Resume via the reviewed [manual restart](#supervised-ci-repair-restart) after the operator verifies the current saved issue, receipt, capacity and exact CI attempt. Re-running the foreground module is a new initial admission and cannot resume the in-memory loop.
+
 ### Supervised CI repair restart
 
 1. The reviewer retrieves and projects the failed attempt and companion. Review all known sibling failures and the reachable contract independently, including any missing evidence from a partial companion. Record the exact `REPAIR_REVIEWED` disposition when the closure is complete. Verify the original saved issue and published stopped checkpoint, authenticate same-root history, and establish that the original objective, decisions and unfinished criteria can carry forward coherently. Refer stale readiness, contradictory requirements and unresolved gates to the existing reviewer rewrite process.

@@ -548,10 +548,26 @@ if sys.argv[1] == 'exec-setup':
     print(json.dumps(exec_fixture(Path(sys.argv[2]))))
     sys.exit(0)
 
+if sys.argv[1] == 'pilot-setup':
+    pilot_root = Path(sys.argv[2])
+    _, source, remote, main, _ = setup(pilot_root)
+    print(json.dumps({'source': str(source), 'remote': str(remote), 'base': main,
+                      'target': str(pilot_root / 'target'),
+                      'configDigest': module.sha256((source / module.CONFIG).read_bytes()),
+                      'parserDigest': module.sha256((source / module.POLICY).read_bytes())}))
+    sys.exit(0)
+
 if sys.argv[1] == 'exec-read':
     exec_root = Path(sys.argv[2])
     restart_input = exec_root / 'restart-provider.json'
-    if restart_input.exists():
+    pilot_input = exec_root / 'pilot-provider.json'
+    if pilot_input.exists():
+        data = json.loads(pilot_input.read_bytes())
+        BRANCH, ISSUE = data['branch'], data['issue']
+        host = Host(exec_root, exec_root / 'remote.git')
+        host.body = data['body']
+        host.provider_data = data['routes']
+    elif restart_input.exists():
         data = json.loads(restart_input.read_bytes())
         BRANCH, ISSUE = data['branch'], data['issue']
         host, _ = restart_host(exec_root, data)

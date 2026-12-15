@@ -121,15 +121,16 @@ async function readArchive(provider, publisher, repoId, at) {
   check(zip.length === artifact.size_in_bytes && artifact.digest === 'sha256:' + checksum, 'OBSERVATION_ARCHIVE_DIGEST');
   const id = 'github-artifact:' + artifact.id;
   const parsed = new Map();
-  let companionBytes;
+  let observationBytes, companionBytes;
   const { files, unpacked } = inspectEvidenceZip(zip, 2 * mib, (name, value) => parsed.set(name, value), (name, bytes) => {
     const cap = name === observationFile ? 16 * 1024 : name === companionFile ? reviewEvidenceBytes : 0;
     check(cap > 0 && bytes.length > 0 && bytes.length <= cap, 'OBSERVATION_ARCHIVE_FILES');
     if (name === companionFile) companionBytes = bytes.toString('utf8');
+    else observationBytes = bytes.toString('utf8');
   });
   check(parsed.has(observationFile), 'OBSERVATION_FILE_MISSING');
   return { artifact: { id, digest: checksum }, unpacked, expires, observation: parsed.get(observationFile),
-    companion: parsed.get(companionFile), companionBytes,
+    companion: parsed.get(companionFile), observationBytes, companionBytes,
     refs: Object.fromEntries(files.map((file) => [file.name, { id: id + ':' + file.name, digest: file.digest }])) };
 }
 
@@ -220,13 +221,14 @@ async function savedIssue(provider, approved, pr, { python, pythonPin }, checkTi
 }
 
 export async function reviewIntake(approved, { token, fetcher = fetch, python = defaultParserPython, pythonPin,
-  now = Date.now, clock = () => performance.now() } = {}) {
+  now = Date.now, clock = () => performance.now(), capture, signal } = {}) {
   check(fields(approved, ['issue', 'pr', 'publisher', 'preparation', 'issueDigest', 'parserDigest']) &&
     [approved.issue, approved.pr, approved.publisher].every(positive) && sha(approved.preparation) &&
     hash(approved.issueDigest) && hash(approved.parserDigest), 'APPROVED_INTAKE_INPUT');
   const started = clock();
-  const checkTime = (reserve = 0) => check(clock() - started + reserve < budget.deadlineMs, 'TIMEOUT');
-  const provider = githubEvidenceProvider(token, fetcher, { ...budget, expired: () => clock() - started >= budget.deadlineMs });
+  const expired = () => signal?.aborted || clock() - started >= budget.deadlineMs;
+  const checkTime = (reserve = 0) => check(!expired() && clock() - started + reserve < budget.deadlineMs, 'TIMEOUT');
+  const provider = githubEvidenceProvider(token, fetcher, { ...budget, expired });
   let subject, saved, publisher, archive, observationRef, projected, proof, companionSummary, timer;
   let status = 'HELD', parserDiagnostic;
   let historical = [];
@@ -283,7 +285,8 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
     }
   };
   try {
-    await Promise.race([retrieve(), new Promise((_, reject) => {
+    if (signal) await retrieve();
+    else await Promise.race([retrieve(), new Promise((_, reject) => {
       timer = setTimeout(() => reject(new IntakeError('TIMEOUT')), budget.deadlineMs);
     })]);
   } catch (error) {
@@ -322,6 +325,10 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
     resources: { ...provider.measurements(), unpacked_bytes: archive?.unpacked ?? 0,
       elapsed_ms: Math.max(0, Math.round(clock() - started)) } };
   canonicalJson(request, requestBytes);
+  if (status !== 'HELD') capture?.({ attachment: projected.attachment, observationBytes: archive.observationBytes,
+    companionBytes: archive.companionBytes,
+    references: { observation: archive.refs[observationFile], companion: archive.refs[companionFile], pull: projected.pr.evidence },
+    pr: projected.pr, preparation: publisher.preparation, publisher: { id: publisher.id, event: publisher.event } });
   return request;
 }
 

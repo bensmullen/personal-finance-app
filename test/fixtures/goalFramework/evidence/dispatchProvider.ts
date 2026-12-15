@@ -20,11 +20,14 @@ const aggregateSteps = [
 ];
 
 export function dispatchProvider({ red = false, partial = false, attempt = 1, conflict = false,
-  drift = "" }: { red?: boolean; partial?: boolean; attempt?: number; conflict?: boolean; drift?: string } = {}) {
+  drift = "", candidate = { head, base, branch, runId: 24, runNumber: 11 }, draft = false }:
+  { red?: boolean; partial?: boolean; attempt?: number; conflict?: boolean; drift?: string; draft?: boolean;
+    candidate?: { head: string; base: string; branch: string; runId: number; runNumber: number } } = {}) {
+  const { head, base, branch, runId, runNumber } = candidate;
   let pulls = 0;
   const association = { number: 51, head: { repo, sha: head, ref: branch }, base: { repo, sha: base, ref: "main" } };
   const run = (number: number) => ({
-    id: 24, run_number: 11, run_attempt: number, event: "pull_request", path: workflow, workflow_id: 20,
+    id: runId, run_number: runNumber, run_attempt: number, event: "pull_request", path: workflow, workflow_id: 20,
     repository: repo, head_repository: repo, head_sha: head, head_branch: branch, pull_requests: [association],
     status: "completed", conclusion: red || number < attempt ? "failure" : "success", check_suite_id: 18,
   });
@@ -32,7 +35,7 @@ export function dispatchProvider({ red = false, partial = false, attempt = 1, co
     { id: 400, name: "verification-plan", conclusion: "success", steps: [checkout, step("Select verification gates from changed surface")] },
     { id: 401, name: "typecheck", conclusion: run(number).conclusion, steps: [checkout] },
     { id: 402, name: "test", conclusion: run(number).conclusion, steps: aggregateSteps },
-  ].map((job) => ({ ...job, run_id: 24, run_attempt: number, head_sha: head, status: "completed" }));
+  ].map((job) => ({ ...job, run_id: runId, run_attempt: number, head_sha: head, status: "completed" }));
   const logs = (job: number) => {
     const lines = shape.checkout_step.map((line) => line.replace("{checkout}", integration));
     if (job === 400) lines.push(...[
@@ -54,15 +57,15 @@ export function dispatchProvider({ red = false, partial = false, attempt = 1, co
     }
     if (path === "/pulls/51") {
       ++pulls;
-      return Response.json({ ...association, state: "open",
+      return Response.json({ ...association, state: "open", draft,
         head: pulls > 1 && drift === "head" ? { ...association.head, sha: integration } : association.head,
         base: pulls > 1 && drift === "base" ? { ...association.base, sha: integration } : association.base });
     }
     const selected = run(pulls > 1 && drift === "attempt" ? attempt + 1 : attempt);
     if (path === "/actions/workflows/test.yml") return Response.json({ id: 20, path: workflow, name: "test-and-deploy" });
     if (path === "/actions/workflows/20/runs") return reply("workflow_runs", [selected]);
-    if (path === "/actions/runs/24") return Response.json(selected);
-    const attemptPath = /^\/actions\/runs\/24\/attempts\/(\d+)(\/jobs)?$/.exec(path);
+    if (path === "/actions/runs/" + runId) return Response.json(selected);
+    const attemptPath = new RegExp("^/actions/runs/" + runId + "/attempts/([0-9]+)(/jobs)?$").exec(path);
     if (attemptPath) {
       const number = Number(attemptPath[1]);
       return attemptPath[2] ? reply("jobs", jobs(number)) : Response.json(run(number));

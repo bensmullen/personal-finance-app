@@ -208,21 +208,23 @@ function workItem(input, result, { task, selected, capacity, reconciliation }, r
 
 // Trusted callers supply verification and read-only intake ports. There is no
 // port for a serialized intake result, queue, launch, reservation or delivery.
-export async function prepareReviewDispatch(rawInput, ports, { token, fetcher, now = Date.now, clock, pythonPin } = {}) {
+export async function prepareReviewDispatch(rawInput, ports, { token, fetcher, now = Date.now, clock, pythonPin, capture, signal } = {}) {
   let resources;
   try {
     const input = JSON.parse(canonicalJson(rawInput, inputBytes));
     check(fields(input, ['intake', 'association', 'snapshot', 'roles', 'window']), 'DISPATCH_INPUT');
     const verify = (boundary, binding) => ports.verify(boundary, binding) === true;
     const row = validateInput(input, verify, now());
-    const result = await reviewIntake(input.intake, { token, fetcher, now, clock, pythonPin });
+    let retrieved;
+    const result = await reviewIntake(input.intake, { token, fetcher, now, clock, pythonPin, signal,
+      capture: capture && ((value) => { retrieved = value; }) });
     resources = result.resources;
     if (!['PREPARED', 'PARTIAL'].includes(result.status)) {
       return advisory('HELD', 'DISPATCH_INTAKE_HELD', { intakeIssues: result.issues, resources,
         ...(result.parserDiagnostic && { parserDiagnostic: result.parserDiagnostic }) });
     }
     const buildPorts = pythonPin === undefined ? ports : {
-      ...ports, parseSaved: boundParser(pinnedV3Parser({ ...ports.parser, verify, pythonPin })),
+      ...ports, parseSaved: boundParser(pinnedV3Parser({ ...ports.parser, verify, pythonPin }), signal),
     };
     const built = compose(input, row, result, buildPorts);
     const matched = eligible(input, built, result, now());
@@ -239,6 +241,7 @@ export async function prepareReviewDispatch(rawInput, ports, { token, fetcher, n
     const item = workItem(input, result, matched, requestKey);
     const ready = advisory('READY', 'DISPATCH_MANUAL_REVIEW', { item, resources });
     canonicalJson(ready, outputBytes);
+    capture?.({ ...retrieved, pr: { ...retrieved.pr, at: input.snapshot.now } });
     return ready;
   } catch (error) {
     const reason = error instanceof DispatchError ? error.message : 'DISPATCH_INPUT_BOUND_OR_AUTHORITY';
@@ -271,11 +274,11 @@ function readPinned(path, expected) {
   }
 }
 
-function boundParser(parse) {
+function boundParser(parse, signal) {
   let parseDeadline;
   return (issue) => {
     parseDeadline ??= performance.now() + 30_000;
-    check(performance.now() + 2000 <= parseDeadline, 'DISPATCH_PARSER_DEADLINE');
+    check(!signal?.aborted && performance.now() + 2000 <= parseDeadline, 'DISPATCH_PARSER_DEADLINE');
     return parse(issue);
   };
 }
