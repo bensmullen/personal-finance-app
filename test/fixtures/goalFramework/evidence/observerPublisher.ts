@@ -73,10 +73,14 @@ type PublicationOptions = {
     "wrong-publisher-ref" | "wrong-publisher-revision" |
     "wrong-checkout" | "wrong-issue" | "closed-issue" | "wrong-parser" | "wrong-parser-ref" | "api-budget";
   issueBody?: string;
+  subject?: { issue: number; base: string; publisher: number; title: string };
 };
 
 export function publisherFixture(publication: Publication, source: Fetcher, options: PublicationOptions = {}) {
   const { fault, manual = false, artifactId = 600, issueBody = savedBody } = options;
+  const base = options.subject?.base ?? approval.preparation;
+  const publisher = options.subject?.publisher ?? approval.publisher;
+  const issue = options.subject?.issue ?? approval.issue;
   const paths: string[] = [];
   const clock = { elapsed: 0 };
   const files = [{ name: "observation.json", data: JSON.stringify(publication.observation) + "\n" }];
@@ -89,7 +93,7 @@ export function publisherFixture(publication: Publication, source: Fetcher, opti
     archive[byte] = archive[byte]! ^ 1;
   }
   const publisherHead = fault === "wrong-publisher-revision" ? alternate : base;
-  const identity = { id: 88, workflow_id: fault === "wrong-workflow" ? 42 : 80, head_sha: publisherHead,
+  const identity = { id: publisher, workflow_id: fault === "wrong-workflow" ? 42 : 80, head_sha: publisherHead,
     path: ".github/workflows/goal-framework-events.yml", head_branch: fault === "wrong-publisher-ref" ? branch : "main",
     repository: repo, head_repository: fault === "wrong-publisher-repo" ? { ...repo, id: 7 } : repo,
     event: manual ? "workflow_dispatch" : "workflow_run", check_suite_id: 188,
@@ -98,8 +102,9 @@ export function publisherFixture(publication: Publication, source: Fetcher, opti
   const artifact = { id: artifactId, name: "ordinary-ci-observation",
     size_in_bytes: fault === "too-big" ? 1024 ** 2 + 1 : archive.length + Number(fault === "wrong-size"),
     digest: "sha256:" + (fault === "wrong-digest" ? "0".repeat(64) : sha256(archive)),
-    expired: fault === "expired", created_at: "2026-01-01T00:00:00Z", expires_at: "2026-01-08T00:00:00Z",
-    workflow_run: { id: fault === "wrong-archive-run" ? 89 : 88, repository_id: repo.id,
+    expired: fault === "expired", created_at: options.subject ? new Date((options.at ?? now) - 1000).toISOString() : "2026-01-01T00:00:00Z",
+    expires_at: options.subject ? new Date((options.at ?? now) + 60_000).toISOString() : "2026-01-08T00:00:00Z",
+    workflow_run: { id: fault === "wrong-archive-run" ? publisher + 1 : publisher, repository_id: repo.id,
       head_repository_id: repo.id, head_sha: fault === "wrong-archive-head" ? alternate : publisherHead } };
   const logs = shape.checkout_step.map((line) => line.replace("{checkout}", fault === "wrong-checkout" ? alternate : base)
     .replace("refs/remotes/pull/51/merge", base)).join("\n") + "\n";
@@ -120,22 +125,24 @@ export function publisherFixture(publication: Publication, source: Fetcher, opti
     if (path === "/actions/workflows/goal-framework-events.yml") return Response.json({
       id: 80, name: "Ordinary CI review observation", path: identity.path,
     });
-    if (path === "/actions/runs/88") return Response.json({ ...identity,
+    if (options.subject && path === "/actions/workflows/80/runs") return reply("workflow_runs",
+      [{ ...identity, display_title: options.subject.title }]);
+    if (path === "/actions/runs/" + publisher) return Response.json({ ...identity,
       ...(++reads > 1 && fault === "publisher-changed" ? { run_attempt: 2 } : {}) });
-    if (path === "/actions/runs/88/attempts/1/jobs") return reply("jobs", [{
-      id: 880, name: "observe", run_id: 88, run_attempt: 1, head_sha: publisherHead, status: "completed", conclusion: "success",
+    if (path === "/actions/runs/" + publisher + "/attempts/1/jobs") return reply("jobs", [{
+      id: 880, name: "observe", run_id: publisher, run_attempt: 1, head_sha: publisherHead, status: "completed", conclusion: "success",
       steps: [{ name: "Run actions/checkout@v4", number: 2, status: "completed", conclusion: "success",
         started_at: "2026-01-01T00:00:02Z", completed_at: "2026-01-01T00:00:03Z" },
       { number: 4, name: "Observe current ordinary CI", status: "completed", conclusion: "success" },
       { number: 5, name: "Run actions/upload-artifact@v4", status: "completed", conclusion: "success" }],
     }]);
     if (path === "/actions/jobs/880/logs") return redirect("/publisher-log");
-    if (path === "/actions/runs/88/artifacts") return reply("artifacts", fault === "missing" ? [] :
+    if (path === "/actions/runs/" + publisher + "/artifacts") return reply("artifacts", fault === "missing" ? [] :
       fault === "duplicate" ? [artifact, { ...artifact, id: artifact.id + 1 }] : [artifact]);
     if (path === `/actions/artifacts/${artifact.id}/zip`) return redirect("/observer-zip");
-    if (path === "/issues/366") {
+    if (path === "/issues/" + issue) {
       if (fault === "api-budget") return new Response("{}", { headers: { "content-length": "9000000" } });
-      return Response.json({ number: fault === "wrong-issue" ? 362 : 366, state: fault === "closed-issue" ? "closed" : "open",
+      return Response.json({ number: fault === "wrong-issue" ? 362 : issue, state: fault === "closed-issue" ? "closed" : "open",
         repository_url: api, body: issueBody });
     }
     if (path === "/contents/" + parserPath) {

@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
-import { executeSupervisedCodex, harness, pin as pinExecFile, pinKickoffProxy } from "./fixtures/goalFramework/exec/harness.js";
+import { diagnosticReviewerOutputSchema, executeSupervisedCodex, harness, pin as pinExecFile, pinKickoffProxy }
+  from "./fixtures/goalFramework/exec/harness.js";
+import { dispatchProvider } from "./fixtures/goalFramework/evidence/dispatchProvider.js";
+import { api, publisherFixture, reply } from "./fixtures/goalFramework/evidence/observerPublisher.js";
 
 const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
 const { createScopeDiscovery, discoveryLimits, queryScope } = await import(new URL("scope-discovery.mjs", tools).href);
@@ -17,6 +20,8 @@ const { buildSnapshot, projectReviewEvidence } = await import(new URL("snapshot-
 const { schedule } = await import(new URL("scheduler.mjs", tools).href);
 const { observeCI, validateObservation } = await import(new URL("events.mjs", tools).href);
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
+const { runSupervisedPilot } = await import(new URL("supervised-pilot.mjs", tools).href);
+const { reviewGates } = await import(new URL("scheduler.mjs", tools).href);
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
 const repository = "bensmullen/personal-finance-app";
@@ -32,6 +37,305 @@ const writer = "src/model/producer.ts";
 const cold = "src/model/archive.ts";
 const late = "src/model/private/release.ts";
 const reader = "src/model/observer.ts";
+
+it.each([
+  ["green", 1, 1, 0, "PM_MERGE_HANDOFF"],
+  ["green-awaits-review", 1, 1, 0, "CI_GREEN_REVIEW_PENDING"],
+  ["two-repairs", 3, 3, 2, "PM_MERGE_HANDOFF"],
+  ["exhausted", 3, 3, 2, "HELD"],
+  ["lost-ack", 1, 1, 1, "HELD"],
+  ["pending-ci", 1, 0, 0, "HELD"],
+  ["pending-callback", 1, 0, 0, "HELD"],
+  ["ambiguous-callback", 1, 0, 0, "HELD"],
+  ["cancelled", 1, 0, 0, "HELD"],
+  ["closed-pr", 1, 0, 0, "HELD"],
+  ["substituted-closure", 1, 1, 0, "HELD"],
+  ["read-budget", 1, 0, 0, "HELD"],
+  ["rejected-publication", 1, 0, 0, "HELD"],
+  ["rerun", 1, 0, 0, "HELD"],
+  ["wrong-role", 1, 0, 0, "HELD"],
+] as const)("runs the actual foreground pilot against disposable Git and provider evidence (%s)", async (
+  scenario, workers, reviewers, writes, status,
+) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
+  const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
+  const publicationFailure = new Error("Fixture publisher rejected during teardown");
+  const publications: Promise<PromiseSettledResult<void>>[] = [];
+  let releasePublication = () => {};
+  const publicationBarrier = new Promise<void>((resolve) => { releasePublication = resolve; });
+  const teardown = async () => {
+    releasePublication();
+    const settled = await Promise.all(publications);
+    rmSync(root, { recursive: true, force: true });
+    const failures = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length) throw new AggregateError(failures, "Fixture publication failed");
+  };
+  try {
+    const f = harness(root, "implementation", "supervised-pilot");
+    const dir = join(root, "repo");
+    mkdirSync(dir);
+    const pins = restartFixture("pilot-setup", dir, {});
+    const { source, target, base, remote } = pins;
+    const original = materials(base, base, false);
+    const goal = original.current.goal;
+    let body = original.issue.body;
+    const issue = original.issue.number;
+    const lineage = original.correction.history.lineage;
+    const schema = join(root, "diagnostic.json");
+    const reviewHome = join(root, "review");
+    mkdirSync(join(reviewHome, "codex"), { recursive: true });
+    writeFileSync(join(reviewHome, "codex/config.toml"), "fixture_config = true\n");
+    writeFileSync(schema, diagnosticReviewerOutputSchema);
+    const worker = { ...f.request.runtime, source, cwd: target, python: pinKickoffProxy(root, dir),
+      gh: f.request.runtime.cli, kickoff: pinExecFile(join(source, "tools/codex/goal-framework/manual-kickoff.py")) };
+    const reviewer = { ...f.request.runtime, source, cwd: source, home: reviewHome, codexHome: join(reviewHome, "codex"),
+      config: pinExecFile(join(reviewHome, "codex/config.toml")), schema: pinExecFile(schema), principal: f.request.runtime.reviewer };
+    const { fault: _fault, ...ledger } = f.request.ledger;
+    const task = { issue, revision: 1, goal, branch, head: base, base, lineage, mode: "new", receipt: "absent",
+      body: { id: "github-issue:" + issue, digest: sha256(body) }, parser: { id: "parser-" + base, digest: pins.parserDigest },
+      configDigest: pins.configDigest, model: "gpt-6.2-sol", reasoning: "medium" };
+    const input = { task, ledger, runtimes: { implementation: worker, review: reviewer }, workflows: { ordinary: 20, publisher: 80 },
+      approval: ref("pilot-activation"), pythonPin: pinExecFile(realpathSync("/usr/bin/python3")),
+      limits: { wallMs: 45_000, workerMs: 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: 750,
+        requestMs: 2000, intervalMs: 5, ciPolls: scenario === "pending-ci" ? 2 : 5, callbackPolls: 5,
+        requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
+    const receipts: { head: string; digest: string }[] = [];
+    const downloads: string[] = [];
+    const allocations: string[] = [];
+    const amendments: string[] = [];
+    const retainedEvidence = new Map<string, { companion: ReturnType<typeof ref>; observation: ReturnType<typeof ref> }>();
+    let sourceEvidence: ReturnType<typeof publisherFixture> | undefined;
+    let routes: Record<string, unknown> = {};
+    let published = 0;
+    let currentAmendment: ReturnType<typeof materials>["correction"] | null = null;
+    const operatorStop = new AbortController();
+    const syncKickoff = () => writeFileSync(join(dir, "pilot-provider.json"), JSON.stringify({ branch, issue, body, routes }));
+    syncKickoff();
+    writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
+    const at = () => Date.now();
+    const snapshot = (revision: number, head: string, repair: unknown = null) => {
+      const now = at();
+      return { now, main: { sha: base, evidence: ref("main") }, observations: [], reviews: [], retained: [], previous: null,
+        usage: null, capacity: { at: now, readers: 0, writers: [], outcomes: [], evidence: ref("no-open-slot") },
+        issues: [{ at: now, issue: { ...original.issue, body }, revision, goal, pr: null, routes: [],
+          branchRef: { branch, base, candidate: head, evidence: ref("remote-head") },
+          checkpoint: repair ? currentAmendment?.checkpoint : null,
+          plan: { risk: "cross-cutting", required: true, coherent: true, independent: true, priority: 0, queuedAt: now - 1000,
+            approved: { goal: goal.issue, revision: goal.revision, control: goal.control,
+              decision: ref("decision"), plan: ref("approved-plan"), decisions: [{ id: goalDecision.id, digest: goalDecision.digest }] },
+            steps: [ref("step")], gates: [], scopeEvidence: ref("scope"), resources: ["source-ledger"],
+            requiredPaths: [writer], dependencies: [], acceptance: null, repair, evidence: ref("task-plan") } }] };
+    };
+    const route = (path: string) => new URL(api + path);
+    const issueResponse = () => Response.json({ number: issue, state: "open", repository_url: api, body });
+    const fetcher = async (address: string, init: RequestInit) => {
+      const url = new URL(address);
+      const path = url.pathname.replace(new URL(api).pathname, "");
+      if (init.method === "PATCH") {
+        expect(path).toBe("/issues/" + issue);
+        expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture-issue-control");
+        body = JSON.parse(String(init.body)).body;
+        amendments.push(body);
+        syncKickoff();
+        if (scenario === "lost-ack") throw new Error("Fixture dropped write acknowledgement");
+        return issueResponse();
+      }
+      if (path === "/issues/" + issue) return issueResponse();
+      if (path.startsWith("/git/ref/heads/")) {
+        const branch = path.slice("/git/ref/heads/".length);
+        return Response.json({ ref: "refs/heads/" + branch, object: {
+          type: "commit", sha: git(remote, "rev-parse", "refs/heads/" + branch),
+        } });
+      }
+      if (path === "/contents/.codex/hooks/pfm-policy.py") {
+        const bytes = readFileSync(join(source, ".codex/hooks/pfm-policy.py"));
+        return Response.json({ type: "file", path: path.slice(10), encoding: "base64", size: bytes.length, content: bytes.toString("base64") });
+      }
+      if (path === "/observer-zip") downloads.push(address);
+      if (path === "/pulls/51" && scenario === "closed-pr") {
+        return Response.json({ number: 51, state: "closed" });
+      }
+      if (path === "/actions/workflows/20/runs" && scenario === "pending-ci") return reply("workflow_runs", []);
+      if (path === "/actions/workflows/80/runs" && scenario === "pending-callback") return reply("workflow_runs", []);
+      if (path === "/actions/workflows/80/runs" && scenario === "ambiguous-callback") {
+        const { workflow_runs: [first] } = await (await sourceEvidence!.fetcher(address, init)).json();
+        return reply("workflow_runs", [first, { ...first, id: first.id + 100 }]);
+      }
+      if (path === "/pulls/51" && scenario === "cancelled") {
+        operatorStop.abort();
+        throw new Error("Fixture transport aborted");
+      }
+      return sourceEvidence?.fetcher(address, init) ?? new Response(null, { status: 404 });
+    };
+    const host = {
+      ...f.host,
+      preparationState: ({ stage }: { stage: string }) => ref("fixture-kickoff-" + stage),
+      verify(boundary: string, binding: any) {
+        if (boundary === "supervised_pilot_publication") {
+          return binding.fixed.issue === 201 && binding.candidate.pr === 51 &&
+            receipts.some(({ head, digest }) => head === binding.pull.head.sha && digest === binding.candidate.receipt);
+        }
+        if (boundary === "supervised_pilot_independent_review_closure") {
+          return retainedEvidence.has(binding.subject.observation.id) &&
+            binding.recommendation.outcome.recommendation === "HUMAN_REVIEW" &&
+            binding.closure.disposition.observation === binding.subject.observation.digest;
+        }
+        if (boundary === "snapshot_ci_restart_host_receipt") {
+          return receipts.some(({ head, digest }) => head === binding.identity.head && digest === binding.receiptBytesDigest);
+        }
+        return f.host.verify(boundary);
+      },
+      readCredential: () => "fixture-read",
+      allocation({ role, subject, repairs }: { role: string; subject: typeof task; repairs: number }) {
+        const allocation = structuredClone(f.request.allocation);
+        const id = "pilot-" + role + "-" + repairs;
+        allocations.push(id);
+        Object.assign(allocation, { operation: role, attempt: role === "implementation" && repairs > 0 ? "repair" : "initial" });
+        Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: subject.revision, goal_issue: goal.issue,
+          goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
+        if (role === "implementation") {
+          writeFileSync(join(root, "receipt"), JSON.stringify({ WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: subject.head,
+            TASK_IDENTITY: "issue:" + repository + "#" + issue, TASK_ISSUE: { number: issue, sha256: sha256(body) },
+            ACTIVE: false, PREPARED: false, SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: id }));
+        }
+        return { allocation, approval: ref("allocation-" + id) };
+      },
+      checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
+        receipts.push({ head: observation.head, digest: observation.receipt.digest });
+        return { disposition: "published", head: observation.head, remoteHead: git(remote, "rev-parse", "refs/heads/" + branch),
+          receipt: observation.receipt.digest, evidence: ref("publication-" + observation.head) };
+      },
+      reconcile({ binding, facts }: { binding: { reservationId: string }; facts: { terminal: string; reaped: boolean } }) {
+        if (!facts.reaped || facts.terminal !== "turn.completed") return null;
+        return { terminal: { nativeRunId: "native-" + binding.reservationId, turn: "fixture-turn", outcome: "completed",
+          evidence: ref("terminal-" + binding.reservationId) }, settlement: { billed: 4, evidence: ref("billing-" + binding.reservationId) } };
+      },
+      publication({ checkpoint }: { checkpoint: { head: string } }) {
+        // The HTTP fixture models the new head after the real pushed
+        // receipt. Its companion is produced by the real hosted observer.
+        ++published;
+        const run = 24 + published;
+        const publisher = 88 + published;
+        const red = !scenario.startsWith("green") && (scenario !== "two-repairs" || published < 3);
+        const ordinary = dispatchProvider({ red, draft: true, attempt: scenario === "rerun" ? 2 : 1,
+          candidate: { head: checkpoint.head, base, branch, runId: run, runNumber: published } });
+        sourceEvidence = undefined;
+        const publishing = (async () => {
+          // The read budget can keep the supervisor from reaching the fetcher.
+          // In those cases the test holds publication open until teardown.
+          if (stopBeforePublicationRead) await publicationBarrier;
+          const publication = await prepareReviewEvidence({ mode: "pr", pr: 51 }, { ...ordinary, revision: base, now: at });
+          const pull = await (await ordinary.fetcher(String(route("/pulls/51")))).json();
+          const runRecord = await (await ordinary.fetcher(String(route("/actions/runs/" + run)))).json();
+          routes = { "/pulls/51": pull, "/actions/workflows/test.yml": { id: 20, path: ".github/workflows/test.yml", name: "test-and-deploy" },
+            ["/actions/runs/" + run]: runRecord,
+            ["/actions/workflows/20/runs?event=pull_request&head_sha=" + checkpoint.head + "&per_page=100"]:
+              { total_count: 1, workflow_runs: [runRecord] } };
+          syncKickoff();
+          if (scenario === "rejected-publication") throw publicationFailure;
+          sourceEvidence = publisherFixture(publication, ordinary.fetcher, { at: at(), artifactId: 600 + published,
+            subject: { issue, base, publisher, title: "Ordinary CI source " + run + "/1" } });
+        })();
+        publications.push(publishing.then<PromiseSettledResult<void>, PromiseSettledResult<void>>(
+          () => ({ status: "fulfilled", value: undefined }),
+          (reason: unknown) => ({ status: "rejected", reason }),
+        ));
+        return { pr: 51, evidence: ref("actual-published-pr") };
+      },
+      reviewContext({ task, candidate }: { task: { revision: number }; candidate: { head: string } }) {
+        return { snapshot: snapshot(task.revision, candidate.head), association: ref("bound-source-attempt"),
+          roles: { reviewer: { id: scenario === "wrong-role" ? worker.worker : reviewer.reviewer, evidence: ref("reviewer") },
+            implementer: { id: worker.worker, evidence: ref("implementer") }, active: false, evidence: ref("stopped-worker") },
+          window: { intents: [], evidence: ref("window") }, partialReviewAuthority: ref("bounded-diagnostic") };
+      },
+      retainReview({ stage, subject, references }: { stage: string; subject: { observation: { id: string } }; references?: {
+        observation: ReturnType<typeof ref>; companion: ReturnType<typeof ref> } }) {
+        if (references) retainedEvidence.set(subject.observation.id, references);
+        return ref(stage + "-" + subject.observation.id);
+      },
+      disposition({ item, repairs }: { item: any; repairs: number }) {
+        if (scenario === "green-awaits-review") return null;
+        const { subject, ci } = item;
+        const green = ci.disposition === "CI_REVIEW_CANDIDATE";
+        const evidence = ref("independent-closure-" + subject.run);
+        const disposition = { issue, pr: 51, head: subject.head, base, run: subject.run, attempt: subject.attempt,
+          observation: scenario === "substituted-closure" ? digest("different-attempt") : subject.observation.digest,
+          status: green ? "ACCEPTED" : "REPAIR_REVIEWED", evidence,
+          gates: green ? Object.fromEntries((reviewGates as string[]).map((name) =>
+            [name, { status: "ACCEPTED", evidence: ref("independent-" + name) }])) : null };
+        const recorded = materials(base, subject.head, false);
+        recorded.issue.body = body;
+        recorded.current.body = sha256(body);
+        recorded.current.revision = subject.revision;
+        const align = recorded.plan.alignment;
+        align.approval.created_at = new Date(at() - 120_000).toISOString();
+        align.approval.expires_at = new Date(at() + 120_000).toISOString();
+        align.goal.approval = reference(align.approval);
+        recorded.plan.census.required_write_paths = [writer];
+        recorded.plan.census.read_only_exclusions = [cold, late, reader];
+        for (const row of [...recorded.plan.locations, ...recorded.plan.census.rows]) {
+          if (row.path !== writer) row.ownership = "read_only";
+        }
+        recorded.correction.history.count = repairs;
+        const { checkpoint } = recorded.correction;
+        recorded.plan.implementer = "fixture-thread";
+        checkpoint.receipt.owner = "fixture-thread";
+        checkpoint.context.receipt.receipt_owner = "fixture-thread";
+        checkpoint.context.receipt.directory = target;
+        checkpoint.context.checkpoint.task_revision = subject.revision;
+        checkpoint.context.receipt.issue_body_digest = sha256(body);
+        checkpoint.context.checkpoint.workspace_receipt_ref = reference(checkpoint.context.receipt);
+        Object.assign(checkpoint.context.current, checkpoint.context.checkpoint, { issue_body_digest: sha256(body) });
+        currentAmendment = recorded.correction;
+        return { disposition, reviewedAt: at(), hostReview: ref("host-reviewed-receipt"), savedReview: ref("reviewed-re-fetch"),
+          contractAndSiblings: ref("independent-sibling-closure"), gateFacts: ref("independently-closed-gates"),
+          slotRelease: ref("reviewed-slot-release"), partialResolution: ref("resolved-independent-gaps"),
+          amendmentInput: { ...recorded.correction, ciRepair: { criteria: ["Cover fixture sibling " + subject.run + " and replay."],
+            additions: [], ci: { pr: 51, base, run: subject.run, attempt: subject.attempt, repositoryId: subject.repositoryId,
+              workflowId: 20, failure: subject.observation, closure: evidence, companion: item.evidence.files["review-evidence.json"] } } } };
+      },
+      issueWriter: () => ({ principal: "fixture-controller", token: "fixture-issue-control", evidence: ref("serialized-issue-writer") }),
+      snapshot({ stage, task, candidate, disposition, correction }: any) {
+        return snapshot(task.revision + Number(stage === "repair"), candidate.head, correction ? {
+          root: correction.proposal.root, sameRootRepairs: correction.proposal.count, failure: correction.proposal.ci.failure,
+          closure: disposition.evidence,
+        } : null);
+      },
+    };
+    const outcome = await runSupervisedPilot(input, host, operatorStop.signal, {
+      async fetcher(address: string, init: RequestInit) {
+        const publication = publications.at(-1);
+        if (publication && stopBeforePublicationRead) throw new Error("Fixture received a read after exhausting its budget");
+        const result = await publication;
+        if (result?.status === "rejected") throw result.reason;
+        return fetcher(address, init);
+      },
+    });
+    expect(outcome).toMatchObject({ status });
+    if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
+    if (scenario === "lost-ack") expect(outcome.reason).toBe("ISSUE_WRITE_ACK_UNKNOWN");
+    if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
+    if (stopBeforePublicationRead) {
+      expect(outcome).toMatchObject({ phase: "ORDINARY_CI", costs: { requests: 3 } });
+      expect(publications).toHaveLength(1);
+      expect(sourceEvidence).toBeUndefined();
+    }
+    expect(receipts).toHaveLength(workers);
+    expect(downloads).toHaveLength(scenario === "wrong-role" ? 0 : reviewers);
+    expect(amendments).toHaveLength(writes);
+    expect(readFileSync(join(root, "effects"), "utf8").trim().split("\n")).toHaveLength(workers + reviewers);
+    for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: 4, status: "terminal" });
+    expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);
+    expect(JSON.stringify(outcome)).not.toMatch(/companionBytes|fixture-issue-control/);
+  } finally {
+    if (scenario === "rejected-publication") {
+      await expect(teardown()).rejects.toMatchObject({ errors: [publicationFailure] });
+      expect(existsSync(root)).toBe(false);
+    } else {
+      await teardown();
+    }
+  }
+}, 50_000);
 
 function git(directory: string, ...args: string[]) {
   return execFileSync("/usr/bin/git", ["-C", directory, ...args], { encoding: "utf8", env: {

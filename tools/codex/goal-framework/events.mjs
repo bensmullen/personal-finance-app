@@ -106,7 +106,7 @@ export function classifyObservation(source, jobs) {
   return { classification: 'CI_REVIEW_CANDIDATE', reason: 'ORDINARY_AGGREGATE_SUCCESS', evidence };
 }
 
-function makeReader(token, fetcher, now) {
+function makeReader(token, fetcher, now, stop) {
   requireObservation(typeof token === 'string' && token.length > 0 && !/\s/.test(token), 'TOKEN_UNAVAILABLE');
   const deadline = now() + limits.totalMs;
   let calls = 0;
@@ -119,13 +119,14 @@ function makeReader(token, fetcher, now) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), Math.min(remaining, limits.requestMs));
     const started = now();
-    const expired = () => controller.signal.aborted || now() >= deadline || now() - started >= limits.requestMs;
-    const abort = new Promise((_, reject) => {
+    const signal = stop ? AbortSignal.any([stop, controller.signal]) : controller.signal;
+    const expired = () => signal.aborted || now() >= deadline || now() - started >= limits.requestMs;
+    const abort = stop ? null : new Promise((_, reject) => {
       controller.signal.addEventListener('abort', () => reject(new Held('TIMEOUT')), { once: true });
     });
     async function read() {
       const response = await fetcher(api + route, { method: 'GET', redirect: 'manual', cache: 'no-store',
-        signal: controller.signal, headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json',
+        signal, headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json',
           'x-github-api-version': '2022-11-28' } });
       if (response.status === 429 || (response.status === 403 &&
           (response.headers.get('x-ratelimit-remaining') === '0' || response.headers.has('retry-after')))) {
@@ -157,7 +158,7 @@ function makeReader(token, fetcher, now) {
       return { data, hasNext: /;\s*rel="next"/.test(response.headers.get('link') ?? '') };
     }
     try {
-      const result = await Promise.race([abort, read()]);
+      const result = await (stop ? read() : Promise.race([abort, read()]));
       requireObservation(!expired(), 'TIMEOUT');
       return result;
     } catch (error) {
@@ -291,7 +292,7 @@ export function validateObservation(value) {
   return digest(value);
 }
 
-export async function observeCI(input, { token, fetcher = fetch, now = () => performance.now(), capture } = {}) {
+export async function observeCI(input, { token, fetcher = fetch, now = () => performance.now(), capture, signal } = {}) {
   let prNumber = null;
   let pr = null;
   let source = null;
@@ -302,7 +303,7 @@ export async function observeCI(input, { token, fetcher = fetch, now = () => per
       input?.mode === 'pr' && positive(input.pr), 'INVALID_INPUT');
     if (callback) runIdentity = { id: input.run, attempt: input.attempt };
     else prNumber = input.pr;
-    const reader = makeReader(token, fetcher, now);
+    const reader = makeReader(token, fetcher, now, signal);
     const runRoute = (id) => `/actions/runs/${id}`;
     const initial = callback ? await reader.get(runRoute(input.run)) : null;
     if (callback) {
