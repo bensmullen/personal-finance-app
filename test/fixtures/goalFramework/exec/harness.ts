@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const tools = new URL("../../../../tools/codex/goal-framework/", import.meta.url);
-export const { executeSupervisedCodex, reviewerOutputSchema } = await import(new URL("adapters/codex-exec.mjs", tools).href);
+export const { executeSupervisedCodex, reviewerOutputSchema, diagnosticReviewerOutputSchema } =
+  await import(new URL("adapters/codex-exec.mjs", tools).href);
 export const { openResourceLedger } = await import(new URL("resources.mjs", tools).href);
 export const { digest } = await import(new URL("contracts.mjs", tools).href);
 export const { sha256 } = await import(new URL("authorization.mjs", tools).href);
@@ -75,7 +76,7 @@ export function harness(root: string, role: "implementation" | "review", mode = 
     estimated_ceiling: 10, max_admitted_model_calls: 3, max_admitted_continuations: 0,
     carries: { account_liability: 0, goal_liability: 0, task_liability: 0, model_calls: 0, continuations: 0 },
     state: "reserved", native_run_id: null, terminal_ack: null };
-  const policy = { pools: [{ ...pool, ceiling: 100, pilot_ceiling: 30, initial_epoch: 1 }], host: hostLimits,
+  const policy = { pools: [{ ...pool, ceiling: 100, pilot_ceiling: mode === "supervised-pilot" ? 45 : 30, initial_epoch: 1 }], host: hostLimits,
     snapshot_max_age_ms: 120_000, pilot_max_ms: 120_000, goal_calls: { calls: 8, continuations: 0, repairs: 2 },
     task_calls: { calls: 8, continuations: 0, repairs: 2 } };
   const config = { directory: join(root, "ledger"), ledgerId: "fixture-ledger", policy,

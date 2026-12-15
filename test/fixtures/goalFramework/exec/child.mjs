@@ -34,16 +34,20 @@ emit('turn.started');
 if (input.startsWith('PFM_TASK_ISSUE:')) {
   if (mode !== 'missing-receipt') {
     const state = JSON.parse(readFileSync(join(root, 'receipt'), 'utf8'));
-    if (mode === 'publish-repair') {
+    if (mode === 'publish-repair' || mode === 'supervised-pilot') {
       const { path, remote } = JSON.parse(readFileSync(join(root, 'repair-publication'), 'utf8'));
       const git = (...args) => execFileSync('/usr/bin/git', args, { timeout: 3000, env: {
         PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
       } });
+      if (mode === 'supervised-pilot') mkdirSync(dirname(path), { recursive: true });
       appendFileSync(path, 'fixture repair\n');
       git('add', '--', path);
       git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Fixture repair');
       git('push', remote, state.TARGET_BRANCH);
       git('fetch', remote, 'refs/heads/' + state.TARGET_BRANCH + ':refs/remotes/origin/' + state.TARGET_BRANCH);
+      if (mode === 'supervised-pilot') {
+        git('branch', '--set-upstream-to', 'origin/' + state.TARGET_BRANCH, state.TARGET_BRANCH);
+      }
     }
     const runtime = join(process.cwd(), '.codex/runtime');
     mkdirSync(runtime, { recursive: true });
@@ -56,8 +60,12 @@ if (input.startsWith('PFM_TASK_ISSUE:')) {
 } else {
   if (Object.keys(process.env).some((key) => /TOKEN|SECRET|SSH_AUTH_SOCK/.test(key))) process.exit(92);
   const context = JSON.parse(input.trimEnd().split('\n').at(-1));
+  const proposal = mode === 'supervised-pilot' ? { proposal: {
+    version: 'GF_DIAGNOSTIC_PROPOSAL_V1', findings: ['Review the exact outcome and its gates.'], paths: [], criteria: [],
+  } } : {};
   emit('item.completed', { item: { type: 'agent_message', text: JSON.stringify({
     subject: context.key, recommendation: 'HUMAN_REVIEW', evidence: [context.evidence.run.id],
+    ...proposal,
   }) } });
 }
 emit('turn.completed', { usage: { input_tokens: 12, cached_input_tokens: 2, output_tokens: 3 } });
