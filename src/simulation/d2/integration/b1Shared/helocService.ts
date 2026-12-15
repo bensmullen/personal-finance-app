@@ -1,12 +1,15 @@
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction, type AccountingTransaction } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
-import { applyConsumerDebtPosting, consumerHelocChargeLiabilityId, postedHelocPrincipalCount,
-  type AuthoritativeState, type ConsumerDebtPostingEvidence } from "../../../../state/index.js";
+import { applyConsumerDebtPosting, consumerHelocChargeLiabilityId, helocPrincipalGenesis, measureHelocPrincipalHistory,
+  postedHelocPrincipalCount, postedHelocPrincipalPrefix,
+  type AuthoritativeState, type ConsumerDebtPostingEvidence, type HelocPrincipalHistoryView } from "../../../../state/index.js";
 import { instant, type Instant, type Period } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
 import { proposeHeloc, type HelocRequest } from "../../debt/heloc/index.js";
-import { proposeHelocPhaseObligation, proposeHelocPhaseServicing, type DatedPayment, type PhaseObligationRequest,
+import { helocServiceSourceCovers, proposeCompactHelocPhaseObligation, proposeHelocPhaseObligation, proposeHelocPhaseServicing,
+  supportsHelocDrawInterestPayment,
+  type CompactPrincipalCheckpoint, type DatedPayment, type PhaseObligationRequest,
   type PhaseServicingRequest, type PrincipalCheckpoint } from "../../debt/heloc/phaseServicing.js";
 import { markConsumerDebtWork } from "../../../intraperiodScheduler.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
@@ -25,10 +28,14 @@ export type ConsumerHelocServiceOriginal = ServiceDocument & { readonly version:
       readonly line: HelocRequest; readonly checkpoint: PrincipalCheckpoint; readonly payment: DatedPayment; readonly terms?: never;
     } }
 );
-type DrawInterestObligation = { readonly line: HelocRequest; readonly checkpoint: PrincipalCheckpoint; readonly terms?: never };
+type DrawInterestObligation<Checkpoint = PrincipalCheckpoint> = { readonly line: HelocRequest; readonly checkpoint: Checkpoint; readonly terms?: never };
 export type ConsumerHelocObligationOriginal = ServiceDocument & { readonly version: "b1-heloc-obligation-document/v1" } & (
   { readonly phase?: "amortizing" | "balloon"; readonly request: PhaseObligationRequest } |
   { readonly phase: "interest_only_draw"; readonly request: DrawInterestObligation }
+);
+export type CompactConsumerHelocObligationOriginal = ServiceDocument & { readonly version: "b1-heloc-obligation-document/v2" } & (
+  { readonly phase?: "amortizing" | "balloon"; readonly request: PhaseObligationRequest<CompactPrincipalCheckpoint> } |
+  { readonly phase: "interest_only_draw"; readonly request: DrawInterestObligation<CompactPrincipalCheckpoint> }
 );
 export interface ConsumerHelocPaymentOriginal {
   readonly version: "b1-heloc-payment-document/v1";
@@ -37,9 +44,16 @@ export interface ConsumerHelocPaymentOriginal {
   readonly payment: DatedPayment;
 }
 
-function document(value: unknown): value is ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal {
+function document(value: unknown): value is ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal | CompactConsumerHelocObligationOriginal {
   if (value === null || typeof value !== "object") return false;
-  const row = value as Partial<ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal>;
+  const row = value as Partial<ConsumerHelocServiceOriginal | ConsumerHelocObligationOriginal | CompactConsumerHelocObligationOriginal>;
+  if (row.version === "b1-heloc-obligation-document/v2") {
+    const checkpoint = row.request?.checkpoint;
+    return typeof row.issuerId === "string" && checkpoint != null &&
+      checkpoint.version === "b1-heloc-principal-checkpoint/v1" && !("history" in checkpoint) &&
+      !("payment" in row.request!) && Number.isSafeInteger(checkpoint.count) && checkpoint.count >= 0 &&
+      /^sha256:[a-f0-9]{64}$/.test(checkpoint.commitment);
+  }
   return (row.version === "b1-heloc-service-document/v1" || row.version === "b1-heloc-obligation-document/v1") &&
     row.request != null && typeof row.request === "object" && typeof row.issuerId === "string" &&
     (row.version === "b1-heloc-obligation-document/v1" ? !("payment" in row.request) : "payment" in row.request && row.request.payment != null);
@@ -52,14 +66,14 @@ function paymentDocument(value: unknown): value is ConsumerHelocPaymentOriginal 
     row.payment != null && typeof row.payment === "object";
 }
 
-function interestOnly({ line, checkpoint }: DrawInterestObligation) {
+function interestOnly({ line, checkpoint }: DrawInterestObligation<PrincipalCheckpoint | CompactPrincipalCheckpoint>) {
   const proposal = proposeHeloc(line).proposals[0];
   if (!proposal) return undefined;
   const interest = proposal.interestExpenseProposal.amount;
   if (checkpoint.closingAt !== line.period.endExclusive || !checkpoint.closingPrincipal.equals(proposal.closingPrincipalIfExecuted) ||
-      !proposal.movements.every(movement => checkpoint.history.some(row => row.operationId === movement.operationId &&
+      ("history" in checkpoint && !proposal.movements.every(movement => checkpoint.history.some(row => row.operationId === movement.operationId &&
         row.authorizationId === movement.authorizationId && row.effectiveAt === movement.effectiveAt && row.kind === movement.kind &&
-        row.principal.equals(movement.liabilityDelta.isNegative() ? movement.liabilityDelta.negated() : movement.liabilityDelta))))
+        row.principal.equals(movement.liabilityDelta.isNegative() ? movement.liabilityDelta.negated() : movement.liabilityDelta)))))
     rejectConsumerDebtSource("Interest-only installment differs from the line's rederived B1 accrual and principal movements");
   return { interest_due: interest, fees_due: Money.zero(USD), principal_due: Money.zero(USD), gross_due: interest, dueAt: proposal.claim.dueAt,
     claimId: proposal.claim.claimId, interestClaimId: proposal.claim.claimId, finalBalanceIntent: { opening: proposal.closingPrincipalIfExecuted } };
@@ -81,21 +95,27 @@ function serviceOriginal(query: ConsumerDebtOriginalQuery, includePayment = true
       line.liabilityAccountId !== binding.liabilityId || line.bankAccountId !== binding.bankAccountId || !line.currency.equals(USD) ||
       line.evaluatedAsOf > run.dataCutoff.slice(0, 10) || (terms?.issuerQuote && terms.issuerQuote.issuerId !== issuerId))
     rejectConsumerDebtSource("HELOC installment conflicts with its actual run, issuer or canonical parties");
-  const separate = original.version === "b1-heloc-obligation-document/v1";
+  const separate = original.version !== "b1-heloc-service-document/v1";
   const independent = separate && includePayment ? readObservedIssuer(separatePaymentQuery, paymentDocument) : undefined;
   if (independent && (independent.original.issuerId !== issuerId || independent.original.effectiveAt !== effectiveAt))
     rejectConsumerDebtSource("HELOC payment names a different due original");
   const payment = separate ? independent?.original.payment : original.request.payment;
   const proposal = original.phase === "interest_only_draw" ? interestOnly(original.request)
-    : separate ? proposeHelocPhaseObligation(original.request).proposals[0] : proposeHelocPhaseServicing(original.request).proposals[0];
+    : original.version === "b1-heloc-obligation-document/v2" ? proposeCompactHelocPhaseObligation(original.request).proposals[0]
+    : original.version === "b1-heloc-obligation-document/v1" ? proposeHelocPhaseObligation(original.request).proposals[0]
+    : proposeHelocPhaseServicing(original.request).proposals[0];
   if (!proposal) return { source, effectiveAt };
   if (effectiveAt.slice(0, 10) !== proposal.dueAt || (payment && (payment.effectiveAt !== proposal.dueAt ||
       payment.claimId !== proposal.claimId || !payment.amount.equals(proposal.gross_due) ||
       payment.actorId !== line.borrowerId || payment.bankAccountId !== line.bankAccountId)))
     rejectConsumerDebtSource("HELOC payment or charge conflicts with the exact installment or parties");
   if (independent && payment && original.phase !== "interest_only_draw" &&
-      !proposeHelocPhaseServicing({ ...original.request, payment }).proposals[0])
+      !(original.version === "b1-heloc-obligation-document/v2" ? proposeCompactHelocPhaseObligation(original.request, payment)
+        : proposeHelocPhaseServicing({ ...original.request, payment })).proposals[0])
     rejectConsumerDebtSource("HELOC payment does not qualify against the independent obligation");
+  if (payment && original.version === "b1-heloc-obligation-document/v2" && original.phase === "interest_only_draw" &&
+      !supportsHelocDrawInterestPayment(line, payment))
+    rejectConsumerDebtSource("HELOC draw-period interest payment lacks matching sourced authorization and dates");
   if (feeNature !== (proposal.fees_due.isPositive() ? "documented_service_expense" : "none"))
     rejectConsumerDebtSource("HELOC charge lacks independently documented fee character");
   const charge = proposal.interest_due.plus(proposal.fees_due), principal = proposal.principal_due;
@@ -117,13 +137,30 @@ function serviceOriginal(query: ConsumerDebtOriginalQuery, includePayment = true
 
 /** The publisher's opening checkpoint is conditional until each included
  * movement matches the actual sparse principal journal, with no omissions. */
+const legacyPrincipalMatches = new WeakMap<object, string>();
 function actualPrincipalHistory(state: AuthoritativeState, selected: NonNullable<ReturnType<typeof serviceOriginal>>,
   query: ConsumerDebtOriginalQuery): boolean {
   if (!selected.service) return false;
   const { liabilityId } = selected.service;
-  const { history } = selected.source.original.request.checkpoint;
-  if (history.length !== postedHelocPrincipalCount(state, liabilityId) || new Set(history.map(row => row.postingId)).size !== history.length) return false;
-  return history.every(row => {
+  const original = selected.source.original;
+  if (original.version === "b1-heloc-obligation-document/v2") return actualCompactPrincipalHistory({
+    count: postedHelocPrincipalCount(state, liabilityId),
+    balance: state.liabilities[liabilityId]!.balance,
+    prefix: count => postedHelocPrincipalPrefix(state, liabilityId, count),
+    posting: id => state.d2PostedTransactions?.[id],
+  }, original, query);
+  const { history } = original.request.checkpoint;
+  const count = postedHelocPrincipalCount(state, liabilityId);
+  if (history.length !== count) return false;
+  if (count === 0) return true;
+  const prefix = postedHelocPrincipalPrefix(state, liabilityId, count);
+  const key = `${helocPrincipalGenesis(query.binding)}:${selected.source.digest}`;
+  if (prefix !== undefined && legacyPrincipalMatches.get(prefix) === key) return true;
+  const seen = new Set<string>();
+  const valid = history.every(row => {
+    measureHelocPrincipalHistory(state, { consumerHelocLegacyPrincipalRowsValidated: 1 });
+    if (seen.has(row.postingId)) return false;
+    seen.add(row.postingId);
     const proof = state.d2PostedTransactions?.[accountingTransactionId(row.postingId)];
     if (proof?.registration.kind !== "consumer_debt_original") return false;
     const { evidence } = proof.registration;
@@ -137,6 +174,48 @@ function actualPrincipalHistory(state: AuthoritativeState, selected: NonNullable
     return principalLeg?.posting === (row.kind === "draw" ? "credit" : "debit") && principalLeg.amount.equals(row.principal) &&
       row.interest.equals(interest) && cashLeg?.amount.equals(row.cash.plus(fee)) === true;
   });
+  if (valid && prefix !== undefined) legacyPrincipalMatches.set(prefix, key);
+  return valid;
+}
+
+function actualCompactPrincipalHistory(history: HelocPrincipalHistoryView, original: CompactConsumerHelocObligationOriginal,
+  query: ConsumerDebtOriginalQuery): boolean {
+  const { binding } = query;
+  const { checkpoint, line } = original.request;
+  const { count, commitment, originalPrincipal, closingPrincipal, originalAt, closingAt } = checkpoint;
+  const genesis = helocPrincipalGenesis(binding);
+  const boundary = original.phase === "interest_only_draw" ? original.effectiveAt : instant(`${closingAt}T00:00:00.000Z`);
+  if (count !== history.count || !history.balance.equals(closingPrincipal) ||
+      originalAt !== line.openedAt || !helocServiceSourceCovers(line, checkpoint.originalSource, originalAt) ||
+      !helocServiceSourceCovers(line, checkpoint.source, closingAt) ||
+      !originalPrincipal.currency.equals(USD) || originalPrincipal.isNegative() || !originalPrincipal.amount.fitsScale(USD.minorUnitScale) ||
+      originalPrincipal.compare(line.creditLimit) > 0) return false;
+  const prefix = history.prefix(count);
+  if (count === 0 ? commitment !== genesis || !originalPrincipal.equals(closingPrincipal) :
+    !prefix?.valid || prefix.genesis !== genesis || prefix.commitment !== commitment ||
+    prefix.date > boundary || prefix.firstDate.slice(0, 10) < originalAt ||
+    !prefix.original.equals(originalPrincipal) || !prefix.balance.equals(closingPrincipal) || prefix.peak.compare(line.creditLimit) > 0 ||
+    (prefix.firstDraw !== undefined && prefix.firstDraw.slice(0, 10) < line.drawWindow.start) ||
+    (prefix.lastDraw !== undefined && (prefix.lastDraw.slice(0, 10) >= line.drawWindow.endExclusive ||
+      prefix.lastDraw.slice(0, 10) >= line.closedAt || line.revokedAt !== null && prefix.lastDraw.slice(0, 10) >= line.revokedAt))) return false;
+  if (original.phase !== "interest_only_draw") return true;
+  const movements = proposeHeloc(line).proposals[0]?.movements;
+  if (!movements || movements.length > count) return false;
+  const before = count - movements.length;
+  const opening = history.prefix(before);
+  return (opening?.balance ?? originalPrincipal).equals(line.openingPrincipal) &&
+    (opening === undefined || opening.date.slice(0, 10) < line.period.start) &&
+    movements.every((movement, index) => {
+      const prior = history.prefix(before + index + 1);
+      const proof = prior && history.posting(prior.transactionId);
+      if (proof?.registration.kind !== "consumer_debt_original") return false;
+      const principal = proof.transaction.legs.find(leg => leg.type === "liability" && leg.entityId === binding.liabilityId);
+      return proof.registration.evidence.eventId === movement.operationId &&
+        proof.registration.evidence.issuerAuthorizationId === movement.authorizationId &&
+        proof.transaction.date.slice(0, 10) === movement.effectiveAt &&
+        principal?.posting === (movement.kind === "draw" ? "credit" : "debit") &&
+        principal.amount.equals(movement.kind === "draw" ? movement.liabilityDelta : movement.liabilityDelta.negated());
+    });
 }
 
 function bank(query: ConsumerDebtOriginalQuery, eventId: string, amount: Money) {
@@ -154,8 +233,10 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
   const service = selected.service;
   if (!service) return undefined;
   const { recognition, claim, liabilityId, chargeLiabilityId, proposal, payment } = service;
-  const base = { version: selected.separate ? "b1-debt-posting/v2" as const : "b1-debt-posting/v1" as const,
+  const compact = selected.source.original.version === "b1-heloc-obligation-document/v2" ? selected.source.original.request.checkpoint : undefined;
+  const base = { version: compact !== undefined ? "b1-debt-posting/v3" as const : selected.separate ? "b1-debt-posting/v2" as const : "b1-debt-posting/v1" as const,
     query, issuerDigest: selected.source.digest, role, liabilityId,
+    ...(compact === undefined ? {} : { helocPrincipalPrefix: { count: compact.count, commitment: compact.commitment } }),
     balanceBefore: proposal.finalBalanceIntent.opening };
   if (role === "original") return recognition && { ...base, eventId: recognition.id, chargeLiabilityId, claim };
   if (!service.debit || !payment?.authorization) return undefined;
@@ -168,10 +249,12 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
 }
 
 export function qualifyHelocServicePosting(evidence: ConsumerDebtPostingEvidence, transaction: AccountingTransaction,
-  opening?: AuthoritativeState): boolean {
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView): boolean {
   const selected = serviceOriginal(evidence.query, evidence.role === "settlement");
   if (!selected?.service ||
-      (opening !== undefined && !actualPrincipalHistory(opening, selected, evidence.query))) return false;
+      (opening !== undefined && !actualPrincipalHistory(opening, selected, evidence.query)) ||
+      (principalHistory !== undefined && (selected.source.original.version !== "b1-heloc-obligation-document/v2" ||
+        !actualCompactPrincipalHistory(principalHistory, selected.source.original, evidence.query)))) return false;
   return same(evidence.role === "original" ? selected.service.recognition : selected.service.debit, transaction) &&
     same(proof(evidence.query, selected, evidence.role), evidence);
 }
@@ -195,12 +278,21 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
   if (!selected?.service) return { operations, covered: false };
   const { service, effectiveAt } = selected;
   const serviceEvent = consumerDebtOriginalQuery(binding, run, effectiveAt, undefined, "heloc_service");
+  const original = selected.source.original;
+  const principalDependencies = original.version === "b1-heloc-obligation-document/v2" ?
+    (original.phase === "interest_only_draw" ? original.request.line.events.filter(row => row.effectiveAt >= period.start.slice(0, 10))
+      .map(row => row.operationId) : []) :
+    original.request.checkpoint.history.filter(row =>
+      row.effectiveAt >= period.start.slice(0, 10) && row.effectiveAt <= effectiveAt.slice(0, 10) &&
+      row.postingId === row.operationId).map(row => row.postingId);
+  const checkCompact = (state: AuthoritativeState) => {
+    if (original.version === "b1-heloc-obligation-document/v2" && !actualPrincipalHistory(state, selected, serviceEvent))
+      rejectConsumerDebtSource("HELOC installment does not match the actual canonical principal prefix");
+  };
   if (service.recognition) {
     const transaction = service.recognition;
     operations.push({ descriptor: { id: transaction.id, sequencingInstant: effectiveAt, domain: "liabilities", operationClass: "liabilities:heloc_interest",
-      dependsOn: selected.source.original.request.checkpoint.history.filter(row =>
-        row.effectiveAt >= period.start.slice(0, 10) && row.effectiveAt <= effectiveAt.slice(0, 10) &&
-        row.postingId === row.operationId).map(row => row.postingId), resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
+      dependsOn: principalDependencies, resourceAccesses: [], traceRefs: transaction.traceRefs ?? [] },
     execute: candidate => {
       if (readObservedIssuer(serviceEvent, document)?.digest !== selected.source.digest)
         rejectConsumerDebtSource("HELOC charge original is unavailable or changed at recognition");
@@ -209,7 +301,14 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
     } });
   }
   const debit = service.debit;
-  if (service.proposal.gross_due.isZero()) return { operations, covered: true };
+  if (service.proposal.gross_due.isZero()) {
+    if (original.version === "b1-heloc-obligation-document/v2") operations.push({
+      descriptor: { id: `b1:heloc-service:zero:${service.proposal.claimId}`, domain: "liabilities", operationClass: "liabilities:heloc_coverage",
+        sequencingInstant: effectiveAt, dependsOn: principalDependencies, resourceAccesses: [], traceRefs: [] },
+      execute: candidate => { checkCompact(candidate.state); return { ...candidate, facts: {} }; },
+    });
+    return { operations, covered: true };
+  }
   const paymentId = service.payment?.operationId;
   const paymentPurpose = selected.separate ? "heloc_payment" : "heloc_service";
   const event = consumerDebtOriginalQuery(binding, run, effectiveAt, paymentId === undefined ? undefined :
@@ -217,10 +316,11 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
   const preparedBank = debit === undefined || paymentId === undefined ? undefined : bank(event, paymentId, service.proposal.gross_due);
   operations.push({ descriptor: markConsumerDebtWork({ id: debit?.id ?? `b1:heloc-service:unfunded:${service.proposal.claimId}`,
     sequencingInstant: effectiveAt, domain: "liabilities", operationClass: "liabilities:heloc_service",
-    dependsOn: [...new Set([...(service.recognition === undefined ? [] : [service.recognition.id]), ...(preparedBank?.dependsOn ?? [])])],
+    dependsOn: [...new Set([...(service.recognition === undefined ? principalDependencies : [service.recognition.id]), ...(preparedBank?.dependsOn ?? [])])],
     traceRefs: debit?.traceRefs ?? [],
     resourceAccesses: preparedBank === undefined ? [] : [{ kind: "account_cash", accountId: service.bankId, mode: "consume" }] }),
   execute: candidate => {
+    if (service.recognition === undefined && debit === undefined) checkCompact(candidate.state);
     if (readObservedIssuer(serviceEvent, document)?.digest !== selected.source.digest)
       rejectConsumerDebtSource("HELOC installment original is unavailable or changed at service");
     if (selected.separate && readObservedIssuer(event, paymentDocument)?.digest !== selected.independent?.digest)
@@ -228,8 +328,10 @@ export function prepareConsumerHelocService(query: ConsumerDebtOriginalQuery, pe
     const selectedBank = debit === undefined || paymentId === undefined ? undefined : bank(event, paymentId, service.proposal.gross_due);
     if (!same(preparedBank, selectedBank)) rejectConsumerDebtSource("BANK authorization or sequencing changed after HELOC service preparation");
     const evidence = debit === undefined ? undefined : proof(event, selected, "settlement");
-    if (!debit || !evidence || candidate.state.accounts[service.bankId]!.cash.compare(service.proposal.gross_due) < 0)
+    if (!debit || !evidence || candidate.state.accounts[service.bankId]!.cash.compare(service.proposal.gross_due) < 0) {
+      if (service.recognition === undefined) checkCompact(candidate.state);
       return { ...candidate, facts: incomplete(binding.liabilityId, "HELOC installment is unpaid because actual funding or BANK debit authority is unavailable.") };
+    }
     applyConsumerDebtPosting(candidate.state, debit, evidence);
     return { ...candidate, facts: consumerDebtJournalFacts(debit, tier) };
   } });

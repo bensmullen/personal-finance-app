@@ -9,8 +9,8 @@ import { firstDependencyOrder, indexReachability, indexSequencingInstants } from
 import { compareReachableStates, createReachableStateCounters } from "./r3/reachableStates.js";
 import { fixedLoanDebitDenial } from "./d2/integration/fixedLoanOriginalBridge/bank.js";
 import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
-import { hasBoundConsumerDebt } from "./d2/integration/b1Shared/references.js";
-import { revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
+import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/b1Shared/references.js";
+import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -121,6 +121,7 @@ export interface HouseholdProjectionPeriodResult {
   readonly liabilities: Money;
   readonly revolvingDebtBalances?: readonly { readonly liabilityId: string; readonly family: string; readonly balance: Money;
     readonly chargeBalance?: Money }[];
+  readonly issuerCardMinimums?: readonly import("./r3/domainOperations.js").IssuerCardMinimumEvidence[];
   readonly netWorth: Money;
   readonly transactions: readonly AccountingTransaction[];
   readonly constraintOutcomes: readonly (
@@ -451,6 +452,7 @@ const runCompiledHouseholdProjectionInternal = (
   const observeBoundDebt = hasBoundConsumerDebt(request.compiled) || hasBoundConsumerDebt({ participants: request.participants ?? [] });
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);
   performance.counters({ summaryOperationsExecuted: 0, detailedPeriodResultsMaterialized: 0,
     detailedObjectsRetainedBySummary: 0, summaryTraceUnionsMaterialized: 0 });
@@ -634,6 +636,10 @@ const runCompiledHouseholdProjectionInternal = (
         ownedParticipantInputs.delete(participantOpening);
         ownedPreparedExpenses.delete(participantOpening);
       }
+      if (external && observeBoundDebt) {
+        observeCommittedDebt();
+        observeAuthoritativeSourceHistory(investmentOpening, runContext);
+      }
       if (prepared.id !== participant.id)
         throw new ValidationError({ severity: "error", code: "HOUSEHOLD_PARTICIPANT_MISMATCH",
           message: "Prepared participant identity must match its registration.", entityType: "household_projection" });
@@ -643,12 +649,16 @@ const runCompiledHouseholdProjectionInternal = (
           if (external) {
             observeAuthoritativeSourceHistory(opening.state, runContext);
             observeCommittedDebt();
+            observeActiveDebt?.();
           }
-          return operation.execute({
+          const result = operation.execute({
             state: cloneAuthoritativeState(opening.state),
             primitiveState: createPrimitiveRuntimeStateStore(opening.primitiveState),
             runtime: opening.runtime,
           }, statuses);
+          if (external) observeActiveDebt?.();
+          assertIssuerCardMinimumOwner(participant, result.facts);
+          return result;
         },
       })) });
     }
@@ -828,6 +838,7 @@ const runCompiledHouseholdProjectionInternal = (
               observeAuthoritativeSourceHistory(nextState, runContext);
               observeCommittedDebt();
               for (const check of pendingDebtChecks) check();
+              observeActiveDebt?.();
             }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
             if (!external) {
@@ -840,6 +851,7 @@ const runCompiledHouseholdProjectionInternal = (
               ownedParticipantInputs.delete(observation);
               ownedPreparedExpenses.delete(observation);
             }
+            if (external) observeActiveDebt?.();
           }
           restoreOperationRuntime(nextState, runtime);
           if (tier === "summary") performance.counters({ summaryOperationsExecuted: 1 });
@@ -849,7 +861,8 @@ const runCompiledHouseholdProjectionInternal = (
           if (result.facts.liability !== undefined) liabilityResults.push(result.facts.liability);
           if (result.facts.transactions !== undefined || result.facts.constraintOutcomes !== undefined ||
               result.facts.liquidityShortfalls !== undefined || result.facts.diagnostics !== undefined ||
-              result.facts.traceRefs !== undefined || result.facts.summary !== undefined || result.facts.outputCapabilities !== undefined) additionalFacts.push(result.facts);
+              result.facts.traceRefs !== undefined || result.facts.summary !== undefined || result.facts.outputCapabilities !== undefined ||
+              result.facts.issuerCardMinimum !== undefined) additionalFacts.push(result.facts);
         }
         return Object.freeze({ state: nextState, primitiveState: nextPrimitiveState, requiredStatuses, debitDenials,
           cashPeriods: Object.freeze(cashResults), investmentPeriods: Object.freeze(investmentResults),
@@ -1054,7 +1067,8 @@ const runCompiledHouseholdProjectionInternal = (
         const executed = performance.measure("engine.execute", () => {
           const dispatch = () => executeAt(at, finalOrder, candidateState, candidatePrimitiveState);
           if (!observeBoundDebt) return dispatch();
-          const { result, recheck } = captureFixedLoanReplayObservations(dispatch);
+          const { result, recheck } = captureFixedLoanReplayObservations(dispatch, undefined,
+            externalParticipants.size === 0 ? undefined : observe => { observeActiveDebt = observe; });
           pendingDebtChecks.push(recheck);
           return result;
         });
@@ -1294,6 +1308,7 @@ const runCompiledHouseholdProjectionInternal = (
         assets: metrics.totalAssets,
         liabilities: metrics.totalLiabilities,
         ...revolvingDebtBalances(compiled, candidateState),
+        ...issuerCardMinimumEvidence(additionalFacts),
         netWorth: metrics.netWorth,
         transactions,
         constraintOutcomes: Object.freeze([
@@ -1424,12 +1439,17 @@ interface RestoredSourceHistory {
 const restoredReplayAdmission = new WeakMap<object, { readonly observe: () => void; readonly history?: RestoredSourceHistory }>();
 const regeneratedMixedReplays = new WeakMap<object, { readonly terminal: AuthoritativeState;
   readonly checkpoints: readonly HouseholdReplayCheckpoint[] }>();
+const regeneratedDebtReplays = new WeakMap<object, AuthoritativeState>();
 const isMixedReplayKernel = (kernel: CompiledHouseholdKernel): boolean =>
   kernel.executable.participants?.some(isMixedMedicareAuthorityParticipant) === true;
 
 /** Recheck independently supplied originals when a restored basis is actually used. */
 export const registerRestoredReplayAdmission = (replay: HouseholdForecastSummaryResult["replay"],
   observe: () => void, history?: RestoredSourceHistory): void => {
+  if (hasBoundConsumerDebt(replay.kernel.executable) &&
+      (!history || history.state !== regeneratedDebtReplays.get(replay) && history.state !== forecastTerminalRoots.get(replay) ||
+        consumerDebtReplayObservers.get(replay) === undefined))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: consumer debt history was not independently admitted");
   if (isMixedReplayKernel(replay.kernel)) {
     if (!history || history.state !== regeneratedMixedReplays.get(replay)?.terminal && history.state !== forecastTerminalRoots.get(replay))
       throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: mixed Medicare terminal root was not independently admitted");
@@ -1458,6 +1478,7 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
     const history = admit.history;
     history?.admitModel?.();
     admit.observe();
+    consumerDebtReplayObservers.get(forecast.replay)?.();
     if (history !== undefined) observeSources(history.state);
     else scope?.verify();
     return history !== undefined && isAuthoritativeCheckpointSnapshot(history.state) ? history.state : undefined;
@@ -1717,11 +1738,16 @@ export const assertHouseholdReplayRegenerates = (
   }
   const expectedTerminal = forecastTerminalRoots.get(expected.replay)!;
   compare(terminal, expectedTerminal, "terminal");
-  if (mixed && (terminalExecution === undefined || !equal(terminalExecution.primitiveState, expected.primitiveState) ||
+  if ((mixed || hasCurrentRevolvingDebt(kernel.executable)) &&
+    (terminalExecution === undefined || !equal(terminalExecution.primitiveState, expected.primitiveState) ||
     !equal(terminalExecution.runtime, operationRuntime(expectedTerminal)))) mismatch("terminal runtime");
   if (mixed && isAuthoritativeCheckpointSnapshot(terminal) && checkpoints.every(checkpoint => isAuthoritativeCheckpointSnapshot(checkpoint.state))) {
     regeneratedMixedReplays.set(forecast.replay, { terminal, checkpoints });
     mixedReplayWageObservers.set(forecast.replay, mixedReplayWageObservers.get(expected.replay)!);
+  }
+  if (boundDebt) {
+    regeneratedDebtReplays.set(forecast.replay, terminal);
+    consumerDebtReplayObservers.set(forecast.replay, consumerDebtReplayObservers.get(expected.replay)!);
   }
 };
 

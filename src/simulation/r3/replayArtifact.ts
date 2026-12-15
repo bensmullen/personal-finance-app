@@ -38,7 +38,7 @@ import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
 import "../d2/integration/b1Shared/helocDraw.js";
 import "../d2/integration/b1Shared/cardOriginal.js";
-import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
+import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "../d2/integration/b1Shared/references.js";
 export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
@@ -357,10 +357,11 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   const terminalDelta = encodeStateDelta(terminal,
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
+  const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
-    ...(mixed ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart,
+    ...(mixed || currentRevolving ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart,
       terminalExecution: { primitiveState: forecast.primitiveState, runtime: operationRuntime(terminal) } } : {}),
     ...(inheritedAddresses.length ? { inheritedMedicareAddresses: inheritedAddresses } : {}),
     checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }) }, graph);
@@ -508,8 +509,9 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   const forecast = Object.freeze({ runMetadata: restored.runMetadata, periods: restored.periods,
     replay: Object.freeze({ kernel, runContext: restored.runContext }) });
   const terminalAt = restored.periods.at(-1)?.period.end ?? restored.runContext.simulationStart;
-  if (mixed && restored.committedThrough !== terminalAt)
-    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: mixed Medicare committed boundary differs from the period prefix");
+  const currentRevolving = hasCurrentRevolvingDebt(executable);
+  if ((mixed || currentRevolving) && restored.committedThrough !== terminalAt)
+    throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${mixed ? "mixed Medicare " : "consumer debt "}committed boundary differs from the period prefix`);
   if (hasDeltas) {
     const observeChanges = (nodes: number, rows: number) => {
       timings.checkpointIndexNodesVisited = (timings.checkpointIndexNodesVisited ?? 0) + nodes;
@@ -569,7 +571,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, prefix);
     if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
-      mixed ? restored.terminalExecution : undefined) };
+      mixed || currentRevolving ? restored.terminalExecution : undefined) };
   });
   try { observer?.phase?.("source_requalified"); } catch { /* Observation is optional. */ }
   if (hasDeltas) {

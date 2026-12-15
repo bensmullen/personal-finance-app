@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
 import { addPersonalObject, createEmptyPersonalDraft } from "../../../../src/application/index.js";
 import { compileHouseholdKernelForRun, createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
 import { compileLiabilities } from "../../../../src/application/compiler/liabilities.js";
@@ -26,7 +26,7 @@ const start = "2026-01-01", end = "2026-03-01";
 const line = uuid(701), card = uuid(702), student = uuid(703);
 const lineBank = bank(6), separateCardBank = bank(7), studentBank = bank(8);
 
-it("runs compiled issuer debt alongside mixed Medicare for two canonical members", () => {
+function combinedMedicareFixture() {
   const identity = runId(uuid(7010));
   const book = nativeMonthBook({ publishRunScopes: true, commonRunId: identity });
   const authored = ["2026-01", "2026-02"].map(month => book.author(month));
@@ -39,11 +39,39 @@ it("runs compiled issuer debt alongside mixed Medicare for two canonical members
     issuer: "synthetic-route-run-publisher", status: "active", publishedAt: published, knownAt: published,
     selection: { ...run, householdId: household, baseCurrency: "USD", months: months.map(({ monthKey, digest }) => ({ monthKey, descriptorDigest: digest })) } }]);
   const medicare = createMixedMedicareRouteParticipant({ scope: readMedicareRouteRunScope(context).reference!, descriptors: months });
-  for (const mode of ["separate", "shared_dependency", "shared_contention", "later_draw"] as const)
-    runCombinedCase(mode, context, medicare);
+  return { context, medicare };
+}
+
+let medicareFixture: ReturnType<typeof combinedMedicareFixture> | undefined;
+for (const mode of ["separate", "shared_dependency", "shared_contention", "later_draw"] as const) describe(mode, () => {
+  let fixture: ReturnType<typeof combinedCase> | undefined;
+  const setup = () => {
+    const { context, medicare } = medicareFixture ??= combinedMedicareFixture();
+    return fixture ??= combinedCase(mode, context, medicare);
+  };
+  let forward: ReturnType<ReturnType<typeof combinedCase>["detail"]> | undefined;
+  const baseline = () => forward ??= setup().detail(false);
+  const signature = (result: Pick<ReturnType<ReturnType<typeof combinedCase>["detail"]>, "state" | "periods">) =>
+    canonicalSerialize({ state: result.state, statements: result.periods.map(period => period.statements) });
+  it("posts exact household balances and preserves the committed prefix", () => setup().assertDetail(baseline()));
+  it("preserves detail postings in reverse participant order", () => {
+    const detail = setup().detail(true);
+    setup().assertDetail(detail);
+    expect(signature(detail)).toBe(signature(baseline()));
+  });
+  for (const reverse of [false, true]) {
+    it(`matches optimized summary in ${reverse ? "reverse" : "forward"} participant order`, () => {
+      expect(signature(setup().summary(reverse))).toBe(signature(baseline()));
+    });
+    it(`matches independent reference in ${reverse ? "reverse" : "forward"} participant order`, () => {
+      expect(signature(setup().reference(reverse))).toBe(signature(baseline()));
+    });
+  }
+  if (mode === "separate") for (const id of ["b1_card_original", "tax"])
+    it(`rejects a forged ${id} participant`, () => setup().assertForged(id));
 });
 
-function runCombinedCase(mode: "separate" | "shared_dependency" | "shared_contention" | "later_draw",
+function combinedCase(mode: "separate" | "shared_dependency" | "shared_contention" | "later_draw",
   context: ReturnType<typeof createRunContext>, medicare: ReturnType<typeof createMixedMedicareRouteParticipant>) {
   const shared = mode !== "separate";
   const cardBank = shared ? lineBank : separateCardBank;
@@ -146,12 +174,10 @@ function runCombinedCase(mode: "separate" | "shared_dependency" | "shared_conten
   })));
   const state = createAuthoritativeState({ accounts: { ...accounts, ...opening.accounts }, liabilities: { ...liabilities, ...opening.liabilities } });
   const participants = [...compiled.value.executable.participants ?? [], medicare];
-  let signature: string | undefined;
-  for (const order of [participants, [...participants].reverse()]) {
-    const kernel = applyHouseholdExecutionOverlay(compiled.value.kernel, { participants: order, reconciledOpeningState: state }, context);
-    const detail = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
-    const summary = runHouseholdKernel({ kernel, runContext: context });
-    const reference = runReference({ compiled: kernel.executable, runContext: context });
+  const kernel = (reverse: boolean) => applyHouseholdExecutionOverlay(compiled.value.kernel,
+    { participants: reverse ? [...participants].reverse() : participants, reconciledOpeningState: state }, context);
+  const runDetail = (reverse: boolean) => runHouseholdKernel({ kernel: kernel(reverse), runContext: context, resultTier: "detail" });
+  function assertDetail(detail: ReturnType<typeof runDetail>) {
     const contention = mode === "shared_contention";
     expect(detail.periods, JSON.stringify(detail.diagnostics)).toHaveLength(contention ? 1 : 2);
     const expected = {
@@ -164,22 +190,20 @@ function runCombinedCase(mode: "separate" | "shared_dependency" | "shared_conten
     expect([line, card, student].map(id => detail.state.liabilities[id]!.balance.amount.toString())).toEqual(expected.debt);
     expect(detail.state.medicareRouteMonths).toBeDefined();
     expect(detail.periods[0]!.statements.financingCashFlow.equals(money("0"))).toBe(true);
-    const observed = canonicalSerialize({ state: detail.state, statements: detail.periods.map(period => period.statements) });
-    if (signature !== undefined) expect(observed).toBe(signature);
-    signature = observed;
-    for (const result of [summary, reference]) expect(canonicalSerialize({ state: result.state, statements: result.periods.map(period => period.statements) })).toBe(observed);
     expect(detail.state.liabilities[domainId("liability", student)]!.balance.isZero()).toBe(!contention);
     if (contention) expect(detail.diagnostics).toEqual(expect.arrayContaining([
       expect.objectContaining({ code: "HOUSEHOLD_CONTENTION_UNRESOLVED" }),
     ]));
   }
-  if (mode === "separate") {
-    for (const id of ["b1_card_original", "tax"]) {
+  return { detail: runDetail, assertDetail,
+    summary: (reverse: boolean) => runHouseholdKernel({ kernel: kernel(reverse), runContext: context }),
+    reference: (reverse: boolean) => runReference({ compiled: kernel(reverse).executable, runContext: context }),
+    assertForged(id: string) {
       expect(participants.some(participant => participant.id === id)).toBe(true);
       const forged = participants.map(participant => participant.id === id ? { ...participant } : participant);
       expect(() => runHouseholdKernel({ kernel: applyHouseholdExecutionOverlay(compiled.value.kernel,
         { participants: forged, reconciledOpeningState: state }, context), runContext: context, resultTier: "detail" }))
         .toThrow(/independently owned canonical participants/);
-    }
-  }
+    },
+  };
 }

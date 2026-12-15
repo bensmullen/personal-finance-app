@@ -1,5 +1,5 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
-import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { hasBoundConsumerDebt, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
@@ -82,11 +82,17 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
 }
 
 /** Monthly and mortgage readers share only already verified original detail. */
-export function householdEvidenceMonth(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver): EvidenceReplay["periods"] {
-  return householdEvidenceMonthWithJournal(basis, start, end, observation).periods;
+export function householdEvidenceMonth(basis: EvidenceBasis, start: string, end: string,
+  observation?: HouseholdEvidenceObserver): EvidenceReplay["periods"];
+export function householdEvidenceMonth(basis: EvidenceBasis, start: string, end: string,
+  observation: HouseholdEvidenceObserver | undefined, selection: "with_journal"): Pick<EvidenceWindow, "periods" | "consumerDebtFor">;
+export function householdEvidenceMonth(basis: EvidenceBasis, start: string, end: string,
+  observation?: HouseholdEvidenceObserver, selection?: "with_journal") {
+  const evidence = householdEvidenceMonthWithJournal(basis, start, end, observation);
+  return selection === "with_journal" ? evidence : evidence.periods;
 }
 
-export function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver):
+function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver):
   Pick<EvidenceWindow, "periods" | "consumerDebtFor"> {
   for (const boundedReplay of evidenceWindows.get(basis)?.values() ?? []) {
     const period = boundedReplay.periods.find(period => period.period.start === start && period.period.end === end);
@@ -200,7 +206,10 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   points.forEach(selectedPeriod);
   evidencePhase(observation, "qualification_started");
   points.forEach((point, index) => {
-    const canonical = selectedPeriod(point, index).outputCapabilities;
+    const period = selectedPeriod(point, index);
+    const canonical = period.outputCapabilities;
+    if (canonicalSerialize(period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? null) !== canonicalSerialize(point.issuerCardMinimums ?? null))
+      throw new Error("Selected issuer minimum evidence differs from authenticated replay");
     if (catalogs && !equalCapabilities(canonical === undefined ? null : transport.capabilities(canonical), point.outputCapabilities ?? null))
       throw new Error("Mismatched output capability qualification");
     if (!catalogs && Object.values(point.outputCapabilities ?? {}).some(output => output.diagnostics.some((item: import("./forecastDiagnosticTransport.js").ForecastTaxDiagnostic) => item.projectedLaw !== undefined)))

@@ -31,14 +31,22 @@ export interface ConsumerDebtSourceBinding {
 
 export type ConsumerDebtRunScope = Pick<RunContext, "runId" | "scenarioId" | "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd">;
 
-export const consumerHelocDrawCodec = "b1-heloc-draw-original/v1";
-export const consumerCardOriginalCodec = "b1-card-cycle-original/v1";
+export const legacyConsumerHelocDrawCodec = "b1-heloc-draw-original/v1";
+export const consumerHelocDrawCodec = "b1-heloc-draw-original/v2";
+export const legacyConsumerCardOriginalCodec = "b1-card-cycle-original/v1";
+export const consumerCardOriginalCodec = "b1-card-cycle-original/v2";
+
+export function hasCurrentRevolvingDebt(executable: Pick<import("../../../householdExecution.js").ExecutableHouseholdProjection, "participants">): boolean {
+  return executable.participants?.some(participant => participant.portableCodec === consumerHelocDrawCodec ||
+    participant.portableCodec === consumerCardOriginalCodec) === true;
+}
 
 export function hasBoundConsumerDebt(executable: Pick<import("../../../householdExecution.js").ExecutableHouseholdProjection,
   "liabilityInput" | "participants">): boolean {
   return executable.liabilityInput?.loans.some(loan => loan.originalSource?.version === "fixed-loan-original-reference/v2") === true ||
-    executable.participants?.some(participant => participant.portableCodec === consumerHelocDrawCodec ||
-      participant.portableCodec === consumerCardOriginalCodec) === true;
+    hasCurrentRevolvingDebt(executable) || executable.participants?.some(participant =>
+      participant.portableCodec === legacyConsumerHelocDrawCodec ||
+      participant.portableCodec === legacyConsumerCardOriginalCodec) === true;
 }
 
 export interface ConsumerDebtOriginalQuery {

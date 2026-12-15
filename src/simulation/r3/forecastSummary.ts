@@ -15,6 +15,7 @@ export interface HouseholdForecastSummaryPeriod {
   readonly assets: Money;
   readonly liabilities: Money;
   readonly revolvingDebtBalances?: HouseholdProjectionPeriodResult["revolvingDebtBalances"];
+  readonly issuerCardMinimums?: HouseholdProjectionPeriodResult["issuerCardMinimums"];
   readonly netWorth: Money;
   readonly constraintOutcomes: HouseholdProjectionPeriodResult["constraintOutcomes"];
   readonly liquidityShortfalls: HouseholdProjectionPeriodResult["liquidityShortfalls"];
@@ -49,6 +50,7 @@ export const summarizeHouseholdPeriod = (result: HouseholdProjectionPeriodResult
     assets: result.assets,
     liabilities: result.liabilities,
     ...(result.revolvingDebtBalances === undefined ? {} : { revolvingDebtBalances: result.revolvingDebtBalances }),
+    ...(result.issuerCardMinimums === undefined ? {} : { issuerCardMinimums: result.issuerCardMinimums }),
     netWorth: result.netWorth,
     constraintOutcomes: result.constraintOutcomes,
     liquidityShortfalls: result.liquidityShortfalls,

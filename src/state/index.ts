@@ -165,7 +165,7 @@ export type D2PostingRegistration = D2PostingRegistrationBase & (
   | { readonly kind: "household_domain"; readonly evidence: HouseholdDomainPostingEvidence }
   | { readonly kind: "ssa_medicare_payment"; readonly paymentKey: string }
   | { readonly kind: "fixed_loan_original"; readonly evidence: FixedLoanPostingEvidence }
-  | { readonly kind: "consumer_debt_original"; readonly evidence: ConsumerDebtPostingEvidence }
+  | { readonly kind: "consumer_debt_original"; readonly evidence: ConsumerDebtPostingEvidence; readonly helocPrincipalOrdinal?: number }
   | { readonly kind: "payroll_health_deduction"; readonly deduction: PayrollHealthDeductionEvidence });
 
 /** Opt-in source/state seam. Composition registers publishers; generic state
@@ -229,7 +229,7 @@ export function registerFixedLoanPostingAuthority(authority: NonNullable<typeof 
 }
 
 export interface ConsumerDebtPostingEvidence {
-  readonly version: "b1-debt-posting/v1" | "b1-debt-posting/v2";
+  readonly version: "b1-debt-posting/v1" | "b1-debt-posting/v2" | "b1-debt-posting/v3";
   readonly query: import("../simulation/d2/integration/b1Shared/references.js").ConsumerDebtOriginalQuery;
   readonly issuerDigest: string;
   readonly obligationDigest?: string;
@@ -247,13 +247,16 @@ export interface ConsumerDebtPostingEvidence {
     readonly settlementId: SettlementId; readonly settledAmount: Money }[];
   readonly cardPaymentAllocation?: import("../simulation/d2/debt/revolving/index.js").PaymentSplit;
   readonly helocServiceAllocation?: { readonly interest: Money; readonly fee: Money };
+  readonly helocPrincipalPrefix?: { readonly count: number; readonly commitment: string };
   readonly claim?: { readonly claimId: ClaimId; readonly recognitionId: RecognitionId; readonly settlementId?: SettlementId;
     readonly settledAmount?: Money };
 }
 
-const consumerDebtAuthorities = new Map<string, (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction, opening?: AuthoritativeState) => boolean>();
+type ConsumerDebtPostingAuthority = (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction,
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView) => boolean;
+const consumerDebtAuthorities = new Map<string, ConsumerDebtPostingAuthority>();
 export function registerConsumerDebtPostingAuthority(family: "heloc" | "credit_card",
-  authority: (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction, opening?: AuthoritativeState) => boolean): void {
+  authority: ConsumerDebtPostingAuthority): void {
   if (consumerDebtAuthorities.has(family)) throw new Error("B1_DEBT_POSTING_AUTHORITY_DUPLICATE");
   consumerDebtAuthorities.set(family, authority);
 }
@@ -265,18 +268,27 @@ export function consumerHelocChargeLiabilityId(liabilityId: string): LiabilityId
   return domainId("liability", `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`);
 }
 
-function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence, opening?: AuthoritativeState): void {
-  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx, opening))
+function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence,
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView): void {
+  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx, opening, principalHistory))
     d2Invalid("Consumer debt original or BANK authorization unavailable or changed");
 }
 
 function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction,
   r: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>): void {
   const e = r.evidence, { binding, run, eventAt } = e.query;
-  const separateHeloc = e.version === "b1-debt-posting/v2" && binding.family === "heloc" &&
+  const orderedPrincipal = e.version === "b1-debt-posting/v3" && binding.family === "heloc" && e.query.issuerPurpose === undefined;
+  const compact = e.version === "b1-debt-posting/v3" && !orderedPrincipal;
+  const prefix = e.helocPrincipalPrefix;
+  const separateHeloc = (e.version === "b1-debt-posting/v2" || compact) && binding.family === "heloc" &&
     (e.role === "original" ? e.query.issuerPurpose === "heloc_service" && e.obligationDigest === undefined
       : e.query.issuerPurpose === "heloc_payment" && /^sha256:[a-f0-9]{64}$/.test(e.obligationDigest ?? ""));
-  if (!(separateHeloc || e.version === "b1-debt-posting/v1" && e.obligationDigest === undefined && e.query.issuerPurpose !== "heloc_payment") ||
+  if (!(separateHeloc || (orderedPrincipal || e.version === "b1-debt-posting/v1") && e.obligationDigest === undefined && e.query.issuerPurpose !== "heloc_payment") ||
+      (compact ? prefix === undefined || !Number.isSafeInteger(prefix.count) || prefix.count < 0 ||
+        !/^sha256:[a-f0-9]{64}$/.test(prefix.commitment) : prefix !== undefined) ||
+      (r.helocPrincipalOrdinal !== undefined && (!helocPrincipalLeg(tx, e) ||
+        e.version !== "b1-debt-posting/v3" || !Number.isSafeInteger(r.helocPrincipalOrdinal) || r.helocPrincipalOrdinal < 1)) ||
+      (e.version === "b1-debt-posting/v3" && helocPrincipalLeg(tx, e) !== undefined && r.helocPrincipalOrdinal === undefined) ||
       e.query.version !== "b1-debt-original-query/v1" || r.nativeHousehold !== undefined ||
       r.role !== e.role || r.operationId !== e.eventId || r.householdId !== binding.householdId ||
       r.personId !== binding.personId || r.bankAccountId !== binding.bankAccountId || eventAt !== tx.date ||
@@ -344,9 +356,11 @@ function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTr
 
 export function applyConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction, evidence: ConsumerDebtPostingEvidence): void {
   const { binding } = evidence.query;
+  const principal = evidence.version === "b1-debt-posting/v3" ? helocPrincipalLeg(tx, evidence) : undefined;
   const registration: D2PostingRegistration = { kind: "consumer_debt_original", evidence, role: evidence.role,
     operationId: evidence.eventId, householdId: domainId("household", binding.householdId),
-    personId: domainId("person", binding.personId), bankAccountId: domainId("account", binding.bankAccountId) };
+    personId: domainId("person", binding.personId), bankAccountId: domainId("account", binding.bankAccountId),
+    ...(principal === undefined ? {} : { helocPrincipalOrdinal: postedHelocPrincipalCount(state, evidence.liabilityId) + 1 }) };
   qualifyConsumerDebtPosting(tx, evidence, state);
   if (!state.liabilities[evidence.liabilityId]?.balance.equals(evidence.balanceBefore))
     d2Invalid("Consumer debt original differs from the actual pre-posting balance");
@@ -3898,6 +3912,7 @@ interface D2PostingHistory {
   readonly consumerBankEvents: PersistentStringIndex<string>;
   readonly consumerIssuerAuthorizations: PersistentStringIndex<string>;
   readonly helocPrincipalCounts: PersistentStringIndex<number>;
+  readonly helocPrincipalPrefixes: PersistentStringIndex<HelocPrincipalPrefix>;
   readonly consumerClaimTotals: PersistentStringIndex<{ readonly recognized: boolean; readonly settled: Money; readonly settlements: number }>;
   readonly consumerClaimRoot?: PersistentStringIndex<object>;
   readonly cardRefundTotals: PersistentStringIndex<Money>;
@@ -3911,6 +3926,87 @@ export const postedHelocPrincipalCount = (state: AuthoritativeState, id: Liabili
   if (!d2PostingHistories.has(state)) validateD2PostingHistory(state);
   return d2PostingHistories.get(state)?.helocPrincipalCounts.get(id) ?? 0;
 };
+type HelocBinding = ConsumerDebtPostingEvidence["query"]["binding"];
+const helocPrincipalLeg = (tx: AccountingTransaction, evidence: ConsumerDebtPostingEvidence) =>
+  evidence.query.binding.family !== "heloc" ? undefined : tx.legs.find(leg => leg.type === "liability" && leg.entityId === evidence.liabilityId);
+const helocPrincipalKey = (id: LiabilityId, count: number) => JSON.stringify([id, count]);
+const helocPrincipalScope = (binding: HelocBinding) => [
+  binding.liabilityId, binding.householdId, binding.personId, binding.legalOwnerId, binding.bankAccountId,
+  binding.issuerId, binding.issuerAccountId, binding.issuer.publisherId, binding.issuer.locator,
+];
+export const helocPrincipalGenesis = (binding: HelocBinding) =>
+  `sha256:${sha256(JSON.stringify(["b1-heloc-principal-checkpoint/v1", helocPrincipalScope(binding)]))}`;
+
+/** Shared wire identity for the issuer's independently authored principal rows. */
+export function extendHelocPrincipalCommitment(prior: string, row: {
+  readonly transactionId: string; readonly eventId: string; readonly eventAt: Instant;
+  readonly direction: "debit" | "credit"; readonly principal: Money; readonly cash: Money;
+  readonly issuerAuthorizationId: string; readonly bankAuthorizationId: string;
+  readonly issuerDigest: string; readonly bankDigest: string; readonly obligationDigest?: string;
+}): string {
+  return `sha256:${sha256(JSON.stringify([prior, row.transactionId, row.eventId, row.eventAt, row.direction,
+    row.principal.currency.code, row.principal.amount.toString(), row.cash.amount.toString(), row.issuerAuthorizationId,
+    row.bankAuthorizationId, row.issuerDigest, row.bankDigest, row.obligationDigest ?? null]))}`;
+}
+
+interface HelocPrincipalPrefix {
+  readonly genesis: string;
+  readonly commitment: string;
+  readonly valid: boolean;
+  readonly date: Instant;
+  readonly firstDate: Instant;
+  readonly transactionId: AccountingTransactionId;
+  readonly original: Money;
+  readonly balance: Money;
+  readonly peak: Money;
+  readonly firstDraw?: Instant;
+  readonly lastDraw?: Instant;
+}
+
+export interface HelocPrincipalHistoryView {
+  readonly count: number;
+  readonly balance: Money;
+  readonly prefix: (count: number) => HelocPrincipalPrefix | undefined;
+  readonly posting: (id: AccountingTransactionId) => D2PostedTransactionProof | undefined;
+}
+
+export function postedHelocPrincipalPrefix(state: AuthoritativeState, id: LiabilityId, count: number): HelocPrincipalPrefix | undefined {
+  measureHelocPrincipalHistory(state, { consumerHelocPrincipalPrefixLookups: 1 });
+  if (!d2PostingHistories.has(state)) validateD2PostingHistory(state);
+  return d2PostingHistories.get(state)?.helocPrincipalPrefixes.get(helocPrincipalKey(id, count));
+}
+
+export function measureHelocPrincipalHistory(state: AuthoritativeState, counts: Readonly<Record<string, number>>): void {
+  try { executionStateIndexes.get(state)?.historyMeter?.(counts); }
+  catch { /* Instrumentation cannot change journal admission. */ }
+}
+
+function appendHelocPrincipalPrefix(proof: D2PostedTransactionProof, evidence: ConsumerDebtPostingEvidence, count: number,
+  prefixes: PersistentStringIndex<HelocPrincipalPrefix>): void {
+  const tx = proof.transaction;
+  const principal = helocPrincipalLeg(tx, evidence)!;
+  const prior = prefixes.get(helocPrincipalKey(evidence.liabilityId, count - 1));
+  const genesis = helocPrincipalGenesis(evidence.query.binding);
+  const cash = tx.legs.find(leg => leg.type === "cash")!;
+  const draw = principal.posting === "credit";
+  const original = prior?.original ?? evidence.balanceBefore;
+  const balance = draw ? evidence.balanceBefore.plus(principal.amount) : evidence.balanceBefore.minus(principal.amount);
+  const peak = prior?.peak ?? original;
+  const firstDraw = prior?.firstDraw ?? (draw ? tx.date : undefined);
+  const lastDraw = draw ? tx.date : prior?.lastDraw;
+  const commitment = extendHelocPrincipalCommitment(prior?.commitment ?? genesis, { transactionId: tx.id, eventId: evidence.eventId,
+    eventAt: tx.date, direction: principal.posting, principal: principal.amount, cash: cash.amount,
+    issuerAuthorizationId: evidence.issuerAuthorizationId!, issuerDigest: evidence.issuerDigest,
+    bankAuthorizationId: evidence.bank!.authorizationId, bankDigest: evidence.bank!.digest,
+    ...(evidence.obligationDigest === undefined ? {} : { obligationDigest: evidence.obligationDigest }) });
+  prefixes.set(helocPrincipalKey(evidence.liabilityId, count), Object.freeze({ genesis, commitment,
+    valid: !balance.isNegative() && (prior === undefined || prior.valid && prior.genesis === genesis &&
+      prior.date <= tx.date && prior.balance.equals(evidence.balanceBefore)),
+    date: tx.date, firstDate: prior?.firstDate ?? tx.date, transactionId: tx.id, original, balance,
+    peak: peak.compare(balance) >= 0 ? peak : balance,
+    ...(firstDraw === undefined ? {} : { firstDraw }), ...(lastDraw === undefined ? {} : { lastDraw }),
+  }));
+}
 interface PayrollPostingInterval {
   readonly proof: D2PostedTransactionProof;
   readonly start: Instant;
@@ -4642,11 +4738,18 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const consumerBankEvents = previous?.consumerBankEvents.fork() ?? new PersistentStringIndex<string>();
   const consumerIssuerAuthorizations = previous?.consumerIssuerAuthorizations.fork() ?? new PersistentStringIndex<string>();
   const helocPrincipalCounts = previous?.helocPrincipalCounts.fork() ?? new PersistentStringIndex<number>();
+  const helocPrincipalPrefixes = previous?.helocPrincipalPrefixes.fork() ?? new PersistentStringIndex<HelocPrincipalPrefix>();
+  type PrincipalProof = D2PostedTransactionProof & {
+    readonly registration: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>;
+  };
+  const principalDeltas = new Map<AccountingTransactionId, PrincipalProof>();
+  const compactServices: D2PostedTransactionProof[] = [];
   const consumerClaimTotals = previous?.consumerClaimTotals.fork() ?? new PersistentStringIndex<{
     readonly recognized: boolean; readonly settled: Money; readonly settlements: number;
   }>();
   const changedConsumerClaims = new Set<string>();
   let consumerProofVisits = 0;
+  let fixedLoanProofVisits = 0;
   const cardRefundTotals = previous?.cardRefundTotals.fork() ?? new PersistentStringIndex<Money>();
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
@@ -4703,8 +4806,8 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
         if (consumerIssuerAuthorizations.has(authorizationKey)) d2Invalid("Consumer debt issuer authorization reused");
         consumerIssuerAuthorizations.set(authorizationKey, proof.transaction.id);
       }
-      if (binding.family === "heloc" && proof.transaction.legs.some(leg => leg.type === "liability" && leg.entityId === e.liabilityId))
-        helocPrincipalCounts.set(e.liabilityId, (helocPrincipalCounts.get(e.liabilityId) ?? 0) + 1);
+      if (helocPrincipalLeg(proof.transaction, e)) principalDeltas.set(proof.transaction.id, { ...proof, registration: r });
+      if (e.helocPrincipalPrefix !== undefined) compactServices.push(proof);
       const allocations = e.cardChargeSettlements ?? (e.claim === undefined ? [] : [e.claim]);
       for (const claim of allocations) {
         const prior = consumerClaimTotals.get(claim.claimId) ?? { recognized: false, settled: Money.zero(USD), settlements: 0 };
@@ -4732,6 +4835,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
       continue;
     }
     if (r.kind === "fixed_loan_original") {
+      fixedLoanProofVisits++;
       const e = r.evidence, k = e.classification;
       if (k.kind !== "interest_recognition" && k.bankAuthorizationId !== undefined) {
         const key = JSON.stringify([k.route.publisherId, k.bankAuthorizationId]);
@@ -4857,14 +4961,86 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
         d2Invalid("Consumer debt outstanding claim differs from canonical recognition and actual posted settlements");
     }
   }
-  if (consumerProofVisits > 0 || changedConsumerClaims.size > 0) {
+  // Deltas are keyed by transaction ID. Rebuild the same per-line order on
+  // cold import, including predecessors in older archives without ordinals.
+  let principalVisits = 0;
+  const appendPrincipal = (proof: PrincipalProof): void => {
+    const { transaction, registration: r } = proof;
+    const predecessor = r.evidence.priorTransactionId;
+    if (predecessor !== undefined && principalDeltas.has(predecessor))
+      d2Invalid("HELOC principal archive is missing an earlier ordered predecessor");
+    const id = r.evidence.liabilityId;
+    const count = (helocPrincipalCounts.get(id) ?? 0) + 1;
+    if (r.helocPrincipalOrdinal !== undefined && r.helocPrincipalOrdinal !== count)
+      d2Invalid("HELOC principal archive ordinal is missing or reused");
+    appendHelocPrincipalPrefix(proof, r.evidence, count, helocPrincipalPrefixes);
+    helocPrincipalCounts.set(id, count);
+    principalDeltas.delete(transaction.id);
+    principalVisits++;
+  };
+  const principalGroups = new Map<string, PrincipalProof[]>();
+  for (const proof of principalDeltas.values()) {
+    const group = JSON.stringify([proof.registration.evidence.liabilityId, proof.transaction.date]);
+    const rows = principalGroups.get(group);
+    if (rows === undefined) principalGroups.set(group, [proof]);
+    else rows.push(proof);
+  }
+  for (const key of [...principalGroups.keys()].sort()) {
+    const rows = principalGroups.get(key)!;
+    const before = helocPrincipalCounts.get(rows[0]!.registration.evidence.liabilityId) ?? 0;
+    const slots = new Array<PrincipalProof | undefined>(rows.length);
+    const legacy: PrincipalProof[] = [];
+    for (const row of rows) {
+      const ordinal = row.registration.helocPrincipalOrdinal;
+      if (ordinal === undefined) { legacy.push(row); continue; }
+      const offset = ordinal - before - 1;
+      if (offset < 0 || offset >= slots.length || slots[offset] !== undefined)
+        d2Invalid("HELOC principal archive has an inconsistent boundary order");
+      slots[offset] = row;
+    }
+    // Legacy records lack the new ordinal. Reserve the known slots first so
+    // a same-instant legacy record cannot move across an ordered record.
+    const legacyById = new Map(legacy.map(row => [row.transaction.id, row]));
+    const legacyOrder: PrincipalProof[] = [];
+    const visitLegacy = (row: PrincipalProof): void => {
+      if (!legacyById.delete(row.transaction.id)) return;
+      const predecessor = row.registration.evidence.priorTransactionId;
+      const prior = predecessor === undefined ? undefined : legacyById.get(predecessor);
+      if (prior !== undefined) visitLegacy(prior);
+      legacyOrder.push(row);
+    };
+    for (const row of legacy.sort((a, b) => a.transaction.id.localeCompare(b.transaction.id))) visitLegacy(row);
+    let inherited = 0;
+    for (const row of slots) appendPrincipal(row ?? legacyOrder[inherited++]!);
+  }
+  for (const proof of compactServices) {
+    const r = proof.registration;
+    if (r.kind !== "consumer_debt_original") continue;
+    const { liabilityId, query, helocPrincipalPrefix: selected } = r.evidence;
+    const { count, commitment } = selected!;
+    const prefix = helocPrincipalPrefixes.get(helocPrincipalKey(liabilityId, count));
+    const next = helocPrincipalPrefixes.get(helocPrincipalKey(liabilityId, count + 1));
+    const genesis = helocPrincipalGenesis(query.binding);
+    if ((count === 0 ? commitment !== genesis : !prefix?.valid || prefix.genesis !== genesis ||
+          prefix.commitment !== commitment || prefix.date > proof.transaction.date || !prefix.balance.equals(r.evidence.balanceBefore)) ||
+        (next !== undefined && next.date < proof.transaction.date) ||
+        (helocPrincipalLeg(proof.transaction, r.evidence) !== undefined && r.helocPrincipalOrdinal !== count + 1))
+      d2Invalid("HELOC installment differs from its archived principal prefix");
+    if (!generatedD2PostingProofs.has(proof)) qualifyConsumerDebtPosting(proof.transaction, r.evidence, undefined, {
+      count, balance: r.evidence.balanceBefore,
+      prefix: n => helocPrincipalPrefixes.get(helocPrincipalKey(liabilityId, n)),
+      posting: id => state.d2PostedTransactions?.[id],
+    });
+  }
+  if (consumerProofVisits > 0 || fixedLoanProofVisits > 0 || changedConsumerClaims.size > 0) {
     try {
       executionStateIndexes.get(state)?.historyMeter?.({ consumerDebtProofsValidated: consumerProofVisits,
-        consumerDebtClaimsValidated: changedConsumerClaims.size });
+        consumerDebtClaimsValidated: changedConsumerClaims.size, consumerHelocPrincipalRowsAppended: principalVisits,
+        fixedLoanPostingsValidated: fixedLoanProofVisits });
     } catch { /* Instrumentation cannot change journal admission. */ }
   }
   d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, consumerIssuerAuthorizations,
-    helocPrincipalCounts, consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,
+    helocPrincipalCounts, helocPrincipalPrefixes, consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,
     s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {

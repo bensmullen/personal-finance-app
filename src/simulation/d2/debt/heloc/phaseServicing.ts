@@ -30,6 +30,11 @@ export interface PrincipalCheckpoint {
    * including a prior installment actually posted on that boundary. */
   readonly history: readonly PostedPrincipal[];
 }
+export interface CompactPrincipalCheckpoint extends Omit<PrincipalCheckpoint, "history"> {
+  readonly version: "b1-heloc-principal-checkpoint/v1";
+  readonly count: number;
+  readonly commitment: string;
+}
 export interface InstallmentTerms {
   readonly source: Source;
   readonly phase: Window & { readonly kind: "amortizing" | "balloon" };
@@ -84,9 +89,9 @@ export interface DatedPayment {
   readonly funding: { readonly fundingId: string; readonly effectiveAt: CivilDate;
     readonly amount: Money; readonly source: Source } | null;
 }
-export interface PhaseObligationRequest {
+export interface PhaseObligationRequest<Checkpoint = PrincipalCheckpoint> {
   readonly line: HelocRequest;
-  readonly checkpoint: PrincipalCheckpoint;
+  readonly checkpoint: Checkpoint;
   readonly terms: InstallmentTerms | null;
 }
 export interface PhaseServicingRequest extends PhaseObligationRequest {
@@ -107,7 +112,7 @@ export interface PhaseDiagnostic {
   readonly traceRefs: readonly string[];
 }
 interface Conditional { readonly committed: false; readonly postable: false }
-export interface PhaseObligationProposal extends Conditional {
+export interface PhaseObligationProposal<Checkpoint = PrincipalCheckpoint> extends Conditional {
   readonly contractVersion: "d2-shared/v1";
   readonly instrumentFamily: "heloc";
   readonly householdId: string;
@@ -125,7 +130,7 @@ export interface PhaseObligationProposal extends Conditional {
   readonly gross_due: Money;
   readonly interestEvidence: "b1_computed" | "issuer_quoted_b1_reconciled" | "issuer_quoted_uncomputed";
   readonly finalBalanceIntent: Conditional & { readonly opening: Money; readonly closingIfExecuted: Money };
-  readonly evidence: PhaseObligationRequest;
+  readonly evidence: PhaseObligationRequest<Checkpoint>;
   readonly traceRefs: readonly string[];
 }
 export interface PhaseProposal extends PhaseObligationProposal {
@@ -154,11 +159,39 @@ const named = (s: string): boolean => typeof s === "string" && s.trim().length >
 const dateOK = (d: CivilDate): boolean => { try { return civilDate(d) === d; } catch { return false; } };
 const sameWindow = (a: Window, b: Window): boolean => a.start === b.start && a.endExclusive === b.endExclusive;
 
+export function helocServiceSourceCovers(line: HelocRequest, source: Source, at: CivilDate, window?: Window): boolean {
+  return dateOK(source.start) && dateOK(source.endExclusive) && source.start < source.endExclusive &&
+    dateOK(source.publishedAt) && dateOK(source.asOf) && source.publishedAt <= source.asOf &&
+    source.asOf <= at && source.asOf <= line.evaluatedAsOf && source.start <= (window?.start ?? at) &&
+    (window ? source.endExclusive >= window.endExclusive : source.endExclusive > at) &&
+    source.projectionStatus === "verified" && [source.ruleSnapshotId, source.sourcePublication, source.version, source.jurisdiction].every(named) &&
+    source.householdId === line.householdId && source.personId === line.borrowerId && source.lineId === line.lineId &&
+    source.bankAccountId === line.bankAccountId && source.liabilityAccountId === line.liabilityAccountId;
+}
+
+/** Conditional issuer payment evidence. BANK and actual funding are admitted
+ * separately by the selected household writer. */
+export function supportsHelocDrawInterestPayment(line: HelocRequest, payment: DatedPayment): boolean {
+  const { status, authorization, funding, observed, effectiveAt } = payment;
+  if (!dateOK(effectiveAt) || !helocServiceSourceCovers(line, payment.source, effectiveAt) ||
+      !named(payment.operationId) || !named(payment.claimId) || payment.operationId === payment.claimId ||
+      !payment.amount.currency.equals(line.currency) || payment.amount.isNegative() || !payment.amount.amount.fitsScale(line.currency.minorUnitScale)) return false;
+  if (status === "scheduled") return authorization === null && funding === null && observed === null;
+  if ((status !== "authorized" && status !== "settled") || !authorization || !funding ||
+      ![authorization.authorizationId, funding.fundingId].every(named) ||
+      new Set([payment.operationId, payment.claimId, authorization.authorizationId, funding.fundingId]).size !== 4 ||
+      !helocServiceSourceCovers(line, authorization.source, effectiveAt) || !helocServiceSourceCovers(line, funding.source, effectiveAt) ||
+      funding.effectiveAt !== effectiveAt || !funding.amount.currency.equals(line.currency) ||
+      !funding.amount.amount.fitsScale(line.currency.minorUnitScale) || funding.amount.compare(payment.amount) < 0) return false;
+  return observed === null ? status !== "settled" : dateOK(observed.observedAt) && observed.observedAt >= effectiveAt &&
+    observed.observedAt <= line.evaluatedAsOf && helocServiceSourceCovers(line, observed.source, observed.observedAt);
+}
+
 /** One sourced period-end installment. No calendar generation, recast, arrears,
  * capitalization, cash reservation, recognition or canonical state mutation. */
 export function proposeHelocPhaseServicing(input: PhaseServicingRequest): PhaseServicingResult {
   const { line, terms, checkpoint, payment } = input;
-  return evaluatePhase<PhaseProposal>({ line, terms, checkpoint }, proposal => ({
+  return evaluatePhase({ line, terms, checkpoint }, (proposal): PhaseProposal => ({
     ...proposal, paymentStatus: payment.status, evidence: { ...proposal.evidence, payment },
     movements: payment.authorization ? [{ committed: false, postable: false, operationId: payment.operationId,
       authorizationId: payment.authorization.authorizationId, sourceAccountId: line.bankAccountId,
@@ -170,7 +203,14 @@ export function proposeHelocPhaseObligation(input: PhaseObligationRequest): Phas
   return evaluatePhase(input, proposal => proposal);
 }
 
-function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (proposal: PhaseObligationProposal) => Proposal,
+/** Arithmetic only. The canonical writer must admit the publisher's commitment
+ * against its posted principal frontier before using any of these amounts. */
+export function proposeCompactHelocPhaseObligation(input: PhaseObligationRequest<CompactPrincipalCheckpoint>, payment?: DatedPayment) {
+  return evaluatePhase(input, proposal => proposal, payment);
+}
+
+function evaluatePhase<Checkpoint extends PrincipalCheckpoint | CompactPrincipalCheckpoint, Proposal>(
+  input: PhaseObligationRequest<Checkpoint>, project: (proposal: PhaseObligationProposal<Checkpoint>) => Proposal,
   p?: DatedPayment): PhaseServicingResult<Proposal> {
   const { line: r, checkpoint: c, terms: t } = input;
   const diagnostics: PhaseDiagnostic[] = [];
@@ -191,13 +231,7 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
     });
   };
   const source = (s: Source, at: CivilDate, w?: Window): void => {
-    if (!dateOK(s.start) || !dateOK(s.endExclusive) || s.start >= s.endExclusive
-      || !dateOK(s.publishedAt) || !dateOK(s.asOf) || s.publishedAt > s.asOf
-      || s.asOf > at || s.asOf > r.evaluatedAsOf || s.start > (w?.start ?? at)
-      || (w ? s.endExclusive < w.endExclusive : s.endExclusive <= at)
-      || s.projectionStatus !== "verified" || ![s.ruleSnapshotId, s.sourcePublication, s.version, s.jurisdiction].every(named)
-      || s.householdId !== r.householdId || s.personId !== r.borrowerId || s.lineId !== r.lineId
-      || s.bankAccountId !== r.bankAccountId || s.liabilityAccountId !== r.liabilityAccountId)
+    if (!helocServiceSourceCovers(r, s, at, w))
       fail("SOURCE_UNAVAILABLE", "Matching verified source effective and known by economic event and evaluation cutoff required", s);
   };
   const cents = (m: Money): bigint => {
@@ -220,9 +254,15 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
   let balance = cents(c.originalPrincipal);
   const limit = cents(r.creditLimit);
   if (balance > limit) fail("CHECKPOINT_MISMATCH", "Original principal must be within the source-qualified line limit");
-  const history = [...c.history].sort((a, b) => a.effectiveAt < b.effectiveAt ? -1 : a.effectiveAt > b.effectiveAt ? 1
-    : a.sequence - b.sequence || (a.postingId < b.postingId ? -1 : a.postingId > b.postingId ? 1 : 0));
-  for (const [i, h] of history.entries()) {
+  const history = "history" in c ? [...c.history].sort((a, b) => a.effectiveAt < b.effectiveAt ? -1 : a.effectiveAt > b.effectiveAt ? 1
+    : a.sequence - b.sequence || (a.postingId < b.postingId ? -1 : a.postingId > b.postingId ? 1 : 0)) : undefined;
+  if (!("history" in c)) {
+    if (c.version !== "b1-heloc-principal-checkpoint/v1" || !Number.isSafeInteger(c.count) || c.count < 0 ||
+        !/^sha256:[a-f0-9]{64}$/.test(c.commitment))
+      fail("CHECKPOINT_MISMATCH", "Expected a versioned issuer principal commitment");
+    balance = cents(c.closingPrincipal);
+  }
+  for (const [i, h] of history?.entries() ?? []) {
     source(h.source, h.effectiveAt);
     reserve(h.postingId);
     // The original draw producer uses accountingTransactionId(operationId),
@@ -235,7 +275,7 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
     const principal = cents(h.principal), interest = cents(h.interest), cash = cents(h.cash);
     if (h.evidenceKind !== "canonical_posting" || !dateOK(h.effectiveAt) || h.effectiveAt < c.originalAt || h.effectiveAt > c.closingAt
       || !Number.isSafeInteger(h.sequence) || h.sequence < 0
-      || (i > 0 && history[i - 1]!.effectiveAt === h.effectiveAt && history[i - 1]!.sequence === h.sequence)
+      || (i > 0 && history![i - 1]!.effectiveAt === h.effectiveAt && history![i - 1]!.sequence === h.sequence)
       || !["draw", "principal_repayment"].includes(h.kind) || principal === 0n
       || cash !== principal + interest || (h.kind === "draw" && interest !== 0n))
       fail("CHECKPOINT_MISMATCH", "Actual canonical principal/cash identity and dated complete history required; conditional/settled assertions are insufficient");
@@ -245,7 +285,7 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
     balance += h.kind === "draw" ? principal : -principal;
     if (balance < 0n || balance > limit) fail("CHECKPOINT_MISMATCH", "Every posted checkpoint movement must respect principal and credit bounds");
   }
-  if (balance < 0n || balance !== cents(c.closingPrincipal) || balance !== cents(r.openingPrincipal))
+  if (balance < 0n || balance > limit || balance !== cents(c.closingPrincipal) || balance !== cents(r.openingPrincipal))
     fail("CHECKPOINT_MISMATCH", "Original principal plus actual draws minus posted principal repayments must equal opening checkpoint");
   if (!t) { fail("INSTALLMENT_TERMS_REQUIRED", "Verified installment calendar, allocation method and rounding required"); return result(); }
   source(t.source, r.period.start, r.period);
@@ -363,7 +403,8 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
       fail("QUOTE_MISMATCH", "Issuer allocation disagrees with supported B1 interest or remaining principal");
   }
   if (diagnostics.length) return result();
-  const evidence = { ...input, checkpoint: { ...c, history }, line: b1?.evidence ?? r };
+  const checkpoint = history === undefined ? c : { ...c, history };
+  const evidence = { ...input, checkpoint, line: b1?.evidence ?? r };
   return result([project({ committed: false, postable: false, contractVersion: "d2-shared/v1", instrumentFamily: "heloc",
     householdId: r.householdId, personId: r.borrowerId, lineId: r.lineId, liabilityAccountId: r.liabilityAccountId, period: r.period,
     claimId: serviceClaimId, interestClaimId, dueAt: t.dueAt,
@@ -373,7 +414,7 @@ function evaluatePhase<Proposal>(input: PhaseObligationRequest, project: (propos
     finalBalanceIntent: { committed: false, postable: false, opening: money(balance), closingIfExecuted: money(balance - principal) },
     evidence, traceRefs: [...new Set([interestClaimId,
       ...(b1?.traceRefs ?? [r.source.ruleSnapshotId, r.interest.source.ruleSnapshotId]),
-      ...(quote ? [quote.documentId, quote.source.sourcePublication] : []), ...history.map(h => h.postingId),
+      ...(quote ? [quote.documentId, quote.source.sourcePublication] : []), ...(history?.map(h => h.postingId) ?? []),
       t.source.sourcePublication, ...(p ? [p.source.sourcePublication] : []), c.source.sourcePublication])].sort(),
   })]);
 }

@@ -91,18 +91,23 @@ export function installWorkerPublishers(binding = workerBinding, runIdentity = i
   return { counts, originals: [...byMonth.values()], withdraw: (month: string) => { withdrawn.add(month); } };
 }
 
-export function workerRequest(months = 1, distinctPublishers = false): ForecastWorkerRequest {
+export function workerRequest(months = 1, distinctPublishers = false,
+  options?: { readonly start: string; readonly balance: string; readonly observeAtEnd: boolean; readonly bankOpening?: string }): ForecastWorkerRequest {
   const binding = distinctPublishers ? { ...workerBinding,
     issuer: { ...workerBinding.issuer, publisherId: `${workerBinding.issuer.publisherId}-${months}` },
     bank: { ...workerBinding.bank, publisherId: `${workerBinding.bank.publisherId}-${months}` } } : workerBinding;
-  const horizonEnd = utcMonthlyPeriods(opening, months).at(-1)!.end;
+  const start = options?.start ?? open;
+  const horizonEnd = utcMonthlyPeriods(instant(`${start}T00:00:00.000Z`), months).at(-1)!.end;
+  const asOf = options?.observeAtEnd ? horizonEnd.slice(0, 10) : start;
   const base = createSyntheticPersonalDraft();
   const bank = (base.objects.Account as readonly Record<string, unknown>[])[0]!;
-  const model = { ...base, objects: { ...base.objects, Income: [], Expense: [], Investment: [], Account: [{ ...bank, opening_balance: "2000" }] as never,
+  const model = { ...base, objects: { ...base.objects, Income: [], Expense: [], Investment: [],
+    Account: [{ ...bank, opening_balance: options?.bankOpening ?? "2000" }] as never,
     Liability: [{ liability_id: binding.liabilityId, liability_type: "heloc", name: "Synthetic line", owner_id: binding.legalOwnerId,
-      principal: "0", current_balance: "0", interest_rate: "0.06", rate_type: "indexed", payment_frequency: "monthly", origination_date: "2024-01-01" }] as never,
+      principal: options?.balance ?? "0", current_balance: options?.balance ?? "0", interest_rate: "0.06", rate_type: "indexed",
+      payment_frequency: "monthly", origination_date: "2024-01-01" }] as never,
   } };
-  const request = createHouseholdForecastRequest({ baseCurrency: "USD", asOf: open, dataCutoff: open, simulationStart: open, simulationEnd: horizonEnd.slice(0, 10),
+  const request = createHouseholdForecastRequest({ baseCurrency: "USD", asOf, dataCutoff: asOf, simulationStart: start, simulationEnd: horizonEnd.slice(0, 10),
     sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: binding.bankAccountId, investmentExecutionOwnerId: binding.personId,
     investmentTransferInstructions: [], investmentPurchaseInstructions: [], liabilityExecutionOwnerId: binding.personId, liabilityExecutionProfiles: [],
     consumerDebtSources: [binding], retirementBindings: [], selectedRootScenarioId: binding.scenarioId }, identity);

@@ -43,6 +43,7 @@ import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } fr
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
+import { restoreHouseholdParticipant } from "../simulation/r3/participantCodec.js";
 import { instant } from "../time/index.js";
 import { Currency, Money } from "../values/index.js";
 import {
@@ -58,7 +59,7 @@ import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { bindConsumerFixedLoans, type ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import { createConsumerHelocDrawParticipant } from "../simulation/d2/integration/b1Shared/helocDraw.js";
 import { createConsumerCardOriginalParticipant } from "../simulation/d2/integration/b1Shared/cardOriginal.js";
-import { rejectConsumerDebtSource } from "../simulation/d2/integration/b1Shared/references.js";
+import { legacyConsumerCardOriginalCodec, legacyConsumerHelocDrawCodec, rejectConsumerDebtSource } from "../simulation/d2/integration/b1Shared/references.js";
 import type { RetirementTerminationBinding } from "./compiler/cashFlow.js";
 import type { CapabilityDiagnostic, CompileResult } from "./compiler/types.js";
 import {
@@ -270,7 +271,17 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const selected = boundary(payload.request.compiler);
   if (!selected || context.simulationStart !== `${selected.simulationStart}T00:00:00.000Z` ||
     context.simulationEnd !== `${selected.simulationEnd}T00:00:00.000Z` || context.baseCurrency.code !== selected.baseCurrency) mismatch();
-  const reconstructed = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
+  const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
+  // Recover the published participant contract from the archive while taking
+  // all economic inputs from the independent model compiler.
+  const legacy = new Map(executable.participants?.flatMap(participant =>
+    participant.portableCodec === legacyConsumerCardOriginalCodec || participant.portableCodec === legacyConsumerHelocDrawCodec
+      ? [[participant.id, participant.portableCodec] as const] : []) ?? []);
+  const reconstructed = legacy.size === 0 ? current : { ...current, participants: (current.participants ?? []).map(participant => {
+    const codec = legacy.get(participant.id);
+    return codec === undefined ? participant : restoreHouseholdParticipant({ id: participant.id, version: "1", codec,
+      economicInputs: participant.economicInputs });
+  }) };
   if (reconstructed.scenarioIdentity !== context.scenarioId || canonicalSerialize(payrollManifest(reconstructed)) !== canonicalSerialize(payload.manifest) ||
     replayModelSignature(reconstructed) !== signature) mismatch();
   if (payload.manifest.length === 0) return reconstructed;
@@ -358,6 +369,7 @@ export interface HouseholdForecastPoint {
   readonly debtBalances: readonly HouseholdDebtBalance[];
   readonly revolvingDebtBalances?: readonly { readonly liabilityId: string; readonly family: string;
     readonly balance: HouseholdMoneyReadModel; readonly chargeBalance?: HouseholdMoneyReadModel }[];
+  readonly issuerCardMinimums?: readonly ReturnType<typeof issuerCardMinimumDto>[];
   readonly liquidityShortfalls: readonly HouseholdLiquidityShortfallReadModel[];
   readonly traceIds: readonly string[];
   readonly traceRefs: readonly CalculationTraceRef[];
@@ -432,6 +444,10 @@ const moneyDto = (value: Money): HouseholdMoneyReadModel =>
     amount: value.amount.toString(),
     currency: value.currency.code,
   });
+
+export function issuerCardMinimumDto({ required, credited, unpaid, ...evidence }: import("../simulation/r3/domainOperations.js").IssuerCardMinimumEvidence) {
+  return Object.freeze({ ...evidence, required: moneyDto(required), credited: moneyDto(credited), unpaid: moneyDto(unpaid) });
+}
 
 export interface HouseholdExplanationReadModel {
   readonly traceRefs: readonly CalculationTraceRef[];
@@ -840,6 +856,7 @@ const toReadModel = (
         liabilityId: row.liabilityId, family: row.family, balance: moneyDto(row.balance),
         ...(row.chargeBalance === undefined ? {} : { chargeBalance: moneyDto(row.chargeBalance) }),
       }))) }),
+      ...(period.issuerCardMinimums === undefined ? {} : { issuerCardMinimums: Object.freeze(period.issuerCardMinimums.map(issuerCardMinimumDto)) }),
       netWorth: moneyDto(period.netWorth),
       debtPrincipalReduction: moneyDto(
         period.principalReduction ?? Money.zero(currency),

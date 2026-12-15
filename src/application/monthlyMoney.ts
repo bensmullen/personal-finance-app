@@ -1,6 +1,6 @@
 import type { HouseholdForecastPoint } from "./householdProjection.js";
-import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
-import { householdEvidenceMonthWithJournal, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
+import { issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { householdEvidenceMonth, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
   type HouseholdEvidenceObserver, type HouseholdEvidenceProof, type HouseholdEvidenceRequest } from "./mortgageChartData.js";
 import type { ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { observeHouseholdForecastSources } from "../simulation/householdExecution.js";
@@ -76,7 +76,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, consumerDebtFor } = householdEvidenceMonthWithJournal(basis, address.start, address.end, observation);
+  const { periods, consumerDebtFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -221,6 +221,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const denominator = payroll.isPositive() ? payroll : income;
   const totalUses = categories.reduce((sum, item) => sum.plus(Money.parse(item.amount, currency)), Money.zero(currency));
   const comparison = denominator.minus(totalUses);
+  const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
   const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
@@ -230,6 +231,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).amount.toString(), lines, mortgages, cashUses,
+    ...(issuerCardMinimums.length === 0 ? {} : { issuerCardMinimums: Object.freeze(issuerCardMinimums) }),
     // Posted-election coverage never proves all legal taxes or disposable pay.
     withholding: coveredPayroll > 0 || withheld.isPositive() ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,

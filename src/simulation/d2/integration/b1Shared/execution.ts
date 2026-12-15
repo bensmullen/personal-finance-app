@@ -58,6 +58,16 @@ export function incompleteConsumerDebt(entityId: string, code: string, message: 
       [field, { dependency: "tax_affected", status: "incomplete", diagnostics: [] }])) };
 }
 
+export function issuerCardMinimumEvidence(facts: readonly HouseholdOperationFacts[]) {
+  const rows = facts.flatMap(fact => fact.issuerCardMinimum === undefined ? [] : [fact.issuerCardMinimum]);
+  return rows.length === 0 ? {} : { issuerCardMinimums: Object.freeze(rows) };
+}
+
+export function assertIssuerCardMinimumOwner(participant: HouseholdKernelParticipant, facts: HouseholdOperationFacts): void {
+  if (facts.issuerCardMinimum !== undefined && (participant.id !== "b1_card_original" || !isConsumerDebtOriginalParticipant(participant)))
+    rejectConsumerDebtSource("Issuer minimum evidence must come from the owned card participant");
+}
+
 export function consumerDebtPreparation(prepare: HouseholdKernelParticipant["prepare"]): HouseholdKernelParticipant["prepare"] {
   return (context, period, opening, work, tier) => {
     if (isScheduledConsumerDebtPreparation(opening)) return prepare(context, period, opening, work, tier);

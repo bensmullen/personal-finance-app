@@ -10,7 +10,7 @@ import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
 import { captureFixedLoanReplayObservations, withFixedLoanOriginalObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
-import { revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
+import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
 import { registerReferenceParticipantInputs, type HouseholdKernelParticipant } from "../householdExecution.js";
@@ -110,6 +110,7 @@ export interface HouseholdProjectionPeriodResult {
   readonly investmentValue: Money;
   readonly assets: Money;
   readonly liabilities: Money;
+  readonly issuerCardMinimums?: readonly import("./domainOperations.js").IssuerCardMinimumEvidence[];
   readonly netWorth: Money;
   readonly transactions: readonly AccountingTransaction[];
   readonly constraintOutcomes: readonly (
@@ -410,6 +411,7 @@ const runCompiledHouseholdProjectionInternal = (
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => { for (const check of committedDebtChecks) check(); };
+  let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
   assertRunContext(runContext);
   const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
@@ -556,11 +558,19 @@ const runCompiledHouseholdProjectionInternal = (
             if (external) {
               observeAuthoritativeSourceHistory(opening.state, runContext);
               observeCommittedDebt();
+              observeActiveDebt?.();
             }
-            return withWriter(opening.state, period, state => operation.execute({ ...opening, state }, statuses));
+            const result = withWriter(opening.state, period, state => operation.execute({ ...opening, state }, statuses));
+            if (external) observeActiveDebt?.();
+            assertIssuerCardMinimumOwner(participant, result.facts);
+            return result;
           } });
         }
       } finally { release?.(); }
+      if (external && observeBoundDebt) {
+        observeCommittedDebt();
+        observeAuthoritativeSourceHistory(investmentOpening, runContext);
+      }
     }
     const descriptors = Object.freeze([...builtins, ...[...extensions.values()].map(operation => operation.descriptor)]);
     if (medicare) assertMixedMedicareCashContention(descriptors);
@@ -748,11 +758,13 @@ const runCompiledHouseholdProjectionInternal = (
               observeAuthoritativeSourceHistory(nextState, runContext);
               observeCommittedDebt();
               for (const check of pendingDebtChecks) check();
+              observeActiveDebt?.();
             }
             const observation = { postingProofs: nextState.d2PostedTransactions, context: runContext };
             const release = external ? undefined : bindParticipantInput(observation, attempt, prepared.expenseFor);
             try { runtime = participant.observe(descriptor, facts, runtime, observation); }
             finally { release?.(); }
+            if (external) observeActiveDebt?.();
           }
           if (medicare || observeBoundDebt) restoreOperationRuntime(nextState, runtime);
         };
@@ -1107,7 +1119,8 @@ const runCompiledHouseholdProjectionInternal = (
         const executed = performance.measure("engine.execute", () => {
           const dispatch = () => executeAt(at, finalOrder, candidateState, candidatePrimitiveState);
           if (!observeBoundDebt) return dispatch();
-          const { result, recheck } = captureFixedLoanReplayObservations(dispatch);
+          const { result, recheck } = captureFixedLoanReplayObservations(dispatch, undefined,
+            externalParticipants.size === 0 ? undefined : observe => { observeActiveDebt = observe; });
           pendingDebtChecks.push(recheck);
           return result;
         });
@@ -1350,6 +1363,7 @@ const runCompiledHouseholdProjectionInternal = (
         assets: metrics.totalAssets,
         liabilities: metrics.totalLiabilities,
         ...revolvingDebtBalances(compiled, candidateState),
+        ...issuerCardMinimumEvidence(extensionFacts),
         netWorth: metrics.netWorth,
         transactions,
         constraintOutcomes: Object.freeze([

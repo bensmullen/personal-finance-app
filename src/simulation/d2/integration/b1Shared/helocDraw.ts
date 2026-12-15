@@ -14,7 +14,7 @@ import { qualifyConsumerDebtBank } from "./bank.js";
 import { prepareConsumerHelocService, qualifyHelocServicePosting } from "./helocService.js";
 import { assertConsumerDebtRun, consumerDebtJournalFacts, consumerDebtPreparation, consumerDebtTraceRefs, incompleteConsumerDebt, readObservedIssuer,
   sameConsumerDebtData as same, type ConsumerDebtParticipantConfiguration } from "./execution.js";
-import { consumerDebtOriginalQuery, consumerHelocDrawCodec, rejectConsumerDebtSource, type ConsumerDebtOriginalQuery,
+import { consumerDebtOriginalQuery, consumerHelocDrawCodec, legacyConsumerHelocDrawCodec, rejectConsumerDebtSource, type ConsumerDebtOriginalQuery,
   type ConsumerDebtSourceBinding } from "./references.js";
 
 export interface ConsumerHelocDrawOriginal {
@@ -89,9 +89,9 @@ function deriveMovements(request: HelocRequest) {
   return result.coverage === "complete" ? result.proposals[0] : undefined;
 }
 
-registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening) => {
+registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening, principalHistory) => {
   if (evidence.query.issuerPurpose === "heloc_service" || evidence.query.issuerPurpose === "heloc_payment")
-    return qualifyHelocServicePosting(evidence, transaction, opening);
+    return qualifyHelocServicePosting(evidence, transaction, opening, principalHistory);
   if (evidence.query.issuerPurpose !== undefined || evidence.chargeLiabilityId !== undefined || evidence.cardRecognition !== undefined ||
       evidence.helocServiceAllocation !== undefined) return false;
   if (evidence.claim !== undefined || evidence.bank === undefined) return false;
@@ -113,9 +113,15 @@ registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening) =
 const incomplete = (id: string, message: string) => incompleteConsumerDebt(id, "B1_HELOC_S7_INCOMPLETE", message);
 
 export function createConsumerHelocDrawParticipant(configuration: ConsumerDebtParticipantConfiguration): HouseholdKernelParticipant {
+  return helocParticipant(configuration, consumerHelocDrawCodec);
+}
+
+function helocParticipant(configuration: ConsumerDebtParticipantConfiguration, codec: typeof consumerHelocDrawCodec | typeof legacyConsumerHelocDrawCodec):
+  HouseholdKernelParticipant {
   const input = immutableConfiguration(configuration);
   const id = "b1_heloc_draw_original";
-  const participant: HouseholdKernelParticipant = Object.freeze({ id, version: "1", portableCodec: consumerHelocDrawCodec,
+  const orderedPrincipalArchive = codec === consumerHelocDrawCodec;
+  const participant: HouseholdKernelParticipant = Object.freeze({ id, version: orderedPrincipalArchive ? "2" : "1", portableCodec: codec,
     economicInputs: input,
     prepare: consumerDebtPreparation((context, period, opening, _work, tier = "detail") => {
       const { run } = input;
@@ -169,7 +175,7 @@ export function createConsumerHelocDrawParticipant(configuration: ConsumerDebtPa
               return { ...candidate, facts: incomplete(binding.liabilityId, "HELOC movement lacks BANK authority, available funds, or preceding posted principal.") };
             if (!candidate.state.liabilities[liabilityId]?.balance.equals(expectedPrincipal))
               rejectConsumerDebtSource("Current HELOC principal differs from the selected issuer draw");
-            applyConsumerDebtPosting(candidate.state, transaction, { version: "b1-debt-posting/v1", query: event,
+            applyConsumerDebtPosting(candidate.state, transaction, { version: orderedPrincipalArchive ? "b1-debt-posting/v3" : "b1-debt-posting/v1", query: event,
               eventId: movement.operationId, issuerDigest: selected.digest, liabilityId, balanceBefore: expectedPrincipal, bank, role: draw ? "original" : "settlement",
               issuerAuthorizationId: movement.authorizationId,
               ...(draw ? {} : { principalSettlementId: settlementId(`heloc-principal:${movement.operationId}`) }),
@@ -187,3 +193,5 @@ export function createConsumerHelocDrawParticipant(configuration: ConsumerDebtPa
 
 registerHouseholdParticipantCodec({ codec: consumerHelocDrawCodec, owns,
   restore: value => createConsumerHelocDrawParticipant(value as ConsumerDebtParticipantConfiguration) });
+registerHouseholdParticipantCodec({ codec: legacyConsumerHelocDrawCodec, owns,
+  restore: value => helocParticipant(value as ConsumerDebtParticipantConfiguration, legacyConsumerHelocDrawCodec) });

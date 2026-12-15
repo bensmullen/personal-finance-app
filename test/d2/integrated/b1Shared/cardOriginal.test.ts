@@ -203,5 +203,18 @@ describe("source-owned card recognition and selected charge service", () => {
       .toEqual([["expense", "credit", "30"], ["liability", "debit", "30"]]);
     expect(reference.state).toEqual(optimized.state);
     expect(reference.periods.map(period => period.statements)).toEqual(optimized.periods.map(period => period.statements));
+    if (!refundCase) {
+      const credited = name === "authorized below minimum" || principalOnly ? "10" :
+        name === "authorized full service" || boundaryPayment ? "20" : "0";
+      const unpaid = credited === "20" ? "0" : credited === "10" ? "10" : "20";
+      const expected = { liabilityId: liability, statementId: "first-cycle", dueDate: "2026-02-20",
+        required: money("20"), credited: money(credited), unpaid: money(unpaid) };
+      const evidence = optimized.periods[1]!.issuerCardMinimums;
+      const row = evidence?.filter(item => item.stage === "due");
+      expect(row).toEqual([expect.objectContaining(expected)]);
+      expect(row![0]!.paymentTransactionIds).toHaveLength(credited === "0" ? 0 : 1);
+      expect(reference.periods[1]!.issuerCardMinimums).toEqual(evidence);
+      expect(runHouseholdKernel({ kernel, runContext }).periods[1]!.issuerCardMinimums).toEqual(evidence);
+    }
   });
 });

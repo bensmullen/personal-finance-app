@@ -43,7 +43,8 @@ function changed(owner: ReplayObservation["owner"]): never {
  * basis, including qualified lender reads without postings and BANK denials
  * observed in discarded alternatives. Never take this inventory from the wire. */
 export function captureFixedLoanReplayObservations<T>(execute: () => T,
-  keep?: (result: T, eventAt: Instant | undefined) => boolean): { readonly result: T; readonly recheck: () => void } {
+  keep?: (result: T, eventAt: Instant | undefined) => boolean,
+  bindActive?: (observe: (() => void) | undefined) => void): { readonly result: T; readonly recheck: () => void } {
   const bank = new Map<string, ReplayObservation>(), lender = new Map<string, ReplayObservation>();
   const previous = replayCapture;
   replayCapture = (key, observation) => {
@@ -53,15 +54,18 @@ export function captureFixedLoanReplayObservations<T>(execute: () => T,
     else if (prior.digest !== observation.digest) changed(observation.owner);
     previous?.(key, observation);
   };
+  const reobserve = (observations: Iterable<ReplayObservation>) => {
+    for (const { digest, readDigest, owner } of observations)
+      if (readDigest() !== digest) changed(owner);
+  };
   try {
+    bindActive?.(() => { reobserve(bank.values()); reobserve(lender.values()); });
     const result = execute();
     const observations = [...bank.values(), ...lender.values()].filter(row => keep?.(result, row.eventAt) ?? true);
-    return { result, recheck: () => {
-      for (const { digest, readDigest, owner } of observations)
-        if (readDigest() !== digest) changed(owner);
-    } };
+    return { result, recheck: () => reobserve(observations) };
   } finally {
     replayCapture = previous;
+    bindActive?.(undefined);
   }
 }
 
