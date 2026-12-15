@@ -29,10 +29,12 @@ function advisory() {
     subject: { ...subject, body: issue.digest, parser }, expiresAt: Date.now() + 120_000,
     reviewer: { id: "fixture-reviewer", evidence: ref("reviewer") },
     ci: { evidenceStatus: "PREPARED", disposition: "CI_REVIEW_CANDIDATE" },
-    unresolved: { companionPartial: false, acceptanceGates: reviewGates },
+    unresolved: { companionPartial: false, acceptanceGates: reviewGates, ordinaryGates: [] as string[],
+      related: { plan: "COMPLETED", traceability: "COMPLETED" } },
     evidence: { issue, association: ref("association"), roles: ref("roles"), capacity: ref("capacity"),
       goalApproval: ref("goal"), plan: ref("plan"), pull: ref("pull"), run: ref("run"), artifact: ref("artifact"),
-      files: { "observation.json": ref("observation") }, publisher: { run: 7, attempt: 1, preparation: subject.base } } } };
+      files: { "observation.json": ref("observation"), "review-evidence.json": ref("companion") },
+      publisher: { run: 7, attempt: 1, preparation: subject.base } } } };
 }
 
 export function harness(root: string, role: "implementation" | "review", mode = "normal", fault?: (phase: string) => void) {
@@ -96,7 +98,10 @@ export function harness(root: string, role: "implementation" | "review", mode = 
       return { terminal: { nativeRunId: "fixture-native", turn: "fixture-turn", evidence: ref("terminal-evidence"),
         outcome: facts.reason === "DEADLINE" ? "stopped" : facts.code === 0 ? "completed" : "failed" },
       settlement: { billed: 4, evidence: ref("provider-cost") },
-      observation: { usage: { ...task, schema: "USAGE_OBSERVATION_V1", producer, references: [], id: "fixture-usage",
+      observation: { usage: { repository: reservation.repository, goal_issue: reservation.goal_issue,
+        goal_revision: reservation.goal_revision, goal_control_digest: reservation.goal_control_digest,
+        task_issue: reservation.task_issue, task_revision: reservation.task_revision, lineage_id: reservation.lineage_id,
+        schema: "USAGE_OBSERVATION_V1", producer, references: [], id: "fixture-usage",
         revision: 1, created_at: reservation.created_at, ...pool, account_epoch: 1,
         source: "fixture-meter", value: 4, quality: "observed", coverage: "complete",
         observed_at: new Date().toISOString(), reset_at: null, model: actual.model, reasoning: actual.reasoning,
