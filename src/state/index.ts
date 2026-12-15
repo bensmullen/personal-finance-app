@@ -255,8 +255,12 @@ export interface ConsumerDebtPostingEvidence {
     readonly settledAmount?: Money };
 }
 
+interface HelocPostingOriginalIdentities {
+  readonly fundingId?: string | undefined;
+  readonly serviceClaimId?: string | undefined;
+}
 type ConsumerDebtPostingAuthority = (evidence: ConsumerDebtPostingEvidence, tx: AccountingTransaction,
-  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView) => boolean;
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView) => boolean | HelocPostingOriginalIdentities;
 const consumerDebtAuthorities = new Map<string, ConsumerDebtPostingAuthority>();
 export function registerConsumerDebtPostingAuthority(family: "heloc" | "credit_card",
   authority: ConsumerDebtPostingAuthority): void {
@@ -272,13 +276,15 @@ export function consumerHelocChargeLiabilityId(liabilityId: string): LiabilityId
 }
 
 function qualifyConsumerDebtPosting(tx: AccountingTransaction, e: ConsumerDebtPostingEvidence,
-  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView): void {
-  if (!consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx, opening, principalHistory))
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView): HelocPostingOriginalIdentities | undefined {
+  const qualified = consumerDebtAuthorities.get(e.query.binding.family)?.(e, tx, opening, principalHistory);
+  if (!qualified)
     d2Invalid("Consumer debt original or BANK authorization unavailable or changed");
+  return typeof qualified === "object" ? qualified : undefined;
 }
 
 function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction,
-  r: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>): void {
+  r: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>): HelocPostingOriginalIdentities | undefined {
   const e = r.evidence, { binding, run, eventAt } = e.query;
   const orderedPrincipal = e.version === "b1-debt-posting/v3" && binding.family === "heloc" && e.query.issuerPurpose === undefined;
   const compact = e.version === "b1-debt-posting/v3" && !orderedPrincipal;
@@ -356,7 +362,7 @@ function validateConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTr
     if (r.role === "original" && (!claim.originalAmount.equals(tx.legs[0]!.amount) || claim.recognizedAt !== tx.date))
       d2Invalid("Debt claim does not match the amount and instant of its recognized charge");
   }
-  qualifyConsumerDebtPosting(tx, e);
+  return qualifyConsumerDebtPosting(tx, e);
 }
 
 export function applyConsumerDebtPosting(state: AuthoritativeState, tx: AccountingTransaction, evidence: ConsumerDebtPostingEvidence): void {
@@ -3924,7 +3930,7 @@ interface D2PostingHistory {
   readonly helocPrincipalCounts: PersistentStringIndex<number>;
   readonly helocPrincipalPrefixes: PersistentStringIndex<HelocPrincipalPrefix>;
   readonly helocJournalFrontiers: PersistentStringIndex<{ readonly ordinal: number; readonly date: Instant }>;
-  readonly helocJournalIdentities: PersistentStringIndex<string>;
+  readonly helocJournalIdentities: PersistentStringIndex<{ readonly owner: string; readonly ordered: boolean }>;
   readonly consumerClaimTotals: PersistentStringIndex<{ readonly recognized: boolean; readonly settled: Money; readonly settlements: number }>;
   readonly consumerClaimRoot?: PersistentStringIndex<object>;
   readonly cardRefundTotals: PersistentStringIndex<Money>;
@@ -4644,13 +4650,14 @@ export function applyFixedLoanOriginalPosting(state: AuthoritativeState, tx: Acc
 }
 
 const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2PostedTransactionProof,
-  source?: ReturnType<typeof medicareMonthObservation>): boolean => {
+  source?: ReturnType<typeof medicareMonthObservation>, helocOriginal?: (identities: HelocPostingOriginalIdentities) => void): boolean => {
   const { registration: r, transaction: tx } = proof;
   if (proof.schemaVersion !== "d2-shared/posted-transaction/v1" || proof.writer !== "applyAccountingTransactionAtomically/v1" ||
       key !== tx.id || !["original", "settlement"].includes(r.role) ||
       !["fsa_paid_reimbursement", "card_interest_payment", "retirement_cash_distribution", "heloc_phase_service", "payroll_health_deduction", "household_domain", "ssa_medicare_payment", "fixed_loan_original", "consumer_debt_original"].includes(r.kind)) d2Invalid("Invalid posting proof schema, writer or identity");
   if (r.kind === "consumer_debt_original") {
-    validateConsumerDebtPosting(state, tx, r);
+    const identities = validateConsumerDebtPosting(state, tx, r);
+    if (identities !== undefined) helocOriginal?.(identities);
     return false;
   }
   if (r.kind === "fixed_loan_original") {
@@ -4763,12 +4770,39 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const helocPrincipalCounts = previous?.helocPrincipalCounts.fork() ?? new PersistentStringIndex<number>();
   const helocPrincipalPrefixes = previous?.helocPrincipalPrefixes.fork() ?? new PersistentStringIndex<HelocPrincipalPrefix>();
   const helocJournalFrontiers = previous?.helocJournalFrontiers.fork() ?? new PersistentStringIndex<{ readonly ordinal: number; readonly date: Instant }>();
-  const helocJournalIdentities = previous?.helocJournalIdentities.fork() ?? new PersistentStringIndex<string>();
+  const helocJournalIdentities = previous?.helocJournalIdentities.fork() ??
+    new PersistentStringIndex<{ readonly owner: string; readonly ordered: boolean }>();
   type PrincipalProof = D2PostedTransactionProof & {
     readonly registration: Extract<D2PostingRegistration, { kind: "consumer_debt_original" }>;
   };
   const principalDeltas = new Map<AccountingTransactionId, PrincipalProof>();
   const orderedHelocDeltas: PrincipalProof[] = [];
+  const indexHelocIdentities = ({ transaction, registration }: PrincipalProof, original: HelocPostingOriginalIdentities) => {
+    const e = registration.evidence, { binding } = e.query;
+    const ordered = registration.helocJournalOrdinal !== undefined;
+    const occurrence = [original.serviceClaimId, e.query.eventAt];
+    const settlement = e.claim?.settlementId ?? e.principalSettlementId;
+    const roles: readonly (readonly [string | undefined, string])[] = [
+      [transaction.id, transaction.id], [transaction.id === e.eventId ? undefined : e.eventId, transaction.id],
+      [e.issuerAuthorizationId, transaction.id], [e.bank?.authorizationId, transaction.id], [original.fundingId, transaction.id],
+      [original.serviceClaimId, JSON.stringify(["service", occurrence])],
+      [e.claim?.claimId === original.serviceClaimId ? undefined : e.claim?.claimId, JSON.stringify(["charge", occurrence])],
+      [settlement !== undefined && String(settlement) === transaction.id ? undefined : settlement, transaction.id],
+    ];
+    const local = new Set<string>();
+    for (const [value, owner] of roles) {
+      if (value === undefined) continue;
+      const key = JSON.stringify([binding.issuerId, binding.issuerAccountId, value]);
+      const existing = helocJournalIdentities.get(key);
+      if ((ordered && local.has(value)) || (existing !== undefined && (ordered || existing.ordered) && existing.owner !== owner))
+        d2Invalid("HELOC posting, operation, claim or funding identity reused");
+      local.add(value);
+      // Multiple legacy owners remain admissible under their existing codec.
+      // An ambiguous inherited identifier is unavailable to an ordered row.
+      helocJournalIdentities.set(key, { owner: existing !== undefined && existing.owner !== owner ? "" : owner,
+        ordered: ordered || existing?.ordered === true });
+    }
+  };
   const compactServices: D2PostedTransactionProof[] = [];
   const consumerClaimTotals = previous?.consumerClaimTotals.fork() ?? new PersistentStringIndex<{
     readonly recognized: boolean; readonly settled: Money; readonly settlements: number;
@@ -4795,7 +4829,9 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     // before accepting its first roots; warm appends use the writer's final
     // source check instead of scanning previously committed events.
     const cold = previous === undefined || nativeCheckpointImports.has(state);
-    const sourceQualifiedSsa = validateD2Posting(state, change.key, proof, source);
+    const sourceQualifiedSsa = validateD2Posting(state, change.key, proof, source, identities => {
+      if (proof.registration.kind === "consumer_debt_original") indexHelocIdentities({ ...proof, registration: proof.registration }, identities);
+    });
     const commitment = d2PostingKey(proof);
     checkIds(proof, commitment);
     if (cold) {
@@ -4999,25 +5035,6 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     if (prior?.kind === "consumer_debt_original" && prior.helocJournalOrdinal !== undefined && prior.helocJournalOrdinal >= ordinal)
       d2Invalid("HELOC occurrence precedes its canonical predecessor");
     helocJournalFrontiers.set(e.liabilityId, { ordinal, date: transaction.date });
-    const { binding } = e.query;
-    const occurrence = [e.helocServiceClaimId, e.query.eventAt];
-    const settlement = e.claim?.settlementId ?? e.principalSettlementId;
-    const roles: readonly (readonly [string | undefined, string])[] = [
-      [transaction.id, transaction.id], [transaction.id === e.eventId ? undefined : e.eventId, transaction.id],
-      [e.issuerAuthorizationId, transaction.id], [e.bank?.authorizationId, transaction.id], [e.helocFundingId, transaction.id],
-      [e.helocServiceClaimId, JSON.stringify(["service", occurrence])],
-      [e.claim?.claimId === e.helocServiceClaimId ? undefined : e.claim?.claimId, JSON.stringify(["charge", occurrence])],
-      [settlement !== undefined && String(settlement) === transaction.id ? undefined : settlement, transaction.id],
-    ];
-    const local = new Set<string>();
-    for (const [value, owner] of roles) {
-      if (value === undefined) continue;
-      const key = JSON.stringify([binding.issuerId, binding.issuerAccountId, value]);
-      const existing = helocJournalIdentities.get(key);
-      if (local.has(value) || existing !== undefined && existing !== owner) d2Invalid("HELOC posting, operation, claim or funding identity reused");
-      local.add(value);
-      helocJournalIdentities.set(key, owner);
-    }
   }
   // Deltas are keyed by transaction ID. Rebuild the same per-line order on
   // cold import, including predecessors in older archives without ordinals.

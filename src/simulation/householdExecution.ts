@@ -1738,7 +1738,7 @@ export const assertHouseholdReplayRegenerates = (
   }
   const expectedTerminal = forecastTerminalRoots.get(expected.replay)!;
   compare(terminal, expectedTerminal, "terminal");
-  if ((mixed || hasCurrentRevolvingDebt(kernel.executable)) &&
+  if ((terminalExecution !== undefined || mixed || hasCurrentRevolvingDebt(kernel.executable)) &&
     (terminalExecution === undefined || !equal(terminalExecution.primitiveState, expected.primitiveState) ||
     !equal(terminalExecution.runtime, operationRuntime(expectedTerminal)))) mismatch("terminal runtime");
   if (mixed && isAuthoritativeCheckpointSnapshot(terminal) && checkpoints.every(checkpoint => isAuthoritativeCheckpointSnapshot(checkpoint.state))) {

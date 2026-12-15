@@ -32,7 +32,7 @@ const expected = {
 
 function installFixture(months: 1 | 12 | 24,
   mode: "compact" | "legacy" | "omitted" | "substituted" | "wrong_boundary" | "no_bank" | "no_payment" | "short_cent" |
-    "principal_only" | "balloon" | "commit_change" | "reused_funding",
+    "principal_only" | "balloon" | "commit_change" | "reused_funding" | "mixed_archive" | "mixed_reused_funding",
   series = mode as string) {
   const message = workerRequest(months, true, { start: "2026-02-01", balance: "1000", observeAtEnd: true,
     ...(mode === "short_cent" ? { bankOpening: "15.09" } : {}) });
@@ -88,7 +88,8 @@ function installFixture(months: 1 | 12 | 24,
     const obligation = { issuerId: binding.issuerId, effectiveAt: postedAt,
       feeNature: mode === "balloon" ? "documented_service_expense" as const : "none" as const };
     const { history: _history, ...checkpointHeader } = checkpoint;
-    const due: CompactConsumerHelocObligationOriginal | ConsumerHelocObligationOriginal = mode === "legacy"
+    const legacy = mode === "legacy" || (mode === "mixed_archive" || mode === "mixed_reused_funding") && i === 0;
+    const due: CompactConsumerHelocObligationOriginal | ConsumerHelocObligationOriginal = legacy
       ? { ...obligation, version: "b1-heloc-obligation-document/v1", request: { line, terms: sourcedTerms,
         checkpoint: { ...checkpoint, history: [...legacyRows] } } }
       : { ...obligation, version: "b1-heloc-obligation-document/v2", request: { line, terms: sourcedTerms, checkpoint: {
@@ -100,7 +101,7 @@ function installFixture(months: 1 | 12 | 24,
       payment: { ...raw.payment, operationId, claimId: `heloc/${binding.issuerAccountId}/${period.start}/${period.endExclusive}/service`,
         actorId: binding.personId, bankAccountId: binding.bankAccountId, amount: gross, source,
         authorization: { authorizationId: issuerAuthorizationId, source },
-        funding: { ...raw.payment.funding!, source, fundingId: `funding:${mode === "reused_funding" ? 0 : i}`, amount: gross } } };
+        funding: { ...raw.payment.funding!, source, fundingId: `funding:${mode === "reused_funding" || mode === "mixed_reused_funding" ? 0 : i}`, amount: gross } } };
     const bank: ConsumerDebtBankOriginal = { householdId: binding.householdId, personId: binding.personId, accountId: binding.bankAccountId,
       accountOwnerId: binding.legalOwnerId, accountKind: "checking", authorization: { authorizationId: bankId, eventId: operationId,
         eventAt: postedAt, direction: "debit", amount: gross } };
@@ -109,7 +110,7 @@ function installFixture(months: 1 | 12 | 24,
     root = hash(JSON.stringify([root, transactionId, operationId, postedAt, "debit", "USD", principal.amount.toString(),
       gross.amount.toString(), issuerAuthorizationId, bankId, digest(payment), digest(bank), digest(due)]));
     offeredRows += legacyRows.length;
-    if (mode === "legacy") legacyRows.push({ postingId: transactionId, operationId, authorizationId: issuerAuthorizationId,
+    if (legacy) legacyRows.push({ postingId: transactionId, operationId, authorizationId: issuerAuthorizationId,
       claimId: payment.payment.claimId, fundingId: payment.payment.funding!.fundingId, effectiveAt: period.endExclusive,
       sequence: 0, kind: "principal_repayment", principal, interest: money(interest), cash: gross, source, evidenceKind: "canonical_posting" });
     documents.set(postedAt.slice(0, 10), { due, payment, bank, publishedAt });
@@ -194,6 +195,22 @@ describe("independent compact HELOC principal checkpoints", () => {
     const { points } = execute(installFixture(12, "reused_funding"));
     expect(points).toHaveLength(1);
     expect(points[0]).toMatchObject({ cash: { amount: "1984.9" }, liabilities: { amount: "990" } });
+  });
+
+  it("restores an ordered principal prefix with an earlier legacy posting and rejects its reused funding identity", () => {
+    const fixture = installFixture(12, "mixed_archive");
+    const { points } = execute(fixture);
+    expect(points.at(-1)).toMatchObject({ cash: { amount: "1818.8" }, liabilities: { amount: "880" } });
+    const basis = structuredClone(householdEvidenceProof(points)!);
+    const restored = restoreHouseholdForecastEvidence(basis, fixture.message.model);
+    const tail = restored.periods.at(-1)!.period;
+    const { state } = replayHouseholdForecastWindow(restored, tail);
+    expect(state.d2PostedTransactions?.["heloc-service-posting:issuer-service:0" as keyof typeof state.d2PostedTransactions]?.registration)
+      .toMatchObject({ evidence: { version: "b1-debt-posting/v2" } });
+    expect(restoreHouseholdForecastEvidence(basis, fixture.message.model)).toBe(restored);
+    const refused = execute(installFixture(12, "mixed_reused_funding"));
+    expect(refused.points).toHaveLength(1);
+    expect(refused.points[0]).toMatchObject({ cash: { amount: "1984.9" }, liabilities: { amount: "990" } });
   });
 
   it("requalifies the committed original independently of an unposted payment revision", () => {

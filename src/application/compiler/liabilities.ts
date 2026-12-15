@@ -210,6 +210,7 @@ const canonicalReference = (
 export const compileLiabilities = (
   model: PortableModelEnvelope,
   request: LiabilityCompilerRequest,
+  requireSelectedOriginals = false,
 ): CompileResult<CompiledLiabilities> => {
   const preflight = preflightCanonicalCollections(model, [
     "Household",
@@ -294,6 +295,7 @@ export const compileLiabilities = (
   const scenarioResult = selectScenario(model, { capabilityName: "liability_forecast", executionLabel: "Liability", ...(request.scenarioId === undefined ? {} : { scenarioId: request.scenarioId }), simulationStart: request.simulationStart, simulationEnd: request.simulationEnd });
   if (scenarioResult.status !== "compiled") return scenarioResult;
   const selectedScenario = scenarioResult.value;
+  const selectedOriginals = new Set(sourceBindings.value.filter(row => row.scenarioId === selectedScenario.id).map(row => row.liabilityId));
   const fixedSources = new Map(sourceBindings.value.filter(row => row.scenarioId === selectedScenario.id &&
     (row.family === "auto" || row.family === "student")).map(row => [row.liabilityId, row]));
   const revolvingSources = new Map<string, ConsumerDebtSourceBinding[]>();
@@ -517,6 +519,8 @@ export const compileLiabilities = (
     if (owner.value === "out_of_scope") continue;
     const originalPrincipal = exactMoney(liability.principal, currency)!;
     const currentPrincipal = exactMoney(liability.current_balance, currency)!;
+    if (requireSelectedOriginals && (currentPrincipal.isPositive() || revolvingSources.has(id)) && !selectedOriginals.has(id))
+      return invalidResult("B1_HISTORICAL_SCOPE_INVALID", "An active historical liability requires a B1 reference for the selected scenario.", "Liability", id);
     let supported = true;
     const reject = (value: CapabilityDiagnostic): void => {
       gate(value);

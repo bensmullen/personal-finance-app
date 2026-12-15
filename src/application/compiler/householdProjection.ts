@@ -194,7 +194,11 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
-      request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true)))
+      request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
+      objects(model, "Asset").some(row => {
+        const id = canonicalId(row, "asset_id");
+        return id !== undefined && activeOwner(model, row, scope.value, "Asset", id);
+      })))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
   const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [["cashFlow", "cash flow", inScope("Income") || inScope("Expense")], ["investments", "investments", inScope("Investment")], ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
@@ -202,7 +206,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const results = [
     request.cashFlow === undefined ? undefined : compileHouseholdCashFlow(model, request.cashFlow),
     request.investments === undefined ? undefined : compileInvestments(model, request.investments),
-    request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities),
+    request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");
   if (bad?.status === "invalid_model") return bad;
@@ -234,8 +238,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const standalone = compileStandaloneAssets(model, firstBoundary.baseCurrency, firstBoundary.simulationStart, firstBoundary.simulationEnd);
   if (standalone.status !== "compiled") return standalone;
   if (request.openingMode === "b1-historical-opening/v1" && (standalone.value.length > 0 ||
-      !liabilities?.value.consumerDebtSources?.length ||
-      liabilities.value.input.loans.some(loan => !liabilities.value.consumerDebtSources?.some(source => source.liabilityId === loan.principalLiabilityId))))
+      !liabilities?.value.consumerDebtSources?.some(source =>
+        source.scenarioId === liabilities.value.scenarioIdentity && liabilities.value.openingState.liabilities[source.liabilityId] !== undefined)))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires independently addressed B1 liabilities and associated opening cash.");
   const tax = compileHouseholdTax(model, { ...request.tax, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,

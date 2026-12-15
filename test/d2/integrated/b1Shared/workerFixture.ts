@@ -101,7 +101,10 @@ export function workerRequest(months = 1, distinctPublishers = false,
   const asOf = options?.observeAtEnd ? horizonEnd.slice(0, 10) : start;
   const base = createSyntheticPersonalDraft();
   const bank = (base.objects.Account as readonly Record<string, unknown>[])[0]!;
-  const model = { ...base, objects: { ...base.objects, Income: [], Expense: [], Investment: [],
+  // Keep only the household, member, selected scenario and debt-related opening balances.
+  const model = { ...base, objects: {
+    Household: base.objects.Household!, Person: base.objects.Person!,
+    Scenario: base.objects.Scenario!.map(scenario => ({ ...(scenario as object), assumption_ids: [], event_ids: [] })) as never,
     Account: [{ ...bank, opening_balance: options?.bankOpening ?? "2000" }] as never,
     Liability: [{ liability_id: binding.liabilityId, liability_type: "heloc", name: "Synthetic line", owner_id: binding.legalOwnerId,
       principal: options?.balance ?? "0", current_balance: options?.balance ?? "0", interest_rate: "0.06", rate_type: "indexed",

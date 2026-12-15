@@ -105,12 +105,12 @@ registerConsumerDebtPostingAuthority("heloc", (evidence, transaction, opening, p
   const index = proposal!.movements.indexOf(movement);
   const prior = proposal!.movements[index - 1]?.operationId;
   const balanceBefore = proposal!.movements.slice(0, index).reduce((balance, row) => balance.plus(row.liabilityDelta), selected.request.openingPrincipal);
-  const fundingId = evidence.version === "b1-debt-posting/v3"
-    ? selected.request.events.find(row => row.operationId === movement.operationId)?.funding?.fundingId : undefined;
-  return evidence.priorTransactionId === prior && evidence.issuerAuthorizationId === movement.authorizationId &&
-    evidence.helocFundingId === fundingId && evidence.helocServiceClaimId === undefined &&
+  const fundingId = selected.request.events.find(row => row.operationId === movement.operationId)?.funding?.fundingId;
+  const matches = evidence.priorTransactionId === prior && evidence.issuerAuthorizationId === movement.authorizationId &&
+    evidence.helocFundingId === (evidence.version === "b1-debt-posting/v3" ? fundingId : undefined) && evidence.helocServiceClaimId === undefined &&
     evidence.principalSettlementId === (movement.kind === "draw" ? undefined : settlementId(`heloc-principal:${movement.operationId}`)) &&
     evidence.balanceBefore.equals(balanceBefore) && same(evidence.bank, bankEvidence(query, movement)?.proof);
+  return matches ? { fundingId } : false;
 });
 
 const incomplete = (id: string, message: string) => incompleteConsumerDebt(id, "B1_HELOC_S7_INCOMPLETE", message);

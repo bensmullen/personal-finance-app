@@ -8,7 +8,7 @@ import { generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
 import type { BoundFixedLoanSource, ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
-import { canonicalSerialize } from "../../../../src/simulation/run.js";
+import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
@@ -89,11 +89,38 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   const basis = householdEvidenceProof(points)!;
   expect(fixture.reads.issuer).toBeLessThan(40 * months);
   expect(fixture.reads.bank).toBeLessThan(40 * months);
-  expect(serialize(response).byteLength).toBeLessThan(32_000 + 14_000 * months);
-  expect(new TextEncoder().encode(JSON.stringify(basis)).byteLength).toBeLessThan(24_000 + 10_000 * months);
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  const graph = JSON.parse(basis.encoded) as {
+    strings: string[];
+    wire: { d: [number, { t: [string, [string | { s: number }, unknown][]] }] };
+  };
+  const componentBytes = {
+    ...Object.fromEntries(graph.wire.d[1].t[1].map(([key, value]) => [typeof key === "string" ? key : graph.strings[key.s], bytes(value)])),
+    sharedStrings: bytes(graph.strings), evidence: bytes(basis), workerRecords: serialize(response.records).byteLength,
+    diagnosticCatalogs: bytes(response.result.diagnosticCatalogs), points: serialize(points).byteLength,
+  };
+  expect(serialize(response).byteLength, JSON.stringify(componentBytes)).toBeLessThan(32_000 + 14_000 * months);
+  expect(bytes(basis), JSON.stringify(componentBytes)).toBeLessThan(24_000 + 10_000 * months);
   expect(fixture.originalBytes).toBeLessThan(10_000 + 2500 * months);
   expect(response.records.some(record => (record.resources?.structuralCounters?.fixedLoanPostingsValidated ?? 0) >= months)).toBe(true);
-  const restored = restoreHouseholdForecastEvidence(structuredClone(basis), fixture.message.model);
+  const wire = structuredClone(basis);
+  const restored = restoreHouseholdForecastEvidence(wire, fixture.message.model);
+  expect(restoreHouseholdForecastEvidence(wire, fixture.message.model)).toBe(restored);
+  expect(() => restoreHouseholdForecastEvidence({ ...wire, encoded: wire.encoded.replace("2026-01-01", "2025-12-31") }, fixture.message.model)).toThrow();
+  if (months === 1) {
+    const reference = graph.wire.d[1].t[1].find(([key]) => (typeof key === "string" ? key : graph.strings[key.s]) === "taxFromModel");
+    expect(reference).toBeDefined();
+    const tax = reference![1] as { d: [number, { t: [string, [string | { s: number }, unknown][]] }] };
+    const pin = tax.d[1].t[1].find(([key]) => (typeof key === "string" ? key : graph.strings[key.s]) === "inputFingerprint")!;
+    pin[1] = "fnv1a64:v1:0000000000000000";
+    const encoded = JSON.stringify(graph);
+    const integrity = createInputFingerprint({ runContext: restored.replay.runContext, openingState: encoded });
+    expect(() => restoreHouseholdForecastEvidence({ ...wire, encoded, integrity }, fixture.message.model)).toThrow();
+  }
+  const changed = { ...fixture.message.model, objects: { ...fixture.message.model.objects, Liability: [
+    { ...(fixture.message.model.objects.Liability![0] as object), current_balance: "239" },
+  ] as never } };
+  expect(() => restoreHouseholdForecastEvidence(wire, changed)).toThrow();
   const window = restored.periods.at(-1)!.period;
   const replay = replayHouseholdForecastWindow(restored, window);
   expect(Object.keys(replay.state.d2PostedTransactions ?? {})).toHaveLength(months);
@@ -104,5 +131,6 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   ]);
   expect(canonicalSerialize(replayHouseholdForecastWindow(restored, window).periods)).toBe(canonicalSerialize(replay.periods));
   fixture.withdraw();
+  expect(() => restoreHouseholdForecastEvidence(wire, fixture.message.model)).toThrow();
   expect(() => replayHouseholdForecastWindow(restored, window)).toThrow();
 });

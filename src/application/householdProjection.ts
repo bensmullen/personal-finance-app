@@ -33,6 +33,7 @@ import {
 } from "../simulation/householdExecution.js";
 import {
   canonicalSerialize,
+  createInputFingerprint,
   createRunContext,
   runId,
   scenarioId,
@@ -279,7 +280,7 @@ const replayModelSignature = (value: ExecutableHouseholdProjection) => modeledPa
 // Only reconstructed signatures are cached, never a second model or per-month
 // histories. Every read recomputes the independent model fingerprint first.
 const requalifiedModels = new Map<string, string>();
-registerModeledPayrollReplayAuthority("application-household/v1", (basis, executable, context, independentSource) => {
+registerModeledPayrollReplayAuthority("application-household/v1", (basis, executable, context, independentSource, taxReference) => {
   const model = independentSource as PortableModelEnvelope;
   const payload = basis.payload as ForecastPayrollPayload;
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
@@ -292,16 +293,27 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     context.dataCutoff !== `${payload.request.dataCutoff}T00:00:00.000Z`) mismatch();
   validateForecastBoundary(payload.request.compiler, context);
   const key = modeledPayrollKey({ payload, context });
-  const signature = replayModelSignature(executable);
   // A warm, still-owned kernel retains its exact compiler-issued object tokens.
   // Only cold transports require a fresh independent model reconstruction.
   const alreadyIssued = (executable.cashFlowInput?.incomes ?? []).every(stream =>
     stream.modeledPayroll === undefined || issuedForecastSalaries.has(stream.modeledPayroll));
-  if (alreadyIssued && requalifiedModels.get(key) === signature) return executable;
+  if (taxReference === undefined && alreadyIssued && requalifiedModels.get(key) === replayModelSignature(executable)) return executable;
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
   const compiled = compileHouseholdProjection(model, payload.request.compiler);
   if (compiled.status !== "compiled") return mismatch();
   const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
+  if (taxReference !== undefined) {
+    const { index, id, version, codec, inputFingerprint } = taxReference;
+    const tax = current.participants?.[index];
+    if (id !== "tax" || !Number.isSafeInteger(index) || index < 0 || tax?.id !== id || tax.version !== version ||
+        tax.portableCodec !== codec || !["household-tax/v1", "household-tax/v2"].includes(codec) ||
+        executable.participants?.some(participant => participant.id === id) ||
+        createInputFingerprint({ runContext: context, openingState: tax.economicInputs }) !== inputFingerprint) mismatch();
+    const participants = [...(executable.participants ?? [])];
+    participants.splice(index, 0, tax!);
+    executable = { ...executable, participants };
+  }
+  const signature = replayModelSignature(executable);
   // Recover the published participant contract from the archive while taking
   // all economic inputs from the independent model compiler.
   const legacy = new Map(executable.participants?.flatMap(participant =>
@@ -314,7 +326,11 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   }) };
   if (reconstructed.scenarioIdentity !== context.scenarioId || canonicalSerialize(payrollManifest(reconstructed)) !== canonicalSerialize(payload.manifest) ||
     replayModelSignature(reconstructed) !== signature) mismatch();
-  if (payload.manifest.length === 0) return reconstructed;
+  if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
+  requalifiedModels.set(key, signature);
+  if (payload.manifest.length === 0) {
+    return reconstructed;
+  }
   const canonical = new Map((reconstructed.cashFlowInput?.incomes ?? []).filter(stream => stream.modeledPayroll !== undefined)
     .map(stream => [stream.id, stream.modeledPayroll!] as const));
   // The portable address is never independent authority. Only a token freshly
@@ -329,8 +345,6 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
       return { ...stream, modeledPayroll: reference };
     }),
   } };
-  if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
-  requalifiedModels.set(key, signature);
   return restored;
 });
 

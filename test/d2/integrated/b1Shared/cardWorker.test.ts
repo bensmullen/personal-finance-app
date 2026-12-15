@@ -1,5 +1,6 @@
 import { serialize } from "node:v8";
 import { expect, it } from "vitest";
+import { createSyntheticPersonalDraft } from "../../../../src/application/index.js";
 import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
@@ -127,11 +128,17 @@ it.each([1, 12, 24] as const)("transports exact independent card purchases and m
 
 it("requires the versioned opening mode, exact authored snapshot, completed horizon and selected debt scope", () => {
   const { model, request } = workerRequest(1, true, { start: "2026-01-01", balance: "1000", observeAtEnd: true });
+  const binding = request.compiler.liabilities!.consumerDebtSources![0]!;
   const { openingMode: _historical, ...ordinaryCompiler } = request.compiler;
   expect(runPersonalHouseholdForecast(model, { ...request, compiler: ordinaryCompiler })).toMatchObject({
     status: "unavailable", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_AS_OF_MISMATCH" })],
   });
   expect(runPersonalHouseholdForecast(model, { ...request, dataCutoff: "2026-01-31" })).toMatchObject({
+    status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
+  });
+  expect(runPersonalHouseholdForecast(model, { ...request, compiler: {
+    ...request.compiler, openingMode: "b1-historical-opening/v0" as typeof request.compiler.openingMode,
+  } })).toMatchObject({
     status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
   });
   const compiler = { ...request.compiler, liabilities: { ...request.compiler.liabilities!, asOf: request.asOf } };
@@ -144,6 +151,22 @@ it("requires the versioned opening mode, exact authored snapshot, completed hori
   expect(compileHouseholdKernelForRun(model, request.compiler, context)).toMatchObject({
     status: "invalid_model", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH" })],
   });
+  const selected = createRunContext({ ...context, scenarioId: scenarioId(binding.scenarioId) });
+  expect(compileHouseholdKernelForRun(model, request.compiler, selected).status).toBe("compiled");
+  expect(compileHouseholdKernelForRun(model, request.compiler, createRunContext({
+    ...selected, simulationEnd: instant("2026-03-01T00:00:00.000Z"),
+  }))).toMatchObject({
+    status: "invalid_model", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH" })],
+  });
+  const unrelatedAsset = createSyntheticPersonalDraft().objects.Asset!;
+  const liabilities = [...model.objects.Liability!, {
+    ...(model.objects.Liability![0] as object), liability_id: "149c0000-0000-4000-8000-000000000094", liability_type: "credit_card",
+  }] as typeof model.objects.Liability;
+  for (const objects of [{ ...model.objects, Asset: unrelatedAsset }, { ...model.objects, Liability: liabilities }]) {
+    expect(compileHouseholdKernelForRun({ ...model, objects }, request.compiler, selected)).toMatchObject({
+      status: "invalid_model", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_SCOPE_INVALID" })],
+    });
+  }
   expect(runPersonalHouseholdForecast(model, { ...request,
     compiler: { ...request.compiler, cashFlow: { ...request.compiler.cashFlow!, retirementBindings: [{
       incomeId: "149c0000-0000-4000-8000-000000000092", terminationEventId: "149c0000-0000-4000-8000-000000000093",
@@ -157,6 +180,7 @@ it("fails closed on a historical original known only after the actual cutoff", (
   const { message, reads } = cardFixture(1, true);
   const response = executeForecastWorkerRequest(message, { now: () => 0 });
   expect(reads.issuer).toBeGreaterThan(0);
+  expect(reads.bank).toBe(0);
   expect(response).toMatchObject({ outcome: "result", result: { status: "incomplete", points: [],
     diagnostics: expect.arrayContaining([expect.objectContaining({ code: "B1_DEBT_ORIGINAL_NOT_ADMITTED" })]) } });
 });

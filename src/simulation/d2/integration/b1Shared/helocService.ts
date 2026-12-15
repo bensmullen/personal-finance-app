@@ -252,14 +252,16 @@ function proof(query: ConsumerDebtOriginalQuery, selected: NonNullable<ReturnTyp
 }
 
 export function qualifyHelocServicePosting(evidence: ConsumerDebtPostingEvidence, transaction: AccountingTransaction,
-  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView): boolean {
+  opening?: AuthoritativeState, principalHistory?: HelocPrincipalHistoryView) {
   const selected = serviceOriginal(evidence.query, evidence.role === "settlement");
   if (!selected?.service ||
       (opening !== undefined && !actualPrincipalHistory(opening, selected, evidence.query)) ||
       (principalHistory !== undefined && (selected.source.original.version !== "b1-heloc-obligation-document/v2" ||
         !actualCompactPrincipalHistory(principalHistory, selected.source.original, evidence.query)))) return false;
-  return same(evidence.role === "original" ? selected.service.recognition : selected.service.debit, transaction) &&
-    same(proof(evidence.query, selected, evidence.role), evidence);
+  if (!same(evidence.role === "original" ? selected.service.recognition : selected.service.debit, transaction) ||
+      !same(proof(evidence.query, selected, evidence.role), evidence)) return false;
+  return { serviceClaimId: selected.service.proposal.claimId,
+    fundingId: evidence.role === "settlement" ? selected.service.payment?.funding?.fundingId : undefined };
 }
 
 const incomplete = (id: string, message: string) => incompleteConsumerDebt(id, "B1_HELOC_S7_INCOMPLETE", message);
