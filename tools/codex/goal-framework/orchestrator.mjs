@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { pathToFileURL } from 'node:url';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
 import { canonicalJson } from './contracts.mjs';
 import { validateObservation } from './events.mjs';
 import { fields, hash, inventory, maxRecords, positive, ref, repository, requireInput, reviewComplete,
@@ -173,7 +173,7 @@ export function reconcile(input, ports) {
       action !== 'quiet' && next.issue ? ` ${web}/issues/${next.issue}` : '') };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   try {
     const chunks = [];
     let bytes = 0;

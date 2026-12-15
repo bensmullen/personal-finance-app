@@ -554,7 +554,7 @@ def verify_launch_state(request, host, controls, paths, identity):
     verify_target(request, host, controls, paths, request.head or request.main, identity)
 
 
-def prepare(request, host, set_phase):
+def read_controls_and_contract(request, host):
     require(request.issue > 0 and request.issue <= (2**53 - 1) and re.fullmatch(HASH, request.body_sha256) and
             re.fullmatch(HASH, request.cli_sha256) and request.prior_writer_stopped and
             re.fullmatch(SHA, request.main) and re.fullmatch(r'(?:codex|agent)/[a-zA-Z0-9_./-]{1,180}', request.branch) and
@@ -581,6 +581,30 @@ def prepare(request, host, set_phase):
         require(request.restart['parser'] == {'id': 'parser-' + request.main, 'digest': sha256(controls[POLICY])} and
                 request.restart['scopeDigest'] == sha256(canonical(paths)), 'RESTART_CONTROL_OR_SCOPE_CHANGED')
     identity = f'issue:{REPOSITORY}#{request.issue}' if request.transport == 'pointer' else inline_identity
+    return controls, paths, identity
+
+
+def verify_prepared(request, host):
+    require(not request.launch and request.transport == 'pointer', 'VERIFY_PREPARED_PROFILE')
+    controls, paths, identity = read_controls_and_contract(request, host)
+    verify_restart_pull(request, host)
+    verify_launch_state(request, host, controls, paths, identity)
+    if request.restart:
+        fresh_restart(request.restart)
+    return {'status': 'VERIFIED_PREPARED', 'authority': 'MANUAL_V3_HOOK_REQUIRED',
+            'issue': request.issue, 'body_sha256': request.body_sha256, 'branch': request.branch,
+            'head': request.head or request.main, 'main': request.main, 'source': str(request.source),
+            'worktree': str(request.target), 'receipt_sha256': request.receipt, 'task_identity': identity,
+            'parser_sha256': sha256(controls[POLICY]), 'config_sha256': sha256(controls[CONFIG]),
+            'cli_sha256': request.cli_sha256, 'restart_key': request.restart['key'] if request.restart else None,
+            'restart_subject': ({key: request.restart[key] for key in ('goal', 'saved', 'lineage', 'run', 'attempt', 'amendment')}
+                                if request.restart else None),
+            'restart_sha256': request.restart_sha256, 'reasoning': request.reasoning}
+
+
+def prepare(request, host, set_phase):
+    controls, paths, identity = read_controls_and_contract(request, host)
+    ref = f'refs/heads/{request.branch}'
     verify_remote(request, host, ref)
     check_refs, worktrees, owners = worktree_inventory(request, host, ref)
     local = 'absent'
@@ -656,7 +680,7 @@ def parse_request(argv):
     parser.add_argument('--restart-sha256')
     parser.add_argument('--reasoning', choices=EFFORTS, default='medium')
     parser.add_argument('--transport', choices=TRANSPORTS, default='pointer')
-    for name in ('isolated-source', 'prior-writer-stopped', 'launch'):
+    for name in ('isolated-source', 'prior-writer-stopped', 'launch', 'verify-prepared'):
         parser.add_argument(f'--{name}', action='store_true')
     return parser.parse_args(argv)
 
@@ -677,6 +701,9 @@ def main(argv=None, host=None):
         request = parse_request(argv)
         host = host or Local()
         request.restart = read_restart(request)
+        if request.verify_prepared:
+            print(json.dumps(verify_prepared(request, host)))
+            return 0
         report, controls, paths, identity = prepare(request, host, set_phase)
         if request.launch:
             set_phase('FINAL_RECHECK')

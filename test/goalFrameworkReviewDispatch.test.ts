@@ -1,11 +1,14 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { dispatchProvider } from "./fixtures/goalFramework/evidence/dispatchProvider.js";
 import { alternate, approval, base, branch, head, now, publisherFixture, repository, savedBody }
   from "./fixtures/goalFramework/evidence/observerPublisher.js";
+import { executeSupervisedCodex, harness, pin } from "./fixtures/goalFramework/exec/harness.js";
 
 const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
@@ -88,6 +91,78 @@ function publisher(publication = green, source: Parameters<typeof dispatchProvid
     return reader.fetcher(String(address), init);
   } };
 }
+
+it.each([
+  ["prepared", green, {}, "PREPARED", "CI_REVIEW_CANDIDATE", "COMPLETED"],
+  ["red partial", red, { red: true }, "PARTIAL", "REVIEW_FAILURE", "COMPLETED"],
+  ["missing related gates", partial, { partial: true }, "PARTIAL", "CI_REVIEW_CANDIDATE", "MISSING"],
+] as const)("composes %s evidence through pinned intake, dispatch and an inert supervised exec", async (
+  _name, publication, providerOptions, evidenceStatus, disposition, related,
+) => {
+  const input = pinned(publication);
+  const source = readFileSync(new URL("../.codex/hooks/pfm-policy.py", import.meta.url), "utf8");
+  const pythonPin = pin(realpathSync("/usr/bin/python3"));
+  const ports = authority(input);
+  ports.checks.set("merged_v3_parser", digest({ revision: base, digest: approval.parserDigest,
+    python: pythonPin.path, python_digest: pythonPin.digest }));
+  const selected = { ...ports, parser: { source, revision: base }, parseSaved: () => {
+    throw new Error("Legacy parser port used for selected interpreter");
+  } };
+  const read = publisher(publication, providerOptions);
+  const result = await prepareReviewDispatch(input, selected, { ...read, pythonPin });
+  const isPartial = evidenceStatus === "PARTIAL";
+  expect(result).toMatchObject({ status: "READY", item: { subject: { parser: { digest: approval.parserDigest } },
+    ci: { evidenceStatus, disposition }, unresolved: { companionPartial: isPartial,
+      related: { plan: related, traceability: related } } } });
+  if (!isPartial) {
+    const refusal = await prepareReviewDispatch(input, selected,
+      { ...read, pythonPin: { ...pythonPin, digest: "0".repeat(64) } });
+    expect(refusal).toMatchObject({ status: "HELD", intakeIssues: ["SAVED_V3_PARSER"], parserDiagnostic: "PYTHON_PIN" });
+  }
+
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pfm-dispatch-exec-")));
+  try {
+    vi.setSystemTime(now);
+    const bridge = harness(root, "review");
+    const reservation = bridge.request.allocation.reservation;
+    Object.assign(reservation, { goal_issue: goal.issue, goal_revision: goal.revision, goal_control_digest: goal.control,
+      task_issue: issue.number, task_revision: revision });
+    Object.assign(bridge.request.runtime, { reviewer: roles.reviewer.id, principal: roles.reviewer.id });
+    const request = { ...bridge.request, advisory: result };
+    const { item } = result;
+    const workItem = { id: "gf-review-item-" + item.key, digest: digest(item) };
+    const authorityRef = ref("independent-partial-review");
+    const diagnostic = { authority: authorityRef, workItem, companion: item.evidence.files["review-evidence.json"] };
+    const { repository, repositoryId, workflowId, pr, head, base, run: runId, attempt } = item.subject;
+    const slot = digest({ role: "review", repository, repositoryId, workflowId, pr, head, base, run: runId, attempt });
+    const approvedInvocation = { slot, role: "review", allocation: request.allocation,
+      runtime: request.runtime, approval: request.approval, diagnostic, workItem };
+    const host = { ...bridge.host, verify(boundary: string, binding: Record<string, unknown>) {
+      if (boundary === "supervised_exec_current_review_item") return digest(binding.item) === workItem.digest;
+      if (boundary === "supervised_exec_partial_review") {
+        return Object.entries(approvedInvocation).every(([key, value]) => digest(binding[key]) === digest(value));
+      }
+      return bridge.host.verify(boundary);
+    } };
+    const run = (partialReviewAuthority?: ReturnType<typeof ref>) => executeSupervisedCodex(
+      { ...request, partialReviewAuthority }, host, AbortSignal.timeout(10_000),
+    );
+    if (isPartial) {
+      expect(await run()).toMatchObject({ status: "HELD", phase: "ADMISSION", reason: "PARTIAL_REVIEW_AUTHORITY_REQUIRED" });
+      expect(await run(ref("substituted-authority"))).toMatchObject({ status: "HELD", phase: "RESERVATION" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+    }
+    const outcome = await run(isPartial ? authorityRef : undefined);
+    expect(outcome).toMatchObject({ status: "RECOMMENDATION" });
+    expect(outcome.outcome).toEqual({ recommendation: "HUMAN_REVIEW", evidence: [item.evidence.run],
+      ...(isPartial && { diagnostic: workItem }) });
+    expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\n");
+    expect(bridge.ledger.lookup(reservation.id)).toMatchObject({ status: "terminal", billed: 4 });
+  } finally {
+    vi.useRealTimers();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 it.each([
   ["green", green, {}, "PREPARED", "CI_REVIEW_CANDIDATE"],

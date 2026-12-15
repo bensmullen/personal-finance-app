@@ -5,8 +5,8 @@ import { mkdtemp, open, rename, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
-import { pathToFileURL } from 'node:url';
 import { crc32, inflateRawSync } from 'node:zlib';
+import { isCliEntrypoint } from '../codex/goal-framework/cli-entrypoint.mjs';
 import { digest, inspectV3Body, validateRecord } from '../codex/goal-framework/contracts.mjs';
 import { root, validatePartition } from './plan-test-shards.mjs';
 import { shardArtifact, shardCounts, shardJobs } from './test-shard-config.mjs';
@@ -1525,7 +1525,7 @@ async function main(args) {
   if (!collection.complete || readiness.disposition !== 'UAT_READY') process.exitCode = 2;
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (isCliEntrypoint(import.meta.url)) {
   main(process.argv.slice(2)).catch((error) => {
     process.stderr.write(codeOf(error) + '\n');
     process.exitCode = 2;

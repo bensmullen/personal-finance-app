@@ -16,6 +16,12 @@ it("prepares new and published worktrees with the real helper and hands off one 
   ]]]);
 });
 
+it("rechecks the prepared worktree without another bootstrap, preflight helper or launch", () => {
+  expect(fixture("verify-prepared")).toMatchObject({ status: "VERIFIED_PREPARED",
+    authority: "MANUAL_V3_HOOK_REQUIRED", receipt_sha256: "absent", restart_key: null,
+    task_identity: "issue:bensmullen/personal-finance-app#369" });
+});
+
 it("refuses moved issue, source, exact scope, branch, receipt and lock evidence before launch", () => {
   expect(fixture("refusals")).toEqual([
     "ISSUE_BODY_PIN", "ISSUE_CONTRACT_REFUSED", "ISSUE_CONTRACT_REFUSED", "ISSUE_SCOPE_REFUSED", "REMOTE_REF_CHANGED",

@@ -1,9 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
+import { executeSupervisedCodex, harness, pin as pinExecFile, pinKickoffProxy } from "./fixtures/goalFramework/exec/harness.js";
 
 const tools = new URL("../tools/codex/goal-framework/", import.meta.url);
 const { createScopeDiscovery, discoveryLimits, queryScope } = await import(new URL("scope-discovery.mjs", tools).href);
@@ -464,7 +465,9 @@ it("proposes one clean stopped-turn sibling amendment with exact original criter
   const refusingParser = mergedV3Parser({ source: readFileSync(policyPath, "utf8") + `\n_original_task = validate_task\n` +
     `def validate_task(prompt):\n    if '${cold}' in prompt:\n        return ['fixture refusal'], {}, []\n    return _original_task(prompt)\n`,
     revision: base, python: "/usr/bin/python3" });
-  expect(proposeAmendment(f.correction, { ...ports, parseSaved: refusingParser })).toMatchObject({ status: "HELD", reason: "PINNED_PARSER_DISAGREEMENT" });
+  expect(proposeAmendment(f.correction, { ...ports, parseSaved: refusingParser })).toMatchObject({
+    status: "HELD", reason: "PINNED_PARSER_DISAGREEMENT", parserDiagnostic: "PARSER_DISAGREEMENT",
+  });
   expect(proposeAmendment(f.correction, authority(new Set(["closed_turn_level_one_review"])))).toMatchObject({ status: "HELD" });
   const contradiction = { ...f.reviewer, detail: { ...f.reviewer.detail, finding: "contradiction", paths: [writer] } };
   const inGrant = { ...f.plan, census: f.correction.previous.census, locations: f.plan.locations.slice(0, 1),
@@ -623,22 +626,22 @@ it("retains the observer failure, closure and independent slot release when a PR
 });
 
 async function reviewedCIRestart(additions: string[], pins = { base, head, receiptBytesDigest: digest("actual-closed-bytes") },
-  sourceConclusion: "failure" | "success" = "failure") {
+  sourceConclusion: "failure" | "success" = "failure", attempt = 1) {
   const repo = { id: 1, full_name: repository };
   const pull = { number: 202, state: "open", head: { sha: pins.head, ref: branch, repo }, base: { sha: pins.base, ref: "main", repo } };
   const association = { number: pull.number, head: { ...pull.head, repo: { id: repo.id } },
     base: { ...pull.base, repo: { id: repo.id } } };
   const workflow = { id: 203, path: ".github/workflows/test.yml", name: "test-and-deploy" };
-  const run = { id: 204, run_number: 1, run_attempt: 1, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
+  const run = { id: 204, run_number: 1, run_attempt: attempt, workflow_id: workflow.id, path: workflow.path, event: "pull_request",
     repository: repo, head_repository: repo, head_sha: pins.head, head_branch: branch, status: "completed", conclusion: sourceConclusion,
     pull_requests: [association], check_suite_id: 17 };
   const responses: Record<string, unknown> = {
     [`/pulls/${pull.number}`]: pull, "/actions/workflows/test.yml": workflow,
     [`/actions/workflows/${workflow.id}/runs`]: { total_count: 1, workflow_runs: [run] },
     [`/actions/runs/${run.id}`]: run,
-    [`/actions/runs/${run.id}/attempts/1/jobs`]: { total_count: 2, jobs: [
-      { id: 205, run_id: run.id, run_attempt: 1, name: "test", status: "completed", conclusion: sourceConclusion },
-      { id: 206, run_id: run.id, run_attempt: 1, name: "unit", status: "completed", conclusion: "failure" },
+    [`/actions/runs/${run.id}/attempts/${attempt}/jobs`]: { total_count: 2, jobs: [
+      { id: 205, run_id: run.id, run_attempt: attempt, name: "test", status: "completed", conclusion: sourceConclusion },
+      { id: 206, run_id: run.id, run_attempt: attempt, name: "unit", status: "completed", conclusion: "failure" },
     ] },
   };
   const prepared = await prepareReviewEvidence({ mode: "pr", pr: pull.number }, {
@@ -658,7 +661,7 @@ async function reviewedCIRestart(additions: string[], pins = { base, head, recei
   const failure = { id: observation.id, digest: validateObservation(observation) };
   const closure = ref(sourceConclusion === "success" ? "reviewed-sibling-failure-and-reachable-contract" :
     "reviewed-both-failures-and-reachable-contract");
-  const ci = { pr: pull.number, base: pins.base, run: run.id, attempt: 1, repositoryId: repo.id,
+  const ci = { pr: pull.number, base: pins.base, run: run.id, attempt, repositoryId: repo.id,
     workflowId: workflow.id, failure, closure, companion: references.companion };
   const repair = { root: "c2", sameRootRepairs: 0, failure, closure };
   const f = materials(pins.base, pins.head, false);
@@ -672,17 +675,18 @@ async function reviewedCIRestart(additions: string[], pins = { base, head, recei
   }
   const { input, subject, verified, identity, link, checks, checkpoint } = reviewedCorrection(false, repair, {
     f, ciRepair: { ci, criteria: [sourceConclusion === "success" ? "Cover the failed sibling and replay the correction." :
-      "Cover both failed routes and replay the correction."], additions }, at,
+      "Cover both failed routes and replay the correction.",
+    ...(attempt > 1 ? [`Cover the changed evidence from ordinary CI attempt ${attempt}.`] : [])], additions }, at,
   });
   const current = { repository, pr: pull.number, head: pins.head, base: pins.base, branch, run: run.id,
-    attempt: 1, at, preparation: pins.base };
+    attempt, at, preparation: pins.base };
   const request = { companionBytes, observation, current, references };
   const projected = projectReviewEvidence(request, verified);
   checks.set("review_evidence_retrieval", digest({ current, references, observationDigest: failure.digest }));
   subject.pr = projected.pr;
   input.observations.push(projected.attachment);
   input.reviews.push({ issue: identity.issue, pr: pull.number, head: pins.head, base: pins.base, run: run.id,
-    attempt: 1, observation: failure.digest, status: "REPAIR_REVIEWED", evidence: closure, gates: null });
+    attempt, observation: failure.digest, status: "REPAIR_REVIEWED", evidence: closure, gates: null });
   const restart = { companionBytes, references, preparation: pins.base, receiptBytesDigest: pins.receiptBytesDigest,
     hostReview: ref("verified-host-receipt-bytes"), reviewedAt: at };
   const stopped = reference(checkpoint.context.checkpoint);
@@ -755,6 +759,7 @@ it.each([
   ["sibling-failure-launch", 0, 1, "", 4],
   ["sibling-green-at-final", 1, 0, "RESTART_RUN_NOT_FAILED", 3],
   ["prepare", 0, 0, "", 2],
+  ["verify-prepared", 0, 0, "", 2],
   ["no-foreground", 0, 0, "", 2],
   ["newer-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
   ["pending-at-final", 1, 0, "RESTART_LATEST_ATTEMPT_CHANGED", 3],
@@ -781,16 +786,146 @@ it.each([
     expect(result).toMatchObject({ code, launches, reads });
     expect(result.error).toContain(reason);
     if (scenario === "prepare" || scenario === "no-foreground") expect(result.report).toMatchObject({ launch: "PREPARE_ONLY" });
+    if (scenario === "verify-prepared") {
+      expect(result).toMatchObject({ helpers: [], report: { status: "VERIFIED_PREPARED", restart_key: approved.key,
+        receipt_sha256: pins.receiptBytesDigest, restart_subject: { run: approved.run, attempt: approved.attempt } } });
+    }
   } finally { rmSync(root, { force: true, recursive: true }); }
 });
 
-it("runs the reviewer CLI against separately pinned evidence and holds when a worker substitutes owner evidence", async () => {
+async function prepareExecRepair(root: string, f: ReturnType<typeof harness>, attempt: number) {
+  const gitRoot = join(root, "repair-" + attempt);
+  mkdirSync(gitRoot);
+  const seed = { branch, issue: 201, original: materials().issue.body, path: writer };
+  const pins = restartFixture("restart-setup", gitRoot, seed);
+  const { subject, approved } = await reviewedCIRestart([], pins, "failure", attempt);
+  const descriptorBytes = canonicalJson(approved);
+  const source = join(gitRoot, "source");
+  const target = join(gitRoot, "target");
+  const remote = join(gitRoot, "remote.git");
+  const path = join(gitRoot, "restart.json");
+  writeFileSync(path, descriptorBytes);
+  writeFileSync(join(gitRoot, "restart-provider.json"), JSON.stringify({
+    branch, issue: seed.issue, ...pins, attempt, saved: subject.issue.body, scenario: "verify-prepared",
+  }));
+  Object.assign(f.request.runtime, {
+    source, cwd: target, python: pinKickoffProxy(root, gitRoot), gh: f.request.runtime.cli,
+    kickoff: pinExecFile(join(source, "tools/codex/goal-framework/manual-kickoff.py")),
+  });
+  const task = {
+    issue: approved.issue, revision: approved.saved.revision, goal: approved.goal, branch,
+    head: pins.head, base: pins.base, lineage: approved.lineage.id, mode: "resume", receipt: pins.receiptBytesDigest,
+    body: { id: "github-issue:" + approved.issue, digest: approved.saved.body },
+    parser: { id: "parser-" + pins.base, digest: approved.parser.digest },
+    preparation: ref("verified-repair-preparation"),
+    configDigest: pinExecFile(join(source, ".codex/config.toml")).digest, model: "gpt-6.2-sol", reasoning: "medium",
+    restart: { path, key: approved.key, digest: sha256(descriptorBytes), run: approved.run,
+      attempt: approved.attempt, amendment: approved.amendment },
+  };
+  Object.assign(f.request, { workerTask: task, wallMs: 8000 });
+  Object.assign(f.request.allocation, { attempt: "repair" });
+  Object.assign(f.request.allocation.reservation, {
+    id: "repair-reservation-" + attempt, task_issue: task.issue, task_revision: task.revision,
+    goal_issue: task.goal.issue, goal_revision: task.goal.revision, goal_control_digest: task.goal.control,
+    lineage_id: task.lineage, max_admitted_model_calls: 1,
+  });
+  writeFileSync(join(root, "receipt"), JSON.stringify({
+    WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: pins.head, TASK_IDENTITY: `issue:${repository}#${task.issue}`,
+    TASK_ISSUE: { number: task.issue, sha256: task.body.digest }, ACTIVE: false, PREPARED: false,
+    SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: "repair-grant-" + attempt,
+  }));
+  writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
+  return { task, target, remote };
+}
+
+it("composes actual restart preflight and published receipts under the cumulative repair cap", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "gf07-exec-repair-")));
+  try {
+    const f = harness(root, "implementation", "publish-repair");
+    const slots = new Set<string>();
+    const savedBodies = new Set<string>();
+    for (const attempt of [1, 2, 3]) {
+      const { task, target, remote } = await prepareExecRepair(root, f, attempt);
+      slots.add(task.restart.key);
+      savedBodies.add(task.body.digest);
+      const acceptedTask = digest(task);
+      const host = {
+        ...f.host,
+        verify(boundary: string, binding: { task?: unknown }) {
+          if (["supervised_exec_preparation", "supervised_exec_restart", "supervised_exec_final_prepared"].includes(boundary)) {
+            return digest(binding.task) === acceptedTask;
+          }
+          return f.host.verify(boundary);
+        },
+        checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
+          const remoteHead = git(target, "ls-remote", remote, "refs/heads/" + branch).split("\t")[0]?.trim();
+          return { disposition: "published", receipt: observation.receipt.digest, head: observation.head,
+            remoteHead, evidence: ref("published-repair") };
+        },
+      };
+      const launch = () => executeSupervisedCodex(f.request, host, AbortSignal.timeout(20_000));
+      const result = await launch();
+      if (attempt <= 2) {
+        const published = git(target, "rev-parse", "HEAD").trim();
+        expect(published).not.toBe(task.head);
+        expect(result).toMatchObject({ status: "CHECKPOINT", outcome: { disposition: "published", head: published } });
+        expect(result.outcome.receipt).not.toBe(task.receipt);
+        expect(f.ledger.lookup("repair-reservation-" + attempt)).toMatchObject({ status: "terminal", billed: 4 });
+        f.request.allocation.reservation.id = "duplicate-" + attempt;
+        expect(await launch()).toMatchObject({ status: "HELD", phase: "RESERVATION" });
+      } else {
+        expect(result).toMatchObject({ status: "HELD", phase: "RESERVATION", reservationId: null });
+        expect(git(target, "rev-parse", "HEAD").trim()).toBe(task.head);
+      }
+    }
+    expect(slots.size).toBe(3);
+    expect(savedBodies.size).toBe(3);
+    expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\nchild\n");
+  } finally { rmSync(root, { force: true, recursive: true }); }
+}, 45_000);
+
+it.each(["stale-receipt", "substituted-receipt", "saved-body", "lineage", "run", "attempt", "amendment"])(
+  "refuses a repair with changed %s before child effect", async (fault) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "gf07-exec-repair-")));
+    try {
+      const f = harness(root, "implementation", "publish-repair");
+      const { task, target } = await prepareExecRepair(root, f, 1);
+      const runtime = join(target, ".codex/runtime");
+      if (fault === "stale-receipt") {
+        const file = join(runtime, "state.json");
+        writeFileSync(file, readFileSync(file, "utf8") + "\n");
+      }
+      if (fault === "substituted-receipt") {
+        const data = JSON.parse(readFileSync(join(runtime, "state.json"), "utf8"));
+        const bytes = JSON.stringify({ ...data, AUTHORIZATION_ID: "unrelated-grant" });
+        writeFileSync(join(runtime, "substituted.json"), bytes);
+        writeFileSync(join(runtime, "latest-task.json"), JSON.stringify({ path: "substituted.json", sha256: sha256(bytes) }));
+      }
+      if (fault === "saved-body") task.body.digest = digest("unreviewed-issue-body");
+      if (fault === "lineage") task.lineage = f.request.allocation.reservation.lineage_id = "substituted-lineage";
+      if (fault === "run") task.restart.run += 1;
+      if (fault === "attempt") task.restart.attempt += 1;
+      if (fault === "amendment") task.restart.amendment = ref("different-amendment");
+      const mismatchInReport = ["lineage", "run", "attempt", "amendment"].includes(fault);
+      const result = await executeSupervisedCodex(f.request, f.host, AbortSignal.timeout(20_000));
+      expect(result).toMatchObject({ status: "HELD", phase: "FINAL_PREFLIGHT",
+        reason: mismatchInReport ? "FINAL_RESTART_IDENTITY" : "FINAL_PREPARATION_CANNOT_VERIFY" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.lookup("repair-reservation-1")).toMatchObject({ status: "ambiguous", billed: null, liability: 12 });
+    } finally { rmSync(root, { force: true, recursive: true }); }
+  }, 25_000,
+);
+
+it.each([false, true])("runs the reviewer CLI with separately pinned evidence (explicit Python %s)", async (selected) => {
   await synthetic(async (directory, write) => {
     const f = materials();
     const request = { ...f.decision, issue: f.issue, current: f.current };
     const source = readFileSync(policyPath, "utf8");
+    const python = selected ? realpathSync("/usr/bin/python3") : "/usr/bin/python3";
+    const pythonDigest = selected ? sha256(readFileSync(python)) : undefined;
     const attestations: Record<string, string[]> = {
-      merged_v3_parser: [digest({ revision: base, digest: sha256(source), python: "/usr/bin/python3" })],
+      merged_v3_parser: [digest({ revision: base, digest: sha256(source), python,
+        ...(selected ? { python_digest: pythonDigest } : {}) })],
     };
     const ports = authority();
     routeDecision(request, { ...ports, verify(boundary: string, binding: unknown) {
@@ -802,6 +937,7 @@ it("runs the reviewer CLI against separately pinned evidence and holds when a wo
     const file = join(directory, "review-evidence.json");
     write("review-evidence.json", evidence);
     const argv = [fileURLToPath(new URL("scope-coordinator.mjs", tools)), "route", file, sha256(evidence), policyPath, sha256(source), base];
+    if (pythonDigest) argv.push("--python-pin", python, pythonDigest);
     const cli = (input: unknown) => JSON.parse(execFileSync(process.execPath, argv, { encoding: "utf8", input: JSON.stringify(input) }));
     expect(cli(request)).toMatchObject({ status: "REVIEWER_RESOLVE" });
     const forged = { ...f.reviewer, detail: { ...f.reviewer.detail, owners: [ref("worker-self-appointed-source")] } };

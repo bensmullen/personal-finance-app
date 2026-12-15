@@ -1,7 +1,7 @@
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { pinnedV3Parser, sha256 } from './authorization.mjs';
+import { isCliEntrypoint } from './cli-entrypoint.mjs';
+import { parserPythonOptions, pinnedV3Parser, sha256 } from './authorization.mjs';
 import { canonicalJson, digest } from './contracts.mjs';
 import { reviewIntake } from './review-intake.mjs';
 import { fields, hash, inventory, key, maxRecords, positive, ref, repository, reviewGates, sameRef, sha } from './scheduler.mjs';
@@ -11,7 +11,6 @@ const snapshotBytes = 512 * 1024;
 const inputBytes = 1024 * 1024;
 const outputBytes = 16 * 1024 - 1;
 const maxAge = 60 * 60 * 1000;
-const python = '/usr/bin/python3';
 const web = 'https://github.com/' + repository;
 const same = (a, b) => canonicalJson(a, snapshotBytes) === canonicalJson(b, snapshotBytes);
 const distinct = (values) => new Set(values).size === values.length;
@@ -209,19 +208,23 @@ function workItem(input, result, { task, selected, capacity, reconciliation }, r
 
 // Trusted callers supply verification and read-only intake ports. There is no
 // port for a serialized intake result, queue, launch, reservation or delivery.
-export async function prepareReviewDispatch(rawInput, ports, { token, fetcher, now = Date.now, clock } = {}) {
+export async function prepareReviewDispatch(rawInput, ports, { token, fetcher, now = Date.now, clock, pythonPin } = {}) {
   let resources;
   try {
     const input = JSON.parse(canonicalJson(rawInput, inputBytes));
     check(fields(input, ['intake', 'association', 'snapshot', 'roles', 'window']), 'DISPATCH_INPUT');
     const verify = (boundary, binding) => ports.verify(boundary, binding) === true;
     const row = validateInput(input, verify, now());
-    const result = await reviewIntake(input.intake, { token, fetcher, now, clock });
+    const result = await reviewIntake(input.intake, { token, fetcher, now, clock, pythonPin });
     resources = result.resources;
     if (!['PREPARED', 'PARTIAL'].includes(result.status)) {
-      return advisory('HELD', 'DISPATCH_INTAKE_HELD', { intakeIssues: result.issues, resources });
+      return advisory('HELD', 'DISPATCH_INTAKE_HELD', { intakeIssues: result.issues, resources,
+        ...(result.parserDiagnostic && { parserDiagnostic: result.parserDiagnostic }) });
     }
-    const built = compose(input, row, result, ports);
+    const buildPorts = pythonPin === undefined ? ports : {
+      ...ports, parseSaved: boundParser(pinnedV3Parser({ ...ports.parser, verify, pythonPin })),
+    };
+    const built = compose(input, row, result, buildPorts);
     const matched = eligible(input, built, result, now());
     if (!matched) return advisory('QUIET', 'DISPATCH_RECONCILIATION_UNCHANGED', { resources });
     const { repository: repo, issue, pr, repositoryId, workflowId, revision, branch, head, base, run, attempt, observation, goal } =
@@ -268,8 +271,18 @@ function readPinned(path, expected) {
   }
 }
 
+function boundParser(parse) {
+  let parseDeadline;
+  return (issue) => {
+    parseDeadline ??= performance.now() + 30_000;
+    check(performance.now() + 2000 <= parseDeadline, 'DISPATCH_PARSER_DEADLINE');
+    return parse(issue);
+  };
+}
+
 async function cli([mode, path, pin, ...extra]) {
-  check(mode === 'prepare' && path && !extra.length, 'DISPATCH_PREPARE_ONLY');
+  check(mode === 'prepare' && path && (!extra.length || extra[0] === '--python-pin'), 'DISPATCH_PREPARE_ONLY');
+  const options = parserPythonOptions(extra);
   const bundle = readPinned(path, pin);
   const { input, attestations, parser, consumedNonces } = bundle;
   check(fields(bundle, ['input', 'attestations', 'parser', 'consumedNonces']) &&
@@ -281,20 +294,13 @@ async function cli([mode, path, pin, ...extra]) {
       key(boundary) && inventory(entries, hash, 128) && distinct(entries), 32), 'DISPATCH_FILE_AUTHORITY');
   const bindings = new Map(Object.entries(attestations).map(([boundary, entries]) => [boundary, new Set(entries)]));
   const verify = (boundary, binding) => bindings.get(boundary)?.has(sha256(canonicalJson(binding, snapshotBytes))) === true;
-  const parse = pinnedV3Parser({ ...parser, verify, python });
-  // Bound aggregate parser time in addition to the existing per-call timeout.
-  let parseDeadline;
-  const parseSaved = (issue) => {
-    parseDeadline ??= performance.now() + 30_000;
-    check(performance.now() + 2000 <= parseDeadline, 'DISPATCH_PARSER_DEADLINE');
-    return parse(issue);
-  };
-  return prepareReviewDispatch(input, { verify, parseSaved,
+  const parseSaved = boundParser(pinnedV3Parser({ ...parser, verify }));
+  return prepareReviewDispatch(input, { verify, parseSaved, parser,
     approvalAuthority: { now: new Date(input.snapshot.now).toISOString(), verify, consumedNonces: new Set(consumedNonces) } },
-  { token: process.env.GITHUB_TOKEN });
+  { token: process.env.GITHUB_TOKEN, ...options });
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (isCliEntrypoint(import.meta.url)) {
   let result;
   try {
     result = await cli(process.argv.slice(2));
