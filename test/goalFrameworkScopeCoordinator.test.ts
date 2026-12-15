@@ -51,12 +51,25 @@ it.each([
   ["closed-pr", 1, 0, 0, "HELD"],
   ["substituted-closure", 1, 1, 0, "HELD"],
   ["read-budget", 1, 0, 0, "HELD"],
+  ["rejected-publication", 1, 0, 0, "HELD"],
   ["rerun", 1, 0, 0, "HELD"],
   ["wrong-role", 1, 0, 0, "HELD"],
 ] as const)("runs the actual foreground pilot against disposable Git and provider evidence (%s)", async (
   scenario, workers, reviewers, writes, status,
 ) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
+  const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
+  const publicationFailure = new Error("Fixture publisher rejected during teardown");
+  const publications: Promise<PromiseSettledResult<void>>[] = [];
+  let releasePublication = () => {};
+  const publicationBarrier = new Promise<void>((resolve) => { releasePublication = resolve; });
+  const teardown = async () => {
+    releasePublication();
+    const settled = await Promise.all(publications);
+    rmSync(root, { recursive: true, force: true });
+    const failures = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+    if (failures.length) throw new AggregateError(failures, "Fixture publication failed");
+  };
   try {
     const f = harness(root, "implementation", "supervised-pilot");
     const dir = join(root, "repo");
@@ -85,7 +98,7 @@ it.each([
       approval: ref("pilot-activation"), pythonPin: pinExecFile(realpathSync("/usr/bin/python3")),
       limits: { wallMs: 45_000, workerMs: 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: 750,
         requestMs: 2000, intervalMs: 5, ciPolls: scenario === "pending-ci" ? 2 : 5, callbackPolls: 5,
-        requests: scenario === "read-budget" ? 3 : 450, bytes: 8 * 1024 ** 2 } };
+        requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
     const receipts: { head: string; digest: string }[] = [];
     const downloads: string[] = [];
     const allocations: string[] = [];
@@ -198,7 +211,7 @@ it.each([
           evidence: ref("terminal-" + binding.reservationId) }, settlement: { billed: 4, evidence: ref("billing-" + binding.reservationId) } };
       },
       publication({ checkpoint }: { checkpoint: { head: string } }) {
-        // The HTTP fixture lazily models the new head after the real pushed
+        // The HTTP fixture models the new head after the real pushed
         // receipt. Its companion is produced by the real hosted observer.
         ++published;
         const run = 24 + published;
@@ -208,6 +221,9 @@ it.each([
           candidate: { head: checkpoint.head, base, branch, runId: run, runNumber: published } });
         sourceEvidence = undefined;
         const publishing = (async () => {
+          // The read budget can keep the supervisor from reaching the fetcher.
+          // In those cases the test holds publication open until teardown.
+          if (stopBeforePublicationRead) await publicationBarrier;
           const publication = await prepareReviewEvidence({ mode: "pr", pr: 51 }, { ...ordinary, revision: base, now: at });
           const pull = await (await ordinary.fetcher(String(route("/pulls/51")))).json();
           const runRecord = await (await ordinary.fetcher(String(route("/actions/runs/" + run)))).json();
@@ -216,10 +232,14 @@ it.each([
             ["/actions/workflows/20/runs?event=pull_request&head_sha=" + checkpoint.head + "&per_page=100"]:
               { total_count: 1, workflow_runs: [runRecord] } };
           syncKickoff();
+          if (scenario === "rejected-publication") throw publicationFailure;
           sourceEvidence = publisherFixture(publication, ordinary.fetcher, { at: at(), artifactId: 600 + published,
             subject: { issue, base, publisher, title: "Ordinary CI source " + run + "/1" } });
         })();
-        pendingPublication = publishing;
+        publications.push(publishing.then<PromiseSettledResult<void>, PromiseSettledResult<void>>(
+          () => ({ status: "fulfilled", value: undefined }),
+          (reason: unknown) => ({ status: "rejected", reason }),
+        ));
         return { pr: 51, evidence: ref("actual-published-pr") };
       },
       reviewContext({ task, candidate }: { task: { revision: number }; candidate: { head: string } }) {
@@ -282,10 +302,12 @@ it.each([
         } : null);
       },
     };
-    let pendingPublication: Promise<void> | undefined;
     const outcome = await runSupervisedPilot(input, host, operatorStop.signal, {
       async fetcher(address: string, init: RequestInit) {
-        await pendingPublication;
+        const publication = publications.at(-1);
+        if (publication && stopBeforePublicationRead) throw new Error("Fixture received a read after exhausting its budget");
+        const result = await publication;
+        if (result?.status === "rejected") throw result.reason;
         return fetcher(address, init);
       },
     });
@@ -293,7 +315,11 @@ it.each([
     if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
     if (scenario === "lost-ack") expect(outcome.reason).toBe("ISSUE_WRITE_ACK_UNKNOWN");
     if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
-    if (scenario === "read-budget") expect(outcome.costs.requests).toBe(3);
+    if (stopBeforePublicationRead) {
+      expect(outcome).toMatchObject({ phase: "ORDINARY_CI", costs: { requests: 3 } });
+      expect(publications).toHaveLength(1);
+      expect(sourceEvidence).toBeUndefined();
+    }
     expect(receipts).toHaveLength(workers);
     expect(downloads).toHaveLength(scenario === "wrong-role" ? 0 : reviewers);
     expect(amendments).toHaveLength(writes);
@@ -302,7 +328,12 @@ it.each([
     expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);
     expect(JSON.stringify(outcome)).not.toMatch(/companionBytes|fixture-issue-control/);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    if (scenario === "rejected-publication") {
+      await expect(teardown()).rejects.toMatchObject({ errors: [publicationFailure] });
+      expect(existsSync(root)).toBe(false);
+    } else {
+      await teardown();
+    }
   }
 }, 50_000);
 
