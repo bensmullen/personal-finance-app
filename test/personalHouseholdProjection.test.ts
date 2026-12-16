@@ -7,6 +7,10 @@ import type { ExecutableScenario } from "../src/simulation/scenario.js";
 import { instant } from "../src/time/index.js";
 import { Rate, rateConvention } from "../src/values/index.js";
 import { calculationTraceId, calculationTraceRef, mergeTraceRefs } from "../src/lineage/index.js";
+import { executeForecastWorkerRequest } from "../ui/forecast/execute.js";
+import { calculationFingerprint } from "../src/application/interactiveForecast.js";
+import { restoreHouseholdForecastEvidence } from "../src/application/householdProjection.js";
+import type { ConsumerDebtSourceBinding } from "../src/simulation/d2/integration/b1Shared/references.js";
 
 const request = (runIdentity: string): HouseholdForecastRequest => ({
   asOf: "2026-01-01", dataCutoff: "2026-01-01", runIdentity,
@@ -45,6 +49,45 @@ const liabilityModel = (): ReturnType<typeof createSyntheticPersonalDraft> => {
 };
 
 describe("Personal household projection application seam", () => {
+  it("preserves card debt and a live zero-opening HELOC when the worker lacks independent publishers", () => {
+    const value = liabilityModel();
+    const rawLiability = (value.objects.Liability as readonly Record<string, unknown>[])[0]!;
+    const cardId = "94000000-0000-4000-8000-000000000095", lineId = "94000000-0000-4000-8000-000000000096";
+    const person = "90000000-0000-4000-8000-000000000003", household = "90000000-0000-4000-8000-000000000002";
+    const account = "90000000-0000-4000-8000-000000000004", scenario = "90000000-0000-4000-8000-000000000011";
+    const revolving = (family: "credit_card" | "heloc", id: string, principal: string, current_balance: string) => ({ ...rawLiability,
+      liability_id: id, liability_type: family, owner_id: person, collateral_id: null, amortization_model_id: null, maturity_date: null,
+      fee_rule_id: null, prepayment_rule_id: null, scheduled_payment: null, extra_payment: null, origination_date: "2026-01-01", principal, current_balance });
+    const model = { ...value, objects: { ...value.objects,
+      Liability: [revolving("credit_card", cardId, "1000", "1000"), revolving("heloc", lineId, "0", "0")] as never,
+    } };
+    const source = (family: "credit_card" | "heloc", liabilityId: string): ConsumerDebtSourceBinding => ({ version: "b1-debt-source/v1",
+      family, liabilityId, householdId: household, personId: person, legalOwnerId: person, bankAccountId: account, scenarioId: scenario,
+      issuerId: `synthetic-${family}`, issuerAccountId: liabilityId, issuer: { publisherId: `missing-${family}`, locator: "original", revisionId: "1" },
+      bank: { publisherId: `missing-${family}-bank`, locator: "permission", revisionId: "1" } });
+    const base = request("94000000-0000-4000-8000-000000000094");
+    const configured = { ...base, compiler: { ...base.compiler, liabilities: { ...base.compiler.liabilities!, consumerDebtSources: [
+      source("credit_card", cardId), source("heloc", lineId),
+    ] } } };
+    const compiled = compileHouseholdProjection(model, configured.compiler);
+    expect(compiled.status).toBe("compiled");
+    if (compiled.status !== "compiled") return;
+    expect(compiled.value.reconciledOpeningState.liabilities[lineId]?.balance.isZero()).toBe(true);
+    const worker = executeForecastWorkerRequest({ operation: "baseline_forecast", model, request: configured, requestId: 1,
+      fingerprint: calculationFingerprint("baseline_forecast", model, configured), performanceContext: { runId: base.runIdentity,
+        dataClassification: "synthetic", executionLocation: "browser_worker", cacheState: "miss", modelCounts: {} } }, { now: () => 0 });
+    expect(worker).toMatchObject({ outcome: "result", result: { status: "incomplete", requiresConsumerDebtObservation: true,
+      points: Array.from({ length: 3 }, () => expect.objectContaining({ liabilities: { amount: "1000", currency: "USD" },
+        financingCashFlow: { amount: "0", currency: "USD" } })), diagnostics: expect.arrayContaining([
+          expect.objectContaining({ code: "B1_CARD_S7_INCOMPLETE" }), expect.objectContaining({ code: "B1_HELOC_S7_INCOMPLETE" }),
+        ]) } });
+    if (worker.outcome !== "result" || !("points" in worker.result)) return;
+    const replay = worker.result.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.replayArtifact as { basis: unknown };
+    const restored = restoreHouseholdForecastEvidence(structuredClone(replay.basis), model);
+    expect(restored.periods.map(period => period.revolvingDebtBalances?.map(row => [row.family, row.balance.amount.toString()])))
+      .toEqual(Array.from({ length: 3 }, () => [["heloc", "0"], ["credit_card", "1000"]]));
+  });
+
   it("unions same-id comparison trace metadata deterministically", () => {
     const trace = calculationTraceId("comparison:shared");
     const refs = mergeTraceRefs(

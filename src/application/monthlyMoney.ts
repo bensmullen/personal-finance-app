@@ -1,5 +1,5 @@
 import type { HouseholdForecastPoint } from "./householdProjection.js";
-import { restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import { householdEvidenceMonth, restoreHouseholdEvidenceSelection, type HouseholdEvidenceMeasurements,
   type HouseholdEvidenceObserver, type HouseholdEvidenceProof, type HouseholdEvidenceRequest } from "./mortgageChartData.js";
 import type { ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
@@ -40,7 +40,7 @@ interface SelectedMonthlyEvidence {
   readonly catalogs: ForecastCatalogTable | undefined;
   readonly observation: HouseholdEvidenceObserver;
   readonly model: PortableModelEnvelope | undefined;
-  readonly onRestored: (measurements: HouseholdEvidenceMeasurements) => void;
+  readonly onRestored: (measurements: HouseholdEvidenceMeasurements, reobserveConsumerDebt?: () => void) => void;
 }
 
 /** Read-only budgeting comparison. Posted cash uses do not establish cash origin. */
@@ -54,13 +54,15 @@ export function inspectMonthlyMoney(point: HouseholdForecastPoint | SelectedMont
 }
 
 function inspectSelectedMonthlyMoney({ proof, request, catalogs, observation, model, onRestored }: SelectedMonthlyEvidence) {
-  const { points, measurements, original, version, assertProof } = restoreHouseholdEvidenceSelection(proof, request, request.points,
+  const { points, measurements, original, version, assertProof, reobserveConsumerDebt } = restoreHouseholdEvidenceSelection(proof, request, request.points,
     request.fingerprint, catalogs, observation, model);
-  onRestored(measurements);
+  onRestored(measurements, reobserveConsumerDebt);
+  reobserveConsumerDebt?.();
   assertProof();
   const detail = projectMonthlyMoney(points[0]!, model, { ...observation, record() {} },
     version === "household-replay/v4" ? original : undefined);
   assertProof();
+  reobserveConsumerDebt?.();
   return detail;
 }
 
@@ -74,7 +76,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const periods = householdEvidenceMonth(basis, address.start, address.end, observation);
+  const { periods, consumerDebtFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -106,6 +108,8 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const debt = consumerDebtFor(tx);
+    const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
     const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
     const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
@@ -144,7 +148,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
         const internalTransfer = tx.legs.every(item => item.type === "cash") && tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
         if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
-          receipts.push({ id: `${tx.id}:leg:${index}`, label: tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
+          receipts.push({ id: `${tx.id}:leg:${index}`, label: debt && tx.type === "heloc_draw" ? "HELOC draw" : tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
         }
         if (leg.posting === "credit" && !internalTransfer) {
@@ -156,7 +160,8 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
           const expenseStream = executable.cashFlowInput?.expenses.find(item => tx.legs.some(value => value.type === "liability" && value.entityId === item.payableLiabilityId));
           const expense = model && objects(model, "Expense").find(item => item.expense_id === expenseStream?.id);
           const policy = model && objects(model, "Insurance").find(item => tx.traceRefs?.some(ref => ref.traceId === `compiler:canonical:Insurance:${item.insurance_id}`));
-          if (tx.type.startsWith("mortgage_") && loan) addUse("mortgage", "Mortgage payment", id, leg.amount, { accountIds, liabilityIds: [String(loan.principalLiabilityId)] });
+          if (debt && debtPaymentLabel) addUse("other", debtPaymentLabel, id, leg.amount, { accountIds, liabilityIds: [debt.liabilityId] });
+          else if (tx.type.startsWith("mortgage_") && loan) addUse("mortgage", "Mortgage payment", id, leg.amount, { accountIds, liabilityIds: [String(loan.principalLiabilityId)] });
           else if (tx.type === "expense_settlement") addUse("living", String(expense?.category ?? "Living costs"), id, leg.amount, { accountIds, expenseIds: expense ? [String(expense.expense_id)] : [] });
           else if (tx.type === "insurance_premium") addUse("living", typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
           else if (tx.type === "investment_purchase" || tx.type === "purchase" && holdings.length > 0) addUse(purchase?.contribution?.character.endsWith("_ira") ? "ira" : "brokerage",
@@ -188,7 +193,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     if (tx.type !== "investment_purchase" && tx.type !== "insurance_premium" && !tx.type.startsWith("mortgage_")) for (const leg of tx.legs) {
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
-        label: tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement" });
+        label: debtPaymentLabel ?? (tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement") });
     }
     if (incomeJournal) {
       for (const leg of tx.legs) {
@@ -216,6 +221,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const denominator = payroll.isPositive() ? payroll : income;
   const totalUses = categories.reduce((sum, item) => sum.plus(Money.parse(item.amount, currency)), Money.zero(currency));
   const comparison = denominator.minus(totalUses);
+  const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
   const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
@@ -225,6 +231,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).amount.toString(), lines, mortgages, cashUses,
+    ...(issuerCardMinimums.length === 0 ? {} : { issuerCardMinimums: Object.freeze(issuerCardMinimums) }),
     // Posted-election coverage never proves all legal taxes or disposable pay.
     withholding: coveredPayroll > 0 || withheld.isPositive() ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,

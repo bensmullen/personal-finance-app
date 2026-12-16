@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { civilDate } from "../../../../src/time/index.js";
 import { Currency, decimal, money, type Money } from "../../../../src/values/index.js";
-import { proposeCreditCardStatements, type CardPosting, type CreditCardStatement, type IssuerSource,
+import { proposeCreditCardRecognition, proposeCreditCardStatements, type CardPosting, type CreditCardStatement, type IssuerSource,
   type RevolvingRequest, type StatementCharge } from "../../../../src/simulation/d2/debt/revolving/index.js";
 import { catalogSchema } from "../../../fixtures/d2/schema.js";
 
@@ -45,7 +45,7 @@ const proposal = (c = card()) => {
 const pay = (amount: string): CreditCardStatement => {
   const c = card(); return { ...c, payment: { ...c.payment, funding: { kind: "requested", amount: money(amount) } } };
 };
-const posting = (kind: "purchase" | "refund", amount: string, at = "2025-12-10", sequence = 0): CardPosting => ({
+const posting = (kind: "purchase" | "refund", amount: string, at = "2025-12-10", sequence = 0): Extract<CardPosting, { kind: "purchase" | "refund" }> => ({
   kind, amount: money(amount), effectiveAt: civilDate(at), postingId: `${kind}-${at}-${sequence}`, sequence,
   source: source(), recognition: "propose_expense",
 });
@@ -59,6 +59,67 @@ const rejected = (c: CreditCardStatement, code: string) => {
 };
 
 describe("D2-B ordinary credit-card statement proposals", () => {
+  it("reconciles statement recognition with no payment or allocation evidence", () => {
+    const { payment, allocationPolicy, ...original } = card();
+    const recognition = proposeCreditCardRecognition({ period: cycle, cards: [original] });
+    expect(recognition.statementCoverage).toBe("complete");
+    expect(recognition.diagnostics).toEqual([]);
+    const p = recognition.proposals[0]!;
+    expect(p.statementLiability.equals(money("1020"))).toBe(true);
+    expect(p.claim.outstandingAmount.equals(money("1020"))).toBe(true);
+    expect(p.recognitionProposals.map(row => [row.sourcePostingId, row.grossAmount.amount.toString()]))
+      .toEqual([["interest-card", "20"]]);
+
+    const supersededPayment = { ...original, allocationPolicy, payment: { ...payment, payerId: "other" } };
+    expect(proposeCreditCardRecognition({ period: cycle, cards: [supersededPayment] })).toEqual(recognition);
+    rejected(supersededPayment, "IDENTITY_REQUIRED");
+  });
+
+  it("keeps carried charges itemized through recognition and the issuer's next allocation", () => {
+    const initial = card();
+    const next: CreditCardStatement = { ...initial, openingBasis: "principal_and_unpaid_charges/v1",
+      openingCharges: { interest: money("10"), fees: money("5") }, statementInterest: money("30"),
+      statementFees: money("5"), statementTotal: money("1035"), payment: { ...initial.payment,
+        funding: { kind: "requested", amount: money("12") } } };
+    const recognized = proposeCreditCardRecognition({ period: cycle, cards: [next] });
+    expect(recognized.statementCoverage).toBe("complete");
+    expect(recognized.proposals[0]?.recognitionProposals.map(row => row.grossAmount.amount.toString())).toEqual(["20"]);
+    const paid = proposal(next);
+    expect(paid.potentialAllocation.interest.amount.toString()).toBe("12");
+    expect(paid.remainingIfSettled.interest.amount.toString()).toBe("18");
+    expect(paid.remainingIfSettled.fees.amount.toString()).toBe("5");
+    expect(paid.remainingIfSettled.principal.amount.toString()).toBe("1000");
+    expect(paid.remainingRevolvingIfSettled.amount.toString()).toBe("1023");
+  });
+
+  it("requires the issuer posting to reconcile even in the absence of a payment", () => {
+    const { payment: _payment, allocationPolicy: _allocation, ...original } = card();
+    const result = proposeCreditCardRecognition({ period: cycle, cards: [{ ...original, charges: [] }] });
+    expect(result.statementCoverage).toBe("incomplete");
+    expect(result.proposals).toEqual([]);
+    expect(result.diagnostics.map(row => row.diagnosticCode)).toContain("STATEMENT_MISMATCH");
+  });
+
+  it("keeps independent refunds linked to earlier issuer purchases", () => {
+    const { payment: _payment, allocationPolicy: _allocation, ...original } = card();
+    const purchase = { ...posting("purchase", "100"), kind: "purchase" as const };
+    const refund = { ...posting("refund", "30", "2025-12-11"), kind: "refund" as const, originalPurchasePostingId: purchase.postingId };
+    const evaluateOriginal = (transactions: readonly CardPosting[], total = "1070") => proposeCreditCardRecognition({ period: cycle,
+      cards: [{ ...original, transactions, charges: [], statementPrincipal: money(total), statementTotal: money(total), statementInterest: money("0") }] });
+    const recognized = evaluateOriginal([refund, purchase]);
+    expect(recognized.statementCoverage).toBe("complete");
+    expect(recognized.proposals[0]?.recognitionProposals.map(row => [row.kind, row.grossAmount.amount.toString(), row.originalPurchasePostingId])).toEqual([
+      ["uncommitted_expense", "100", undefined], ["uncommitted_expense_reversal", "30", purchase.postingId],
+    ]);
+    const { originalPurchasePostingId: _link, ...unmatched } = refund;
+    for (const invalid of [evaluateOriginal([unmatched, purchase]),
+      evaluateOriginal([{ ...refund, effectiveAt: civilDate("2025-12-09") }, purchase]),
+      evaluateOriginal([purchase, { ...refund, amount: money("100.01") }], "999.99")]) {
+      expect(invalid.proposals).toEqual([]);
+      expect(invalid.diagnostics.map(row => row.diagnosticCode)).toContain("REFUND_ORIGINAL_REQUIRED");
+    }
+  });
+
   it("uses conditional credit_card_revolve economics with separate synthetic minimum evidence", () => {
     const f = catalog.cases.find(c => c.id === "credit_card_revolve")!;
     const c = card(); const principal = cents(f.input.amounts.openingPrincipalCents!);

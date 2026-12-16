@@ -36,30 +36,43 @@ import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanO
 import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
+import "../d2/integration/b1Shared/helocDraw.js";
+import "../d2/integration/b1Shared/cardOriginal.js";
+import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "../d2/integration/b1Shared/references.js";
+export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
-  readonly version: "modeled-payroll-replay/v1";
+  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1";
   readonly issuer: string;
   readonly payload: unknown;
 }
+interface ModelTaxReference {
+  readonly index: number;
+  readonly id: string;
+  readonly version: string;
+  readonly codec: string;
+  readonly inputFingerprint: string;
+}
 type ModelRequalifier = (basis: ModeledPayrollReplayBasis, executable: ExecutableHouseholdProjection,
-  context: RunContext, independentSource: unknown) => ExecutableHouseholdProjection;
+  context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference) => ExecutableHouseholdProjection;
 const modelRequalifiers = new Map<string, ModelRequalifier>();
 export function registerModeledPayrollReplayAuthority(issuer: "application-household/v1", requalify: ModelRequalifier): void {
   if (issuer !== "application-household/v1" || modelRequalifiers.has(issuer)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: duplicate or unsupported model issuer");
   modelRequalifiers.set(issuer, requalify);
 }
 function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executable: ExecutableHouseholdProjection,
-  context: RunContext, independentSource: unknown): ExecutableHouseholdProjection {
+  context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
-  if (!basis && !modeled) return executable;
-  const authority = basis?.version === "modeled-payroll-replay/v1" ? modelRequalifiers.get(basis.issuer) : undefined;
-  if (!basis || !modeled || !authority || independentSource === undefined)
+  const boundDebt = hasBoundConsumerDebt(executable);
+  if (!basis && !modeled && !boundDebt && taxReference === undefined) return executable;
+  const expected = boundDebt ? "b1-household-model-replay/v1" : "modeled-payroll-replay/v1";
+  const authority = basis?.version === expected ? modelRequalifiers.get(basis.issuer) : undefined;
+  if (!basis || (!modeled && !boundDebt) || !authority || independentSource === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent authored model is required");
   if (canonicalSerialize(basis).length > 262144)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: model proposal exceeds bounded replay extension");
-  return authority(basis, executable, context, independentSource);
+  return authority(basis, executable, context, independentSource, taxReference);
 }
 
 type Wire = null | boolean | number | string | { readonly kind: string; readonly value: unknown };
@@ -79,8 +92,76 @@ const expandGraphTag = (value: Wire): Wire => {
   if ("t" in value && Array.isArray(value.t) && value.t.length === 2) return { kind: value.t[0], value: value.t[1] };
   return value;
 };
-const usesFixedLoanOriginals = (executable: ExecutableHouseholdProjection): boolean =>
-  executable.liabilityInput?.loans.some(loan => loan.originalSource !== undefined) === true;
+const legacyB1GraphVersion = "b1-replay-graph/v1";
+const b1GraphVersion = "b1-replay-graph/v2";
+interface B1ReplayGraph {
+  readonly graph: typeof b1GraphVersion | typeof legacyB1GraphVersion;
+  readonly strings: readonly string[];
+  readonly wire: Wire;
+}
+function encodeB1Graph(wire: Wire): string {
+  const occurrences = new Map<string, number>(), repeated = new Map<string, number>();
+  const count = (value: unknown): void => {
+    if (typeof value === "string") {
+      occurrences.set(value, (occurrences.get(value) ?? 0) + 1);
+    } else if (value !== null && typeof value === "object") {
+      for (const child of Object.values(value)) count(child);
+    }
+  };
+  count(wire);
+  const encoder = new TextEncoder();
+  for (const [value, times] of occurrences) {
+    if (times < 2) continue;
+    // The payload is itself a JSON string on the portable boundary. Count
+    // the extra escaping in both the string table and the graph references.
+    const escapedLength = encoder.encode(JSON.stringify(JSON.stringify(value))).byteLength - 2;
+    const referenceLength = String(repeated.size).length + 8;
+    if (times * (escapedLength - referenceLength) > escapedLength + 1) repeated.set(value, repeated.size);
+  }
+  const packed = JSON.stringify(wire, (key, value: unknown) => {
+    const index = typeof value === "string" ? repeated.get(value) : undefined;
+    if (index !== undefined) return { s: index };
+    if (value !== null && typeof value === "object" && "kind" in value && "value" in value) {
+      // Container and money tags dominate checkpoint and journal records.
+      // Record keys still occur only as entry data and cannot collide here.
+      if (value.kind === "record") return { o: value.value };
+      if (value.kind === "array") return { a: value.value };
+      if (value.kind === "money") return { m: value.value };
+    }
+    return compactGraphTag(key, value);
+  });
+  return `{"graph":${JSON.stringify(b1GraphVersion)},"strings":${JSON.stringify([...repeated.keys()])},"wire":${packed}}`;
+}
+function expandB1Graph(graph: B1ReplayGraph): Wire {
+  const { strings, wire } = graph;
+  if ((graph.graph === b1GraphVersion && (Object.keys(graph).length !== 3 || !Object.hasOwn(graph, "wire"))) ||
+      !Array.isArray(strings) || strings.some(value => typeof value !== "string") || new Set(strings).size !== strings.length)
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid B1 replay string table");
+  const expand = (value: unknown): unknown => {
+    if (value === null || typeof value !== "object") return value;
+    if (Array.isArray(value)) return value.map(expand);
+    if ("s" in value) {
+      const index = value.s;
+      if (Object.keys(value).length !== 1 || typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index >= strings.length)
+        throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid B1 replay string reference");
+      return strings[index];
+    }
+    if (graph.graph === b1GraphVersion && ("o" in value || "a" in value || "m" in value)) {
+      const kind = "o" in value ? "record" : "a" in value ? "array" : "money";
+      const items = "o" in value ? value.o : "a" in value ? value.a : value.m;
+      if (Object.keys(value).length !== 1 || !Array.isArray(items))
+        throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid compact graph value");
+      const expanded: unknown[] = items.map(expand);
+      if (kind === "money" && (expanded.length !== 2 || expanded.some(item => typeof item !== "string")))
+        throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid compact money value");
+      return { kind, value: expanded };
+    }
+    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, expand(entry)]));
+  };
+  return expand(wire) as Wire;
+}
+const usesConsumerDebtOriginals = (executable: ExecutableHouseholdProjection): boolean =>
+  executable.liabilityInput?.loans.some(loan => loan.originalSource !== undefined) === true || hasBoundConsumerDebt(executable);
 
 interface EncodingGraph { readonly identities: Map<object, Wire>; readonly content: Map<string, Wire>; readonly active: Set<object>; encodedValues: number }
 const graphEdge = (wire: Wire): Wire =>
@@ -154,7 +235,10 @@ const decode = (wire: Wire, compactGraph: boolean, references = new Map<number, 
     case "definition": {
       const [id, payload] = value as [number, Wire];
       if (!Number.isSafeInteger(id) || id < 0 || references.has(id)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: invalid shared definition");
-      const restored = child(payload); references.set(id, restored); return restored;
+      const restored = child(payload);
+      if (references.has(id)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: duplicate shared definition");
+      references.set(id, restored);
+      return restored;
     }
     case "reference": {
       if (typeof value !== "number" || !references.has(value)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: missing shared definition");
@@ -175,7 +259,10 @@ const decode = (wire: Wire, compactGraph: boolean, references = new Map<number, 
     case "record": {
       const entries = value as [string, Wire][];
       const keys = new Set<string>();
-      return Object.freeze(Object.fromEntries(entries.map(([key, item]) => {
+      return Object.freeze(Object.fromEntries(entries.map(entry => {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string")
+          throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: invalid record entry");
+        const [key, item] = entry;
         if (keys.has(key)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: duplicate record key");
         keys.add(key);
         return [key, child(item)];
@@ -210,9 +297,17 @@ const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], 
   for (const proof of rows("d2PostedTransactions")) {
     if (proof.transaction.date >= end) mismatch();
     if (proof.registration.kind === "fixed_loan_original") {
-      const event = proof.registration.evidence.context;
+      const { context: event, original } = proof.registration.evidence;
       if (event.runId !== context.runId || event.scenarioId !== context.scenarioId || event.asOf !== context.asOf ||
           event.dataCutoff !== context.dataCutoff || event.eventAt < context.simulationStart) mismatch();
+      if (original.version === "fixed-loan-original-reference/v2" &&
+          (original.run.simulationStart !== context.simulationStart || original.run.simulationEnd !== context.simulationEnd)) mismatch();
+    }
+    if (proof.registration.kind === "consumer_debt_original") {
+      const { run, eventAt } = proof.registration.evidence.query;
+      if (run.runId !== context.runId || run.scenarioId !== context.scenarioId || run.asOf !== context.asOf ||
+          run.dataCutoff !== context.dataCutoff || run.simulationStart !== context.simulationStart ||
+          run.simulationEnd !== context.simulationEnd || eventAt < context.simulationStart) mismatch();
     }
     if (proof.registration.kind === "household_domain") {
       const event = proof.registration.evidence.context;
@@ -247,15 +342,14 @@ const checkpointDeltas = (checkpoints: readonly HouseholdReplayCheckpoint[], ope
 };
 const restoreCheckpointDeltas = (deltas: readonly CheckpointDelta[], opening: AuthoritativeState,
   context: RunContext,
-  observe?: (visited: number, changed: number) => void): readonly HouseholdReplayCheckpoint[] => {
+  observe?: (visited: number, changed: number) => void, relativeToOpening = false): readonly HouseholdReplayCheckpoint[] => {
   if (!Array.isArray(deltas)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: checkpoint data missing");
-  let before = createAuthoritativeState();
+  let before = relativeToOpening ? opening : createAuthoritativeState();
   let receiptHistory = opening;
   const checkpoints = deltas.map(({ records, identities, ...checkpoint }) => {
     if (!records || !identities) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: malformed checkpoint");
     assertLegacyMedicareDelta({ records, identities });
-    // The first delta is relative to an empty state and includes opening
-    // history. Check the frontier of newly committed records only.
+    // Historical v3 wires include opening history in their first delta.
     assertSourceFrontier(records, context, checkpoint.at, opening);
     before = restoreAuthoritativeCheckpointDelta(before, { records, identities }, observe);
     assertSourceHistoryPreserved(receiptHistory, before);
@@ -332,25 +426,39 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     assertMedicareRouteHistoryRuntimeInactive(base.reconciledOpeningState);
   }
   qualifyModelBasis(modeledPayroll, kernel.executable, runContext, independentSource);
-  const executable = { ...base, ...(participants === undefined ? {} : { participants: participants.map(portableHouseholdParticipant) }) };
+  const portableParticipants = participants?.map(portableHouseholdParticipant);
+  const b1Graph = !mixed && modeledPayroll?.version === "b1-household-model-replay/v1" && hasBoundConsumerDebt(kernel.executable);
+  const taxIndex = b1Graph ? portableParticipants?.findIndex(participant => participant.id === "tax" &&
+    ["household-tax/v1", "household-tax/v2"].includes(participant.codec)) ?? -1 : -1;
+  const tax = taxIndex < 0 ? undefined : portableParticipants![taxIndex];
+  const taxFromModel: ModelTaxReference | undefined = tax === undefined ? undefined : {
+    index: taxIndex, id: tax.id, version: tax.version, codec: tax.codec,
+    inputFingerprint: createInputFingerprint({ runContext, openingState: tax.economicInputs }),
+  };
+  const executable = { ...base, ...(portableParticipants === undefined ? {} : {
+    participants: tax === undefined ? portableParticipants : portableParticipants.filter((_, index) => index !== taxIndex),
+  }) };
   const graph: EncodingGraph = { identities: new Map<object, Wire>(), content: new Map<string, Wire>(), active: new Set<object>(), encodedValues: 0 };
   let visited = 0, changed = 0, comparisons = 0, materialized = 0;
   const work = (nodes: number, rows: number) => { visited += nodes; changed += rows; };
   const roots = exportHouseholdReplayCheckpointRoots(forecast, work, () => { materialized++; });
-  const checkpoints = checkpointDeltas(roots, mixed ? base.reconciledOpeningState : undefined, work, () => { comparisons++; });
+  const checkpoints = checkpointDeltas(roots, mixed || b1Graph ? base.reconciledOpeningState : undefined, work, () => { comparisons++; });
   const terminal = householdReplayTerminalRoot(forecast);
   if (!mixed) assertMedicareRouteHistoryRuntimeInactive(terminal);
   const terminalDelta = encodeStateDelta(terminal,
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
-  const sourcedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
+  const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
+  const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
+  const retainTerminalExecution = b1Graph || mixed || currentRevolving;
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
-    ...(mixed ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart,
+    ...(retainTerminalExecution ? { committedThrough: forecast.reachedThrough ?? runContext.simulationStart,
       terminalExecution: { primitiveState: forecast.primitiveState, runtime: operationRuntime(terminal) } } : {}),
     ...(inheritedAddresses.length ? { inheritedMedicareAddresses: inheritedAddresses } : {}),
-    checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }) }, graph);
-  const encoded = sourcedLoans || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
+    checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }),
+    ...(taxFromModel === undefined ? {} : { taxFromModel }) }, graph);
+  const encoded = b1Graph ? encodeB1Graph(wire) : sourcedDebt || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
   // Change detection, like the run fingerprint; this is not authentication.
   const integrity = createInputFingerprint({ runContext: forecast.replay.runContext, openingState: encoded });
   const artifact = Object.freeze({ version: mixed ? "household-replay/v4" as const : "household-replay/v3" as const, encoded, integrity });
@@ -363,10 +471,10 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   try { observe?.({ checkpointCount: checkpoints.length, checkpointIndexNodesVisited: visited, checkpointRecordChanges: changed,
     checkpointEqualityComparisons: comparisons, encodedValues: graph.encodedValues, encodedBytes: new TextEncoder().encode(encoded).byteLength,
     materializedCheckpointStates: materialized }); } catch { /* Measurement only. */ }
-  if (mixed && modeledPayroll !== undefined) qualifyModelBasis(modeledPayroll, kernel.executable, runContext, independentSource);
-  const recheckSsa = retainPrivateBasis && !sourcedLoans && mixed ? retainedMixedSsaRecheck(forecast, terminal, roots) : undefined;
+  if ((mixed || b1Graph) && modeledPayroll !== undefined) qualifyModelBasis(modeledPayroll, kernel.executable, runContext, independentSource);
+  const recheckSsa = retainPrivateBasis && !sourcedDebt && mixed ? retainedMixedSsaRecheck(forecast, terminal, roots) : undefined;
   observeHouseholdForecastSources(forecast);
-  if (retainPrivateBasis && !sourcedLoans) {
+  if (retainPrivateBasis && !sourcedDebt) {
     restoredArtifacts.set(artifact, { version: artifact.version, encoded, integrity, forecast, modeledPayroll,
       sourceHistoryState: terminal, checkpoints: roots, ...(recheckSsa === undefined ? {} : { recheckSsa }) });
   }
@@ -412,12 +520,12 @@ function validateReplaySsaOccurrences(forecast: Pick<HouseholdForecastSummaryRes
 function admitConfiguredReplayHistory(forecast: Pick<HouseholdForecastSummaryResult, "replay" | "periods" | "runMetadata">,
   state: AuthoritativeState, checkpoints: readonly HouseholdReplayCheckpoint[], verifyFullInventory: boolean,
   terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">): (() => void) | undefined {
-  const fixedLoans = usesFixedLoanOriginals(forecast.replay.kernel.executable);
-  if (!fixedLoans && !verifyFullInventory) return undefined;
+  const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
+  if (!sourcedDebt && !verifyFullInventory) return undefined;
   // Independently regenerate the dated occurrence inventory on cold admission.
   // Warm admissions keep the admitted journal and reobserve its actual sources.
-  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, fixedLoans, terminalExecution);
-  if (fixedLoans) return captureFixedLoanReplayObservations(regenerate).recheck;
+  const regenerate = () => assertHouseholdReplayRegenerates(forecast, state, checkpoints, sourcedDebt, terminalExecution);
+  if (sourcedDebt) return captureFixedLoanReplayObservations(regenerate).recheck;
   regenerate();
   return undefined;
 }
@@ -443,15 +551,21 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       if (observer) sample();
     }
   };
-  const compactGraph = hasDeltas && supplied.encoded.startsWith('{"d":');
-  const wire = measure("decodeMs", () => JSON.parse(supplied.encoded) as Wire);
+  const parsed = measure("decodeMs", () => JSON.parse(supplied.encoded) as Wire | B1ReplayGraph);
+  const b1Graph = parsed !== null && typeof parsed === "object" && "graph" in parsed;
+  if (b1Graph && (supplied.version !== "household-replay/v3" ||
+      (parsed.graph !== b1GraphVersion && parsed.graph !== legacyB1GraphVersion)))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: unsupported B1 replay graph");
+  const compactGraph = hasDeltas && (b1Graph || supplied.encoded.startsWith('{"d":'));
   const decodeStarted = safeNow(observer);
+  const wire = b1Graph ? expandB1Graph(parsed) : parsed;
   const restored = decode(wire, compactGraph) as {
     executable: Omit<ExecutableHouseholdProjection, "participants"> & { readonly participants?: readonly PortableHouseholdParticipant[] }; runContext: RunContext; runMetadata: RunMetadata; periods: readonly HouseholdForecastSummaryPeriod[]; checkpoints?: readonly CheckpointDelta[]; modeledPayroll?: ModeledPayrollReplayBasis;
     terminalDelta?: AuthoritativeCheckpointDelta;
     committedThrough?: Instant;
     terminalExecution?: Pick<HouseholdReplayCheckpoint, "primitiveState" | "runtime">;
     inheritedMedicareAddresses?: readonly MedicareRouteMonthDescriptor[];
+    taxFromModel?: ModelTaxReference;
   };
   try { observer?.phase?.("decoded"); } catch { /* Observation is optional. */ }
   const decodeDuration = elapsed(decodeStarted, safeNow(observer));
@@ -481,9 +595,12 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   // checkpoint registration, even when a matching issuer is already warm.
   // Decoded objects are immutable; attach only independently recompiled model
   // payroll references to a fresh executable before kernel/checkpoint admission.
-  const admittedExecutable = qualifyModelBasis(restored.modeledPayroll, executable, restored.runContext, independentSource);
-  if (!hasDeltas && usesFixedLoanOriginals(admittedExecutable))
-    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: fixed loan originals require committed checkpoint and terminal history");
+  if ((b1Graph || restored.taxFromModel !== undefined) &&
+      (!b1Graph || restored.modeledPayroll?.version !== "b1-household-model-replay/v1" || !hasBoundConsumerDebt(executable)))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent B1 model and bound debt are required");
+  const admittedExecutable = qualifyModelBasis(restored.modeledPayroll, executable, restored.runContext, independentSource, restored.taxFromModel);
+  if (!hasDeltas && usesConsumerDebtOriginals(admittedExecutable))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: debt originals require committed checkpoint and terminal history");
   try { observer?.phase?.("participants_restored"); } catch { /* Observation is optional. */ }
   let checkpoints: readonly HouseholdReplayCheckpoint[] = [];
   const kernel = measure("kernelCompileMs", () => compileHouseholdKernel(admittedExecutable, restored.runContext.simulationStart, restored.runContext));
@@ -494,15 +611,17 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   const forecast = Object.freeze({ runMetadata: restored.runMetadata, periods: restored.periods,
     replay: Object.freeze({ kernel, runContext: restored.runContext }) });
   const terminalAt = restored.periods.at(-1)?.period.end ?? restored.runContext.simulationStart;
-  if (mixed && restored.committedThrough !== terminalAt)
-    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: mixed Medicare committed boundary differs from the period prefix");
+  const currentRevolving = hasCurrentRevolvingDebt(executable);
+  const verifyTerminalExecution = b1Graph || mixed || currentRevolving;
+  if (verifyTerminalExecution && (restored.committedThrough !== terminalAt || restored.terminalExecution === undefined))
+    throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${mixed ? "mixed Medicare " : "consumer debt "}committed boundary differs from the period prefix`);
   if (hasDeltas) {
     const observeChanges = (nodes: number, rows: number) => {
       timings.checkpointIndexNodesVisited = (timings.checkpointIndexNodesVisited ?? 0) + nodes;
       timings.checkpointRecordChanges = (timings.checkpointRecordChanges ?? 0) + rows;
     };
     if (!mixed) checkpoints = measure("checkpointRestoreValidationMs", () =>
-      restoreCheckpointDeltas(restored.checkpoints!, admittedExecutable.reconciledOpeningState, restored.runContext, observeChanges));
+      restoreCheckpointDeltas(restored.checkpoints!, admittedExecutable.reconciledOpeningState, restored.runContext, observeChanges, b1Graph));
     const terminalDelta = restored.terminalDelta;
     if (terminalDelta === undefined)
       throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: terminal source history missing");
@@ -555,7 +674,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, prefix);
     if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
-      mixed ? restored.terminalExecution : undefined) };
+      verifyTerminalExecution ? restored.terminalExecution : undefined) };
   });
   try { observer?.phase?.("source_requalified"); } catch { /* Observation is optional. */ }
   if (hasDeltas) {
@@ -574,7 +693,24 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       const definition = typeof outer === "object" && outer !== null && outer.kind === "definition" ? (outer.value as [number, Wire])[1] : wire;
       const root = compactGraph ? expandGraphTag(definition) : definition;
       if (typeof root === "object" && root !== null && root.kind === "record") {
-        const checkpoints = (root.value as [string, Wire][]).find(([key]) => key === "checkpoints")?.[1];
+        const index = (root.value as [string, Wire][]).findIndex(([key]) => key === "checkpoints");
+        let entries = root.value as [unknown, Wire][];
+        if (b1Graph) {
+          // Expansion preserves entry order. Use the validated key index to
+          // read the packed value, including its original graph edges.
+          const packed = expandGraphTag(parsed.wire);
+          if (packed === null || typeof packed !== "object" || packed.kind !== "definition") return;
+          const packedRoot = (packed.value as [number, Wire])[1];
+          if (parsed.graph === b1GraphVersion) {
+            if (packedRoot === null || typeof packedRoot !== "object" || !("o" in packedRoot)) return;
+            entries = packedRoot.o as [unknown, Wire][];
+          } else {
+            const legacyRoot = expandGraphTag(packedRoot);
+            if (legacyRoot === null || typeof legacyRoot !== "object" || legacyRoot.kind !== "record") return;
+            entries = legacyRoot.value as [unknown, Wire][];
+          }
+        }
+        const checkpoints = entries[index]?.[1];
         if (checkpoints !== undefined)
           timings.serializedCheckpointBytes = new TextEncoder().encode(JSON.stringify(checkpoints)).byteLength;
       }

@@ -136,6 +136,7 @@ export function qualifyCardBankSource(sourceId: string, context: D2SettlementSou
     const cards = d.request.cards.filter(c => c.statementId === d.statementId);
     if (!p || cards.length !== 1) return incomplete("source_not_qualified");
     const c = cards[0]!, a = d.payment;
+    if (c.openingBasis !== "principal_only_no_unpaid_charges") return incomplete("source_not_qualified");
     // Single issuer-approved charge event: never combine different effective
     // events or hide purchases/prior payments inside an opening balance.
     if (c.transactions.length !== 0 || c.charges.length === 0 ||

@@ -24,8 +24,21 @@ const contributionTaxDiagnostics = (diagnostics: readonly ValidationIssue[]): re
 export type InvestmentOperationFacts = Pick<HouseholdInvestmentPeriodSummary,
   "transactions" | "contributionPrincipal" | "fees" | "unrealizedGain" | "traceRefs">;
 
+export interface IssuerCardMinimumEvidence {
+  readonly stage: "statement" | "payment" | "due";
+  readonly liabilityId: string;
+  readonly statementId: string;
+  readonly statementDigest: string;
+  readonly dueDate: string;
+  readonly required: import("../../values/index.js").Money;
+  readonly credited: import("../../values/index.js").Money;
+  readonly unpaid: import("../../values/index.js").Money;
+  readonly paymentTransactionIds: readonly string[];
+}
+
 /** Existing summaries remain intact. New domains contribute common audit/accounting facts. */
 export interface HouseholdOperationFacts {
+  readonly issuerCardMinimum?: IssuerCardMinimumEvidence;
   readonly debtReplacements?: readonly { readonly oldLoanId: string; readonly amount: import("../../values/index.js").Money }[];
   readonly acquiredLots?: readonly { readonly holdingId: string; readonly id: string; readonly acquired: string; readonly quantity: string; readonly basis: string }[];
   readonly taxEconomics?: readonly import("../tax/contracts.js").RecognizedTaxEconomics[];

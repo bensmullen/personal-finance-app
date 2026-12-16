@@ -164,12 +164,13 @@ export class EvidenceController {
   }
   select(selection: EvidenceSelection, changed: (response: EvidenceWorkerResponse) => void, refresh = false): () => void {
     const key = `${selection.operation}:${selection.startIndex}:${selection.liabilityId}`;
+    const forecast = this.source.forecast;
+    const cacheable = forecast.status !== "unavailable" && forecast.requiresConsumerDebtObservation !== true;
     if (refresh) this.#cache.delete(key);
-    const cached = this.#cache.get(key);
+    const cached = cacheable ? this.#cache.get(key) : undefined;
     if (cached) { changed(cached); return () => {}; }
     const existing = [...this.#pending.values()].find(item => item.key === key);
     if (existing) { existing.listeners.add(changed); return () => { existing.listeners.delete(changed); }; }
-    const forecast = this.source.forecast;
     const fingerprint = forecast.status !== "unavailable" ? forecast.points[selection.startIndex]?.traceRefs.find(ref => ref.replayArtifact !== undefined)?.traceId ?? "unavailable" : "unavailable";
     const boundary = { ...selection, requestId: ++this.#sequence, fingerprint };
     let started = 0;
@@ -215,8 +216,10 @@ export class EvidenceController {
             if (data.operation === "monthly_evidence" ? !data.detail : !data.window || data.window.start !== point?.periodStart || data.window.end !== end || data.window.rows.length !== item.pointCount || data.window.liabilityId !== data.liabilityId ||
               `household:replay:${data.window.fingerprint}:${point?.periodStart}:${point?.periodEnd}` !== item.boundary.fingerprint ||
               data.window.rows.some((row, index) => this.source.forecast.status === "unavailable" || row.start !== this.source.forecast.points[data.startIndex + index]?.periodStart || row.end !== this.source.forecast.points[data.startIndex + index]?.periodEnd)) { fail(); return; }
-            if (this.#cache.size >= 4) this.#cache.delete(this.#cache.keys().next().value!);
-            this.#cache.set(item.key, data);
+            if (cacheable) {
+              if (this.#cache.size >= 4) this.#cache.delete(this.#cache.keys().next().value!);
+              this.#cache.set(item.key, data);
+            }
           }
           this.#pending.delete(data.requestId);
           this.scheduler.clear(item.timer);
@@ -294,7 +297,8 @@ export class ForecastController {
   #record(record: PerformanceRecord): void { try { this.record(record); } catch { /* Observational only. */ } }
   #now(): number | undefined { try { const value = this.now(); return Number.isFinite(value) ? value : undefined; } catch { return undefined; } }
   submit(input: ForecastSubmission, immediate = false): void {
-    const cached = input.operation === "baseline_forecast" ? this.#cache.get(input.fingerprint) : undefined;
+    const cacheable = input.operation === "baseline_forecast" && (input.request.compiler.liabilities?.consumerDebtSources?.length ?? 0) === 0;
+    const cached = cacheable ? this.#cache.get(input.fingerprint) : undefined;
     // Only the current immutable result and its original model may keep the
     // authenticated worker source. The economic cache key is not source proof.
     const retain = cached !== undefined && cached === this.#retained?.result && cached === this.#state.lastGoodResult &&
@@ -368,7 +372,8 @@ export class ForecastController {
             this.#worker = undefined;
           }
           this.#stop();
-          if (input.operation === "baseline_forecast" && good) this.#cache.put(input.fingerprint, result);
+          if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true))
+            this.#cache.put(input.fingerprint, result);
           this.#publish({ ...settledForecastState(this.#state, isCacheableBaseline(result.status) ? result.status : "unsupported", result,
             result.status === "unavailable" ? result.message : undefined),
             latestResult: result,

@@ -9,6 +9,7 @@ import type { HouseholdForecastSummaryPeriod } from "./forecastSummary.js";
 import { householdExecutionMetrics } from "./metrics.js";
 import { mergeOutputCapabilities } from "./capabilities.js";
 import { realizedMortgageLoans } from "../mortgageLifecycle.js";
+import { issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { SummaryOperationSink } from "./summarySink.js";
 import type { PerformanceSession } from "../../diagnostics/performance.js";
 
@@ -52,6 +53,8 @@ export const createHouseholdSummaryPeriod = (period: Period, opening: Authoritat
   return Object.freeze({ period: Object.freeze({ ...period }), statements: deriveStatementsFromFlows(closing, flows.snapshot(), currency),
     ...(outputCapabilities === undefined ? {} : { outputCapabilities }),
     cash: metrics.cash, investmentValue: metrics.investmentValue, assets: metrics.totalAssets, liabilities: metrics.totalLiabilities, netWorth: metrics.netWorth,
+    ...revolvingDebtBalances(kernel.executable, closing),
+    ...issuerCardMinimumEvidence(facts),
     constraintOutcomes: Object.freeze([...cash.flatMap(op => op.constraintOutcomes), ...debts.flatMap(op => op.constraintOutcomes), ...facts.flatMap(op => op.constraintOutcomes ?? [])]),
     liquidityShortfalls: Object.freeze([...cash.flatMap(op => op.liquidityShortfalls), ...debts.flatMap(op => op.liquidityShortfalls), ...facts.flatMap(op => op.liquidityShortfalls ?? [])]),
     explanationBindings: Object.freeze({ sources: mergeTraceRefs(...operations.map(op => op.evidence.sources), extension.sources) ?? Object.freeze([]),

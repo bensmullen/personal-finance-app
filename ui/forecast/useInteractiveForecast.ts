@@ -57,9 +57,13 @@ export function useInteractiveForecast(model: PersonalDraft | undefined, configu
   const [comparison, setComparison] = useState<ForecastView>({ lifecycle: "idle", pending: false, stale: false });
   const [baselineChannel] = useState(() => new ForecastController(makeWorker, scheduler, setBaseline, (record) => applicationPerformanceRegistry.record(record)));
   const [comparisonChannel] = useState(() => new ForecastController(makeWorker, scheduler, setComparison, (record) => applicationPerformanceRegistry.record(record)));
-  const effectiveConfiguration = useMemo(() => configuration === undefined ? undefined : { ...configuration, ...settings }, [configuration, settings]);
+  const effectiveConfiguration = useMemo(() => configuration === undefined ? undefined : {
+    ...configuration,
+    ...settings,
+    ...(configuration.openingMode === "b1-historical-opening/v1" ? { asOf: configuration.asOf, dataCutoff: configuration.dataCutoff } : {}),
+  }, [configuration, settings]);
   const input = useMemo((): Extract<ForecastSubmission, { operation: "baseline_forecast" }> | undefined => {
-    if (!model || !effectiveConfiguration || !resolvePersonalSessionSettings(settings, "cash_flow").request || simulationWindowProblem(model, settings.simulationStart, settings.simulationEnd)) return undefined;
+    if (!model || !effectiveConfiguration || !resolvePersonalSessionSettings(effectiveConfiguration, "cash_flow").request || simulationWindowProblem(model, settings.simulationStart, settings.simulationEnd)) return undefined;
     try {
       const request = createHouseholdForecastRequest(effectiveConfiguration, crypto.randomUUID());
       const fingerprint = calculationFingerprint("baseline_forecast", model, request);

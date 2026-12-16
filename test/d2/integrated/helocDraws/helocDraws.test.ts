@@ -1,17 +1,20 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { accountingTransactionId } from "../../../../src/accounting/index.js";
+import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../src/accounting/index.js";
 import { domainId, idempotencyKey } from "../../../../src/identity/index.js";
-import { createAuthoritativeState } from "../../../../src/state/index.js";
+import { applyAccountingTransactionAtomically, createAuthoritativeState } from "../../../../src/state/index.js";
 import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 import { applyHouseholdExecutionOverlay, compileHouseholdKernel, exportHouseholdReplayCheckpoints,
-  replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+  replayHouseholdForecastWindow, runHouseholdKernel, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { proposeHeloc, type HelocRequest, type PrincipalEvent, type Source } from "../../../../src/simulation/d2/debt/heloc/index.js";
 import { attachHelocDraws, createHelocDrawParticipant, runHelocDraws, type HelocDrawInput } from "../../../../src/simulation/d2/integration/helocDraws/index.js";
+import { createConsumerHelocDrawParticipant, type ConsumerHelocDrawOriginal } from "../../../../src/simulation/d2/integration/b1Shared/helocDraw.js";
+import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
+import type { ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import { scenario as premiumScenario } from "../jointHousehold/scenario.js";
 import { catalogSchema } from "../../../fixtures/d2/schema.js";
 
@@ -78,6 +81,79 @@ const reject = (i: HelocDrawInput, code: string, f = fixture()) => {
 };
 
 describe("#149 actual draw-only household execution", () => {
+  it.each(["authorized", "missing", "wrong amount"] as const)("requires independent BANK credit (%s)", mode => {
+    const { kernel, context, opening } = fixture();
+    const { baseCurrency: _currency, ...run } = context;
+    const issuerId = "synthetic-heloc-issuer";
+    const binding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "heloc", householdId: ids.household,
+      personId: ids.person, legalOwnerId: ids.person, bankAccountId: ids.bank, liabilityId: ids.liability, scenarioId: run.scenarioId,
+      issuerId, issuerAccountId: ids.line, issuer: { publisherId: `draw-issuer-${mode}`, locator: "line", revisionId: "1" },
+      bank: { publisherId: `draw-bank-${mode}`, locator: "deposit-permission", revisionId: "1" } };
+    const effectiveAt = instant("2026-01-10T14:30:00.000Z");
+    const original: ConsumerHelocDrawOriginal = { version: "b1-heloc-draw-document/v1", issuerId,
+      request: request(), drawInstants: [{ operationId: draw().operationId, effectiveAt }] };
+    const revision = { status: "active" as const, revisionId: "1", effectiveFrom: run.simulationStart, effectiveUntil: run.simulationEnd,
+      publishedAt: instant("2025-12-15T14:30:00.000Z"), knownAt: instant("2025-12-16T14:30:00.000Z") };
+    let withdrawn = false;
+    let bankDependencies: readonly string[] = [];
+    registerConsumerDebtPublisher({ kind: "issuer", publisherId: binding.issuer.publisherId, read: query => query.issuerPurpose !== undefined ? undefined : ({
+      version: "b1-debt-original-inventory/v1", query, kind: "issuer", checkedAt: run.asOf, completeThrough: run.dataCutoff,
+      completeness: "complete", revisions: withdrawn ? [{ ...revision, status: "revoked" }] : [{ ...revision, original }],
+    }) });
+    if (mode !== "missing") registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => ({
+      version: "b1-debt-original-inventory/v1", query, kind: "bank", checkedAt: run.asOf, completeThrough: run.dataCutoff,
+      completeness: "complete", revisions: [{ ...revision, original: { accountId: ids.bank, accountOwnerId: ids.person,
+        accountKind: "checking", householdId: ids.household, personId: ids.person, authorization: { authorizationId: "single-bank-credit",
+          eventAt: effectiveAt, eventId: draw().operationId, direction: "credit", dependsOn: bankDependencies,
+          amount: money(mode === "authorized" ? "500" : "499.99") } } }],
+    }) });
+    const attached = applyHouseholdExecutionOverlay(kernel, { participants: [createConsumerHelocDrawParticipant({ bindings: [binding], run })] });
+    const output = runHouseholdKernel({ kernel: attached, runContext: context, resultTier: "detail" });
+    expect(output.status).toBe("incomplete");
+    if (mode === "wrong amount") {
+      expect(output.periods).toHaveLength(0);
+      expect(output.state.accounts).toEqual(opening.accounts);
+      expect(output.state.liabilities).toEqual(opening.liabilities);
+      return;
+    }
+    const period = output.periods[0]!;
+    expect([period.cash, period.liabilities, period.netWorth, period.statements.financingCashFlow, period.statements.income]
+      .map(value => value.amount.toString())).toEqual(mode === "authorized" ? ["2500", "500", "2000", "500", "0"] : ["2000", "0", "2000", "0", "0"]);
+    expect(period.transactions.map(tx => tx.date)).toEqual(mode === "authorized" ? [effectiveAt] : []);
+    expect(Object.keys(output.state.d2PostedTransactions ?? {})).toEqual(mode === "authorized" ? [draw().operationId] : []);
+    if (mode === "authorized") {
+      try {
+        expect(() => runHouseholdKernel({ kernel: attached, runContext: context }, { clock: { now: () => 0 }, sink: {
+          record: record => { if (record.phase === "engine.execute") withdrawn = true; },
+        }, context: { runId: run.runId, dataClassification: "synthetic", modelCounts: {}, executionLocation: "local_node", cacheState: "miss" } }))
+          .toThrow(/withdrawn/);
+      } finally { withdrawn = false; }
+      const competing: HouseholdKernelParticipant = { id: "same-instant-consumer", version: "1", economicInputs: {},
+        prepare: () => ({ id: "same-instant-consumer", operations: [{ descriptor: { id: "same-instant-debit", domain: "cash_flow",
+          sequencingInstant: effectiveAt, dependsOn: [], resourceAccesses: [{ kind: "account_cash", accountId: ids.bank, mode: "consume" }], traceRefs: [] },
+        execute: candidate => {
+          const transaction = createAccountingTransaction({ id: accountingTransactionId("same-instant-debit"), date: effectiveAt, type: "synthetic_expense",
+            legs: [createAccountingLeg({ type: "cash", posting: "credit", accountId: ids.bank, amount: money("1"), cashFlowClass: "operating" }),
+              createAccountingLeg({ type: "expense", posting: "debit", amount: money("1") })] });
+          applyAccountingTransactionAtomically(candidate.state, transaction);
+          return { ...candidate, facts: { transactions: [transaction] } };
+        } }] }) };
+      for (const order of [[attached.executable.participants![0]!, competing], [competing, attached.executable.participants![0]!]]) {
+        const combined = applyHouseholdExecutionOverlay(kernel, { participants: order });
+        const result = runHouseholdKernel({ kernel: combined, runContext: context, resultTier: "detail" });
+        expect(result.periods).toEqual([]);
+        expect(result.diagnostics.map(issue => issue.code)).toContain("HOUSEHOLD_CONTENTION_UNRESOLVED");
+        expect(result.state.accounts).toEqual(opening.accounts);
+        expect(result.state.identities.postedTransactionIds).toEqual([]);
+      }
+      bankDependencies = ["same-instant-debit"];
+      const combined = applyHouseholdExecutionOverlay(kernel, { participants: [attached.executable.participants![0]!, competing] });
+      const ordered = runHouseholdKernel({ kernel: combined, runContext: context, resultTier: "detail" });
+      expect(ordered.periods[0]!.transactions.map(transaction => transaction.id)).toEqual(["same-instant-debit", draw().operationId]);
+      expect(ordered.state.accounts[ids.bank]!.cash.equals(money("2499"))).toBe(true);
+    }
+  });
+
   it("posts one balanced financing transaction with no income, gain, interest or tax", () => {
     const f = fixture(); const i = input(); const before = canonicalSerialize({ f, i });
     const out = execute(i, f);

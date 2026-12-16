@@ -2,6 +2,7 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef, mergeTraceRefs, type CalculationTraceRef } from "../../../../lineage/index.js";
 import { outstandingExpenseClaimsAmount, executeMixedBankMedicarePayment, executeMixedSsaMedicarePayment,
+  isCanonicalTaxParticipant, isConsumerDebtOriginalParticipant,
   isDomainMechanicsParticipant, isMixedMedicareAuthorityParticipant, isQualifiedHouseholdMedicareFrontier, isSsaMedicareAuthorityParticipant,
   isOwnedHouseholdCallbackParticipant, registerHouseholdCallbackOwner, stageMixedMedicareNonmonetaryDue, type AuthoritativeState,
   type indexHouseholdMedicareFrontier } from "../../../../state/index.js";
@@ -125,6 +126,9 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   }
   for (const participant of participants) {
     if (isMixedMedicareAuthorityParticipant(participant)) continue;
+    // These factories own debt and tax work only. Their actual BANK work
+    // still participates in the same cash contention checks as Medicare.
+    if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant)) continue;
     if (isDomainMechanicsParticipant(participant)) {
       const input = participant.economicInputs as DomainMechanicsInput;
       if (input.operations.every(operation => operation.kind === "sale" &&
