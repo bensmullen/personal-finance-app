@@ -184,7 +184,7 @@ it("keeps a lost durable intent acknowledgement from reaching spawn", async () =
 });
 
 it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-enforcement", "denied-enforcement",
-  "stale-enforcement", "mismatched-enforcement"])(
+  "stale-enforcement", "mismatched-enforcement", "unsupported-publication", "revoked-publication", "substituted-at-effect"])(
   "composes an actual prepared linked worktree and reconciles the worker receipt (%s)", async (mode) => {
     const root = newRoot();
     const f = harness(root, "implementation", mode);
@@ -208,10 +208,20 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
       configDigest, receipt: "absent", model: "gpt-6.2-sol", reasoning: "medium" };
     Object.assign(f.request, { workerTask });
     const witness = f.host.writerAdmission;
+    let witnessReads = 0;
     if (mode === "missing-enforcement") Object.assign(f.host, { writerAdmission: undefined });
     if (mode === "denied-enforcement") f.denied.add("supervised_exec_writer_admission");
     if (mode === "stale-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), expiresAt: 1 });
     if (mode === "mismatched-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), binding: digest("other-task") });
+    if (mode === "unsupported-publication") f.host.writerAdmission = (binding) => ({ ...witness(binding), publication: "unknown" });
+    if (mode === "revoked-publication" || mode === "substituted-at-effect") {
+      f.host.writerAdmission = (binding) => {
+        const current = witness(binding);
+        if (++witnessReads === 1) return current;
+        return mode === "revoked-publication" ? { ...current, publication: "unknown" }
+          : { ...current, effectiveHooks: digest("substituted-effective-hooks") };
+      };
+    }
     if (mode === "admitted-writer") {
       const bodyFile = join(root, "synthetic-issue");
       writeFileSync(bodyFile, body);
@@ -229,6 +239,16 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
     }));
     const before = f.ledger.summary().records;
     const result = await run(f);
+    if (mode === "unsupported-publication" || mode === "revoked-publication" || mode === "substituted-at-effect") {
+      const beforeReservation = mode === "unsupported-publication";
+      expect(result).toMatchObject({ status: "HELD", phase: beforeReservation ? "ADMISSION" : "FINAL_PREFLIGHT",
+        reservationId: beforeReservation ? null : "fixture-reservation", reason: mode === "substituted-at-effect"
+          ? "WRITER_ADMISSION_ENFORCEMENT_CHANGED" : "NATIVE_PUBLICATION_UNSUPPORTED" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      if (beforeReservation) expect(f.ledger.summary().records).toBe(before);
+      else expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "ambiguous", billed: null });
+      return;
+    }
     if (mode.endsWith("-enforcement")) {
       expect(result).toMatchObject({ status: "HELD", phase: "ADMISSION", reservationId: null,
         reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE" });

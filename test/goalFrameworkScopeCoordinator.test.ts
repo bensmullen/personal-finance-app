@@ -102,7 +102,7 @@ it.each([
       limits: { wallMs: 45_000, workerMs: 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: 750,
         requestMs: 2000, intervalMs: 5, ciPolls: scenario === "pending-ci" ? 2 : 5, callbackPolls: 5,
         requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
-    const receipts: { head: string; digest: string }[] = [];
+    const receipts: { head: string; digest: string; owner: string }[] = [];
     const downloads: string[] = [];
     const allocations: string[] = [];
     const amendments: string[] = [];
@@ -114,7 +114,6 @@ it.each([
     const operatorStop = new AbortController();
     const syncKickoff = () => writeFileSync(join(dir, "pilot-provider.json"), JSON.stringify({ branch, issue, body, routes }));
     syncKickoff();
-    writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
     const at = () => Date.now();
     const snapshot = (revision: number, head: string, repair: unknown = null) => {
       const now = at();
@@ -205,14 +204,28 @@ it.each([
         Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: subject.revision, goal_issue: goal.issue,
           goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
         if (role === "implementation") {
-          writeFileSync(join(root, "receipt"), JSON.stringify({ WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: subject.head,
-            TASK_IDENTITY: "issue:" + repository + "#" + issue, TASK_ISSUE: { number: issue, sha256: sha256(body) },
-            ACTIVE: false, PREPARED: false, SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: id }));
+          const savedBody = join(root, "composed-saved-issue.md");
+          writeFileSync(savedBody, body);
+          writeFileSync(join(root, "composed-worker.json"), JSON.stringify({ path: writer, remote, body: savedBody,
+            repair: repairs, session: `fixture-thread-${repairs}`, policy: join(target, ".codex/hooks/pfm-policy.py"),
+            entry: join(target, ".codex/hooks/pfm-hook-entry.py") }));
         }
         return { allocation, approval: ref("allocation-" + id) };
       },
-      checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
-        receipts.push({ head: observation.head, digest: observation.receipt.digest });
+      start({ binding, pid, thread }: Parameters<typeof f.host.start>[0]) {
+        const number = /^pilot-implementation-(\d+)$/.exec(binding.reservationId)?.[1];
+        if (thread !== (number === undefined ? "fixture-thread" : `fixture-thread-${number}`)) return null;
+        return f.host.start({ binding, pid, thread: "fixture-thread" });
+      },
+      checkpoint({ observation }: { observation: { head: string; receipt: { digest: string; owner: string } } }) {
+        const runtime = join(target, ".codex/runtime");
+        const pointer = JSON.parse(readFileSync(join(runtime, "latest-task.json"), "utf8"));
+        const bytes = readFileSync(join(runtime, pointer.path));
+        expect(sha256(bytes)).toBe(observation.receipt.digest);
+        expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ ACTIVE: false, PREPARED: false,
+          ADMISSION_TOOL_USE_ID: "fixture-native-first-edit", SESSION_ID: observation.receipt.owner });
+        expect(git(target, "log", "-1", "--format=%B")).toBe("Fixture implementation");
+        receipts.push({ head: observation.head, digest: observation.receipt.digest, owner: observation.receipt.owner });
         return { disposition: "published", head: observation.head, remoteHead: git(remote, "rev-parse", "refs/heads/" + branch),
           receipt: observation.receipt.digest, evidence: ref("publication-" + observation.head) };
       },
@@ -289,9 +302,10 @@ it.each([
         }
         recorded.correction.history.count = repairs;
         const { checkpoint } = recorded.correction;
-        recorded.plan.implementer = "fixture-thread";
-        checkpoint.receipt.owner = "fixture-thread";
-        checkpoint.context.receipt.receipt_owner = "fixture-thread";
+        const owner = receipts.at(-1)!.owner;
+        recorded.plan.implementer = owner;
+        checkpoint.receipt.owner = owner;
+        checkpoint.context.receipt.receipt_owner = owner;
         checkpoint.context.receipt.directory = target;
         checkpoint.context.checkpoint.task_revision = subject.revision;
         checkpoint.context.receipt.issue_body_digest = sha256(body);

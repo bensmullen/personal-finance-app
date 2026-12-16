@@ -96,10 +96,11 @@ export function harness(root: string, role: "implementation" | "review", mode = 
   // observations of the private host, approved role, and synthetic provider.
   const verify = (boundary: string) => !denied.has(boundary);
   const ledger = openResourceLedger({ ...config, verify, initialize: true });
+  const writerWitnessExpiry = Date.now() + 300_000;
   const host = {
     verify,
     writerAdmission: (binding: unknown) => ({ binding: digest(binding), effectiveHooks: digest("fixture-hooks"),
-      evidence: ref("fixture-writer-enforcement"), expiresAt: Date.now() + 300_000,
+      evidence: ref("fixture-writer-enforcement"), expiresAt: writerWitnessExpiry, publication: "pre_effect_no_prompt",
       firstWrite: "tool_event_bound_to_active_receipt", missingHook: "blocked_before_effect",
       timeoutOrError: "blocked_before_effect", rejectedWrite: "blocked_before_effect" }),
     foreground: () => ref("fixture-foreground"),

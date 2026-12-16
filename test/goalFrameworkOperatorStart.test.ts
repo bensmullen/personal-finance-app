@@ -77,7 +77,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
 
   it('refuses changed target controls and ambiguous local refs before helper effects', () => {
     const f = fixture(); success(f.invoke());
-    for (const control of ['.codex/config.toml', '.codex/hooks/pfm-policy.py']) {
+    for (const control of ['.codex/config.toml', '.codex/hooks/pfm-policy.py', '.codex/hooks/pfm-hook-entry.py']) {
       const path = join(f.request.target, control);
       const original = readFileSync(path);
       writeFileSync(path, '# changed effective hooks\n');
@@ -89,6 +89,32 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
     expect(existsSync(f.capture)).toBe(false);
   }, 20000);
 
+  it.each(['source', 'target'])('refuses a missing or substituted entry in the %s worktree', (side) => {
+    const f = fixture();
+    if (side === 'target') success(f.invoke());
+    const directory = side === 'source' ? f.checkout : f.request.target;
+    const entry = '.codex/hooks/pfm-hook-entry.py';
+    const path = join(directory, entry);
+    const source = readFileSync(path);
+    rmSync(path);
+    expect(f.invoke().status).not.toBe(0);
+    writeFileSync(path, source);
+    writeFileSync(path, '# substituted entry\n');
+    expect(f.invoke().status).not.toBe(0);
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
+  it('refuses a clean published target whose entry differs from reviewed main', () => {
+    const f = fixture();
+    success(f.invoke());
+    const entry = '.codex/hooks/pfm-hook-entry.py';
+    writeFileSync(join(f.request.target, entry), '# substituted entry\n');
+    f.run(f.request.target, 'add', '--', entry);
+    f.run(f.request.target, 'commit', '-m', 'Substitute target entry');
+    expect(f.invoke(f.published()).stderr).toContain('TARGET_CONTROL_VERSION');
+    expect(existsSync(f.capture)).toBe(false);
+  }, 20000);
+
   it('refuses missing, substituted and extra launch profile settings before effects', () => {
     const f = fixture();
     const { profile } = f.request;
@@ -97,6 +123,7 @@ describe('GF-06 operator exact-input start (synthetic host, never a model sessio
       { model: 'unreviewed-model' }, { model_reasoning_effort: 'high' }, { approvals_reviewer: 'user' },
       { sandbox: 'read-only' }, { approval_policy: 'never' }, { no_daemon: false },
       { config_blob: '0'.repeat(40) }, { additional_config: 'features.hooks=false' },
+      { config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6' },
     ];
     for (const change of substitutions) {
       expect(f.invoke({ profile: { ...profile, ...change } }).stderr).toContain('LAUNCH_PROFILE');

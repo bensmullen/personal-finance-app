@@ -12,7 +12,7 @@ const quote = (value) => JSON.stringify(value);
 const profile = {
   model: 'gpt-6.2-sol', model_reasoning_effort: 'medium', approvals_reviewer: 'auto_review',
   sandbox: 'workspace-write', approval_policy: 'on-request', no_daemon: true,
-  config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6',
+  config_blob: '089bb7bc0ed83861d4e59d46df9a1edc737d53df',
 };
 
 // All transport substitutions live exclusively in the test fixture. Production
@@ -25,6 +25,7 @@ export function operatorHost(parent) {
   cpSync(join(repo, 'tools/codex/goal-framework'), join(f.checkout, 'tools/codex/goal-framework'), { recursive: true });
   cpSync(join(repo, 'tools/codex/bootstrap-pr.sh'), join(f.checkout, 'tools/codex/bootstrap-pr.sh'));
   cpSync(join(repo, '.codex/hooks/pfm-policy.py'), join(f.checkout, '.codex/hooks/pfm-policy.py'));
+  cpSync(join(repo, '.codex/hooks/pfm-hook-entry.py'), join(f.checkout, '.codex/hooks/pfm-hook-entry.py'));
   cpSync(join(repo, '.codex/config.toml'), join(f.checkout, '.codex/config.toml'));
   f.run(f.checkout, 'add', '.');
   f.run(f.checkout, 'commit', '-m', 'reviewed operator fixture source');

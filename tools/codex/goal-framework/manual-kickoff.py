@@ -26,10 +26,11 @@ WEB = f'https://github.com/{REPOSITORY}'
 API = f'https://api.github.com/repos/{REPOSITORY}'
 ORIGINS = {WEB, WEB + '.git', f'git@github.com:{REPOSITORY}.git', f'ssh://git@github.com/{REPOSITORY}.git'}
 POLICY = '.codex/hooks/pfm-policy.py'
+ENTRY = '.codex/hooks/pfm-hook-entry.py'
 BOOTSTRAP = 'tools/codex/bootstrap-pr.sh'
 CONFIG = '.codex/config.toml'
 KICKOFF = 'tools/codex/goal-framework/manual-kickoff.py'
-CONTROL_FILES = (POLICY, BOOTSTRAP, CONFIG, KICKOFF)
+CONTROL_FILES = (POLICY, ENTRY, BOOTSTRAP, CONFIG, KICKOFF)
 MODEL = 'gpt-6.2-sol'
 EFFORTS = ('low', 'medium', 'high')
 TRANSPORTS = ('pointer', 'inline')
@@ -464,7 +465,7 @@ def verify_target(request, host, controls, paths, expected, identity):
                 'REVERT_HEAD', 'sequencer', 'BISECT_LOG', 'AUTO_MERGE', 'index.lock')), 'TARGET_OPERATION_IN_PROGRESS')
     require(not git_read(host, root, 'status', '--porcelain=v1', '--untracked-files=all', '--ignore-submodules=none'),
             'TARGET_DIRTY')
-    verify_controls(host, root, expected, {path: controls[path] for path in (CONFIG, POLICY)})
+    verify_controls(host, root, expected, {path: controls[path] for path in (CONFIG, POLICY, ENTRY)})
     upstream = git_text(host, root, 'for-each-ref', '--format=%(upstream)', f'refs/heads/{request.branch}')
     require(upstream == (f'refs/remotes/origin/{request.branch}' if request.mode == 'resume' else ''), 'TARGET_UPSTREAM')
     if request.mode == 'resume':

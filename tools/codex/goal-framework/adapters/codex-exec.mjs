@@ -189,10 +189,10 @@ function workerSubject(request, verify) {
 }
 
 function writerAdmission(request, host, previous) {
-  const { runtime, workerTask: task, preflightMs, wallMs, cleanupMs } = request;
-  const target = { runtime, task, preflightMs, wallMs, cleanupMs };
-  const witness = previous ?? host.writerAdmission?.(structuredClone(target));
-  const required = 'binding effectiveHooks evidence expiresAt firstWrite missingHook timeoutOrError rejectedWrite';
+  const { role, runtime, workerTask: task, preflightMs, wallMs, cleanupMs } = request;
+  const target = { role, runtime, task, preflightMs, wallMs, cleanupMs };
+  const witness = host.writerAdmission?.(structuredClone(target));
+  const required = 'binding effectiveHooks evidence expiresAt firstWrite missingHook timeoutOrError rejectedWrite publication';
   check(fields(witness, required) && witness.binding === digest(target) && hash(witness.effectiveHooks) &&
     positive(witness.expiresAt) && Date.now() + preflightMs + wallMs + cleanupMs < witness.expiresAt &&
     witness.firstWrite === 'tool_event_bound_to_active_receipt' &&
@@ -201,6 +201,10 @@ function writerAdmission(request, host, previous) {
   resourceRef(witness.evidence);
   check(host.verify('supervised_exec_writer_admission', { ...target, witness }) === true,
     'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
+  check(witness.publication === 'pre_effect_no_prompt' &&
+    host.verify('supervised_exec_publication_enforcement', { ...target, witness }) === true,
+  'NATIVE_PUBLICATION_UNSUPPORTED');
+  check(!previous || same(previous, witness), 'WRITER_ADMISSION_ENFORCEMENT_CHANGED');
   return structuredClone(witness);
 }
 

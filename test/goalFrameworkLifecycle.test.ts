@@ -1107,9 +1107,15 @@ function offlineBootstrap(git: GitFixture, f: ReturnType<typeof fixture>, fault?
 
 function actualHook(git: GitFixture, target: string, issue: string) {
   const policy = realpathSync(new URL("../.codex/hooks/pfm-policy.py", import.meta.url));
+  const entry = realpathSync(new URL("../.codex/hooks/pfm-hook-entry.py", import.meta.url));
+  const launch = `import runpy, sys
+from pathlib import Path
+entry, policy, root = sys.argv[1:]
+sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
   return (hook_event_name: string, session_id: string, turn_id: string, fields: Record<string, unknown>): HookResponse => {
-    const stdout = execFileSync(git.python, ["-I", "-B", policy], {
-      cwd: target, env: { ...git.hookEnv, PFM_POLICY_TEST_ISSUE_BODY_FILE: issue }, encoding: "utf8", timeout: 5000,
+    const args = hook_event_name === "PreToolUse" ? ["-c", launch, entry, policy, target] : [policy];
+    const stdout = execFileSync(git.python, ["-I", "-B", ...args], {
+      cwd: target, env: { ...git.hookEnv, PFM_POLICY_TEST_ISSUE_BODY_FILE: issue }, encoding: "utf8", timeout: 9000,
       input: JSON.stringify({ hook_event_name, session_id, turn_id, cwd: target, ...fields }),
     });
     return JSON.parse(stdout) as HookResponse;
@@ -1203,6 +1209,20 @@ function prepareWithActualHook<T>(git: GitFixture, f: ReturnType<typeof fixture>
   const startedSession = hook("SessionStart", worker, "hook-turn", {});
   expect(startedSession.hookSpecificOutput?.additionalContext).toContain(
     `root=${target} branch=${branch} head=${git.main} dirty=no linked_worktree=yes`);
+  if (exerciseRefusals) {
+    const mainRef = "refs/heads/main";
+    const stale = git.run(git.checkout, "commit-tree", `${git.main}^{tree}`, "-p", git.main, "-m", "Moved remote main");
+    for (const remoteMain of [stale, null]) {
+      try {
+        git.run(git.checkout, "--git-dir", git.remote, "update-ref", ...(remoteMain ? [mainRef, remoteMain] : ["-d", mainRef]));
+        expect(hook("UserPromptSubmit", worker, "hook-turn", { prompt: handoff.prompt }))
+          .toMatchObject({ decision: "block", reason: expect.stringContaining("unpublished bootstrap base") });
+        expect(observe().receipt.status).toBe("absent");
+      } finally {
+        git.run(git.checkout, "--git-dir", git.remote, "update-ref", mainRef, git.main);
+      }
+    }
+  }
   const submitted = hook("UserPromptSubmit", worker, "hook-turn", { prompt: handoff.prompt });
   expect(submitted.hookSpecificOutput?.additionalContext).toContain("authorization accepted");
   const observation: ReturnType<typeof f.prepare>["observation"] = observe();
@@ -1264,10 +1284,11 @@ function prepareWithActualHook<T>(git: GitFixture, f: ReturnType<typeof fixture>
     mutationCalls: () => mutationCalls,
     mutation(sessionId: string, turnId: string, path: string) {
       mutationCalls++;
-      return hook("PreToolUse", sessionId, turnId, { tool_name: "apply_patch",
+      return hook("PreToolUse", sessionId, turnId, { tool_name: "apply_patch", tool_use_id: `fixture-edit-${mutationCalls}`,
         tool_input: { command: `*** Begin Patch\n*** Update File: ${path}\n@@\n-original\n+changed\n*** End Patch` } });
     },
-    malformedMutation: () => hook("PreToolUse", worker, "hook-turn", { tool_name: "apply_patch", tool_input: {} }),
+    malformedMutation: () => hook("PreToolUse", worker, "hook-turn",
+      { tool_name: "apply_patch", tool_use_id: "fixture-malformed", tool_input: {} }),
     permission: (sessionId: string) => hook("PermissionRequest", sessionId, "hook-turn",
       { tool_name: "Bash", tool_input: { command: `git push origin ${branch}` } }),
     setRemote(sha: string | null) {

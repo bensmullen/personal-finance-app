@@ -45,7 +45,7 @@ exec ${quoted(realGit)} "$@"
 export GIT_ALLOW_PROTOCOL=file
 if [ "$1" = ls-remote ]; then
   if [ "$#" = 4 ] && [ "$2" = --exit-code ] && [ "$3" = origin ] &&
-      [[ "$4" =~ ^refs/heads/(codex|agent)/[A-Za-z0-9_./-]+$ ]]; then
+      [[ "$4" = refs/heads/main || "$4" =~ ^refs/heads/(codex|agent)/[A-Za-z0-9_./-]+$ ]]; then
     exec ${quoted(realGit)} -c ${quoted(`url.${remote}.insteadOf=${origin}`)} "$@"
   fi
   exit 126
