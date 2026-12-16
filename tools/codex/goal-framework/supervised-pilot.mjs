@@ -166,6 +166,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     attest('supervised_pilot_live_adapters', { fixed, foreground, workflows }, 'PILOT_LIVE_ADAPTERS_REQUIRED');
     const execHost = {
       verify, foreground: () => host.foreground(), workerGitHubToken: () => workerToken,
+      writerAdmission: (binding) => host.writerAdmission?.(binding),
       start: (input) => host.start(input), reconcile: (input) => host.reconcile(input),
       checkpoint: (input) => host.checkpoint(input), preparationState: (input) => host.preparationState(input),
     };

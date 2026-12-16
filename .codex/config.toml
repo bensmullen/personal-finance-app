@@ -56,7 +56,15 @@ additionalContextLimit = 800
 matcher = "*"
 [[hooks.PreToolUse.hooks]]
 type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
+command = '''
+root=$PWD
+while [ "$root" != / ] && [ ! -e "$root/.git" ]; do root=${root%/*}; root=${root:-/}; done
+if [ "$root" = / ] || [ ! -f "$root/.codex/hooks/pfm-hook-entry.py" ] || ! command -v python3 >/dev/null; then
+  echo 'HOOK_ENTRY_UNAVAILABLE: run in the prepared PFM worktree with Python 3.' >&2
+  exit 2
+fi
+exec python3 -I "$root/.codex/hooks/pfm-hook-entry.py"
+'''
 timeout = 10
 statusMessage = "Enforcing PFM edit and execution policy"
 

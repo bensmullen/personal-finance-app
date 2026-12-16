@@ -22,7 +22,7 @@ const approvedProfile = Object.freeze({
   sandbox: 'workspace-write',
   approval_policy: 'on-request',
   no_daemon: true,
-  config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6',
+  config_blob: '089bb7bc0ed83861d4e59d46df9a1edc737d53df',
 });
 const check = (ok, code) => { if (!ok) throw new Error(code); };
 const present = (path) => lstatSync(path, { throwIfNoEntry: false });
@@ -256,7 +256,7 @@ function sources(r, featureHead = r.head, refError = 'REMOTE_PINS') {
   check(read('rev-parse', 'HEAD') === r.main && read('status', '--porcelain=v1', '--untracked-files=all') === '', 'MERGED_SOURCE');
   check(read('rev-parse', `${r.main}:.codex/config.toml`) === approvedProfile.config_blob, 'PROFILE_CONFIG_PIN');
   check(fileURLToPath(import.meta.url) === join(r.source, 'tools/codex/goal-framework/adapters/operator-task-start.mjs'), 'INSTALLED_SOURCE');
-  const controls = ['.codex/config.toml', '.codex/hooks/pfm-policy.py', 'tools/codex/bootstrap-pr.sh',
+  const controls = [...targetControls,
     ...['adapters/operator-task-start.mjs', 'adapters/bootstrap-host.mjs', 'authorization.mjs', 'workspace.mjs',
       'contracts.mjs', 'resources.mjs', 'schemas/v1.mjs'].map((path) => `tools/codex/goal-framework/${path}`)];
   for (const path of controls) {
@@ -276,10 +276,13 @@ function sources(r, featureHead = r.head, refError = 'REMOTE_PINS') {
   return { read, owner };
 }
 
+const targetControls = ['.codex/config.toml', '.codex/hooks/pfm-policy.py',
+  '.codex/hooks/pfm-hook-entry.py', 'tools/codex/bootstrap-pr.sh'];
+
 function inspectTarget(r, parsed, expectedReceipt, expectedRuntime) {
   if (!present(r.target)) return null;
   const read = gitReader(r, r.target);
-  for (const path of ['.codex/config.toml', '.codex/hooks/pfm-policy.py', 'tools/codex/bootstrap-pr.sh']) {
+  for (const path of targetControls) {
     const merged = command(r.git, ['-C', r.source, 'show', `${r.main}:${path}`]);
     check(readBoundedFile(join(r.target, path), 512 * 1024).equals(merged)
       && command(r.git, ['-C', r.target, 'show', `HEAD:${path}`]).equals(merged), 'TARGET_CONTROL_VERSION');
