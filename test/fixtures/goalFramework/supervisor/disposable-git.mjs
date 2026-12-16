@@ -51,8 +51,8 @@ if [ "$1" = ls-remote ]; then
   exit 126
 fi
 case "$1" in
-  --no-optional-locks) [ "$2" = status ] || exit 126 ;;
-  rev-parse|symbolic-ref|status|diff|diff-tree|ls-files|show|log|merge-base|worktree|check-ref-format|for-each-ref)
+  --no-optional-locks) [[ "$2" = status || "$2" = diff ]] || exit 126 ;;
+  rev-parse|symbolic-ref|status|diff|diff-tree|ls-files|ls-tree|show|log|merge-base|worktree|check-ref-format|for-each-ref)
     if [ "$1" = worktree ] && [ "$2" != list ]; then exit 126; fi ;;
   config) [ "$2" = --null ] && [[ "$3" = --list || "$3" = --get-all ]] || exit 126 ;;
   remote) [ "$2" = get-url ] || exit 126 ;;
