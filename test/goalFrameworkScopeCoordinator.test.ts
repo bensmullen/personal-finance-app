@@ -227,7 +227,7 @@ it.each([
         expect(git(target, "log", "-1", "--format=%B")).toBe("Fixture implementation");
         receipts.push({ head: observation.head, digest: observation.receipt.digest, owner: observation.receipt.owner });
         return { disposition: "published", head: observation.head, remoteHead: git(remote, "rev-parse", "refs/heads/" + branch),
-          receipt: observation.receipt.digest, evidence: ref("publication-" + observation.head) };
+          receipt: observation.receipt.digest, firstWrite: "fixture-native-first-edit", evidence: ref("publication-" + observation.head) };
       },
       reconcile({ binding, facts }: { binding: { reservationId: string }; facts: { terminal: string; reaped: boolean } }) {
         if (!facts.reaped || facts.terminal !== "turn.completed") return null;
@@ -1164,12 +1164,11 @@ async function prepareExecRepair(root: string, f: ReturnType<typeof harness>, at
     goal_issue: task.goal.issue, goal_revision: task.goal.revision, goal_control_digest: task.goal.control,
     lineage_id: task.lineage, max_admitted_model_calls: 1,
   });
-  writeFileSync(join(root, "receipt"), JSON.stringify({
-    WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: pins.head, TASK_IDENTITY: `issue:${repository}#${task.issue}`,
-    TASK_ISSUE: { number: task.issue, sha256: task.body.digest }, ACTIVE: false, PREPARED: false,
-    SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: "repair-grant-" + attempt,
-  }));
-  writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
+  const savedBody = join(gitRoot, "saved-repair.md");
+  writeFileSync(savedBody, subject.issue.body);
+  writeFileSync(join(root, "repair-publication.json"), JSON.stringify({ path: writer, remote, body: savedBody,
+    repair: attempt, previousLine: "published work", policy: join(target, ".codex/hooks/pfm-policy.py"),
+    entry: join(target, ".codex/hooks/pfm-hook-entry.py") }));
   return { task, target, remote };
 }
 
@@ -1195,7 +1194,7 @@ it("composes actual restart preflight and published receipts under the cumulativ
         checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
           const remoteHead = git(target, "ls-remote", remote, "refs/heads/" + branch).split("\t")[0]?.trim();
           return { disposition: "published", receipt: observation.receipt.digest, head: observation.head,
-            remoteHead, evidence: ref("published-repair") };
+            remoteHead, firstWrite: "fixture-native-first-edit", evidence: ref("published-repair") };
         },
       };
       const launch = () => executeSupervisedCodex(f.request, host, AbortSignal.timeout(20_000));

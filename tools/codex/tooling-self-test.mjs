@@ -696,7 +696,8 @@ for (const drift of ["tracked", "untracked", "staged", "index flag", "published 
   "admitted writer can checkpoint and close at the published head");
 }
 
-for (const fault of ["issue", "git", "process", "broken-output", "empty-output", "failed-child", "missing-ack", "pointer-write", "record-write"]) {
+for (const fault of ["issue", "git", "process", "residual-group", "early-exit-pipe", "oversized-policy", "oversized-git",
+  "broken-output", "empty-output", "failed-child", "missing-ack", "pointer-write", "record-write"]) {
   const f = recoveryFixture({ initial: "prepared" });
   const runtime = path.join(f.repository, ".codex/runtime");
   const latest = path.join(runtime, "latest-task.json");
@@ -706,6 +707,18 @@ for (const fault of ["issue", "git", "process", "broken-output", "empty-output",
   const options = { seconds: 0.8, env: {} };
   const scripts = {
     process: "import time; time.sleep(60)",
+    "residual-group": `import os, time
+if os.fork() == 0:
+    os.close(0); os.close(1); os.close(2)
+    time.sleep(2)
+    os._exit(0)
+print('{"pfm_policy_result":"pass"}')`,
+    "early-exit-pipe": `import os, time
+if os.fork() == 0:
+    time.sleep(2)
+    os._exit(0)
+print('{"pfm_policy_result":"pass"}')`,
+    "oversized-policy": "print('x' * 16384)",
     "broken-output": "print('{')",
     "empty-output": "print('{}')",
     "failed-child": "import sys; sys.exit('PRIVATE_CHILD_ERROR')",
@@ -715,7 +728,11 @@ for (const fault of ["issue", "git", "process", "broken-output", "empty-output",
     options.child = path.join(f.directory, "policy-child.py");
     fs.writeFileSync(options.child, scripts[fault]);
   } else if (fault === "git") {
-    fs.writeFileSync(path.join(f.directory, "bin/git"), "#!/bin/sh\nsleep 60\n", { mode: 0o755 });
+    fs.writeFileSync(path.join(f.directory, "bin/git"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  } else if (fault === "oversized-git") {
+    options.seconds = 3;
+    fs.writeFileSync(path.join(f.directory, "bin/git"), `#!/bin/sh\nexec python3 -c 'import sys; sys.stderr.write("x" * (5 * 1024 * 1024))'\n`,
+      { mode: 0o755 });
   } else if (fault === "issue") {
     const fifo = path.join(f.directory, "stalled-issue");
     mustRun("mkfifo", [fifo]);
@@ -726,10 +743,14 @@ for (const fault of ["issue", "git", "process", "broken-output", "empty-output",
   }
   const started = performance.now();
   const result = f.entry(options);
-  if (["pointer-write", "record-write"].includes(fault)) {
+  if (fault === "oversized-git") {
+    assert(result.status === 0 && JSON.parse(result.stdout).hookSpecificOutput?.permissionDecisionReason.includes("HOOK_GIT_OUTPUT_LIMIT"),
+      "actual entry bounds Git stderr and explicitly denies");
+  } else if (["pointer-write", "record-write"].includes(fault)) {
     assert(JSON.parse(result.stdout).hookSpecificOutput?.permissionDecision === "deny", "partial persistence explicitly denies " + fault);
   } else {
-    const reason = ["git", "issue", "process"].includes(fault) ? "HOOK_DEADLINE" :
+    const reason = ["git", "issue", "process", "early-exit-pipe"].includes(fault) ? "HOOK_DEADLINE" :
+      fault === "residual-group" ? "HOOK_CLEANUP_UNVERIFIED" :
       fault === "failed-child" ? "HOOK_CHILD_FAILED" : fault === "missing-ack" ? "WRITER_ADMISSION_ACK_MISSING" : "HOOK_OUTPUT_INVALID";
     assert(result.status === 2 && result.stderr.includes(reason) && !result.stderr.includes("PRIVATE_CHILD_ERROR") &&
       performance.now() - started < 4000, "bounded native refusal for " + fault);
@@ -749,6 +770,57 @@ for (const tamper of ["pointer", "state"]) {
     "missing pointer or mismatched state hash must block writer admission");
   assert(f.invoke("Stop", { last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" })
     .decision === "block", "ambiguous receipt must never accept COMPLETE");
+}
+
+{
+  const f = recoveryFixture({ initial: "prepared" });
+  const shell = command => ({ tool_name: "Bash", tool_input: { command } });
+  const allowed = (command, id) => JSON.stringify(JSON.parse(f.entry({ extra: { ...shell(command), tool_use_id: id } }).stdout)) === "{}";
+  const denied = (command, reason) => JSON.parse(f.entry({ extra: shell(command) }).stdout)
+    .hookSpecificOutput?.permissionDecisionReason?.includes(reason);
+  const branch = "codex/policy-self-test";
+  const ref = "refs/heads/" + branch;
+  const push = "git push -u origin " + branch;
+  const add = "git add -- src/allowed.ts";
+  const commit = "git commit -m 'ordinary publication'";
+  assert(JSON.stringify(JSON.parse(f.entry().stdout)) === "{}", "publication fixture starts with actual admission");
+  f.dirty();
+  f.git("update-index", "--assume-unchanged", "src/allowed.ts");
+  assert(denied(add, "hidden"), "stage refuses an index that hides worktree changes");
+  f.git("update-index", "--no-assume-unchanged", "src/allowed.ts");
+  f.git("config", "remote.origin.mirror", "true");
+  assert(denied(add, "unsafe Git configuration") && denied(push, "unsafe Git configuration"), "unsafe config blocks stage and publication");
+  f.git("config", "--unset", "remote.origin.mirror");
+  f.git("config", "branch." + branch + ".merge", "refs/heads/main");
+  assert(denied(add, "tracking branch differs"), "configured tracking drift blocks stage");
+  f.git("config", "branch." + branch + ".merge", ref);
+  const outOfScope = path.join(f.repository, "src/outside.ts");
+  fs.appendFileSync(outOfScope, "// foreign staged work\n");
+  f.git("add", "src/outside.ts");
+  assert(denied(commit, "out-of-scope path"), "commit refuses foreign staged work");
+  f.git("restore", "--staged", "--worktree", "src/outside.ts");
+  assert(allowed(add, "stage"), "exact stage is admissible after restoring fixture state");
+  f.git("add", "--", "src/allowed.ts");
+  assert(allowed(commit, "commit"), "exact non-WIP commit is admissible");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("commit", "-m", "ordinary publication");
+  const head = f.git("rev-parse", "HEAD");
+  assert(denied("git push -u origin :", "must explicitly target") &&
+    denied("git push -u origin HEAD:refs/heads/other", "push may target only the current task branch"),
+  "malformed and well-formed wrong-ref publication are distinguished");
+  assert(allowed(push, "ordinary-push"), "real entry admits ordinary feature push");
+  f.git("push", "-u", "origin", branch);
+  const complete = () => f.invoke("Stop", { last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" });
+  const pointer = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const active = fs.readFileSync(pointer, "utf8");
+  mustRun("git", ["--git-dir", f.remote, "update-ref", ref, base, head]);
+  assert(complete().reason.includes("live origin tracking branch") && fs.readFileSync(pointer, "utf8") === active,
+    "lost remote acknowledgement preserves work and keeps the active receipt despite matching local tracking");
+  mustRun("git", ["--git-dir", f.remote, "update-ref", ref, head, base]);
+  assert(complete().continue === true, "exact live ref and non-WIP commit allow Stop to seal closure");
+  const record = JSON.parse(fs.readFileSync(path.join(path.dirname(pointer), JSON.parse(fs.readFileSync(pointer)).path)));
+  assert(record.CLOSED_HEAD === head && record.STOP_DISPOSITION === "published" && !record.ACTIVE &&
+    record.ADMISSION_TOOL_USE_ID === "native-patch", "closed receipt binds first-write identity and published commit");
 }
 
 {

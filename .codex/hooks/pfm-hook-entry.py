@@ -7,6 +7,7 @@ import os
 import re
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -57,6 +58,9 @@ def write_pipe(fd, data, deadline):
 
 def read_record(path, limit):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Receipt is not a regular file")
         data = file.read(limit + 1)
     if len(data) > limit:
         raise ValueError("Receipt too large")
@@ -67,10 +71,14 @@ def verify_writer(result, payload, root):
     runtime = root / ".codex" / "runtime"
     name = f"{payload['session_id']}-{payload['turn_id']}.json"
     try:
-        pointer = json.loads(read_record(runtime / "latest-task.json", 2048))
+        if runtime.is_symlink() or runtime.parent.is_symlink():
+            raise ValueError("Receipt directory is aliased")
+        pointer_bytes = read_record(runtime / "latest-task.json", 2048)
+        pointer = json.loads(pointer_bytes)
         data = read_record(runtime / name, INPUT_BYTES)
         state = json.loads(data)
         if (pointer != {"path": name, "sha256": hashlib.sha256(data).hexdigest()} or
+                pointer_bytes != read_record(runtime / "latest-task.json", 2048) or
                 state.get("ACTIVE") is not True or state.get("PREPARED") is not False or
                 state.get("WORKTREE") != str(root) or state.get("SESSION_ID") != payload["session_id"] or
                 state.get("TURN_ID") != payload["turn_id"] or state.get("ADMISSION_TOOL_USE_ID") != payload["tool_use_id"] or
@@ -86,6 +94,8 @@ def interpret(output, payload, root):
         result = json.loads(output)
     except (UnicodeError, ValueError):
         raise Refusal("HOOK_OUTPUT_INVALID: policy child returned malformed JSON.") from None
+    if result == {"pfm_policy_result": "deadline"}:
+        raise TimeoutError()
     if result == {"pfm_policy_result": "pass"}:
         return {}
     if isinstance(result, dict) and set(result) == {"pfm_policy_result", "authorization"} and result["pfm_policy_result"] == "writer":
@@ -100,10 +110,23 @@ def interpret(output, payload, root):
     raise Refusal("HOOK_OUTPUT_INVALID: policy child returned no supported decision or acknowledgement.")
 
 
+def group_absent(pid):
+    # A zero signal only probes. Once wait reaps the leader, the numeric
+    # group ID can be reused and must never be used to deliver a signal.
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
 def run(policy, root, seconds=POLICY_SECONDS):
     deadline = time.monotonic() + seconds
+    work_deadline = deadline - REAP_SECONDS
     try:
-        raw = read_pipe(sys.stdin.fileno(), INPUT_BYTES, deadline)
+        raw = read_pipe(sys.stdin.fileno(), INPUT_BYTES, work_deadline)
         payload = json.loads(raw)
         if not isinstance(payload, dict):
             raise ValueError("Expected event object")
@@ -120,22 +143,28 @@ def run(policy, root, seconds=POLICY_SECONDS):
     cwd = payload.get("cwd")
     if not isinstance(cwd, str) or not cwd.startswith("/") or "\0" in cwd:
         raise Refusal("HOOK_INPUT_INVALID: expected an absolute local tool working directory.")
-    remaining(deadline)
-    child = subprocess.Popen([sys.executable, "-I", str(policy), "--pre-tool-entry", str(deadline), str(root)],
+    remaining(work_deadline)
+    child = subprocess.Popen([sys.executable, "-I", str(policy), "--pre-tool-entry", str(work_deadline), str(root)],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         try:
-            write_pipe(child.stdin.fileno(), raw, deadline)
+            write_pipe(child.stdin.fileno(), raw, work_deadline)
         except BrokenPipeError:
             # A child that exits early still has to produce a supported result.
             pass
         finally:
             child.stdin.close()
-        output = read_pipe(child.stdout.fileno(), OUTPUT_BYTES, deadline)
-        if child.wait(timeout=remaining(deadline)) != 0:
+        try:
+            output = read_pipe(child.stdout.fileno(), OUTPUT_BYTES, work_deadline)
+        except ValueError:
+            raise Refusal("HOOK_OUTPUT_INVALID: policy child exceeded the output limit.") from None
+        status = child.wait(timeout=remaining(work_deadline))
+        if not group_absent(child.pid):
+            raise Refusal("HOOK_CLEANUP_UNVERIFIED: reaped policy leader left a residual process group.")
+        if status != 0:
             raise Refusal("HOOK_CHILD_FAILED: PreToolUse policy did not exit successfully.")
         result = interpret(output, payload, root)
-        remaining(deadline)
+        remaining(work_deadline)
         return result
     finally:
         # A None return code means we still own the unreaped group leader.
@@ -146,7 +175,11 @@ def run(policy, root, seconds=POLICY_SECONDS):
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                child.wait(timeout=REAP_SECONDS)
+                child.wait(timeout=remaining(deadline))
+                while not group_absent(child.pid):
+                    if time.monotonic() >= deadline:
+                        raise Refusal("HOOK_DEADLINE_OR_CLEANUP: policy process group drainage is unverified.")
+                    time.sleep(min(0.01, remaining(deadline)))
         finally:
             child.stdout.close()
 

@@ -6,8 +6,10 @@ import json
 import os
 import re
 import secrets
+import selectors
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -32,8 +34,14 @@ TASK_ISSUE_MAX_BYTES = 256 * 1024
 ISSUE_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 ADMISSION_DEADLINE = None
 ADMISSION_ENTRY_ROOT = None
+GIT_STREAM_MAX_BYTES = 4 * 1024 * 1024
+STATE_MAX_BYTES = 1024 * 1024
 REQUIRED_SCALARS = ("TASK_KIND", "TARGET_BRANCH", "DEPENDENCY_POLICY")
 REQUIRED_SECTIONS = ("ALLOWED_PATHS", "OBJECTIVE", "ACCEPTANCE")
+
+
+class GitOutputLimitError(ValueError):
+    pass
 
 
 def emit(value):
@@ -43,8 +51,38 @@ def emit(value):
 
 
 def run_git(args, cwd):
+    command = ["git", *args]
+    if ADMISSION_DEADLINE is None:
+        result = subprocess.run(command, cwd=cwd, capture_output=True)
+        return subprocess.CompletedProcess(command, result.returncode,
+                                           result.stdout.decode("utf-8", errors="surrogateescape"),
+                                           result.stderr.decode("utf-8", errors="surrogateescape"))
     admission_remaining()
-    return subprocess.run(["git", *args], cwd=cwd, text=True, errors="surrogateescape", capture_output=True)
+    # Remain in the entry's owned group, including Git's transport children.
+    # Bound both pipes even when one is continuously ready.
+    with subprocess.Popen(command, cwd=cwd, stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child, selectors.DefaultSelector() as poll:
+        output = {child.stdout: bytearray(), child.stderr: bytearray()}
+        try:
+            for pipe in output:
+                poll.register(pipe, selectors.EVENT_READ)
+            while poll.get_map():
+                for key, _ in poll.select(admission_remaining()):
+                    data = output[key.fileobj]
+                    chunk = os.read(key.fd, min(65536, GIT_STREAM_MAX_BYTES + 1 - len(data)))
+                    if not chunk:
+                        poll.unregister(key.fileobj)
+                    data.extend(chunk)
+                    if len(data) > GIT_STREAM_MAX_BYTES:
+                        raise GitOutputLimitError("Git output exceeded the policy limit")
+            code = child.wait(timeout=admission_remaining())
+        except BaseException:
+            # The outer supervisor owns group cleanup if this child or one of
+            # its descendants does not drain before the same deadline.
+            child.kill()
+            raise
+        stdout, stderr = (data.decode("utf-8", errors="surrogateescape") for data in output.values())
+        return subprocess.CompletedProcess(command, code, stdout, stderr)
 
 
 def admission_remaining():
@@ -95,9 +133,29 @@ def state_path(root, payload):
     tid = str(payload.get("turn_id") or "turn")
     if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", item) for item in (sid, tid)):
         raise ValueError("Invalid hook session or turn identity")
+    return runtime_directory(root) / f"{sid}-{tid}.json"
+
+
+def runtime_directory(root):
     directory = root / ".codex" / "runtime"
-    directory.mkdir(parents=True, exist_ok=True)
-    return directory / f"{sid}-{tid}.json"
+    for part in (directory.parent, directory):
+        part.mkdir(exist_ok=True)
+        if part.is_symlink() or not part.is_dir():
+            raise ValueError("Unsafe runtime receipt directory")
+    return directory
+
+
+def bounded_regular_bytes(path, limit):
+    admission_remaining()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > limit:
+            raise ValueError("Unsafe file type or size")
+        data = file.read(limit + 1)
+        if len(data) != info.st_size:
+            raise ValueError("File changed during bounded read")
+    admission_remaining()
+    return data
 
 
 def load_state(root, payload):
@@ -105,7 +163,7 @@ def load_state(root, payload):
     if not path.exists():
         return None
     try:
-        return json.loads(path.read_text())
+        return json.loads(bounded_regular_bytes(path, STATE_MAX_BYTES))
     except Exception:
         return None
 
@@ -125,11 +183,13 @@ def save_state(root, payload, state, durable=False):
 
 
 def write_receipt_file(temporary, destination, data, durable):
-    with temporary.open("x" if durable else "w", encoding="utf-8") as output:
+    admission_remaining()
+    with temporary.open("x", encoding="utf-8") as output:
         output.write(data)
         if durable:
             output.flush()
             os.fsync(output.fileno())
+    admission_remaining()
     temporary.replace(destination)
     if durable:
         directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -137,6 +197,7 @@ def write_receipt_file(temporary, destination, data, durable):
             os.fsync(directory)
         finally:
             os.close(directory)
+    admission_remaining()
 
 
 def prior_state(root, include_closed=False):
@@ -146,11 +207,13 @@ def prior_state(root, include_closed=False):
         pointer = directory / "latest-task.json"
         if pointer.is_symlink():
             return None
-        receipt = json.loads(pointer.read_text())
+        if directory.is_symlink() or directory.parent.is_symlink():
+            return None
+        receipt = json.loads(bounded_regular_bytes(pointer, 2048))
         name = receipt["path"]
         if Path(name).name != name or name == "latest-task.json" or (directory / name).is_symlink():
             return None
-        data = (directory / name).read_bytes()
+        data = bounded_regular_bytes(directory / name, STATE_MAX_BYTES)
         if hashlib.sha256(data).hexdigest() != receipt["sha256"]:
             return None
         state = json.loads(data)
@@ -465,11 +528,30 @@ def git_paths(args, root):
     return {value for value in result.stdout.split("\0") if value}
 
 
+def committed_paths(root, commit):
+    raw = run_git(["diff-tree", "--no-commit-id", "--no-renames", "--no-abbrev", "--raw", "-r", "-z", commit], root)
+    if raw.returncode or raw.stdout and not raw.stdout.endswith("\0"):
+        raise ValueError("Cannot enumerate committed task paths safely")
+    fields = raw.stdout.split("\0")[:-1]
+    if len(fields) % 2:
+        raise ValueError("Invalid committed task path inventory")
+    paths = set()
+    for metadata, path in zip(fields[::2], fields[1::2]):
+        if not re.fullmatch(r":(?:000000|100644|100755) (?:000000|100644|100755) [a-f0-9]{40} [a-f0-9]{40} [ADMT]", metadata):
+            raise ValueError("Task commits contain unsupported Git entry modes")
+        paths.add(path)
+    return paths
+
+
 def git_operation_error(root):
-    for marker in ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
-                   "REVERT_HEAD", "sequencer", "BISECT_LOG", "AUTO_MERGE"):
-        location = git_value(["rev-parse", "--git-path", marker], root)
-        if not location or (root / location).exists():
+    markers = ("MERGE_HEAD", "rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD",
+               "REVERT_HEAD", "sequencer", "BISECT_LOG", "AUTO_MERGE", "index.lock")
+    locations = git_value(["rev-parse", *(arg for marker in markers for arg in ("--git-path", marker))], root).splitlines()
+    if len(locations) != len(markers):
+        return "cannot resolve Git operation metadata"
+    for marker, location in zip(markers, locations):
+        candidate = root / location
+        if not location or candidate.exists() or candidate.is_symlink():
             return f"ambiguous Git operation: {marker}"
     if git_paths(["ls-files", "-u", "-z"], root):
         return "unmerged/conflicted index"
@@ -478,11 +560,59 @@ def git_operation_error(root):
 
 def checkpoint_guard(root, state):
     target = state["TARGET_BRANCH"]
-    if current_branch(root) != target or not state.get("ACTIVE"):
-        return "branch changed/detached or task state is inactive"
+    error = local_publication_error(root, state)
+    if error:
+        return error
+    ok, reason = safe_push(f"git push origin {target}", root, target)
+    if not ok:
+        return reason
+    return publication_tracking_error(root, state)
+
+
+def publication_tracking_error(root, state, exact=False):
+    target = state["TARGET_BRANCH"]
+    ref = f"refs/heads/{target}"
+    if not tracking_configuration_matches(root, target):
+        return "tracking branch differs from task branch"
+    upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
+    if upstream and upstream != f"origin/{target}":
+        return "tracking branch differs from task branch"
+    remote = run_git(["ls-remote", "--exit-code", "origin", ref], root)
+    if remote.returncode == 2 and not exact and not upstream and not git_value(["rev-parse", f"refs/remotes/origin/{target}"], root):
+        return None
+    if remote.returncode:
+        return "cannot read live origin task branch"
+    fields = remote.stdout.split()
+    if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"[a-f0-9]{40}", fields[0]):
+        return "ambiguous remote task branch"
+    remote_head = fields[0]
+    if exact:
+        if (upstream != f"origin/{target}" or git_value(["rev-parse", "@{u}"], root) != remote_head or
+                git_value(["rev-parse", "HEAD"], root) != remote_head):
+            return "task branch is not fully pushed/up-to-date with its live origin tracking branch"
+    elif (run_git(["merge-base", "--is-ancestor", remote_head, "HEAD"], root).returncode or
+          (upstream and git_value(["rev-parse", "@{u}"], root) != remote_head)):
+        return "origin task branch has unknown or divergent commits or differs from tracking"
+    return None
+
+
+def local_publication_error(root, state):
+    target = state["TARGET_BRANCH"]
+    if current_branch(root) != target or not state.get("ACTIVE") or state.get("WORKTREE") != str(root.resolve()):
+        return "branch changed/detached, worktree differs or task state is inactive"
+    config_error = git_publication_config_error(root)
+    if config_error:
+        return config_error
     operation_error = git_operation_error(root)
     if operation_error:
         return operation_error
+    index = run_git(["ls-files", "--stage", "-v", "-z"], root)
+    if index.returncode or any(not entry.startswith("H ") for entry in index.stdout.split("\0") if entry):
+        return "publication index has hidden, conflicted or unreadable entries"
+    special_entries = {entry.partition("\t")[2] for entry in index.stdout.split("\0")
+                       if entry.startswith(("H 120000 ", "H 160000 "))}
+    if not re.fullmatch(r"[a-f0-9]{40}", state["BASE_HEAD"]):
+        return "invalid task BASE_HEAD"
     if run_git(["merge-base", "--is-ancestor", state["BASE_HEAD"], "HEAD"], root).returncode:
         return "prior BASE_HEAD is not an ancestor of HEAD"
     paths = set()
@@ -491,19 +621,28 @@ def checkpoint_guard(root, state):
                  ["diff", "--cached", "--no-renames", "--name-only", "-z"],
                  ["ls-files", "--others", "--exclude-standard", "-z"]):
         paths.update(git_paths(args, root))
-    commits = run_git(["log", "--format=%H", f"{state['BASE_HEAD']}..HEAD"], root)
+    commits = run_git(["log", "--format=%H %P", f"{state['BASE_HEAD']}..HEAD"], root)
     if commits.returncode:
         return "cannot enumerate prior task commits"
-    for commit in commits.stdout.splitlines():
-        paths.update(git_paths(["diff-tree", "--no-commit-id", "--no-renames", "-m", "-r", "--name-only", "-z", commit], root))
+    parent = git_value(["rev-parse", "HEAD"], root)
+    for line in commits.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or fields[0] != parent:
+            return "task commits do not form a single-parent chain from BASE_HEAD"
+        commit, parent = fields
+        paths.update(committed_paths(root, commit))
+    if parent != state["BASE_HEAD"]:
+        return "task commits do not end at BASE_HEAD"
     for path in sorted(paths):
         if not allowed(path, state["ALLOWED_PATHS"]):
             return f"out-of-scope path: {path}"
         if is_control_path(path) and state["TASK_KIND"] != "framework":
             return f"protected control path: {path}"
+        if path in special_entries or not scoped_git_paths([path], root, state):
+            return f"unsafe publication path: {path}"
         file = root / path
-        if file.is_file() and not file.is_symlink():
-            if re.search(rb"(?m)^(?:<{7}|={7}|>{7})(?: |\r?$)", file.read_bytes()):
+        if file.exists():
+            if re.search(rb"(?m)^(?:<{7}|={7}|>{7})(?: |\r?$)", bounded_regular_bytes(file, GIT_STREAM_MAX_BYTES)):
                 return f"conflict markers: {path}"
         staged = run_git(["show", f":{path}"], root)
         if staged.returncode == 0 and re.search(r"(?m)^(?:<{7}|={7}|>{7})(?: |\r?$)", staged.stdout):
@@ -523,33 +662,16 @@ def checkpoint_guard(root, state):
                     return "locked staged dependency declarations changed"
             except Exception:
                 return "unreadable locked dependency declarations"
-    error = attachment_integrity_error(state)
-    if error:
-        return error
-    ok, reason = safe_push(f"git push origin {target}", root, target)
-    if not ok:
-        return reason
-    # Validate push destinations as well as fetch origin; do not trust stale tracking refs.
-    upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
-    if upstream and upstream != f"origin/{target}":
-        return "tracking branch differs from task branch"
-    remote = run_git(["ls-remote", "--exit-code", "origin", f"refs/heads/{target}"], root)
-    if remote.returncode not in (0, 2):
-        return "cannot read origin task branch"
-    if remote.returncode == 0:
-        lines = remote.stdout.splitlines()
-        if len(lines) != 1 or lines[0].split()[1] != f"refs/heads/{target}":
-            return "ambiguous remote task branch"
-        if run_git(["merge-base", "--is-ancestor", lines[0].split()[0], "HEAD"], root).returncode:
-            return "origin task branch has unknown or divergent commits"
-    return None
+    return attachment_integrity_error(state)
 
 
 def checkpoint(root, state, incoming=None):
     latest = prior_state(root)
-    if not latest or any(latest.get(key) != state.get(key) for key in
-                         ("AUTHORIZATION_ID", "TASK_IDENTITY", "TARGET_BRANCH", "BASE_HEAD", "ALLOWED_PATHS", "TASK_KIND", "DEPENDENCY_POLICY")):
+    if not latest or latest != state:
         return "STATE_RECOVERY_REQUIRED: missing/ambiguous active task receipt"
+    error = live_task_issue_error(incoming or state)
+    if error:
+        return "STATE_RECOVERY_REQUIRED: " + error
     for authorization in (state, incoming):
         if authorization is not None:
             error = checkpoint_guard(root, authorization)
@@ -575,8 +697,11 @@ def checkpoint(root, state, incoming=None):
             error = checkpoint_guard(root, authorization)
             if error:
                 return "STATE_RECOVERY_REQUIRED: post-commit " + error + "; local work preserved"
-    if git_value(["status", "--porcelain=v1", "--untracked-files=all"], root):
+    status = run_git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], root)
+    if status.returncode or status.stdout:
         return "STATE_RECOVERY_REQUIRED: worktree changed during checkpoint; local work preserved"
+    if prior_state(root) != state:
+        return "STATE_RECOVERY_REQUIRED: active receipt changed during checkpoint; local work preserved"
     target = state["TARGET_BRANCH"]
     result = run_git(["-c", "push.followTags=false", "-c", "remote.origin.mirror=false",
                       "push", "--no-follow-tags", "-u", "origin", f"HEAD:refs/heads/{target}"], root)
@@ -584,9 +709,10 @@ def checkpoint(root, state, incoming=None):
         return "STATE_RECOVERY_REQUIRED: checkpoint push failed; local commit/data preserved; retry ordinary feature-branch push"
     head = git_value(["rev-parse", "HEAD"], root)
     remote = run_git(["ls-remote", "--exit-code", "origin", f"refs/heads/{target}"], root)
+    status = run_git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], root)
     if (remote.returncode or remote.stdout.split() != [head, f"refs/heads/{target}"] or
-            git_value(["rev-parse", "@{u}"], root) != head or
-            git_value(["status", "--porcelain=v1", "--untracked-files=all"], root)):
+            not tracking_configuration_matches(root, target) or
+            git_value(["rev-parse", "@{u}"], root) != head or status.returncode or status.stdout):
         return "STATE_RECOVERY_REQUIRED: checkpoint post-push clean/tracking/remote verification failed; work preserved"
     return None
 
@@ -598,6 +724,8 @@ def clean_closed_checkpoint(root, target):
     receipt, unexpected upstream, Git operation, or divergence.
     """
     if current_branch(root) != target:
+        return False
+    if git_publication_config_error(root) or not tracking_configuration_matches(root, target):
         return False
     if git_value(["status", "--porcelain=v1", "--untracked-files=all"], root):
         return False
@@ -647,10 +775,10 @@ def clean_closed_checkpoint(root, target):
 
 
 def prepared_index_digest(root):
-    index = subprocess.run(["git", "ls-files", "--stage", "-v", "-z"], cwd=root, capture_output=True)
+    index = run_git(["ls-files", "--stage", "-v", "-z"], root)
     if index.returncode:
         raise ValueError("Cannot inspect the prepared checkpoint index")
-    return hashlib.sha256(index.stdout).hexdigest()
+    return hashlib.sha256(index.stdout.encode("utf-8", errors="surrogateescape")).hexdigest()
 
 
 def prepared_local_error(root, state):
@@ -667,6 +795,9 @@ def prepared_local_error(root, state):
 
 
 def prepared_checkpoint_error(root, state):
+    config_error = git_publication_config_error(root)
+    if config_error:
+        return config_error
     error = prepared_local_error(root, state)
     if error:
         return error
@@ -675,6 +806,8 @@ def prepared_checkpoint_error(root, state):
     ok, reason = safe_push(f"git push origin {target}", root, target)
     if not ok:
         return reason
+    if not tracking_configuration_matches(root, target):
+        return "prepared branch has unexpected upstream or unpublished commits"
     upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
     ref = f"refs/heads/{target}"
     remote = run_git(["ls-remote", "--exit-code", "origin", ref], root)
@@ -1150,10 +1283,16 @@ def direct_worktree_path(root, path):
         return False
     parts = (path[2:] if path.startswith("./") else path).split("/")
     relative = Path(path)
-    return (not any(part in {"", ".", ".."} or part.casefold() == ".git" for part in parts) and
+    if not (not any(part in {"", ".", ".."} or part.casefold() == ".git" for part in parts) and
             tuple(part.casefold() for part in parts[:2]) != (".codex", "runtime") and
             not relative.is_absolute() and
-            (root / relative).resolve() == root.resolve() / relative)
+            (root / relative).resolve() == root.resolve() / relative):
+        return False
+    try:
+        info = (root / relative).lstat()
+    except FileNotFoundError:
+        return True
+    return stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
 def safe_mkdir(command, root, patterns):
@@ -1206,16 +1345,66 @@ def scoped_git_paths(paths, root, state):
     )
 
 
-def local_publication_error(root, state):
-    paths = set()
-    for args in (["diff", "--no-renames", "--name-only", "-z"],
-                 ["diff", "--cached", "--no-renames", "--name-only", "-z"],
-                 ["ls-files", "--others", "--exclude-standard", "-z"]):
-        paths.update(git_paths(args, root))
-    if paths and not scoped_git_paths(paths, root, state):
-        return "SCOPE_VIOLATION: publication contains paths outside the task grant."
-    if state["DEPENDENCY_POLICY"] == "locked" and dependency_declarations_changed(root, state["BASE_HEAD"]):
-        return "DEPENDENCY_POLICY_VIOLATION: locked declarations changed."
+def config_values(root, key):
+    result = run_git(["config", "--null", "--get-all", key], root)
+    if result.returncode not in (0, 1) or result.returncode == 0 and not result.stdout.endswith("\0"):
+        raise ValueError("Cannot read effective Git configuration")
+    return result.stdout.split("\0")[:-1]
+
+
+def tracking_configuration_matches(root, branch):
+    remote = config_values(root, f"branch.{branch}.remote")
+    merge = config_values(root, f"branch.{branch}.merge")
+    return (remote, merge) in (([], []), (["origin"], [f"refs/heads/{branch}"]))
+
+
+def safe_credential_helper(key, value):
+    if value in {"", "osxkeychain", "libsecret", "manager", "manager-core", "wincred"}:
+        return True
+    # This is the exact scoped helper installed by `gh auth setup-git`.
+    # Arbitrary shell snippets, task-relative executables and extra flags fail.
+    return (key in {"credential.https://github.com.helper", "credential.https://gist.github.com.helper"} and
+            value in {f"!{binary} auth git-credential" for binary in
+                      ("/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh")})
+
+
+def git_publication_config_error(root):
+    injected = {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_REPLACE_REF_BASE",
+                "GIT_CONFIG_PARAMETERS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF"}
+    if injected.intersection(os.environ) or os.environ.get("GIT_CONFIG_COUNT", "0") != "0":
+        return "unsafe Git environment for publication"
+    config = run_git(["config", "--null", "--list"], root)
+    if config.returncode or not config.stdout.endswith("\0"):
+        return "cannot read effective Git configuration"
+    prohibited = {"core.hookspath", "core.fsmonitor", "core.sshcommand", "core.worktree", "core.attributesfile",
+                  "core.sparsecheckout", "core.splitindex", "core.ignorestat", "remote.origin.mirror",
+                  "remote.origin.push", "remote.origin.receivepack", "remote.origin.uploadpack", "remote.origin.proxy",
+                  "push.recursesubmodules", "submodule.recurse", "commit.template", "log.showsignature", "core.gitproxy",
+                  "remote.origin.vcs", "remote.origin.serveroption"}
+    for record in config.stdout.split("\0")[:-1]:
+        key, _, value = record.partition("\n")
+        key = key.lower()
+        if (key in prohibited or key.startswith(("alias.", "filter.", "include.", "includeif.", "gpg.", "protocol.")) or
+                key.startswith("diff.") and key.rsplit(".", 1)[-1] in {"command", "textconv", "external"} or
+                key.endswith(".helper") and key.startswith("credential.") and not safe_credential_helper(key, value) or
+                key.endswith((".pushinsteadof", ".insteadof")) or
+                key in {"push.followtags", "commit.gpgsign"} and value.lower() not in {"false", "no", "off", "0"}):
+            return "unsafe Git configuration for publication"
+    if config_values(root, "remote.origin.fetch") != ["+refs/heads/*:refs/remotes/origin/*"]:
+        return "origin fetch refspec differs or is ambiguous"
+    for name in ("hooks", "info/grafts"):
+        location = git_value(["rev-parse", "--git-path", name], root)
+        if not location:
+            return "cannot resolve protected Git metadata"
+        path = root / location
+        if path.is_symlink() or (name == "hooks" and path.exists() and
+                                  (not path.is_dir() or any(not entry.name.endswith(".sample") for entry in path.iterdir()))) or (
+                name != "hooks" and path.exists()):
+            return f"unsafe Git metadata for publication: {name}"
+    replacements = run_git(["for-each-ref", "--count=1", "--format=%(refname)", "refs/replace"], root)
+    if replacements.returncode or replacements.stdout:
+        return "replacement Git ancestry is unverified"
     return None
 
 
@@ -1242,18 +1431,33 @@ def safe_push(command, root, expected_branch):
         "git@github.com:bensmullen/personal-finance-app.git",
         "ssh://git@github.com/bensmullen/personal-finance-app.git",
     }
-    if origin_url(root) not in valid_origins:
+    url = origin_url(root)
+    if url not in valid_origins:
         return False, "origin is not the approved repository"
 
     if args[:1] in (["-u"], ["--set-upstream"]):
         args = args[1:]
     ref = f"refs/heads/{branch}"
-    if len(args) != 2 or args[0] != "origin" or args[1] not in {
-            branch, "HEAD", f"HEAD:{branch}", f"HEAD:{ref}", f"{branch}:{branch}", f"{branch}:{ref}"}:
+    if len(args) != 2 or args[0] != "origin":
         return False, "push must explicitly target only the current task branch at origin"
+    spec = args[1]
+    if spec not in {branch, "HEAD", f"HEAD:{branch}", f"HEAD:{ref}", f"{branch}:{branch}", f"{branch}:{ref}"}:
+        source, separator, destination = spec.partition(":")
+        if not separator:
+            destination = source
+        if not destination or not source or source.startswith(("-", "+")) or destination.startswith(("-", "+")):
+            return False, "push must explicitly target only the current task branch at origin"
+        full_destination = destination if destination.startswith("refs/") else f"refs/heads/{destination}"
+        full_source = source if source.startswith("refs/") else f"refs/heads/{source}"
+        if (full_destination == ref or run_git(["check-ref-format", full_destination], root).returncode or
+                source != "HEAD" and run_git(["check-ref-format", full_source], root).returncode):
+            return False, "push must explicitly target only the current task branch at origin"
+        return False, "push may target only the current task branch"
     urls = run_git(["remote", "get-url", "--push", "--all", "origin"], root)
-    if urls.returncode or (not os.environ.get("PFM_POLICY_TEST_ORIGIN") and
-                           urls.stdout.splitlines() != [origin_url(root)]):
+    fetch = run_git(["remote", "get-url", "--all", "origin"], root)
+    expected = fetch.stdout.splitlines() if os.environ.get("PFM_POLICY_TEST_ORIGIN") else [url]
+    if (urls.returncode or fetch.returncode or len(expected) != 1 or
+            urls.stdout.splitlines() != expected or fetch.stdout.splitlines() != expected):
         return False, "origin push destination differs or is ambiguous"
     return True, branch
 
@@ -1278,13 +1482,42 @@ def safe_pr_create(command, root, expected_branch):
         values[name] = value
     if "--body" in values and "--body-file" in values:
         return False, "PR creation must use one body source"
-    if values.get("--repo") not in {None, APPROVED_REPOSITORY}:
-        return False, "PR repository is not approved"
+    if values.get("--repo") != APPROVED_REPOSITORY or os.environ.get("GH_HOST") not in {None, "github.com"}:
+        return False, "PR creation must explicitly select the approved GitHub repository"
+    body_path = values.get("--body-file")
+    if body_path and (not direct_worktree_path(root, body_path) or not (root / body_path).is_file()):
+        return False, "PR body file must be a regular file within this worktree"
     if values.get("--base") != "main":
         return False, "PR creation must explicitly target --base main"
     if values.get("--head") != expected_branch:
         return False, f"PR creation must explicitly use --head {expected_branch}"
     return True, expected_branch
+
+
+def live_task_issue_error(state):
+    issue = state.get("TASK_ISSUE")
+    if issue:
+        try:
+            _, live = read_task_issue(f"PFM_TASK_ISSUE: {issue['number']}")
+        except (TaskIssueError, ValueError) as exc:
+            return str(exc)
+        if live["sha256"] != issue["sha256"]:
+            return "TASK_ISSUE_INTEGRITY: issue body changed since authorization. Submit the live issue in a fresh turn."
+    return None
+
+
+def routine_publication_error(root, payload, state, require_published=False):
+    head = git_value(["rev-parse", "--verify", "HEAD"], root)
+    index = prepared_index_digest(root)
+    error = live_task_issue_error(state) or checkpoint_guard(root, state)
+    if not error and require_published:
+        error = publication_tracking_error(root, state, exact=True)
+    if not error and not current_grant(root, payload, state):
+        error = receipt_diagnostic(root, state)
+    if not error and (not head or head != git_value(["rev-parse", "--verify", "HEAD"], root) or
+                      index != prepared_index_digest(root)):
+        error = "publication HEAD or index changed during admission; preserve the worktree"
+    return error
 
 
 def deny(reason):
@@ -1702,8 +1935,7 @@ def pre_tool(payload, root):
             deny("Repository file edits must use apply_patch so ALLOWED_PATHS can be enforced before mutation.")
             return
         if parts[:1] in (["git"], ["gh"]):
-            publishing = parts[:2] == ["git", "push"] or parts[:3] == ["gh", "pr", "create"]
-            error = checkpoint_guard(root, state) if publishing else local_publication_error(root, state)
+            error = routine_publication_error(root, payload, state, require_published=parts[0] == "gh")
             if error:
                 deny(error)
                 return
@@ -1732,16 +1964,10 @@ def pre_tool(payload, root):
         if state.get("TURN_ID") != payload["turn_id"]:
             deny("TOOL_IDENTITY_INVALID: prepared receipt has no matching turn identity.")
             return
-        issue = state.get("TASK_ISSUE")
-        if issue:
-            try:
-                _, live = read_task_issue(f"PFM_TASK_ISSUE: {issue['number']}")
-            except (TaskIssueError, ValueError) as exc:
-                deny(str(exc))
-                return
-            if live["sha256"] != issue["sha256"]:
-                deny("TASK_ISSUE_INTEGRITY: issue body changed since preparation. Submit the live issue in a fresh turn.")
-                return
+        error = live_task_issue_error(state)
+        if error:
+            deny(error)
+            return
         error = prepared_checkpoint_error(root, state)
         if error:
             deny("STATE_RECOVERY_REQUIRED: " + error)
@@ -1829,7 +2055,8 @@ def permission_request(payload, root):
             workdir = cwd
         whole_worktree = all(isinstance(value, str) and Path(value).resolve() == root.resolve()
                              for value in (cwd, workdir))
-        reason = checkpoint_guard(root, state) if whole_worktree else "publication requires the exact worktree root"
+        reason = (routine_publication_error(root, payload, state, require_published=is_pr_create)
+                  if whole_worktree else "publication requires the exact worktree root")
         ok = reason is None
     if not current_grant(root, payload, state):
         ok, reason = False, receipt_diagnostic(root, state)
@@ -1927,29 +2154,24 @@ def completion_problems(root, state):
 
     if branch != state["TARGET_BRANCH"]:
         problems.append(f"final branch is {branch}, expected {state['TARGET_BRANCH']}")
-    if git_value(["status", "--porcelain=v1", "--untracked-files=normal"], root):
-        problems.append("working tree is dirty")
-    commits = git_value(["log", "--format=%H", f"{state['BASE_HEAD']}..HEAD"], root).splitlines()
-    if not any("PFM-Checkpoint: true" not in git_value(["show", "-s", "--format=%B", commit], root)
-               for commit in commits):
+    publication_error = local_publication_error(root, state) or live_task_issue_error(state)
+    if publication_error:
+        problems.append(publication_error)
+        return problems
+    status = run_git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], root)
+    if status.returncode or status.stdout:
+        problems.append("working tree is dirty or unreadable")
+    message = run_git(["show", "-s", "--format=%B", head], root)
+    if (head == state["BASE_HEAD"] or message.returncode or "PFM-Checkpoint: true" in message.stdout or
+            message.stdout.startswith("WIP:") or
+            not git_paths(["diff-tree", "--no-commit-id", "--name-only", "-r", "-z", head], root)):
         problems.append("no implementation commit exists")
-
-    changed = changed_paths(root, state["BASE_HEAD"])
-    bad = [path for path in changed if not allowed(path, state["ALLOWED_PATHS"])]
-    if bad:
-        problems.append("out-of-scope paths exist: " + ", ".join(bad))
-
-    upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
-    if upstream != f"origin/{state['TARGET_BRANCH']}":
-        problems.append("task branch has no matching origin tracking branch")
-    else:
-        upstream_head = git_value(["rev-parse", "@{u}"], root)
-        if upstream_head != head:
-            problems.append("task branch is not fully pushed/up-to-date with origin")
-
-    if state["DEPENDENCY_POLICY"] == "locked" and dependency_declarations_changed(root, state["BASE_HEAD"]):
-        problems.append("dependency declarations changed under locked policy")
-
+    ok, reason = safe_push(f"git push origin {branch}", root, state["TARGET_BRANCH"])
+    remote_error = publication_tracking_error(root, state, exact=True) if ok else reason
+    if remote_error:
+        problems.append(remote_error)
+    if git_value(["rev-parse", "HEAD"], root) != head:
+        problems.append("HEAD changed during completion verification")
     return problems
 
 
@@ -2034,15 +2256,27 @@ def stop(payload, root):
             blocked_problems.append("working tree is dirty")
         head = git_value(["rev-parse", "HEAD"], root)
         if head != state["BASE_HEAD"]:
-            upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
-            if upstream != f"origin/{state['TARGET_BRANCH']}" or git_value(["rev-parse", "@{u}"], root) != head:
-                blocked_problems.append("partial committed work is not pushed/up-to-date")
+            error = checkpoint_guard(root, state) or publication_tracking_error(root, state, exact=True)
+            if error:
+                blocked_problems.append("partial committed work is not proven shared: " + error)
+        elif not blocked_problems:
+            error = checkpoint_guard(root, state)
+            if error:
+                blocked_problems.append(error)
         if blocked_problems:
             block_or_stop(payload, "Blocked task must leave shared Git state understandable: " + "; ".join(blocked_problems))
             return
+    if not current_grant(root, payload, state):
+        block_or_stop(payload, receipt_diagnostic(root, state))
+        return
+    state["CLOSED_HEAD"] = git_value(["rev-parse", "HEAD"], root)
+    state["STOP_DISPOSITION"] = "published" if complete and not invalid else "blocked"
     state["ACTIVE"] = False
     state["PREPARED"] = False
-    save_state(root, payload, state)
+    save_state(root, payload, state, durable=True)
+    if prior_state(root, include_closed=True) != state or load_state(root, payload) != state:
+        block_or_stop(payload, "STATE_RECOVERY_REQUIRED: closed receipt acknowledgement missing; preserve work and receipt.")
+        return
     if invalid:
         block_or_stop(payload, invalid)
     else:
@@ -2115,9 +2349,12 @@ def main():
 
     try:
         if payload.get("hook_event_name") in {"UserPromptSubmit", "Stop", "PreToolUse"}:
-            directory = root / ".codex" / "runtime"
-            directory.mkdir(parents=True, exist_ok=True)
-            with (directory / "policy.lock").open("a") as lock:
+            directory = runtime_directory(root)
+            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(directory / "policy.lock", flags, 0o600), "a") as lock:
+                info = os.fstat(lock.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError("Unsafe worktree policy lock")
                 if not acquire_policy_lock(lock):
                     event = payload.get("hook_event_name")
                     reason = (
@@ -2138,6 +2375,12 @@ def main():
                 handler(payload, root)
         else:
             handler(payload, root)
+    except GitOutputLimitError:
+        deny("HOOK_GIT_OUTPUT_LIMIT: Git output exceeded the admission limit.")
+    except (TimeoutError, subprocess.TimeoutExpired):
+        if ADMISSION_ENTRY_ROOT is None:
+            raise
+        emit({"pfm_policy_result": "deadline"})
     except Exception as exc:
         event = payload.get("hook_event_name")
         if event == "PreToolUse":
@@ -2170,6 +2413,11 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and sys.argv[1] == "--pre-tool-entry":
         ADMISSION_DEADLINE = float(sys.argv[2])
         ADMISSION_ENTRY_ROOT = Path(sys.argv[3]).resolve()
-        main()
+        try:
+            main()
+        except GitOutputLimitError:
+            deny("HOOK_GIT_OUTPUT_LIMIT: Git output exceeded the admission limit.")
+        except (TimeoutError, subprocess.TimeoutExpired):
+            emit({"pfm_policy_result": "deadline"})
     else:
         main()

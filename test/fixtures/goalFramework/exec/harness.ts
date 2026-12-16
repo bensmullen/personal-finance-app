@@ -101,6 +101,7 @@ export function harness(root: string, role: "implementation" | "review", mode = 
     verify,
     writerAdmission: (binding: unknown) => ({ binding: digest(binding), effectiveHooks: digest("fixture-hooks"),
       evidence: ref("fixture-writer-enforcement"), expiresAt: writerWitnessExpiry, publication: "pre_effect_no_prompt",
+      publicationEvidence: ref("fixture-publication-enforcement"),
       firstWrite: "tool_event_bound_to_active_receipt", missingHook: "blocked_before_effect",
       timeoutOrError: "blocked_before_effect", rejectedWrite: "blocked_before_effect" }),
     foreground: () => ref("fixture-foreground"),
@@ -128,10 +129,10 @@ export function harness(root: string, role: "implementation" | "review", mode = 
         role: "supervisor", run_id: reservation.id }, canonical_billing: true } };
     },
     checkpoint: ({ observation }: { observation: { head: string; receipt: { digest: string } } }): {
-      disposition: string; head: string; receipt: string; remoteHead: string | null; evidence: ReturnType<typeof ref>;
+      disposition: string; head: string; receipt: string; remoteHead: string | null; firstWrite: string | null; evidence: ReturnType<typeof ref>;
     } => ({
       disposition: "blocked", head: observation.head, receipt: observation.receipt.digest,
-      remoteHead: null, evidence: ref("blocked-checkpoint"),
+      remoteHead: null, firstWrite: null, evidence: ref("blocked-checkpoint"),
     }),
   };
   return { request, host, denied, ledger };

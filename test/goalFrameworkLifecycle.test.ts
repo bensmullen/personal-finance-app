@@ -1214,12 +1214,17 @@ function prepareWithActualHook<T>(git: GitFixture, f: ReturnType<typeof fixture>
     const stale = git.run(git.checkout, "commit-tree", `${git.main}^{tree}`, "-p", git.main, "-m", "Moved remote main");
     for (const remoteMain of [stale, null]) {
       try {
-        git.run(git.checkout, "--git-dir", git.remote, "update-ref", ...(remoteMain ? [mainRef, remoteMain] : ["-d", mainRef]));
+        if (remoteMain) {
+          git.run(git.checkout, "push", git.remote, `${stale}:${mainRef}`);
+          expect(git.run(git.checkout, "--git-dir", git.remote, "rev-parse", mainRef)).toBe(stale);
+        } else {
+          git.run(git.checkout, "--git-dir", git.remote, "update-ref", "-d", mainRef, git.main);
+        }
         expect(hook("UserPromptSubmit", worker, "hook-turn", { prompt: handoff.prompt }))
           .toMatchObject({ decision: "block", reason: expect.stringContaining("unpublished bootstrap base") });
         expect(observe().receipt.status).toBe("absent");
       } finally {
-        git.run(git.checkout, "--git-dir", git.remote, "update-ref", mainRef, git.main);
+        git.run(git.checkout, "--git-dir", git.remote, "update-ref", mainRef, git.main, remoteMain ?? "0".repeat(40));
       }
     }
   }

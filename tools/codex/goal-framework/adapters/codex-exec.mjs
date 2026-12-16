@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { verifyHostFile, sha256 } from '../authorization.mjs';
@@ -191,7 +191,7 @@ function workerSubject(request, verify) {
 function writerAdmission(request, host, previous) {
   const { role, runtime, workerTask: task, preflightMs, wallMs, cleanupMs } = request;
   const target = { role, runtime, task, preflightMs, wallMs, cleanupMs };
-  const witness = host.writerAdmission?.(structuredClone(target));
+  const { publicationEvidence, ...witness } = host.writerAdmission?.(structuredClone(target)) ?? {};
   const required = 'binding effectiveHooks evidence expiresAt firstWrite missingHook timeoutOrError rejectedWrite publication';
   check(fields(witness, required) && witness.binding === digest(target) && hash(witness.effectiveHooks) &&
     positive(witness.expiresAt) && Date.now() + preflightMs + wallMs + cleanupMs < witness.expiresAt &&
@@ -201,11 +201,14 @@ function writerAdmission(request, host, previous) {
   resourceRef(witness.evidence);
   check(host.verify('supervised_exec_writer_admission', { ...target, witness }) === true,
     'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
-  check(witness.publication === 'pre_effect_no_prompt' &&
-    host.verify('supervised_exec_publication_enforcement', { ...target, witness }) === true,
+  check(witness.publication === 'pre_effect_no_prompt' && fields(publicationEvidence, 'id digest') &&
+    id(publicationEvidence.id) && hash(publicationEvidence.digest) &&
+    publicationEvidence.digest !== witness.evidence.digest &&
+    host.verify('supervised_exec_publication_enforcement', { ...target, witness, publicationEvidence }) === true,
   'NATIVE_PUBLICATION_UNSUPPORTED');
-  check(!previous || same(previous, witness), 'WRITER_ADMISSION_ENFORCEMENT_CHANGED');
-  return structuredClone(witness);
+  const authenticated = { ...witness, publicationEvidence };
+  check(!previous || same(previous, authenticated), 'WRITER_ADMISSION_ENFORCEMENT_CHANGED');
+  return structuredClone(authenticated);
 }
 
 function reviewerResult(message, subject) {
@@ -489,18 +492,41 @@ function workerCheckpoint(request, host, binding, proof) {
   const bytes = readBoundedFile(join(runtimeDir, pointer.path), 512 * 1024);
   const raw = JSON.parse(utf8.decode(bytes));
   check(sha256(bytes) === receipt.digest && raw.TURN_ID === proof.turn && raw.BASE_HEAD === task.head &&
-    raw.TASK_IDENTITY === 'issue:' + repository + '#' + task.issue,
+    raw.TASK_IDENTITY === 'issue:' + repository + '#' + task.issue && raw.CLOSED_HEAD === observation.head,
     'WORKER_RECEIPT');
-  const checkpoint = host.checkpoint({ binding, observation, proof });
+  const firstWrite = raw.ADMISSION_TOOL_USE_ID ?? null;
+  const changedHead = observation.head !== task.head;
+  check((firstWrite === null && !changedHead) ||
+    typeof firstWrite === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(firstWrite) &&
+    pointer.path === `${binding.thread}-${proof.turn}.json`, 'WORKER_FIRST_WRITE');
+  const closure = { authorization: receipt.authorization_id, firstWrite, head: observation.head,
+    receipt: receipt.digest, disposition: raw.STOP_DISPOSITION };
+  check(['published', 'blocked'].includes(closure.disposition), 'WORKER_RECEIPT');
+  const checkpoint = host.checkpoint(structuredClone({ binding, observation, proof, closure }));
+  check(checkpoint && checkpoint.disposition === closure.disposition && checkpoint.head === closure.head &&
+    checkpoint.receipt === closure.receipt && checkpoint.firstWrite === closure.firstWrite, 'WORKER_CHECKPOINT');
   resourceRef(checkpoint.evidence);
-  check(['published', 'blocked'].includes(checkpoint.disposition) && checkpoint.head === observation.head &&
-    checkpoint.receipt === receipt.digest, 'WORKER_CHECKPOINT');
   if (checkpoint.disposition === 'published' || observation.head !== task.head || task.mode === 'resume') {
     check(observation.upstream === 'origin/' + task.branch && observation.upstream_head === observation.head &&
       checkpoint.remoteHead === observation.head, 'WORKER_PUBLICATION');
   } else check(checkpoint.remoteHead === null, 'WORKER_PUBLICATION');
-  if (checkpoint.disposition === 'published') check(observation.head !== task.head, 'WORKER_PUBLICATION');
-  resourceAttest(host.verify, 'supervised_exec_worker_checkpoint', { binding, observation, checkpoint, proof });
+  if (checkpoint.disposition === 'published') {
+    check(changedHead && firstWrite && proof.outcome === 'completed', 'WORKER_PUBLICATION');
+    const gitRead = (...args) => {
+      const result = spawnSync(git, ['--no-optional-locks', ...args], { cwd: runtime.cwd,
+        env: { LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+        encoding: 'utf8', timeout: 1000, maxBuffer: 128 * 1024, killSignal: 'SIGKILL' });
+      check(!result.error && result.status === 0, 'WORKER_PUBLICATION');
+      return result.stdout;
+    };
+    const message = gitRead('show', '-s', '--format=%B', closure.head);
+    check(!message.startsWith('WIP:') && !message.includes('PFM-Checkpoint: true') &&
+      gitRead('diff-tree', '--no-commit-id', '--name-only', '-r', '-z', closure.head).length > 0,
+    'WORKER_PUBLICATION');
+  }
+  check(sha256(readBoundedFile(join(runtimeDir, pointer.path), 512 * 1024)) === closure.receipt &&
+    same(JSON.parse(utf8.decode(readBoundedFile(join(runtimeDir, 'latest-task.json'), 1024))), pointer), 'WORKER_RECEIPT');
+  resourceAttest(host.verify, 'supervised_exec_worker_checkpoint', { binding, observation, checkpoint, proof, closure });
   return { disposition: checkpoint.disposition, head: observation.head, receipt: receipt.digest,
     evidence: checkpoint.evidence };
 }

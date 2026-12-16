@@ -8,8 +8,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const root = dirname(fileURLToPath(import.meta.url));
 const mode = readFileSync(join(root, 'mode'), 'utf8');
 const input = readFileSync(0, 'utf8');
-const composedWorker = mode === 'supervised-pilot' && input.startsWith('PFM_TASK_ISSUE:')
-  ? JSON.parse(readFileSync(join(root, 'composed-worker.json'), 'utf8')) : null;
+const workerConfig = { 'supervised-pilot': 'composed-worker.json', 'publish-repair': 'repair-publication.json' }[mode];
+const composedWorker = workerConfig && input.startsWith('PFM_TASK_ISSUE:')
+  ? JSON.parse(readFileSync(join(root, workerConfig), 'utf8')) : null;
 const session = composedWorker?.session ?? 'fixture-thread';
 const emit = (type, more = {}) => process.stdout.write(JSON.stringify({ type, ...more }) + '\n');
 appendFileSync(join(root, 'effects'), 'child\n');
@@ -38,14 +39,25 @@ if (input.startsWith('PFM_TASK_ISSUE:')) {
   if (mode === 'admitted-writer' || composedWorker) {
     const cwd = process.cwd();
     const { policy, entry, remote, body } = composedWorker ?? JSON.parse(readFileSync(join(root, 'hook-fixture.json'), 'utf8'));
+    const bin = join(root, 'fixture-transport');
+    mkdirSync(bin, { recursive: true });
+    const git = join(bin, 'git');
+    const literal = (value) => "'" + value.replaceAll("'", "'\\''") + "'";
+    const rewrite = literal(`url.${pathToFileURL(remote).href}.insteadOf=https://github.com/bensmullen/personal-finance-app.git`);
+    writeFileSync(git, `#!/bin/sh
+for arg in "$@"; do
+ case "$arg" in
+  ls-remote|fetch|push) exec /usr/bin/git -c ${rewrite} "$@" ;;
+ esac
+done
+exec /usr/bin/git "$@"
+`, { mode: 0o700 });
     const env = {
-      PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_COUNT: '1',
-      GIT_CONFIG_KEY_0: `url.${pathToFileURL(remote).href}.insteadOf`,
-      GIT_CONFIG_VALUE_0: 'https://github.com/bensmullen/personal-finance-app.git',
+      PATH: bin + ':/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ALLOW_PROTOCOL: 'file',
       GIT_AUTHOR_NAME: 'Fixture', GIT_COMMITTER_NAME: 'Fixture',
       GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
-      PFM_POLICY_TEST_ORIGIN: 'https://github.com/bensmullen/personal-finance-app.git', PFM_POLICY_TEST_ISSUE_BODY_FILE: body,
+      PFM_POLICY_TEST_ISSUE_BODY_FILE: body,
     };
     const hook = (event, fields, args = [policy]) => JSON.parse(execFileSync('python3', args, {
       cwd, env, encoding: 'utf8', timeout: 9000, maxBuffer: 64 * 1024,
@@ -58,7 +70,8 @@ entry, policy, root = sys.argv[1:]
 sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
     const entryArgs = composedWorker ? ['-I', entry] : ['-I', '-c', launch, entry, policy, cwd];
     const path = composedWorker?.path ?? 'src/fixture.txt';
-    const tail = composedWorker?.repair > 1 ? `fixture repair ${composedWorker.repair - 1}` : 'fixture initial';
+    const tail = composedWorker?.previousLine ??
+      (composedWorker?.repair > 1 ? `fixture repair ${composedWorker.repair - 1}` : 'fixture initial');
     const change = composedWorker ? (composedWorker.repair
       ? `*** Update File: ${path}\n@@\n ${tail}\n+fixture repair ${composedWorker.repair}`
       : `*** Add File: ${path}\n+fixture initial`)
@@ -86,7 +99,7 @@ sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
           args.map((arg) => arg.includes(' ') ? `'${arg}'` : arg).join(' ') } };
         if (Object.keys(hook('PreToolUse', call, entryArgs)).length !== 0) process.exit(96);
         if (args[0] === 'push' && hook('PermissionRequest', call).hookSpecificOutput?.decision?.behavior !== 'allow') process.exit(96);
-        execFileSync('/usr/bin/git', args, { cwd, env, timeout: 3000, stdio: 'pipe' });
+        execFileSync(git, args, { cwd, env, timeout: 3000, stdio: 'pipe' });
         if (Object.keys(hook('PostToolUse', call)).length !== 0) process.exit(96);
       }
     }
@@ -95,17 +108,6 @@ sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
     if (hook('Stop', { last_assistant_message: report }).continue !== true) process.exit(95);
   } else if (mode !== 'missing-receipt') {
     const state = JSON.parse(readFileSync(join(root, 'receipt'), 'utf8'));
-    if (mode === 'publish-repair') {
-      const { path, remote } = JSON.parse(readFileSync(join(root, 'repair-publication'), 'utf8'));
-      const git = (...args) => execFileSync('/usr/bin/git', args, { timeout: 3000, env: {
-        PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
-      } });
-      appendFileSync(path, 'fixture repair\n');
-      git('add', '--', path);
-      git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'Fixture repair');
-      git('push', remote, state.TARGET_BRANCH);
-      git('fetch', remote, 'refs/heads/' + state.TARGET_BRANCH + ':refs/remotes/origin/' + state.TARGET_BRANCH);
-    }
     const runtime = join(process.cwd(), '.codex/runtime');
     mkdirSync(runtime, { recursive: true });
     const data = JSON.stringify(state);

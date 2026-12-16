@@ -183,11 +183,11 @@ it("keeps a lost durable intent acknowledgement from reaching spawn", async () =
   expect(existsSync(join(root, "effects"))).toBe(false);
 });
 
-it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-enforcement", "denied-enforcement",
-  "stale-enforcement", "mismatched-enforcement", "unsupported-publication", "revoked-publication", "substituted-at-effect"])(
+it.each(["normal", "admitted-writer", "mismatched-first-write", "missing-receipt", "stale-body", "missing-enforcement", "denied-enforcement",
+  "stale-enforcement", "mismatched-enforcement", "unsupported-publication", "shared-publication-evidence", "revoked-publication", "substituted-at-effect"])(
   "composes an actual prepared linked worktree and reconciles the worker receipt (%s)", async (mode) => {
     const root = newRoot();
-    const f = harness(root, "implementation", mode);
+    const f = harness(root, "implementation", mode === "mismatched-first-write" ? "admitted-writer" : mode);
     const gitRoot = join(root, "repo");
     mkdirSync(gitRoot);
     const fixture = fileURLToPath(new URL("./fixtures/goalFramework/scheduler/manual-kickoff.py", import.meta.url));
@@ -214,6 +214,10 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
     if (mode === "stale-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), expiresAt: 1 });
     if (mode === "mismatched-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), binding: digest("other-task") });
     if (mode === "unsupported-publication") f.host.writerAdmission = (binding) => ({ ...witness(binding), publication: "unknown" });
+    if (mode === "shared-publication-evidence") f.host.writerAdmission = (binding) => {
+      const current = witness(binding);
+      return { ...current, publicationEvidence: current.evidence };
+    };
     if (mode === "revoked-publication" || mode === "substituted-at-effect") {
       f.host.writerAdmission = (binding) => {
         const current = witness(binding);
@@ -222,7 +226,7 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
           : { ...current, effectiveHooks: digest("substituted-effective-hooks") };
       };
     }
-    if (mode === "admitted-writer") {
+    if (mode === "admitted-writer" || mode === "mismatched-first-write") {
       const bodyFile = join(root, "synthetic-issue");
       writeFileSync(bodyFile, body);
       writeFileSync(join(root, "hook-fixture.json"), JSON.stringify({ body: bodyFile, remote,
@@ -230,17 +234,19 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
         entry: fileURLToPath(new URL("../.codex/hooks/pfm-hook-entry.py", import.meta.url)) }));
       f.host.checkpoint = ({ observation }) => ({ disposition: "blocked", head: observation.head, receipt: observation.receipt.digest,
         remoteHead: execFileSync("git", ["ls-remote", remote, "refs/heads/" + report.branch], { encoding: "utf8" }).split("\t")[0]!,
+        firstWrite: mode === "mismatched-first-write" ? "unrelated-tool-use" : "fixture-native-first-edit",
         evidence: ref("actual-admitted-checkpoint") });
     }
     writeFileSync(join(root, "receipt"), JSON.stringify({
       WORKTREE: report.worktree, TARGET_BRANCH: report.branch, BASE_HEAD: report.head, TASK_IDENTITY: report.task_identity,
       TASK_ISSUE: { number: report.issue, sha256: bodyDigest }, ACTIVE: false, PREPARED: false,
       SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: "fixture-authorization",
+      CLOSED_HEAD: report.head, STOP_DISPOSITION: "blocked",
     }));
     const before = f.ledger.summary().records;
     const result = await run(f);
-    if (mode === "unsupported-publication" || mode === "revoked-publication" || mode === "substituted-at-effect") {
-      const beforeReservation = mode === "unsupported-publication";
+    if (["unsupported-publication", "shared-publication-evidence", "revoked-publication", "substituted-at-effect"].includes(mode)) {
+      const beforeReservation = mode === "unsupported-publication" || mode === "shared-publication-evidence";
       expect(result).toMatchObject({ status: "HELD", phase: beforeReservation ? "ADMISSION" : "FINAL_PREFLIGHT",
         reservationId: beforeReservation ? null : "fixture-reservation", reason: mode === "substituted-at-effect"
           ? "WRITER_ADMISSION_ENFORCEMENT_CHANGED" : "NATIVE_PUBLICATION_UNSUPPORTED" });
@@ -256,8 +262,12 @@ it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-
       expect(f.ledger.summary().records).toBe(before);
       return;
     }
-    if (mode === "admitted-writer") {
-      expect(result).toMatchObject({ status: "CHECKPOINT", outcome: { disposition: "blocked" } });
+    if (mode === "admitted-writer" || mode === "mismatched-first-write") {
+      if (mode === "admitted-writer") expect(result).toMatchObject({ status: "CHECKPOINT", outcome: { disposition: "blocked" } });
+      else {
+        expect(result).toMatchObject({ status: "HELD", phase: "RECONCILIATION", reason: "WORKER_CHECKPOINT" });
+        expect(f.ledger.lookup("fixture-reservation").billed).toBeNull();
+      }
       const runtime = join(report.worktree, ".codex/runtime");
       const pointer = JSON.parse(readFileSync(join(runtime, "latest-task.json"), "utf8"));
       expect(JSON.parse(readFileSync(join(runtime, pointer.path), "utf8"))).toMatchObject({ ACTIVE: false,
