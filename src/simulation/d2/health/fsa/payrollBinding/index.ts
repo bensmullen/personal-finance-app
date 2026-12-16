@@ -48,6 +48,11 @@ export interface FsaOriginalPaycheck {
   readonly contributions: readonly { readonly id: string; readonly character: "traditional_401k" | "roth_401k" | "after_tax_401k" | "employee_hsa";
     readonly positionId: string; readonly amount: Money }[];
   readonly withholding: readonly { readonly election: PayrollWithholdingElection; readonly amount: Money }[];
+  /** Source-owned inventory on an original that predates the FSA allocation. */
+  readonly premiumInventory?: {
+    readonly version: "fsa-paycheck-premium-inventory/v1";
+    readonly deduction: { readonly expenseId: string; readonly amount: Money; readonly evidence: FsaOriginalWindow } | null;
+  };
   /** ORIGINAL wage must contain no FSA allocation, including another claim. */
   readonly fsaClaimIds: readonly string[];
 }
@@ -321,7 +326,12 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
       || e.calculation.kind === "fixed" && !e.calculation.amount.equals(r.amount)) return false;
     add(taxBalanceIds(e.jurisdiction, w.dueAt.slice(0, 4)).creditPositionId, r.amount);
   }
-  let cash = zero(), gross = zero(); let incomeCount = 0, cashCount = 0;
+  const premium = w.premiumInventory?.deduction;
+  if (w.premiumInventory !== undefined && (w.premiumInventory.version !== "fsa-paycheck-premium-inventory/v1" ||
+      (premium !== null && (!premium || !text(premium.expenseId) || !exact(premium.amount) ||
+        !windowAt(premium.evidence, w.dueAt, context))))) return false;
+  let cash = zero(), gross = zero();
+  let incomeCount = 0, cashCount = 0, premiumCount = 0;
   for (const l of tx.legs) {
     if (l.type === "income" && l.posting === "credit") { gross = gross.plus(l.amount); incomeCount++; }
     else if (l.type === "cash" && l.posting === "debit" && l.accountId === w.bank.id && l.cashFlowClass === "operating") { cash = cash.plus(l.amount); cashCount++; }
@@ -329,10 +339,13 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
       const amount = assets.get(l.entityId);
       if (!amount || !amount.equals(l.amount)) return false;
       assets.delete(l.entityId);
-    } else return false;
+    } else if (l.type === "expense" && l.posting === "debit" && premium &&
+      l.entityId === premium.expenseId && l.amount.equals(premium.amount) && premium.amount.isPositive()) premiumCount++;
+    else return false;
   }
-  const deductions = [...w.contributions, ...w.withholding].reduce((s, r) => s.plus(r.amount), zero());
-  return incomeCount === 1 && cashCount <= 1 && [...assets.values()].every(m => m.isZero())
+  const deductions = [...w.contributions, ...w.withholding].reduce((s, r) => s.plus(r.amount), premium?.amount ?? zero());
+  return incomeCount === 1 && cashCount <= 1 && premiumCount === (premium?.amount.isPositive() ? 1 : 0)
+    && [...assets.values()].every(m => m.isZero())
     && gross.equals(w.gross) && cash.equals(w.netCash) && cash.plus(deductions).equals(gross)
     && deductions.plus(c.amount).compare(gross) <= 0;
 }

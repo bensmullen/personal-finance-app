@@ -8,6 +8,7 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
+import type { RunContext } from "../../../run.js";
 import { evaluateFsa } from "../../health/fsa/index.js";
 import { FsaCashIncomplete, depositOperationId, originalOperationId, originalRegistration, originalTransaction,
   qualifyFsaCashOriginal, qualifyFsaCashSource, readFsaCashSource, same,
@@ -19,9 +20,24 @@ export interface FsaCashInput { readonly sources: readonly FsaCashReference[]; r
 const participantId = "d2_fsa_cash";
 const codec = "d2-fsa-cash/v2";
 const ownedParticipants = new WeakSet<object>();
+const participantOriginals = new WeakMap<object, (context: RunContext) => readonly FsaCashSource[]>();
 registerHouseholdCallbackOwner("fsa", participant => ownedParticipants.has(participant));
 export const ownsFsaCashParticipant = (participant: HouseholdKernelParticipant): boolean => ownedParticipants.has(participant);
 function incomplete(detail: string): never { throw new FsaCashIncomplete("source_not_qualified", detail); }
+
+export function verifyFsaCashExpenseIndependence(participant: HouseholdKernelParticipant, context: RunContext,
+  medicareLineage: ReadonlySet<string>): void {
+  const read = participantOriginals.get(participant);
+  if (read === undefined) return incomplete("Missing genuine FSA cash factory authority");
+  for (const source of read(context)) {
+    const { original } = source;
+    if (original.paidAt >= context.simulationEnd) continue;
+    qualifyFsaCashOriginal(source, context);
+    if ([source.sourceId, originalOperationId(source), original.proofId, original.medicalReceiptId,
+      original.expensePaymentId, original.approvalId].some(id => medicareLineage.has(id)))
+      incomplete("FSA paid expense overlaps the selected Medicare obligation");
+  }
+}
 
 registerPersonBankOriginalAuthority("fsa_paid_reimbursement", (proof, context) => {
   const locator = /^fsa-cash:(.+):original$/.exec(proof.transaction.id)?.[1];
@@ -258,10 +274,11 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
     },
   } satisfies HouseholdKernelParticipant);
   ownedParticipants.add(participant);
+  participantOriginals.set(participant, context => input.sources.map(r => readFsaCashSource(r.sourceId, r.expectedSource, format, context)));
   return participant;
 }
-registerHouseholdParticipantCodec({ codec, restore: value => createFsaCashParticipant(value as FsaCashInput) });
-registerHouseholdParticipantCodec({ codec: "d2-fsa-cash/v1", restore: value => createParticipant(value as FsaCashInput, "v1") });
+registerHouseholdParticipantCodec({ codec, restore: value => createFsaCashParticipant(value as FsaCashInput), owns: ownsFsaCashParticipant });
+registerHouseholdParticipantCodec({ codec: "d2-fsa-cash/v1", restore: value => createParticipant(value as FsaCashInput, "v1"), owns: ownsFsaCashParticipant });
 
 export function attachFsaCash(kernel: CompiledHouseholdKernel, input: FsaCashInput): CompiledHouseholdKernel {
   const forecastEnd = kernel.horizon.periods.at(-1)?.end;

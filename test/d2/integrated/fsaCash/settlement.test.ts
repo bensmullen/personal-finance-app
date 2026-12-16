@@ -10,6 +10,7 @@ import { civilDate } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel, replayHouseholdForecastWindow, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
+import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { attachFsaCash, createFsaCashParticipant, FsaCashIncomplete, fsaCashSourceFingerprint,
   registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
@@ -58,6 +59,24 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("executes and archives the original payment and credit in the standalone reference household", () => {
+    const s = admit(source());
+    const { kernel, context } = fixture();
+    const compiled = attachFsaCash(kernel, input(s)).executable;
+    const result = runReference({ compiled, runContext: context });
+    expect(result.periods.map(period => period.transactions.map(tx => tx.type))).toEqual([
+      ["fsa_medical_expense_payment"], ["fsa_expense_reimbursement"],
+    ]);
+    expect(result.periods.map(period => period.cash.amount.toString())).toEqual(["500", "1500"]);
+    expect(Object.values(result.state.d2SettlementReceipts ?? {})).toMatchObject([
+      { kind: "fsa_paid_reimbursement", amount: money("1000") },
+    ]);
+    const genuine = compiled.participants!.find(participant => participant.id === "d2_fsa_cash")!;
+    const impostor = { ...genuine, prepare: () => { throw new Error("Impostor prepared"); } };
+    const refused = runReference({ compiled: { ...compiled, participants: [impostor] }, runContext: context });
+    expect(refused.periods.flatMap(period => period.transactions)).toEqual([]);
+  });
+
   it("binds full canonical UTF-8 evidence by v2 digest in both participant and canonical receipt", () => {
     const s = admit({ ...source(), version: "synthetic/é/v1" }), f = fixture(), out = execute(s, f);
     expect(out.periods, JSON.stringify(out.diagnostics)).toHaveLength(2);

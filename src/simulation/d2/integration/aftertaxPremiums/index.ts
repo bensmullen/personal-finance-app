@@ -153,7 +153,8 @@ interface PremiumGuardBinding { readonly source: HouseholdExpenseSourceRef; read
  * A conflict rolls back the period; this guard never posts money. */
 type PremiumOriginalReader = () => AftertaxPremiumOriginal;
 const ownedParticipants = new WeakMap<object, { readonly binding: PremiumGuardBinding; readonly original: PremiumOriginalReader }>();
-registerHouseholdCallbackOwner("aftertax_premiums", participant => ownedParticipants.has(participant));
+export const ownsAftertaxPremiumGuard = (participant: object): boolean => ownedParticipants.has(participant);
+registerHouseholdCallbackOwner("aftertax_premiums", ownsAftertaxPremiumGuard);
 const reject = (message: string): never => {
   throw new ValidationError({ severity: "error", code: "AFTERTAX_PREMIUM_NOT_ADMITTED",
     entityType: "aftertax_premium", message });
@@ -232,7 +233,8 @@ function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
   ownedParticipants.set(participant, { binding, original });
   return participant;
 }
-registerHouseholdParticipantCodec({ codec: "d2-aftertax-source/v1", restore: value => premiumGuard(value as PremiumGuardBinding) });
+registerHouseholdParticipantCodec({ codec: "d2-aftertax-source/v1", restore: value => premiumGuard(value as PremiumGuardBinding),
+  owns: ownsAftertaxPremiumGuard });
 
 type CountWork = (counts: Readonly<Record<string, number>>) => void;
 interface IndexedPremiumGuard {

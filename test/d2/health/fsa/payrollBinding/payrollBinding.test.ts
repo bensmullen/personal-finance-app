@@ -1,10 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../../src/accounting/index.js";
+import { domainId } from "../../../../../src/identity/index.js";
 import { civilDate, instant } from "../../../../../src/time/index.js";
 import { money } from "../../../../../src/values/index.js";
 import { evaluateFsa } from "../../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaOriginalPaycheck } from "../../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
-import { bank, employee, grant, paidReceipt, scenario } from "./fixtures.js";
+import { bank, employee, grant, paidReceipt, scenario, window } from "./fixtures.js";
 
 const run = (s: ReturnType<typeof scenario>) => proposeFsaPayrollBindings(s.input);
 const codes = (s: ReturnType<typeof scenario>) => run(s).diagnostics.map(d => d.diagnosticCode);
@@ -67,6 +68,29 @@ describe("#148 conditional original-source FSA payroll binder", () => {
     expect(run(s).bindings).toHaveLength(2);
     expect(run(s).bindings.some(b => b.contributionId === "employee-1")).toBe(false);
     s.rows.delete("employee-1"); rejects(s);
+  });
+
+  it("qualifies the exact premium on the signed no-FSA paycheck and preserves remaining cash capacity", () => {
+    const original = employee();
+    const s = scenario([original], []);
+    const premium = { expenseId: domainId("expense", "14800000-0000-4000-8000-000000000006"),
+      amount: money("300"), evidence: window("premium") };
+    const journal = createAccountingTransaction({ ...original.transaction, legs: [
+      ...original.transaction.legs.map(leg => leg.type === "cash" ? createAccountingLeg({ ...leg, amount: money("515") }) : leg),
+      createAccountingLeg({ type: "expense", posting: "debit", entityId: premium.expenseId, amount: premium.amount }),
+    ] });
+    paycheck(s, w => {
+      s.journals.set(w.journal.sourceId, journal);
+      return { ...w, signedJournalDigest: fsaPayrollDigest(journal), netCash: money("515"),
+        premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: premium } };
+    });
+    expect(run(s).bindings).toMatchObject([{ authorizedEmployee: money("100") }]);
+    const exact = s.rows.get("employee-1")!;
+    change(s, row => ({ ...row, contribution: { ...row.contribution, amount: money("515.01") } }));
+    rejects(s);
+    change(s, () => exact);
+    paycheck(s, w => ({ ...w, premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: null } }));
+    rejects(s);
   });
 
   it("includes posted and pending amounts in the same annual limit", () => {
