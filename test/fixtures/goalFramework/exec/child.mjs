@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const mode = readFileSync(join(root, 'mode'), 'utf8');
@@ -32,7 +32,35 @@ emit('thread.started', { thread_id: 'fixture-thread' });
 if (mode === 'multiple') emit('thread.started', { thread_id: 'unexpected-thread' });
 emit('turn.started');
 if (input.startsWith('PFM_TASK_ISSUE:')) {
-  if (mode !== 'missing-receipt') {
+  if (mode === 'admitted-writer') {
+    const { policy, entry, remote, body } = JSON.parse(readFileSync(join(root, 'hook-fixture.json'), 'utf8'));
+    const cwd = process.cwd();
+    const env = {
+      PATH: '/usr/bin:/bin', LC_ALL: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_ALLOW_PROTOCOL: 'file', GIT_CONFIG_COUNT: '1',
+      GIT_CONFIG_KEY_0: `url.${pathToFileURL(remote).href}.insteadOf`,
+      GIT_CONFIG_VALUE_0: 'https://github.com/bensmullen/personal-finance-app.git',
+      GIT_AUTHOR_NAME: 'Fixture', GIT_COMMITTER_NAME: 'Fixture',
+      GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+      PFM_POLICY_TEST_ORIGIN: 'https://github.com/bensmullen/personal-finance-app.git', PFM_POLICY_TEST_ISSUE_BODY_FILE: body,
+    };
+    const hook = (event, fields, args = [policy]) => JSON.parse(execFileSync('python3', args, {
+      cwd, env, encoding: 'utf8', timeout: 9000, maxBuffer: 64 * 1024,
+      input: JSON.stringify({ cwd, hook_event_name: event, session_id: 'fixture-thread', turn_id: 'fixture-turn', ...fields }),
+    }));
+    if (!hook('UserPromptSubmit', { prompt: input.trim() }).hookSpecificOutput?.additionalContext?.includes('accepted')) process.exit(93);
+    const launch = `import runpy, sys
+from pathlib import Path
+entry, policy, root = sys.argv[1:]
+sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
+    const tool = { tool_name: 'apply_patch', tool_use_id: 'fixture-native-first-edit', tool_input: {
+      command: '*** Begin Patch\n*** Update File: src/fixture.txt\n@@\n-main\n+fixture repair\n*** End Patch',
+    } };
+    if (Object.keys(hook('PreToolUse', tool, ['-I', '-c', launch, entry, policy, cwd])).length !== 0) process.exit(94);
+    writeFileSync(join(cwd, 'src/fixture.txt'), 'fixture repair\n');
+    if (Object.keys(hook('PostToolUse', tool)).length !== 0 ||
+        hook('Stop', { last_assistant_message: 'TASK_STATUS: BLOCKED\nBLOCKER: completed synthetic checkpoint' }).continue !== true) process.exit(95);
+  } else if (mode !== 'missing-receipt') {
     const state = JSON.parse(readFileSync(join(root, 'receipt'), 'utf8'));
     if (mode === 'publish-repair' || mode === 'supervised-pilot') {
       const { path, remote } = JSON.parse(readFileSync(join(root, 'repair-publication'), 'utf8'));

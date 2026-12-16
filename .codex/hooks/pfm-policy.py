@@ -29,16 +29,31 @@ TASK_MARKERS = ("PFM_TASK_V3", "PFM_TASK_V2")
 TASK_ATTACHMENT_NAMES = {"pasted-text.txt", "writing-block.md"}
 TASK_ATTACHMENT_MAX_BYTES = 256 * 1024
 TASK_ISSUE_MAX_BYTES = 256 * 1024
+ISSUE_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
+ADMISSION_DEADLINE = None
+ADMISSION_ENTRY_ROOT = None
 REQUIRED_SCALARS = ("TASK_KIND", "TARGET_BRANCH", "DEPENDENCY_POLICY")
 REQUIRED_SECTIONS = ("ALLOWED_PATHS", "OBJECTIVE", "ACCEPTANCE")
 
 
 def emit(value):
+    if ADMISSION_ENTRY_ROOT is not None and value == {}:
+        value = {"pfm_policy_result": "pass"}
     sys.stdout.write(json.dumps(value, separators=(",", ":")))
 
 
 def run_git(args, cwd):
+    admission_remaining()
     return subprocess.run(["git", *args], cwd=cwd, text=True, errors="surrogateescape", capture_output=True)
+
+
+def admission_remaining():
+    if ADMISSION_DEADLINE is None:
+        return 8
+    remaining = ADMISSION_DEADLINE - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Writer admission deadline expired")
+    return remaining
 
 
 def git_value(args, cwd):
@@ -95,18 +110,33 @@ def load_state(root, payload):
         return None
 
 
-def save_state(root, payload, state):
+def save_state(root, payload, state, durable=False):
+    admission_remaining()
     path = state_path(root, payload)
     data = json.dumps(state, indent=2) + "\n"
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(data)
-    temporary.replace(path)
+    write_receipt_file(temporary, path, data, durable)
+    admission_remaining()
     latest = path.parent / "latest-task.json"
     temporary = latest.with_suffix(".tmp")
-    temporary.write_text(json.dumps({
+    write_receipt_file(temporary, latest, json.dumps({
         "path": path.name, "sha256": hashlib.sha256(data.encode()).hexdigest(),
-    }))
-    temporary.replace(latest)
+    }), durable)
+
+
+def write_receipt_file(temporary, destination, data, durable):
+    with temporary.open("x" if durable else "w", encoding="utf-8") as output:
+        output.write(data)
+        if durable:
+            output.flush()
+            os.fsync(output.fileno())
+    temporary.replace(destination)
+    if durable:
+        directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def prior_state(root, include_closed=False):
@@ -500,10 +530,6 @@ def checkpoint_guard(root, state):
     if not ok:
         return reason
     # Validate push destinations as well as fetch origin; do not trust stale tracking refs.
-    urls = run_git(["remote", "get-url", "--push", "--all", "origin"], root)
-    if urls.returncode or (not os.environ.get("PFM_POLICY_TEST_ORIGIN") and
-                           urls.stdout.splitlines() != [origin_url(root)]):
-        return "origin push destination differs or is ambiguous"
     upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
     if upstream and upstream != f"origin/{target}":
         return "tracking branch differs from task branch"
@@ -655,10 +681,14 @@ def prepared_checkpoint_error(root, state):
     if upstream and (upstream != f"origin/{target}" or git_value(["rev-parse", "@{u}"], root) != head):
         return "prepared branch has unexpected upstream or unpublished commits"
     if remote.returncode == 0 and remote.stdout.split() == [head, ref]:
-        return None
+        if upstream or git_value(["rev-parse", f"refs/remotes/origin/{target}"], root) == head:
+            return None
     if (remote.returncode == 2 and not upstream and
             git_value(["rev-parse", "refs/remotes/origin/main"], root) == head):
-        return None  # New, unpublished branch at the bootstrap base.
+        main_ref = "refs/heads/main"
+        main = run_git(["ls-remote", "--exit-code", "origin", main_ref], root)
+        if main.returncode == 0 and main.stdout.split() == [head, main_ref]:
+            return None  # New, unpublished branch at the live bootstrap base.
     return "prepared branch is not at its published head or unpublished bootstrap base"
 
 
@@ -778,7 +808,8 @@ def read_task_issue(prompt):
     test_path = os.environ.get("PFM_POLICY_TEST_ISSUE_BODY_FILE")
     if test_path:
         try:
-            body_bytes = Path(test_path).read_bytes()
+            with Path(test_path).open("rb") as fixture:
+                body_bytes = fixture.read(TASK_ISSUE_MAX_BYTES + 1)
         except Exception:
             raise TaskIssueError("TASK_ISSUE_TEST_SOURCE_MISSING: configured issue fixture is unreadable.")
         title = "PFM policy test issue"
@@ -794,12 +825,15 @@ def read_task_issue(prompt):
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(url, headers=headers)
         try:
-            with urllib.request.urlopen(request, timeout=8) as response:
-                payload = json.loads(response.read().decode("utf-8"))
+            with urllib.request.urlopen(request, timeout=min(8, admission_remaining())) as response:
+                data = response.read(ISSUE_RESPONSE_MAX_BYTES + 1)
+            if len(data) > ISSUE_RESPONSE_MAX_BYTES:
+                raise ValueError("GitHub issue response exceeds the byte limit")
+            payload = json.loads(data.decode("utf-8"))
         except urllib.error.HTTPError as exc:
             raise TaskIssueError(f"TASK_ISSUE_FETCH_FAILED: GitHub issue #{number} returned HTTP {exc.code}.")
-        except Exception as exc:
-            raise TaskIssueError(f"TASK_ISSUE_FETCH_FAILED: unable to read GitHub issue #{number}: {exc}")
+        except Exception:
+            raise TaskIssueError(f"TASK_ISSUE_FETCH_FAILED: unable to read GitHub issue #{number} within limits.")
 
         if payload.get("pull_request") is not None:
             raise TaskIssueError("TASK_ISSUE_INVALID: task pointer must reference a GitHub Issue, not a pull request.")
@@ -967,14 +1001,12 @@ def find_task_prompt(prompt):
 def changed_paths(root, base_head):
     paths = set()
     for args in (
-        ["diff", "--name-only", f"{base_head}..HEAD"],
-        ["diff", "--name-only"],
-        ["diff", "--cached", "--name-only"],
-        ["ls-files", "--others", "--exclude-standard"],
+        ["diff", "--no-renames", "--name-only", "-z", f"{base_head}..HEAD"],
+        ["diff", "--no-renames", "--name-only", "-z"],
+        ["diff", "--cached", "--no-renames", "--name-only", "-z"],
+        ["ls-files", "--others", "--exclude-standard", "-z"],
     ):
-        result = run_git(args, root)
-        if result.returncode == 0:
-            paths.update(line.strip() for line in result.stdout.splitlines() if line.strip())
+        paths.update(git_paths(args, root))
     return sorted(paths)
 
 
@@ -1073,6 +1105,13 @@ def read_only_shell(command):
         }
         if subcommand not in options:
             return False
+        option_args = args[:args.index("--")] if "--" in args else args
+        if subcommand in {"diff", "show", "log"} and not (
+                {"--no-ext-diff", "--no-textconv"} <= set(option_args) or
+                set(option_args) & {"--no-patch", "--name-only", "--name-status"} or
+                (subcommand == "log" and "--oneline" in option_args) or
+                (subcommand == "show" and len(args) == 1 and re.fullmatch(r"(?:HEAD|[a-f0-9]{7,40}):[^\s]+", args[0]))):
+            return False
         for arg in args:
             if arg == "--":
                 return True
@@ -1086,39 +1125,35 @@ def read_only_shell(command):
 
 
 def patch_paths(command):
-    return re.findall(r"(?m)^\*\*\* (?:(?:Update|Add|Delete) File|Move to):[ \t]*(.+?)[ \t]*$", command)
+    lines = command.strip().split("\n")
+    if len(lines) < 2 or lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch":
+        raise ValueError("Unsupported patch envelope")
+    paths = []
+    update = False
+    for line in lines[1:-1]:
+        header = re.fullmatch(r"\*\*\* (Update File|Add File|Delete File|Move to): (.*)", line)
+        if header:
+            kind, path = header.groups()
+            if kind == "Move to" and not update:
+                raise ValueError("Unexpected patch move header")
+            paths.append(path)
+            update = kind == "Update File"
+        elif line == "*** End of File" or line.startswith(("+", "-", " ", "@@")):
+            update = False
+        else:
+            raise ValueError("Unsupported patch directive")
+    return paths
 
 
 def direct_worktree_path(root, path):
-    relative = Path(normalize(path))
-    return (not relative.is_absolute() and ".." not in relative.parts and
+    if not path or path != path.strip() or "\\" in path or re.search(r"[\x00-\x1f\x7f]", path):
+        return False
+    parts = (path[2:] if path.startswith("./") else path).split("/")
+    relative = Path(path)
+    return (not any(part in {"", ".", ".."} or part.casefold() == ".git" for part in parts) and
+            tuple(part.casefold() for part in parts[:2]) != (".codex", "runtime") and
+            not relative.is_absolute() and
             (root / relative).resolve() == root.resolve() / relative)
-
-
-def tool_paths(value):
-    found = []
-    if isinstance(value, dict):
-        for key, item in value.items():
-            if str(key).lower() in {"path", "file_path", "filepath", "paths", "files"}:
-                if isinstance(item, str):
-                    found.append(item)
-                elif isinstance(item, list):
-                    found.extend(value for value in item if isinstance(value, str))
-            elif isinstance(item, (dict, list)):
-                found.extend(tool_paths(item))
-    elif isinstance(value, list):
-        for item in value:
-            found.extend(tool_paths(item))
-    return found
-
-
-def likely_shell_write(command):
-    pattern = (
-        r"(^|\s)(rm|mv|cp|touch|mkdir|tee|truncate|chmod|chown)(\s|$)"
-        r"|(^|[^<])>{1,2}\s*\S"
-        r"|(^|\s)sed\s+[^;&|]*\s-i(?:\s|$)"
-    )
-    return bool(re.search(pattern, command.strip()))
 
 
 def safe_mkdir(command, root, patterns):
@@ -1153,18 +1188,6 @@ def is_install(command):
     return any(re.search(pattern, command.strip()) for pattern in patterns)
 
 
-def is_repository_mutation(command):
-    return bool(
-        likely_shell_write(command)
-        or re.search(
-            r"(^|\s)git\s+(add|commit|push|switch|checkout|reset|merge|rebase|cherry-pick|clean|worktree|pull|restore|mv|rm|update-index)(\s|$)",
-            command,
-        )
-        or re.search(r"(^|\s)git\s+branch\s+(-d|-D|-f|--delete|--force)(\s|$)", command)
-        or re.search(r"(^|\s)gh\s+pr\s+create(\s|$)", command)
-    )
-
-
 def is_forbidden_git_state_change(command):
     return bool(
         re.search(
@@ -1175,25 +1198,32 @@ def is_forbidden_git_state_change(command):
     )
 
 
-def safe_update_index(command, patterns):
-    parts = tokens(command)
-    if len(parts) < 4 or parts[0:2] != ["git", "update-index"]:
-        return False
-    if not any(part.startswith("--chmod=") for part in parts[2:]):
-        return False
-    paths = [part for part in parts[2:] if not part.startswith("-")]
-    return bool(paths) and all(allowed(path, patterns) for path in paths)
+def scoped_git_paths(paths, root, state):
+    return bool(paths) and all(
+        not path.startswith(("-", ":")) and not any(char in path for char in "*?[") and direct_worktree_path(root, path) and
+        allowed(path, state["ALLOWED_PATHS"]) and
+        (state["TASK_KIND"] == "framework" or not is_control_path(path)) for path in paths
+    )
+
+
+def local_publication_error(root, state):
+    paths = set()
+    for args in (["diff", "--no-renames", "--name-only", "-z"],
+                 ["diff", "--cached", "--no-renames", "--name-only", "-z"],
+                 ["ls-files", "--others", "--exclude-standard", "-z"]):
+        paths.update(git_paths(args, root))
+    if paths and not scoped_git_paths(paths, root, state):
+        return "SCOPE_VIOLATION: publication contains paths outside the task grant."
+    if state["DEPENDENCY_POLICY"] == "locked" and dependency_declarations_changed(root, state["BASE_HEAD"]):
+        return "DEPENDENCY_POLICY_VIOLATION: locked declarations changed."
+    return None
 
 
 def safe_push(command, root, expected_branch):
-    parts = tokens(command)
-    try:
-        index = parts.index("git")
-    except ValueError:
+    parts = literal_shell_args(command)
+    if parts[:2] != ["git", "push"]:
         return False, "push must invoke git directly"
-    args = parts[index + 1:]
-    if not args or args[0] != "push":
-        return False, "not a git push"
+    args = parts[2:]
     if any(
         arg in {"-f", "--force", "--force-with-lease", "--delete"} or arg.startswith("--force=")
         for arg in args
@@ -1215,40 +1245,44 @@ def safe_push(command, root, expected_branch):
     if origin_url(root) not in valid_origins:
         return False, "origin is not the approved repository"
 
-    positional = [arg for arg in args[1:] if not arg.startswith("-")]
-    if positional and positional[0] == "origin":
-        positional = positional[1:]
-    for refspec in positional:
-        if ":" in refspec:
-            source, destination = refspec.split(":", 1)
-            if source not in {branch, "HEAD"} or destination not in {branch, f"refs/heads/{branch}"}:
-                return False, "push refspec must target the current task branch"
-        elif refspec not in {branch, "HEAD"}:
-            return False, "push may target only the current task branch"
-
+    if args[:1] in (["-u"], ["--set-upstream"]):
+        args = args[1:]
+    ref = f"refs/heads/{branch}"
+    if len(args) != 2 or args[0] != "origin" or args[1] not in {
+            branch, "HEAD", f"HEAD:{branch}", f"HEAD:{ref}", f"{branch}:{branch}", f"{branch}:{ref}"}:
+        return False, "push must explicitly target only the current task branch at origin"
+    urls = run_git(["remote", "get-url", "--push", "--all", "origin"], root)
+    if urls.returncode or (not os.environ.get("PFM_POLICY_TEST_ORIGIN") and
+                           urls.stdout.splitlines() != [origin_url(root)]):
+        return False, "origin push destination differs or is ambiguous"
     return True, branch
 
 
 def safe_pr_create(command, root, expected_branch):
-    parts = tokens(command)
+    parts = literal_shell_args(command)
     if len(parts) < 3 or parts[0:3] != ["gh", "pr", "create"]:
         return False, "not a gh pr create command"
     if current_branch(root) != expected_branch:
         return False, "current branch does not match task branch"
-    if origin_url(root) and APPROVED_REPOSITORY not in origin_url(root):
-        return False, "origin is not the approved repository"
-
-    def option(name):
-        if name not in parts:
-            return None
-        index = parts.index(name)
-        return parts[index + 1] if index + 1 < len(parts) else ""
-
-    if option("--repo") not in {None, APPROVED_REPOSITORY}:
+    ok, reason = safe_push(f"git push origin {expected_branch}", root, expected_branch)
+    if not ok:
+        return False, reason
+    values = {}
+    args = iter(parts[3:])
+    for name in args:
+        if name in values or name not in {"--repo", "--base", "--head", "--draft", "--title", "--body", "--body-file"}:
+            return False, "unsupported or duplicate PR creation option"
+        value = True if name == "--draft" else next(args, None)
+        if value is None or isinstance(value, str) and (not value or value.startswith("-")):
+            return False, "missing or ambiguous PR creation option value"
+        values[name] = value
+    if "--body" in values and "--body-file" in values:
+        return False, "PR creation must use one body source"
+    if values.get("--repo") not in {None, APPROVED_REPOSITORY}:
         return False, "PR repository is not approved"
-    if option("--base") != "main":
+    if values.get("--base") != "main":
         return False, "PR creation must explicitly target --base main"
-    if option("--head") != expected_branch:
+    if values.get("--head") != expected_branch:
         return False, f"PR creation must explicitly use --head {expected_branch}"
     return True, expected_branch
 
@@ -1526,15 +1560,41 @@ def user_prompt(payload, root):
 
 
 def pre_tool(payload, root):
-    tool = str(payload.get("tool_name") or "")
-    tool_input = payload.get("tool_input") or {}
-    command = str(tool_input.get("command") or "") if isinstance(tool_input, dict) else ""
-    mutation = tool == "apply_patch" or (tool == "Bash" and is_repository_mutation(command))
-    state = load_state(root, payload)
-
-    if tool in {"spawn_agent", "Agent"}:
+    tool = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if tool in ("spawn_agent", "Agent"):
         deny("Subagents are disabled for PFM implementation turns.")
         return
+    if tool == "github_issue_read":
+        # Legacy read-only lookup envelope. MCP tools and aliases are not inferred.
+        if (not isinstance(tool_input, dict) or set(tool_input) != {"number"} or
+                type(tool_input["number"]) is not int or tool_input["number"] <= 0):
+            deny("TOOL_INPUT_INVALID: GitHub issue lookup requires one positive issue number.")
+        else:
+            emit({})
+        return
+    if tool not in ("Bash", "apply_patch"):
+        deny("TOOL_UNSUPPORTED: PFM has no admission rule for this tool identity.")
+        return
+    if (not isinstance(tool_input, dict) or set(tool_input) != {"command"} or
+            not isinstance(tool_input["command"], str) or not tool_input["command"] or
+            "\0" in tool_input["command"]):
+        deny("TOOL_INPUT_INVALID: expected a nonempty command string in the supported tool envelope.")
+        return
+    command = tool_input["command"]
+    if tool == "Bash" and read_only_shell(command):
+        emit({})
+        return
+    cwd = payload.get("cwd")
+    if not isinstance(cwd, str) or not Path(cwd).is_absolute() or Path(cwd).resolve() != root.resolve():
+        deny("TOOL_WORKTREE_MISMATCH: mutation and diagnostics require the exact worktree root.")
+        return
+    identities = [payload.get("session_id"), payload.get("turn_id")]
+    if any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value)
+           for value in identities):
+        deny("TOOL_IDENTITY_INVALID: missing or malformed session or turn identity.")
+        return
+    state = load_state(root, payload)
 
     # One strictly read-only diagnostic, usable even after a task receipt
     # closes. Never authorize a modified script or launcher from a task branch.
@@ -1567,37 +1627,29 @@ def pre_tool(payload, root):
     current = state is not None and current_grant(root, payload, state)
     matching_branch = current and current_branch(root) == state["TARGET_BRANCH"]
     if not matching_branch:
-        if tool == "apply_patch" or (tool == "Bash" and not read_only_shell(command)):
-            if state is None:
-                deny("No active PFM task authorization. Bash is limited to verified read-only inspection.")
-            elif not current:
-                deny(receipt_diagnostic(root, state))
-            else:
-                deny("TASK_BRANCH_DRIFT: current branch no longer matches the authorized task branch.")
+        if state is None:
+            deny("No active PFM task authorization. Bash is limited to verified read-only inspection.")
+        elif not current:
+            deny(receipt_diagnostic(root, state))
         else:
-            emit({})
+            deny("TASK_BRANCH_DRIFT: current branch no longer matches the authorized task branch.")
         return
 
     if tool == "Bash" and state.get("PREPARED"):
-        if read_only_shell(command):
-            emit({})
-            return
         if not safe_mkdir(command, root, state["ALLOWED_PATHS"]):
             deny("Prepared task Bash requires a verified read-only command or authorized mkdir -p. Use apply_patch for file edits.")
             return
         if all((root / path).is_dir() for path in literal_shell_args(command)[2:]):
             deny("All requested directories already exist. No writer was admitted.")
             return
-        mutation = True
-
-    if mutation:
-        attachment_error = attachment_integrity_error(state)
-        if attachment_error:
-            deny(attachment_error)
-            return
+    attachment_error = attachment_integrity_error(state)
+    if attachment_error:
+        deny(attachment_error)
+        return
 
     if tool == "Bash":
-        if re.search(r'(^|\s)gh[ \t]+', command) and not re.match(r'^gh[ \t]+pr[ \t]+create[ \t]+', command):
+        parts = literal_shell_args(command)
+        if parts[:1] == ["gh"] and parts[:3] != ["gh", "pr", "create"]:
             deny('GitHub CLI is publication-only; CI polling/watching is prohibited.')
             return
         if re.search(r'(^|\s)(node|npx|bash|sh|env|python[0-9]*)[ \t]+[^\n]*limited-local-verification', command):
@@ -1617,14 +1669,22 @@ def pre_tool(payload, root):
         if is_forbidden_git_state_change(command):
             deny("Git branch/worktree/history mutation is blocked inside an active task. Use the bootstrap helper before the task.")
             return
-        if re.search(r"(^|\s)git\s+update-index(\s|$)", command):
-            if not safe_update_index(command, state["ALLOWED_PATHS"]):
+        if parts[:2] == ["git", "update-index"]:
+            paths = parts[4:] if parts[3:4] == ["--"] else parts[3:]
+            if (len(parts) < 4 or parts[2] not in {"--chmod=+x", "--chmod=-x"} or
+                    not scoped_git_paths(paths, root, state)):
                 deny("git update-index is allowed only for --chmod on authorized paths.")
                 return
-        if likely_shell_write(command) and not safe_mkdir(command, root, state["ALLOWED_PATHS"]):
-            deny("Repository file edits must use apply_patch so ALLOWED_PATHS can be enforced before mutation.")
-            return
-        if re.search(r"(^|\s)git\s+push(\s|$)", command):
+        elif parts[:2] == ["git", "add"]:
+            paths = parts[3:] if parts[2:3] == ["--"] else parts[2:]
+            if parts[2:] != ["-A"] and not scoped_git_paths(paths, root, state):
+                deny("git add requires scoped paths or the exact -A operation.")
+                return
+        elif parts[:2] == ["git", "commit"]:
+            if len(parts) != 4 or parts[2] != "-m" or not parts[3].strip():
+                deny("git commit requires exactly one explicit -m message.")
+                return
+        elif parts[:2] == ["git", "push"]:
             failure = actionable_preflight_failure(root, state)
             if failure:
                 deny(failure)
@@ -1633,14 +1693,27 @@ def pre_tool(payload, root):
             if not ok:
                 deny("Unsafe git push blocked: " + reason)
                 return
-        if re.search(r"(^|\s)gh\s+pr\s+create(\s|$)", command):
+        elif parts[:3] == ["gh", "pr", "create"]:
             ok, reason = safe_pr_create(command, root, state["TARGET_BRANCH"])
             if not ok:
                 deny("Unsafe PR creation blocked: " + reason)
                 return
+        elif not safe_mkdir(command, root, state["ALLOWED_PATHS"]):
+            deny("Repository file edits must use apply_patch so ALLOWED_PATHS can be enforced before mutation.")
+            return
+        if parts[:1] in (["git"], ["gh"]):
+            publishing = parts[:2] == ["git", "push"] or parts[:3] == ["gh", "pr", "create"]
+            error = checkpoint_guard(root, state) if publishing else local_publication_error(root, state)
+            if error:
+                deny(error)
+                return
 
     if tool == "apply_patch":
-        paths = patch_paths(command)
+        try:
+            paths = patch_paths(command)
+        except ValueError:
+            deny("TOOL_INPUT_INVALID: unsupported patch envelope or directive.")
+            return
         if not paths:
             deny("Patch must identify at least one repository file.")
             return
@@ -1655,7 +1728,10 @@ def pre_tool(payload, root):
                 deny(f"Protected framework edit blocked: {path}")
                 return
 
-    if mutation and state.get("PREPARED"):
+    if state.get("PREPARED"):
+        if state.get("TURN_ID") != payload["turn_id"]:
+            deny("TOOL_IDENTITY_INVALID: prepared receipt has no matching turn identity.")
+            return
         issue = state.get("TASK_ISSUE")
         if issue:
             try:
@@ -1670,9 +1746,24 @@ def pre_tool(payload, root):
         if error:
             deny("STATE_RECOVERY_REQUIRED: " + error)
             return
+        error = prepared_local_error(root, state)
+        if error:
+            deny("STATE_RECOVERY_REQUIRED: " + error)
+            return
+        if not current_grant(root, payload, state):
+            deny(receipt_diagnostic(root, state))
+            return
         state["ACTIVE"] = True
         state["PREPARED"] = False
-        save_state(root, payload, state)
+        state["ADMISSION_TOOL_USE_ID"] = payload.get("tool_use_id")
+        save_state(root, payload, state, durable=True)
+        admission_remaining()
+        if not current_grant(root, payload, state) or load_state(root, payload) != state:
+            deny("WRITER_ADMISSION_READBACK_FAILED: preserve the receipt and worktree.")
+            return
+        if ADMISSION_ENTRY_ROOT is not None:
+            emit({"pfm_policy_result": "writer", "authorization": state["AUTHORIZATION_ID"]})
+            return
     emit({})
 
 
@@ -1680,9 +1771,17 @@ def permission_request(payload, root):
     if str(payload.get("tool_name") or "") != "Bash":
         emit({})
         return
-    command = str((payload.get("tool_input") or {}).get("command") or "")
-    is_push = bool(re.search(r"(^|\s)git\s+push(\s|$)", command))
-    is_pr_create = bool(re.search(r"(^|\s)gh\s+pr\s+create(\s|$)", command))
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or not command or set(tool_input) != {"command"}:
+        emit({"hookSpecificOutput": {
+            "hookEventName": "PermissionRequest",
+            "decision": {"behavior": "deny", "message": "TOOL_INPUT_INVALID: unsupported Bash permission envelope."},
+        }})
+        return
+    parts = literal_shell_args(command)
+    is_push = parts[:2] == ["git", "push"]
+    is_pr_create = parts[:3] == ["gh", "pr", "create"]
     state = load_state(root, payload)
     if not (state and state.get("ACTIVE") and current_grant(root, payload, state) and
             current_branch(root) == state["TARGET_BRANCH"]):
@@ -1721,6 +1820,11 @@ def permission_request(payload, root):
         failure = actionable_preflight_failure(root, state)
         if failure:
             ok, reason = False, failure
+    if ok:
+        cwd = payload.get("cwd")
+        reason = (checkpoint_guard(root, state) if isinstance(cwd, str) and Path(cwd).resolve() == root.resolve()
+                  else "publication requires the exact worktree root")
+        ok = reason is None
     if not current_grant(root, payload, state):
         ok, reason = False, receipt_diagnostic(root, state)
     decision = {"behavior": "allow"} if ok else {"behavior": "deny", "message": f"Unsafe {label} blocked: {reason}"}
@@ -1942,7 +2046,7 @@ def stop(payload, root):
 def acquire_policy_lock(lock):
     # One OS lock per worktree. Retry at 50ms intervals for at most 1.5s;
     # monotonic time bounds contention without wall-clock jumps or busy-spinning.
-    deadline = time.monotonic() + 1.5
+    deadline = time.monotonic() + min(1.5, admission_remaining())
     while True:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1970,11 +2074,22 @@ def recovery_issue(root, old_branch, new_branch, number):
 def main():
     try:
         payload = json.load(sys.stdin)
+        if not isinstance(payload, dict):
+            raise ValueError("Expected hook event object")
     except Exception:
-        emit({})
+        if ADMISSION_ENTRY_ROOT is not None:
+            deny("HOOK_INPUT_INVALID: malformed PreToolUse event.")
+        else:
+            emit({})
         return
 
+    if ADMISSION_ENTRY_ROOT is not None and payload.get("hook_event_name") != "PreToolUse":
+        deny("HOOK_EVENT_MISSING: expected PreToolUse.")
+        return
     root = repo_root(payload.get("cwd") or os.getcwd())
+    if ADMISSION_ENTRY_ROOT is not None and (root is None or root.resolve() != ADMISSION_ENTRY_ROOT):
+        deny("TOOL_WORKTREE_MISMATCH: hook and tool worktree differ.")
+        return
     if root is None:
         emit({})
         return
@@ -2020,7 +2135,7 @@ def main():
     except Exception as exc:
         event = payload.get("hook_event_name")
         if event == "PreToolUse":
-            deny(f"PFM policy hook failed closed: {exc}")
+            deny("PFM_POLICY_ERROR: PreToolUse failed closed. Preserve the worktree and receipt for diagnosis.")
         elif event == "PermissionRequest":
             emit(
                 {
@@ -2046,5 +2161,9 @@ if __name__ == "__main__":
             recovery_issue(Path(sys.argv[2]).resolve(), *sys.argv[3:])
         except (TaskIssueError, ValueError) as exc:
             sys.exit(f"CRASH_RECOVERY_FAIL {exc}")
+    elif len(sys.argv) == 4 and sys.argv[1] == "--pre-tool-entry":
+        ADMISSION_DEADLINE = float(sys.argv[2])
+        ADMISSION_ENTRY_ROOT = Path(sys.argv[3]).resolve()
+        main()
     else:
         main()

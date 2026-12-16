@@ -54,6 +54,9 @@ it.each([
   ["rejected-publication", 1, 0, 0, "HELD"],
   ["rerun", 1, 0, 0, "HELD"],
   ["wrong-role", 1, 0, 0, "HELD"],
+  ["missing-enforcement", 0, 0, 0, "HELD"],
+  ["denied-enforcement", 0, 0, 0, "HELD"],
+  ["stale-enforcement", 0, 0, 0, "HELD"],
 ] as const)("runs the actual foreground pilot against disposable Git and provider evidence (%s)", async (
   scenario, workers, reviewers, writes, status,
 ) => {
@@ -169,8 +172,16 @@ it.each([
     };
     const host = {
       ...f.host,
+      writerAdmission(binding: unknown) {
+        if (scenario === "missing-enforcement") return undefined;
+        const witness = f.host.writerAdmission(binding);
+        return scenario === "stale-enforcement" ? { ...witness, expiresAt: 1 } : witness;
+      },
       preparationState: ({ stage }: { stage: string }) => ref("fixture-kickoff-" + stage),
       verify(boundary: string, binding: any) {
+        if (boundary === "supervised_exec_writer_admission") {
+          return scenario !== "denied-enforcement" && binding.witness.evidence.id === "fixture-writer-enforcement";
+        }
         if (boundary === "supervised_pilot_publication") {
           return binding.fixed.issue === 201 && binding.candidate.pr === 51 &&
             receipts.some(({ head, digest }) => head === binding.pull.head.sha && digest === binding.candidate.receipt);
@@ -323,6 +334,12 @@ it.each([
     expect(receipts).toHaveLength(workers);
     expect(downloads).toHaveLength(scenario === "wrong-role" ? 0 : reviewers);
     expect(amendments).toHaveLength(writes);
+    if (scenario.endsWith("-enforcement")) {
+      expect(outcome).toMatchObject({ reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.summary().pools.every((pool: { active: number }) => pool.active === 0)).toBe(true);
+      return;
+    }
     expect(readFileSync(join(root, "effects"), "utf8").trim().split("\n")).toHaveLength(workers + reviewers);
     for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: 4, status: "terminal" });
     expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);

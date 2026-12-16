@@ -90,7 +90,7 @@ export function harness(root: string, role: "implementation" | "review", mode = 
     runtime, ledger: { ...config, fault }, allocation: { operation: role, pilot: true, attempt: "initial", host: hostLimits,
       parent: null, fence: "gf-supervised-exec", goal_key: "fixture-goal", reservation },
     advisory: role === "review" ? advisory() : undefined,
-    wallMs: mode === "timeout" ? 350 : 3000, cleanupMs: 800, preflightMs: 15_000 };
+    wallMs: mode === "timeout" ? 350 : mode === "admitted-writer" ? 8000 : 3000, cleanupMs: 800, preflightMs: 15_000 };
   const denied = new Set<string>();
   // Real processes and durable ledger. These named boundaries are fixture-only
   // observations of the private host, approved role, and synthetic provider.
@@ -98,6 +98,10 @@ export function harness(root: string, role: "implementation" | "review", mode = 
   const ledger = openResourceLedger({ ...config, verify, initialize: true });
   const host = {
     verify,
+    writerAdmission: (binding: unknown) => ({ binding: digest(binding), effectiveHooks: digest("fixture-hooks"),
+      evidence: ref("fixture-writer-enforcement"), expiresAt: Date.now() + 300_000,
+      firstWrite: "tool_event_bound_to_active_receipt", missingHook: "blocked_before_effect",
+      timeoutOrError: "blocked_before_effect", rejectedWrite: "blocked_before_effect" }),
     foreground: () => ref("fixture-foreground"),
     workerGitHubToken: () => "fixture-credential",
     start: ({ binding, pid, thread }: { binding: { reservationId: string }; pid: number; thread: string }) => {
@@ -122,7 +126,9 @@ export function harness(root: string, role: "implementation" | "review", mode = 
         observed_at: new Date().toISOString(), reset_at: null, model: actual.model, reasoning: actual.reasoning,
         role: "supervisor", run_id: reservation.id }, canonical_billing: true } };
     },
-    checkpoint: ({ observation }: { observation: { head: string; receipt: { digest: string } } }) => ({
+    checkpoint: ({ observation }: { observation: { head: string; receipt: { digest: string } } }): {
+      disposition: string; head: string; receipt: string; remoteHead: string | null; evidence: ReturnType<typeof ref>;
+    } => ({
       disposition: "blocked", head: observation.head, receipt: observation.receipt.digest,
       remoteHead: null, evidence: ref("blocked-checkpoint"),
     }),

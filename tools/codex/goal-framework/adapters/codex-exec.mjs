@@ -188,6 +188,22 @@ function workerSubject(request, verify) {
     prompt: 'PFM_TASK_ISSUE: ' + issue };
 }
 
+function writerAdmission(request, host, previous) {
+  const { runtime, workerTask: task, preflightMs, wallMs, cleanupMs } = request;
+  const target = { runtime, task, preflightMs, wallMs, cleanupMs };
+  const witness = previous ?? host.writerAdmission?.(structuredClone(target));
+  const required = 'binding effectiveHooks evidence expiresAt firstWrite missingHook timeoutOrError rejectedWrite';
+  check(fields(witness, required) && witness.binding === digest(target) && hash(witness.effectiveHooks) &&
+    positive(witness.expiresAt) && Date.now() + preflightMs + wallMs + cleanupMs < witness.expiresAt &&
+    witness.firstWrite === 'tool_event_bound_to_active_receipt' &&
+    [witness.missingHook, witness.timeoutOrError, witness.rejectedWrite].every((value) => value === 'blocked_before_effect'),
+  'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
+  resourceRef(witness.evidence);
+  check(host.verify('supervised_exec_writer_admission', { ...target, witness }) === true,
+    'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
+  return structuredClone(witness);
+}
+
 function reviewerResult(message, subject) {
   const value = JSON.parse(message ?? '');
   check(fields(value, 'subject recommendation evidence' + (subject.proposal ? ' proposal' : '')) && value.subject === subject.itemKey &&
@@ -511,6 +527,7 @@ function reserve(request, subject, host) {
     ...(subject.workItem && { workItem: subject.workItem }),
     ...(subject.proposal && { proposal: subject.proposal }),
     ...(subject.diagnostic && { diagnostic: subject.diagnostic }) };
+  if (subject.writerAdmission) binding.writerAdmission = subject.writerAdmission;
   resourceAttest(host.verify, 'supervised_exec_pilot_approval', binding);
   if (subject.diagnostic) resourceAttest(host.verify, 'supervised_exec_partial_review', binding);
   // One independently approved pilot ledger and one fence across all roles.
@@ -550,6 +567,7 @@ export async function executeSupervisedCodex(request, host, signal) {
     checkRuntime(request, host);
     const subject = role === 'implementation' ? workerSubject(request, host.verify) :
       reviewSubject(request, host.verify, Date.now());
+    if (role === 'implementation') subject.writerAdmission = writerAdmission(request, host);
     const env = environment(request, host);
     cliArgs(request);
     check(!signal.aborted, 'OPERATOR_STOP');
@@ -570,6 +588,7 @@ export async function executeSupervisedCodex(request, host, signal) {
     phase = 'FINAL_PREFLIGHT';
     if (role === 'implementation') await verifyPrepared(request, host, env, signal);
     checkRuntime(request, host);
+    if (role === 'implementation') writerAdmission(request, host, subject.writerAdmission);
     if (role === 'review') reviewSubject(request, host.verify, Date.now());
     if (subject.diagnostic) resourceAttest(host.verify, 'supervised_exec_partial_review', admission.binding);
     const args = cliArgs(request);

@@ -183,7 +183,8 @@ it("keeps a lost durable intent acknowledgement from reaching spawn", async () =
   expect(existsSync(join(root, "effects"))).toBe(false);
 });
 
-it.each(["normal", "missing-receipt", "stale-body"])(
+it.each(["normal", "admitted-writer", "missing-receipt", "stale-body", "missing-enforcement", "denied-enforcement",
+  "stale-enforcement", "mismatched-enforcement"])(
   "composes an actual prepared linked worktree and reconciles the worker receipt (%s)", async (mode) => {
     const root = newRoot();
     const f = harness(root, "implementation", mode);
@@ -192,7 +193,7 @@ it.each(["normal", "missing-receipt", "stale-body"])(
     const fixture = fileURLToPath(new URL("./fixtures/goalFramework/scheduler/manual-kickoff.py", import.meta.url));
     const evidence = JSON.parse(execFileSync("python3", ["-B", fixture, "exec-setup", gitRoot],
       { encoding: "utf8", maxBuffer: 32 * 1024, timeout: 20_000 }));
-    const { report, configDigest } = evidence;
+    const { report, configDigest, body, remote } = evidence;
     Object.assign(f.request.runtime, {
       source: report.source, cwd: report.worktree, python: pinKickoffProxy(root, gitRoot), gh: f.request.runtime.cli,
       kickoff: pin(join(report.source, "tools/codex/goal-framework/manual-kickoff.py")),
@@ -206,13 +207,43 @@ it.each(["normal", "missing-receipt", "stale-body"])(
       parser: { id: "parser-" + report.main, digest: parserDigest }, preparation: ref("actual-fixture-preflight"),
       configDigest, receipt: "absent", model: "gpt-6.2-sol", reasoning: "medium" };
     Object.assign(f.request, { workerTask });
+    const witness = f.host.writerAdmission;
+    if (mode === "missing-enforcement") Object.assign(f.host, { writerAdmission: undefined });
+    if (mode === "denied-enforcement") f.denied.add("supervised_exec_writer_admission");
+    if (mode === "stale-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), expiresAt: 1 });
+    if (mode === "mismatched-enforcement") f.host.writerAdmission = (binding) => ({ ...witness(binding), binding: digest("other-task") });
+    if (mode === "admitted-writer") {
+      const bodyFile = join(root, "synthetic-issue");
+      writeFileSync(bodyFile, body);
+      writeFileSync(join(root, "hook-fixture.json"), JSON.stringify({ body: bodyFile, remote,
+        policy: join(report.source, ".codex/hooks/pfm-policy.py"),
+        entry: fileURLToPath(new URL("../.codex/hooks/pfm-hook-entry.py", import.meta.url)) }));
+      f.host.checkpoint = ({ observation }) => ({ disposition: "blocked", head: observation.head, receipt: observation.receipt.digest,
+        remoteHead: execFileSync("git", ["ls-remote", remote, "refs/heads/" + report.branch], { encoding: "utf8" }).split("\t")[0]!,
+        evidence: ref("actual-admitted-checkpoint") });
+    }
     writeFileSync(join(root, "receipt"), JSON.stringify({
       WORKTREE: report.worktree, TARGET_BRANCH: report.branch, BASE_HEAD: report.head, TASK_IDENTITY: report.task_identity,
       TASK_ISSUE: { number: report.issue, sha256: bodyDigest }, ACTIVE: false, PREPARED: false,
       SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: "fixture-authorization",
     }));
+    const before = f.ledger.summary().records;
     const result = await run(f);
-    if (mode === "normal") {
+    if (mode.endsWith("-enforcement")) {
+      expect(result).toMatchObject({ status: "HELD", phase: "ADMISSION", reservationId: null,
+        reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.summary().records).toBe(before);
+      return;
+    }
+    if (mode === "admitted-writer") {
+      expect(result).toMatchObject({ status: "CHECKPOINT", outcome: { disposition: "blocked" } });
+      const runtime = join(report.worktree, ".codex/runtime");
+      const pointer = JSON.parse(readFileSync(join(runtime, "latest-task.json"), "utf8"));
+      expect(JSON.parse(readFileSync(join(runtime, pointer.path), "utf8"))).toMatchObject({ ACTIVE: false,
+        PREPARED: false, ADMISSION_TOOL_USE_ID: "fixture-native-first-edit" });
+      expect(readFileSync(join(report.worktree, "src/fixture.txt"), "utf8")).toBe("fixture repair\n");
+    } else if (mode === "normal") {
       expect(result).toMatchObject({ status: "CHECKPOINT", outcome: { disposition: "blocked", head: report.head } });
       expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "terminal", billed: 4 });
     } else {
