@@ -8,6 +8,39 @@ import type { Source } from "../../../../src/simulation/d2/debt/heloc/index.js";
 import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 
+export interface PackedReplayGraph {
+  graph: string;
+  strings: string[];
+  wire: { d: [number, { o: [string | { s: number }, unknown][] }] };
+}
+
+export function packedReplayMeasurements(encoded: string) {
+  const graph = JSON.parse(encoded) as PackedReplayGraph;
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+  const escapedBytes = (value: unknown) => bytes(JSON.stringify(value)) - 2;
+  const key = (entry: string | { s: number }) => typeof entry === "string" ? entry : graph.strings[entry.s]!;
+  const components = Object.fromEntries(graph.wire.d[1].o.map(entry => [key(entry[0]), escapedBytes(entry)]));
+  const breakdown = { recordKeys: 0, tags: 0, stringReferences: 0, proofReferences: 0 };
+  const proofKeys = new Set(["priorTransactionId", "issuerDigest", "obligationDigest", "inventoryDigest", "inputFingerprint", "commitment"]);
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) { value.forEach(visit); return; }
+    if (value === null || typeof value !== "object") return;
+    if ("o" in value && Array.isArray(value.o)) {
+      for (const [name, field] of value.o as PackedReplayGraph["wire"]["d"][1]["o"]) {
+        breakdown.recordKeys += escapedBytes(name);
+        if (proofKeys.has(key(name))) breakdown.proofReferences += escapedBytes(field);
+      }
+    }
+    if ("s" in value) breakdown.stringReferences += escapedBytes(value);
+    for (const [tag, child] of Object.entries(value)) {
+      breakdown.tags += escapedBytes(tag);
+      visit(child);
+    }
+  };
+  visit(graph.wire);
+  return { graph, key, sizes: { ...components, sharedStrings: escapedBytes(graph.strings), ...breakdown, escapedGraph: bytes(encoded) } };
+}
+
 const workerBinding: ConsumerDebtSourceBinding = { version: "b1-debt-source/v1", family: "heloc",
   liabilityId: "90000000-0000-4000-8000-000000000008", householdId: "90000000-0000-4000-8000-000000000002",
   personId: "90000000-0000-4000-8000-000000000003", legalOwnerId: "90000000-0000-4000-8000-000000000003",

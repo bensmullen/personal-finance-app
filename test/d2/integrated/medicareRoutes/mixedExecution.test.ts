@@ -233,6 +233,17 @@ describe("scheduled mixed Medicare execution", () => {
     };
     const { result: actual, ...optimized } = run(runCompiledHouseholdProjection);
     const { result: independent, ...comparison } = run(reference);
+    const ownerCeilings = { route: 99, a1: 296, legal: 3200, ssa: 111, medicare: 111, expense: 180, bank: 301 };
+    const releaseCeilings = { route: 15, a1: 40, legal: 544, ssa: 15, medicare: 15, expense: 31, bank: 51 };
+    for (const sample of [optimized, comparison]) {
+      expect(sample.fullReads).toBeLessThanOrEqual(2);
+      expect(sample.compactReads).toBeLessThanOrEqual(8);
+      expect(sample.release).toBeDefined();
+      for (const owner of Object.keys(ownerCeilings) as (keyof typeof ownerCeilings)[]) {
+        expect(sample.ownerReads[owner]).toBeLessThanOrEqual(ownerCeilings[owner]);
+        expect(sample.release!.ownerReads[owner]).toBeLessThanOrEqual(releaseCeilings[owner]);
+      }
+    }
     expect(actual.stoppedAt).toBeUndefined();
     expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(independent.state));
     amount(actual.periods[0]!.cashFlow!.recurringIncomeRecognized, "1530");
@@ -240,7 +251,7 @@ describe("scheduled mixed Medicare execution", () => {
     amount(actual.periods[0]!.cashFlow!.expenseCashSettlement, "140.17");
     console.info("Mixed Medicare disjoint VS2 phases", JSON.stringify({ optimized, reference: comparison,
       combinedMs: performance.now() - started }));
-  });
+  }, 10_000);
 
   function canonicalLoanAndValuation() {
     const primitive = (n: number) => domainId("primitive-instance", uuid(9900 + n));

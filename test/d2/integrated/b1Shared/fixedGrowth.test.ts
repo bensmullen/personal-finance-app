@@ -12,7 +12,7 @@ import { canonicalSerialize, createInputFingerprint } from "../../../../src/simu
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
-import { workerRequest } from "./workerFixture.js";
+import { packedReplayMeasurements, workerRequest } from "./workerFixture.js";
 
 const expected = {
   1: { cash: "1990", principal: "230" },
@@ -90,13 +90,9 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   expect(fixture.reads.issuer).toBeLessThan(40 * months);
   expect(fixture.reads.bank).toBeLessThan(40 * months);
   const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
-  const graph = JSON.parse(basis.encoded) as {
-    strings: string[];
-    wire: { d: [number, { t: [string, [string | { s: number }, unknown][]] }] };
-  };
+  const { graph, key, sizes } = packedReplayMeasurements(basis.encoded);
   const componentBytes = {
-    ...Object.fromEntries(graph.wire.d[1].t[1].map(([key, value]) => [typeof key === "string" ? key : graph.strings[key.s], bytes(value)])),
-    sharedStrings: bytes(graph.strings), evidence: bytes(basis), workerRecords: serialize(response.records).byteLength,
+    ...sizes, evidence: bytes(basis), workerRecords: serialize(response.records).byteLength,
     diagnosticCatalogs: bytes(response.result.diagnosticCatalogs), points: serialize(points).byteLength,
   };
   expect(serialize(response).byteLength, JSON.stringify(componentBytes)).toBeLessThan(32_000 + 14_000 * months);
@@ -108,14 +104,37 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   expect(restoreHouseholdForecastEvidence(wire, fixture.message.model)).toBe(restored);
   expect(() => restoreHouseholdForecastEvidence({ ...wire, encoded: wire.encoded.replace("2026-01-01", "2025-12-31") }, fixture.message.model)).toThrow();
   if (months === 1) {
-    const reference = graph.wire.d[1].t[1].find(([key]) => (typeof key === "string" ? key : graph.strings[key.s]) === "taxFromModel");
-    expect(reference).toBeDefined();
-    const tax = reference![1] as { d: [number, { t: [string, [string | { s: number }, unknown][]] }] };
-    const pin = tax.d[1].t[1].find(([key]) => (typeof key === "string" ? key : graph.strings[key.s]) === "inputFingerprint")!;
-    pin[1] = "fnv1a64:v1:0000000000000000";
-    const encoded = JSON.stringify(graph);
-    const integrity = createInputFingerprint({ runContext: restored.replay.runContext, openingState: encoded });
-    expect(() => restoreHouseholdForecastEvidence({ ...wire, encoded, integrity }, fixture.message.model)).toThrow();
+    type RecordEntry = (typeof graph.wire.d[1]["o"])[number];
+    const record = (value: unknown) => (value as { d: [number, { o: RecordEntry[] }] }).d[1].o;
+    const entry = (entries: RecordEntry[], name: string) => entries.find(([candidate]) => key(candidate) === name)!;
+    const restoreEncoded = (encoded: string) => restoreHouseholdForecastEvidence({
+      ...wire, encoded, integrity: createInputFingerprint({ runContext: restored.replay.runContext, openingState: encoded }),
+    }, fixture.message.model);
+    const legacyWire = JSON.stringify({ ...graph, graph: "b1-replay-graph/v1" }, (_key, value: unknown) => {
+      if (value === null || typeof value !== "object") return value;
+      if ("o" in value) return { t: ["record", value.o] };
+      if ("a" in value) return { t: ["array", value.a] };
+      if ("m" in value) return { t: ["money", value.m] };
+      return value;
+    });
+    const legacy = restoreEncoded(legacyWire);
+    expect(replayHouseholdForecastWindow(legacy, legacy.periods[0]!.period).periods)
+      .toEqual(replayHouseholdForecastWindow(restored, restored.periods[0]!.period).periods);
+    const reject = (mutate: (copy: typeof graph, entries: RecordEntry[]) => void) => {
+      const copy = structuredClone(graph);
+      mutate(copy, record(copy.wire));
+      expect(() => restoreEncoded(JSON.stringify(copy))).toThrow();
+    };
+    reject(copy => { copy.graph = "b1-replay-graph/v0"; });
+    reject(copy => { copy.strings.push(copy.strings[0]!); });
+    reject((copy, entries) => { entries[0]![0] = { s: copy.strings.length }; });
+    reject((_copy, entries) => { entries.push(entries[0]!); });
+    reject((_copy, entries) => { Reflect.set(entries[0]!, 0, 42); });
+    reject((_copy, entries) => { entries.splice(entries.indexOf(entry(entries, "taxFromModel")), 1); });
+    reject((_copy, entries) => {
+      entry(record(entry(entries, "taxFromModel")[1]), "inputFingerprint")[1] = "fnv1a64:v1:0000000000000000";
+    });
+    reject((_copy, entries) => { entry(record(entry(entries, "terminalExecution")[1]), "runtime")[1] = null; });
   }
   const changed = { ...fixture.message.model, objects: { ...fixture.message.model.objects, Liability: [
     { ...(fixture.message.model.objects.Liability![0] as object), current_balance: "239" },

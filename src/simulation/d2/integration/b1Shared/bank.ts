@@ -51,7 +51,8 @@ export function qualifyConsumerDebtBank(binding: ConsumerDebtSourceBinding, run:
   const read = () => readConsumerDebtOriginal("bank", query, bankDocument);
   const result = read();
   const digest = (value: ReturnType<typeof read>) => value.status === "qualified" ? value.digest : "unavailable";
-  observeFixedLoanOriginal("bank", canonicalSerialize(query), digest(result), () => digest(read()), event.eventAt);
+  const domain = binding.family === "heloc" || binding.family === "credit_card" ? "consumer_debt_original" : "fixed_loan_original";
+  observeFixedLoanOriginal("bank", canonicalSerialize(query), digest(result), () => digest(read()), event.eventAt, domain);
   if (result.status === "unavailable") return { kind: "debit_permission_denied", inventoryDigest: "unavailable" };
   const document = result.original;
   if (document.householdId !== binding.householdId || document.personId !== binding.personId ||

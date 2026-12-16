@@ -6,6 +6,7 @@ let replayCapture: ((key: string, observation: ReplayObservation) => void) | und
 
 interface ReplayObservation {
   readonly owner: "lender" | "bank" | "issuer";
+  readonly domain: "fixed_loan_original" | "consumer_debt_original";
   readonly digest: string;
   readonly readDigest: () => string;
   readonly eventAt?: Instant;
@@ -34,19 +35,18 @@ export function withFixedLoanOriginalObservations<T>(observations: Map<string, s
 }
 
 export function observeFixedLoanOriginal(owner: ReplayObservation["owner"], queryKey: string, digest: string, readDigest: () => string,
-  eventAt?: Instant): void {
+  eventAt?: Instant, domain: ReplayObservation["domain"] = owner === "issuer" ? "consumer_debt_original" : "fixed_loan_original"): void {
   const key = `${owner}:${queryKey}`;
   const previous = active?.get(key);
   if (previous !== undefined && previous !== digest)
-    changed(owner);
+    changed(domain);
   active?.set(key, digest);
-  replayCapture?.(key, { owner, digest, readDigest, ...(eventAt === undefined ? {} : { eventAt }) });
+  replayCapture?.(key, { owner, domain, digest, readDigest, ...(eventAt === undefined ? {} : { eventAt }) });
 }
 
-function changed(owner: ReplayObservation["owner"]): never {
-  const original = owner === "issuer" ? "consumer_debt_original" : "fixed_loan_original";
-  return failValidation({ severity: "error", code: owner === "issuer" ? "B1_DEBT_ORIGINAL_CHANGED" : "FIXED_LOAN_ORIGINAL_CHANGED",
-    entityType: original, message: "Source original changed during execution or since replay admission" });
+function changed(domain: ReplayObservation["domain"]): never {
+  return failValidation({ severity: "error", code: domain === "consumer_debt_original" ? "B1_DEBT_ORIGINAL_CHANGED" : "FIXED_LOAN_ORIGINAL_CHANGED",
+    entityType: domain, message: "Source original changed during execution or since replay admission" });
 }
 
 /** Retain one private recheck per exact query reconstructed from the execution
@@ -61,15 +61,15 @@ export function captureFixedLoanReplayObservations<T>(execute: () => T,
     const inventory = observation.owner === "bank" ? bank : lender;
     const prior = inventory.get(key);
     if (prior === undefined) inventory.set(key, observation);
-    else if (prior.digest !== observation.digest) changed(observation.owner);
+    else if (prior.digest !== observation.digest) changed(observation.domain);
     previous?.(key, observation);
   };
   const reobserve = (observations: Iterable<readonly [string, ReplayObservation]>, issuerReads?: Map<string, string>) => {
-    for (const [key, { digest, readDigest, owner }] of observations) {
+    for (const [key, { digest, readDigest, owner, domain }] of observations) {
       if (owner !== "issuer") issuerReads?.clear();
       const reusable = owner === "issuer" ? issuerReads : undefined;
       const actual = reusable?.get(key) ?? readDigest();
-      if (actual !== digest) changed(owner);
+      if (actual !== digest) changed(domain);
       reusable?.set(key, actual);
     }
   };

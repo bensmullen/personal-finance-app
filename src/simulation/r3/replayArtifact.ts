@@ -92,35 +92,50 @@ const expandGraphTag = (value: Wire): Wire => {
   if ("t" in value && Array.isArray(value.t) && value.t.length === 2) return { kind: value.t[0], value: value.t[1] };
   return value;
 };
-const b1GraphVersion = "b1-replay-graph/v1";
+const legacyB1GraphVersion = "b1-replay-graph/v1";
+const b1GraphVersion = "b1-replay-graph/v2";
 interface B1ReplayGraph {
-  readonly graph: typeof b1GraphVersion;
+  readonly graph: typeof b1GraphVersion | typeof legacyB1GraphVersion;
   readonly strings: readonly string[];
   readonly wire: Wire;
 }
 function encodeB1Graph(wire: Wire): string {
   const occurrences = new Map<string, number>(), repeated = new Map<string, number>();
   const count = (value: unknown): void => {
-    if (typeof value === "string" && value.length >= 12) {
+    if (typeof value === "string") {
       occurrences.set(value, (occurrences.get(value) ?? 0) + 1);
     } else if (value !== null && typeof value === "object") {
       for (const child of Object.values(value)) count(child);
     }
   };
   count(wire);
+  const encoder = new TextEncoder();
   for (const [value, times] of occurrences) {
-    const referenceLength = String(repeated.size).length + 6;
-    if (times * (value.length + 2 - referenceLength) > value.length + 3) repeated.set(value, repeated.size);
+    if (times < 2) continue;
+    // The payload is itself a JSON string on the portable boundary. Count
+    // the extra escaping in both the string table and the graph references.
+    const escapedLength = encoder.encode(JSON.stringify(JSON.stringify(value))).byteLength - 2;
+    const referenceLength = String(repeated.size).length + 8;
+    if (times * (escapedLength - referenceLength) > escapedLength + 1) repeated.set(value, repeated.size);
   }
   const packed = JSON.stringify(wire, (key, value: unknown) => {
     const index = typeof value === "string" ? repeated.get(value) : undefined;
-    return index === undefined ? compactGraphTag(key, value) : { s: index };
+    if (index !== undefined) return { s: index };
+    if (value !== null && typeof value === "object" && "kind" in value && "value" in value) {
+      // Container and money tags dominate checkpoint and journal records.
+      // Record keys still occur only as entry data and cannot collide here.
+      if (value.kind === "record") return { o: value.value };
+      if (value.kind === "array") return { a: value.value };
+      if (value.kind === "money") return { m: value.value };
+    }
+    return compactGraphTag(key, value);
   });
   return `{"graph":${JSON.stringify(b1GraphVersion)},"strings":${JSON.stringify([...repeated.keys()])},"wire":${packed}}`;
 }
 function expandB1Graph(graph: B1ReplayGraph): Wire {
   const { strings, wire } = graph;
-  if (!Array.isArray(strings) || strings.some(value => typeof value !== "string") || new Set(strings).size !== strings.length)
+  if ((graph.graph === b1GraphVersion && (Object.keys(graph).length !== 3 || !Object.hasOwn(graph, "wire"))) ||
+      !Array.isArray(strings) || strings.some(value => typeof value !== "string") || new Set(strings).size !== strings.length)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid B1 replay string table");
   const expand = (value: unknown): unknown => {
     if (value === null || typeof value !== "object") return value;
@@ -130,6 +145,16 @@ function expandB1Graph(graph: B1ReplayGraph): Wire {
       if (Object.keys(value).length !== 1 || typeof index !== "number" || !Number.isSafeInteger(index) || index < 0 || index >= strings.length)
         throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid B1 replay string reference");
       return strings[index];
+    }
+    if (graph.graph === b1GraphVersion && ("o" in value || "a" in value || "m" in value)) {
+      const kind = "o" in value ? "record" : "a" in value ? "array" : "money";
+      const items = "o" in value ? value.o : "a" in value ? value.a : value.m;
+      if (Object.keys(value).length !== 1 || !Array.isArray(items))
+        throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid compact graph value");
+      const expanded: unknown[] = items.map(expand);
+      if (kind === "money" && (expanded.length !== 2 || expanded.some(item => typeof item !== "string")))
+        throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid compact money value");
+      return { kind, value: expanded };
     }
     return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, expand(entry)]));
   };
@@ -210,7 +235,10 @@ const decode = (wire: Wire, compactGraph: boolean, references = new Map<number, 
     case "definition": {
       const [id, payload] = value as [number, Wire];
       if (!Number.isSafeInteger(id) || id < 0 || references.has(id)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: invalid shared definition");
-      const restored = child(payload); references.set(id, restored); return restored;
+      const restored = child(payload);
+      if (references.has(id)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: duplicate shared definition");
+      references.set(id, restored);
+      return restored;
     }
     case "reference": {
       if (typeof value !== "number" || !references.has(value)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: missing shared definition");
@@ -231,7 +259,10 @@ const decode = (wire: Wire, compactGraph: boolean, references = new Map<number, 
     case "record": {
       const entries = value as [string, Wire][];
       const keys = new Set<string>();
-      return Object.freeze(Object.fromEntries(entries.map(([key, item]) => {
+      return Object.freeze(Object.fromEntries(entries.map(entry => {
+        if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== "string")
+          throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: invalid record entry");
+        const [key, item] = entry;
         if (keys.has(key)) throw new Error("HOUSEHOLD_REPLAY_ARTIFACT_UNSUPPORTED: duplicate record key");
         keys.add(key);
         return [key, child(item)];
@@ -522,7 +553,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   };
   const parsed = measure("decodeMs", () => JSON.parse(supplied.encoded) as Wire | B1ReplayGraph);
   const b1Graph = parsed !== null && typeof parsed === "object" && "graph" in parsed;
-  if (b1Graph && (supplied.version !== "household-replay/v3" || parsed.graph !== b1GraphVersion))
+  if (b1Graph && (supplied.version !== "household-replay/v3" ||
+      (parsed.graph !== b1GraphVersion && parsed.graph !== legacyB1GraphVersion)))
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: unsupported B1 replay graph");
   const compactGraph = hasDeltas && (b1Graph || supplied.encoded.startsWith('{"d":'));
   const decodeStarted = safeNow(observer);

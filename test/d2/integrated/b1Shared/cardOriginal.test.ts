@@ -130,6 +130,7 @@ describe("source-owned card recognition and selected charge service", () => {
     ["authorized below minimum", "10", "100", "1010", "90", "10"],
     ["principal-only below minimum", "10", "100", "1010", "90", "20"],
     ["authorized full service", "20", "100", "1000", "80", "0"],
+    ["BANK original changed during selection", "20", "100", "1020", "100", "20"],
     ["boundary carry after full service", "20", "100", "1000", "80", "0"],
     ["linked purchase and refund", null, "100", "1070", "100", "0"],
     ["cross-cycle refund to exact original", null, "100", "1000", "100", "0"],
@@ -140,6 +141,7 @@ describe("source-owned card recognition and selected charge service", () => {
     const refundCase = name === "linked purchase and refund" || crossCycle;
     const boundaryPayment = name === "boundary carry after full service";
     const principalOnly = name === "principal-only below minimum";
+    const changeBank = name === "BANK original changed during selection";
     const issuerCycle: ConsumerCardCycleOriginal = refundCase ? { ...cycleOriginal, statement: { ...cycleOriginal.statement,
       statementPrincipal: money("1070"), statementInterest: money("0"), statementTotal: money("1070"), charges: [],
       transactions: [{ kind: "purchase", postingId: "purchase-100", effectiveAt: day("2026-01-12"), sequence: 0, amount: money("100"),
@@ -197,10 +199,12 @@ describe("source-owned card recognition and selected charge service", () => {
           ...(original === secondCycle ? { publishedAt: boundary("2026-03-01"), knownAt: boundary("2026-03-01") } : {}),
           revisionId: query.issuerPurpose === "card_payment" ? "2" : "1", original }] };
     } });
+    let bankReads = 0;
     if (paid !== null) registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => ({
       version: "b1-debt-original-inventory/v1", kind: "bank", query, checkedAt: run.asOf, completeThrough: run.dataCutoff,
       completeness: "complete", revisions: [{ ...revision, original: { householdId: household, personId: person, accountId: bank,
-        accountOwnerId: person, accountKind: "checking", authorization: { authorizationId: "bank-payment", direction: "debit",
+        accountOwnerId: person, accountKind: "checking", authorization: {
+          authorizationId: changeBank && ++bankReads >= 2 ? "changed-bank-payment" : "bank-payment", direction: "debit",
           eventId: "payment", eventAt: effectiveAt, amount: money(paid) } } }],
     }) });
     const context = createRunContext({ ...run, baseCurrency: USD });
@@ -210,10 +214,21 @@ describe("source-owned card recognition and selected charge service", () => {
       scenarioIdentity: run.scenarioId, executionMonths: 2, scenarioBindings: {}, participants: [createConsumerCardOriginalParticipant({ bindings: [binding], run })] };
     const kernel = compileHouseholdKernel(executable, run.simulationStart);
     const optimized = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+    bankReads = 0;
     const reference = runReference({ compiled: executable, runContext: context });
-    expect(optimized.periods).toHaveLength(overRefund ? 1 : 2);
+    if (changeBank) {
+      expect(bankReads).toBeGreaterThanOrEqual(2);
+      for (const result of [optimized, reference]) {
+        expect(result.periods).toHaveLength(1);
+        expect(result.diagnostics).toEqual(expect.arrayContaining([
+          expect.objectContaining({ code: "B1_DEBT_ORIGINAL_CHANGED" }),
+        ]));
+        expect(result.periods[0]!.transactions).toHaveLength(1);
+      }
+      expect(canonicalSerialize(reference.state)).toBe(canonicalSerialize(optimized.state));
+    } else expect(optimized.periods).toHaveLength(overRefund ? 1 : 2);
     expect(optimized.periods.map(period => period.statements.expenses.amount.toString())).toEqual(overRefund ? ["70"]
-      : [refundCase ? "70" : "20", crossCycle ? "-70" : "0"]);
+      : changeBank ? ["20"] : [refundCase ? "70" : "20", crossCycle ? "-70" : "0"]);
     expect(optimized.periods.every(period => period.statements.income.isZero())).toBe(true);
     expect(optimized.periods.at(-1)!.netWorth.amount.toString()).toBe(money(cash).minus(money(crossCycle && !overRefund ? "1000" : refundCase ? "1070" : "1020")).amount.toString());
     expect(optimized.state.liabilities[liability]!.balance.amount.toString()).toBe(debt);
@@ -234,7 +249,7 @@ describe("source-owned card recognition and selected charge service", () => {
       .toEqual([["expense", "credit", "30"], ["liability", "debit", "30"]]);
     expect(reference.state).toEqual(optimized.state);
     expect(reference.periods.map(period => period.statements)).toEqual(optimized.periods.map(period => period.statements));
-    if (!refundCase) {
+    if (!refundCase && !changeBank) {
       const credited = name === "authorized below minimum" || principalOnly ? "10" :
         name === "authorized full service" || boundaryPayment ? "20" : "0";
       const unpaid = credited === "20" ? "0" : credited === "10" ? "10" : "20";

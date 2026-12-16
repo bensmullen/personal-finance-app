@@ -5,6 +5,7 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPers
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import type { JsonValue, PortableModelDocument, PortableModelObjects } from "../../../../src/model/modelVersion.js";
 import type { IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
 import type { ConsumerDebtBankOriginal } from "../../../../src/simulation/d2/integration/b1Shared/bank.js";
 import type { ConsumerCardCycleOriginal, ConsumerCardPaymentOriginal } from "../../../../src/simulation/d2/integration/b1Shared/cardOriginal.js";
@@ -15,7 +16,7 @@ import { createRunContext, runId, scenarioId } from "../../../../src/simulation/
 import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
-import { workerRequest } from "./workerFixture.js";
+import { packedReplayMeasurements, workerRequest } from "./workerFixture.js";
 
 const expected = {
   1: { cash: "2000", liability: "1100" },
@@ -23,14 +24,19 @@ const expected = {
   24: { cash: "1770", liability: "3170" },
 };
 
+const isDocument = (value: JsonValue | undefined): value is PortableModelDocument =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
 function cardFixture(months: 1 | 12 | 24, latePublication = false) {
   const base = workerRequest(months, true, { start: "2026-01-01", balance: "1000", observeAtEnd: true });
   const original = base.request.compiler.liabilities!.consumerDebtSources![0]!;
   const binding: ConsumerDebtSourceBinding = { ...original, family: "credit_card", issuerId: "synthetic-card-issuer",
     issuerAccountId: "card-service-fixture", issuer: { ...original.issuer, publisherId: `card-service-issuer-${months}-${latePublication}` },
     bank: { ...original.bank, publisherId: `card-service-bank-${months}-${latePublication}` } };
+  const authored = base.model.objects.Liability?.[0];
+  if (!isDocument(authored)) throw new Error("Expected the authored liability object");
   const model = { ...base.model, objects: { ...base.model.objects,
-    Liability: [{ ...(base.model.objects.Liability?.[0] as object), liability_type: "credit_card", rate_type: "fixed" }] as never } };
+    Liability: [{ ...authored, liability_type: "credit_card", rate_type: "fixed" }] } };
   const request = { ...base.request, compiler: { ...base.request.compiler,
     liabilities: { ...base.request.compiler.liabilities!, consumerDebtSources: [binding] } } };
   const start = instant("2026-01-01T00:00:00.000Z"), periods = utcMonthlyPeriods(start, months), end = periods.at(-1)!.end;
@@ -99,14 +105,19 @@ it.each([1, 12, 24] as const)("transports exact independent card purchases and m
   expect(last).toMatchObject({ cash: { amount: expected[months].cash }, liabilities: { amount: expected[months].liability },
     statementExpenses: { amount: "100" }, statementIncome: { amount: "0" } });
   const basis = householdEvidenceProof(points)!;
-  expect(serialize(response).byteLength).toBeLessThan(40_000 + 14_000 * months);
-  expect(new TextEncoder().encode(JSON.stringify(basis)).byteLength).toBeLessThan(25_000 + 9000 * months);
+  const workerBytes = serialize(response).byteLength;
+  const portableBytes = new TextEncoder().encode(JSON.stringify(basis)).byteLength;
+  const sizes = { ...packedReplayMeasurements(basis.encoded).sizes, workerBytes, portableBytes, originals: fixture.originalBytes };
+  console.info("Card worker and escaped portable replay bytes", { months, ...sizes });
+  expect(workerBytes, JSON.stringify(sizes)).toBeLessThan(40_000 + 14_000 * months);
+  expect(portableBytes, JSON.stringify(sizes)).toBeLessThan(25_000 + 9000 * months);
   expect(fixture.originalBytes).toBeLessThan(8000 + 4500 * months);
   expect(fixture.reads.issuer).toBeLessThan(140 * months);
   expect(fixture.reads.bank).toBeLessThan(50 * months);
   const restored = restoreHouseholdForecastEvidence(structuredClone(basis), fixture.message.model);
   const tail = restored.periods.at(-1)!.period;
   const replay = replayHouseholdForecastWindow(restored, tail);
+  expect(replayHouseholdForecastWindow(restored, tail).periods).toEqual(replay.periods);
   expect(Object.keys(replay.state.d2PostedTransactions ?? {})).toHaveLength(2 * months - 1);
   const purchase = replay.periods[0]!.transactions.at(-1)!;
   expect(purchase.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()])).toEqual([
@@ -116,7 +127,9 @@ it.each([1, 12, 24] as const)("transports exact independent card purchases and m
     expect(last.issuerCardMinimums?.filter(item => item.stage === "due")).toEqual([expect.objectContaining({ required: { amount: "20", currency: "USD" },
       credited: { amount: "10", currency: "USD" }, unpaid: { amount: "10", currency: "USD" },
       paymentTransactionIds: [`issuer-card-payment:card-principal-debit-${months - 2}`] })]);
-    expect(inspectMonthlyMoney(last, fixture.message.model).issuerCardMinimums).toEqual(last.issuerCardMinimums);
+    expect(inspectMonthlyMoney(last, fixture.message.model)).toMatchObject({
+      cashChange: "-10", issuerCardMinimums: last.issuerCardMinimums,
+    });
     expect(replay.periods[0]!.transactions[0]!.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()])).toEqual([
       ["liability", "debit", "10"], ["cash", "credit", "10"],
     ]);
@@ -137,7 +150,7 @@ it("requires the versioned opening mode, exact authored snapshot, completed hori
     status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
   });
   expect(runPersonalHouseholdForecast(model, { ...request, compiler: {
-    ...request.compiler, openingMode: "b1-historical-opening/v0" as typeof request.compiler.openingMode,
+    ...request.compiler, openingMode: "b1-historical-opening/v0" as NonNullable<typeof request.compiler.openingMode>,
   } })).toMatchObject({
     status: "unavailable", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_OPENING_INVALID" })],
   });
@@ -159,10 +172,15 @@ it("requires the versioned opening mode, exact authored snapshot, completed hori
     status: "invalid_model", diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH" })],
   });
   const unrelatedAsset = createSyntheticPersonalDraft().objects.Asset!;
-  const liabilities = [...model.objects.Liability!, {
-    ...(model.objects.Liability![0] as object), liability_id: "149c0000-0000-4000-8000-000000000094", liability_type: "credit_card",
-  }] as typeof model.objects.Liability;
-  for (const objects of [{ ...model.objects, Asset: unrelatedAsset }, { ...model.objects, Liability: liabilities }]) {
+  const firstLiability = model.objects.Liability?.[0];
+  if (!isDocument(firstLiability)) throw new Error("Expected the authored liability object");
+  const liabilities: readonly JsonValue[] = [...model.objects.Liability!, {
+    ...firstLiability, liability_id: "149c0000-0000-4000-8000-000000000094", liability_type: "credit_card",
+  }];
+  const objectMaps: readonly PortableModelObjects[] = [
+    { ...model.objects, Asset: unrelatedAsset }, { ...model.objects, Liability: liabilities },
+  ];
+  for (const objects of objectMaps) {
     expect(compileHouseholdKernelForRun({ ...model, objects }, request.compiler, selected)).toMatchObject({
       status: "invalid_model", diagnostics: [expect.objectContaining({ code: "B1_HISTORICAL_SCOPE_INVALID" })],
     });
