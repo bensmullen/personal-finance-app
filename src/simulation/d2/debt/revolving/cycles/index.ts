@@ -1,6 +1,6 @@
 import { civilDate, type CivilDate } from "../../../../../time/index.js";
 import { Currency, Money } from "../../../../../values/index.js";
-import { proposeCreditCardStatements, type CardPosting, type CardProposal, type CreditCardStatement,
+import { proposeCreditCardStatements, subtractCardPayment, type CardPosting, type CardProposal, type CreditCardStatement,
   type IssuerSource, type PaymentSplit, type RevolvingRequest, type StatementCharge, type StatementCycle } from "../index.js";
 
 type Event = CardPosting | StatementCharge;
@@ -50,7 +50,7 @@ export interface CycleRegister {
   readonly opening: {
     readonly effectiveAt: CivilDate;
     readonly components: PaymentSplit;
-    readonly convention: "principal_only_after_boundary_postings_no_unpaid_charges";
+    readonly convention: "principal_only_after_boundary_postings_no_unpaid_charges" | "itemized_after_boundary_postings/v1";
     readonly source: IssuerSource;
   };
   /** Exhaustive cutoff payments, after the statement and before the next opening.
@@ -241,11 +241,15 @@ export function reconcileCreditCardCycles(input: CreditCardContinuityRequest): C
         [c.payment.source, c.payment.effectiveAt]] as const)
         if (!sourceOK(s, at)) fail("SOURCE_INVALID", "Original quote sources effective at their events and known by the snapshot cutoff");
       const opening = r.opening;
-      if (opening.effectiveAt !== c.cycle.start || opening.convention !== "principal_only_after_boundary_postings_no_unpaid_charges"
+      const expectedConvention = c.openingBasis === "principal_and_unpaid_charges/v1"
+        ? "itemized_after_boundary_postings/v1" : "principal_only_after_boundary_postings_no_unpaid_charges";
+      if (opening.effectiveAt !== c.cycle.start || opening.convention !== expectedConvention
         || !sourceOK(opening.source, opening.effectiveAt) || !keys.every(k => moneyOK(opening.components[k])))
-        fail("SOURCE_INVALID", "Dated principal-only opening convention after all cutoff postings");
-      else if (!opening.components.principal.equals(c.openingPrincipal) || !opening.components.interest.isZero() || !opening.components.fees.isZero())
-        fail("UNPAID_NONPRINCIPAL", "Opening must match quoted principal with no hidden or capitalized unpaid charges");
+        fail("SOURCE_INVALID", "Dated opening convention matching the statement after all cutoff postings");
+      else if (!opening.components.principal.equals(c.openingPrincipal) ||
+        !opening.components.interest.equals(c.openingCharges?.interest ?? Money.zero(c.currency)) ||
+        !opening.components.fees.equals(c.openingCharges?.fees ?? Money.zero(c.currency)))
+        fail("UNPAID_NONPRINCIPAL", "Opening must preserve principal and every itemized unpaid charge component");
       const activity = [...r.activity].sort(eventOrder);
       const expected = [...c.transactions, ...c.charges].map(event => ({ event, knownAt: r.knownAt })).sort(eventOrder);
       if (canonical(activity.map(p => p.event)) !== canonical(expected.map(p => p.event)))
@@ -301,7 +305,7 @@ export function reconcileCreditCardCycles(input: CreditCardContinuityRequest): C
         if (!bad) links.push({ fromStatementId: previous.card.statementId, toStatementId: c.statementId,
           effectiveAt: c.cycle.start, components: opening.components });
       } else if (verified.length > 0) fail("HISTORY_REQUIRED", "No continuity across a rejected predecessor");
-      const balances = { ...proposal.statementComponents };
+      let balances = proposal.statementComponents;
       let paid = Money.zero(c.currency);
       for (const p of boundary) {
         if (!checkPayment(p)) continue;
@@ -314,7 +318,7 @@ export function reconcileCreditCardCycles(input: CreditCardContinuityRequest): C
           fail("PAYMENT_MISMATCH", "Cutoff payment must match original operation/date/account/source, potential amount and allocation; later payments cannot reduce an earlier opening"); continue;
         }
         paid = paid.plus(e.amount);
-        for (const k of keys) balances[k] = balances[k].minus(e.allocation[k]);
+        balances = subtractCardPayment(balances, e.allocation);
         if (keys.some(k => balances[k].isNegative())) fail("PAYMENT_MISMATCH", "Payment cannot exceed a remaining component");
       }
       if (paid.compare(proposal.potentialPayment) > 0) fail("PAYMENT_MISMATCH", "Observed payments cannot exceed original funding authorization");

@@ -2,7 +2,7 @@ import { executeForecastWorkerRequest as calculate } from "../../src/application
 import { inspectMonthlyMoney } from "../../src/application/monthlyMoney.js";
 import { householdEvidenceProof, inspectSelectedMortgageWindow, type HouseholdEvidenceMeasurements, type HouseholdEvidenceProof,
   type ReplayRestoreMeasurement } from "../../src/application/mortgageChartData.js";
-import { runPersonalForecast } from "../../src/application/personalMvp.js";
+import { observePersonalForecastSources, runPersonalForecast } from "../../src/application/personalMvp.js";
 import type { PerformanceClock } from "../../src/application/performance.js";
 import { sampledJsHeapBytes } from "../../src/application/performance.js";
 import { restoreHouseholdForecastEvidence } from "../../src/application/householdProjection.js";
@@ -12,6 +12,7 @@ type TransportedSource = NonNullable<EvidenceWorkerRequest["source"]>;
 let source: { readonly basis: HouseholdEvidenceProof; readonly model: TransportedSource["model"];
   readonly diagnosticCatalogs: TransportedSource["diagnosticCatalogs"]; readonly assertProof: () => void } | undefined;
 let generatedBasis: HouseholdEvidenceProof | undefined;
+let generatedDebtBasis: HouseholdEvidenceProof | undefined;
 
 /** Restore/checkpoint validation and financial replay stay off the UI thread.
  * The worker owns only one source and returns small exact read models. */
@@ -25,9 +26,11 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   if (message.operation === "baseline_forecast" || message.operation === "scenario_comparison" || message.operation === "major_asset_debt_comparison") {
     source = undefined;
     generatedBasis = undefined;
+    generatedDebtBasis = undefined;
     const response = calculate(message, clock);
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
+      if (response.result.requiresConsumerDebtObservation) generatedDebtBasis = generatedBasis;
     }
     return response;
   }
@@ -36,7 +39,9 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     try {
       const start = clock.now();
       const result = runPersonalForecast(message.model, message.request);
-      return { ...boundary, outcome: "result", result, durationMs: clock.now() - start };
+      const durationMs = clock.now() - start;
+      observePersonalForecastSources(result);
+      return { ...boundary, outcome: "result", result, durationMs };
     } catch { return { ...boundary, outcome: "error", error: "Standalone execution failed. Run the forecast again to retry." }; }
   }
   const boundary = { operation: message.operation, requestId: message.requestId, fingerprint: message.fingerprint, startIndex: message.startIndex, liabilityId: message.liabilityId };
@@ -47,12 +52,17 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   let sourceIdentityMatched = false;
   let verification: EvidenceWorkerResponse["verification"];
   let boundSource: typeof source;
+  let reobserveProgress: (() => void) | undefined;
   const report = (phase: Extract<EvidenceWorkerResponse, { outcome: "progress" }>["phase"], measurements?: EvidenceWorkerResponse["measurements"]) => {
     const heap = sampledJsHeapBytes();
-    try { progress?.({ ...boundary, outcome: "progress", phase, ownership, sourceIdentityMatched,
+    if (!progress) return;
+    const event = { ...boundary, outcome: "progress" as const, phase, ownership, sourceIdentityMatched,
       ...(verification ? { verification } : {}), ...(heap === undefined ? {} : { workerHeapBytes: heap }),
-      ...(measurements ? { measurements } : {}), ...timing() }); }
+      ...(measurements ? { measurements } : {}), ...timing() };
+    reobserveProgress?.();
+    try { progress(event); }
     catch { /* Telemetry cannot change evidence execution. */ }
+    reobserveProgress?.();
   };
   try {
     // Bind the bounded request and the actual retained or transported source
@@ -82,6 +92,10 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       boundSource = source = { basis, assertProof, model: structuredClone(model), diagnosticCatalogs: catalogs };
     }
     started = now();
+    if (boundSource && boundSource.basis === generatedDebtBasis) {
+      const { basis, model, assertProof } = boundSource;
+      reobserveProgress = () => { assertProof(); restoreHouseholdForecastEvidence(basis, model); };
+    }
     report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;
@@ -93,7 +107,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       counts?: EvidenceWorkerResponse["verification"]) => { if (counts) verification = counts; report(phase); },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
     const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };
-    const onRestored = (measurements: HouseholdEvidenceMeasurements) => {
+    const onRestored = (measurements: HouseholdEvidenceMeasurements, observeConsumerDebt?: () => void) => {
+      if (observeConsumerDebt !== undefined) reobserveProgress = observeConsumerDebt;
       admitted.selection = measurements;
       sourceIdentityMatched = true;
       admitted.restoredAt = now();
@@ -114,7 +129,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     report("projected");
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
     assertProof();
-    restoreHouseholdForecastEvidence(basis, model);
+    if (reobserveProgress === undefined) restoreHouseholdForecastEvidence(basis, model);
+    else reobserveProgress();
     assertProof();
     return response;
   } catch {

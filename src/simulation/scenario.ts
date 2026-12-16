@@ -23,6 +23,7 @@ import {
   type FinancialRuleId,
 } from "../rules/index.js";
 import { observeAuthoritativeSourceHistory, type AuthoritativeState } from "../state/index.js";
+import { reobserveStandaloneFixedLoanRun } from "./d2/integration/fixedLoanOriginalBridge/observation.js";
 import {
   instant,
   subtractMilliseconds,
@@ -1611,13 +1612,17 @@ export const compareVerticalSlice3Scenarios = (
   compare(request, applyVerticalSlice3Scenario, runVerticalSlice3, vs3Metrics);
 export const compareVerticalSlice4Scenarios = (
   request: ScenarioComparisonRequest<VerticalSlice4Input>,
+  bindForRun?: (input: VerticalSlice4Input, context: RunContext) => VerticalSlice4Input,
 ): ScenarioComparisonResult => {
-  const histories: { state: AuthoritativeState; context: RunContext }[] = [];
+  const histories: { result: ReturnType<typeof runVerticalSlice4>; context: RunContext }[] = [];
   const comparison = compare(request, applyVerticalSlice4Scenario, args => {
-    const result = runVerticalSlice4(args);
-    histories.push({ state: result.state, context: args.runContext });
+    const result = runVerticalSlice4(bindForRun === undefined ? args : { ...args, input: bindForRun(args.input, args.runContext) });
+    histories.push({ result, context: args.runContext });
     return result;
   }, vs4Metrics);
-  for (const { state, context } of histories) observeAuthoritativeSourceHistory(state, context);
+  for (const { result, context } of histories) {
+    observeAuthoritativeSourceHistory(result.state, context);
+    reobserveStandaloneFixedLoanRun(result);
+  }
   return comparison;
 };
