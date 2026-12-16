@@ -1,8 +1,12 @@
 import type { AccountingTransaction } from "../../../../../accounting/index.js";
+import { domainId } from "../../../../../identity/index.js";
 import { sha256 } from "../../../../../rules/tax/t1b/contentIdentity.js";
+import type { HouseholdBankEventContext, HouseholdEconomicOriginalReference } from "../../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../../time/index.js";
 import { Money, USD } from "../../../../../values/index.js";
 import { taxBalanceIds, type PayrollWithholdingElection } from "../../../../tax/contracts.js";
+import { qualifyHouseholdBankRoute } from "../../../integration/householdBank/index.js";
+import { qualifyHouseholdPayrollHealth } from "../../premiums/payrollBinding/index.js";
 import { evaluateFsa, fsaScopeId, type FsaIdentity, type FsaPayrollContribution, type FsaRequest } from "../index.js";
 
 export interface FsaOriginalRef { readonly sourceId: string; readonly sourceVersion: string }
@@ -12,7 +16,11 @@ export interface FsaOriginalWindow extends FsaOriginalRef {
   readonly effectiveFrom: Instant;
   readonly effectiveUntil: Instant;
 }
-export interface FsaPayrollContext { readonly asOf: Instant; readonly dataCutoff: Instant }
+export interface FsaPayrollContext {
+  readonly asOf: Instant;
+  readonly dataCutoff: Instant;
+  readonly runId?: HouseholdBankEventContext["runId"];
+}
 export interface FsaOriginalElection {
   readonly id: string;
   readonly scope: FsaIdentity;
@@ -38,7 +46,8 @@ export interface FsaOriginalPaycheck {
   readonly periodEnd: Instant;
   readonly employment: FsaOriginalWindow;
   readonly bank: { readonly id: string; readonly ownerId: string; readonly householdId: string;
-    readonly kind: "BANK"; readonly evidence: FsaOriginalWindow };
+    readonly kind: "BANK"; readonly evidence: FsaOriginalWindow;
+    readonly householdRoute?: { readonly publisherId: string; readonly sourceId: string } };
   readonly gross: Money;
   readonly netCash: Money;
   readonly journal: FsaOriginalRef;
@@ -51,7 +60,8 @@ export interface FsaOriginalPaycheck {
   /** Source-owned inventory on an original that predates the FSA allocation. */
   readonly premiumInventory?: {
     readonly version: "fsa-paycheck-premium-inventory/v1";
-    readonly deduction: { readonly expenseId: string; readonly amount: Money; readonly evidence: FsaOriginalWindow } | null;
+    readonly deduction: { readonly expenseId: string; readonly amount: Money; readonly evidence: FsaOriginalWindow;
+      readonly original?: HouseholdEconomicOriginalReference } | null;
   };
   /** ORIGINAL wage must contain no FSA allocation, including another claim. */
   readonly fsaClaimIds: readonly string[];
@@ -304,7 +314,8 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
     || tx.id !== w.transactionId || tx.date !== w.dueAt || tx.type !== "payroll_income"
     || w.transactionId !== `tx:recognition:income:${w.incomeId}:${w.dueAt}` || ![w.incomeId, w.occurrenceId, w.employmentId, w.bank.id].every(text)
     || w.employerId !== scope.employerId || w.ownerId !== scope.personId || w.householdId !== scope.householdId
-    || w.bank.kind !== "BANK" || w.bank.ownerId !== scope.personId || w.bank.householdId !== scope.householdId
+    || w.bank.kind !== "BANK" || w.bank.ownerId !== (w.bank.householdRoute ? scope.householdId : scope.personId)
+    || w.bank.householdId !== scope.householdId
     || c.sourceAccountId !== w.incomeId || civilDate(w.dueAt.slice(0, 10)) !== c.effectiveAt
     || !(w.periodStart <= w.dueAt && w.dueAt < w.periodEnd) || !windowAt(w.employment, w.dueAt, context)
     || !windowAt(w.bank.evidence, w.dueAt, context) || !w.inventoryComplete || w.fsaClaimIds.length !== 0
@@ -330,6 +341,31 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
   if (w.premiumInventory !== undefined && (w.premiumInventory.version !== "fsa-paycheck-premium-inventory/v1" ||
       (premium !== null && (!premium || !text(premium.expenseId) || !exact(premium.amount) ||
         !windowAt(premium.evidence, w.dueAt, context))))) return false;
+  if (w.bank.householdRoute || premium) {
+    if (!context.runId) return false;
+    const event: HouseholdBankEventContext = { asOf: context.asOf, dataCutoff: context.dataCutoff,
+      runId: context.runId, eventId: w.transactionId, eventAt: w.dueAt, direction: "credit",
+      householdId: domainId("household", w.householdId), personId: domainId("person", w.ownerId),
+      bankAccountId: domainId("account", w.bank.id) };
+    if (w.bank.householdRoute) {
+      const route = qualifyHouseholdBankRoute(w.bank.householdRoute.publisherId, w.bank.householdRoute.sourceId, event);
+      if (route.personOwnerId !== undefined) return false;
+    }
+    if (premium) {
+      if (!w.bank.householdRoute || !premium.original || premium.original.family !== "payroll_health") return false;
+      const { publisherId, sourceId } = premium.original;
+      const qualified = qualifyHouseholdPayrollHealth({ version: "household-payroll-health-source/v1", publisherId, sourceId }, event);
+      const deduction = qualified.payrollHealth.deduction;
+      if (!same(qualified.witness.original, premium.original) || !same(qualified.transaction, tx)
+        || qualified.employmentId !== w.employmentId || deduction.source.incomeId !== w.incomeId
+        || deduction.source.occurrenceId !== w.occurrenceId || deduction.source.employerId !== w.employerId
+        || deduction.source.periodStart !== w.periodStart || deduction.source.periodEnd !== w.periodEnd
+        || !same(deduction.contributions, w.contributions.map(({ id, character, amount }) => ({ id, character, amount })))
+        || !same(deduction.withholding, w.withholding.map(({ election, amount }) => ({ electionId: election.id, jurisdiction: election.jurisdiction, amount })))
+        || !deduction.gross.equals(w.gross) || deduction.expenseId !== premium.expenseId
+        || !deduction.employeeAmount.equals(premium.amount)) return false;
+    }
+  }
   let cash = zero(), gross = zero();
   let incomeCount = 0, cashCount = 0, premiumCount = 0;
   for (const l of tx.legs) {

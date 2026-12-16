@@ -16,6 +16,7 @@ import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrol
 import { compileInvestments, type InvestmentCompilerRequest, type CompiledInvestments } from "./investments.js";
 import { compileLiabilities, type LiabilityCompilerRequest, type CompiledLiabilities } from "./liabilities.js";
 import type { ConsumerDebtSourceBinding } from "./b1Sources.js";
+import type { FsaCashRunReference } from "./healthSources.js";
 import type { CapabilityDiagnostic, CompileResult } from "./types.js";
 import { compileHouseholdTax, type HouseholdTaxCompilerRequest } from "./tax.js";
 import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simulation/tax.js";
@@ -25,6 +26,7 @@ import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canoni
 
 /** Application boundary for the one reconciled PR20 execution input. */
 export interface HouseholdProjectionCompilerRequest {
+  readonly fsaCashSource?: FsaCashRunReference;
   /** Opening balances are authored at simulationStart. Publisher evidence is observed by the run. */
   readonly openingMode?: "b1-historical-opening/v1";
   readonly forecastLawPolicy?: "projected_current_law";

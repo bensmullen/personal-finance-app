@@ -13,6 +13,7 @@ import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
+import { assertFsaCashFactoryIdentity, observeFsaCashRunSources } from "./d2/integration/fsaCash/index.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
@@ -541,6 +542,7 @@ const runCompiledHouseholdProjectionInternal = (
     opening: AuthoritativeState,
     openingPrimitiveState: PrimitiveRuntimeStateStore,
   ): PreparedHouseholdPeriod => {
+    for (const participant of participants) assertFsaCashFactoryIdentity(participant);
     const sink = tier === "summary" ? new SummaryOperationSink(runContext.baseCurrency) : undefined;
     const cash =
       compiled.cashFlowInput === undefined
@@ -1110,6 +1112,7 @@ const runCompiledHouseholdProjectionInternal = (
         const summary = Object.freeze({ ...currentSummary, ...(periodCapabilities === undefined ? {} : { outputCapabilities: periodCapabilities }) });
         medicareOverlap?.verifyWages(period);
         observations?.recheck();
+        observeFsaCashRunSources(participants, runContext, period);
         medicare?.advance(state, candidateState, period);
         outputCapabilities = periodCapabilities;
         diagnostics.push(...(prepared.cash?.diagnostics ?? []), ...additionalFacts.flatMap(fact => [
@@ -1350,6 +1353,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       medicareOverlap?.verifyWages(period);
       observations?.recheck();
+      observeFsaCashRunSources(participants, runContext, period);
       medicare?.advance(state, candidateState, period);
       if (periodRetention?.retainDiagnostics === undefined || periodRetention.retainDiagnostics(period)) diagnostics.push(
         ...(prepared.cash?.diagnostics ?? []),
@@ -1416,6 +1420,7 @@ export const runCompiledHouseholdProjection = (
   // Use its indexed parent for observation after the performance callbacks.
   verifyMedicareRelease?.();
   verifyConsumerDebtRelease?.();
+  observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
     request.compiled.cashFlowInput?.householdId).verify();
@@ -1476,6 +1481,7 @@ export const registerRestoredReplayAdmission = (replay: HouseholdForecastSummary
 const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult, "replay">): AuthoritativeState | undefined => {
   const { kernel, runContext } = forecast.replay;
   const participants = kernel.executable.participants ?? [];
+  observeFsaCashRunSources(participants, runContext);
   const mixed = isMixedReplayKernel(kernel);
   const scope = mixed ? undefined : qualifyHouseholdMedicareRunScope(runContext, participants, kernel.cash?.input.householdId);
   const observeSources = (state: AuthoritativeState) => {
@@ -1668,6 +1674,7 @@ const collectHouseholdForecastSummary = (
   if (!privateComparison && (verifyMedicareRelease || verifyConsumerDebtRelease)) {
     verifyMedicareRelease?.();
     verifyConsumerDebtRelease?.();
+    if (verifyMedicareRelease) observeFsaCashRunSources(kernel.executable.participants, runContext);
     observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
   }
   return forecast;

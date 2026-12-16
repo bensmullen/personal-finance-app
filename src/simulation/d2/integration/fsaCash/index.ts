@@ -3,27 +3,154 @@ import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, appl
   type AuthoritativeState } from "../../../../state/index.js";
 import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
+import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
+import { instant, type Period } from "../../../../time/index.js";
 import { applyHouseholdExecutionOverlay, householdPreparationAttempt, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
-import type { RunContext } from "../../../run.js";
+import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { evaluateFsa } from "../../health/fsa/index.js";
 import { FsaCashIncomplete, depositOperationId, originalOperationId, originalRegistration, originalTransaction,
-  qualifyFsaCashOriginal, qualifyFsaCashSource, readFsaCashSource, same,
+  qualifyFsaCashOriginal, qualifyFsaCashSource, qualifyFsaMedicalService, readFsaCashSource, same,
   type FsaCashReference, type FsaCashSource, type FsaCashOrder, type FsaCashSourceFormat } from "./source.js";
 
-export { FsaCashIncomplete, fsaCashSourceFingerprint, registerFsaCashSourceProvider } from "./source.js";
+export { FsaCashIncomplete, fsaCashSourceFingerprint, fsaMedicalServiceDigest, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer } from "./source.js";
 export type { FsaCashSource, FsaCashSourceProvider, FsaCashReference, FsaCashOriginal, FsaCashDeposit, FsaCashStamp } from "./source.js";
 export interface FsaCashInput { readonly sources: readonly FsaCashReference[]; readonly forecastEnd?: string }
 const participantId = "d2_fsa_cash";
 const codec = "d2-fsa-cash/v2";
+const runCodec = "d2-fsa-cash-run/v1";
 const ownedParticipants = new WeakSet<object>();
 const participantOriginals = new WeakMap<object, (context: RunContext) => readonly FsaCashSource[]>();
+const runSources = new WeakMap<object, (context: RunContext, period?: Period) => void>();
 registerHouseholdCallbackOwner("fsa", participant => ownedParticipants.has(participant));
 export const ownsFsaCashParticipant = (participant: HouseholdKernelParticipant): boolean => ownedParticipants.has(participant);
 function incomplete(detail: string): never { throw new FsaCashIncomplete("source_not_qualified", detail); }
+
+export function assertFsaCashFactoryIdentity(participant: HouseholdKernelParticipant): void {
+  if ((participant.id === participantId || participant.portableCodec === codec || participant.portableCodec === runCodec || participant.portableCodec === "d2-fsa-cash/v1")
+    && !ownsFsaCashParticipant(participant)) incomplete("FSA cash execution requires the canonical factory");
+}
+
+export interface FsaCashRunReference {
+  readonly version: "fsa-cash-run-reference/v1";
+  readonly publisherId: string;
+  readonly sourceId: string;
+  readonly revision: string;
+  readonly digest: string;
+}
+type FsaCashRunBoundary = Pick<RunContext, "runId" | "scenarioId" | "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd">;
+export interface FsaCashRunScope {
+  readonly run: FsaCashRunBoundary;
+  readonly modelFingerprint: string;
+  readonly householdId: string;
+  readonly memberIds: readonly string[];
+}
+export interface FsaCashInventory {
+  readonly sourceId: string;
+  readonly revision: string;
+  readonly scope: FsaCashRunScope;
+  readonly status: "complete" | "withdrawn";
+  readonly sources: readonly FsaCashReference[];
+}
+interface FsaCashRunConfiguration {
+  readonly reference: FsaCashRunReference;
+  readonly scope: FsaCashRunScope;
+}
+type InventoryReader = (sourceId: string, scope: FsaCashRunScope) => FsaCashInventory | undefined;
+interface FsaCashInventoryFrontier extends Omit<FsaCashInventory, "sources"> { readonly digest: string }
+interface FsaCashRunPublisher {
+  readonly readInventory: InventoryReader;
+  readonly readFrontier: (sourceId: string, scope: FsaCashRunScope) => FsaCashInventoryFrontier | undefined;
+}
+const inventoryPublishers = new Map<string, FsaCashRunPublisher>();
+export function registerFsaCashRunPublisher(publisherId: string, publisher: FsaCashRunPublisher): void {
+  if (!publisherId.trim() || inventoryPublishers.has(publisherId)) throw new Error("FSA_CASH_RUN_PUBLISHER_INVALID");
+  inventoryPublishers.set(publisherId, Object.freeze({ readInventory: publisher.readInventory.bind(publisher),
+    readFrontier: publisher.readFrontier.bind(publisher) }));
+}
+export function fsaCashInventoryDigest(inventory: FsaCashInventory): string {
+  const { runId: _executionIdentity, ...selection } = inventory.scope.run;
+  return `sha256:${sha256(canonicalSerialize({
+    ...inventory, scope: { ...inventory.scope, run: selection },
+    sources: [...inventory.sources].sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
+  }))}`;
+}
+function readFsaCashRunInventory({ reference, scope }: FsaCashRunConfiguration): readonly FsaCashReference[] {
+  const inventory = immutableConfiguration(inventoryPublishers.get(reference.publisherId)?.readInventory(reference.sourceId, scope));
+  if (!inventory || reference.version !== "fsa-cash-run-reference/v1" || inventory.status !== "complete"
+    || inventory.sourceId !== reference.sourceId || inventory.revision !== reference.revision || !same(inventory.scope, scope)
+    || inventory.sources.length > 1200 || fsaCashInventoryDigest(inventory) !== reference.digest)
+    return incomplete("Complete independent FSA cash inventory is unavailable for the selected model and run");
+  return inventory.sources;
+}
+function observeFsaCashRunFrontier({ reference, scope }: FsaCashRunConfiguration): void {
+  const current = inventoryPublishers.get(reference.publisherId)?.readFrontier(reference.sourceId, scope);
+  if (!current || current.sourceId !== reference.sourceId || current.revision !== reference.revision || current.status !== "complete"
+    || !same(current.scope, scope) || current.digest !== reference.digest)
+    incomplete("FSA cash inventory changed during the selected run");
+}
+function checkFsaCashRun(scope: FsaCashRunScope, context: RunContext): void {
+  const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+  if (!same(scope.run, { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd }))
+    incomplete("FSA cash inventory belongs to a different run boundary");
+}
+export const ownsRunBoundFsaCash = (participant: HouseholdKernelParticipant): boolean => runSources.has(participant);
+export function observeFsaCashRunSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext, period?: Period): void {
+  for (const participant of participants ?? []) runSources.get(participant)?.(context, period);
+}
+
+export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfiguration): HouseholdKernelParticipant {
+  const { reference, scope } = configuration;
+  const { version, publisherId, sourceId, revision, digest } = reference;
+  const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = scope.run;
+  if (version !== "fsa-cash-run-reference/v1" || ![publisherId, sourceId, revision, scope.modelFingerprint].every(value =>
+    typeof value === "string" && value.trim().length > 0 && value.length <= 256) || !/^sha256:[a-f0-9]{64}$/.test(digest)
+    || !Array.isArray(scope.memberIds) || new Set(scope.memberIds).size !== scope.memberIds.length)
+    return incomplete("Invalid bounded FSA cash run reference");
+  const binding = immutableConfiguration<FsaCashRunConfiguration>({
+    reference: { version, publisherId, sourceId, revision, digest },
+    scope: { modelFingerprint: scope.modelFingerprint, householdId: domainId("household", scope.householdId),
+      memberIds: scope.memberIds.map(id => domainId("person", id)).sort(),
+      run: { runId: domainId("run", runId), scenarioId: domainId("scenario", scenarioId), asOf: instant(asOf),
+        dataCutoff: instant(dataCutoff), simulationStart: instant(simulationStart), simulationEnd: instant(simulationEnd) } },
+  });
+  const references = readFsaCashRunInventory(binding);
+  observeFsaCashRunFrontier(binding);
+  const members = new Set(binding.scope.memberIds);
+  const read = (context: FsaCashRunBoundary, selected = references) => selected.map(reference => {
+    const source = readFsaCashSource(reference.sourceId, reference.expectedSource, "v2", context);
+    const { original } = source;
+    if (original.householdId !== binding.scope.householdId || !members.has(original.personId) || !members.has(original.memberId))
+      incomplete("FSA cash original does not belong to the selected household and members");
+    if (source.request.priorCarryover !== null || source.request.payroll.some(row => row.status === "previously_posted"))
+      incomplete("Selected FSA cash depends on a canonical funding or carryover history that is unavailable");
+    return source;
+  });
+  const sourceMonths = new Map<string, FsaCashReference[]>();
+  read(binding.scope.run).forEach((source, index) => {
+    const reference = references[index]!;
+    const months = new Set(eventsFor(source).map(event => event.at.slice(0, 7)));
+    for (const month of months) {
+      const selected = sourceMonths.get(month) ?? [];
+      selected.push(reference);
+      sourceMonths.set(month, selected);
+    }
+  });
+  const participant = createParticipant({ sources: references, forecastEnd: binding.scope.run.simulationEnd }, "v2", binding);
+  participantOriginals.set(participant, context => read(context));
+  runSources.set(participant, (context, period) => {
+    checkFsaCashRun(binding.scope, context);
+    observeFsaCashRunFrontier(binding);
+    for (const source of read(context, period === undefined ? references : sourceMonths.get(period.start.slice(0, 7)) ?? [])) {
+      if (source.original.paidAt < context.simulationEnd && source.original.medicalService !== undefined)
+        qualifyFsaMedicalService(source.original, context);
+    }
+  });
+  return participant;
+}
 
 export function verifyFsaCashExpenseIndependence(participant: HouseholdKernelParticipant, context: RunContext,
   medicareLineage: ReadonlySet<string>): void {
@@ -32,9 +159,10 @@ export function verifyFsaCashExpenseIndependence(participant: HouseholdKernelPar
   for (const source of read(context)) {
     const { original } = source;
     if (original.paidAt >= context.simulationEnd) continue;
+    if (original.medicalService === undefined) incomplete("Mixed Medicare requires independent original medical service evidence");
     qualifyFsaCashOriginal(source, context);
     if ([source.sourceId, originalOperationId(source), original.proofId, original.medicalReceiptId,
-      original.expensePaymentId, original.approvalId].some(id => medicareLineage.has(id)))
+      original.expensePaymentId, original.approvalId, original.medicalService?.invoiceId].some(id => id !== undefined && medicareLineage.has(id)))
       incomplete("FSA paid expense overlaps the selected Medicare obligation");
   }
 }
@@ -136,20 +264,24 @@ export function createFsaCashParticipant(configuration: FsaCashInput): Household
 }
 /** v1 is restoration-only: retain the exact historical participant identity,
  * source version and journal proof after independent full-source agreement. */
-function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFormat): HouseholdKernelParticipant {
+function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFormat, binding?: FsaCashRunConfiguration): HouseholdKernelParticipant {
   const input = immutableConfiguration({ sources: [...configuration.sources].sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
     ...(configuration.forecastEnd === undefined ? {} : { forecastEnd: configuration.forecastEnd }) });
-  if (!input.sources.length || input.sources.some(r => typeof r.expectedSource !== "string")
+  if (binding === undefined && !input.sources.length || input.sources.some(r => typeof r.expectedSource !== "string")
     || new Set(input.sources.map(s => s.sourceId)).size !== input.sources.length)
     incomplete("Distinct source references required");
   // Codec restore re-reads independent source facts instead of treating portable bytes as authority.
-  input.sources.forEach(r => readFsaCashSource(r.sourceId, r.expectedSource, format));
+  if (binding === undefined) input.sources.forEach(r => readFsaCashSource(r.sourceId, r.expectedSource, format));
   const catalogs = new WeakMap<object, { sources: readonly FsaCashSource[]; months: ReadonlyMap<string, readonly Event[]>;
     instants: ReadonlyMap<string, readonly Event[]>; receipts: ReadonlyMap<string, FsaCashSource>; coverageSources: readonly FsaCashSource[] }>();
   const references = new Map(input.sources.map(reference => [reference.sourceId, reference]));
-  const participant = Object.freeze({ id: participantId, version: `paid-expense-reimbursement/${format}`,
-    portableCodec: format === "v1" ? "d2-fsa-cash/v1" : codec, economicInputs: input,
+  const participant = Object.freeze({ id: participantId, version: binding === undefined ? `paid-expense-reimbursement/${format}` : "cash-inventory/v1",
+    portableCodec: binding !== undefined ? runCodec : format === "v1" ? "d2-fsa-cash/v1" : codec, economicInputs: binding ?? input,
     prepare: (context, period, opening, work = [], tier = "detail") => {
+      if (binding !== undefined) {
+        checkFsaCashRun(binding.scope, context);
+        observeFsaCashRunFrontier(binding);
+      }
       const attempt = householdPreparationAttempt(opening);
       const cached = attempt === undefined ? undefined : catalogs.get(attempt);
       const sources = cached?.sources ?? input.sources.map(r => readFsaCashSource(r.sourceId, r.expectedSource, format, context));
@@ -218,6 +350,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
           sequencingInstant: tx.date, dependsOn: [...new Set(dependencies)],
           resourceAccesses: [{ kind: "account_cash", accountId: s.original.bankAccountId, mode: e.role === "original" ? "consume" : "produce" }], traceRefs },
           execute: candidate => {
+            if (binding !== undefined) observeFsaCashRunFrontier(binding);
             const ref = references.get(s.sourceId)!;
             const current = readFsaCashSource(ref.sourceId, ref.expectedSource, format, context);
             const bank = candidate.state.accounts[s.original.bankAccountId];
@@ -248,7 +381,9 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
               transaction = receipt.paymentTransaction;
             }
             // Loss/amendment during posting fails the surrounding period candidate as well.
-            readFsaCashSource(ref.sourceId, ref.expectedSource, format, context);
+            const observed = readFsaCashSource(ref.sourceId, ref.expectedSource, format, context);
+            if (observed.original.medicalService !== undefined) qualifyFsaMedicalService(observed.original, context);
+            if (binding !== undefined) observeFsaCashRunFrontier(binding);
             const facts = coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd);
             if (tier === "summary") {
               const sink = new SummaryOperationSink(transaction.legs[0]!.amount.currency); sink.transaction(transaction);
@@ -259,7 +394,10 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
       }
       operations.push({ descriptor: { id: `fsa-cash:coverage:${period.start}`, domain: "fsa", operationClass: "fsa:coverage",
         sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
-        execute: candidate => ({ ...candidate, facts: coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd) }) });
+        execute: candidate => {
+          if (binding !== undefined) observeFsaCashRunFrontier(binding);
+          return { ...candidate, facts: coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd) };
+        } });
       return { id: participantId, operations };
     },
     observe: (descriptor, _facts, runtime, observation) => {
@@ -279,6 +417,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
 }
 registerHouseholdParticipantCodec({ codec, restore: value => createFsaCashParticipant(value as FsaCashInput), owns: ownsFsaCashParticipant });
 registerHouseholdParticipantCodec({ codec: "d2-fsa-cash/v1", restore: value => createParticipant(value as FsaCashInput, "v1"), owns: ownsFsaCashParticipant });
+registerHouseholdParticipantCodec({ codec: runCodec, restore: value => createRunBoundFsaCashParticipant(value as FsaCashRunConfiguration), owns: ownsRunBoundFsaCash });
 
 export function attachFsaCash(kernel: CompiledHouseholdKernel, input: FsaCashInput): CompiledHouseholdKernel {
   const forecastEnd = kernel.horizon.periods.at(-1)?.end;

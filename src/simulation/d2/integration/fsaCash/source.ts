@@ -18,6 +18,24 @@ import { bindFsaYearChain, type FsaYearChainRequest } from "../../health/fsa/yea
 
 export interface FsaCashStamp { readonly publishedAt: Instant; readonly knownAt: Instant }
 export interface FsaCashOrder { readonly sequenceId: string; readonly position: number }
+export interface FsaMedicalServiceReference {
+  readonly issuerId: string;
+  readonly invoiceId: string;
+  readonly revision: string;
+  readonly digest: string;
+}
+export interface FsaMedicalServiceOriginal extends FsaCashStamp {
+  readonly kind: "rendered_medical_service";
+  readonly issuerId: string;
+  readonly invoiceId: string;
+  readonly revision: string;
+  readonly memberId: string;
+  readonly payeeId: string;
+  readonly receiptId: string;
+  readonly paymentId: string;
+  readonly incurredAt: Instant;
+  readonly amount: Money;
+}
 /** Independently confirmed actual medical payment, available before any plan deposit. */
 export interface FsaCashOriginal extends FsaIdentity, FsaCashStamp {
   readonly proofId: string;
@@ -31,6 +49,7 @@ export interface FsaCashOriginal extends FsaIdentity, FsaCashStamp {
   readonly paidAt: Instant;
   readonly amount: Money;
   readonly bankCashBefore: Money;
+  readonly medicalService?: FsaMedicalServiceReference;
   readonly executionOrder?: FsaCashOrder;
 }
 /** A real confirmed BANK deposit; documentary reimbursement.status is insufficient. */
@@ -95,6 +114,13 @@ const reject = (detail: string): never => { throw new FsaCashIncomplete("source_
 const text = (s: string): boolean => typeof s === "string" && s.trim().length > 0;
 const exact = (m: Money): boolean => m instanceof Money && m.currency.equals(USD) && !m.isNegative() && m.amount.fitsScale(2);
 let provider: FsaCashSourceProvider | undefined;
+type FsaMedicalServiceReader = (invoiceId: string, context: D2SettlementSourceContext) => FsaMedicalServiceOriginal | undefined;
+const medicalServiceIssuers = new Map<string, FsaMedicalServiceReader>();
+export function registerFsaMedicalServiceIssuer(issuerId: string, read: FsaMedicalServiceReader): void {
+  if (!text(issuerId) || medicalServiceIssuers.has(issuerId)) throw new Error("FSA_MEDICAL_SERVICE_ISSUER_INVALID");
+  medicalServiceIssuers.set(issuerId, read);
+}
+export const fsaMedicalServiceDigest = (invoice: FsaMedicalServiceOriginal): string => `sha256:${sha256(canonicalSerialize(invoice))}`;
 
 /** Composition-root registration once per process, including independent restore. */
 export function registerFsaCashSourceProvider(owner: FsaCashSourceProvider, nativePublisherId?: string): void {
@@ -172,6 +198,20 @@ function stamp(s: FsaCashStamp, at: Instant, context: D2SettlementSourceContext)
 function order(o: FsaCashOrder | undefined): void {
   if (o && (!text(o.sequenceId) || !Number.isSafeInteger(o.position) || o.position < 0)) reject("Invalid authenticated sequence");
 }
+export function qualifyFsaMedicalService(original: FsaCashOriginal, context: D2SettlementSourceContext): FsaMedicalServiceOriginal {
+  const pin = original.medicalService ?? reject("An independent rendered medical service invoice is required");
+  const invoice = immutableConfiguration(medicalServiceIssuers.get(pin.issuerId)?.(pin.invoiceId,
+    Object.freeze({ asOf: context.asOf, dataCutoff: context.dataCutoff }))) ?? reject("Medical service invoice unavailable");
+  stamp(invoice, original.paidAt, context);
+  if (invoice.kind !== "rendered_medical_service" || ![pin.issuerId, pin.invoiceId, pin.revision].every(text)
+    || invoice.issuerId !== pin.issuerId || invoice.invoiceId !== pin.invoiceId || invoice.revision !== pin.revision
+    || invoice.issuerId !== original.payeeId || invoice.payeeId !== original.payeeId || invoice.memberId !== original.memberId
+    || invoice.receiptId !== original.medicalReceiptId || invoice.paymentId !== original.expensePaymentId
+    || invoice.incurredAt !== original.incurredAt || invoice.publishedAt < invoice.incurredAt
+    || !exact(invoice.amount) || !invoice.amount.equals(original.amount) || fsaMedicalServiceDigest(invoice) !== pin.digest)
+    reject("Medical service invoice differs from the selected original payment");
+  return invoice;
+}
 const key = (s: FsaCashSource) => `fsa-cash:${encodeURIComponent(s.sourceId)}`;
 export const originalOperationId = (s: FsaCashSource) => `${key(s)}:original`;
 export const depositOperationId = (s: FsaCashSource) => `${key(s)}:deposit`;
@@ -233,6 +273,7 @@ export function qualifyFsaCashOriginal(s: FsaCashSource, context: D2SettlementSo
   // but they are not independent evidence that BANK has already paid.
   if (o.publishedAt < o.paidAt || o.knownAt < o.paidAt)
     reject("Independent actual medical BANK payment confirmation predates its event");
+  if (o.medicalService !== undefined) qualifyFsaMedicalService(o, context);
   if (![o.householdId, o.personId, o.employerId, o.planId, o.planYearId, o.memberId, o.payeeId,
     o.medicalReceiptId, o.proofId, o.expensePaymentId, o.approvalId, o.bankAccountId].every(text)
     || o.incurredAt > o.paidAt || !exact(o.amount) || !o.amount.isPositive() || !exact(o.bankCashBefore))

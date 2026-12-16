@@ -76,7 +76,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, consumerDebtFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, consumerDebtFor, fsaRoleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -110,6 +110,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
     const debt = consumerDebtFor(tx);
+    const fsaRole = fsaRoleFor(tx);
     const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
     const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
     const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
@@ -148,8 +149,10 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
       if (leg.type === "cash") {
         cashChange = leg.posting === "debit" ? cashChange.plus(leg.amount) : cashChange.minus(leg.amount);
         const internalTransfer = tx.legs.every(item => item.type === "cash") && tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
-        if (leg.posting === "debit" && tx.type === "fsa_expense_reimbursement") {
+        if (leg.posting === "debit" && fsaRole === "settlement") {
           medicalReimbursed = medicalReimbursed.plus(leg.amount);
+          receipts.push({ id: `${tx.id}:leg:${index}`, label: "Medical expense reimbursement",
+            amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
         } else if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
           receipts.push({ id: `${tx.id}:leg:${index}`, label: debt && tx.type === "heloc_draw" ? "HELOC draw" : tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
@@ -166,7 +169,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
           const policy = model && objects(model, "Insurance").find(item => tx.traceRefs?.some(ref => ref.traceId === `compiler:canonical:Insurance:${item.insurance_id}`));
           if (debt && debtPaymentLabel) addUse("other", debtPaymentLabel, id, leg.amount, { accountIds, liabilityIds: [debt.liabilityId] });
           else if (tx.type.startsWith("mortgage_") && loan) addUse("mortgage", "Mortgage payment", id, leg.amount, { accountIds, liabilityIds: [String(loan.principalLiabilityId)] });
-          else if (tx.type === "fsa_medical_expense_payment") {
+          else if (fsaRole === "original") {
             medicalPaid = medicalPaid.plus(leg.amount);
             addUse("living", "Medical expenses paid", id, leg.amount, { accountIds });
           } else if (tx.type === "expense_settlement") addUse("living", String(expense?.category ?? "Living costs"), id, leg.amount, { accountIds, expenseIds: expense ? [String(expense.expense_id)] : [] });
@@ -205,7 +208,7 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
     if (tx.type !== "investment_purchase" && tx.type !== "insurance_premium" && !tx.type.startsWith("mortgage_")) for (const leg of tx.legs) {
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
-        label: debtPaymentLabel ?? (tx.type === "fsa_medical_expense_payment" ? "Medical expenses paid"
+        label: debtPaymentLabel ?? (fsaRole === "original" ? "Medical expenses paid"
           : tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement") });
     }
     if (incomeJournal) {
@@ -233,17 +236,19 @@ function projectMonthlyMoney(point: HouseholdForecastPoint, model?: PortableMode
   const categories = [...uses.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.id.localeCompare(b.id));
   const denominator = payroll.isPositive() ? payroll : income;
   const totalUses = categories.reduce((sum, item) => sum.plus(Money.parse(item.amount, currency)), Money.zero(currency));
-  const comparison = denominator.minus(totalUses);
+  const netUses = totalUses.minus(medicalReimbursed);
+  const comparison = denominator.minus(netUses);
   const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
   const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
     unallocated: comparison.isNegative() ? "0" : comparison.amount.toString(),
-    additionalFunding: comparison.isNegative() ? totalUses.minus(denominator).amount.toString() : "0",
+    additionalFunding: comparison.isNegative() ? netUses.minus(denominator).amount.toString() : "0",
     cashChange: cashChange.amount.toString(), otherReceipts: otherReceipts.amount.toString(), receipts,
     ...(medicalPaid.isZero() && medicalReimbursed.isZero() && payrollPremium.isZero() ? {} : { health: {
       medicalPaid: medicalPaid.amount.toString(), medicalReimbursed: medicalReimbursed.amount.toString(),
       netMedicalCashUse: medicalPaid.minus(medicalReimbursed).amount.toString(), payrollPremium: payrollPremium.amount.toString(),
+      netUses: netUses.amount.toString(),
     } }),
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
@@ -268,6 +273,7 @@ export function cashComparison(detail: ReturnType<typeof inspectMonthlyMoney>) {
   try {
     Currency.of(detail.currency);
     const income = decimal(detail.denominator), uses = decimal(detail.totalUses);
+    const reimbursement = decimal(detail.health?.medicalReimbursed ?? "0");
     const remainder = decimal(detail.unallocated), excess = decimal(detail.additionalFunding);
     const categories = detail.categories.filter(item => !decimal(item.amount).isZero()).slice().sort((a, b) =>
       decimal(b.amount).compare(decimal(a.amount)) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -275,9 +281,10 @@ export function cashComparison(detail: ReturnType<typeof inspectMonthlyMoney>) {
     const sourceIds = categories.flatMap(item => item.sourceIds);
     const coherent = new Set(sourceIds).size === sourceIds.length && !uses.isNegative() && !remainder.isNegative() && !excess.isNegative()
       && categories.every(item => decimal(item.amount).isPositive() && item.sourceIds.length > 0)
-      && sum.equals(uses) && income.minus(uses).equals(remainder.minus(excess))
+      && !reimbursement.isNegative() && sum.equals(uses) && income.minus(uses).plus(reimbursement).equals(remainder.minus(excess))
       && !(remainder.isPositive() && excess.isPositive());
-    const scale = uses.compare(income) > 0 ? uses : income;
+    const available = income.plus(reimbursement);
+    const scale = uses.compare(available) > 0 ? uses : available;
     const percent = (value: string) => scale.isPositive()
       ? Number(decimal(value).dividedBy(scale, new RoundingPolicy(8, "half_even")).times(decimal("100")).toString()) : 0;
     const knownUsesOnly = income.isZero() && uses.isPositive();

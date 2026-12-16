@@ -100,7 +100,7 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
       withholding: payroll.withholding.map(({ election, amount }) => ({ electionId: election.id, jurisdiction: election.jurisdiction, amount })),
       deductionInventory: payroll.deductionInventory, appliedJurisdictionWageBases: intent.legalBaseCandidate.appliedBases,
     } };
-    return immutableConfiguration({ witness, transaction, payrollHealth, context, payrollHealthCommitCutoff: {
+    return immutableConfiguration({ witness, transaction, payrollHealth, employmentId: payroll.employmentId, context, payrollHealthCommitCutoff: {
       asOf: original.event.asOf, dataCutoff: original.event.dataCutoff,
     }, requiredFamilies: ["wage", "payroll_health"] as const });
   } catch {

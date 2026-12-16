@@ -33,7 +33,7 @@ import "../mortgageLifecycle.js";
 import { validateSsaMedicareReplayHistory } from "../d2/integration/ssaMedicare/index.js";
 import type { MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
-import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
+import { ownsFsaCashParticipant, ownsRunBoundFsaCash } from "../d2/integration/fsaCash/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
 import "../d2/integration/b1Shared/helocDraw.js";
@@ -43,7 +43,7 @@ export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
-  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1";
+  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1" | "health-household-model-replay/v1";
   readonly issuer: string;
   readonly payload: unknown;
 }
@@ -65,10 +65,11 @@ function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executa
   context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
   const boundDebt = hasBoundConsumerDebt(executable);
-  if (!basis && !modeled && !boundDebt && taxReference === undefined) return executable;
-  const expected = boundDebt ? "b1-household-model-replay/v1" : "modeled-payroll-replay/v1";
+  const boundHealth = executable.participants?.some(ownsRunBoundFsaCash) === true;
+  if (!basis && !modeled && !boundDebt && !boundHealth && taxReference === undefined) return executable;
+  const expected = boundDebt ? "b1-household-model-replay/v1" : boundHealth ? "health-household-model-replay/v1" : "modeled-payroll-replay/v1";
   const authority = basis?.version === expected ? modelRequalifiers.get(basis.issuer) : undefined;
-  if (!basis || (!modeled && !boundDebt) || !authority || independentSource === undefined)
+  if (!basis || (!modeled && !boundDebt && !boundHealth) || !authority || independentSource === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent authored model is required");
   if (canonicalSerialize(basis).length > 262144)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: model proposal exceeds bounded replay extension");

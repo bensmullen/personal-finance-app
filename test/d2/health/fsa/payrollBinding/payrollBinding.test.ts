@@ -70,7 +70,7 @@ describe("#148 conditional original-source FSA payroll binder", () => {
     s.rows.delete("employee-1"); rejects(s);
   });
 
-  it("qualifies the exact premium on the signed no-FSA paycheck and preserves remaining cash capacity", () => {
+  it("rejects a signed no-FSA journal expense without independent C1 payroll qualification", () => {
     const original = employee();
     const s = scenario([original], []);
     const premium = { expenseId: domainId("expense", "14800000-0000-4000-8000-000000000006"),
@@ -84,11 +84,8 @@ describe("#148 conditional original-source FSA payroll binder", () => {
       return { ...w, signedJournalDigest: fsaPayrollDigest(journal), netCash: money("515"),
         premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: premium } };
     });
-    expect(run(s).bindings).toMatchObject([{ authorizedEmployee: money("100") }]);
-    const exact = s.rows.get("employee-1")!;
-    change(s, row => ({ ...row, contribution: { ...row.contribution, amount: money("515.01") } }));
     rejects(s);
-    change(s, () => exact);
+    expect(codes(s)).toContain("FSA_ORIGINAL_PAYCHECK_INVALID");
     paycheck(s, w => ({ ...w, premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: null } }));
     rejects(s);
   });

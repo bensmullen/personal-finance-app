@@ -6,16 +6,22 @@ import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, cloneAuthoritativeState,
   requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
-import { civilDate } from "../../../../src/time/index.js";
+import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel, replayHouseholdForecastWindow, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { attachFsaCash, createFsaCashParticipant, FsaCashIncomplete, fsaCashSourceFingerprint,
-  registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
+  fsaMedicalServiceDigest, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer, fsaCashInventoryDigest, registerFsaCashRunPublisher,
+  verifyFsaCashExpenseIndependence, type FsaCashSource, type FsaCashInventory } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
+import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
+import { runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
+import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
-import { originalRegistration, originalTransaction, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
+import { originalRegistration, originalTransaction, qualifyFsaCashSource, type FsaMedicalServiceOriginal } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
 import { evaluateFsa, fsaScopeId, type FsaReceipt } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { bindFsaYearChain, fsaYearChainFingerprint, type FsaYearChainRequest } from "../../../../src/simulation/d2/health/fsa/yearChain/index.js";
 import { at, evidence, fixture, ids, input, legacyParticipant, provenance, source } from "./scenario.js";
@@ -23,7 +29,18 @@ import { at, evidence, fixture, ids, input, legacyParticipant, provenance, sourc
 // The real adapter re-evaluates these raw fixed synthetic sources. No shared receipt mock authority.
 const store = new Map<string, FsaCashSource>();
 registerFsaCashSourceProvider({ lookup: id => store.get(id) });
-beforeEach(() => store.clear());
+const invoices = new Map<string, FsaMedicalServiceOriginal>();
+registerFsaMedicalServiceIssuer(source().original.payeeId, id => invoices.get(id));
+const inventory = new Map<string, FsaCashInventory>();
+registerFsaCashRunPublisher("synthetic-fsa-inventory", {
+  readInventory: id => inventory.get(id),
+  readFrontier: id => {
+    const original = inventory.get(id);
+    return original && { sourceId: original.sourceId, revision: original.revision, scope: original.scope,
+      status: original.status, digest: fsaCashInventoryDigest(original) };
+  },
+});
+beforeEach(() => { store.clear(); invoices.clear(); inventory.clear(); });
 const admit = (s: FsaCashSource) => { store.set(s.sourceId, s); return s; };
 const execute = (s = admit(source()), f = fixture()) => runHouseholdKernel({ kernel: attachFsaCash(f.kernel, input(s)), runContext: f.context, resultTier: "detail" });
 const receipt = (s: FsaCashSource, patch: Partial<FsaReceipt>): FsaCashSource => {
@@ -59,6 +76,58 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("binds a cash-only canonical forecast and replays the reimbursement month through the application", () => {
+    const raw = createSyntheticPersonalDraft();
+    const model = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
+      .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
+      .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
+      .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
+      .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
+    const { context } = fixture();
+    const s = admit(source()), observed = "2029-12-31";
+    const published: FsaCashInventory = { status: "complete", sourceId: "configured-cash", revision: "1", sources: input(s).sources,
+      scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: modeledPayrollKey(model), run: {
+        runId: context.runId, scenarioId: domainId("scenario", "90000000-0000-4000-8000-000000000011"),
+        asOf: instant(`${observed}T00:00:00.000Z`), dataCutoff: instant(`${observed}T00:00:00.000Z`),
+        simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
+      } } };
+    inventory.set(published.sourceId, published);
+    const request = { runIdentity: context.runId, asOf: observed, dataCutoff: observed, compiler: {
+      cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-03-01", months: 2, baseCurrency: "USD",
+        sameInstantCashFlowOrder: "income_before_expense" as const },
+      fsaCashSource: { version: "fsa-cash-run-reference/v1" as const, publisherId: "synthetic-fsa-inventory",
+        sourceId: published.sourceId, revision: published.revision, digest: fsaCashInventoryDigest(published) },
+    } };
+    const result = runPersonalHouseholdForecast(model, request);
+    if (result.status === "unavailable") throw new Error(result.message);
+    expect(result.requiresHealthSourceObservation).toBe(true);
+    expect(result.points.map(point => point.cash.amount)).toEqual(["500", "1500"]);
+    const coldPoint = structuredClone(result.points[1]!);
+    expect(inspectMonthlyMoney(coldPoint, model)).toMatchObject({ income: "0", cashChange: "1000", unallocated: "1000",
+      health: { medicalPaid: "0", medicalReimbursed: "1000", netMedicalCashUse: "-1000" } });
+    inventory.set(published.sourceId, { ...published, sources: [] });
+    expect(runPersonalHouseholdForecast(model, request).status).toBe("unavailable");
+    expect(() => inspectMonthlyMoney(result.points[1]!, model)).toThrow();
+  });
+
+  it("requires the exact independent service invoice for mixed Medicare expense admission", () => {
+    const legacy = admit(source()), original = legacy.original, { context } = fixture();
+    const invoice: FsaMedicalServiceOriginal = { kind: "rendered_medical_service", invoiceId: "service-invoice",
+      issuerId: original.payeeId, payeeId: original.payeeId, memberId: original.memberId, receiptId: original.medicalReceiptId,
+      revision: "1", paymentId: original.expensePaymentId, incurredAt: original.incurredAt, amount: original.amount,
+      publishedAt: original.paidAt, knownAt: original.paidAt };
+    expect(() => verifyFsaCashExpenseIndependence(createFsaCashParticipant(input(legacy)), context, new Set())).toThrow(/medical service evidence/);
+    const current = admit({ ...legacy, original: { ...original, medicalService: { issuerId: invoice.issuerId,
+      invoiceId: invoice.invoiceId, revision: invoice.revision, digest: fsaMedicalServiceDigest(invoice) } } });
+    const participant = createFsaCashParticipant(input(current));
+    expect(() => verifyFsaCashExpenseIndependence(participant, context, new Set())).toThrow(/invoice unavailable/);
+    invoices.set(invoice.invoiceId, invoice);
+    expect(() => verifyFsaCashExpenseIndependence(participant, context, new Set())).not.toThrow();
+    expect(() => verifyFsaCashExpenseIndependence(participant, context, new Set([invoice.invoiceId]))).toThrow(/overlaps/);
+    invoices.set(invoice.invoiceId, { ...invoice, amount: invoice.amount.minus(money("0.01")) });
+    expect(() => verifyFsaCashExpenseIndependence(participant, context, new Set())).toThrow(/differs/);
+  });
+
   it("executes and archives the original payment and credit in the standalone reference household", () => {
     const s = admit(source());
     const { kernel, context } = fixture();
@@ -75,6 +144,8 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const impostor = { ...genuine, prepare: () => { throw new Error("Impostor prepared"); } };
     const refused = runReference({ compiled: { ...compiled, participants: [impostor] }, runContext: context });
     expect(refused.periods.flatMap(period => period.transactions)).toEqual([]);
+    expect(refused.status).toBe("incomplete");
+    expect(refused.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "source_not_qualified" })]));
   });
 
   it("binds full canonical UTF-8 evidence by v2 digest in both participant and canonical receipt", () => {

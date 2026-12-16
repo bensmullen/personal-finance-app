@@ -11,7 +11,7 @@ import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/
 import { createDebtPeriodObservations, recheckDebtObservationPhase, withFixedLoanOriginalObservations, withoutDebtObservationCapture } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard } from "../d2/integration/aftertaxPremiums/index.js";
-import { ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
+import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant } from "../d2/integration/fsaCash/index.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
@@ -497,6 +497,7 @@ const runCompiledHouseholdProjectionInternal = (
     opening: AuthoritativeState,
     openingPrimitiveState: PrimitiveRuntimeStateStore,
   ) => {
+    for (const participant of participants) assertFsaCashFactoryIdentity(participant);
     const cash =
       compiled.cashFlowInput === undefined
         ? undefined
@@ -1021,7 +1022,7 @@ const runCompiledHouseholdProjectionInternal = (
           const candidates = performance.measure("engine.schedule_contention", () => linearizations(group, groupEdges));
           const sourced = new Set(prepared.liabilities?.operations.filter(operation => operation.loan.originalSource !== undefined &&
             group.some(item => item.id === operation.descriptor.id)).map(operation => operation.descriptor.id));
-          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined ? outcomeSignature(preview) :
+          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork ? outcomeSignature(preview) :
             canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview),
               ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: preview.extensionFacts } : {}) });
           performance.counters({ referenceContentionPreviews: candidates.length });
@@ -1418,6 +1419,7 @@ const runCompiledHouseholdProjectionInternal = (
       });
       overlap?.verifyWages(period);
       observations?.recheck();
+      observeFsaCashRunSources(participants, runContext, period);
       medicare?.advance(state, candidateState, period);
       outputCapabilities = periodCapabilities;
       diagnostics.push(
@@ -1482,6 +1484,7 @@ export const runCompiledHouseholdProjection = (
   }
   verifyMedicareRelease?.();
   verifyConsumerDebtRelease?.();
+  observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   // After telemetry, release the actual indexed journal that produced the
   // public copy. Rebuilding its structural proof indexes would cold-import
   // the same transactions before making the independent outward reads.
