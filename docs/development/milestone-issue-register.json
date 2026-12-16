@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-13",
+  "as_of": "2026-12-15",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -36,7 +36,8 @@
         340,
         348,
         350,
-        426
+        426,
+        439
       ]
     },
     "R11": {
@@ -428,7 +429,8 @@
         280,
         285,
         286,
-        426
+        426,
+        439
       ],
       "spec_requirement_ids": [
         "PFA-DET-015",
@@ -1320,6 +1322,34 @@
         "PFA-PERF-019"
       ],
       "scope": "Complete supported B1 fixed auto/student, HELOC draw and servicing and issuer-card charge/repayment through shared compiler, independently authenticated originals and BANK permissions, exact canonical posting, replay, application/worker release and bounded source growth. After accepted merged C2 execution #419; retain #149 coordination and #148 C1/C3, #350 and #120 final gates."
+    },
+    {
+      "issue_number": 439,
+      "owner_stage": "D2-D-integrated-C1-C3-health-payroll-FSA",
+      "blocking_gate": "D2",
+      "depends_on": [
+        101,
+        202,
+        276,
+        277,
+        279,
+        280,
+        285,
+        286,
+        331,
+        348,
+        426
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-020",
+        "PFA-DET-023",
+        "PFA-INS-013",
+        "PFA-TAX-010",
+        "PFA-TAX-014",
+        "PFA-TAX-015",
+        "PFA-PERF-019"
+      ],
+      "scope": "Complete supported C1 employer/individual health coverage and premium payroll or BANK settlement, C3 physical employee/employer FSA funding, uniform restricted entitlement, paid medical expense/reimbursement and plan-year disposition through canonical compiler, payroll, tax, state, independent original sources, replay and worker. After accepted C2 and B1 #426; #149 exclusive shared owner, #148 coordination, #350 and #120 remain mandatory."
     }
   ],
   "legacy_open_task_reconciliation": {
