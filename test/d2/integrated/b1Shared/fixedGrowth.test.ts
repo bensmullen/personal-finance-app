@@ -9,6 +9,7 @@ import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/int
 import type { BoundFixedLoanSource, ConsumerDebtOriginalQuery, ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import { householdReplayCheckpointSelection, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import type { ReplayRestoreObserver } from "../../../../src/simulation/r3/replayArtifact.js";
 import { canonicalSerialize, createInputFingerprint, createRunContext } from "../../../../src/simulation/run.js";
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
@@ -130,7 +131,11 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   const checkpointEntry = graph.wire.d[1].o.find(([name]) => key(name) === "checkpoints")!;
   const checkpointCount = months === 24 ? 1 : 0;
   const measurements: ReplayRestoreMeasurement[] = [];
-  const observer = { includeCheckpointBytes: true, record: (measurement: ReplayRestoreMeasurement) => { measurements.push(measurement); } };
+  const observer: ReplayRestoreObserver = {
+    now: () => performance.now(),
+    includeCheckpointBytes: true,
+    record: measurement => { measurements.push(measurement); },
+  };
   const restored = restoreHouseholdForecastEvidence(wire, fixture.message.model, observer);
   expect(restoreHouseholdForecastEvidence(wire, fixture.message.model, observer)).toBe(restored);
   expect(measurements).toHaveLength(2);
@@ -148,7 +153,7 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
     type RecordEntry = (typeof graph.wire.d[1]["o"])[number];
     const record = (value: unknown) => (value as { d: [number, { o: RecordEntry[] }] }).d[1].o;
     const entry = (entries: RecordEntry[], name: string) => entries.find(([candidate]) => key(candidate) === name)!;
-    const restoreEncoded = (encoded: string, observation?: typeof observer) => restoreHouseholdForecastEvidence({
+    const restoreEncoded = (encoded: string, observation?: ReplayRestoreObserver) => restoreHouseholdForecastEvidence({
       ...wire, encoded, integrity: createInputFingerprint({ runContext: restored.replay.runContext, openingState: encoded }),
     }, fixture.message.model, observation);
     const legacyWire = JSON.stringify({ ...graph, graph: "b1-replay-graph/v1" }, (_key, value: unknown) => {
