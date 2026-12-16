@@ -624,7 +624,7 @@ def worktree_status(root):
     return run_git(["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"], root, bounded=True)
 
 
-def checkpoint_guard(root, state):
+def checkpoint_guard(root, state, exact=False):
     target = state["TARGET_BRANCH"]
     error = local_publication_error(root, state)
     if error:
@@ -632,7 +632,7 @@ def checkpoint_guard(root, state):
     ok, reason = safe_push(f"git push origin {target}", root, target)
     if not ok:
         return reason
-    return publication_tracking_error(root, state)
+    return publication_tracking_error(root, state, exact=exact)
 
 
 def publication_tracking_error(root, state, exact=False):
@@ -872,19 +872,29 @@ def prepared_checkpoint_error(root, state, capture_index=False):
         return "prepared branch has unexpected upstream or unpublished commits"
     upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
     ref = f"refs/heads/{target}"
-    remote = run_git(["ls-remote", "--exit-code", "origin", ref], root)
+    main_ref = "refs/heads/main"
+    # One live observation, not two sequential network exchanges. Absence of
+    # the feature is established only by a successful, complete ref response.
+    remote = run_git(["ls-remote", "--exit-code", "--refs", "origin", ref, main_ref], root, bounded=True)
+    mismatch = "prepared branch is not at its published head or unpublished bootstrap base"
+    if remote.returncode or not remote.stdout.endswith("\n"):
+        return mismatch
+    refs = {}
+    for row in remote.stdout[:-1].split("\n"):
+        sha, separator, name = row.partition("\t")
+        if (separator != "\t" or not re.fullmatch(r"[a-f0-9]{40}", sha) or
+                name not in {ref, main_ref} or name in refs):
+            return mismatch
+        refs[name] = sha
     if upstream and (upstream != f"origin/{target}" or git_value(["rev-parse", "@{u}"], root) != head):
         return "prepared branch has unexpected upstream or unpublished commits"
-    if remote.returncode == 0 and remote.stdout.split() == [head, ref]:
-        if upstream or git_value(["rev-parse", f"refs/remotes/origin/{target}"], root) == head:
+    if ref in refs:
+        if refs[ref] == head and (upstream or git_value(["rev-parse", f"refs/remotes/origin/{target}"], root) == head):
             return None
-    if (remote.returncode == 2 and not upstream and
+    elif (not upstream and refs.get(main_ref) == head and
             git_value(["rev-parse", "refs/remotes/origin/main"], root) == head):
-        main_ref = "refs/heads/main"
-        main = run_git(["ls-remote", "--exit-code", "origin", main_ref], root)
-        if main.returncode == 0 and main.stdout.split() == [head, main_ref]:
-            return None  # New, unpublished branch at the live bootstrap base.
-    return "prepared branch is not at its published head or unpublished bootstrap base"
+        return None  # New, unpublished branch at the live bootstrap base.
+    return mismatch
 
 
 def scalar(prompt, key):
@@ -1624,9 +1634,8 @@ def routine_publication_error(root, payload, state, require_published=False):
         _, index = index_inventory(root)
     except ValueError as error:
         return str(error)
-    error = live_task_issue_error(state) or checkpoint_guard(root, state)
-    if not error and require_published:
-        error = publication_tracking_error(root, state, exact=True)
+    # The exact check subsumes the weaker tracking check in this same phase.
+    error = live_task_issue_error(state) or checkpoint_guard(root, state, exact=require_published)
     if not error and not current_grant(root, payload, state):
         error = receipt_diagnostic(root, state)
     if not error:
@@ -2434,7 +2443,7 @@ def stop(payload, root):
             blocked_problems.append("working tree is dirty")
         head = git_value(["rev-parse", "HEAD"], root)
         if head != state["BASE_HEAD"]:
-            error = checkpoint_guard(root, state) or publication_tracking_error(root, state, exact=True)
+            error = checkpoint_guard(root, state, exact=True)
             if error:
                 blocked_problems.append("partial committed work is not proven shared: " + error)
         elif not blocked_problems:

@@ -507,6 +507,149 @@ sys.exit(runpy.run_path(entry)['main'](Path(child), Path(root).resolve(), float(
   return { directory, repository, remote, git, invoke, start, claim, entry, dirty, snapshot, issue, log, assertNoUnsafeCommands };
 };
 
+// Exact same-boundary ref consolidation: exercise the real policy entry.
+// All refs and transport replies are disposable.
+const admissionBranch = "codex/policy-self-test";
+const admissionRef = "refs/heads/" + admissionBranch;
+const admissionMain = "refs/heads/main";
+const remoteCalls = f => fs.readFileSync(f.log, "utf8").split("\n")
+  .filter(line => line.startsWith("ls-remote "));
+const resetRemoteTrace = f => fs.writeFileSync(f.log, "");
+const assertOnePreparedRead = f => {
+  const expected = "ls-remote --exit-code --refs origin " + admissionRef + " " + admissionMain;
+  assert(JSON.stringify(remoteCalls(f)) === JSON.stringify([expected]),
+    "prepared checkpoint uses one exact feature/main observation");
+};
+const unpublishedFixture = () => {
+  const f = recoveryFixture({ initial: "none" });
+  const head = f.git("rev-parse", "HEAD");
+  mustRun("git", ["--git-dir", f.remote, "update-ref", admissionMain, head]);
+  mustRun("git", ["--git-dir", f.remote, "update-ref", "-d", admissionRef]);
+  f.git("update-ref", "refs/remotes/origin/main", head);
+  f.git("update-ref", "-d", "refs/remotes/origin/" + admissionBranch);
+  f.git("config", "--unset", "branch." + admissionBranch + ".remote");
+  f.git("config", "--unset", "branch." + admissionBranch + ".merge");
+  return f;
+};
+const stoppedMessage = "TASK_STATUS: BLOCKED\nBLOCKER: fixture stopped before writing";
+for (const published of [true, false]) {
+  const f = published ? recoveryFixture({ initial: "none" }) : unpublishedFixture();
+  const before = f.snapshot();
+  resetRemoteTrace(f);
+  const first = f.start();
+  assert(first.hookSpecificOutput, "combined observation admits correct checkpoint: " + authorizationRefusal(first));
+  assertOnePreparedRead(f);
+  resetRemoteTrace(f);
+  assert(f.invoke("Stop", { last_assistant_message: stoppedMessage }).continue === true,
+    "prepared Stop closes with the same exact ref rules");
+  assertOnePreparedRead(f);
+  const fresh = { session_id: "combined-ref-fresh" };
+  assert(f.start(fresh).hookSpecificOutput, "fresh session prepares from the stopped checkpoint");
+  resetRemoteTrace(f);
+  const admitted = f.entry({ extra: fresh });
+  assert(admitted.status === 0 && JSON.stringify(JSON.parse(admitted.stdout)) === "{}",
+    "actual entry admits a correct " + (published ? "published" : "unpublished") + " checkpoint");
+  assertOnePreparedRead(f);
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const pointer = JSON.parse(fs.readFileSync(latest));
+  const record = fs.readFileSync(path.join(path.dirname(latest), pointer.path));
+  const state = JSON.parse(record);
+  assert(state.ACTIVE && !state.PREPARED && state.ADMISSION_TOOL_USE_ID === "native-patch" &&
+    createHash("sha256").update(record).digest("hex") === pointer.sha256 &&
+    JSON.stringify(f.snapshot()) === JSON.stringify(before),
+    "one live ref observation preserves checkpoint and durable ACTIVE acknowledgement");
+}
+
+{
+  const f = unpublishedFixture();
+  assert(f.start().hookSpecificOutput, "negative ref fixture prepares against actual remote");
+  const head = f.git("rev-parse", "HEAD");
+  const previous = f.git("rev-parse", "HEAD^");
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const recordPath = path.join(path.dirname(latest), JSON.parse(pointer).path);
+  const receipt = fs.readFileSync(recordPath);
+  const before = f.snapshot();
+  const mainRow = head + "\t" + admissionMain + "\n";
+  const featureRow = head + "\t" + admissionRef + "\n";
+  const assertPreserved = () => assert(fs.readFileSync(latest, "utf8") === pointer &&
+    fs.readFileSync(recordPath).equals(receipt) && JSON.stringify(f.snapshot()) === JSON.stringify(before),
+    "ref refusal preserves exact prepared receipt, HEAD, index and worktree");
+  const remoteBefore = f.git("ls-remote", "--refs", "origin", admissionRef, admissionMain);
+  const shim = path.join(f.directory, "bin/git");
+  fs.writeFileSync(shim, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PFM_TEST_GIT_LOG"\n' +
+    'if [ "$1" = ls-remote ]; then\n' +
+    '  if [ "$PFM_TEST_REMOTE_STALL" = 1 ]; then exec sleep 60; fi\n' +
+    '  if [ -n "$PFM_TEST_REMOTE_DRIFT" ]; then printf "// drift\\n" >> "$PFM_TEST_REMOTE_DRIFT"; fi\n' +
+    '  printf "%s" "$PFM_TEST_REMOTE_REPLY"; exit "$PFM_TEST_REMOTE_STATUS"\nfi\n' +
+    'exec "' + realGit + '" "$@"\n', { mode: 0o755 });
+  for (const [label, reply, status] of [
+    ["transport failure with plausible output", mainRow, 128],
+    ["nonzero missing-ref report with plausible output", mainRow, 2],
+    ["no refs", "", 2],
+    ["success with no refs", "", 0],
+    ["malformed SHA", "invalid\t" + admissionMain + "\n", 0],
+    ["unterminated response", mainRow.trimEnd(), 0],
+    ["duplicate main", mainRow + mainRow, 0],
+    ["duplicate feature", mainRow + featureRow + featureRow, 0],
+    ["unexpected ref", mainRow + head + "\trefs/heads/unexpected\n", 0],
+    ["missing main and unknown feature", previous + "\t" + admissionRef + "\n", 0],
+    ["wrong feature must not fall back to main", mainRow + previous + "\t" + admissionRef + "\n", 0],
+    ["stale main", previous + "\t" + admissionMain + "\n", 0],
+  ]) {
+    resetRemoteTrace(f);
+    const result = f.entry({ env: { PFM_TEST_REMOTE_REPLY: reply, PFM_TEST_REMOTE_STATUS: String(status) } });
+    assert(result.status === 0 && JSON.parse(result.stdout).hookSpecificOutput?.permissionDecision === "deny",
+      "combined observation fails closed: " + label);
+    assertOnePreparedRead(f);
+    assertPreserved();
+  }
+  resetRemoteTrace(f);
+  const timeout = f.entry({ seconds: 5, env: { PFM_TEST_REMOTE_STALL: "1" } });
+  assert(timeout.status === 2 && timeout.stderr.includes("HOOK_DEADLINE"),
+    "the shared admission deadline still refuses a stalled combined ref query");
+  assertOnePreparedRead(f);
+  assertPreserved();
+
+  const allowedPath = path.join(f.repository, "src/allowed.ts");
+  const original = fs.readFileSync(allowedPath);
+  resetRemoteTrace(f);
+  const drift = f.entry({ env: { PFM_TEST_REMOTE_REPLY: mainRow, PFM_TEST_REMOTE_STATUS: "0",
+    PFM_TEST_REMOTE_DRIFT: allowedPath } });
+  assert(drift.status === 0 &&
+    JSON.parse(drift.stdout).hookSpecificOutput?.permissionDecisionReason.includes("STATE_DIRTY"),
+    "local state is rechecked after the live observation and before the receipt claim");
+  assertOnePreparedRead(f);
+  assert(fs.readFileSync(latest, "utf8") === pointer && fs.readFileSync(recordPath).equals(receipt) &&
+    f.git("rev-parse", "HEAD") === before.head, "post-observation drift never claims ownership");
+  fs.writeFileSync(allowedPath, original);
+  assertPreserved();
+  assert(f.git("ls-remote", "--refs", "origin", admissionRef, admissionMain) === remoteBefore,
+    "malformed or timed-out ref observations never change the actual remote");
+}
+
+{
+  const f = recoveryFixture();
+  f.dirty();
+  f.git("add", "--", "src/allowed.ts");
+  f.git("commit", "-m", "exact publication validation");
+  f.git("push", "origin", admissionBranch);
+  const command = "gh pr create --repo bensmullen/personal-finance-app --base main --head " +
+    admissionBranch + " --draft --title fixture --body fixture";
+  const shell = { tool_name: "Bash", tool_input: { command } };
+  for (const event of ["PreToolUse", "PermissionRequest"]) {
+    resetRemoteTrace(f);
+    const result = event === "PreToolUse" ? JSON.parse(f.entry({ extra: shell }).stdout) : f.invoke(event, shell);
+    assert(event === "PreToolUse" ? JSON.stringify(result) === "{}" :
+      result.hookSpecificOutput?.decision?.behavior === "allow", "exact published PR validation admits " + event);
+    assert(remoteCalls(f).length === 1, "one exact remote validation per " + event);
+  }
+  resetRemoteTrace(f);
+  assert(f.invoke("Stop", { last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: fixture stopped after publishing" })
+    .continue === true, "blocked Stop accepts the clean, exactly published checkpoint");
+  assert(remoteCalls(f).length === 1, "blocked Stop uses one exact remote validation for its closure phase");
+}
+
 // Issue #309 reported BLOCKED at 5467100e1a6fdce932fc0a040f8877d34b9cce6e
 // with no edits and no successful Stop. Replay the hook sequence on a
 // synthetic clean checkpoint, then compare it to a sealed legacy ACTIVE grant.
