@@ -47,6 +47,9 @@ if [ "$1" = ls-remote ]; then
   if [ "$#" = 4 ] && [ "$2" = --exit-code ] && [ "$3" = origin ] &&
       [[ "$4" = refs/heads/main || "$4" =~ ^refs/heads/(codex|agent)/[A-Za-z0-9_./-]+$ ]]; then
     exec ${quoted(realGit)} -c ${quoted(`url.${remote}.insteadOf=${origin}`)} "$@"
+  elif [ "$#" = 6 ] && [ "$2" = --exit-code ] && [ "$3" = --refs ] && [ "$4" = origin ] &&
+      [[ "$5" =~ ^refs/heads/(codex|agent)/[A-Za-z0-9_./-]+$ ]] && [ "$6" = refs/heads/main ]; then
+    exec ${quoted(realGit)} -c ${quoted(`url.${remote}.insteadOf=${origin}`)} "$@"
   fi
   exit 126
 fi
