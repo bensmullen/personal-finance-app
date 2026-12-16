@@ -3,11 +3,11 @@ import { expect, it } from "vitest";
 import { compileLiabilities } from "../../../../src/application/compiler/liabilities.js";
 import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
-import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { householdEvidenceProof, type ReplayRestoreMeasurement } from "../../../../src/application/mortgageChartData.js";
 import { generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
 import type { BoundFixedLoanSource, ConsumerDebtOriginalQuery, ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
-import { replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { householdReplayCheckpointSelection, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize, createInputFingerprint, createRunContext } from "../../../../src/simulation/run.js";
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
@@ -127,16 +127,30 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
   expect(fixture.originalBytes).toBeLessThan(10_000 + 2500 * months);
   expect(response.records.some(record => (record.resources?.structuralCounters?.fixedLoanPostingsValidated ?? 0) >= months)).toBe(true);
   const wire = structuredClone(basis);
-  const restored = restoreHouseholdForecastEvidence(wire, fixture.message.model);
-  expect(restoreHouseholdForecastEvidence(wire, fixture.message.model)).toBe(restored);
+  const checkpointEntry = graph.wire.d[1].o.find(([name]) => key(name) === "checkpoints")!;
+  const checkpointCount = months === 24 ? 1 : 0;
+  const measurements: ReplayRestoreMeasurement[] = [];
+  const observer = { includeCheckpointBytes: true, record: (measurement: ReplayRestoreMeasurement) => { measurements.push(measurement); } };
+  const restored = restoreHouseholdForecastEvidence(wire, fixture.message.model, observer);
+  expect(restoreHouseholdForecastEvidence(wire, fixture.message.model, observer)).toBe(restored);
+  expect(measurements).toHaveLength(2);
+  const [cold, warm] = measurements;
+  expect(cold).toMatchObject({ cache: "cold", serializedCheckpointBytes: bytes(checkpointEntry[1]), checkpointCount,
+    materializedCheckpointStates: checkpointCount });
+  expect(warm).toMatchObject({ cache: "warm", checkpointCount, materializedCheckpointStates: 0 });
+  expect(warm).not.toHaveProperty("serializedCheckpointBytes");
+  expect(warm).not.toHaveProperty("checkpointFullStateMaterializations");
+  expect(householdReplayCheckpointSelection(restored, restored.periods.at(-1)!.period.start))
+    .toMatchObject({ checkpointCount, selectedCheckpointIndex: checkpointCount - 1 });
+  console.info("Fixed-loan packed checkpoint bytes", { months, checkpointCount, bytes: cold!.serializedCheckpointBytes });
   expect(() => restoreHouseholdForecastEvidence({ ...wire, encoded: wire.encoded.replace("2026-01-01", "2025-12-31") }, fixture.message.model)).toThrow();
   if (months === 1) {
     type RecordEntry = (typeof graph.wire.d[1]["o"])[number];
     const record = (value: unknown) => (value as { d: [number, { o: RecordEntry[] }] }).d[1].o;
     const entry = (entries: RecordEntry[], name: string) => entries.find(([candidate]) => key(candidate) === name)!;
-    const restoreEncoded = (encoded: string) => restoreHouseholdForecastEvidence({
+    const restoreEncoded = (encoded: string, observation?: typeof observer) => restoreHouseholdForecastEvidence({
       ...wire, encoded, integrity: createInputFingerprint({ runContext: restored.replay.runContext, openingState: encoded }),
-    }, fixture.message.model);
+    }, fixture.message.model, observation);
     const legacyWire = JSON.stringify({ ...graph, graph: "b1-replay-graph/v1" }, (_key, value: unknown) => {
       if (value === null || typeof value !== "object") return value;
       if ("o" in value) return { t: ["record", value.o] };
@@ -144,7 +158,9 @@ it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled 
       if ("m" in value) return { t: ["money", value.m] };
       return value;
     });
-    const legacy = restoreEncoded(legacyWire);
+    const legacyGraph = JSON.parse(legacyWire) as { wire: { d: [number, { t: [string, RecordEntry[]] }] } };
+    const legacy = restoreEncoded(legacyWire, observer);
+    expect(measurements.at(-1)).toMatchObject({ cache: "cold", serializedCheckpointBytes: bytes(entry(legacyGraph.wire.d[1].t[1], "checkpoints")[1]) });
     expect(replayHouseholdForecastWindow(legacy, legacy.periods[0]!.period).periods)
       .toEqual(replayHouseholdForecastWindow(restored, restored.periods[0]!.period).periods);
     const reject = (mutate: (copy: typeof graph, entries: RecordEntry[]) => void) => {

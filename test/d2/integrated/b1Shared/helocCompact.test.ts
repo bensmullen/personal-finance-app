@@ -5,8 +5,9 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
-import { idempotencyKey } from "../../../../src/identity/index.js";
-import { consumerHelocChargeLiabilityId, createAuthoritativeState, observeAuthoritativeSourceHistory, type D2PostedTransactionProof } from "../../../../src/state/index.js";
+import { domainId, idempotencyKey } from "../../../../src/identity/index.js";
+import { consumerHelocChargeLiabilityId, createAuthoritativeState, observeAuthoritativeSourceHistory, postedHelocPrincipalCount,
+  postedHelocPrincipalPrefix, type D2PostedTransactionProof } from "../../../../src/state/index.js";
 import { accountingTransactionId } from "../../../../src/accounting/index.js";
 import type { ConsumerDebtBankOriginal } from "../../../../src/simulation/d2/integration/b1Shared/bank.js";
 import type { ConsumerHelocDrawOriginal } from "../../../../src/simulation/d2/integration/b1Shared/helocDraw.js";
@@ -197,6 +198,16 @@ describe("independent compact HELOC principal checkpoints", () => {
     };
     assertJournal(journal);
     const archive = first.state.d2PostedTransactions!;
+    const liabilityId = domainId("liability", binding.liabilityId);
+    expect(postedHelocPrincipalCount(first.state, liabilityId)).toBe(months);
+    for (let i = 0; i < months; i++) {
+      const transactionId = accountingTransactionId(`heloc-service-posting:issuer-service:${i}`);
+      expect(archive[transactionId]).toMatchObject({ registration: { role: "settlement",
+        helocPrincipalOrdinal: i + 1, helocJournalOrdinal: 2 * (i + 1) } });
+      expect(postedHelocPrincipalPrefix(first.state, liabilityId, i + 1)).toMatchObject({
+        transactionId, balance: money(String(990 - 10 * i)), valid: true,
+      });
+    }
     expect(archive[recognitionId]).toMatchObject({ transaction: journal.find(tx => tx.id === recognitionId),
       registration: { role: "original", helocJournalOrdinal: months * 2 - 1, evidence: {
         helocServiceClaimId: serviceClaimId, claim: { claimId: chargeClaimId, recognitionId },
@@ -518,15 +529,22 @@ describe("independent compact HELOC principal checkpoints", () => {
       const legacy = installFixture(months, "legacy");
       const basis = householdEvidenceProof(points)!;
       expect(points).toHaveLength(months);
-      return { compiler: bytes(JSON.stringify(fixture.message.request.compiler)), worker: serialize(output).byteLength,
+      // Each engine phase reports the same session totals. Read one record
+      // so the append visits are counted once for the entire forecast.
+      const principalAppends = output.records.find(record => record.phase === "engine.checkpoint")
+        ?.resources?.structuralCounters?.consumerHelocPrincipalRowsAppended ?? 0;
+      expect(principalAppends).toBeGreaterThanOrEqual(months);
+      expect(principalAppends).toBeLessThanOrEqual(2 * months);
+      return { months, principalAppends, compiler: bytes(JSON.stringify(fixture.message.request.compiler)), worker: serialize(output).byteLength,
         points: serialize(points).byteLength, portable: bytes(JSON.stringify(basis)), original: fixture.originalBytes,
         issuerReads: fixture.read.issuer, bankReads: fixture.read.bank, legacyRows: legacy.offeredRows,
         prefixLookups: Math.max(0, ...output.records.map(record => record.resources?.structuralCounters?.consumerHelocPrincipalPrefixLookups ?? 0)),
         visits: Math.max(0, ...output.records.map(record => record.resources?.structuralCounters?.consumerDebtProofsValidated ?? 0)) };
     });
+    console.info("HELOC service growth", samples);
     expect(samples.map(sample => sample.legacyRows)).toEqual([0, 66, 276]);
     expect(Math.max(...samples.map(sample => sample.compiler)) - Math.min(...samples.map(sample => sample.compiler))).toBeLessThan(100);
-    for (const field of ["worker", "points", "portable", "original", "issuerReads", "bankReads", "visits", "prefixLookups"] as const) {
+    for (const field of ["worker", "points", "portable", "original", "issuerReads", "bankReads", "visits", "prefixLookups", "principalAppends"] as const) {
       expect(samples[0]![field]).toBeLessThan(samples[1]![field]);
       expect(samples[1]![field]).toBeLessThan(samples[2]![field]);
       expect(samples[2]![field]).toBeLessThan(samples[1]![field] * 2.3);

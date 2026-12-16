@@ -694,11 +694,23 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       const root = compactGraph ? expandGraphTag(definition) : definition;
       if (typeof root === "object" && root !== null && root.kind === "record") {
         const index = (root.value as [string, Wire][]).findIndex(([key]) => key === "checkpoints");
-        const packed = b1Graph ? expandGraphTag(parsed.wire) : undefined;
-        const compactRoot = packed && typeof packed === "object" && packed.kind === "definition"
-          ? expandGraphTag((packed.value as [number, Wire])[1]) : root;
-        const checkpoints = compactRoot && typeof compactRoot === "object" && compactRoot.kind === "record"
-          ? (compactRoot.value as [string, Wire][])[index]?.[1] : undefined;
+        let entries = root.value as [unknown, Wire][];
+        if (b1Graph) {
+          // Expansion preserves entry order. Use the validated key index to
+          // read the packed value, including its original graph edges.
+          const packed = expandGraphTag(parsed.wire);
+          if (packed === null || typeof packed !== "object" || packed.kind !== "definition") return;
+          const packedRoot = (packed.value as [number, Wire])[1];
+          if (parsed.graph === b1GraphVersion) {
+            if (packedRoot === null || typeof packedRoot !== "object" || !("o" in packedRoot)) return;
+            entries = packedRoot.o as [unknown, Wire][];
+          } else {
+            const legacyRoot = expandGraphTag(packedRoot);
+            if (legacyRoot === null || typeof legacyRoot !== "object" || legacyRoot.kind !== "record") return;
+            entries = legacyRoot.value as [unknown, Wire][];
+          }
+        }
+        const checkpoints = entries[index]?.[1];
         if (checkpoints !== undefined)
           timings.serializedCheckpointBytes = new TextEncoder().encode(JSON.stringify(checkpoints)).byteLength;
       }
