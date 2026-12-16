@@ -12,7 +12,7 @@ const quote = (value) => JSON.stringify(value);
 const profile = {
   model: 'gpt-6.2-sol', model_reasoning_effort: 'medium', approvals_reviewer: 'auto_review',
   sandbox: 'workspace-write', approval_policy: 'on-request', no_daemon: true,
-  config_blob: '2c9b22ce427970a043a82cf60bda0400beebc0d6',
+  config_blob: '089bb7bc0ed83861d4e59d46df9a1edc737d53df',
 };
 
 // All transport substitutions live exclusively in the test fixture. Production
@@ -25,6 +25,7 @@ export function operatorHost(parent) {
   cpSync(join(repo, 'tools/codex/goal-framework'), join(f.checkout, 'tools/codex/goal-framework'), { recursive: true });
   cpSync(join(repo, 'tools/codex/bootstrap-pr.sh'), join(f.checkout, 'tools/codex/bootstrap-pr.sh'));
   cpSync(join(repo, '.codex/hooks/pfm-policy.py'), join(f.checkout, '.codex/hooks/pfm-policy.py'));
+  cpSync(join(repo, '.codex/hooks/pfm-hook-entry.py'), join(f.checkout, '.codex/hooks/pfm-hook-entry.py'));
   cpSync(join(repo, '.codex/config.toml'), join(f.checkout, '.codex/config.toml'));
   f.run(f.checkout, 'add', '.');
   f.run(f.checkout, 'commit', '-m', 'reviewed operator fixture source');
@@ -69,9 +70,15 @@ if (!foreground) throw Error('fixture foreground');
 fs.writeFileSync(${quote(capture)}, JSON.stringify({ cwd: process.cwd(), argv: process.argv.slice(2), body_hex: Buffer.from(process.argv.at(-1)).toString('hex'), foreground }));
 ${hooks ? `
 const assert = require('node:assert/strict');
-const hook = (event, fields = {}) => JSON.parse(execFileSync(${quote(f.python)}, ['-I', '-B', ${quote(join(f.checkout, '.codex/hooks/pfm-policy.py'))}], {
+let toolSequence = 0;
+const hook = (event, fields = {}) => JSON.parse(execFileSync(${quote(f.python)}, ['-I', '-B', event === 'PreToolUse'
+ ? '.codex/hooks/pfm-hook-entry.py' : ${quote(join(f.checkout, '.codex/hooks/pfm-policy.py'))}], {
  cwd: process.cwd(), env: ${quote(f.hookEnv)}, encoding:'utf8', timeout:5000,
  input: JSON.stringify({hook_event_name:event,session_id:'cli-witness',turn_id:'one',cwd:process.cwd(),...fields})}));
+const preTool = (fields) => {
+ const id = 'cli-tool-' + ++toolSequence;
+ return { id, response: hook('PreToolUse', {...fields, tool_use_id:id}) };
+};
 const stage = ${quote(stage)};
 const read = path => fs.readFileSync(path, 'utf8');
 const latest = () => {
@@ -101,7 +108,7 @@ if (stage === 'no-write') {
  const patch = (path) => ({tool_name:'apply_patch',
   tool_input:{command:'*** Begin Patch\\n*** Update File: '+path+'\\n@@\\n-'+before+'+'+after+'*** End Patch'}});
  const deny = (state) => {
-  assert.deepEqual(hook('PreToolUse', patch('outside.ts')), {hookSpecificOutput:{
+  assert.deepEqual(preTool(patch('outside.ts')).response, {hookSpecificOutput:{
    hookEventName:'PreToolUse', permissionDecision:'deny', permissionDecisionReason:'Out-of-scope edit blocked: outside.ts'}});
   assert.deepEqual(latest(), state);
   assert.equal(read(path), before);
@@ -109,30 +116,42 @@ if (stage === 'no-write') {
  };
  deny(prepared);
  const mutation = patch(path);
- assert.deepEqual(hook('PreToolUse', mutation), {});
+ const admission = preTool(mutation);
+ assert.deepEqual(admission.response, {});
  const active = latest();
  assert.notEqual(active.pointer, prepared.pointer);
  assert.equal(active.state.ACTIVE, true);
  assert.equal(active.state.PREPARED, false);
  assert.equal(active.state.AUTHORIZATION_ID, prepared.state.AUTHORIZATION_ID);
+ assert.equal(active.state.ADMISSION_TOOL_USE_ID, admission.id);
  deny(active);
  if (stage === 'active') process.exit(0);
  fs.writeFileSync(path, after);
  assert.equal(read(path), after);
- assert.deepEqual(hook('PostToolUse', mutation), {});
+ assert.deepEqual(hook('PostToolUse', {...mutation, tool_use_id:admission.id}), {});
  assert.deepEqual(latest(), active);
  const branch = ${quote(branch)};
  const push = {tool_name:'Bash',tool_input:{command:'git push -u origin '+branch}};
- git('add', path);
- git('commit', '-m', 'fixture admitted mutation');
+ for (const [command, ...args] of [
+  ['git add -- '+path, 'add', '--', path],
+  ["git commit -m 'fixture admitted mutation'", 'commit', '-m', 'fixture admitted mutation'],
+ ]) {
+  const operation = {tool_name:'Bash',tool_input:{command}};
+  const admitted = preTool(operation);
+  assert.deepEqual(admitted.response, {});
+  git(...args);
+  assert.deepEqual(hook('PostToolUse', {...operation, tool_use_id:admitted.id}), {});
+ }
  assert.deepEqual(hook('PermissionRequest', {tool_name:'Bash',tool_input:{command:'git push -u origin codex/other'}}), {
   hookSpecificOutput:{hookEventName:'PermissionRequest',decision:{
    behavior:'deny',message:'Unsafe push blocked: push may target only the current task branch'}}});
- assert.deepEqual(hook('PreToolUse', push), {});
- assert.deepEqual(hook('PermissionRequest', push), {
+ const admittedPush = preTool(push);
+ assert.deepEqual(admittedPush.response, {});
+ const pushEvent = {...push, tool_use_id:admittedPush.id};
+ assert.deepEqual(hook('PermissionRequest', pushEvent), {
   hookSpecificOutput:{hookEventName:'PermissionRequest',decision:{behavior:'allow'}}});
  git('push', '-u', 'origin', branch);
- assert.deepEqual(hook('PostToolUse', push), {});
+ assert.deepEqual(hook('PostToolUse', pushEvent), {});
  const head = git('rev-parse', 'HEAD');
  assert.notEqual(head, base);
  assert.equal(git('symbolic-ref', '--short', 'HEAD'), branch);

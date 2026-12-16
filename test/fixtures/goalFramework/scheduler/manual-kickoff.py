@@ -267,6 +267,10 @@ def final_lookup_refusal(root, scenario):
             (target / module.POLICY).write_text('# moved target control\n')
         elif scenario == 'source-control':
             (source / module.POLICY).write_text('# moved source control\n')
+        elif scenario in ('target-entry-missing', 'source-entry-missing'):
+            ((target if scenario.startswith('target') else source) / module.ENTRY).unlink()
+        elif scenario in ('target-entry-substituted', 'source-entry-substituted'):
+            ((target if scenario.startswith('target') else source) / module.ENTRY).write_text('# substitute entry\n')
         elif scenario in ('body', 'inline-body'):
             host.body += 'Changed during final issue lookup.\n'
         else:

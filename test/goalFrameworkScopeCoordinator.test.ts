@@ -54,6 +54,9 @@ it.each([
   ["rejected-publication", 1, 0, 0, "HELD"],
   ["rerun", 1, 0, 0, "HELD"],
   ["wrong-role", 1, 0, 0, "HELD"],
+  ["missing-enforcement", 0, 0, 0, "HELD"],
+  ["denied-enforcement", 0, 0, 0, "HELD"],
+  ["stale-enforcement", 0, 0, 0, "HELD"],
 ] as const)("runs the actual foreground pilot against disposable Git and provider evidence (%s)", async (
   scenario, workers, reviewers, writes, status,
 ) => {
@@ -99,7 +102,7 @@ it.each([
       limits: { wallMs: 45_000, workerMs: 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: 750,
         requestMs: 2000, intervalMs: 5, ciPolls: scenario === "pending-ci" ? 2 : 5, callbackPolls: 5,
         requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
-    const receipts: { head: string; digest: string }[] = [];
+    const receipts: { head: string; digest: string; owner: string }[] = [];
     const downloads: string[] = [];
     const allocations: string[] = [];
     const amendments: string[] = [];
@@ -111,7 +114,6 @@ it.each([
     const operatorStop = new AbortController();
     const syncKickoff = () => writeFileSync(join(dir, "pilot-provider.json"), JSON.stringify({ branch, issue, body, routes }));
     syncKickoff();
-    writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
     const at = () => Date.now();
     const snapshot = (revision: number, head: string, repair: unknown = null) => {
       const now = at();
@@ -169,8 +171,16 @@ it.each([
     };
     const host = {
       ...f.host,
+      writerAdmission(binding: unknown) {
+        if (scenario === "missing-enforcement") return undefined;
+        const witness = f.host.writerAdmission(binding);
+        return scenario === "stale-enforcement" ? { ...witness, expiresAt: 1 } : witness;
+      },
       preparationState: ({ stage }: { stage: string }) => ref("fixture-kickoff-" + stage),
       verify(boundary: string, binding: any) {
+        if (boundary === "supervised_exec_writer_admission") {
+          return scenario !== "denied-enforcement" && binding.witness.evidence.id === "fixture-writer-enforcement";
+        }
         if (boundary === "supervised_pilot_publication") {
           return binding.fixed.issue === 201 && binding.candidate.pr === 51 &&
             receipts.some(({ head, digest }) => head === binding.pull.head.sha && digest === binding.candidate.receipt);
@@ -194,16 +204,30 @@ it.each([
         Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: subject.revision, goal_issue: goal.issue,
           goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
         if (role === "implementation") {
-          writeFileSync(join(root, "receipt"), JSON.stringify({ WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: subject.head,
-            TASK_IDENTITY: "issue:" + repository + "#" + issue, TASK_ISSUE: { number: issue, sha256: sha256(body) },
-            ACTIVE: false, PREPARED: false, SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: id }));
+          const savedBody = join(root, "composed-saved-issue.md");
+          writeFileSync(savedBody, body);
+          writeFileSync(join(root, "composed-worker.json"), JSON.stringify({ path: writer, remote, body: savedBody,
+            repair: repairs, session: `fixture-thread-${repairs}`, policy: join(target, ".codex/hooks/pfm-policy.py"),
+            entry: join(target, ".codex/hooks/pfm-hook-entry.py") }));
         }
         return { allocation, approval: ref("allocation-" + id) };
       },
-      checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
-        receipts.push({ head: observation.head, digest: observation.receipt.digest });
+      start({ binding, pid, thread }: Parameters<typeof f.host.start>[0]) {
+        const number = /^pilot-implementation-(\d+)$/.exec(binding.reservationId)?.[1];
+        if (thread !== (number === undefined ? "fixture-thread" : `fixture-thread-${number}`)) return null;
+        return f.host.start({ binding, pid, thread: "fixture-thread" });
+      },
+      checkpoint({ observation }: { observation: { head: string; receipt: { digest: string; owner: string } } }) {
+        const runtime = join(target, ".codex/runtime");
+        const pointer = JSON.parse(readFileSync(join(runtime, "latest-task.json"), "utf8"));
+        const bytes = readFileSync(join(runtime, pointer.path));
+        expect(sha256(bytes)).toBe(observation.receipt.digest);
+        expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ ACTIVE: false, PREPARED: false,
+          ADMISSION_TOOL_USE_ID: "fixture-native-first-edit", SESSION_ID: observation.receipt.owner });
+        expect(git(target, "log", "-1", "--format=%B")).toBe("Fixture implementation");
+        receipts.push({ head: observation.head, digest: observation.receipt.digest, owner: observation.receipt.owner });
         return { disposition: "published", head: observation.head, remoteHead: git(remote, "rev-parse", "refs/heads/" + branch),
-          receipt: observation.receipt.digest, evidence: ref("publication-" + observation.head) };
+          receipt: observation.receipt.digest, firstWrite: "fixture-native-first-edit", evidence: ref("publication-" + observation.head) };
       },
       reconcile({ binding, facts }: { binding: { reservationId: string }; facts: { terminal: string; reaped: boolean } }) {
         if (!facts.reaped || facts.terminal !== "turn.completed") return null;
@@ -278,9 +302,10 @@ it.each([
         }
         recorded.correction.history.count = repairs;
         const { checkpoint } = recorded.correction;
-        recorded.plan.implementer = "fixture-thread";
-        checkpoint.receipt.owner = "fixture-thread";
-        checkpoint.context.receipt.receipt_owner = "fixture-thread";
+        const owner = receipts.at(-1)!.owner;
+        recorded.plan.implementer = owner;
+        checkpoint.receipt.owner = owner;
+        checkpoint.context.receipt.receipt_owner = owner;
         checkpoint.context.receipt.directory = target;
         checkpoint.context.checkpoint.task_revision = subject.revision;
         checkpoint.context.receipt.issue_body_digest = sha256(body);
@@ -323,6 +348,12 @@ it.each([
     expect(receipts).toHaveLength(workers);
     expect(downloads).toHaveLength(scenario === "wrong-role" ? 0 : reviewers);
     expect(amendments).toHaveLength(writes);
+    if (scenario.endsWith("-enforcement")) {
+      expect(outcome).toMatchObject({ reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE" });
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.summary().pools.every((pool: { active: number }) => pool.active === 0)).toBe(true);
+      return;
+    }
     expect(readFileSync(join(root, "effects"), "utf8").trim().split("\n")).toHaveLength(workers + reviewers);
     for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: 4, status: "terminal" });
     expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);
@@ -1133,12 +1164,11 @@ async function prepareExecRepair(root: string, f: ReturnType<typeof harness>, at
     goal_issue: task.goal.issue, goal_revision: task.goal.revision, goal_control_digest: task.goal.control,
     lineage_id: task.lineage, max_admitted_model_calls: 1,
   });
-  writeFileSync(join(root, "receipt"), JSON.stringify({
-    WORKTREE: target, TARGET_BRANCH: branch, BASE_HEAD: pins.head, TASK_IDENTITY: `issue:${repository}#${task.issue}`,
-    TASK_ISSUE: { number: task.issue, sha256: task.body.digest }, ACTIVE: false, PREPARED: false,
-    SESSION_ID: "fixture-thread", TURN_ID: "fixture-turn", AUTHORIZATION_ID: "repair-grant-" + attempt,
-  }));
-  writeFileSync(join(root, "repair-publication"), JSON.stringify({ path: writer, remote }));
+  const savedBody = join(gitRoot, "saved-repair.md");
+  writeFileSync(savedBody, subject.issue.body);
+  writeFileSync(join(root, "repair-publication.json"), JSON.stringify({ path: writer, remote, body: savedBody,
+    repair: attempt, previousLine: "published work", policy: join(target, ".codex/hooks/pfm-policy.py"),
+    entry: join(target, ".codex/hooks/pfm-hook-entry.py") }));
   return { task, target, remote };
 }
 
@@ -1164,7 +1194,7 @@ it("composes actual restart preflight and published receipts under the cumulativ
         checkpoint({ observation }: { observation: { head: string; receipt: { digest: string } } }) {
           const remoteHead = git(target, "ls-remote", remote, "refs/heads/" + branch).split("\t")[0]?.trim();
           return { disposition: "published", receipt: observation.receipt.digest, head: observation.head,
-            remoteHead, evidence: ref("published-repair") };
+            remoteHead, firstWrite: "fixture-native-first-edit", evidence: ref("published-repair") };
         },
       };
       const launch = () => executeSupervisedCodex(f.request, host, AbortSignal.timeout(20_000));

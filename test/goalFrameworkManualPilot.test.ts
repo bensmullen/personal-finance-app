@@ -43,6 +43,10 @@ it.each([
   ["cli", "CLI_CHANGED"],
   ["control", "TARGET_DIRTY"],
   ["source-control", "MERGED_SOURCE_REQUIRED"],
+  ["target-entry-missing", "TARGET_DIRTY"],
+  ["source-entry-missing", "MERGED_SOURCE_REQUIRED"],
+  ["target-entry-substituted", "TARGET_DIRTY"],
+  ["source-entry-substituted", "MERGED_SOURCE_REQUIRED"],
   ["body", "ISSUE_BODY_PIN"],
   ["inline-body", "ISSUE_BODY_PIN"],
 ])("refuses %s drift during the final issue lookup without launching or bootstrapping again", (scenario, reason) => {

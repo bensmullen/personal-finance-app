@@ -11,9 +11,22 @@ import { inspectWorkspace } from "./goal-framework/workspace.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const policy = path.join(root, ".codex", "hooks", "pfm-policy.py");
+const hookEntry = path.join(root, ".codex", "hooks", "pfm-hook-entry.py");
 const bootstrap = path.join(root, "tools", "codex", "bootstrap-pr.sh");
 const prepareWorktree = path.join(root, "tools", "codex", "prepare-linked-worktree.sh");
 const setupEnvironment = path.join(root, "tools", "codex", "setup-local-environment.sh");
+
+const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pfm-tooling-v3-")));
+const fixtureHome = path.join(temp, "home");
+fs.mkdirSync(fixtureHome);
+const fixtureEnv = {
+  ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_"))),
+  LC_ALL: "C",
+  HOME: fixtureHome,
+  XDG_CONFIG_HOME: fixtureHome,
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+};
 
 const run = (command, args = [], options = {}) =>
   spawnSync(command, args, {
@@ -21,7 +34,7 @@ const run = (command, args = [], options = {}) =>
     encoding: "utf8",
     input: options.input,
     timeout: options.timeout,
-    env: { ...process.env, ...(options.env ?? {}) },
+    env: { ...fixtureEnv, ...(options.env ?? {}) },
   });
 
 const mustRun = (command, args = [], options = {}) => {
@@ -37,6 +50,18 @@ const mustRun = (command, args = [], options = {}) => {
 const assert = (condition, message) => {
   if (!condition) throw new Error(message);
 };
+
+function authorizationRefusal(result) {
+  const reason = String(result?.reason ?? result?.stopReason ?? "").slice(0, 1024);
+  const category = [
+    "unsafe Git environment", "unsafe Git configuration", "unsafe Git metadata",
+    "effective Git configuration", "origin fetch refspec", "replacement Git ancestry",
+    "prepared branch", "published head or unpublished bootstrap base", "index inventory",
+    "Git index has hidden", "Git status is unreadable", "STATE_DIRTY", "TASK_BRANCH_MISMATCH",
+    "TASK_ISSUE_INVALID", "TASK_ISSUE_INTEGRITY", "POLICY_LOCK_BUSY", "STATE_RECOVERY_REQUIRED",
+  ].find((value) => reason.includes(value));
+  return category ?? (reason ? "unclassified policy refusal" : "missing expected authorization context");
+}
 
 mustRun("python3", [
   "-c",
@@ -73,11 +98,10 @@ const candidateB = {
 };
 assert(candidateKey(candidateA) === candidateKey(candidateB), "candidate identity normalization regressed");
 
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), "pfm-tooling-v3-"));
 const hookRepo = path.join(temp, "hook-repo");
 fs.mkdirSync(path.join(hookRepo, ".codex", "runtime"), { recursive: true });
 fs.mkdirSync(path.join(hookRepo, "src"), { recursive: true });
-fs.writeFileSync(path.join(hookRepo, ".gitignore"), ".codex/runtime/\n");
+fs.writeFileSync(path.join(hookRepo, ".gitignore"), ".codex/runtime/\n.codex/logs/\n");
 fs.writeFileSync(path.join(hookRepo, "src", "allowed.ts"), "export const value = 1;\n");
 fs.writeFileSync(path.join(hookRepo, "src", "outside.ts"), "export const outside = 1;\n");
 fs.writeFileSync(
@@ -159,7 +183,7 @@ const issueAccepted = hook(
 assert(
   String(issueAccepted?.hookSpecificOutput?.additionalContext ?? "").includes("repository GitHub issue #49")
     && String(issueAccepted?.hookSpecificOutput?.additionalContext ?? "").includes("Issue-based semantic contract was injected"),
-  "one-line task issue pointer should validate and inject the repository-owned contract",
+  "one-line task issue pointer should validate and inject the repository-owned contract: " + authorizationRefusal(issueAccepted),
 );
 
 // Regression: a human-readable UAT heading is not a PFM_TASK_V3 section.
@@ -236,7 +260,7 @@ for (const protectedPath of [
 const accepted = hook("UserPromptSubmit", { prompt });
 assert(
   String(accepted?.hookSpecificOutput?.additionalContext ?? "").includes("task authorization accepted"),
-  "valid V3 task should be accepted",
+  "valid V3 task should be accepted: " + authorizationRefusal(accepted),
 );
 
 const wrongBranch = hook(
@@ -336,12 +360,16 @@ mustRun("git", ["restore", "package.json"], { cwd: hookRepo });
 
 const safePush = hook("PermissionRequest", {
   tool_name: "Bash",
-  tool_input: { command: "git push -u origin codex/policy-self-test" },
+  tool_input: { command: "git push -u origin codex/policy-self-test", workdir: hookRepo,
+    sandbox_permissions: "require_escalated", justification: "Publish the authorized feature branch" },
 });
 assert(
   safePush?.hookSpecificOutput?.decision?.behavior === "allow",
   "approved feature-branch push should be allowed",
 );
+assert(hook("PermissionRequest", {
+  tool_name: "Bash", tool_input: { command: "git push -u origin codex/policy-self-test", workdir: temp },
+}).hookSpecificOutput?.decision?.behavior === "deny", "publication permission must retain the exact worktree binding");
 
 const unsafePush = hook("PermissionRequest", {
   tool_name: "Bash",
@@ -439,20 +467,33 @@ const recoveryFixture = ({ initial = "active" } = {}) => {
     '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PFM_TEST_GIT_LOG"\nexec "' + realGit + '" "$@"\n', { mode: 0o755 });
   const issue = path.join(directory, "issue.md");
   fs.writeFileSync(issue, prompt);
+  const fixtureEnv = { PFM_POLICY_TEST_ORIGIN: "https://github.com/bensmullen/personal-finance-app.git",
+    PFM_POLICY_TEST_ISSUE_BODY_FILE: issue, PFM_TEST_GIT_LOG: log,
+    PATH: bin + path.delimiter + process.env.PATH };
   const invoke = (event, extra = {}, env = {}) => {
     const result = mustRun("python3", [policy], { cwd: repository,
       input: JSON.stringify({ cwd: repository, session_id: "recovery", turn_id: "first",
         hook_event_name: event, ...extra }),
-      env: { PFM_POLICY_TEST_ORIGIN: "https://github.com/bensmullen/personal-finance-app.git",
-        PFM_POLICY_TEST_ISSUE_BODY_FILE: issue, PFM_TEST_GIT_LOG: log,
-        PATH: bin + path.delimiter + process.env.PATH, ...env } });
+      env: { ...fixtureEnv, ...env } });
     return JSON.parse(result.stdout);
   };
   const start = (extra = {}) => invoke("UserPromptSubmit", { prompt: "PFM_TASK_ISSUE: 85", ...extra });
   const claim = (extra = {}) => invoke("PreToolUse", { ...edit, ...extra });
+  const entry = ({ extra = {}, env = {}, seconds = 7.5, child = policy, input } = {}) => {
+    const launch = `import runpy, sys
+from pathlib import Path
+entry, child, root, seconds = sys.argv[1:]
+sys.exit(runpy.run_path(entry)['main'](Path(child), Path(root).resolve(), float(seconds)))`;
+    return run("python3", ["-I", "-c", launch, hookEntry, child, repository, String(seconds)], {
+      cwd: repository, timeout: 10_000, env: { ...fixtureEnv, ...env },
+      input: input ?? JSON.stringify({ cwd: repository, hook_event_name: "PreToolUse", session_id: "recovery",
+        turn_id: "first", tool_use_id: "native-patch", ...edit, ...extra }),
+    });
+  };
   if (initial !== "none") {
     const accepted = start();
-    assert(accepted.hookSpecificOutput?.additionalContext.includes("authorization accepted"), "clean starts unchanged");
+    assert(accepted.hookSpecificOutput?.additionalContext.includes("authorization accepted"),
+      "clean starts unchanged: " + authorizationRefusal(accepted));
     if (initial === "active") assert(JSON.stringify(claim()) === "{}", "fixture admits first writer");
   }
   const dirty = () => fs.appendFileSync(path.join(repository, "src/allowed.ts"), "// interrupted work\n");
@@ -463,7 +504,7 @@ const recoveryFixture = ({ initial = "active" } = {}) => {
     assert(!calls.some((line) => /^(reset|clean|stash|checkout|switch|rebase|merge |cherry-pick|restore)\b/.test(line)
       || /--force|--amend|--delete/.test(line)), "recovery must not discard/rewrite/force work");
   };
-  return { repository, remote, git, invoke, start, claim, dirty, snapshot, issue, assertNoUnsafeCommands };
+  return { directory, repository, remote, git, invoke, start, claim, entry, dirty, snapshot, issue, log, assertNoUnsafeCommands };
 };
 
 // Issue #309 reported BLOCKED at 5467100e1a6fdce932fc0a040f8877d34b9cce6e
@@ -576,7 +617,7 @@ for (const drift of ["tracked", "untracked", "staged", "index flag", "published 
   }
   const before = f.snapshot();
   const observed = f.invoke("PostToolUse", { tool_name: "Bash", tool_input: { command: "git status" } });
-  const expected = drift === "index flag" ? "prepared index changed"
+  const expected = drift === "index flag" ? "Git index has hidden"
     : drift === "published HEAD" ? "prepared branch or HEAD changed" : "STATE_DIRTY";
   assert(observed.continue === false && observed.stopReason.includes("STATE_RECOVERY_REQUIRED")
     && observed.stopReason.includes(expected), "PostToolUse detects " + drift);
@@ -587,6 +628,86 @@ for (const drift of ["tracked", "untracked", "staged", "index flag", "published 
   assert(JSON.stringify(f.snapshot()) === JSON.stringify(before) &&
     fs.readFileSync(latest, "utf8") === pointer && fs.readFileSync(receiptPath, "utf8") === receipt,
     "drift guard preserves work and both receipt files");
+}
+
+for (const flag of ["assume-unchanged", "skip-worktree"]) {
+  for (const phase of ["initial clean", "initial dirty", "closed", "first edit"]) {
+    const f = recoveryFixture({ initial: phase === "initial clean" || phase === "initial dirty" ? "none" : "prepared" });
+    const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+    const snapshotReceipt = () => {
+      if (!fs.existsSync(latest)) return null;
+      const pointer = fs.readFileSync(latest, "utf8");
+      return [pointer, fs.readFileSync(path.join(path.dirname(latest), JSON.parse(pointer).path), "utf8")];
+    };
+    if (phase === "closed") {
+      assert(f.invoke("Stop", { last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: fixture owner stopped" })
+        .continue === true, "fixture starts from an actual closed receipt");
+    }
+    f.git("update-index", "--" + flag, "src/allowed.ts");
+    if (phase !== "initial clean") f.dirty();
+    const status = f.git("--no-optional-locks", "status", "--porcelain=v1");
+    assert(status === "", flag + " fixture disguises the index or worktree at " + phase);
+    const index = path.join(f.repository, ".git/index");
+    const file = path.join(f.repository, "src/allowed.ts");
+    const before = [fs.readFileSync(index, "hex"), fs.readFileSync(file, "utf8"), snapshotReceipt()];
+    const refusal = phase === "first edit" ? JSON.parse(f.entry().stdout).hookSpecificOutput?.permissionDecisionReason
+      : f.start({ session_id: "fresh-observer" }).reason;
+    assert(refusal?.includes("Git index has hidden"), flag + " must be denied at " + phase);
+    assert(JSON.stringify([fs.readFileSync(index, "hex"), fs.readFileSync(file, "utf8"), snapshotReceipt()]) ===
+      JSON.stringify(before), flag + " refusal preserves index, data and receipt bytes at " + phase);
+  }
+}
+
+{
+  const f = recoveryFixture({ initial: "none" });
+  const index = path.join(f.repository, ".git/index");
+  fs.writeFileSync(index, "unreadable synthetic index\n");
+  assert(f.start().reason?.includes("unreadable Git index inventory") &&
+    fs.readFileSync(index, "utf8") === "unreadable synthetic index\n" &&
+    !fs.existsSync(path.join(f.repository, ".codex/runtime/latest-task.json")),
+  "initial preparation preserves an unreadable index and creates no receipt");
+}
+
+{
+  const f = recoveryFixture();
+  const alternate = path.join(f.directory, "alternate-git-config");
+  fs.writeFileSync(alternate, "[user]\n\tname = Alternate fixture\n");
+  f.dirty();
+  const file = path.join(f.repository, "src/allowed.ts");
+  const index = path.join(f.repository, ".git/index");
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const record = path.join(path.dirname(latest), JSON.parse(fs.readFileSync(latest)).path);
+  const before = [file, index, latest, record].map((path) => fs.readFileSync(path, "hex"));
+  const shell = (command) => ({ tool_name: "Bash", tool_use_id: "config-guard", tool_input: { command } });
+  const push = shell("git push -u origin codex/policy-self-test");
+  const complete = { last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" };
+  const blocked = { last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: fixture config became unsafe" };
+  f.git("config", "filter.fixture.clean", "cat");
+  for (const [env, reason] of [[{ GIT_CONFIG: alternate }, "unsafe Git environment"], [{}, "unsafe Git configuration"]]) {
+    fs.writeFileSync(f.log, "");
+    const admission = f.invoke("UserPromptSubmit", { prompt: "PFM_TASK_ISSUE: 85", turn_id: "retry" }, env);
+    assert(admission.decision === "block" && admission.reason.includes(reason), "authorization guards Git config before status");
+    for (const command of ["git status", "git diff --name-only", "git add -A", push.tool_input.command]) {
+      const result = JSON.parse(f.entry({ extra: shell(command), env }).stdout).hookSpecificOutput;
+      assert(result?.permissionDecision === "deny" && result.permissionDecisionReason.includes(reason),
+        "actual entry guards Git config for " + command);
+    }
+    const permission = f.invoke("PermissionRequest", push, env).hookSpecificOutput?.decision;
+    assert(permission?.behavior === "deny" && permission.message.includes(reason), "permission event guards publication");
+    const post = f.invoke("PostToolUse", edit, env);
+    assert(post.continue === false && post.stopReason.includes(reason), "scope observation guards config before diff");
+    for (const report of [complete, blocked]) {
+      const stop = f.invoke("Stop", report, env);
+      assert(stop.decision === "block" && stop.reason.includes(reason), "Stop guards config before observing or checkpointing");
+    }
+    const calls = fs.readFileSync(f.log, "utf8");
+    assert((env.GIT_CONFIG ? calls === "" : !/^(?:--no-optional-locks |--literal-pathspecs )?(?:status|diff|add|commit|push|ls-remote)\b/m.test(calls)) &&
+      JSON.stringify([file, index, latest, record].map((path) => fs.readFileSync(path, "hex"))) === JSON.stringify(before),
+    "unsafe config executes no effectful Git observation or publication and preserves bytes");
+  }
+  assert(JSON.stringify(f.invoke("PreToolUse", shell("cat src/allowed.ts"))) === "{}",
+    "plain file inspection remains available under unsafe Git config");
+  f.git("config", "--remove-section", "filter.fixture");
 }
 
 {
@@ -612,13 +733,145 @@ for (const drift of ["tracked", "untracked", "staged", "index flag", "published 
 
 {
   const f = recoveryFixture({ initial: "prepared" });
+  const runtime = path.join(f.repository, ".codex/runtime");
+  const latest = path.join(runtime, "latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const record = path.join(runtime, JSON.parse(pointer).path);
+  const receipt = fs.readFileSync(record);
+  const state = JSON.parse(receipt);
+  const head = f.git("rev-parse", "HEAD");
+  const published = () => f.git("ls-remote", "origin", "refs/heads/codex/policy-self-test");
+  const index = () => f.git("ls-files", "--stage", "-v");
+  const beforeIndex = index();
+  const beforePublished = published();
+  assert(state.PREPARED === true && state.ACTIVE === false && JSON.parse(pointer).sha256 ===
+    createHash("sha256").update(receipt).digest("hex"), "incident shape begins with a hash-valid PREPARED receipt");
   f.dirty();
   const before = f.snapshot();
-  assert(f.claim().hookSpecificOutput?.permissionDecisionReason.includes("STATE_DIRTY"),
+  assert(before.head === head && before.status === "M src/allowed.ts" && before.staged === "" &&
+    index() === beforeIndex && published() === beforePublished, "incident shape has one unstaged edit and unchanged index/ref");
+  assert(JSON.parse(f.entry().stdout).hookSpecificOutput?.permissionDecisionReason.includes("STATE_DIRTY"),
     "first edit cannot claim unexpected dirty state");
   assert(f.start({ session_id: "fresh-with-dirt" }).reason.includes("STATE_DIRTY"),
     "new session cannot supersede prepared receipt with unexpected dirty state");
-  assert(JSON.stringify(f.snapshot()) === JSON.stringify(before), "dirty prepared refusals preserve changes");
+  assert(JSON.stringify(f.snapshot()) === JSON.stringify(before) && index() === beforeIndex && published() === beforePublished &&
+    fs.readFileSync(latest, "utf8") === pointer && fs.readFileSync(record).equals(receipt),
+  "dirty prepared refusals preserve work and both receipt files byte for byte");
+}
+
+{
+  const f = recoveryFixture({ initial: "prepared" });
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const deny = result => JSON.parse(result.stdout).hookSpecificOutput?.permissionDecision === "deny";
+  const shell = command => ({ tool_name: "Bash", tool_input: { command } });
+  const forbidden = [
+    { tool_name: "ApplyPatch" }, { tool_name: "functions.apply_patch" }, { tool_name: "shell_command" },
+    { tool_input: edit.tool_input.command }, { tool_input: { ...edit.tool_input, workdir: "/" } },
+    { tool_input: { command: "*** Begin Patch\n*** Environment: alternate\n*** Delete File: src/allowed.ts\n*** End Patch" } },
+    ...["env git status", "bash -c 'git status'", "git -C . status", "git show --output=out", "git diff --ext-diff",
+      "git update-index --chmod=+x --add src/allowed.ts", "git push --mirror origin", "git commit --amend -m changed",
+      "apply_patch '*** Begin Patch'", "git status && git add -A"].map(shell),
+  ];
+  for (const extra of forbidden) assert(deny(f.entry({ extra })), "prepared entry denies ambiguous tool input");
+  for (const [extra, reason] of [[{ session_id: null }, "TOOL_IDENTITY_INVALID"], [{ tool_use_id: "" }, "TOOL_IDENTITY_INVALID"],
+    [{ hook_event_name: null }, "HOOK_EVENT_MISSING"]]) {
+    const result = f.entry({ extra });
+    assert(result.status === 2 && result.stderr.includes(reason), "entry emits explicit native denial for " + reason);
+  }
+  assert(f.entry({ input: "{" }).stderr.includes("HOOK_INPUT_INVALID"), "malformed event explicitly denies");
+  assert(deny(f.entry({ extra: { cwd: path.join(f.repository, "src") } })), "nested mutation cwd explicitly denies");
+  assert(deny(f.entry({ extra: { cwd: hookRepo } })), "different Git root explicitly denies");
+  assert(deny(f.entry({ extra: { turn_id: "stale" } })), "stale turn explicitly denies");
+  assert(fs.readFileSync(latest, "utf8") === pointer, "refusals never acquire the prepared grant");
+  assert(JSON.stringify(JSON.parse(f.entry().stdout)) === "{}", "actual entry admits the exact native patch envelope");
+  const admitted = JSON.parse(fs.readFileSync(latest));
+  const state = JSON.parse(fs.readFileSync(path.join(path.dirname(latest), admitted.path)));
+  assert(state.ACTIVE && !state.PREPARED && state.ADMISSION_TOOL_USE_ID === "native-patch", "writer binds the actual tool-use identity");
+  for (const extra of forbidden) assert(deny(f.entry({ extra })), "active entry still denies ambiguous tool input");
+  // Apply the admitted fixture patch and finish using the real scope and closure hooks.
+  fs.writeFileSync(path.join(f.repository, "src/allowed.ts"), "export const value = 3;\n");
+  assert(JSON.stringify(f.invoke("PostToolUse", edit)) === "{}", "post-tool accepts the authorized first edit");
+  for (const command of ["git status --short", "git add -A", "git commit -m 'scoped edit'", "git push -u origin codex/policy-self-test"]) {
+    assert(JSON.stringify(JSON.parse(f.entry({ extra: shell(command) }).stdout)) === "{}", "active entry admits " + command);
+  }
+  assert(f.invoke("Stop", { last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: fixture finished" }).continue === true &&
+    f.git("status", "--porcelain") === "" && f.git("rev-parse", "HEAD") === f.git("rev-parse", "@{u}"),
+  "admitted writer can checkpoint and close at the published head");
+}
+
+for (const fault of ["issue", "git", "process", "residual-group", "early-exit-pipe", "oversized-policy", "oversized-git",
+  "broken-output", "empty-output", "failed-child", "missing-ack", "pointer-write", "record-write"]) {
+  const f = recoveryFixture({ initial: "prepared" });
+  const runtime = path.join(f.repository, ".codex/runtime");
+  const latest = path.join(runtime, "latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const record = path.join(runtime, JSON.parse(pointer).path);
+  const receipt = fs.readFileSync(record, "utf8");
+  const options = { seconds: 0.8, env: {} };
+  const descendantSettled = path.join(f.directory, "descendant-settled");
+  const scripts = {
+    process: "import time; time.sleep(60)",
+    "residual-group": `import os, time
+from pathlib import Path
+if os.fork() == 0:
+    os.close(0); os.close(1); os.close(2)
+    time.sleep(2)
+    Path(${JSON.stringify(descendantSettled)}).touch()
+    os._exit(0)
+print('{"pfm_policy_result":"pass"}')`,
+    "early-exit-pipe": `import os, time
+if os.fork() == 0:
+    time.sleep(2)
+    os._exit(0)
+print('{"pfm_policy_result":"pass"}')`,
+    "oversized-policy": "print('x' * 16384)",
+    "broken-output": "print('{')",
+    "empty-output": "print('{}')",
+    "failed-child": "import sys; sys.exit('PRIVATE_CHILD_ERROR')",
+    "missing-ack": `print('{"pfm_policy_result":"writer","authorization":"not-written"}')`,
+  };
+  if (fault in scripts) {
+    options.child = path.join(f.directory, "policy-child.py");
+    fs.writeFileSync(options.child, scripts[fault]);
+  } else if (fault === "git") {
+    fs.writeFileSync(path.join(f.directory, "bin/git"), "#!/bin/sh\nexec sleep 60\n", { mode: 0o755 });
+  } else if (fault === "oversized-git") {
+    options.seconds = 3;
+    fs.writeFileSync(path.join(f.directory, "bin/git"), `#!/bin/sh\nexec python3 -c 'import sys; sys.stderr.write("x" * (5 * 1024 * 1024))'\n`,
+      { mode: 0o755 });
+  } else if (fault === "issue") {
+    const fifo = path.join(f.directory, "stalled-issue");
+    mustRun("mkfifo", [fifo]);
+    options.env.PFM_POLICY_TEST_ISSUE_BODY_FILE = fifo;
+  } else {
+    options.seconds = 7.5;
+    fs.mkdirSync((fault === "pointer-write" ? latest : record).replace(/\.json$/, ".tmp"));
+  }
+  const started = performance.now();
+  const result = f.entry(options);
+  if (fault === "oversized-git") {
+    assert(result.status === 0 && JSON.parse(result.stdout).hookSpecificOutput?.permissionDecisionReason.includes("HOOK_GIT_OUTPUT_LIMIT"),
+      "actual entry bounds Git stderr and explicitly denies");
+  } else if (["pointer-write", "record-write"].includes(fault)) {
+    assert(JSON.parse(result.stdout).hookSpecificOutput?.permissionDecision === "deny", "partial persistence explicitly denies " + fault);
+  } else {
+    const reason = ["git", "issue", "process", "early-exit-pipe"].includes(fault) ? "HOOK_DEADLINE" :
+      fault === "residual-group" ? "HOOK_CLEANUP_UNVERIFIED" :
+      fault === "failed-child" ? "HOOK_CHILD_FAILED" : fault === "missing-ack" ? "WRITER_ADMISSION_ACK_MISSING" : "HOOK_OUTPUT_INVALID";
+    assert(result.status === 2 && result.stderr.includes(reason) && !result.stderr.includes("PRIVATE_CHILD_ERROR") &&
+      performance.now() - started < 4000, "bounded native refusal for " + fault);
+  }
+  if (fault === "residual-group") {
+    const deadline = started + 4500;
+    while (!fs.existsSync(descendantSettled) && performance.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert(fs.existsSync(descendantSettled), "the residual fixture descendant settles on its own after leader exit");
+  }
+  assert(fs.readFileSync(latest, "utf8") === pointer && f.git("status", "--porcelain") === "", "failure preserves pointer and Git: " + fault);
+  assert((fs.readFileSync(record, "utf8") !== receipt) === (fault === "pointer-write"),
+    "partial publication preserves ambiguous receipt evidence precisely: " + fault);
 }
 
 for (const tamper of ["pointer", "state"]) {
@@ -631,6 +884,112 @@ for (const tamper of ["pointer", "state"]) {
     "missing pointer or mismatched state hash must block writer admission");
   assert(f.invoke("Stop", { last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" })
     .decision === "block", "ambiguous receipt must never accept COMPLETE");
+}
+
+{
+  const f = recoveryFixture({ initial: "prepared" });
+  const shell = command => ({ tool_name: "Bash", tool_input: { command } });
+  const allowed = (command, id) => JSON.stringify(JSON.parse(f.entry({ extra: { ...shell(command), tool_use_id: id } }).stdout)) === "{}";
+  const denied = (command, reason) => JSON.parse(f.entry({ extra: shell(command) }).stdout)
+    .hookSpecificOutput?.permissionDecisionReason?.includes(reason);
+  const branch = "codex/policy-self-test";
+  const ref = "refs/heads/" + branch;
+  const push = "git push -u origin " + branch;
+  const add = "git add -- src/allowed.ts";
+  const commit = "git commit -m 'ordinary publication'";
+  assert(JSON.stringify(JSON.parse(f.entry().stdout)) === "{}", "publication fixture starts with actual admission");
+  f.dirty();
+  f.git("update-index", "--assume-unchanged", "src/allowed.ts");
+  assert(denied(add, "hidden"), "stage refuses an index that hides worktree changes");
+  f.git("update-index", "--no-assume-unchanged", "src/allowed.ts");
+  f.git("config", "remote.origin.mirror", "true");
+  assert(denied(add, "unsafe Git configuration") && denied(push, "unsafe Git configuration"), "unsafe config blocks stage and publication");
+  f.git("config", "--unset", "remote.origin.mirror");
+  f.git("config", "branch." + branch + ".merge", "refs/heads/main");
+  assert(denied(add, "tracking branch differs"), "configured tracking drift blocks stage");
+  f.git("config", "branch." + branch + ".merge", ref);
+  const outOfScope = path.join(f.repository, "src/outside.ts");
+  fs.appendFileSync(outOfScope, "// foreign staged work\n");
+  f.git("add", "src/outside.ts");
+  assert(denied(commit, "out-of-scope path"), "commit refuses foreign staged work");
+  f.git("restore", "--staged", "--worktree", "src/outside.ts");
+  assert(allowed(add, "stage"), "exact stage is admissible after restoring fixture state");
+  f.git("add", "--", "src/allowed.ts");
+  assert(allowed(commit, "commit"), "exact non-WIP commit is admissible");
+  const base = f.git("rev-parse", "HEAD");
+  f.git("commit", "-m", "ordinary publication");
+  const head = f.git("rev-parse", "HEAD");
+  assert(denied("git push -u origin :", "must explicitly target") &&
+    denied("git push -u origin HEAD:refs/heads/other", "push may target only the current task branch"),
+  "malformed and well-formed wrong-ref publication are distinguished");
+  assert(allowed(push, "ordinary-push"), "real entry admits ordinary feature push");
+  f.git("push", "-u", "origin", branch);
+  const complete = () => f.invoke("Stop", { last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" });
+  const pointer = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const active = fs.readFileSync(pointer, "utf8");
+  mustRun("git", ["--git-dir", f.remote, "update-ref", ref, base, head]);
+  assert(complete().reason.includes("live origin tracking branch") && fs.readFileSync(pointer, "utf8") === active,
+    "lost remote acknowledgement preserves work and keeps the active receipt despite matching local tracking");
+  mustRun("git", ["--git-dir", f.remote, "update-ref", ref, head, base]);
+  assert(complete().continue === true, "exact live ref and non-WIP commit allow Stop to seal closure");
+  const record = JSON.parse(fs.readFileSync(path.join(path.dirname(pointer), JSON.parse(fs.readFileSync(pointer)).path)));
+  assert(record.CLOSED_HEAD === head && record.STOP_DISPOSITION === "published" && !record.ACTIVE &&
+    record.ADMISSION_TOOL_USE_ID === "native-patch", "closed receipt binds first-write identity and published commit");
+
+  const repair = { session_id: "reviewed-repair", turn_id: "repair-turn" };
+  const closedPath = path.join(path.dirname(pointer), JSON.parse(fs.readFileSync(pointer)).path);
+  const closedBytes = fs.readFileSync(closedPath);
+  const reviewedBody = prompt.replace("implementation only", "implementation after independent review");
+  fs.writeFileSync(f.issue, reviewedBody);
+  const prepared = f.start(repair);
+  assert(prepared.hookSpecificOutput?.additionalContext.includes("Closed-task reauthorization"),
+    "reviewed change on the same issue prepares a new admission: " + authorizationRefusal(prepared));
+  const call = (fields) => JSON.parse(f.entry({ extra: { ...repair, ...fields } }).stdout);
+  const change = { tool_name: "apply_patch", tool_use_id: "reviewed-repair-first-edit",
+    tool_input: { command: "*** Begin Patch\n*** Update File: package.json\n@@\n-  \"name\": \"hook-test\",\n+  \"name\": \"hook-test-reviewed\",\n*** End Patch" } };
+  assert(JSON.stringify(call(change)) === "{}", "actual entry admits reviewed repair with a fresh tool-use identity");
+  const receipt = () => {
+    const { path: name, sha256 } = JSON.parse(fs.readFileSync(pointer));
+    const bytes = fs.readFileSync(path.join(path.dirname(pointer), name));
+    assert(createHash("sha256").update(bytes).digest("hex") === sha256, "repair receipt has the exact pointer hash");
+    return JSON.parse(bytes);
+  };
+  const owner = receipt();
+  assert(owner.ACTIVE && owner.BASE_HEAD === head && owner.ADMISSION_TOOL_USE_ID === change.tool_use_id &&
+    owner.TASK_ISSUE.sha256 === createHash("sha256").update(reviewedBody).digest("hex"),
+  "fresh ACTIVE receipt binds the reviewed issue, checkpoint and event before writing");
+  const manifest = path.join(f.repository, "package.json");
+  fs.writeFileSync(manifest, fs.readFileSync(manifest, "utf8").replace('"hook-test"', '"hook-test-reviewed"'));
+  assert(JSON.stringify(f.invoke("PostToolUse", { ...repair, ...change })) === "{}", "repair preserves locked declarations");
+  for (const [command, args] of [
+    ["git add -- package.json", ["add", "--", "package.json"]],
+    ["git commit -m 'reviewed repair'", ["commit", "-m", "reviewed repair"]],
+    [push, ["push", "-u", "origin", branch]],
+  ]) {
+    assert(JSON.stringify(call({ ...shell(command), tool_use_id: "repair-" + args[0] })) === "{}", "repair admits " + command);
+    f.git(...args);
+  }
+  assert(f.invoke("Stop", { ...repair, last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED" })
+    .continue === true, "reviewed repair seals a second published receipt");
+  const repaired = receipt();
+  assert(repaired.STOP_DISPOSITION === "published" && !repaired.ACTIVE &&
+    repaired.ADMISSION_TOOL_USE_ID === change.tool_use_id && repaired.CLOSED_HEAD !== head &&
+    f.git("ls-remote", "origin", ref) === `${repaired.CLOSED_HEAD}\t${ref}` && fs.readFileSync(closedPath).equals(closedBytes),
+  "repair proves its own exact live commit and preserves original closure");
+}
+
+{
+  const f = recoveryFixture({ initial: "prepared" });
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const before = f.snapshot();
+  const ref = "refs/heads/codex/policy-self-test";
+  mustRun("git", ["--git-dir", f.remote, "update-ref", ref, f.git("rev-parse", "HEAD^")]);
+  const result = JSON.parse(f.entry().stdout);
+  assert(result.hookSpecificOutput?.permissionDecisionReason.includes("not at its published head"),
+    "an independently moved remote ref refuses admission at an otherwise clean checkpoint");
+  assert(fs.readFileSync(latest, "utf8") === pointer && JSON.stringify(f.snapshot()) === JSON.stringify(before),
+    "remote disagreement preserves local work and the prepared receipt");
 }
 
 {
@@ -913,6 +1272,39 @@ rejectedRecovery("locked staged dependencies", (f) => {
   f.git("add", "package.json");
   fs.writeFileSync(file, original);
 }, "locked staged dependency");
+for (const intermediate of ["changed declarations", "removed manifest"]) {
+  const f = recoveryFixture({ initial: "prepared" });
+  assert(JSON.stringify(JSON.parse(f.entry().stdout)) === "{}", "actual entry admits the locked task first");
+  const file = path.join(f.repository, "package.json");
+  const original = fs.readFileSync(file);
+  const before = f.git("rev-parse", "HEAD");
+  const branch = "codex/policy-self-test";
+  const ref = "refs/heads/" + branch;
+  if (intermediate === "removed manifest") fs.rmSync(file);
+  else fs.writeFileSync(file, JSON.stringify({ dependencies: { unauthorized: "1.0.0" } }));
+  f.git("add", "--", "package.json");
+  f.git("commit", "-m", intermediate);
+  fs.writeFileSync(file, original);
+  f.git("add", "--", "package.json");
+  f.git("commit", "-m", "restore original manifest");
+  const unpublished = f.git("rev-parse", "HEAD");
+  assert(f.git("status", "--porcelain") === "" && f.git("diff", before, "HEAD", "--", "package.json") === "",
+    "the reverted manifest matches the base in HEAD, index and worktree");
+  const shell = { tool_name: "Bash", tool_input: { command: "git push -u origin " + branch } };
+  const latest = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const receipt = fs.readFileSync(latest);
+  const denial = JSON.parse(f.entry({ extra: shell }).stdout).hookSpecificOutput;
+  const expected = "locked committed dependency declarations or manifest presence changed";
+  assert(denial?.permissionDecision === "deny" && denial.permissionDecisionReason.includes(expected),
+    "push cannot hide " + intermediate + " with a later revert");
+  for (const report of ["TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED", "TASK_STATUS: BLOCKED\nBLOCKER: fixture stopped"]) {
+    assert(f.invoke("Stop", { last_assistant_message: report }).reason?.includes(expected),
+      "Stop cannot close over an unpublished locked-history violation");
+  }
+  assert(f.start({ turn_id: "interrupted-retry" }).reason?.includes(expected) &&
+    f.git("ls-remote", "origin", ref) === `${before}\t${ref}` && f.git("rev-parse", "HEAD") === unpublished &&
+    fs.readFileSync(latest).equals(receipt), "recovery cannot publish the chain and preserves local commits and receipt");
+}
 rejectedRecovery("incoming scope narrower", (f) => fs.writeFileSync(f.issue, prompt.replace("- src/allowed.ts\n", "")), "src/allowed.ts");
 rejectedRecovery("prior scope narrower", (f) => {
   fs.writeFileSync(f.issue, prompt.replace("- src/new/**\n", ""));
@@ -1618,6 +2010,81 @@ function preparePreflightHookFixture({ startTask = true, legacy = false, unitShi
   };
   return { f, helper, reporter, launcher, command, launchCommand, preflight, state, post };
 }
+
+{
+  const { f, helper, launcher, command, launchCommand, state } = preparePreflightHookFixture({ unitShim: '' });
+  assert(JSON.stringify(f.claim()) === '{}' && state().ACTIVE, 'preflight fixture has an admitted writer');
+  f.dirty();
+  const latest = path.join(f.repository, '.codex/runtime/latest-task.json');
+  const receipt = path.join(path.dirname(latest), JSON.parse(fs.readFileSync(latest)).path);
+  const protectedFiles = [latest, receipt, path.join(f.repository, '.git/index'),
+    path.join(f.repository, 'src/allowed.ts')];
+  const bytes = () => protectedFiles.map(file => fs.readFileSync(file, 'hex'));
+  const before = bytes();
+  const head = f.git('rev-parse', 'HEAD');
+  const shell = command => ({ tool_name: 'Bash', tool_input: { command } });
+  const enter = command => {
+    const result = f.entry({ extra: shell(command) });
+    assert(result.status === 0, 'actual PreToolUse entry returned a decision: ' + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const assertNoDiff = () => assert(
+    !/^(?:--no-optional-locks )?(?:status|diff)\b/m.test(fs.readFileSync(f.log, 'utf8')),
+    'preflight refusal precedes any worktree observation that can refresh fsmonitor');
+  const unnamed = `node ${helper}`;
+  // An inert fsmonitor setting exercises the policy refusal. The Git trace
+  // witnesses whether a refresh-capable command was reached.
+  f.git('config', 'core.fsmonitor', 'false');
+  for (const verifier of [command, unnamed, launchCommand, `python3 ${launcher}`]) {
+    fs.writeFileSync(f.log, '');
+    const decision = enter(verifier).hookSpecificOutput;
+    assert(decision?.permissionDecision === 'deny' &&
+      decision.permissionDecisionReason.includes('unsafe Git configuration'),
+      'unsafe configuration refuses the exact verifier form: ' + verifier);
+    assertNoDiff();
+    assert(!state().PREFLIGHT && f.git('rev-parse', 'HEAD') === head &&
+      JSON.stringify(bytes()) === JSON.stringify(before),
+      'config refusal preserves HEAD, index, files and the unreserved receipt');
+  }
+  f.git('config', '--unset', 'core.fsmonitor');
+
+  const other = path.join(f.directory, 'other-inspection-root');
+  mustRun('git', ['init', other]);
+  mustRun('git', ['config', 'core.fsmonitor', 'false'], { cwd: other });
+  const permission = (workdir, extra = {}) => f.invoke('PermissionRequest', {
+    ...extra, tool_name: 'Bash', tool_input: { command: 'git status --porcelain=v1', workdir },
+  });
+  for (const cwd of [f.repository, f.directory]) {
+    const decision = permission(other, { cwd }).hookSpecificOutput?.decision;
+    assert(decision?.behavior === 'deny' && decision.message.includes('unsafe Git configuration'),
+      'PermissionRequest uses the actual Git execution workdir');
+  }
+  for (const workdir of ['', '.', { path: f.repository }, path.join(other, 'missing')]) {
+    const decision = permission(workdir).hookSpecificOutput?.decision;
+    assert(decision?.behavior === 'deny' && decision.message.includes('TOOL_WORKTREE_MISMATCH'),
+      'PermissionRequest refuses malformed Git execution workdirs');
+  }
+  for (const workdir of [undefined, f.repository, path.join(f.repository, 'src')]) {
+    assert(JSON.stringify(permission(workdir)) === '{}', 'safe Git inspection uses ordinary native permission');
+  }
+
+  f.git('update-index', '--assume-unchanged', 'src/allowed.ts');
+  fs.writeFileSync(f.log, '');
+  const hidden = enter(unnamed).hookSpecificOutput;
+  assert(hidden?.permissionDecision === 'deny' && hidden.permissionDecisionReason.includes('Git index has hidden'),
+    'an index hidden after writer admission refuses the verifier');
+  assertNoDiff();
+  assert(!state().PREFLIGHT, 'hidden index consumes no attempt');
+  f.git('update-index', '--no-assume-unchanged', 'src/allowed.ts');
+  assert(JSON.stringify(enter(unnamed)) === '{}' && state().PREFLIGHT.count === 1,
+    'restored trusted configuration and index permit one bounded attempt');
+  const result = mustRun(process.execPath, [helper], { cwd: f.repository });
+  f.invoke('PostToolUse', { ...shell(unnamed), tool_use_id: 'native-patch',
+    tool_response: { exit_code: result.status, stdout: result.stdout } });
+  assert(state().PREFLIGHT.result.status === 'PASS' && state().PREFLIGHT.result.host_observed,
+    'the restored verifier completes with a host-observed PASS');
+}
+
 // Exact read-only Node diagnosis needs neither a writer nor a test receipt.
 // It cannot modify task state or gain authority through a tampered script.
 {

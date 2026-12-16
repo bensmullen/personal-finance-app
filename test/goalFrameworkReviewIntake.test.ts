@@ -18,15 +18,27 @@ const policy = readFileSync(new URL("../.codex/hooks/pfm-policy.py", import.meta
 const reviewedPython = realpathSync("/usr/bin/python3");
 const pythonPin = { path: reviewedPython, digest: sha256(readFileSync(reviewedPython)) };
 
-it("composes the exact archived #432 V3 with the actual reviewed hook and a pinned interpreter offline", () => {
+it("composes the exact archived #432 V3 with its historical hook and a pinned interpreter offline", () => {
   const packed = readFileSync(new URL("./fixtures/goalFramework/exec/pr-432-v3.gz.b64", import.meta.url), "ascii");
   const body = gunzipSync(Buffer.from(packed.trim(), "base64"));
   expect(body.byteLength).toBe(5747);
   expect(sha256(body)).toBe("6276324f0a6c32285459f039cf4df70f497ef7175aa507b94e958e89d4887b19");
-  expect(sha256(policy)).toBe("eb605a6cfe69b5b9609e4f525510fcb655068da1c54c93e0e97e2f6cd82bf2e1");
-  const parse = mergedV3Parser({ source: policy, revision: base, pythonPin });
+  const historical = readFileSync(new URL("./fixtures/goalFramework/exec/pr-432-pfm-policy.py", import.meta.url));
+  const revision = "418be30e4f211724b896743cab816bb120e20ab3";
+  const parserDigest = "eb605a6cfe69b5b9609e4f525510fcb655068da1c54c93e0e97e2f6cd82bf2e1";
+  expect(sha256(historical)).toBe(parserDigest);
+  expect(createHash("sha1").update(`blob ${historical.length}\0`).update(historical).digest("hex"))
+    .toBe("12a4c4e95fc8e708670eedb05e7f13205d819d7d");
+  const parse = mergedV3Parser({ source: historical.toString("utf8"), revision, pythonPin });
   expect(parse({ body: body.toString("utf8") })).toMatchObject({
-    issueBodyDigest: sha256(body), parser_revision: base, parser_digest: sha256(policy), taskKind: "framework",
+    issueBodyDigest: sha256(body), parser_revision: revision, parser_digest: parserDigest, taskKind: "framework",
+  });
+});
+
+it("reports the current parser's own digest on a separate saved V3 contract", () => {
+  const revision = createHash("sha1").update(`blob ${Buffer.byteLength(policy)}\0`).update(policy).digest("hex");
+  expect(mergedV3Parser({ source: policy, revision, pythonPin })({ body: savedBody })).toMatchObject({
+    issueBodyDigest: sha256(savedBody), parser_revision: revision, parser_digest: sha256(policy),
   });
 });
 
