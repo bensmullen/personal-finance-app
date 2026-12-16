@@ -269,16 +269,16 @@ def receipt_diagnostic(root, state=None):
             "never run it inside an active Codex turn.")
 
 
-def preflight_patch(root, state):
+def preflight_patch(root, paths):
     digest = hashlib.sha256()
-    for name in sorted(changed_paths(root, state["BASE_HEAD"])):
+    for name in paths:
         digest.update(name.encode())
         path = root / name
         digest.update(path.read_bytes() if path.is_file() else b"<deleted>")
     return digest.hexdigest()
 
 
-def limited_preflight(command, root, state, tool_use_id=None):
+def limited_preflight(command, root, payload, state):
     # Exact one-command transport: direct Node for normal PATHs, or an
     # audited Python launcher when Codex's non-login shell hides installed Node.
     # Neither path permits shell chaining, arbitrary flags or installations.
@@ -294,6 +294,20 @@ def limited_preflight(command, root, state, tool_use_id=None):
         return ("Codex PATH does not expose node; use the audited "
                 "python3 tools/codex/limited-local-verification-launcher.py "
                 "command instead (no test attempt reserved)")
+    # A worktree diff can refresh fsmonitor despite --no-optional-locks.
+    # Check configuration and the complete index before enumerating changes.
+    error = git_publication_config_error(root, inspection_only=True) or git_operation_error(root)
+    if error:
+        return error
+    try:
+        _, index = index_inventory(root)
+    except ValueError as error:
+        return str(error)
+    head = git_value(["rev-parse", "--verify", "HEAD"], root)
+    base = state["BASE_HEAD"]
+    if (not re.fullmatch(r"[0-9a-f]{40}", base) or not head or
+            run_git(["merge-base", "--is-ancestor", base, head], root).returncode):
+        return "Bounded verifier cannot establish task BASE_HEAD ancestry"
     # A task branch may legitimately retain its already-merged verifier after
     # main advances, or receive an operator-reviewed framework-only update.
     # Trust ONLY one complete helper/reporter pair from either the unique
@@ -331,29 +345,33 @@ def limited_preflight(command, root, state, tool_use_id=None):
     report_schema = 2 if "schema: 2, authorization:" in local_tools[0] else 1
     test = match.group(1)
     if test:
-        path = root / test
-        if not path.is_file() or path.is_symlink() or ".." in Path(test).parts:
+        test_path = root / test
+        if not test_path.is_file() or test_path.is_symlink() or ".." in Path(test).parts:
             return "Named test must be an existing regular test file"
         if run_git(["ls-files", "--error-unmatch", test], root).returncode:
             return "Named test must be tracked"
-        changed = changed_paths(root, state["BASE_HEAD"])
-        imports = re.findall(r"from\s+[\"'](\.[^\"']+)[\"']", path.read_text())
+    changed = changed_paths(root, base)
+    for path in changed:
+        if not scoped_git_paths([path], root, state, observed=True):
+            return f"Bounded verifier requires safe, authorized changed paths: {path}"
+    if test:
+        imports = re.findall(r"from\s+[\"'](\.[^\"']+)[\"']", test_path.read_text())
         # Python 3.8 lacks Path.is_relative_to and str.removesuffix.
         # Resolve before relative_to so symlinks cannot authorize out-of-tree sources.
         affected = set()
         trusted_root = root.resolve()
         for item in imports:
             try:
-                relative = str((path.parent / item).resolve().relative_to(trusted_root))
+                relative = str((test_path.parent / item).resolve().relative_to(trusted_root))
             except ValueError:
                 continue
             affected.add((relative[:-3] if relative.endswith('.js') else relative) + '.ts')
         if test not in changed and not affected.intersection(changed):
             return "Named test must itself change or directly import a changed source"
-        if not re.search(r"\b(it|test)\s*\(", path.read_text()):
+        if not re.search(r"\b(it|test)\s*\(", test_path.read_text()):
             return "Named test has no verified test declarations"
     used = state.get("PREFLIGHT", {})
-    fingerprint = preflight_patch(root, state)
+    fingerprint = preflight_patch(root, changed)
     if used:
         previous = used.get("result")
         if previous is None:
@@ -368,7 +386,22 @@ def limited_preflight(command, root, state, tool_use_id=None):
                 fingerprint == used.get("patch") or test != used.get("test")):
             return ("Only a corrected, observed FAIL permits one local retry. "
                     "TIMEOUT, SKIP, INCOMPLETE, PASS and missing results never rerun locally")
+    error = git_publication_config_error(root, inspection_only=True) or git_operation_error(root)
+    if error:
+        return error
+    try:
+        _, current_index = index_inventory(root)
+    except ValueError as error:
+        return str(error)
+    if current_branch(root) != state["TARGET_BRANCH"]:
+        return "TASK_BRANCH_DRIFT: current branch no longer matches the authorized task branch."
+    if (current_index != index or head != git_value(["rev-parse", "--verify", "HEAD"], root) or
+            repo_root(root) != root):
+        return "Bounded verifier worktree, HEAD or index changed during admission"
+    if not current_grant(root, payload, state):
+        return receipt_diagnostic(root, state)
     count = used.get("count", 0) + 1
+    tool_use_id = payload.get("tool_use_id")
     state["PREFLIGHT"] = {
         "count": count, "patch": fingerprint, "test": test,
         "command": command, "report_schema": report_schema,
@@ -2001,7 +2034,7 @@ def pre_tool(payload, root):
             deny('GitHub CLI is publication-only; CI polling/watching is prohibited.')
             return
         if re.search(r'(^|\s)(node|npx|bash|sh|env|python[0-9]*)[ \t]+[^\n]*limited-local-verification', command):
-            error = limited_preflight(command, root, state, payload.get('tool_use_id'))
+            error = limited_preflight(command, root, payload, state)
             if error:
                 deny(error)
             else:
@@ -2124,12 +2157,24 @@ def permission_request(payload, root):
         return
     parts = literal_shell_args(command)
     if read_only_shell(command):
-        error = git_shell_inspection_error(root, command)
+        error = None
+        if parts[:1] == ["git"]:
+            workdir = tool_input.get("workdir")
+            if workdir is None:
+                workdir = payload.get("cwd")
+            if (not isinstance(workdir, str) or "\0" in workdir or
+                    not Path(workdir).is_absolute() or not Path(workdir).is_dir()):
+                error = "TOOL_WORKTREE_MISMATCH: Git inspection requires a valid absolute execution workdir."
+            else:
+                error = git_shell_inspection_error(Path(workdir), command)
         if error:
             emit({"hookSpecificOutput": {"hookEventName": "PermissionRequest",
                                         "decision": {"behavior": "deny", "message": error}}})
         else:
             emit({})
+        return
+    if root is None:
+        emit({})
         return
     is_push = parts[:2] == ["git", "push"]
     is_pr_create = parts[:3] == ["gh", "pr", "create"]
@@ -2498,7 +2543,7 @@ def main():
         if ADMISSION_ENTRY_ROOT is not None and (root is None or root.resolve() != ADMISSION_ENTRY_ROOT):
             deny("TOOL_WORKTREE_MISMATCH: hook and tool worktree differ.")
             return
-        if root is None:
+        if root is None and event != "PermissionRequest":
             emit({})
             return
         if event in {"UserPromptSubmit", "Stop", "PreToolUse"}:

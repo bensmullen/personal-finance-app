@@ -2010,6 +2010,81 @@ function preparePreflightHookFixture({ startTask = true, legacy = false, unitShi
   };
   return { f, helper, reporter, launcher, command, launchCommand, preflight, state, post };
 }
+
+{
+  const { f, helper, launcher, command, launchCommand, state } = preparePreflightHookFixture({ unitShim: '' });
+  assert(JSON.stringify(f.claim()) === '{}' && state().ACTIVE, 'preflight fixture has an admitted writer');
+  f.dirty();
+  const latest = path.join(f.repository, '.codex/runtime/latest-task.json');
+  const receipt = path.join(path.dirname(latest), JSON.parse(fs.readFileSync(latest)).path);
+  const protectedFiles = [latest, receipt, path.join(f.repository, '.git/index'),
+    path.join(f.repository, 'src/allowed.ts')];
+  const bytes = () => protectedFiles.map(file => fs.readFileSync(file, 'hex'));
+  const before = bytes();
+  const head = f.git('rev-parse', 'HEAD');
+  const shell = command => ({ tool_name: 'Bash', tool_input: { command } });
+  const enter = command => {
+    const result = f.entry({ extra: shell(command) });
+    assert(result.status === 0, 'actual PreToolUse entry returned a decision: ' + result.stderr);
+    return JSON.parse(result.stdout);
+  };
+  const assertNoDiff = () => assert(
+    !/^(?:--no-optional-locks )?(?:status|diff)\b/m.test(fs.readFileSync(f.log, 'utf8')),
+    'preflight refusal precedes any worktree observation that can refresh fsmonitor');
+  const unnamed = `node ${helper}`;
+  // An inert fsmonitor setting exercises the policy refusal. The Git trace
+  // witnesses whether a refresh-capable command was reached.
+  f.git('config', 'core.fsmonitor', 'false');
+  for (const verifier of [command, unnamed, launchCommand, `python3 ${launcher}`]) {
+    fs.writeFileSync(f.log, '');
+    const decision = enter(verifier).hookSpecificOutput;
+    assert(decision?.permissionDecision === 'deny' &&
+      decision.permissionDecisionReason.includes('unsafe Git configuration'),
+      'unsafe configuration refuses the exact verifier form: ' + verifier);
+    assertNoDiff();
+    assert(!state().PREFLIGHT && f.git('rev-parse', 'HEAD') === head &&
+      JSON.stringify(bytes()) === JSON.stringify(before),
+      'config refusal preserves HEAD, index, files and the unreserved receipt');
+  }
+  f.git('config', '--unset', 'core.fsmonitor');
+
+  const other = path.join(f.directory, 'other-inspection-root');
+  mustRun('git', ['init', other]);
+  mustRun('git', ['config', 'core.fsmonitor', 'false'], { cwd: other });
+  const permission = (workdir, extra = {}) => f.invoke('PermissionRequest', {
+    ...extra, tool_name: 'Bash', tool_input: { command: 'git status --porcelain=v1', workdir },
+  });
+  for (const cwd of [f.repository, f.directory]) {
+    const decision = permission(other, { cwd }).hookSpecificOutput?.decision;
+    assert(decision?.behavior === 'deny' && decision.message.includes('unsafe Git configuration'),
+      'PermissionRequest uses the actual Git execution workdir');
+  }
+  for (const workdir of ['', '.', { path: f.repository }, path.join(other, 'missing')]) {
+    const decision = permission(workdir).hookSpecificOutput?.decision;
+    assert(decision?.behavior === 'deny' && decision.message.includes('TOOL_WORKTREE_MISMATCH'),
+      'PermissionRequest refuses malformed Git execution workdirs');
+  }
+  for (const workdir of [undefined, f.repository, path.join(f.repository, 'src')]) {
+    assert(JSON.stringify(permission(workdir)) === '{}', 'safe Git inspection uses ordinary native permission');
+  }
+
+  f.git('update-index', '--assume-unchanged', 'src/allowed.ts');
+  fs.writeFileSync(f.log, '');
+  const hidden = enter(unnamed).hookSpecificOutput;
+  assert(hidden?.permissionDecision === 'deny' && hidden.permissionDecisionReason.includes('Git index has hidden'),
+    'an index hidden after writer admission refuses the verifier');
+  assertNoDiff();
+  assert(!state().PREFLIGHT, 'hidden index consumes no attempt');
+  f.git('update-index', '--no-assume-unchanged', 'src/allowed.ts');
+  assert(JSON.stringify(enter(unnamed)) === '{}' && state().PREFLIGHT.count === 1,
+    'restored trusted configuration and index permit one bounded attempt');
+  const result = mustRun(process.execPath, [helper], { cwd: f.repository });
+  f.invoke('PostToolUse', { ...shell(unnamed), tool_use_id: 'native-patch',
+    tool_response: { exit_code: result.status, stdout: result.stdout } });
+  assert(state().PREFLIGHT.result.status === 'PASS' && state().PREFLIGHT.result.host_observed,
+    'the restored verifier completes with a host-observed PASS');
+}
+
 // Exact read-only Node diagnosis needs neither a writer nor a test receipt.
 // It cannot modify task state or gain authority through a tampered script.
 {
