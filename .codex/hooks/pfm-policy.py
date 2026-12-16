@@ -1771,9 +1771,11 @@ def permission_request(payload, root):
     if str(payload.get("tool_name") or "") != "Bash":
         emit({})
         return
+    # PermissionRequest carries native approval metadata alongside the command.
+    # Only PreToolUse uses the command-only tool envelope.
     tool_input = payload.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
-    if not isinstance(command, str) or not command or set(tool_input) != {"command"}:
+    if not isinstance(command, str) or not command or "\0" in command:
         emit({"hookSpecificOutput": {
             "hookEventName": "PermissionRequest",
             "decision": {"behavior": "deny", "message": "TOOL_INPUT_INVALID: unsupported Bash permission envelope."},
@@ -1822,8 +1824,12 @@ def permission_request(payload, root):
             ok, reason = False, failure
     if ok:
         cwd = payload.get("cwd")
-        reason = (checkpoint_guard(root, state) if isinstance(cwd, str) and Path(cwd).resolve() == root.resolve()
-                  else "publication requires the exact worktree root")
+        workdir = tool_input.get("workdir")
+        if workdir is None:
+            workdir = cwd
+        whole_worktree = all(isinstance(value, str) and Path(value).resolve() == root.resolve()
+                             for value in (cwd, workdir))
+        reason = checkpoint_guard(root, state) if whole_worktree else "publication requires the exact worktree root"
         ok = reason is None
     if not current_grant(root, payload, state):
         ok, reason = False, receipt_diagnostic(root, state)

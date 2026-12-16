@@ -337,12 +337,16 @@ mustRun("git", ["restore", "package.json"], { cwd: hookRepo });
 
 const safePush = hook("PermissionRequest", {
   tool_name: "Bash",
-  tool_input: { command: "git push -u origin codex/policy-self-test" },
+  tool_input: { command: "git push -u origin codex/policy-self-test", workdir: hookRepo,
+    sandbox_permissions: "require_escalated", justification: "Publish the authorized feature branch" },
 });
 assert(
   safePush?.hookSpecificOutput?.decision?.behavior === "allow",
   "approved feature-branch push should be allowed",
 );
+assert(hook("PermissionRequest", {
+  tool_name: "Bash", tool_input: { command: "git push -u origin codex/policy-self-test", workdir: temp },
+}).hookSpecificOutput?.decision?.behavior === "deny", "publication permission must retain the exact worktree binding");
 
 const unsafePush = hook("PermissionRequest", {
   tool_name: "Bash",
