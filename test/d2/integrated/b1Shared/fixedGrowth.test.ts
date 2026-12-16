@@ -1,16 +1,17 @@
 import { serialize } from "node:v8";
 import { expect, it } from "vitest";
 import { compileLiabilities } from "../../../../src/application/compiler/liabilities.js";
-import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
-import type { BoundFixedLoanSource, ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
-import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
-import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
+import type { BoundFixedLoanSource, ConsumerDebtOriginalQuery, ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
+import { replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { canonicalSerialize, createInputFingerprint, createRunContext } from "../../../../src/simulation/run.js";
 import { instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
-import { money } from "../../../../src/values/index.js";
+import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { packedReplayMeasurements, workerRequest } from "./workerFixture.js";
 
@@ -20,13 +21,13 @@ const expected = {
   24: { cash: "1760", principal: "0" },
 };
 
-function fixedFixture(months: 1 | 12 | 24) {
+function fixedFixture(months: 1 | 12 | 24, unstableBank?: "optimized detail" | "optimized summary" | "reference") {
   const base = workerRequest(months, true, { start: "2026-01-01", balance: "240", observeAtEnd: false });
   const baseCompiler = base.request.compiler.liabilities!;
   const original = baseCompiler.consumerDebtSources![0]!;
   const binding: ConsumerDebtSourceBinding = { ...original, family: "auto", issuerId: "synthetic-auto-servicer",
-    issuerAccountId: "24-payment-contract", issuer: { ...original.issuer, publisherId: `fixed-growth-issuer-${months}` },
-    bank: { ...original.bank, publisherId: `fixed-growth-bank-${months}` } };
+    issuerAccountId: "24-payment-contract", issuer: { ...original.issuer, publisherId: `fixed-growth-issuer-${unstableBank ?? months}` },
+    bank: { ...original.bank, publisherId: `fixed-growth-bank-${unstableBank ?? months}` } };
   const model = { ...base.model, objects: { ...base.model.objects,
     Liability: [{ ...(base.model.objects.Liability?.[0] as object), liability_type: "auto", interest_rate: "0", rate_type: "fixed",
       origination_date: "2026-01-01" }] as never } };
@@ -65,6 +66,7 @@ function fixedFixture(months: 1 | 12 | 24) {
   }));
   let withdrawn = false;
   const reads = { issuer: 0, bank: 0 };
+  const permissions: { query: ConsumerDebtOriginalQuery; authorizationId?: string }[] = [];
   for (const kind of ["issuer", "bank"] as const) registerConsumerDebtPublisher({ kind, publisherId: binding[kind].publisherId, read: query => {
     reads[kind]++;
     const data = originals.get(query.eventAt);
@@ -72,12 +74,37 @@ function fixedFixture(months: 1 | 12 | 24) {
         query.run.simulationStart !== run.simulationStart || query.run.simulationEnd !== run.simulationEnd ||
         (withdrawn && query.eventAt === instant("2026-01-15T00:00:00.000Z")) ||
         (kind === "bank" && data.bank.authorization.eventId !== query.bankEvent?.eventId)) return undefined;
+    if (kind === "bank" && unstableBank) {
+      const qualified = permissions.length === 0;
+      permissions.push({ query, ...(qualified ? { authorizationId: data.bank.authorization.authorizationId } : {}) });
+      if (!qualified) return undefined;
+    }
     return { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: start, completeThrough: start, completeness: "complete",
       revisions: [{ ...revision, original: data[kind] }] };
   } });
-  return { message: { ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, reads,
+  return { message: { ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, reads, run, permissions,
     originalBytes: serialize([...originals.values()]).byteLength, withdraw: () => { withdrawn = true; } };
 }
+
+it.each(["optimized detail", "optimized summary", "reference"] as const)("retains first fixed-loan BANK sequence observation in %s", engine => {
+  const { message: { model, request }, run, permissions } = fixedFixture(1, engine);
+  const runContext = createRunContext({ ...run, baseCurrency: USD });
+  const compiled = compileHouseholdKernelForRun(model, request.compiler, runContext);
+  if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
+  const { kernel, executable } = compiled.value;
+  const result = engine === "reference" ? runReference({ compiled: executable, runContext })
+    : engine === "optimized detail" ? runHouseholdKernel({ kernel, runContext, resultTier: "detail" }) : runHouseholdKernel({ kernel, runContext });
+  expect(permissions).toHaveLength(2);
+  expect(permissions[0]!.authorizationId).toEqual(expect.any(String));
+  expect(permissions[1]!.authorizationId).toBeUndefined();
+  expect(permissions[1]!.query).toEqual(permissions[0]!.query);
+  expect(result.diagnostics).toContainEqual(expect.objectContaining({ severity: "error", code: "FIXED_LOAN_ORIGINAL_CHANGED",
+    entityType: "fixed_loan_original", message: "Source original changed during execution or since replay admission" }));
+  expect(result.periods).toEqual([]);
+  expect(result.stoppedAt).toBe(run.simulationStart);
+  expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(executable.reconciledOpeningState));
+  expect(canonicalSerialize(result.primitiveState)).toBe(canonicalSerialize(executable.reconciledPrimitiveState));
+});
 
 it.each([1, 12, 24] as const)("transports and cold-replays %i distinct compiled fixed-loan installments", months => {
   const fixture = fixedFixture(months);

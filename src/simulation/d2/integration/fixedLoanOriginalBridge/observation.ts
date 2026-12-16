@@ -49,21 +49,34 @@ function changed(domain: ReplayObservation["domain"]): never {
     entityType: domain, message: "Source original changed during execution or since replay admission" });
 }
 
-/** Retain one private recheck per exact query reconstructed from the execution
- * basis, including qualified lender reads without postings and BANK denials
- * observed in discarded alternatives. Never take this inventory from the wire. */
-export function captureFixedLoanReplayObservations<T>(execute: () => T,
-  keep?: (result: T, eventAt: Instant | undefined) => boolean,
-  bindActive?: (observe: (() => void) | undefined) => void): { readonly result: T; readonly recheck: OriginalRecheck } {
-  const bank = new Map<string, ReplayObservation>(), lender = new Map<string, ReplayObservation>();
-  const previous = replayCapture;
-  replayCapture = (key, observation) => {
-    const inventory = observation.owner === "bank" ? bank : lender;
-    const prior = inventory.get(key);
-    if (prior === undefined) inventory.set(key, observation);
-    else if (prior.digest !== observation.digest) changed(observation.domain);
-    previous?.(key, observation);
+/** One private inventory from preparation through the selected dispatches.
+ * Speculation shares the digest comparison but adds no committed rechecks. */
+export function createDebtPeriodObservations() {
+  const digests = new Map<string, string>();
+  const inventory = createObservationInventory();
+  return {
+    compare: <T>(execute: () => T) => withFixedLoanOriginalObservations(digests, execute),
+    capture: <T>(execute: () => T) => inventory.capture(() => withFixedLoanOriginalObservations(digests, execute)),
+    recheck: inventory.recheck,
   };
+}
+
+export function withoutDebtObservationCapture<T>(execute: () => T): T {
+  const previousCapture = replayCapture;
+  const previousActive = active;
+  replayCapture = undefined;
+  active = undefined;
+  try {
+    return execute();
+  } finally {
+    replayCapture = previousCapture;
+    active = previousActive;
+  }
+}
+
+function createObservationInventory() {
+  const bank = new Map<string, ReplayObservation>(), lender = new Map<string, ReplayObservation>();
+  const entries = function* () { yield* bank; yield* lender; };
   const reobserve = (observations: Iterable<readonly [string, ReplayObservation]>, issuerReads?: Map<string, string>) => {
     for (const [key, { digest, readDigest, owner, domain }] of observations) {
       if (owner !== "issuer") issuerReads?.clear();
@@ -73,13 +86,42 @@ export function captureFixedLoanReplayObservations<T>(execute: () => T,
       reusable?.set(key, actual);
     }
   };
+  return {
+    capture<T>(execute: () => T): T {
+      const previous = replayCapture;
+      replayCapture = (key, observation) => {
+        const inventory = observation.owner === "bank" ? bank : lender;
+        const prior = inventory.get(key);
+        if (prior === undefined) inventory.set(key, observation);
+        else if (prior.digest !== observation.digest) changed(observation.domain);
+        previous?.(key, observation);
+      };
+      try {
+        return execute();
+      } finally {
+        replayCapture = previous;
+      }
+    },
+    recheck: (issuerReads = new Map<string, string>()) => reobserve(entries(), issuerReads),
+    select: (keep: (row: ReplayObservation) => boolean): OriginalRecheck => {
+      const selected = [...entries()].filter(([, row]) => keep(row));
+      return issuerReads => reobserve(selected, issuerReads);
+    },
+  };
+}
+
+/** Retain one private recheck per exact query reconstructed from the execution
+ * basis, including qualified lender reads without postings and BANK denials
+ * observed in discarded alternatives. Never take this inventory from the wire. */
+export function captureFixedLoanReplayObservations<T>(execute: () => T,
+  keep?: (result: T, eventAt: Instant | undefined) => boolean,
+  bindActive?: (observe: (() => void) | undefined) => void): { readonly result: T; readonly recheck: OriginalRecheck } {
+  const inventory = createObservationInventory();
   try {
-    bindActive?.(() => { reobserve(bank); reobserve(lender); });
-    const result = execute();
-    const observations = [...bank, ...lender].filter(([, row]) => keep?.(result, row.eventAt) ?? true);
-    return { result, recheck: issuerReads => reobserve(observations, issuerReads) };
+    bindActive?.(inventory.recheck);
+    const result = inventory.capture(execute);
+    return { result, recheck: inventory.select(row => keep?.(result, row.eventAt) ?? true) };
   } finally {
-    replayCapture = previous;
     bindActive?.(undefined);
   }
 }

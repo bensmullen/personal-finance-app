@@ -11,7 +11,7 @@ import { restoreHouseholdParticipant } from "../../../../src/simulation/r3/parti
 import { createConsumerCardOriginalParticipant, type ConsumerCardCycleOriginal, type ConsumerCardPaymentOriginal }
   from "../../../../src/simulation/d2/integration/b1Shared/cardOriginal.js";
 import { registerConsumerDebtPublisher } from "../../../../src/simulation/d2/integration/b1Shared/originals.js";
-import { legacyConsumerCardOriginalCodec, type ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
+import { legacyConsumerCardOriginalCodec, type ConsumerDebtOriginalQuery, type ConsumerDebtSourceBinding } from "../../../../src/simulation/d2/integration/b1Shared/references.js";
 import type { CardPosting, IssuerSource } from "../../../../src/simulation/d2/debt/revolving/index.js";
 
 const day = civilDate;
@@ -130,7 +130,9 @@ describe("source-owned card recognition and selected charge service", () => {
     ["authorized below minimum", "10", "100", "1010", "90", "10"],
     ["principal-only below minimum", "10", "100", "1010", "90", "20"],
     ["authorized full service", "20", "100", "1000", "80", "0"],
-    ["BANK original changed during selection", "20", "100", "1020", "100", "20"],
+    ["BANK original changed during selection in optimized detail", "20", "100", "1020", "100", "20"],
+    ["BANK original withdrawn during selection in optimized summary", "20", "100", "1020", "100", "20"],
+    ["BANK original changed during selection in reference", "20", "100", "1020", "100", "20"],
     ["boundary carry after full service", "20", "100", "1000", "80", "0"],
     ["linked purchase and refund", null, "100", "1070", "100", "0"],
     ["cross-cycle refund to exact original", null, "100", "1000", "100", "0"],
@@ -141,7 +143,8 @@ describe("source-owned card recognition and selected charge service", () => {
     const refundCase = name === "linked purchase and refund" || crossCycle;
     const boundaryPayment = name === "boundary carry after full service";
     const principalOnly = name === "principal-only below minimum";
-    const changeBank = name === "BANK original changed during selection";
+    const changeBank = name.startsWith("BANK original ");
+    const withdrawBank = name.includes("withdrawn");
     const issuerCycle: ConsumerCardCycleOriginal = refundCase ? { ...cycleOriginal, statement: { ...cycleOriginal.statement,
       statementPrincipal: money("1070"), statementInterest: money("0"), statementTotal: money("1070"), charges: [],
       transactions: [{ kind: "purchase", postingId: "purchase-100", effectiveAt: day("2026-01-12"), sequence: 0, amount: money("100"),
@@ -199,36 +202,67 @@ describe("source-owned card recognition and selected charge service", () => {
           ...(original === secondCycle ? { publishedAt: boundary("2026-03-01"), knownAt: boundary("2026-03-01") } : {}),
           revisionId: query.issuerPurpose === "card_payment" ? "2" : "1", original }] };
     } });
-    let bankReads = 0;
-    if (paid !== null) registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => ({
-      version: "b1-debt-original-inventory/v1", kind: "bank", query, checkedAt: run.asOf, completeThrough: run.dataCutoff,
-      completeness: "complete", revisions: [{ ...revision, original: { householdId: household, personId: person, accountId: bank,
-        accountOwnerId: person, accountKind: "checking", authorization: {
-          authorizationId: changeBank && ++bankReads >= 2 ? "changed-bank-payment" : "bank-payment", direction: "debit",
-          eventId: "payment", eventAt: effectiveAt, amount: money(paid) } } }],
-    }) });
+    let stableAbsenceControl = changeBank;
+    const bankReads: { query: ConsumerDebtOriginalQuery; answer: string }[] = [];
+    if (paid !== null) registerConsumerDebtPublisher({ kind: "bank", publisherId: binding.bank.publisherId, read: query => {
+      if (stableAbsenceControl) return undefined;
+      const changed = changeBank && bankReads.length !== 0;
+      const authorizationId = changed ? "changed-bank-payment" : "bank-payment";
+      if (changeBank) bankReads.push({ query, answer: changed && withdrawBank ? "unavailable" : authorizationId });
+      if (changed && withdrawBank) return undefined;
+      return { version: "b1-debt-original-inventory/v1", kind: "bank", query, checkedAt: run.asOf, completeThrough: run.dataCutoff,
+        completeness: "complete", revisions: [{ ...revision, original: { householdId: household, personId: person, accountId: bank,
+          accountOwnerId: person, accountKind: "checking", authorization: {
+            authorizationId, direction: "debit", eventId: "payment", eventAt: effectiveAt, amount: money(paid),
+          } } }] };
+    } });
     const context = createRunContext({ ...run, baseCurrency: USD });
     const opening = createAuthoritativeState({ accounts: { [bank]: { id: bank, kind: "checking", ownerId: person, cash: money(cash) } },
       liabilities: { [liability]: { id: liability, balance: money("1000") } } });
     const executable = { reconciledOpeningState: opening, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(),
       scenarioIdentity: run.scenarioId, executionMonths: 2, scenarioBindings: {}, participants: [createConsumerCardOriginalParticipant({ bindings: [binding], run })] };
     const kernel = compileHouseholdKernel(executable, run.simulationStart);
-    const optimized = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
-    bankReads = 0;
-    const reference = runReference({ compiled: executable, runContext: context });
     if (changeBank) {
-      expect(bankReads).toBeGreaterThanOrEqual(2);
-      for (const result of [optimized, reference]) {
-        expect(result.periods).toHaveLength(1);
-        expect(result.diagnostics).toEqual(expect.arrayContaining([
-          expect.objectContaining({ code: "B1_DEBT_ORIGINAL_CHANGED" }),
-        ]));
-        expect(result.periods[0]!.transactions).toHaveLength(1);
-      }
-      expect(canonicalSerialize(reference.state)).toBe(canonicalSerialize(optimized.state));
-    } else expect(optimized.periods).toHaveLength(overRefund ? 1 : 2);
+      const execute = () => name.endsWith("reference") ? runReference({ compiled: executable, runContext: context })
+        : withdrawBank ? runHouseholdKernel({ kernel, runContext: context }) : runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+      const control = execute();
+      expect(control.periods).toHaveLength(2);
+      stableAbsenceControl = false;
+      const result = execute();
+      expect(bankReads.slice(0, 2).map(read => read.answer)).toEqual(["bank-payment", withdrawBank ? "unavailable" : "changed-bank-payment"]);
+      expect(bankReads[0]!.query).toEqual(bankReads[1]!.query);
+      expect(bankReads[0]!.query.bankEvent).toEqual({ eventId: "payment", direction: "debit" });
+      expect(result.periods).toHaveLength(1);
+      expect(result.reachedThrough).toBe(boundary("2026-02-01"));
+      expect(result.stoppedAt).toBe(boundary("2026-02-01"));
+      expect(result.runMetadata.inputFingerprint).toBe(control.runMetadata.inputFingerprint);
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({
+        severity: "error", code: "B1_DEBT_ORIGINAL_CHANGED", entityType: "consumer_debt_original",
+        message: "Source original changed during execution or since replay admission",
+      }));
+      expect(result.periods[0]).toEqual(control.periods[0]);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(control.state));
+      expect(canonicalSerialize(result.primitiveState)).toBe(canonicalSerialize(control.primitiveState));
+      expect(result.state.liabilities[liability]?.balance).toEqual(money("1020"));
+      expect(result.state.accounts[bank]?.cash).toEqual(money("100"));
+      expect(result.periods[0]!.statements.expenses).toEqual(money("20"));
+      expect(result.state.identities.settlementIds).toEqual([]);
+      expect(Object.values(result.state.obligations)).toEqual([expect.objectContaining({
+        originalAmount: money("20"), outstandingAmount: money("20"), settlementIds: [],
+      })]);
+      const postings = Object.values(result.state.d2PostedTransactions ?? {});
+      expect(postings).toHaveLength(1);
+      expect(postings[0]!.registration).toMatchObject({ kind: "consumer_debt_original", role: "original" });
+      expect(postings[0]!.transaction.legs.map(leg => [leg.type, leg.posting, leg.amount.amount.toString()])).toEqual([
+        ["expense", "debit", "20"], ["liability", "credit", "20"],
+      ]);
+      return;
+    }
+    const optimized = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+    const reference = runReference({ compiled: executable, runContext: context });
+    expect(optimized.periods).toHaveLength(overRefund ? 1 : 2);
     expect(optimized.periods.map(period => period.statements.expenses.amount.toString())).toEqual(overRefund ? ["70"]
-      : changeBank ? ["20"] : [refundCase ? "70" : "20", crossCycle ? "-70" : "0"]);
+      : [refundCase ? "70" : "20", crossCycle ? "-70" : "0"]);
     expect(optimized.periods.every(period => period.statements.income.isZero())).toBe(true);
     expect(optimized.periods.at(-1)!.netWorth.amount.toString()).toBe(money(cash).minus(money(crossCycle && !overRefund ? "1000" : refundCase ? "1070" : "1020")).amount.toString());
     expect(optimized.state.liabilities[liability]!.balance.amount.toString()).toBe(debt);
@@ -249,7 +283,7 @@ describe("source-owned card recognition and selected charge service", () => {
       .toEqual([["expense", "credit", "30"], ["liability", "debit", "30"]]);
     expect(reference.state).toEqual(optimized.state);
     expect(reference.periods.map(period => period.statements)).toEqual(optimized.periods.map(period => period.statements));
-    if (!refundCase && !changeBank) {
+    if (!refundCase) {
       const credited = name === "authorized below minimum" || principalOnly ? "10" :
         name === "authorized full service" || boundaryPayment ? "20" : "0";
       const unpaid = credited === "20" ? "0" : credited === "10" ? "10" : "20";

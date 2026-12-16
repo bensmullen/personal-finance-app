@@ -31,10 +31,12 @@ const expected = {
   12: { principal: "880", cash: "1818.8", expenses: "5.1" },
   24: { principal: "760", cash: "1637.6", expenses: "5.1" },
 };
+const engines = ["optimized detail", "optimized summary", "reference"] as const;
+const sourceTransitions = ["commit_change", "bank_missing", "bank_appears", "bank_changed", "bank_invalid", "no_bank"] as const;
 
 function installFixture(months: 1 | 12 | 24,
   mode: "compact" | "legacy" | "omitted" | "substituted" | "wrong_boundary" | "no_bank" | "no_payment" | "short_cent" |
-    "principal_only" | "balloon" | "commit_change" | "bank_missing" | "reused_funding" | "mixed_archive" | "mixed_reused_funding",
+    "principal_only" | "balloon" | "reused_funding" | "mixed_archive" | "mixed_reused_funding" | typeof sourceTransitions[number],
   series = mode as string) {
   const message = workerRequest(months, true, { start: "2026-02-01", balance: "1000", observeAtEnd: true,
     ...(mode === "short_cent" ? { bankOpening: "15.09" } : {}) });
@@ -118,6 +120,7 @@ function installFixture(months: 1 | 12 | 24,
     documents.set(postedAt.slice(0, 10), { due, payment, bank, publishedAt });
   }
   const read = { issuer: 0, bank: 0 };
+  const observedBank: { query: ConsumerDebtOriginalQuery; answer: string }[] = [];
   let withdrawal = false;
   let issuerWithdrawal = false;
   let revisedPayment = false;
@@ -125,19 +128,27 @@ function installFixture(months: 1 | 12 | 24,
     read(query: ConsumerDebtOriginalQuery) {
       read[kind]++;
       const selected = documents.get(query.eventAt.slice(0, 10));
-      if (mode === "bank_missing" && kind === "bank" && read.bank >= 2) return undefined;
       if (selected === undefined || ((withdrawal || (kind === "issuer" && issuerWithdrawal)) && query.eventAt === start) || query.run.runId !== request.runIdentity ||
           query.run.simulationStart !== start || query.run.simulationEnd !== end || query.run.asOf !== end || query.run.dataCutoff !== end) return undefined;
       const payment = revisedPayment ? { ...selected.payment, payment: { ...selected.payment.payment,
         funding: { ...selected.payment.payment.funding!, fundingId: "revised-payment-funding" } } } : selected.payment;
-      const data = kind === "bank" ? mode === "no_bank" ? undefined : selected.bank :
+      let data = kind === "bank" ? selected.bank :
         query.issuerPurpose === "heloc_service" ? selected.due : query.issuerPurpose === "heloc_payment" && mode !== "no_payment" ? payment : undefined;
+      if (kind === "bank") {
+        let authorization = selected.bank.authorization!;
+        if (mode === "bank_changed" && read.bank >= 2) authorization = { ...authorization, authorizationId: "changed-bank-authorization" };
+        const absent = mode === "no_bank" || mode === "bank_missing" && read.bank >= 2 || mode === "bank_appears" && read.bank === 1;
+        const invalid = mode === "bank_invalid" && read.bank === 1;
+        if ((sourceTransitions as readonly string[]).includes(mode))
+          observedBank.push({ query, answer: absent ? "unavailable" : invalid ? "invalid" : authorization.authorizationId });
+        data = absent ? undefined : { ...selected.bank, authorization: invalid ? { ...authorization, amount: money("0") } : authorization };
+      }
       if (mode === "commit_change" && kind === "bank" && read.bank === 2) issuerWithdrawal = true;
       return data === undefined ? undefined : { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: end,
         completeThrough: end, completeness: "complete", revisions: [revision(data, selected.publishedAt)] };
     } });
   return { message: { ...message, request, fingerprint: calculationFingerprint("baseline_forecast", message.model, request) },
-    read, offeredRows, originalBytes: bytes(canonicalSerialize([...documents.values()])),
+    read, observedBank, offeredRows, originalBytes: bytes(canonicalSerialize([...documents.values()])),
     withdraw: () => { withdrawal = true; }, revisePayment: () => { revisedPayment = true; } };
 }
 
@@ -150,7 +161,7 @@ function execute(fixture: ReturnType<typeof installFixture>) {
 describe("independent compact HELOC principal checkpoints", () => {
   it.each([1, 12, 24] as const)("matches literal principal-changing installments and restores the selected window at %i months", months => {
     const fixture = installFixture(months, "compact");
-    const { output, points } = execute(fixture);
+    const { points } = execute(fixture);
     expect(points).toHaveLength(months);
     expect(points.at(-1)).toMatchObject({ cash: { amount: expected[months].cash }, liabilities: { amount: expected[months].principal },
       statementExpenses: { amount: expected[months].expenses } });
@@ -165,12 +176,13 @@ describe("independent compact HELOC principal checkpoints", () => {
     const binding = fixture.message.request.compiler.liabilities!.consumerDebtSources![0]!;
     const dates = { 1: ["2026-01-01", "2026-02-01"], 12: ["2026-12-01", "2027-01-01"], 24: ["2027-12-01", "2028-01-01"] };
     const [accrualStart, dueDate] = dates[months];
-    const claimId = `heloc/${binding.issuerAccountId}/${accrualStart}/${dueDate}/service`;
-    const recognitionId = accountingTransactionId(`${claimId}/recognize`);
+    const serviceClaimId = `heloc/${binding.issuerAccountId}/${accrualStart}/${dueDate}/service`;
+    const chargeClaimId = `heloc/${binding.issuerAccountId}/${accrualStart}/${dueDate}/interest`;
+    const recognitionId = accountingTransactionId(`${chargeClaimId}/recognize`);
     const settlementId = accountingTransactionId(`heloc-service-posting:issuer-service:${months - 1}`);
     const charge = consumerHelocChargeLiabilityId(binding.liabilityId);
     const journal = first.periods[0]!.transactions;
-    expect(journal.map(tx => tx.id).sort()).toEqual([recognitionId, settlementId].sort());
+    expect(journal.map(tx => tx.id)).toEqual([settlementId, recognitionId].sort((left, right) => left.localeCompare(right)));
     const assertJournal = (transactions: typeof journal) => {
       expect(transactions).toHaveLength(2);
       const legs = (id: typeof recognitionId) => {
@@ -186,24 +198,53 @@ describe("independent compact HELOC principal checkpoints", () => {
     assertJournal(journal);
     const archive = first.state.d2PostedTransactions!;
     expect(archive[recognitionId]).toMatchObject({ transaction: journal.find(tx => tx.id === recognitionId),
-      registration: { role: "original", helocJournalOrdinal: months * 2 - 1, evidence: { claim: { claimId, recognitionId } } } });
+      registration: { role: "original", helocJournalOrdinal: months * 2 - 1, evidence: {
+        helocServiceClaimId: serviceClaimId, claim: { claimId: chargeClaimId, recognitionId },
+      } } });
     expect(archive[settlementId]).toMatchObject({ transaction: journal.find(tx => tx.id === settlementId),
       registration: { role: "settlement", helocJournalOrdinal: months * 2, evidence: {
-        priorTransactionId: recognitionId, claim: { claimId, recognitionId, settlementId },
+        helocServiceClaimId: serviceClaimId, priorTransactionId: recognitionId, claim: { claimId: chargeClaimId, recognitionId, settlementId },
       } } });
-    expect(Object.values(first.state.obligations).find(row => row.id === claimId)).toMatchObject({
-      originatingRecognitionId: recognitionId, settlementIds: [settlementId],
+    expect(Object.values(first.state.obligations).find(row => row.id === chargeClaimId)).toMatchObject({
+      id: chargeClaimId, originatingRecognitionId: recognitionId, settlementIds: [settlementId],
+      originalAmount: money("5.1"), outstandingAmount: money("0"), balanceEntityId: charge,
     });
-    if (months === 1) {
-      const reference = runReference({ compiled: restored.replay.kernel.executable, runContext: restored.replay.runContext });
-      assertJournal(reference.periods[0]!.transactions);
-      expect(canonicalSerialize(reference.state)).toBe(canonicalSerialize(first.state));
+    expect(Object.values(first.state.obligations).every(row => row.id.endsWith("/interest"))).toBe(true);
+    expect(first.state.identities.recognitionIds).toContain(recognitionId);
+    expect(first.state.identities.settlementIds).toContain(settlementId);
+  });
+
+  it("agrees across source-backed detail, summary, reference and monthly money", () => {
+    const fixture = installFixture(1, "compact", "reader-parity");
+    const { output, points } = execute(fixture);
+    const restored = restoreHouseholdForecastEvidence(householdEvidenceProof(points), fixture.message.model);
+    const { kernel, runContext } = restored.replay;
+    const detail = runHouseholdKernel({ kernel, runContext, resultTier: "detail" });
+    const summary = runHouseholdKernel({ kernel, runContext });
+    const reference = runReference({ compiled: kernel.executable, runContext });
+    expect(detail.periods).toHaveLength(1);
+    expect(reference.periods[0]?.transactions).toEqual(detail.periods[0]!.transactions);
+    for (const result of [reference, summary]) {
+      expect(result.runMetadata.inputFingerprint).toBe(detail.runMetadata.inputFingerprint);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(detail.state));
+      expect(result.periods[0]?.statements).toEqual(detail.periods[0]!.statements);
     }
     expect(inspectMonthlyMoney(points.at(-1)!, fixture.message.model)).toMatchObject({ cashChange: "-15.1" });
-    expect(output.records.some(record => (record.resources?.structuralCounters?.consumerHelocPrincipalRowsAppended ?? 0) >= months)).toBe(true);
-    expect(() => replayHouseholdForecastWindow(restored, tail, undefined, phase => {
-      if (phase === "replay_verified") fixture.withdraw();
+    expect(output.records.some(record => (record.resources?.structuralCounters?.consumerHelocPrincipalRowsAppended ?? 0) >= 1)).toBe(true);
+  });
+
+  it("reobserves earlier originals after the selected replay callback", () => {
+    const fixture = installFixture(12, "compact", "replay-callback");
+    const { points } = execute(fixture);
+    const restored = restoreHouseholdForecastEvidence(householdEvidenceProof(points), fixture.message.model);
+    let callbackReached = false;
+    expect(() => replayHouseholdForecastWindow(restored, restored.periods.at(-1)!.period, undefined, phase => {
+      if (phase === "replay_verified") {
+        callbackReached = true;
+        fixture.withdraw();
+      }
     })).toThrow();
+    expect(callbackReached).toBe(true);
   });
 
   it.each(["omitted", "substituted", "wrong_boundary"] as const)("does not admit a %s prefix", mode => {
@@ -300,32 +341,62 @@ describe("independent compact HELOC principal checkpoints", () => {
     } })).toThrow(/precedes its canonical predecessor/);
   });
 
-  it.each(["commit_change", "bank_missing"] as const)("rolls back in both engines when selected originals change: %s", mode => {
-    for (const engine of ["optimized", "reference"] as const) {
-      const { message: { model, request }, read } = installFixture(1, mode, `${mode}-${engine}`);
+  it.each(engines.flatMap(engine => sourceTransitions.map(mode => [engine, mode] as const)))("%s source transition: %s", (engine, mode) => {
+      const { message: { model, request }, observedBank } = installFixture(1, mode, `${mode}-${engine}`);
       const binding = request.compiler.liabilities!.consumerDebtSources![0]!;
       const end = instant("2026-03-01T00:00:00.000Z");
       const runContext = createRunContext({ runId: runId(request.runIdentity), scenarioId: scenarioId(binding.scenarioId),
         simulationStart: instant("2026-02-01T00:00:00.000Z"), simulationEnd: end, asOf: end, dataCutoff: end, baseCurrency: USD });
       const compiled = compileHouseholdKernelForRun(model, request.compiler, runContext);
       if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
-      const result = engine === "optimized" ? runHouseholdKernel({ kernel: compiled.value.kernel, runContext, resultTier: "detail" })
-        : runReference({ compiled: compiled.value.executable, runContext });
-      expect(read.bank).toBeGreaterThanOrEqual(2);
+      const kernel = compiled.value.kernel;
+      const evaluate = () => engine === "reference" ? runReference({ compiled: compiled.value.executable, runContext })
+        : engine === "optimized detail" ? runHouseholdKernel({ kernel, runContext, resultTier: "detail" }) : runHouseholdKernel({ kernel, runContext });
+      const result = evaluate();
+      const answers = observedBank.map(row => row.answer);
+      expect(observedBank.every(row => canonicalSerialize(row.query) === canonicalSerialize(observedBank[0]!.query))).toBe(true);
+      if (mode === "no_bank") {
+        expect(answers.slice(0, 2)).toEqual(["unavailable", "unavailable"]);
+        expect(result.periods).toHaveLength(1);
+        expect(result.state.accounts[binding.bankAccountId]?.cash).toEqual(money("2000"));
+        expect(result.state.liabilities[binding.liabilityId]?.balance).toEqual(money("1000"));
+        expect(Object.values(result.state.obligations).map(row => row.outstandingAmount)).toEqual([money("5.1")]);
+        expect(result.state.identities.settlementIds).toEqual([]);
+        expect(result.diagnostics).toContainEqual(expect.objectContaining({ code: "B1_HELOC_S7_INCOMPLETE" }));
+        return;
+      }
+      const expectedAnswers = {
+        commit_change: ["bank-authorization:0", "bank-authorization:0"],
+        bank_missing: ["bank-authorization:0", "unavailable"],
+        bank_appears: ["unavailable", "bank-authorization:0"],
+        bank_changed: ["bank-authorization:0", "changed-bank-authorization"],
+        bank_invalid: ["invalid"],
+      };
+      expect(answers.slice(0, expectedAnswers[mode].length)).toEqual(expectedAnswers[mode]);
       expect(result.periods).toHaveLength(0);
-      expect(result.diagnostics.map(item => item.code)).toEqual(expect.arrayContaining([
-        expect.stringMatching(/^B1_DEBT_ORIGINAL_(CHANGED|NOT_ADMITTED)$/),
-      ]));
+      expect(result.stoppedAt).toBe(runContext.simulationStart);
+      const changed = { code: "B1_DEBT_ORIGINAL_CHANGED", entityType: "consumer_debt_original",
+        message: "Source original changed during execution or since replay admission" };
+      const invalid = { code: "B1_DEBT_ORIGINAL_NOT_ADMITTED", entityType: "consumer_debt_source",
+        message: "Selected original is withdrawn, expired, conflicting, or malformed" };
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({ severity: "error", ...(mode === "bank_invalid" ? invalid : changed) }));
+      if (mode === "bank_invalid") expect(answers).toEqual(["invalid"]);
       expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(compiled.value.executable.reconciledOpeningState));
       expect(canonicalSerialize(result.primitiveState)).toBe(canonicalSerialize(compiled.value.executable.reconciledPrimitiveState));
-    }
+      if (mode === "bank_invalid") {
+        const freshAttempt = evaluate();
+        expect(observedBank[1]).toEqual({ query: observedBank[0]!.query, answer: "bank-authorization:0" });
+        expect(freshAttempt.periods).toHaveLength(1);
+        expect(freshAttempt.state.accounts[binding.bankAccountId]?.cash).toEqual(money("1984.9"));
+      }
   });
 
-  it("uses canonical prior draws and repayments across an index reset before interest-only service", () => {
+  it.each(["worker index reset and interest-only service", ...engines] as const)("HELOC draw and principal history: %s", engine => {
     const base = workerRequest(2, true, { start: "2026-01-01", balance: "0", observeAtEnd: true });
     const reference = base.request.compiler.liabilities!.consumerDebtSources![0]!;
-    const binding = { ...reference, issuer: { ...reference.issuer, publisherId: "compact-reset-issuer" },
-      bank: { ...reference.bank, publisherId: "compact-reset-bank" } };
+    const series = engine.replaceAll(" ", "-");
+    const binding = { ...reference, issuer: { ...reference.issuer, publisherId: `compact-reset-issuer-${series}` },
+      bank: { ...reference.bank, publisherId: `compact-reset-bank-${series}` } };
     const request = { ...base.request, compiler: { ...base.request.compiler, liabilities: {
       ...base.request.compiler.liabilities!, consumerDebtSources: [binding],
     } } };
@@ -385,6 +456,8 @@ describe("independent compact HELOC principal checkpoints", () => {
         actorId: binding.personId, bankAccountId: binding.bankAccountId, source, amount: money("2.01"),
         authorization: { authorizationId: "lender-interest", source }, funding: { ...authored.payment.funding!, source, amount: money("2.01") } } };
     const permissions = new Map([[drawAt, drawBank], [extraAt, extraBank], [dueAt, interestBank]]);
+    const debitObservations: { query: ConsumerDebtOriginalQuery; answer: string }[] = [];
+    let drawReads = 0;
     let withdrawJanuary = false;
     for (const kind of ["issuer", "bank"] as const) registerConsumerDebtPublisher({ kind, publisherId: binding[kind].publisherId, read: query => {
       const jan = query.eventAt < dueAt;
@@ -393,9 +466,35 @@ describe("independent compact HELOC principal checkpoints", () => {
           query.issuerPurpose === "heloc_payment" ? service : undefined;
       if (data === undefined || query.run.runId !== request.runIdentity || query.run.simulationStart !== start ||
           query.run.simulationEnd !== end || query.run.asOf !== end || query.run.dataCutoff !== end) return undefined;
+      if (kind === "bank" && query.eventAt === drawAt) drawReads++;
+      if (engine !== "worker index reset and interest-only service" && kind === "bank" && query.eventAt === extraAt) {
+        const available = debitObservations.length === 0;
+        debitObservations.push({ query, answer: available ? "bank-extra" : "unavailable" });
+        if (!available) return undefined;
+      }
       return { version: "b1-debt-original-inventory/v1", kind, query, checkedAt: end, completeThrough: end, completeness: "complete",
         revisions: [revision(data, kind === "bank" ? start : jan ? january : dueAt)] };
     } });
+    if (engine !== "worker index reset and interest-only service") {
+      const runContext = createRunContext({ runId: runId(request.runIdentity), scenarioId: scenarioId(binding.scenarioId),
+        simulationStart: start, simulationEnd: end, asOf: end, dataCutoff: end, baseCurrency: USD });
+      const compiled = compileHouseholdKernelForRun(base.model, request.compiler, runContext);
+      if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
+      const { kernel, executable } = compiled.value;
+      const result = engine === "reference" ? runReference({ compiled: executable, runContext })
+        : engine === "optimized detail" ? runHouseholdKernel({ kernel, runContext, resultTier: "detail" }) : runHouseholdKernel({ kernel, runContext });
+      expect(debitObservations.map(row => row.answer)).toEqual(["bank-extra", "unavailable"]);
+      expect(debitObservations[0]!.query).toEqual(debitObservations[1]!.query);
+      // Preparation, selected draw and the canonical writer each qualify the credit.
+      expect(drawReads).toBeGreaterThanOrEqual(3);
+      expect(result.diagnostics).toContainEqual(expect.objectContaining({ severity: "error", code: "B1_DEBT_ORIGINAL_CHANGED",
+        entityType: "consumer_debt_original", message: "Source original changed during execution or since replay admission" }));
+      expect(result.periods).toEqual([]);
+      expect(result.stoppedAt).toBe(start);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(executable.reconciledOpeningState));
+      expect(canonicalSerialize(result.primitiveState)).toBe(canonicalSerialize(executable.reconciledPrimitiveState));
+      return;
+    }
     const message = { ...base, request, fingerprint: calculationFingerprint("baseline_forecast", base.model, request) };
     const response = executeForecastWorkerRequest(message, { now: () => 0 });
     if (response.outcome !== "result" || !("points" in response.result)) throw new Error(JSON.stringify(response));
