@@ -6,6 +6,7 @@ import { canonicalJson, digest, validatePath } from '../contracts.mjs';
 import { openResourceLedger, resourceAttest, resourceRef, resourceTime } from '../resources.mjs';
 import { identifier, inspectWorkspace, readBoundedFile, sha } from '../workspace.mjs';
 import { reviewGates, repository } from '../scheduler.mjs';
+import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.mjs';
 
 const version = '0.172.0';
 const wallMax = 60 * 60_000;
@@ -75,6 +76,8 @@ function pinned(file, options) {
 
 function checkRuntime(request, host, preparing = false) {
   const { runtime, role } = request;
+  const held = appServerNativeHold(runtime);
+  check(!held, held?.reason);
   const { cli, config, home, codexHome, tools, cwd, source, worker, reviewer, profile } = runtime;
   check(runtime.version === version && id(worker) && id(reviewer) && worker !== reviewer &&
     runtime.principal === (role === 'implementation' ? worker : reviewer) &&
@@ -396,6 +399,36 @@ function runChild(file, args, { cwd, env, input, wallMs, cleanupMs, signal, cons
   });
 }
 
+// Used only by offline acceptance fixtures. Reuse the same owned-process
+// deadline, bounded pipes and positive group-absence check as supervised exec.
+export async function runOfflineMediator(host, command, signal) {
+  const { root, home, python, entry, config, wallMs, cleanupMs } = host;
+  check(host.profile === 'offline-fixture' && signal instanceof AbortSignal &&
+    positive(wallMs) && wallMs <= 10_000 && positive(cleanupMs) && cleanupMs <= cleanupMax, 'OFFLINE_MEDIATOR_HOST');
+  directory(root);
+  directory(home);
+  check(separated(root, home) && [python, entry, config].every((file) => separated(root, file.path)),
+    'OFFLINE_MEDIATOR_HOST');
+  const executable = pinned(python, { executable: true, maxBytes: 32 * 1024 ** 2 });
+  const script = pinned(entry, { maxBytes: 128 * 1024 });
+  const hostConfig = pinned(config, { maxBytes: 8192 });
+  const chunks = [];
+  const result = await runChild(executable, ['-I', '-B', script, '--offline-fixture', hostConfig, String(wallMs)], {
+    cwd: home, env: { PATH: '/usr/bin:/bin', HOME: home, LC_ALL: 'C', GIT_ALLOW_PROTOCOL: 'file',
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0' },
+    input: canonicalJson(command), wallMs, cleanupMs, signal, stdoutLimit: resultMax,
+    consume: (chunk) => chunks.push(chunk),
+  });
+  if (!result.reaped) return { status: 'held', reason: 'MEDIATOR_CLEANUP_UNVERIFIED' };
+  if (result.reason === 'DEADLINE') return { status: 'held', reason: 'MEDIATOR_DEADLINE' };
+  if (result.reason || result.code !== 0) return { status: 'held', reason: 'MEDIATOR_PROCESS_UNVERIFIED' };
+  try {
+    return decodeAppServerRecord(Buffer.concat(chunks));
+  } catch {
+    return { status: 'held', reason: 'MEDIATOR_OUTPUT_INVALID' };
+  }
+}
+
 async function kickoff(request, env, signal, verifyOnly, host) {
   const { runtime: r, workerTask: task } = request;
   check(task.model === r.profile.model && r.profile.model === 'gpt-6.2-sol' &&
@@ -577,6 +610,8 @@ function reserve(request, subject, host) {
 // Trusted, foreground host module interface. No standalone JSON dispatch
 // command, caller-supplied prompts, substitute spawn or native admission.
 export async function executeSupervisedCodex(request, host, signal) {
+  const held = appServerNativeHold(request?.runtime);
+  if (held) return held;
   let phase = 'ADMISSION', reservationId, intent, local, binding, events, observedTurn;
   let start = null;
   try {
