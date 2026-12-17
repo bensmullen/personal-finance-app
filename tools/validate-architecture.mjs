@@ -2,6 +2,7 @@ import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
+import { runNavigationSelfTests, validateNavigationRepository } from "./validate-agent-navigation.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultRoot = path.resolve(path.dirname(scriptPath), "..");
@@ -127,6 +128,7 @@ const resolveImport = (fromFile, specifier, files) => {
   const raw = path.posix.normalize(
     path.posix.join(path.posix.dirname(fromFile), specifier),
   );
+  if (files.has(raw)) return raw;
   const stem = raw.replace(/\.js$/, "");
   for (const candidate of [
     `${stem}.ts`,
@@ -146,6 +148,39 @@ const importDeclarations = (sourceFile) =>
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier),
   );
+
+// Match scope-discovery's non-declaration syntax forms without changing that
+// coordinator's versioned graph or treating its advisory evidence as authority.
+function additionalReferences(sourceFile) {
+  const references = [];
+  const add = (expression, runtime, namespace = false, symbol) =>
+    references.push({ expression, runtime, namespace, symbol });
+  const visit = (node) => {
+    if (ts.isImportTypeNode(node)) {
+      let qualifier = node.qualifier;
+      while (qualifier && ts.isQualifiedName(qualifier)) qualifier = qualifier.left;
+      add(ts.isLiteralTypeNode(node.argument) ? node.argument.literal : undefined,
+        false, !qualifier, qualifier?.text);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      add(node.moduleReference.expression, !node.isTypeOnly, true);
+    } else if (ts.isCallExpression(node)) {
+      const target = node.expression;
+      if (target.kind === ts.SyntaxKind.ImportKeyword ||
+          ts.isIdentifier(target) && target.text === "require" ||
+          ts.isPropertyAccessExpression(target) && target.getText(sourceFile) === "module.require") {
+        add(node.arguments[0], true, true);
+      } else if (ts.isPropertyAccessExpression(target) && target.getText(sourceFile) === "require.resolve") {
+        add(node.arguments[0], true);
+      }
+    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "URL" &&
+        node.arguments?.[1]?.getText(sourceFile) === "import.meta.url") {
+      add(node.arguments[0], true);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return references;
+}
 
 const cycleErrors = (graph) => {
   const errors = [];
@@ -208,6 +243,50 @@ export function validateSources(sourceFiles) {
         }
       }
     }
+
+    const checkDependency = (target, runtime, eager) => {
+      if (owner && target && facadeFiles.has(target)) {
+        errors.push(
+          `engine implementation imports compatibility facade: ${file} -> ${target}`,
+        );
+      }
+      if (owner && target?.startsWith("src/application/")) {
+        errors.push(`engine-to-application import: ${file} -> ${target}`);
+      }
+      if (
+        application &&
+        (target && isUiModule(target) || target === "src/webApp.ts" || target?.includes("/web/"))
+      ) {
+        errors.push(`application-to-UI import: ${file} -> ${target}`);
+      }
+      if (ui && target && !isUiModule(target) && !isApplicationModule(target)) {
+        errors.push(`UI-to-engine import: ${file} -> ${target}`);
+      }
+      if (!runtime) return;
+      if (target && eager) graph.get(file).add(target);
+      if (owner && target && isUiModule(target)) {
+        errors.push(`engine-to-UI import: ${file} -> ${target}`);
+      }
+      if (owner && (target === "src/webApp.ts" || target?.includes("/web/"))) {
+        errors.push(`engine-to-UI import: ${file} -> ${target}`);
+      }
+      if (
+        owner &&
+        lowerModules.has(owner) &&
+        target?.startsWith("src/simulation/")
+      ) {
+        errors.push(`lower-module-to-simulation import: ${file} -> ${target}`);
+      }
+      if (
+        owner === "primitives" &&
+        (target?.startsWith("src/accounting/") ||
+          target?.startsWith("src/state/"))
+      ) {
+        errors.push(
+          `primitive-authority-boundary import: ${file} -> ${target}`,
+        );
+      }
+    };
 
     for (const declaration of importDeclarations(sourceFile)) {
       const specifier = declaration.moduleSpecifier.text;
@@ -287,47 +366,28 @@ export function validateSources(sourceFiles) {
           }
         }
       }
-      if (owner && target && facadeFiles.has(target)) {
-        errors.push(
-          `engine implementation imports compatibility facade: ${file} -> ${target}`,
-        );
+      checkDependency(target, isRuntimeImport(declaration), true);
+    }
+
+    for (const reference of additionalReferences(sourceFile)) {
+      const { expression, runtime, namespace, symbol } = reference;
+      if (!expression || !ts.isStringLiteralLike(expression)) {
+        errors.push(`unresolved module reference: ${file}`);
+        continue;
       }
-      if (owner && target?.startsWith("src/application/")) {
-        errors.push(`engine-to-application import: ${file} -> ${target}`);
+      const target = resolveImport(file, expression.text, files);
+      if (application && !isCompilerModule(file)) {
+        for (const [targets, shapes, name] of [
+          [vs2ContractTargets, compilerOwnedVs2Shapes, "VS2"],
+          [vs4ContractTargets, compilerOwnedVs4Shapes, "VS4"],
+        ]) {
+          if (targets.has(target) && (namespace || shapes.has(symbol)))
+            errors.push(`application imports compiler-owned ${name} translation ${namespace ? "namespace" : "shape " + symbol}: ${file}`);
+        }
       }
-      if (
-        application &&
-        (target === "src/webApp.ts" || target?.includes("/web/"))
-      ) {
-        errors.push(`application-to-UI import: ${file} -> ${target}`);
-      }
-      if (ui && target && !isUiModule(target) && !isApplicationModule(target)) {
-        errors.push(`UI-to-engine import: ${file} -> ${target}`);
-      }
-      if (!isRuntimeImport(declaration)) continue;
-      if (target) graph.get(file).add(target);
-      if (owner && target && isUiModule(target)) {
-        errors.push(`engine-to-UI import: ${file} -> ${target}`);
-      }
-      if (owner && (target === "src/webApp.ts" || target?.includes("/web/"))) {
-        errors.push(`engine-to-UI import: ${file} -> ${target}`);
-      }
-      if (
-        owner &&
-        lowerModules.has(owner) &&
-        target?.startsWith("src/simulation/")
-      ) {
-        errors.push(`lower-module-to-simulation import: ${file} -> ${target}`);
-      }
-      if (
-        owner === "primitives" &&
-        (target?.startsWith("src/accounting/") ||
-          target?.startsWith("src/state/"))
-      ) {
-        errors.push(
-          `primitive-authority-boundary import: ${file} -> ${target}`,
-        );
-      }
+      // Deferred imports, runtime addresses and require calls do not prove
+      // synchronous module-initialization cycles. They still obey layer rules.
+      checkDependency(target, runtime, false);
     }
 
     if (owner || application) {
@@ -383,7 +443,7 @@ async function readTypeScriptFiles(root) {
   return files;
 }
 
-function runSelfTests() {
+export function runSelfTests() {
   const cases = [
     {
       name: "UI-to-simulation",
@@ -622,14 +682,59 @@ function runSelfTests() {
       `Architecture validator self-test failed: UI-to-application import: ${allowedUiImports.join(", ")}`,
     );
   }
+  const modernTargets = ["ui/view.tsx", "app/page.tsx"];
+  for (const target of modernTargets) {
+    const module = "../../" + target.replace(/\.tsx$/, ".js");
+    for (const source of [
+      `import "${module}";`, `import type { View } from "${module}";`,
+      `export * from "${module}";`, `void import("${module}");`,
+      `require("${module}");`, `module.require("${module}");`,
+      `require.resolve("${module}");`, `import view = require("${module}");`,
+      `type View = import("${module}").View;`,
+      `new URL("../../${target}", import.meta.url);`,
+    ]) {
+      const errors = validateSources(new Map([
+        ["src/application/bad.ts", source], [target, "export interface View {}"],
+      ]));
+      if (!errors.some((error) => error.includes("application-to-UI import")))
+        throw new Error(`Architecture validator self-test failed: modern UI reference ${source}`);
+    }
+  }
+  const additionalCases = [
+    ["ui/bad.tsx", 'void import("../src/state/index.js");', "src/state/index.ts", "UI-to-engine"],
+    ["src/state/bad.ts", 'require("../simulation/run.js");', "src/simulation/run.ts", "lower-module-to-simulation"],
+    ["src/primitives/bad.ts", 'void import("../state/index.js");', "src/state/index.ts", "primitive-authority-boundary"],
+    ["src/application/bad.ts", 'type T = import("../simulation/verticalSlice2.js").VerticalSlice2Input;', "src/simulation/verticalSlice2.ts", "compiler-owned VS2 translation"],
+    ["src/application/bad.ts", 'void import("../simulation/verticalSlice4.js");', "src/simulation/verticalSlice4.ts", "compiler-owned VS4 translation"],
+    ["ui/bad.tsx", 'void import(moduleName);', "src/state/index.ts", "unresolved module reference"],
+  ];
+  for (const [file, source, target, expected] of additionalCases) {
+    const errors = validateSources(new Map([[file, source], [target, "export {};"]]));
+    if (!errors.some((error) => error.includes(expected)))
+      throw new Error(`Architecture validator self-test failed: ${expected}`);
+  }
+  const allowed = validateSources(new Map([
+    ["ui/allowed.tsx", 'void import("../src/application/allowed.js"); new URL("./worker.ts", import.meta.url);'],
+    ["ui/worker.ts", "export {};"],
+    ["src/application/allowed.ts", 'import "../model/a.js";'],
+    ["src/model/a.ts", 'export const later = () => import("./b.js");'],
+    ["src/model/b.ts", 'import "./a.js";'],
+    ["src/state/types.ts", 'type Context = import("../simulation/run.js").RunContext;'],
+    ["src/simulation/run.ts", 'import type { State } from "../state/types.js";'],
+    ["src/application/compiler/allowed.ts", 'type Input = import("../../simulation/verticalSlice2.js").VerticalSlice2Input;'],
+    ["src/simulation/verticalSlice2.ts", "export interface VerticalSlice2Input {}"],
+  ]));
+  if (allowed.length) throw new Error(`Architecture validator self-test failed: valid deferred/type/worker references: ${allowed.join(", ")}`);
+
 }
 
 export async function validateRepository(root = defaultRoot) {
-  return validateSources(await readTypeScriptFiles(root));
+  return [...validateSources(await readTypeScriptFiles(root)), ...await validateNavigationRepository(root)];
 }
 
 if (path.resolve(process.argv[1] ?? "") === scriptPath) {
   runSelfTests();
+  runNavigationSelfTests();
   const errors = await validateRepository();
   if (errors.length > 0) {
     console.error(
@@ -638,7 +743,7 @@ if (path.resolve(process.argv[1] ?? "") === scriptPath) {
     process.exitCode = 1;
   } else {
     console.log(
-      "Architecture validation passed: application boundaries, engine/UI direction, internal facade isolation, lower-layer isolation, primitive accounting/state authority, facade shape, browser isolation, and runtime acyclicity are enforced (type-only imports are excluded from runtime cycles). Self-tests passed.",
+      "Architecture validation passed: application boundaries, engine/UI direction, internal facade isolation, lower-layer isolation, primitive accounting/state authority, facade shape, browser isolation, static runtime acyclicity, literal nonstatic layer references, and checked-in guidance budgets/navigation are enforced (type-only/deferred references do not establish synchronous cycles). Self-tests passed; native instruction delivery is not certified.",
     );
   }
 }
