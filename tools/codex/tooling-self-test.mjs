@@ -544,7 +544,21 @@ for (const published of [true, false]) {
     "prepared Stop closes with the same exact ref rules");
   assertOnePreparedRead(f);
   const fresh = { session_id: "combined-ref-fresh" };
+  const runtime = path.join(f.repository, ".codex/runtime");
+  const oldPointer = JSON.parse(fs.readFileSync(path.join(runtime, "latest-task.json")));
+  const oldReceiptPath = path.join(runtime, oldPointer.path);
+  const oldBytes = fs.readFileSync(oldReceiptPath);
+  resetRemoteTrace(f);
   assert(f.start(fresh).hookSpecificOutput, "fresh session prepares from the stopped checkpoint");
+  assertOnePreparedRead(f);
+  const newPointer = JSON.parse(fs.readFileSync(path.join(runtime, "latest-task.json")));
+  const newBytes = fs.readFileSync(path.join(runtime, newPointer.path));
+  const newState = JSON.parse(newBytes);
+  assert(newState.PREPARED && !newState.ACTIVE && newState.BASE_HEAD === before.head &&
+    /^[a-f0-9]{64}$/.test(newState.PREPARED_INDEX_SHA256) &&
+    createHash("sha256").update(newBytes).digest("hex") === newPointer.sha256 &&
+    fs.readFileSync(oldReceiptPath).equals(oldBytes) && JSON.stringify(f.snapshot()) === JSON.stringify(before),
+    "fresh prompt pins clean checkpoint and preserves closed historical receipt");
   resetRemoteTrace(f);
   const admitted = f.entry({ extra: fresh });
   assert(admitted.status === 0 && JSON.stringify(JSON.parse(admitted.stdout)) === "{}",
@@ -558,6 +572,82 @@ for (const published of [true, false]) {
     createHash("sha256").update(record).digest("hex") === pointer.sha256 &&
     JSON.stringify(f.snapshot()) === JSON.stringify(before),
     "one live ref observation preserves checkpoint and durable ACTIVE acknowledgement");
+}
+
+// Closed published prompt must not accept the unpublished-main fallback,
+// malformed or incomplete observations, or a changed local checkpoint.
+{
+  const f = recoveryFixture({ initial: "prepared" });
+  assert(f.invoke("Stop", { last_assistant_message: stoppedMessage }).continue === true,
+    "closed published negative fixture stops");
+  const runtime = path.join(f.repository, ".codex/runtime");
+  const latest = path.join(runtime, "latest-task.json");
+  const pointer = fs.readFileSync(latest, "utf8");
+  const recordPath = path.join(runtime, JSON.parse(pointer).path);
+  const receipt = fs.readFileSync(recordPath);
+  const before = f.snapshot();
+  const head = before.head;
+  const previous = f.git("rev-parse", "HEAD^");
+  const remoteBefore = f.git("ls-remote", "--refs", "origin", admissionRef, admissionMain);
+  const featureRow = head + "\t" + admissionRef + "\n";
+  const mainRow = head + "\t" + admissionMain + "\n";
+  const shim = path.join(f.directory, "bin/git");
+  fs.writeFileSync(shim, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PFM_TEST_GIT_LOG"\n' +
+    'if [ "$1" = ls-remote ]; then\n' +
+    '  if [ "$PFM_TEST_REMOTE_STALL" = 1 ]; then exec sleep 60; fi\n' +
+    '  if [ -n "$PFM_TEST_REMOTE_DRIFT" ]; then printf "// drift\\n" >> "$PFM_TEST_REMOTE_DRIFT"; fi\n' +
+    '  printf "%s" "$PFM_TEST_REMOTE_REPLY"; exit "$PFM_TEST_REMOTE_STATUS"\nfi\n' +
+    'exec "' + realGit + '" "$@"\n', { mode: 0o755 });
+  const fresh = { prompt: "PFM_TASK_ISSUE: 85", session_id: "closed-fresh", turn_id: "second" };
+  const assertReceiptPreserved = () => assert(fs.readFileSync(latest, "utf8") === pointer &&
+    fs.readFileSync(recordPath).equals(receipt) && !fs.existsSync(path.join(runtime, "closed-fresh-second.json")),
+    "closed prompt refusal preserves pointer, closed receipt and absence of new grant");
+  const assertPreserved = () => {
+    assertReceiptPreserved();
+    assert(JSON.stringify(f.snapshot()) === JSON.stringify(before), "closed prompt refusal preserves Git");
+  };
+  for (const [label, reply, status] of [
+    ["transport failure", featureRow, 128],
+    ["missing ref exit", featureRow, 2],
+    ["empty success", "", 0],
+    ["main cannot substitute for published feature", mainRow, 0],
+    ["malformed SHA", "invalid\t" + admissionRef + "\n", 0],
+    ["unterminated response", featureRow.trimEnd(), 0],
+    ["duplicate feature", featureRow + featureRow, 0],
+    ["duplicate main", featureRow + mainRow + mainRow, 0],
+    ["unexpected ref", featureRow + head + "\trefs/heads/unexpected\n", 0],
+    ["stale feature", previous + "\t" + admissionRef + "\n" + mainRow, 0],
+  ]) {
+    resetRemoteTrace(f);
+    const result = f.invoke("UserPromptSubmit", fresh,
+      { PFM_TEST_REMOTE_REPLY: reply, PFM_TEST_REMOTE_STATUS: String(status) });
+    assert(result.decision === "block", "closed prompt rejects " + label);
+    assertOnePreparedRead(f);
+    assertPreserved();
+  }
+  resetRemoteTrace(f);
+  const timeout = f.invoke("UserPromptSubmit", fresh, { PFM_TEST_REMOTE_STALL: "1" });
+  assert(timeout.decision === "block" && timeout.reason.includes("HOOK_GIT_DEADLINE"),
+    "closed prompt's live ref query remains bounded");
+  assertOnePreparedRead(f);
+  assertPreserved();
+
+  const allowedPath = path.join(f.repository, "src/allowed.ts");
+  const original = fs.readFileSync(allowedPath);
+  resetRemoteTrace(f);
+  const drift = f.invoke("UserPromptSubmit", fresh, { PFM_TEST_REMOTE_REPLY: featureRow,
+    PFM_TEST_REMOTE_STATUS: "0", PFM_TEST_REMOTE_DRIFT: allowedPath });
+  assert(drift.decision === "block" && drift.reason.includes("STATE_DIRTY"),
+    "closed prompt rechecks the pinned local checkpoint before saving");
+  assertOnePreparedRead(f);
+  assertReceiptPreserved();
+  assert(f.git("rev-parse", "HEAD") === before.head &&
+    fs.readFileSync(allowedPath, "utf8").includes("// drift"), "drift is preserved, not reset");
+  fs.writeFileSync(allowedPath, original);
+  assertPreserved();
+  assert(f.git("ls-remote", "--refs", "origin", admissionRef, admissionMain) === remoteBefore,
+    "negative closed prompt never mutates origin");
+  f.assertNoUnsafeCommands();
 }
 
 {
@@ -1218,7 +1308,8 @@ for (const tamper of ["pointer", "state"]) {
 
 // A fresh closed checkpoint on a clean LINKED worktree self-heals after a
 // remote fast-forward, without deleting receipts or asking the PM to bootstrap.
-{
+// A post-effect observation failure must instead preserve the ff and closed receipt.
+for (const postEffectDrift of [false, true]) {
   const f = recoveryFixture();
   f.git('switch', '-c', 'codex/secondary-worktree-owner');
   const linked = path.join(path.dirname(f.repository), 'linked-clean-checkpoint');
@@ -1229,7 +1320,8 @@ for (const tamper of ["pointer", "state"]) {
     input: JSON.stringify({ cwd: linked, session_id: 'linked-old', turn_id: 'first',
       hook_event_name: event, ...extra }),
     env: { PFM_POLICY_TEST_ORIGIN: 'https://github.com/bensmullen/personal-finance-app.git',
-      PFM_POLICY_TEST_ISSUE_BODY_FILE: f.issue },
+      PFM_POLICY_TEST_ISSUE_BODY_FILE: f.issue,
+      PFM_TEST_GIT_LOG: f.log, PATH: path.join(f.directory, "bin") + path.delimiter + process.env.PATH },
   }).stdout);
   const start = invokeLinked('UserPromptSubmit', { prompt: 'PFM_TASK_ISSUE: 85' });
   assert(start.hookSpecificOutput?.additionalContext.includes('authorization accepted'),
@@ -1245,11 +1337,38 @@ for (const tamper of ["pointer", "state"]) {
     '-p', head, '-m', 'remote ChatGPT patch']).stdout.trim();
   mustRun('git', ['-C', linked, 'push', 'origin',
     advanced + ':refs/heads/codex/policy-self-test']);
+  const pointerPath = path.join(linked, ".codex/runtime/latest-task.json");
+  const oldPointer = fs.readFileSync(pointerPath, "utf8");
+  if (postEffectDrift) {
+    // First observation sees actual origin. Inject a stale feature response
+    // only on the second observation, after the fetch/ff effect.
+    fs.writeFileSync(path.join(f.directory, "bin/git"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PFM_TEST_GIT_LOG"\n' +
+      'if [ "$1" = ls-remote ] && [ "$(grep -c \'^ls-remote \' "$PFM_TEST_GIT_LOG")" -eq 2 ]; then\n' +
+      '  printf "%s\\t%s\\n" "' + head + '" "' + admissionRef + '"; exit 0\nfi\n' +
+      'exec "' + realGit + '" "$@"\n', { mode: 0o755 });
+  }
+  resetRemoteTrace(f);
   const resumed = invokeLinked('UserPromptSubmit', {
     prompt: 'PFM_TASK_ISSUE: 85', session_id: 'linked-new', turn_id: 'second',
   });
-  assert(resumed.hookSpecificOutput?.additionalContext.includes('authorization accepted'),
-    'safe external ff must be automatically reconciled for closed linked checkpoint');
+  const calls = fs.readFileSync(f.log, "utf8").split("\n");
+  const expected = "ls-remote --exit-code --refs origin " + admissionRef + " " + admissionMain;
+  const firstRead = calls.indexOf(expected);
+  const secondRead = calls.lastIndexOf(expected);
+  const fetchIndex = calls.findIndex(line => line.startsWith("fetch --no-tags origin "));
+  const ffIndex = calls.findIndex(line => line.startsWith("merge --ff-only "));
+  assert(JSON.stringify(remoteCalls(f)) === JSON.stringify([expected, expected]) &&
+    firstRead < fetchIndex && fetchIndex < ffIndex && ffIndex < secondRead,
+    "drift reconciliation retains distinct exact pre- and post-effect observations, without a third read");
+  if (postEffectDrift) {
+    assert(resumed.decision === "block" && resumed.reason.includes("closed task checkpoint") &&
+      fs.readFileSync(pointerPath, "utf8") === oldPointer &&
+      !fs.existsSync(path.join(linked, ".codex/runtime/linked-new-second.json")),
+      "post-effect ref mismatch holds with old closed receipt and no fresh authorization");
+  } else {
+    assert(resumed.hookSpecificOutput?.additionalContext.includes('authorization accepted'),
+      'safe external ff must be automatically reconciled for closed linked checkpoint');
+  }
   assert(linkedGit('rev-parse', 'HEAD') === advanced &&
     linkedGit('rev-parse', '@{u}') === advanced &&
     linkedGit('status', '--porcelain=v1') === '',

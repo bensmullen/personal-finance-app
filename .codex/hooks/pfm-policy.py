@@ -790,51 +790,53 @@ def checkpoint(root, state, incoming=None):
     return None
 
 
-def clean_closed_checkpoint(root, target):
-    """Prove a closed receipt's branch is synchronized; ff-only self-heal when safe.
+def clean_closed_checkpoint(root, state):
+    """Prepare the exact published checkpoint, reconciling only safe drift.
 
-    Never repair an active owner, untrusted branch, dirty worktree, missing
-    receipt, unexpected upstream, Git operation, or divergence.
+    A synchronized closed branch needs one live observation in this prompt
+    transaction. A fetch/fast-forward crosses an effect boundary and must
+    have its own subsequent live observation. Never reuse either observation
+    for first-write admission or any later turn.
     """
-    head = git_value(["rev-parse", "HEAD"], root)
-    previous = {"BASE_HEAD": head, "TARGET_BRANCH": target}
-    if prepared_local_error(root, previous, capture_index=True) or not tracking_configuration_matches(root, target):
+    target = state["TARGET_BRANCH"]
+    head = state["BASE_HEAD"]
+    if prepared_local_error(root, state, capture_index=True) or not tracking_configuration_matches(root, target):
         return False
     ok, _ = safe_push(f"git push origin {target}", root, target)
     if not ok:
         return False
-    upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
-    if upstream != f"origin/{target}":
+    if git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root) != f"origin/{target}":
         return False
-    live = run_git(["ls-remote", "--exit-code", "origin", f"refs/heads/{target}"], root)
-    remote_fields = live.stdout.split()
-    if (live.returncode or len(remote_fields) != 2 or
-            remote_fields[1] != f"refs/heads/{target}"):
+    ref = f"refs/heads/{target}"
+    refs = prepared_remote_refs(root, target)
+    if refs is None or ref not in refs:
         return False
-    remote_head = remote_fields[0]
-    if head != remote_head or git_value(["rev-parse", "@{u}"], root) != head:
-        # Existing bootstraps do this manually. Only a linked, clean, closed
-        # task worktree may take the exact same non-destructive path in-hook.
-        if not is_linked_worktree(root):
-            return False
-        fetched = run_git(["fetch", "--no-tags", "origin",
-                           f"refs/heads/{target}:refs/remotes/origin/{target}"], root)
-        if fetched.returncode or git_value(["rev-parse", "@{u}"], root) != remote_head:
-            return False
-        if prepared_local_error(root, previous):
-            return False
-        if run_git(["merge-base", "--is-ancestor", head, remote_head], root).returncode:
-            return False
-        if run_git(["merge", "--ff-only", f"refs/remotes/origin/{target}"], root).returncode:
-            return False
-    if prepared_local_error(root, {"BASE_HEAD": remote_head, "TARGET_BRANCH": target}):
+    remote_head = refs[ref]
+    if head == remote_head and git_value(["rev-parse", "@{u}"], root) == head:
+        return True
+    # Only a linked, clean, closed worktree may take the non-destructive
+    # fetch/ff-only path. Preserve the original local index pin until merge.
+    if not is_linked_worktree(root):
         return False
-    final = run_git(["ls-remote", "--exit-code", "origin", f"refs/heads/{target}"], root)
-    return (current_branch(root) == target and
-            git_value(["rev-parse", "HEAD"], root) == remote_head and
-            git_value(["rev-parse", "@{u}"], root) == remote_head and
-            final.returncode == 0 and
-            final.stdout.split() == [remote_head, f"refs/heads/{target}"])
+    fetched = run_git(["fetch", "--no-tags", "origin",
+                       f"refs/heads/{target}:refs/remotes/origin/{target}"], root)
+    if fetched.returncode or git_value(["rev-parse", "@{u}"], root) != remote_head:
+        return False
+    if prepared_local_error(root, state) or not tracking_configuration_matches(root, target):
+        return False
+    if run_git(["merge-base", "--is-ancestor", head, remote_head], root).returncode:
+        return False
+    if run_git(["merge", "--ff-only", f"refs/remotes/origin/{target}"], root).returncode:
+        return False
+    state["BASE_HEAD"] = remote_head
+    state.pop("PREPARED_INDEX_SHA256", None)
+    if prepared_local_error(root, state, capture_index=True):
+        return False
+    ok, _ = safe_push(f"git push origin {target}", root, target)
+    if not ok or not tracking_configuration_matches(root, target):
+        return False
+    final = prepared_remote_refs(root, target)
+    return final is not None and final.get(ref) == remote_head
 
 
 def prepared_local_error(root, state, capture_index=False):
@@ -859,6 +861,24 @@ def prepared_local_error(root, state, capture_index=False):
     return None
 
 
+def prepared_remote_refs(root, target):
+    ref = f"refs/heads/{target}"
+    main_ref = "refs/heads/main"
+    # One live observation, not two sequential network exchanges. Absence of
+    # the feature is established only by a successful, complete ref response.
+    remote = run_git(["ls-remote", "--exit-code", "--refs", "origin", ref, main_ref], root, bounded=True)
+    if remote.returncode or not remote.stdout.endswith("\n"):
+        return None
+    refs = {}
+    for row in remote.stdout[:-1].split("\n"):
+        sha, separator, name = row.partition("\t")
+        if (separator != "\t" or not re.fullmatch(r"[a-f0-9]{40}", sha) or
+                name not in {ref, main_ref} or name in refs):
+            return None
+        refs[name] = sha
+    return refs
+
+
 def prepared_checkpoint_error(root, state, capture_index=False):
     error = prepared_local_error(root, state, capture_index=capture_index)
     if error:
@@ -873,19 +893,10 @@ def prepared_checkpoint_error(root, state, capture_index=False):
     upstream = git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root)
     ref = f"refs/heads/{target}"
     main_ref = "refs/heads/main"
-    # One live observation, not two sequential network exchanges. Absence of
-    # the feature is established only by a successful, complete ref response.
-    remote = run_git(["ls-remote", "--exit-code", "--refs", "origin", ref, main_ref], root, bounded=True)
     mismatch = "prepared branch is not at its published head or unpublished bootstrap base"
-    if remote.returncode or not remote.stdout.endswith("\n"):
+    refs = prepared_remote_refs(root, target)
+    if refs is None:
         return mismatch
-    refs = {}
-    for row in remote.stdout[:-1].split("\n"):
-        sha, separator, name = row.partition("\t")
-        if (separator != "\t" or not re.fullmatch(r"[a-f0-9]{40}", sha) or
-                name not in {ref, main_ref} or name in refs):
-            return mismatch
-        refs[name] = sha
     if upstream and (upstream != f"origin/{target}" or git_value(["rev-parse", "@{u}"], root) != head):
         return "prepared branch has unexpected upstream or unpublished commits"
     if ref in refs:
@@ -1857,8 +1868,9 @@ def user_prompt(payload, root):
     closed_owner = owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED")
     unpublished_closed_base = (closed_owner and owner["BASE_HEAD"] == state["BASE_HEAD"] and
                                not git_value(["rev-parse", "@{u}"], root))
-    if closed_owner and not dirty and not unpublished_closed_base:
-        if not clean_closed_checkpoint(root, target):
+    closed_published = closed_owner and not dirty and not unpublished_closed_base
+    if closed_published:
+        if not clean_closed_checkpoint(root, state):
             emit({"decision": "block", "reason": (
                 "STATE_RECOVERY_REQUIRED: closed task checkpoint is not proven clean and "
                 "synchronized with the live origin branch. Preserve receipts and work; "
@@ -1888,8 +1900,25 @@ def user_prompt(payload, root):
             return
         state["BASE_HEAD"] = git_value(["rev-parse", "HEAD"], root)
     if not prior:
-        state["BASE_HEAD"] = git_value(["rev-parse", "HEAD"], root)
-        error = prepared_checkpoint_error(root, state, capture_index=True)
+        if closed_published:
+            # Same locked authorization transaction: the exact live ref
+            # observation already succeeded. Recheck the pinned local state,
+            # origin/tracking configuration and historical receipt before save.
+            error = prepared_local_error(root, state)
+            if not error:
+                ok, reason = safe_push(f"git push origin {target}", root, target)
+                if not ok:
+                    error = reason
+            if not error and (
+                    not tracking_configuration_matches(root, target) or
+                    git_value(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], root) != f"origin/{target}" or
+                    git_value(["rev-parse", "@{u}"], root) != state["BASE_HEAD"]):
+                error = "closed task tracking changed during authorization"
+            if not error and prior_state(root, include_closed=True) != owner:
+                error = "closed task receipt changed during authorization"
+        else:
+            state["BASE_HEAD"] = git_value(["rev-parse", "HEAD"], root)
+            error = prepared_checkpoint_error(root, state, capture_index=True)
         if error:
             reason = "closed task checkpoint: " if closed_owner else ""
             emit({"decision": "block", "reason": "STATE_RECOVERY_REQUIRED: " + reason + error})
