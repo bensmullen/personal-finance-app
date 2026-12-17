@@ -1,7 +1,8 @@
-import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { publication, setupMediator, worker } from "./fixtures/goalFramework/mediator/harness.js";
+import { branch, publication, setupMediator, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
 const { runOfflineAppServer } = await import(new URL("codex-app-server.mjs", adapters).href);
@@ -28,11 +29,12 @@ function server(f: Fixture, options: {
   let active = 0;
   let maximumActive = 0;
   let next = 0;
+  const settlement: string[] = [];
   const emit = (chunk: Chunk | null) => deliver ? deliver(chunk) : chunks.push(chunk);
   const raw = (data: string, stream: Chunk["stream"] = "stdout") => emit({ stream, bytes: Buffer.from(data) });
   const packet = (...values: unknown[]) => raw(values.map((value) => JSON.stringify(value) + "\n").join(""));
-  const complete = (status = "completed") => ({
-    method: "turn/completed", params: { threadId: worker.threadId, turn: { ...turn, status } },
+  const complete = (status = "completed", items: RecordValue[] = []) => ({
+    method: "turn/completed", params: { threadId: worker.threadId, turn: { ...turn, status, items } },
   });
   function operation(index: number) {
     const step = publication[index]!;
@@ -67,6 +69,32 @@ function server(f: Fixture, options: {
     } else if (options.fault === "unknown-args") {
       packet(start, reply, { ...first.call, params: { ...first.call.params,
         arguments: { ...first.call.params.arguments, ref: "main" } } });
+    } else if (["missing-item-type", "unknown-item-type", "extra-item-field", "wrong-item-namespace",
+      "wrong-item-digest", "wrong-rpc-digest"].includes(options.fault ?? "")) {
+      const item: RecordValue = { ...first.item };
+      if (options.fault === "missing-item-type") delete item.type;
+      if (options.fault === "unknown-item-type") item.type = "unknown";
+      if (options.fault === "extra-item-field") item.rpcId = first.call.id;
+      if (options.fault === "wrong-item-namespace") item.namespace = "other";
+      if (options.fault === "wrong-item-digest" || options.fault === "wrong-rpc-digest") {
+        item.arguments = { patch: "different valid argument" };
+      }
+      const event = { ...first.start, params: { ...first.start.params, item } };
+      packet(start, reply, ...(options.fault === "wrong-rpc-digest" ? [event, first.call] : [first.call, event]));
+    } else if (options.fault === "item-cap" || options.fault === "existing-at-cap") {
+      const starts = Array.from({ length: 31 }, (_, index) => ({
+        ...first.start, params: { ...first.start.params, item: { ...first.item, id: "item-" + index } },
+      }));
+      packet(start, reply, first.start, ...starts, ...(options.fault === "item-cap" ?
+        [{ ...first.start, params: { ...first.start.params, item: { ...first.item, id: "overflow-item" } } }] :
+        [first.call, complete()]));
+    } else if (options.fault === "premature-terminal") {
+      packet(start, reply, first.start, first.call, complete());
+    } else if (options.fault === "item-without-rpc") {
+      packet(start, reply, first.start, complete());
+    } else if (options.fault === "foreign-resolved-rpc") {
+      packet(start, reply, first.start, first.call, { method: "serverRequest/resolved",
+        params: { threadId: worker.threadId, requestId: String(first.call.id) } });
     } else if (options.fault === "stderr") {
       raw("x".repeat(33 * 1024), "stderr");
     } else if (options.fault === "line") {
@@ -124,10 +152,27 @@ function server(f: Fixture, options: {
       } else if (message.result?.success === true) {
         const index = message.id - 50;
         const { item } = operation(index);
+        const completedItem = { ...item, status: "completed", ...message.result };
+        const resolved = { method: "serverRequest/resolved",
+          params: { threadId: worker.threadId, requestId: message.id } };
+        if (options.fault === "duplicate-resolved-rpc") {
+          packet(resolved, resolved);
+          return;
+        }
+        packet(resolved);
+        if (options.fault === "foreign-completed-item" || options.fault === "different-completed-item") {
+          packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
+            item: options.fault === "foreign-completed-item" ? { ...completedItem, id: "foreign-call" } :
+              { ...completedItem, arguments: { patch: "different valid argument" } } } });
+          return;
+        }
         packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
-          item: { ...item, status: "completed", ...message.result } } });
-        if (index === publication.length - 1) {
-          packet(complete());
+          item: completedItem } });
+        if (options.fault === "duplicate-terminal-item") {
+          packet(complete("completed", [completedItem, completedItem]));
+          emit(null);
+        } else if (index === publication.length - 1) {
+          packet(complete("completed", [completedItem]));
           emit(null);
         } else if (next === index + 1) {
           const following = operation(next++);
@@ -137,7 +182,11 @@ function server(f: Fixture, options: {
     },
     async shutdown() {
       const groupEmpty = await f.joinWork();
-      return { processExited: true, groupEmpty: groupEmpty && options.cleanup !== false, settled: true };
+      const afterClose = received.some(({ method }) => method === "close");
+      settlement.push(afterClose ? "post-close" : "pre-close");
+      return { processExited: true,
+        groupEmpty: groupEmpty && options.cleanup !== false && !(afterClose && options.fault === "residual-close-group"),
+        settled: true };
     },
   };
   const mediator = async (request: RecordValue, signal: AbortSignal) => {
@@ -145,17 +194,40 @@ function server(f: Fixture, options: {
     active++;
     maximumActive = Math.max(maximumActive, active);
     try {
+      if (options.fault === "terminal-during-effect" && request.tool === "patch") {
+        packet(complete());
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => setImmediate(resolve), { once: true });
+        });
+        throw new Error("fixture effect cancelled before writing");
+      }
+      if (request.method === "close") {
+        if (options.fault === "rejected-close") throw new Error("fixture port rejected before close");
+        if (options.fault === "held-close") return { status: "held", reason: "MEDIATOR_PROCESS_UNVERIFIED" };
+        if (options.fault === "unreaped-close") return { status: "held", reason: "MEDIATOR_CLEANUP_UNVERIFIED" };
+        if (options.fault === "invalid-close") return { status: "published", authorization: request.authorization };
+        if (options.fault === "timed-out-close") {
+          await new Promise<void>((resolve) => {
+            signal.addEventListener("abort", () => setImmediate(resolve), { once: true });
+          });
+          throw new Error("fixture close cancelled after caller deadline");
+        }
+      }
       const result = await f.invoke(request, signal);
       if (options.fault === "cancel" && request.method === "prepare") options.controller?.abort();
       if ((options.fault === "lost-commit" && request.tool === "commit") ||
           (options.fault === "lost-push" && request.tool === "push") ||
           (options.fault === "lost-pr" && request.tool === "create_draft_pr")) return { result: "lost acknowledgement" };
+      if (options.fault === "lost-close" && request.method === "close" && result.status === "published") {
+        throw new Error("fixture acknowledgement lost after closure");
+      }
       return result;
     } finally { active--; }
   };
   const run = (wallMs = 45_000) => runOfflineAppServer({ task, transport, mediator, wallMs,
-    cleanupMs: 2500, signal: options.controller?.signal ?? new AbortController().signal });
-  return { task, run, writes, received, maximumActive: () => maximumActive };
+    cleanupMs: options.fault === "timed-out-close" ? 250 : 2500,
+    signal: options.controller?.signal ?? new AbortController().signal });
+  return { task, run, writes, received, settlement, active: () => active, maximumActive: () => maximumActive };
 }
 
 describe("offline 0.172.0 app-server profile", () => {
@@ -163,8 +235,18 @@ describe("offline 0.172.0 app-server profile", () => {
     const f = setupMediator();
     try {
       const fixture = server(f, { batch: true });
-      expect(await fixture.run()).toMatchObject({ status: "OFFLINE_CHECKPOINT", terminal: "completed",
-        head: f.gitRoot("rev-parse", "@{u}") });
+      const result = await fixture.run();
+      expect(result, result.reason).toMatchObject({ status: "OFFLINE_CHECKPOINT", terminal: "completed" });
+      const after = f.observe();
+      expect(result.head).toBe(after.head);
+      expect(f.gitRoot("rev-parse", "@{u}")).toBe(after.head);
+      expect(after.remote.split("\n")).toContain(after.head + "\trefs/heads/" + branch);
+      expect(after.worktree).toBe("");
+      const pointer = f.pointer();
+      const stateBytes = readFileSync(join(f.runtime, pointer.path));
+      expect(createHash("sha256").update(stateBytes).digest("hex")).toBe(pointer.sha256);
+      expect(fixture.settlement).toEqual(["pre-close", "post-close"]);
+      expect(fixture.active()).toBe(0);
       expect(fixture.maximumActive()).toBe(1);
       expect(fixture.received.map(({ method, tool }) => tool ?? method)).toEqual([
         "prepare", "patch", "stage", "commit", "push", "create_draft_pr", "finish", "close",
@@ -174,7 +256,8 @@ describe("offline 0.172.0 app-server profile", () => {
         dynamicTools: [{ type: "namespace", name: "pfm" }] });
       expect(start?.params.dynamicTools[0].tools.map(({ name }: { name: string }) => name))
         .toEqual(publication.map(({ tool }) => tool));
-      expect(f.receipt()).toMatchObject({ STOP_DISPOSITION: "published", ADMISSION_TOOL_USE_ID: "tool-call-0",
+      expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: false, CLOSED_HEAD: after.head,
+        STOP_DISPOSITION: "published", ADMISSION_TOOL_USE_ID: "tool-call-0",
         MEDIATOR: { transport: worker, phase: "finish" } });
     } finally { await f.dispose(); }
   }, 50_000);
@@ -184,6 +267,12 @@ describe("offline 0.172.0 app-server profile", () => {
     ["native-item", "APP_SERVER_ITEM_UNSUPPORTED"], ["wrong-thread", "APP_SERVER_THREAD_IDENTITY"],
     ["wrong-turn", "APP_SERVER_TURN_IDENTITY"], ["duplicate-call", "APP_SERVER_CALL_IDENTITY"],
     ["duplicate-rpc", "APP_SERVER_CALL_IDENTITY"], ["unknown-args", "APP_SERVER_ARGUMENTS_REFUSED"],
+    ["missing-item-type", "APP_SERVER_ITEM_UNSUPPORTED"], ["unknown-item-type", "APP_SERVER_ITEM_UNSUPPORTED"],
+    ["extra-item-field", "APP_SERVER_PROTOCOL_UNSUPPORTED"], ["wrong-item-namespace", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
+    ["wrong-item-digest", "APP_SERVER_CALL_IDENTITY"], ["wrong-rpc-digest", "APP_SERVER_CALL_IDENTITY"],
+    ["item-cap", "APP_SERVER_CALL_IDENTITY"], ["existing-at-cap", "APP_SERVER_TURN_STATE"],
+    ["item-without-rpc", "APP_SERVER_CALL_STATE"], ["foreign-resolved-rpc", "APP_SERVER_CALL_IDENTITY"],
+    ["premature-terminal", "APP_SERVER_TURN_STATE"],
     ["stderr", "APP_SERVER_STDERR_LIMIT"], ["line", "APP_SERVER_LINE_LIMIT"], ["aggregate", "APP_SERVER_STDOUT_LIMIT"],
     ["deadline", "APP_SERVER_DEADLINE"], ["writable", "APP_SERVER_EFFECTIVE_POLICY_CHANGED"],
   ])("holds %s before mediation", async (fault, reason) => {
@@ -196,6 +285,36 @@ describe("offline 0.172.0 app-server profile", () => {
       expect(f.observe()).toEqual(before);
     } finally { await f.dispose(); }
   }, 10_000);
+
+  it.each([
+    ["foreign-completed-item", "APP_SERVER_CALL_STATE"],
+    ["different-completed-item", "APP_SERVER_CALL_IDENTITY"],
+    ["duplicate-terminal-item", "APP_SERVER_CALL_IDENTITY"],
+    ["duplicate-resolved-rpc", "APP_SERVER_CALL_IDENTITY"],
+  ])("holds %s after a single admitted patch", async (fault, reason) => {
+    const f = setupMediator();
+    try {
+      const before = f.observe();
+      const fixture = server(f, { fault });
+      expect(await fixture.run()).toMatchObject({ status: "HELD", reason, cleanup: "verified" });
+      expect(fixture.received.map(({ tool, method }) => tool ?? method)).toEqual(["prepare", "patch"]);
+      expect(f.receipt()).toMatchObject({ ACTIVE: true, MEDIATOR: { phase: "patch" } });
+      expect(f.observe()).toMatchObject({ head: before.head, index: before.index, remote: before.remote, content: "updated\n" });
+    } finally { await f.dispose(); }
+  }, 15_000);
+
+  it("holds a terminal received during an outstanding effect and joins that effect", async () => {
+    const f = setupMediator();
+    try {
+      const before = f.observe();
+      const fixture = server(f, { fault: "terminal-during-effect" });
+      expect(await fixture.run()).toMatchObject({ status: "HELD", reason: "APP_SERVER_TURN_STATE", cleanup: "verified" });
+      expect(fixture.received.map(({ tool, method }) => tool ?? method)).toEqual(["prepare", "patch"]);
+      expect(fixture.active()).toBe(0);
+      expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: true });
+      expect(f.observe()).toEqual(before);
+    } finally { await f.dispose(); }
+  }, 15_000);
 
   it.each(["missing", "invalid"])("holds on %s policy without a write", async (fault) => {
     const f = setupMediator({ fault });
@@ -224,6 +343,32 @@ describe("offline 0.172.0 app-server profile", () => {
       expect(existsSync(f.draftReceipt)).toBe(phase === "create_draft_pr");
     } finally { await f.dispose(); }
   }, 35_000);
+
+  it.each([
+    ["rejected-close", "APP_SERVER_CHECKPOINT_UNVERIFIED", "verified", false],
+    ["timed-out-close", "APP_SERVER_CHECKPOINT_UNVERIFIED", "verified", false],
+    ["invalid-close", "APP_SERVER_CHECKPOINT_UNVERIFIED", "verified", false],
+    ["held-close", "MEDIATOR_PROCESS_UNVERIFIED", "verified", false],
+    ["unreaped-close", "MEDIATOR_CLEANUP_UNVERIFIED", "unverified", false],
+    ["residual-close-group", "APP_SERVER_CLEANUP_UNVERIFIED", "unverified", true],
+    ["lost-close", "APP_SERVER_CHECKPOINT_UNVERIFIED", "verified", true],
+  ] as const)("holds %s with one close attempt and fresh settlement", async (fault, reason, cleanup, published) => {
+    const f = setupMediator();
+    try {
+      const fixture = server(f, { fault });
+      expect(await fixture.run()).toMatchObject({ status: "HELD", reason, cleanup, terminal: "completed" });
+      expect(fixture.received.map(({ method, tool }) => tool ?? method)).toEqual([
+        "prepare", "patch", "stage", "commit", "push", "create_draft_pr", "finish", "close",
+      ]);
+      expect(fixture.settlement).toEqual(["pre-close", "post-close"]);
+      expect(fixture.active()).toBe(0);
+      const { head, worktree, remote } = f.observe();
+      expect(worktree).toBe("");
+      expect(remote.split("\n")).toContain(head + "\trefs/heads/" + branch);
+      expect(f.receipt()).toMatchObject({ ACTIVE: !published, MEDIATOR: { phase: "finish" },
+        ...(published ? { STOP_DISPOSITION: "published", CLOSED_HEAD: head } : {}) });
+    } finally { await f.dispose(); }
+  }, 50_000);
 
   it("interrupts the matching turn and preserves a prepared receipt on abort", async () => {
     const f = setupMediator();

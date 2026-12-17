@@ -169,6 +169,11 @@ function withSignal(work, signal) {
   }), cancelled]).finally(() => signal.removeEventListener('abort', stop));
 }
 
+function mediatorReason(reason) {
+  return typeof reason === 'string' && /^MEDIATOR_[A-Z_]{1,64}$/.test(reason) ?
+    reason : 'APP_SERVER_MEDIATOR_REFUSED';
+}
+
 // This status is also used by the existing supervised dispatch boundary. No
 // fixture attestation or protocol exchange can satisfy either native witness.
 export function appServerNativeHold(runtime) {
@@ -180,8 +185,9 @@ export function appServerNativeHold(runtime) {
 /**
  * Drive the reviewed stdio profile against an offline, host-owned fixture.
  * receive(signal) yields bounded byte chunks tagged stdout or stderr, or null
- * at EOF. shutdown(signal) joins the transport and any outstanding mediator
- * operation, and independently observes the fixture's settlement.
+ * at EOF. shutdown(signal) is an idempotent, settlement-only port. Each call
+ * joins the transport and observes current process and group drainage,
+ * including mediator work started since the previous call.
  */
 export async function runOfflineAppServer({ task, transport, mediator, wallMs, cleanupMs, signal }) {
   let identity, turnId, authorization, pendingReply, effect, terminal, closed, failure;
@@ -191,9 +197,9 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
   let line = Buffer.alloc(0);
   const early = [];
   const queue = [];
-  const calls = new Map();
-  const requestIds = new Set();
+  const requests = new Map();
   const items = new Map();
+  const pendingWork = new Set();
   const stop = new AbortController();
   const output = [];
   let nextRead;
@@ -216,6 +222,18 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     check(turnId === value, 'APP_SERVER_TURN_IDENTITY');
   }
 
+  function callIdentity(callId, argumentDigest) {
+    const seen = items.get(callId);
+    if (seen) {
+      check(seen.argumentDigest === argumentDigest, 'APP_SERVER_CALL_IDENTITY');
+      return seen;
+    }
+    check(items.size < callLimit, 'APP_SERVER_CALL_IDENTITY');
+    const fresh = { argumentDigest };
+    items.set(callId, fresh);
+    return fresh;
+  }
+
   function item(value, lifecycle) {
     check(object(value) && id(value.id) && typeof value.type === 'string', 'APP_SERVER_ITEM_UNSUPPORTED');
     if (value.type !== 'dynamicToolCall') {
@@ -224,23 +242,21 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       check(fields(value, required, optional) && validate(value), 'APP_SERVER_ITEM_UNSUPPORTED');
       return;
     }
-    check(fields(value, 'arguments id namespace status tool', 'contentItems durationMs success') && value.namespace === 'pfm');
-    const argumentDigest = toolArguments(value.tool, value.arguments);
-    const seen = items.get(value.id) ?? { argumentDigest };
-    check(seen.argumentDigest === argumentDigest && items.size <= callLimit, 'APP_SERVER_CALL_IDENTITY');
-    const call = calls.get(value.id);
-    check(!call || call.argumentDigest === argumentDigest, 'APP_SERVER_CALL_IDENTITY');
+    check(fields(value, 'arguments id namespace status tool type', 'contentItems durationMs success') &&
+      value.namespace === 'pfm' && (value.durationMs == null || count(value.durationMs)));
+    const seen = callIdentity(value.id, toolArguments(value.tool, value.arguments));
     if (lifecycle === 'started') {
       check(!seen.started && !seen.done && value.status === 'inProgress' &&
         value.success == null && value.contentItems == null, 'APP_SERVER_CALL_STATE');
       seen.started = true;
     } else {
-      check(call?.response && value.status === 'completed' && value.success === true &&
-        canonicalJson(value.contentItems) === canonicalJson(call.response.contentItems) &&
+      const response = seen.call?.response;
+      check(response && value.status === 'completed' && value.success === response.success &&
+        Array.isArray(value.contentItems) &&
+        canonicalJson(value.contentItems) === canonicalJson(response.contentItems) &&
         (lifecycle !== 'completed' || !seen.done), 'APP_SERVER_CALL_STATE');
       seen.done = true;
     }
-    items.set(value.id, seen);
   }
 
   function dynamic(message) {
@@ -252,12 +268,12 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     useThread(params.threadId);
     useTurn(params.turnId);
     const argumentDigest = toolArguments(params.tool, params.arguments);
-    check(!requestIds.has(message.id) && !calls.has(params.callId) && calls.size < callLimit &&
-      (!items.has(params.callId) || items.get(params.callId).argumentDigest === argumentDigest), 'APP_SERVER_CALL_IDENTITY');
+    const seen = callIdentity(params.callId, argumentDigest);
+    check(!requests.has(message.id) && !seen.call, 'APP_SERVER_CALL_IDENTITY');
     const call = { method: 'call', callId: params.callId, rpcId: message.id, order: ++order,
       tool: params.tool, arguments: params.arguments, argumentDigest };
-    requestIds.add(message.id);
-    calls.set(params.callId, call);
+    requests.set(message.id, call);
+    seen.call = call;
     queue.push(call);
   }
 
@@ -283,9 +299,13 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
         'APP_SERVER_TURN_STATE');
       if (started) turnStarted = true;
       else {
-        for (const value of params.turn.items) item(value, 'terminal');
-        check([...calls.keys()].every((call) => items.get(call)?.done) &&
-          [...items.keys()].every((call) => calls.has(call)), 'APP_SERVER_CALL_STATE');
+        const terminalIds = new Set();
+        for (const value of params.turn.items) {
+          item(value, 'terminal');
+          check(!terminalIds.has(value.id), 'APP_SERVER_CALL_IDENTITY');
+          terminalIds.add(value.id);
+        }
+        check([...items.values()].every(({ call, done }) => call?.response && done), 'APP_SERVER_CALL_STATE');
         terminal = params.turn.status;
       }
       return;
@@ -307,8 +327,11 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       return;
     }
     if (method === 'serverRequest/resolved') {
-      check(fields(params, 'threadId requestId') && requestIds.has(params.requestId));
+      check(fields(params, 'threadId requestId') && rpcId(params.requestId));
       useThread(params.threadId);
+      const call = requests.get(params.requestId);
+      check(call?.response && !call.resolved, 'APP_SERVER_CALL_IDENTITY');
+      call.resolved = true;
       return;
     }
     if (method === 'thread/closed') {
@@ -390,11 +413,37 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     check(line.length <= lineLimit, 'APP_SERVER_LINE_LIMIT');
   }
 
+  function runPort(work, activeSignal) {
+    return withSignal(() => {
+      const pending = Promise.resolve().then(() => {
+        activeSignal.throwIfAborted();
+        return work();
+      });
+      pendingWork.add(pending);
+      const remove = () => pendingWork.delete(pending);
+      pending.then(remove, remove);
+      return pending;
+    }, activeSignal);
+  }
+
+  async function settlement(cleanup) {
+    try {
+      await withSignal(() => Promise.allSettled([...pendingWork]), cleanup);
+      const proof = await withSignal(() => transport.shutdown(cleanup), cleanup);
+      return fields(proof, 'processExited groupEmpty settled') && proof.processExited === true &&
+        proof.groupEmpty === true && proof.settled === true;
+    } catch {
+      return false;
+    }
+  }
+
+  const portError = (error) => ({ kind: 'error', error });
+
   async function flush(activeSignal) {
     for (const bytes of output.splice(0)) {
       outbound += Buffer.byteLength(bytes);
       check(outbound <= transcriptLimit, 'APP_SERVER_OUTPUT_LIMIT');
-      await withSignal(() => transport.send(bytes, activeSignal), activeSignal);
+      await runPort(() => transport.send(bytes, activeSignal), activeSignal);
     }
   }
 
@@ -402,16 +451,14 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     if (!identity || !threadStarted || !turnStarted || terminal || effect || (authorization && !queue.length)) return;
     const call = authorization ? queue.shift() : null;
     const command = call ? { ...call, ...identity, turnId, authorization } : { method: 'prepare', ...identity, turnId };
-    effect = withSignal(() => mediator(command, effectSignal), effectSignal)
-      .then((result) => ({ kind: 'effect', result, call }));
+    effect = runPort(() => mediator(command, effectSignal), effectSignal)
+      .then((result) => ({ kind: 'effect', result, call }), portError);
   }
 
   function acknowledge({ result, call }) {
     effect = undefined;
     if (fields(result, 'status reason') && result.status === 'held') {
-      const reason = typeof result.reason === 'string' && /^MEDIATOR_[A-Z_]{1,64}$/.test(result.reason) ?
-        result.reason : 'APP_SERVER_MEDIATOR_REFUSED';
-      throw new Hold(reason);
+      throw new Hold(mediatorReason(result.reason));
     }
     if (!call) {
       check(fields(result, 'status authorization') && result.status === 'prepared' && id(result.authorization),
@@ -427,11 +474,11 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
 
   async function interrupt(activeSignal) {
     const command = { id: 4, method: 'turn/interrupt', params: { threadId: identity.threadId, turnId } };
-    await withSignal(() => transport.send(JSON.stringify(command) + '\n', activeSignal), activeSignal);
+    await runPort(() => transport.send(JSON.stringify(command) + '\n', activeSignal), activeSignal);
     let acknowledged = false;
     let interrupted = null;
     while (!acknowledged || !interrupted) {
-      const chunk = await withSignal(() => transport.receive(activeSignal), activeSignal);
+      const chunk = await runPort(() => transport.receive(activeSignal), activeSignal);
       check(fields(chunk, 'stream bytes') && chunk.bytes instanceof Uint8Array);
       if (chunk.stream === 'stderr') {
         stderr += chunk.bytes.length;
@@ -476,10 +523,11 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     request(1, 'initialize', { clientInfo: { name: 'pfm-gf07', version: '1' }, capabilities: { experimentalApi: true } });
     while (!eof) {
       await flush(effectSignal);
-      nextRead ??= withSignal(() => transport.receive(effectSignal), effectSignal)
-        .then((chunk) => ({ kind: 'read', chunk }));
+      nextRead ??= runPort(() => transport.receive(effectSignal), effectSignal)
+        .then((chunk) => ({ kind: 'read', chunk }), portError);
       nextEffect();
       const event = await Promise.race(effect ? [nextRead, effect] : [nextRead]);
+      if (event.kind === 'error') throw event.error;
       if (event.kind === 'read') {
         nextRead = undefined;
         receive(event.chunk);
@@ -494,38 +542,45 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     // shutdown port must provide positive group drainage and settlement.
     if (Number.isSafeInteger(cleanupMs) && cleanupMs > 0 && cleanupMs <= 10_000 && typeof transport?.shutdown === 'function') {
       const cleanup = AbortSignal.timeout(cleanupMs);
-      try {
-        if (failure === abort && identity && turnId && !terminal) {
-          try {
-            terminal = await interrupt(AbortSignal.any([cleanup, AbortSignal.timeout(Math.max(1, Math.floor(cleanupMs / 2)))]));
-          } catch {
-            // A missing interrupt or terminal acknowledgement preserves the
-            // receipt; cleanup still needs its own proof.
-          }
+      if (failure === abort && identity && turnId && !terminal) {
+        try {
+          const interruptSignal = AbortSignal.any([cleanup, AbortSignal.timeout(Math.max(1, Math.floor(cleanupMs / 2)))]);
+          await withSignal(() => Promise.allSettled([...pendingWork]), interruptSignal);
+          terminal = await interrupt(interruptSignal);
+        } catch {
+          // A missing interrupt or terminal acknowledgement preserves the
+          // receipt; cleanup still needs its own proof.
         }
-        const proof = await withSignal(() => transport.shutdown(cleanup), cleanup);
-        closed = fields(proof, 'processExited groupEmpty settled') && proof.processExited === true &&
-          proof.groupEmpty === true && proof.settled === true;
-      } catch {
-        closed = false;
       }
+      closed = await settlement(cleanup);
     }
   }
-  if (!closed) return { status: 'HELD', reason: failure ?? 'APP_SERVER_CLEANUP_UNVERIFIED', cleanup: 'unverified' };
+  if (!closed || failure === 'MEDIATOR_CLEANUP_UNVERIFIED') {
+    return { status: 'HELD', reason: failure ?? 'APP_SERVER_CLEANUP_UNVERIFIED', cleanup: 'unverified' };
+  }
   if (failure) return { status: 'HELD', reason: failure, cleanup: 'verified', ...(terminal ? { terminal } : {}) };
   if (!authorization) return { status: 'HELD', reason: 'APP_SERVER_NO_MEDIATED_WRITER', cleanup: 'verified' };
+  let result;
+  let closeReason = 'APP_SERVER_CHECKPOINT_UNVERIFIED';
   try {
     const reconciliation = AbortSignal.any([AbortSignal.timeout(cleanupMs), signal]);
-    const result = await withSignal(() => mediator({ method: 'close', ...identity, turnId, authorization, terminal },
+    result = await runPort(() => mediator({ method: 'close', ...identity, turnId, authorization, terminal },
       reconciliation), reconciliation);
-    if (fields(result, 'status authorization head') && result.authorization === authorization &&
-        typeof result.head === 'string' && hexSha.test(result.head) &&
-        ((terminal === 'completed' && result.status === 'published') || result.status === 'blocked')) {
-      return { status: result.status === 'published' ? 'OFFLINE_CHECKPOINT' : 'HELD', terminal, head: result.head };
-    }
+    if (fields(result, 'status reason') && result.status === 'held') closeReason = mediatorReason(result.reason);
   } catch {
     // Closure acknowledgement can be lost after the receipt changed. Hold
     // without retry and let the owning host reconcile the durable record.
   }
-  return { status: 'HELD', reason: 'APP_SERVER_CHECKPOINT_UNVERIFIED', cleanup: 'verified' };
+  const settled = await settlement(AbortSignal.timeout(cleanupMs));
+  if (closeReason === 'MEDIATOR_CLEANUP_UNVERIFIED' || !settled) {
+    return { status: 'HELD', reason: closeReason === 'MEDIATOR_CLEANUP_UNVERIFIED' ?
+      closeReason : 'APP_SERVER_CLEANUP_UNVERIFIED', terminal, cleanup: 'unverified' };
+  }
+  if (signal.aborted) return { status: 'HELD', reason: abort, terminal, cleanup: 'verified' };
+  if (fields(result, 'status authorization head') && result.authorization === authorization &&
+      typeof result.head === 'string' && hexSha.test(result.head) &&
+      ((terminal === 'completed' && result.status === 'published') || result.status === 'blocked')) {
+    return { status: result.status === 'published' ? 'OFFLINE_CHECKPOINT' : 'HELD', terminal, head: result.head };
+  }
+  return { status: 'HELD', reason: closeReason, terminal, cleanup: 'verified' };
 }
