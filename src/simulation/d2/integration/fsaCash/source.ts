@@ -15,6 +15,7 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, type FsaIdentity, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { bindFsaYearChain, type FsaYearChainRequest } from "../../health/fsa/yearChain/index.js";
+import type { FsaEventContext, FsaEventReference } from "../healthShared/contracts.js";
 
 export interface FsaCashStamp { readonly publishedAt: Instant; readonly knownAt: Instant }
 export interface FsaCashOrder { readonly sequenceId: string; readonly position: number }
@@ -77,6 +78,7 @@ export interface FsaCashSource {
   /** Exact source-owner publication/availability for EVERY raw evidence record. */
   readonly provenance: readonly (FsaCashStamp & { readonly evidence: FsaSource })[];
   readonly yearChain?: FsaYearChainRequest;
+  readonly restricted?: { readonly reference: FsaEventReference; readonly context: FsaEventContext };
   readonly householdBank?: {
     readonly bankPublisherId: string;
     readonly bankSourceId: string;
@@ -178,9 +180,11 @@ export function readFsaCashSource(sourceId: string, expectedSource?: string, for
     || format === "v2" && !fingerprintPattern.test(expectedSource))))
     reject("Invalid source reference fingerprint version or format");
   let value = provider?.lookup(sourceId);
-  if (context && value?.householdBank && provider?.lookupAt) {
+  if (context && value && (value.householdBank || value.restricted) && provider?.lookupAt) {
+    const native = value.householdBank !== undefined, restricted = value.restricted !== undefined;
     value = provider.lookupAt(sourceId, Object.freeze({ asOf: context.asOf, dataCutoff: context.dataCutoff }));
-    if (value && !value.householdBank) reject("The native FSA source cannot switch to a Person BANK route");
+    if (value && (native !== (value.householdBank !== undefined) || restricted !== (value.restricted !== undefined)))
+      reject("An FSA source cannot switch its BANK or restricted-history contract");
   }
   if (!value) throw new FsaCashIncomplete("source_unavailable", sourceId);
   const source = immutableConfiguration(value);
@@ -351,7 +355,10 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     stamp(matches[0]!, d.settledAt, context);
     if (matches[0]!.knownAt.slice(0, 10) < e.asOf) reject("Evidence predates its source as-of");
   }
-  if (raw.priorCarryover) reject("No authenticated applied carryover port");
+  const restricted = s.restricted;
+  if (restricted && (format !== "v2" || restricted.context.eventAt !== d.settledAt ||
+      restricted.reference.scope.employerId !== o.employerId)) reject("Restricted FSA attachment differs from the actual deposit");
+  if (raw.priorCarryover && !restricted) reject("No authenticated applied carryover port");
   if (s.yearChain) {
     const chain = bindFsaYearChain(s.yearChain);
     if (!chain.appliedCarryover.isZero() || (!same(raw, s.yearChain.prior) && !same(raw, s.yearChain.successor)))
@@ -373,7 +380,8 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     || !r.incurredAmount.equals(o.amount) || !r.decision.eligibleAmount.equals(o.amount)
     || !c.grossAmount.equals(d.amount) || !h.approvedAmount.equals(d.amount)
     || !c.restrictedEntitlementDelta.equals(d.amount.negated()) || !exact(d.amount) || !d.amount.isPositive()
-    || !exact(d.bankCashBefore) || c.allocations.some(a => a.planYearId !== o.planYearId)
+    || !exact(d.bankCashBefore) || c.allocations.some(a => a.planYearId !== o.planYearId &&
+      (!restricted || a.planYearId !== raw.priorCarryover?.from.planYearId))
     || [raw.plan, r].some(p => ["householdId", "personId", "employerId", "planId", "planYearId"].some(k =>
       p[k as keyof FsaIdentity] !== o[k as keyof FsaIdentity]))
     || r.memberId !== o.memberId || r.payeeId !== o.payeeId || c.destinationAccountId !== o.bankAccountId
@@ -394,7 +402,10 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     entitlementConsumptionId: d.entitlementConsumptionId, ...(d.executionOrder ? { executionOrder: d.executionOrder } : {}) };
   const traceIds = [...new Set([...c.traceRefs, o.approvalId, d.sourceApprovalId, d.paymentApprovalId])].map(calculationTraceId);
   return immutableConfiguration<D2FsaSettlementReceipt>({
-    schemaVersion: s.householdBank === undefined ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2",
+    schemaVersion: restricted ? "d2-shared/settlement-receipt/v3" : s.householdBank === undefined
+      ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2",
+    ...(restricted === undefined ? {} : { restrictedEvent: restricted.reference, restrictedContext: restricted.context,
+      restrictedRequestDigest: sha256(canonicalSerialize(raw)) }),
     ...(s.householdBank === undefined ? {} : { nativeHousehold: {
       original: nativeAttachment(s, "original"), settlement: nativeAttachment(s, "settlement"),
     } }),

@@ -1,5 +1,5 @@
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically,
-  authoritativeFsaPlanReceipts, requalifyD2SettlementReceiptHistory, registerHouseholdCallbackOwner, registerPersonBankOriginalAuthority,
+  authoritativeFsaPlanReceipts, authoritativeFsaRestrictedPlan, requalifyD2SettlementReceiptHistory, registerHouseholdCallbackOwner, registerPersonBankOriginalAuthority,
   type AuthoritativeState } from "../../../../state/index.js";
 import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
@@ -125,7 +125,7 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
     const { original } = source;
     if (original.householdId !== binding.scope.householdId || !members.has(original.personId) || !members.has(original.memberId))
       incomplete("FSA cash original does not belong to the selected household and members");
-    if (source.request.priorCarryover !== null || source.request.payroll.some(row => row.status === "previously_posted"))
+    if (!source.restricted && (source.request.priorCarryover !== null || source.request.payroll.some(row => row.status === "previously_posted")))
       incomplete("Selected FSA cash depends on a canonical funding or carryover history that is unavailable");
     return source;
   });
@@ -365,6 +365,11 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
             let transaction: AccountingTransaction;
             if (e.role === "original") {
               qualifyFsaCashOriginal(current, context);
+              if (current.restricted) {
+                const plan = authoritativeFsaRestrictedPlan(candidate.state, current.original);
+                if (!plan || plan.context.eventAt > e.at || plan.effect.kind === "close")
+                  incomplete("Restricted FSA expense requires an actual active plan year");
+              }
               if (checkArchive(candidate.state, current, false)) incomplete("Original became committed during this operation");
               if (!bank.cash.equals(current.original.bankCashBefore) || bank.cash.compare(current.original.amount) < 0)
                 incomplete("Original expense must be funded at its actual payment time");
@@ -374,6 +379,8 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
               else applyAccountingTransactionAtomically(candidate.state, transaction, registration);
             } else {
               checkArchive(candidate.state, current, true); checkHistory(candidate.state, current, catalog.receipts);
+              if (current.restricted && current.restricted.context.runId !== context.runId)
+                incomplete("Restricted reimbursement original belongs to a different run");
               const receipt = qualifyFsaCashSource(current, context, format);
               const result = applyD2SettlementAtomically(candidate.state, receipt, context);
               if (result.status === "incomplete") throw new FsaCashIncomplete(result.reason, current.sourceId);

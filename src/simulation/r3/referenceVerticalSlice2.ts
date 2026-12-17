@@ -739,7 +739,7 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
               bankAccountId: stream.depositAccountId, direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: transactionId,
             } };
-            const elected = Boolean(wage?.health || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const elected = Boolean(wage?.health || wage?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             if (elected && modeledPayroll === undefined && householdWage === undefined)
               invalidInput("Elected payroll requires an authenticated salary source", `incomes.${stream.id}`);
             // Reference scheduling and gross recognition feed the common payroll domain operation.

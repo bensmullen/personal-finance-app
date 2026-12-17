@@ -3,6 +3,10 @@ import { civilDate, instant } from "../../../../../../src/time/index.js";
 import { Currency, money } from "../../../../../../src/values/index.js";
 import { fsaScopeId, type FsaIdentity, type FsaReceipt, type FsaRequest, type FsaSource } from "../../../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaYearChainFingerprint } from "../../../../../../src/simulation/d2/health/fsa/yearChain/index.js";
+import { applyFsaRestrictedStateEventAtomically, authoritativeFsaOpeningTransfer, createAuthoritativeState } from "../../../../../../src/state/index.js";
+import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
+  type FsaRestrictedOriginal } from "../../../../../../src/simulation/d2/integration/healthShared/originals.js";
+import { canonicalSerialize } from "../../../../../../src/simulation/run.js";
 import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYearOriginalInventory,
   type FsaYearOriginalQuery, type FsaYearOriginalRole, type FsaYearOriginalRoles } from
   "../../../../../../src/simulation/d2/health/fsa/yearChain/originalBinding/index.js";
@@ -135,6 +139,48 @@ function ownerRequest(record: FsaYearOriginalInventory): FsaRequest {
 }
 
 describe("original FSA year-chain qualification", () => {
+  it("closes $180 of actual restricted entitlement into a unique $100 successor lot and $80 forfeiture", () => {
+    const options = { count: 0, cap: "100", election: "180" };
+    const { adapter } = setup(options);
+    const actual = adapter.closeoutInputs(ref, context);
+    if (!actual) throw new Error("Expected independently sourced adjacent plan years");
+    const openAt = stamp("2026-07-01"), closeAt = stamp("2027-10-01", "18:00:00");
+    const stampFor = (eventId: string, effectiveAt: typeof openAt) => ({
+      status: "active" as const, revisionId: "1", eventId, effectiveAt,
+      publishedAt: effectiveAt, knownAt: effectiveAt,
+    });
+    const open: FsaRestrictedOriginal = { ...stampFor("open", openAt), kind: "open",
+      request: { ...actual.inputs.prior, evaluatedAt: civilDate("2026-07-01"), historyThrough: civilDate("2026-07-01") } };
+    const close: FsaRestrictedOriginal = { ...stampFor("close", closeAt), kind: "close", closeout: actual,
+      transferEvidence: source("health_fsa_finalized_carryover", actual.transferId) };
+    const publisherId = "439-actual-year-chain";
+    const documents = new Map([["open", open], ["close", close]] as [string, FsaRestrictedOriginal][]);
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
+      const original = documents.get(query.eventId);
+      return original && { original, completeThrough: query.context.dataCutoff };
+    } });
+    const candidate = createAuthoritativeState();
+    const commit = (document: FsaRestrictedOriginal, ownerScope = scope("2026")) => applyFsaRestrictedStateEventAtomically(candidate,
+      { version: "fsa-restricted-original/v1", publisherId, scope: ownerScope, eventId: document.eventId,
+        digest: fsaRestrictedOriginalDigest(document) }, { ...context, eventAt: document.effectiveAt });
+    commit(open);
+    expect(authoritativeFsaOpeningTransfer(candidate, actual.transferId)).toBeUndefined();
+    const proof = commit(close);
+    expect(proof.effect).toMatchObject({ kind: "close", forfeiture: money("80"), transfer: { amount: money("100") } });
+    const transfer = authoritativeFsaOpeningTransfer(candidate, actual.transferId);
+    expect(transfer).toMatchObject({ amount: money("100"), consumedProofIds: [] });
+    const successor: FsaRestrictedOriginal = { ...stampFor("successor", closeAt), kind: "open",
+      request: { ...actual.inputs.successor, priorCarryover: transfer! } };
+    documents.set("successor", successor);
+    expect(commit(successor, scope("2027")).balance.priorRemaining).toEqual(money("100"));
+    const before = canonicalSerialize(candidate);
+    expect(() => commit(close)).toThrow();
+    expect(() => commit(successor, scope("2027"))).toThrow();
+    expect(canonicalSerialize(candidate)).toBe(before);
+    expect(candidate.accounts).toEqual({});
+    expect(candidate.positions).toEqual({});
+    expect(candidate.identities.postedTransactionIds).toEqual([]);
+  });
   it.each([
     [{}, "80.07", "880.22", "960.29"],
     [{ cap: "0" }, "0", "960.29", "960.29"],

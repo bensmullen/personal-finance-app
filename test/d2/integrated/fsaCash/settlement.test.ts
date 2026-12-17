@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, cloneAuthoritativeState,
-  requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
+  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
@@ -25,6 +25,9 @@ import { originalRegistration, originalTransaction, qualifyFsaCashSource, type F
 import { evaluateFsa, fsaScopeId, type FsaReceipt } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { bindFsaYearChain, fsaYearChainFingerprint, type FsaYearChainRequest } from "../../../../src/simulation/d2/health/fsa/yearChain/index.js";
 import { at, evidence, fixture, ids, input, legacyParticipant, provenance, source } from "./scenario.js";
+import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
+  type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
+import type { FsaEventReference } from "../../../../src/simulation/d2/integration/healthShared/contracts.js";
 
 // The real adapter re-evaluates these raw fixed synthetic sources. No shared receipt mock authority.
 const store = new Map<string, FsaCashSource>();
@@ -76,6 +79,46 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("requires the funded original, then uses $200 of $1000 uniform restricted entitlement", () => {
+    const { state, context } = fixture();
+    const initial = source("restricted", "200", "2026-01-10", "2026-02-15");
+    const original = { ...initial.original, amount: money("200") };
+    const row = initial.request.receipts[0]!;
+    if (row.payment.status !== "paid" || !row.decision) throw new Error("Expected paid fixture");
+    const raw = { ...initial.request, plan: { ...initial.request.plan, annualElection: money("1000") },
+      receipts: [{ ...row, incurredAmount: money("200"), payment: { ...row.payment, amount: money("200") },
+        decision: { ...row.decision, eligibleAmount: money("200") } }] };
+    const openAt = at("2026-01-01");
+    const open: FsaRestrictedOriginal = { kind: "open", eventId: "open", revisionId: "1", status: "active", effectiveAt: openAt,
+      publishedAt: openAt, knownAt: openAt, request: { ...raw, evaluatedAt: civilDate("2026-01-01"),
+        historyThrough: civilDate("2026-01-01"), receipts: [] } };
+    const deposit = { ...initial.deposit, bankCashBefore: money("1300") };
+    const event: FsaRestrictedOriginal = { kind: "reimbursement", eventId: "deposit", revisionId: "1", status: "active",
+      effectiveAt: deposit.settledAt, publishedAt: deposit.publishedAt, knownAt: deposit.knownAt, request: raw,
+      medicalProofId: original.proofId, medicalReceiptId: original.medicalReceiptId, expensePaymentId: original.expensePaymentId,
+      receiptId: "fsa-cash:source%3Arestricted:receipt" };
+    const publisherId = "439-restricted-cash";
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => ({
+      original: query.eventId === "open" ? open : event, completeThrough: query.context.dataCutoff,
+    }) });
+    const eventRef = (document: FsaRestrictedOriginal): FsaEventReference => ({ version: "fsa-restricted-original/v1", publisherId,
+      scope: { householdId: original.householdId, personId: original.personId, employerId: original.employerId,
+        planId: original.planId, planYearId: original.planYearId }, eventId: document.eventId, digest: fsaRestrictedOriginalDigest(document) });
+    const cutoff = { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff };
+    applyFsaRestrictedStateEventAtomically(state, eventRef(open), { ...cutoff, eventAt: openAt });
+    const s = admit({ ...initial, original, deposit, request: raw, provenance: provenance(raw),
+      restricted: { reference: eventRef(event), context: { ...cutoff, eventAt: deposit.settledAt } } });
+    const receipt = qualifyFsaCashSource(s, cutoff);
+    const before = canonicalSerialize(state);
+    expect(() => applyD2SettlementAtomically(state, receipt, cutoff)).toThrow();
+    expect(canonicalSerialize(state)).toBe(before);
+    const result = execute(s, fixture(2, state));
+    expect(result.periods.flatMap(p => p.transactions).map(tx => tx.type)).toEqual(["fsa_medical_expense_payment", "fsa_expense_reimbursement"]);
+    expect(result.state.accounts[ids.bank]!.cash).toEqual(money("1500"));
+    expect(authoritativeFsaRestrictedPlan(result.state, original)?.balance).toMatchObject({
+      employeeFunded: money("0"), currentRemaining: money("800"),
+    });
+  });
   it("binds a cash-only canonical forecast and replays the reimbursement month through the application", () => {
     const raw = createSyntheticPersonalDraft();
     const model = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })

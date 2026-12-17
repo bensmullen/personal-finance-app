@@ -26,6 +26,8 @@ import { sha256 } from "../rules/tax/t1b/contentIdentity.js";
 import type { MedicareRouteMonthDescriptor } from "../simulation/d2/integration/medicareRoutes/monthDescriptor.js";
 import type { MedicareRouteRunScopeReference, MedicareRouteRunSelection } from "../simulation/d2/integration/medicareRoutes/runScope.js";
 import type { RunContext } from "../simulation/run.js";
+import type { FsaEventContext, FsaEventReference, FsaRestrictedBalance, FsaRestrictedProof,
+  QualifyFsaEvent, QualifiedFsaEvent } from "../simulation/d2/integration/healthShared/contracts.js";
 
 /** Source-owner lookup addresses; neither these values nor their fingerprint
  * authenticate the external source. Domain owners must independently qualify. */
@@ -63,7 +65,7 @@ export interface D2CardSourceBinding extends D2SourceBinding {
   readonly minimum: Money;
 }
 interface D2ReceiptBase {
-  readonly schemaVersion: "d2-shared/settlement-receipt/v1" | "d2-shared/settlement-receipt/v2";
+  readonly schemaVersion: "d2-shared/settlement-receipt/v1" | "d2-shared/settlement-receipt/v2" | "d2-shared/settlement-receipt/v3";
   readonly nativeHousehold?: {
     readonly original: NativeHouseholdPostingAttachment;
     readonly settlement: NativeHouseholdPostingAttachment;
@@ -88,6 +90,9 @@ interface D2ReceiptBase {
 }
 export interface D2FsaSettlementReceipt extends D2ReceiptBase {
   readonly kind: "fsa_paid_reimbursement";
+  readonly restrictedEvent?: FsaEventReference;
+  readonly restrictedContext?: FsaEventContext;
+  readonly restrictedRequestDigest?: string;
   readonly source: D2FsaSourceBinding;
   readonly eligibleExpense: Money;
   readonly entitlementConsumed: Money;
@@ -418,6 +423,7 @@ interface HouseholdDomainPostingContext {
 export type HouseholdDomainPostingEvidence = HouseholdDomainPostingContext & (
   | { readonly version: "household-domain-posting/v1"; readonly paidExpenseBinding?: never }
   | { readonly version: "household-domain-posting/v2"; readonly paidExpenseBinding: string }
+  | { readonly version: "household-domain-posting/v3"; readonly paidExpenseBinding?: never; readonly fsa: FsaEventReference }
 );
 export interface HouseholdPaidExpenseOriginal {
   readonly expenseId: string;
@@ -445,7 +451,8 @@ export interface HouseholdEconomicOriginalAuthority {
   readonly requiresPaidExpenseBinding?: true;
   /** Reconstruct from independently owned originals, including amendments and
    * withdrawals. Existing family ports may be explicitly rebound by owners. */
-  readonly qualify: (reference: HouseholdEconomicOriginalReference, context: HouseholdBankEventContext) => {
+  readonly qualify: (reference: HouseholdEconomicOriginalReference, context: HouseholdBankEventContext,
+    composition?: "fsa_payroll") => {
     readonly witness: HouseholdEconomicWitness;
     readonly transaction: AccountingTransaction;
     readonly context: HouseholdBankEventContext;
@@ -454,6 +461,7 @@ export interface HouseholdEconomicOriginalAuthority {
     readonly payrollHealth?: HouseholdPayrollHealthEvidence;
     readonly payrollHealthCommitCutoff?: D2SettlementSourceContext;
     readonly payrollHealthPublisher?: Pick<HouseholdEconomicOriginalReference, "publisherId" | "sourceId">;
+    readonly fsa?: FsaEventReference;
     /** Native FSA/issuer originals also authenticate their compact legal source
      * identity before a later settlement receipt exists. Generic S1 ignores it. */
     readonly nativeSource?: NativeHouseholdOriginalSource;
@@ -1231,6 +1239,7 @@ export interface AuthoritativeState {
   d2SettlementReceipts?: Record<string, D2SettlementReceipt>;
   d2PostedTransactions?: Record<AccountingTransactionId, D2PostedTransactionProof>;
   retirementDistributionAllocations?: Record<string, RetirementDistributionRecord>;
+  fsaRestrictedEvents?: Record<string, FsaRestrictedProof>;
   readonly medicareRouteMonths?: Record<string, MedicareRouteMonthDescriptor>;
   readonly medicareRouteDueCoverage?: Record<string, MedicareRouteDueRecord>;
 }
@@ -1247,6 +1256,7 @@ export interface AuthoritativeStateDraft {
   readonly d2SettlementReceipts?: Record<string, D2SettlementReceipt>;
   readonly d2PostedTransactions?: Record<AccountingTransactionId, D2PostedTransactionProof>;
   readonly retirementDistributionAllocations?: Record<string, RetirementDistributionRecord>;
+  readonly fsaRestrictedEvents?: Record<string, FsaRestrictedProof>;
   readonly medicareRouteMonths?: Record<string, MedicareRouteMonthDescriptor>;
   readonly medicareRouteDueCoverage?: Record<string, MedicareRouteDueRecord>;
 }
@@ -1260,7 +1270,7 @@ const medicareHistoryKeys = ["medicareRouteMonths", "medicareRouteDueCoverage"] 
 const isMedicareHistoryKey = (key: string): key is typeof medicareHistoryKeys[number] =>
   key === "medicareRouteMonths" || key === "medicareRouteDueCoverage";
 export const checkpointRecordKeys = ["accounts", "positions", "liabilities", "obligations", "contributions", "contingentPositions",
-  "ssaMedicarePayments", "d2SettlementReceipts", "d2PostedTransactions", "retirementDistributionAllocations", ...medicareHistoryKeys] as const;
+  "ssaMedicarePayments", "d2SettlementReceipts", "d2PostedTransactions", "retirementDistributionAllocations", "fsaRestrictedEvents", ...medicareHistoryKeys] as const;
 type CheckpointRecordKey = typeof checkpointRecordKeys[number];
 export interface AuthoritativeCheckpointDelta {
   readonly records: Readonly<Record<string, { readonly present?: boolean; readonly set: Readonly<Record<string, unknown>>; readonly remove: readonly string[] }>>;
@@ -2720,9 +2730,10 @@ export const assertSsaMedicarePaymentHistoryPreserved = (before: AuthoritativeSt
 export const authoritativeCheckpointDelta = (state: AuthoritativeState, before: AuthoritativeState,
   equal: (a: unknown, b: unknown) => boolean, observe?: (visited: number, changed: number) => void): AuthoritativeCheckpointDelta => {
   assertMedicareRouteHistoryPreserved(before, state);
+  assertFsaRestrictedPrefix(before, state);
   if (medicareHistoryKeys.some(key => key in state)) validateMedicareRouteHistoryStructure(state);
   const records = Object.fromEntries(checkpointRecordKeys.filter(key =>
-    !isMedicareHistoryKey(key) || state[key] !== undefined || before[key] !== undefined).map(key => {
+    key !== "fsaRestrictedEvents" && !isMedicareHistoryKey(key) || state[key] !== undefined || before[key] !== undefined).map(key => {
     const delta = checkpointIndex(state, key).changesSince(checkpointIndex(before, key));
     const changes = delta.changes.filter(c => c.before === undefined || c.after === undefined || !equal(c.before, c.after));
     observe?.(delta.visitedNodes, changes.length);
@@ -2851,7 +2862,7 @@ function restoreCheckpointDelta(before: AuthoritativeState, input: Authoritative
   }
   const affectedMonths = new Set<string>();
   const immutable = new Set<CheckpointRecordKey>(["ssaMedicarePayments", "d2SettlementReceipts", "d2PostedTransactions",
-    "retirementDistributionAllocations", ...medicareHistoryKeys]);
+    "retirementDistributionAllocations", "fsaRestrictedEvents", ...medicareHistoryKeys]);
   for (const key of checkpointRecordKeys) {
     if (isMedicareHistoryKey(key) && key in input.records) {
       const field = Object.getOwnPropertyDescriptor(input.records, key);
@@ -2906,7 +2917,8 @@ function restoreCheckpointDelta(before: AuthoritativeState, input: Authoritative
     } else {
       const guard = key === "d2PostedTransactions" ? d2PostingWrite as (key: string, a: object | undefined, b: object | undefined) => void
         : key === "d2SettlementReceipts" ? d2ReceiptWrite as (key: string, a: object | undefined, b: object | undefined) => void
-        : key === "retirementDistributionAllocations" ? retirementWrite as (key: string, a: object | undefined, b: object | undefined) => void : undefined;
+        : key === "retirementDistributionAllocations" ? retirementWrite as (key: string, a: object | undefined, b: object | undefined) => void
+        : key === "fsaRestrictedEvents" ? fsaRestrictedWrite as (key: string, a: object | undefined, b: object | undefined) => void : undefined;
       const record = isMedicareHistoryKey(key) ? readOnlyMedicareIndex(index)
         : indexedRecord(index, key === "contingentPositions", guard, freezePayment).record;
       Object.assign(state, { [key]: record });
@@ -2941,6 +2953,7 @@ function restoreCheckpointDelta(before: AuthoritativeState, input: Authoritative
     nativeCheckpointImports.delete(state);
   }
   assertMedicareRouteHistoryPreserved(before, state);
+  assertFsaRestrictedPrefix(before, state);
   const history = medicareStructures.get(state);
   if (initialHistory && history) {
     for (const key of medicareAffectedMonths(initialHistory, history, dependencies)) affectedMonths.add(key);
@@ -3170,6 +3183,7 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
     ...(opening.d2SettlementReceipts === undefined ? {} : { d2SettlementReceipts: makeRecord(opening.d2SettlementReceipts, false, d2ReceiptWrite, freezePayment) }),
     ...(opening.d2PostedTransactions === undefined ? {} : { d2PostedTransactions: cloneD2PostingRecord(opening.d2PostedTransactions) }),
     ...(opening.retirementDistributionAllocations === undefined ? {} : { retirementDistributionAllocations: cloneRetirementRecord(opening.retirementDistributionAllocations) }),
+    ...(opening.fsaRestrictedEvents === undefined ? {} : { fsaRestrictedEvents: makeRecord(opening.fsaRestrictedEvents, false, fsaRestrictedWrite, freezePayment) }),
     ...copyMedicareHistory(opening),
   };
   const medicareHistory = medicareStructures.get(opening);
@@ -3183,6 +3197,8 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
   const postingHistory = d2PostingHistories.get(opening);
   if (postingHistory !== undefined) d2PostingHistories.set(state, postingHistory);
   const retirementHistory = retirementHistories.get(opening);
+  const fsaHistory = fsaRestrictedIndexes.get(opening);
+  if (fsaHistory !== undefined) fsaRestrictedIndexes.set(state, fsaHistory);
   if (retirementHistory !== undefined) retirementHistories.set(state, retirementHistory);
   if (existing === undefined) for (const [key, claim] of Object.entries(state.obligations)) updateClaim(key, undefined, claim);
   if (existing === undefined) { pendingClaimIds.clear(); pendingSettlementIds.clear(); }
@@ -3251,6 +3267,8 @@ const copyAuthoritativeState = (draft: AuthoritativeStateDraft): AuthoritativeSt
     Object.entries(draft.d2SettlementReceipts).map(([key, value]) => [key, freezePayment(value)] as const)), false, d2ReceiptWrite, freezePayment).record }),
   ...(draft.d2PostedTransactions === undefined ? {} : { d2PostedTransactions: cloneD2PostingRecord(draft.d2PostedTransactions) }),
   ...(draft.retirementDistributionAllocations === undefined ? {} : { retirementDistributionAllocations: cloneRetirementRecord(draft.retirementDistributionAllocations) }),
+  ...(draft.fsaRestrictedEvents === undefined ? {} : { fsaRestrictedEvents: indexedRecord(new PersistentStringIndex(
+    Object.entries(draft.fsaRestrictedEvents).map(([key, value]) => [key, freezePayment(value)] as const)), false, fsaRestrictedWrite, freezePayment).record }),
   ...copyMedicareHistory(draft),
 });
 
@@ -3269,6 +3287,7 @@ export const createAuthoritativeState = (draft: AuthoritativeStateDraft = {}): A
   validateSsaMedicarePayments(state, source);
   validateD2PostingHistory(state, source);
   validateD2SettlementReceipts(state);
+  validateFsaRestrictedHistory(state);
   if (source === undefined) {
     reconcileClaimIdentityHistory(state);
     validateAuthoritativeState(state);
@@ -3398,6 +3417,7 @@ function validateState(state: AuthoritativeState, transactionId?: string, source
   validateD2PostingHistory(state, source);
   validateRetirementDistributions(state);
   validateD2SettlementReceipts(state);
+  validateFsaRestrictedHistory(state);
   const validatedSsa = validateSsaMedicarePayments(state, source);
   const execution = executionStateIndexes.get(state), priorResources = execution?.validatedResources;
   const resourceRoots = Object.fromEntries((["accounts", "positions", "contributions", "contingentPositions"] as const)
@@ -3615,6 +3635,7 @@ const commitCandidate = (target: AuthoritativeState, candidate: AuthoritativeSta
   assertRetirementDistributionHistoryPreserved(target, candidate);
   assertD2PostedTransactionHistoryPreserved(target, candidate);
   assertD2SettlementReceiptHistoryPreserved(target, candidate);
+  assertFsaRestrictedPrefix(target, candidate);
   target.accounts = candidate.accounts;
   target.positions = candidate.positions;
   target.liabilities = candidate.liabilities;
@@ -3630,6 +3651,9 @@ const commitCandidate = (target: AuthoritativeState, candidate: AuthoritativeSta
   else delete target.d2PostedTransactions;
   if (candidate.retirementDistributionAllocations !== undefined) target.retirementDistributionAllocations = candidate.retirementDistributionAllocations;
   else delete target.retirementDistributionAllocations;
+  if (candidate.fsaRestrictedEvents !== undefined) target.fsaRestrictedEvents = candidate.fsaRestrictedEvents;
+  const fsaHistory = fsaRestrictedIndexes.get(candidate);
+  if (fsaHistory !== undefined) fsaRestrictedIndexes.set(target, fsaHistory);
   const retirementHistory = retirementHistories.get(candidate);
   if (retirementHistory !== undefined) retirementHistories.set(target, retirementHistory);
   const postingHistory = d2PostingHistories.get(candidate);
@@ -3643,6 +3667,262 @@ const commitCandidate = (target: AuthoritativeState, candidate: AuthoritativeSta
 
 const d2Invalid = (message: string): never => failValidation({ severity: "error", code: "D2_SETTLEMENT_RECEIPT_INVALID",
   entityType: "d2_settlement_receipt", message });
+
+const fsaEventAuthorities = new Map<string, QualifyFsaEvent>();
+const fsaInvalid = (message: string): never => failValidation({ severity: "error",
+  code: "FSA_RESTRICTED_HISTORY_NOT_ADMITTED", entityType: "health_fsa", message });
+export function registerFsaRestrictedAuthority(publisherId: string, qualify: QualifyFsaEvent): void {
+  if (!householdToken(publisherId) || fsaEventAuthorities.has(publisherId)) fsaInvalid("Duplicate or invalid FSA authority");
+  fsaEventAuthorities.set(publisherId, qualify);
+}
+
+export function qualifyFsaRestrictedEvent(reference: FsaEventReference, context: FsaEventContext,
+  payrollContext?: HouseholdBankEventContext): QualifiedFsaEvent {
+  const { scope } = reference;
+  if (reference.version !== "fsa-restricted-original/v1" || !/^[a-f0-9]{64}$/.test(reference.digest) ||
+      ![reference.publisherId, reference.eventId, context.runId, ...[scope.householdId, scope.personId,
+        scope.employerId, scope.planId, scope.planYearId]].every(householdToken) ||
+      instant(context.dataCutoff) > instant(context.asOf) || instant(context.eventAt) > context.dataCutoff)
+    return fsaInvalid("Invalid FSA original reference or observation boundary");
+  return fsaEventAuthorities.get(reference.publisherId)?.(freezePayment(reference), freezePayment(context),
+    payrollContext === undefined ? undefined : freezePayment(payrollContext)) ?? fsaInvalid("FSA publisher unavailable");
+}
+
+const fsaScopeKey = (scope: FsaEventReference["scope"]) =>
+  JSON.stringify([scope.householdId, scope.personId, scope.employerId, scope.planId, scope.planYearId]);
+const fsaBankScopeKey = (scope: Pick<FsaEventReference["scope"], "householdId" | "personId" | "planId" | "planYearId">) =>
+  JSON.stringify([scope.householdId, scope.personId, scope.planId, scope.planYearId]);
+const fsaEventKey = (ref: FsaEventReference) => JSON.stringify([fsaScopeKey(ref.scope), ref.eventId]);
+const fsaCommitmentNamespace = "fsa-restricted-proof/v1";
+const fsaCommitmentPrefix = idempotencyKey(fsaCommitmentNamespace, "x").slice(0, -3);
+const fsaEventCommitment = (proof: FsaRestrictedProof) => idempotencyKey(fsaCommitmentNamespace, sha256(paymentValue(proof)));
+const fsaRestrictedWrite = (_key: string, prior: object | undefined, next: object | undefined) => {
+  if (prior !== undefined || next === undefined) fsaInvalid("Restricted FSA history is append-only");
+};
+interface FsaPlanHistory {
+  readonly head: FsaRestrictedProof;
+  readonly openingTransferId: string | null;
+  readonly funding: PersistentStringIndex<QualifiedFsaEvent["postedFunding"][number]>;
+  readonly claims: PersistentStringIndex<QualifiedFsaEvent["settledClaims"][number]>;
+}
+interface FsaRestrictedIndex {
+  readonly records: PersistentStringIndex<object>;
+  readonly plans: PersistentStringIndex<FsaPlanHistory>;
+  readonly aliases: PersistentStringIndex<string>;
+  readonly transfers: PersistentStringIndex<FsaRestrictedProof>;
+  readonly bankScopes: PersistentStringIndex<string>;
+  readonly commitments: PersistentStringIndex<string>;
+  readonly identities: PersistentStringIndex<string>;
+}
+const fsaRestrictedIndexes = new WeakMap<AuthoritativeState, FsaRestrictedIndex>();
+const assertFsaRestrictedPrefix = (before: AuthoritativeState, after: AuthoritativeState): void => {
+  for (const c of checkpointIndex(after, "fsaRestrictedEvents").changesSince(checkpointIndex(before, "fsaRestrictedEvents")).changes)
+    if (c.before !== undefined && !samePaymentValue(c.before, c.after)) fsaInvalid("Restricted FSA prefix changed");
+};
+const exactRestricted = (amount: Money) => amount instanceof Money && amount.currency.equals(USD) &&
+  amount.amount.fitsScale(2) && !amount.isNegative();
+const restrictedZero = Money.zero(USD);
+const fsaPayrollContext = (state: AuthoritativeState, txId: string) => {
+  const archive = state.d2PostedTransactions?.[accountingTransactionId(txId)];
+  return archive?.registration.kind === "household_domain" && archive.registration.evidence.version === "household-domain-posting/v3"
+    ? { archive, evidence: archive.registration.evidence } : undefined;
+};
+
+function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestrictedIndex, proof: FsaRestrictedProof,
+  qualified: QualifiedFsaEvent): void {
+  const { reference, context, effect } = proof;
+  const scope = fsaScopeKey(reference.scope);
+  const prior = index.plans.get(scope);
+  const head = prior?.head;
+  if (proof.version !== "fsa-restricted-proof/v1" || !samePaymentValue(effect, qualified.effect) ||
+      proof.planDigest !== qualified.planDigest || (head !== undefined && (head.planDigest !== proof.planDigest ||
+        head.context.eventAt > context.eventAt || head.effect.kind === "close")) ||
+      proof.ordinal !== (head?.ordinal ?? -1) + 1 || proof.predecessor !== (head?.reference.eventId ?? null) ||
+      (effect.kind === "open") !== (head === undefined)) fsaInvalid("FSA scope, plan, predecessor or closeout differs");
+
+  const funding = prior?.funding.fork() ?? new PersistentStringIndex<QualifiedFsaEvent["postedFunding"][number]>();
+  const claims = prior?.claims.fork() ?? new PersistentStringIndex<QualifiedFsaEvent["settledClaims"][number]>();
+  if (funding.size !== qualified.postedFunding.length || claims.size !== qualified.settledClaims.length ||
+      new Set(qualified.postedFunding.map(row => row.contributionId)).size !== funding.size ||
+      new Set(qualified.settledClaims.map(row => row.medicalProofId)).size !== claims.size ||
+      qualified.postedFunding.some(row => !samePaymentValue(funding.get(row.contributionId), row)) ||
+      qualified.settledClaims.some(row => !samePaymentValue(claims.get(row.medicalProofId), row)))
+    fsaInvalid("Original FSA history differs from actual payroll or settlements");
+
+  const transfer = qualified.openingTransfer;
+  if (prior && prior.openingTransferId !== (transfer?.transferId ?? null))
+    fsaInvalid("FSA event omitted or rebound the committed opening lot");
+  const opening = transfer && index.transfers.get(transfer.transferId);
+  if (transfer) {
+    const { consumedProofIds, ...terms } = transfer;
+    const from = index.plans.get(fsaScopeKey(transfer.from));
+    if (!opening || opening.effect.kind !== "close" || !samePaymentValue(opening.effect.transfer, terms) ||
+        fsaScopeKey(transfer.to) !== scope || opening.context.eventAt > context.eventAt || !from ||
+        from.claims.size !== consumedProofIds.length || new Set(consumedProofIds).size !== consumedProofIds.length ||
+        consumedProofIds.some(id => !from.claims.has(id)))
+      fsaInvalid("FSA opening transfer requires its exact committed closeout");
+  }
+
+  const balance = head?.balance ?? qualified.baseline;
+  let expected: FsaRestrictedBalance = balance;
+  const aliases: string[] = [];
+  if (effect.kind === "open") {
+    if (effect.transferId !== (transfer?.transferId ?? null) ||
+        !balance.priorRemaining.equals(transfer?.amount ?? restrictedZero) ||
+        !balance.currentRemaining.equals(balance.employeeElection.plus(balance.employerElection)) ||
+        !balance.employeeFunded.isZero() || !balance.employerFunded.isZero())
+      fsaInvalid("Opening FSA must use uniform entitlement and actual predecessor transfer");
+    const bankScope = fsaBankScopeKey(reference.scope);
+    if (index.bankScopes.has(bankScope)) fsaInvalid("FSA plan-year already has an owner");
+    index.bankScopes.set(bankScope, scope);
+    if (transfer) aliases.push(JSON.stringify(["use-transfer", transfer.transferId]));
+  } else if (effect.kind === "employee" || effect.kind === "employer") {
+    if (funding.has(effect.contributionId) || !exactRestricted(effect.amount)) fsaInvalid("Duplicate or invalid FSA funding");
+    if (effect.kind === "employee") {
+      const posted = fsaPayrollContext(state, effect.postingRef);
+      if (!posted || !qualified.payroll || !samePaymentValue(posted.archive.transaction, qualified.payroll.final) ||
+          !samePaymentValue(posted.evidence.fsa, reference)) fsaInvalid("FSA salary reduction requires its actual composed paycheck");
+      expected = { ...balance, employeeFunded: balance.employeeFunded.plus(effect.amount) };
+    } else expected = { ...balance, employerFunded: balance.employerFunded.plus(effect.amount) };
+    funding.set(effect.contributionId, { contributionId: effect.contributionId, postingRef: effect.postingRef, amount: effect.amount });
+    aliases.push(...effect.aliases);
+  } else if (effect.kind === "reimbursement") {
+    const receipt = state.d2SettlementReceipts?.[effect.receiptId];
+    if (receipt?.kind !== "fsa_paid_reimbursement" || !samePaymentValue(receipt.restrictedEvent, reference) ||
+        !samePaymentValue(receipt.restrictedContext, context) || !receipt.amount.equals(effect.current.plus(effect.prior)) ||
+        receipt.source.householdId !== reference.scope.householdId || receipt.source.personId !== reference.scope.personId ||
+        receipt.source.planId !== reference.scope.planId || receipt.source.planYearId !== reference.scope.planYearId ||
+        receipt.source.medicalReceiptId !== effect.medicalReceiptId || receipt.source.expensePaymentId !== effect.expensePaymentId ||
+        receipt.claimId !== effect.claimId || receipt.settlementId !== effect.settlementId ||
+        receipt.restrictedRequestDigest !== effect.requestDigest ||
+        !matchD2PostedTransaction(state, receipt, "original") || !matchD2PostedTransaction(state, receipt, "settlement") ||
+        claims.has(effect.medicalProofId)) return fsaInvalid("FSA consumption requires both actual BANK journals and a unique claim");
+    expected = { ...balance, currentRemaining: balance.currentRemaining.minus(effect.current),
+      priorRemaining: balance.priorRemaining.minus(effect.prior) };
+    claims.set(effect.medicalProofId, { medicalProofId: effect.medicalProofId, settlementId: receipt.settlementId, amount: receipt.amount });
+    aliases.push(...effect.aliases);
+  } else if (effect.kind === "close") {
+    const paid = d2PostingHistories.get(state)?.fsaPaidOriginals.get(fsaBankScopeKey(reference.scope));
+    if ((paid?.size ?? 0) !== qualified.paidOriginals.length ||
+        new Set(qualified.paidOriginals.map(row => row.expensePaymentId)).size !== qualified.paidOriginals.length ||
+        qualified.paidOriginals.some(row => !samePaymentValue(paid?.get(row.expensePaymentId), row)))
+      fsaInvalid("FSA closeout requires the complete actual paid expense history");
+    if (!balance.currentRemaining.plus(balance.priorRemaining).equals(effect.forfeiture.plus(effect.transfer?.amount ?? restrictedZero)))
+      fsaInvalid("FSA disposition must exhaust the exact restricted balance");
+    expected = { ...balance, currentRemaining: restrictedZero, priorRemaining: restrictedZero };
+    if (effect.transfer) {
+      if (index.transfers.has(effect.transfer.transferId)) fsaInvalid("FSA transfer identity already used");
+      index.transfers.set(effect.transfer.transferId, proof);
+    }
+  }
+  if (Object.values(expected).some(amount => !exactRestricted(amount)) ||
+      expected.employeeFunded.compare(expected.employeeElection) > 0 || expected.employerFunded.compare(expected.employerElection) > 0 ||
+      !samePaymentValue(proof.balance, expected)) fsaInvalid("FSA restricted amounts do not reconcile");
+  for (const alias of new Set(aliases)) {
+    if (!householdToken(alias) || index.aliases.has(alias)) fsaInvalid("FSA authorization, original or claim reused");
+    index.aliases.set(alias, fsaEventKey(reference));
+  }
+  index.plans.set(scope, { head: proof, openingTransferId: transfer?.transferId ?? null, funding, claims });
+}
+
+function validateFsaRestrictedHistory(state: AuthoritativeState): void {
+  const prior = fsaRestrictedIndexes.get(state);
+  const records = checkpointIndex(state, "fsaRestrictedEvents");
+  const changes = records.changesSince(prior?.records ?? new PersistentStringIndex<object>()).changes;
+  const identities = (identityIndexes.get(state.identities)?.externalIdempotencyKeys ??
+    new PersistentStringIndex(state.identities.externalIdempotencyKeys.map(id => [id, id] as const))).fork();
+  const identityChanges = identities.changesSince(prior?.identities ?? new PersistentStringIndex()).changes
+    .filter(change => change.key.startsWith(fsaCommitmentPrefix));
+  if (changes.length === 0 && identityChanges.length === 0 && prior) {
+    fsaRestrictedIndexes.set(state, { ...prior, identities });
+    return;
+  }
+  const index: FsaRestrictedIndex = { records, plans: prior?.plans.fork() ?? new PersistentStringIndex(),
+    aliases: prior?.aliases.fork() ?? new PersistentStringIndex(), transfers: prior?.transfers.fork() ?? new PersistentStringIndex(),
+    bankScopes: prior?.bankScopes.fork() ?? new PersistentStringIndex(),
+    commitments: prior?.commitments.fork() ?? new PersistentStringIndex(), identities };
+  const pending = changes.map(({ key, before, after }) => {
+    if (before !== undefined || after === undefined) return fsaInvalid("Restricted FSA history is append-only");
+    const proof = after as FsaRestrictedProof;
+    const commitment = fsaEventCommitment(proof);
+    if (key !== fsaEventKey(proof.reference) || !identities.has(commitment) || index.commitments.has(commitment))
+      return fsaInvalid("Missing restricted FSA event commitment");
+    index.commitments.set(commitment, key);
+    return proof;
+  });
+  // Replay predecessor dependencies, including an opening from a same-time
+  // closeout. Ties in independent plans have no financial precedence.
+  pending.sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt) || a.ordinal - b.ordinal);
+  const deferred: FsaRestrictedProof[] = [];
+  const admit = (proof: FsaRestrictedProof) => {
+    const payroll = proof.effect.kind === "employee" ? fsaPayrollContext(state, proof.effect.postingRef)?.evidence.context : undefined;
+    admitFsaRestrictedEffect(state, index, proof, qualifyFsaRestrictedEvent(proof.reference, proof.context, payroll));
+  };
+  for (const proof of pending) {
+    if (proof.effect.kind === "open" && proof.effect.transferId && !index.transfers.has(proof.effect.transferId) ||
+        proof.ordinal !== (index.plans.get(fsaScopeKey(proof.reference.scope))?.head.ordinal ?? -1) + 1) deferred.push(proof);
+    else admit(proof);
+    for (let i = 0; i < deferred.length;) {
+      const row = deferred[i]!;
+      if (row.ordinal !== (index.plans.get(fsaScopeKey(row.reference.scope))?.head.ordinal ?? -1) + 1 ||
+          row.effect.kind === "open" && row.effect.transferId && !index.transfers.has(row.effect.transferId)) { i++; continue; }
+      deferred.splice(i, 1);
+      admit(row);
+      i = 0;
+    }
+  }
+  if (deferred.length !== 0) fsaInvalid("Missing predecessor or committed FSA transfer");
+  for (const change of identityChanges)
+    if (change.after === undefined || !index.commitments.has(change.key)) fsaInvalid("Restricted FSA identity has no committed event");
+  fsaRestrictedIndexes.set(state, index);
+}
+
+function appendFsaRestrictedEvent(state: AuthoritativeState, reference: FsaEventReference, context: FsaEventContext,
+  qualified: QualifiedFsaEvent): FsaRestrictedProof {
+  const prior = fsaRestrictedIndexes.get(state)?.plans.get(fsaScopeKey(reference.scope))?.head;
+  const balance = prior?.balance ?? qualified.baseline;
+  const { effect } = qualified;
+  const next: FsaRestrictedBalance = effect.kind === "employee" ? { ...balance, employeeFunded: balance.employeeFunded.plus(effect.amount) }
+    : effect.kind === "employer" ? { ...balance, employerFunded: balance.employerFunded.plus(effect.amount) }
+    : effect.kind === "reimbursement" ? { ...balance, currentRemaining: balance.currentRemaining.minus(effect.current),
+      priorRemaining: balance.priorRemaining.minus(effect.prior) }
+    : effect.kind === "close" ? { ...balance, currentRemaining: restrictedZero, priorRemaining: restrictedZero } : balance;
+  const proof = freezePayment<FsaRestrictedProof>({ version: "fsa-restricted-proof/v1", reference,
+    context: { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff, eventAt: context.eventAt },
+    predecessor: prior?.reference.eventId ?? null, ordinal: (prior?.ordinal ?? -1) + 1, planDigest: qualified.planDigest,
+    balance: next, effect });
+  const records = state.fsaRestrictedEvents ?? indexedRecord(new PersistentStringIndex<FsaRestrictedProof>(), false, fsaRestrictedWrite, freezePayment).record;
+  records[fsaEventKey(reference)] = proof;
+  state.fsaRestrictedEvents = records;
+  registerAuthoritativeIdentity(state.identities, "externalIdempotencyKeys", fsaEventCommitment(proof));
+  return proof;
+}
+
+export function applyFsaRestrictedStateEventAtomically(state: AuthoritativeState, reference: FsaEventReference,
+  context: FsaEventContext): FsaRestrictedProof {
+  const qualified = qualifyFsaRestrictedEvent(reference, context);
+  if (!["open", "employer", "close"].includes(qualified.effect.kind)) return fsaInvalid("Cash-linked FSA event requires its canonical journal writer");
+  const candidate = cloneAuthoritativeState(state);
+  const proof = appendFsaRestrictedEvent(candidate, reference, context, qualified);
+  validateAuthoritativeState(candidate);
+  commitCandidate(state, candidate);
+  return proof;
+}
+
+export function authoritativeFsaRestrictedPlan(state: AuthoritativeState, scope: FsaEventReference["scope"]): FsaRestrictedProof | undefined {
+  validateFsaRestrictedHistory(state);
+  return fsaRestrictedIndexes.get(state)?.plans.get(fsaScopeKey(scope))?.head;
+}
+
+export function authoritativeFsaOpeningTransfer(state: AuthoritativeState, transferId: string) {
+  validateFsaRestrictedHistory(state);
+  const index = fsaRestrictedIndexes.get(state);
+  const close = index?.transfers.get(transferId);
+  if (close?.effect.kind !== "close" || !close.effect.transfer) return undefined;
+  const transfer = close.effect.transfer;
+  const from = index!.plans.get(fsaScopeKey(transfer.from))!;
+  return freezePayment({ ...transfer, consumedProofIds: Array.from(from.claims.entries(), ([proofId]) => proofId) });
+}
 
 export const retirementDistributionSourceFingerprint = (source: RetirementDistributionRecord["source"]): string => paymentValue(source);
 const retirementExact = (m: Money): boolean => m instanceof Money && m.currency.code === "USD" && m.amount.fitsScale(2) && !m.isNegative();
@@ -3937,6 +4217,7 @@ interface D2PostingHistory {
   readonly s4Proofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly payrollIntervals: PersistentStringIndex<IndexNode<PayrollPostingInterval>>;
   readonly fixedLoanTotals: PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>;
+  readonly fsaPaidOriginals: PersistentStringIndex<PersistentStringIndex<QualifiedFsaEvent["paidOriginals"][number]>>;
   readonly identities: AuthoritativeIdentityRegistry;
 }
 const d2PostingHistories = new WeakMap<AuthoritativeState, D2PostingHistory>();
@@ -4177,7 +4458,8 @@ const householdFamilies: readonly HouseholdEconomicFamily[] = ["wage", "payroll_
 const householdToken = (s: string): boolean => typeof s === "string" && s.trim().length > 0 && s.length <= 256;
 const compactHouseholdEvidence = (e: HouseholdDomainPostingEvidence): HouseholdDomainPostingEvidence => ({
   ...(e.version === "household-domain-posting/v2"
-    ? { version: e.version, paidExpenseBinding: e.paidExpenseBinding } : { version: e.version }),
+    ? { version: e.version, paidExpenseBinding: e.paidExpenseBinding }
+    : e.version === "household-domain-posting/v3" ? { version: e.version, fsa: e.fsa } : { version: e.version }),
   context: { runId: e.context.runId, eventId: e.context.eventId, eventAt: e.context.eventAt, asOf: e.context.asOf,
     dataCutoff: e.context.dataCutoff, householdId: e.context.householdId, personId: e.context.personId,
     bankAccountId: e.context.bankAccountId, direction: e.context.direction },
@@ -4224,7 +4506,8 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
   const expense = transaction.type === "expense_settlement";
   if (evidence.version === "household-domain-posting/v2"
     ? !expense || typeof evidence.paidExpenseBinding !== "string" || !/^[a-f0-9]{64}$/.test(evidence.paidExpenseBinding)
-    : evidence.version !== "household-domain-posting/v1" || Object.hasOwn(evidence, "paidExpenseBinding"))
+    : (evidence.version !== "household-domain-posting/v1" && evidence.version !== "household-domain-posting/v3") ||
+      Object.hasOwn(evidence, "paidExpenseBinding"))
     d2Invalid("Missing, invalid or misplaced paid expense binding");
   if (expense && originals.length !== 1) d2Invalid("Paid VS2 expense requires one independent original");
   if (route.version !== "household-bank-route/v1" ||
@@ -4247,9 +4530,17 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
       d2Invalid("Household posting requires distinct economic ORIGINAL families");
     if (transaction.type === "payroll_income" && originals.some(witness => witness.original.family === "payroll_health") &&
         (originals.length !== 2 || !originals.some(witness => witness.original.family === "wage") ||
-          route.personOwnerId !== undefined || transaction.type !== "payroll_income" || c.direction !== "credit"))
+          route.personOwnerId !== undefined && evidence.version !== "household-domain-posting/v3" || c.direction !== "credit"))
       d2Invalid("Composite payroll requires wage and payroll health originals and a Household BANK");
-    return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding, checkExpense);
+    const fsa = evidence.version === "household-domain-posting/v3" ? evidence.fsa : undefined;
+    const payroll = fsa === undefined ? undefined : qualifyFsaRestrictedEvent(fsa, c, c).payroll;
+    if (fsa !== undefined && (!payroll || transaction.type !== "payroll_income" ||
+        !samePaymentValue(payroll.final, transaction) || fsa.scope.personId !== c.personId ||
+        fsa.scope.householdId !== c.householdId || payroll.bankAccountId !== c.bankAccountId ||
+        payroll.bankOwnerId !== (route.personOwnerId ?? c.householdId)))
+      d2Invalid("Composed payroll requires an independently signed original and final paycheck");
+    return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding, checkExpense,
+      payroll === undefined || fsa === undefined ? undefined : { reference: fsa, original: payroll.original });
   };
 };
 function validateQualifiedPaidExpense(expense: HouseholdPaidExpenseOriginal, transaction: AccountingTransaction,
@@ -4265,7 +4556,8 @@ const qualifyHouseholdPosting = (transaction: AccountingTransaction, evidence: H
 const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: HouseholdBankEventContext,
   originals: readonly HouseholdEconomicWitness[], nativeSource?: NativeHouseholdOriginalSource,
   currentCutoffCheck = false, paidExpenseBinding?: string,
-  checkExpense?: (expense: HouseholdPaidExpenseOriginal) => void): HouseholdPayrollHealthEvidence | undefined => {
+  checkExpense?: (expense: HouseholdPaidExpenseOriginal) => void,
+  fsa?: { readonly reference: FsaEventReference; readonly original: AccountingTransaction }): HouseholdPayrollHealthEvidence | undefined => {
   if (originals.length < 1 || originals.length > 8 || new Set(originals.map(o => o.original.family)).size !== originals.length)
     d2Invalid("Household posting requires distinct economic ORIGINAL families");
   const families = originals.map(o => o.original.family).sort();
@@ -4280,9 +4572,11 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
     if (authority?.requiresPaidExpenseBinding &&
         (transaction.type !== "expense_settlement" || !/^[a-f0-9]{64}$/.test(paidExpenseBinding ?? "")))
       d2Invalid("Independent economic original requires paid expense proof v2");
-    const qualified = authority?.qualify(ref, c);
+    const qualified = authority?.qualify(ref, c, fsa === undefined ? undefined : "fsa_payroll");
     if (!qualified || !samePaymentValue(qualified.witness, witness) ||
-        !samePaymentValue(qualified.context, c) || !samePaymentValue(qualified.transaction, transaction) ||
+        !samePaymentValue(qualified.context, c) || !samePaymentValue(qualified.transaction,
+          ref.family === "payroll_health" && fsa ? fsa.original : transaction) ||
+        ref.family === "wage" && !samePaymentValue(qualified.fsa, fsa?.reference) ||
         !samePaymentValue([...qualified.requiredFamilies].sort(), families))
       d2Invalid("Independent economic ORIGINAL missing, amended, withdrawn or journal changed");
     if (transaction.type === "expense_settlement") {
@@ -4405,6 +4699,7 @@ const isCompositePayrollPosting = (proof: D2PostedTransactionProof): boolean =>
 
 const isS4Posting = (proof: D2PostedTransactionProof): boolean =>
   isCompositePayrollPosting(proof) ||
+  proof.registration.kind === "household_domain" && proof.registration.evidence.version === "household-domain-posting/v3" ||
   proof.registration.kind === "fsa_paid_reimbursement" && proof.registration.nativeHousehold !== undefined;
 
 export const householdPayrollHealthPostingEvidence = (proof: D2PostedTransactionProof,
@@ -4412,6 +4707,23 @@ export const householdPayrollHealthPostingEvidence = (proof: D2PostedTransaction
   if (!isCompositePayrollPosting(proof) || proof.registration.kind !== "household_domain") return undefined;
   return requalifyS4Posting(proof, current);
 };
+
+export function fsaPayrollPostingEvidence(state: AuthoritativeState, transactionId: string,
+  current: D2SettlementSourceContext) {
+  const posted = fsaPayrollContext(state, transactionId);
+  if (!posted) return undefined;
+  validateFsaRestrictedHistory(state);
+  const archived = state.fsaRestrictedEvents?.[fsaEventKey(posted.evidence.fsa)];
+  if (archived?.effect.kind !== "employee" || archived.effect.postingRef !== transactionId)
+    return fsaInvalid("Posted paycheck has no actual FSA funding proof");
+  const { context, fsa } = posted.evidence;
+  const event = { ...context, ...current };
+  const fresh = qualifyFsaRestrictedEvent(fsa, event, event);
+  if (!fresh.payroll || !samePaymentValue(fresh.effect, archived.effect) ||
+      !samePaymentValue(fresh.payroll.final, posted.archive.transaction))
+    return fsaInvalid("Posted FSA payroll or basis changed");
+  return { reference: fsa, payroll: fresh.payroll };
+}
 
 const requalifyS4Posting = (proof: D2PostedTransactionProof, current: D2SettlementSourceContext): HouseholdPayrollHealthEvidence | undefined => {
   const { registration, transaction } = proof;
@@ -4814,6 +5126,8 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const s4Proofs = previous?.s4Proofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
   const payrollIntervals = previous?.payrollIntervals.fork() ?? new PersistentStringIndex<IndexNode<PayrollPostingInterval>>();
   const fixedLoanTotals = previous?.fixedLoanTotals.fork() ?? new PersistentStringIndex<{ readonly amount: Money; readonly inventoryDigest: string }>();
+  const fsaPaidOriginals = previous?.fsaPaidOriginals.fork() ??
+    new PersistentStringIndex<PersistentStringIndex<QualifiedFsaEvent["paidOriginals"][number]>>();
   const priorIds = previous === undefined ? undefined : identityIndexes.get(previous.identities), nextIds = identityIndexes.get(state.identities);
   const checkIds = (proof: D2PostedTransactionProof, commitment = d2PostingKey(proof)): void => {
     if (!state.identities.postedTransactionIds.includes(proof.transaction.id) ||
@@ -4825,6 +5139,9 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
       continue;
     }
     const proof = state.d2PostedTransactions?.[accountingTransactionId(change.key)] ?? d2Invalid("Missing posting proof");
+    if (proof.registration.kind === "household_domain" && proof.registration.evidence.version === "household-domain-posting/v3" &&
+        !state.fsaRestrictedEvents?.[fsaEventKey(proof.registration.evidence.fsa)])
+      fsaInvalid("Composed paycheck is missing its restricted funding history");
     // A cold archive has no trusted structural ancestry. Re-read independently
     // before accepting its first roots; warm appends use the writer's final
     // source check instead of scanning previously committed events.
@@ -4851,6 +5168,14 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     if (isS4Posting(proof)) s4Proofs.set(proof.transaction.id, proof);
     inventory.set(commitment, proof.transaction.id);
     const r = proof.registration;
+    if (r.kind === "fsa_paid_reimbursement" && r.role === "original") {
+      const scope = fsaBankScopeKey(r);
+      const paid = fsaPaidOriginals.get(scope)?.fork() ?? new PersistentStringIndex<QualifiedFsaEvent["paidOriginals"][number]>();
+      if (paid.has(r.expensePaymentId)) fsaInvalid("Paid medical original identity reused");
+      paid.set(r.expensePaymentId, { expensePaymentId: r.expensePaymentId, receiptId: r.medicalReceiptId,
+        memberId: r.memberId, payeeId: r.payeeId, paidAt: proof.transaction.date.slice(0, 10), amount: proof.transaction.legs[0]!.amount });
+      fsaPaidOriginals.set(scope, paid);
+    }
     if (r.kind === "consumer_debt_original" && r.evidence.bank !== undefined) {
       const e = r.evidence;
       const key = JSON.stringify([e.query.binding.bank.publisherId, r.evidence.bank.authorizationId]);
@@ -5119,7 +5444,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, consumerIssuerAuthorizations,
     helocPrincipalCounts, helocPrincipalPrefixes, helocJournalFrontiers, helocJournalIdentities,
     consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,
-    s4Proofs, payrollIntervals, fixedLoanTotals, identities: indexedIdentityRegistry(state.identities) });
+    s4Proofs, payrollIntervals, fixedLoanTotals, fsaPaidOriginals, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {
   if (previous !== undefined && (next === undefined || paymentValue(previous) !== paymentValue(next)))
@@ -5206,10 +5531,14 @@ const d2ConsumptionKeys = (r: D2SettlementReceipt): readonly IdempotencyKey[] =>
 };
 const validateD2Receipt = (state: AuthoritativeState, key: string, r: D2SettlementReceipt): void => {
   if (!r || r.schemaVersion !== (r.kind === "heloc_phase_service" ? "d2-shared/heloc-settlement/v1"
+      : r.kind === "fsa_paid_reimbursement" && r.restrictedEvent !== undefined ? "d2-shared/settlement-receipt/v3"
       : r.nativeHousehold === undefined ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2") ||
       r.kind === "heloc_phase_service" && r.nativeHousehold !== undefined || key !== r.id ||
       !["fsa_paid_reimbursement", "card_interest_payment", "heloc_phase_service"].includes(r.kind) || r.kind !== r.source.kind)
     d2Invalid("Unknown or malformed receipt schema/family");
+  if (r.kind === "fsa_paid_reimbursement" && ((r.restrictedContext === undefined) !== (r.restrictedEvent === undefined) ||
+      (r.restrictedEvent ? !/^[a-f0-9]{64}$/.test(r.restrictedRequestDigest ?? "") : r.restrictedRequestDigest !== undefined)))
+    d2Invalid("Restricted FSA reimbursement requires its original reference and context");
   const strings = [r.id, r.operationId, r.authorizationId, r.claimId, r.paymentId, r.recognitionId, r.settlementId,
     r.bankAccountId, r.source.sourceId, r.source.sourceVersion, r.source.ruleVersion, r.source.householdId, r.source.personId,
     r.source.sourceApprovalId, r.source.paymentApprovalId, ...r.traceIds,
@@ -5322,7 +5651,11 @@ export const validateD2SettlementReceipts = (state: AuthoritativeState): void =>
     if (change.before !== undefined) continue;
     const r = state.d2SettlementReceipts?.[change.key] ?? d2Invalid("Missing receipt");
     validateD2Receipt(state, change.key, r);
-    const coldContext = previous === undefined || nativeCheckpointImports.has(state) ? r.nativeHousehold?.settlement.context : undefined;
+    if (r.kind === "fsa_paid_reimbursement" && r.restrictedEvent &&
+        !state.fsaRestrictedEvents?.[fsaEventKey(r.restrictedEvent)]) fsaInvalid("Restricted receipt lacks its actual lot consumption");
+    const coldContext = previous === undefined || nativeCheckpointImports.has(state)
+      ? r.kind === "fsa_paid_reimbursement" && r.restrictedContext ? r.restrictedContext : r.nativeHousehold?.settlement.context
+      : undefined;
     if (coldContext && qualifyD2Receipt(r, coldContext).status !== "qualified")
       d2Invalid("Native receipt original source unavailable on cold import");
     if (!matchD2PostedTransaction(state, r, "original") || !matchD2PostedTransaction(state, r, "settlement"))
@@ -5570,6 +5903,7 @@ export const requalifyD2SettlementReceiptHistory = (state: AuthoritativeState, c
 export const observeAuthoritativeSourceHistory = (state: AuthoritativeState, context: D2SettlementSourceContext): void => {
   if (state.d2PostedTransactions === undefined && state.d2SettlementReceipts === undefined &&
       state.retirementDistributionAllocations === undefined && state.ssaMedicarePayments === undefined &&
+      state.fsaRestrictedEvents === undefined &&
       medicareHistoryKeys.every(key => !(key in state))) {
     assertMedicareRouteHistoryRuntimeInactive(state);
     if (medicareBoundaryScopes.has(state)) observeMedicareBoundary(state, medicareMonthObservation(context));
@@ -5585,13 +5919,20 @@ function observeAuthoritativeSourceHistoryWith(state: AuthoritativeState, contex
   // Its own observation checks the distribution source and native BANK route.
   observeD2SettlementReceiptHistory(state, context, true, source);
   observeRetirementDistributionSources(state, context, true);
+  for (const proof of Object.values(state.fsaRestrictedEvents ?? {})) {
+    const current = { ...proof.context, ...context };
+    const payroll = proof.effect.kind === "employee" ? fsaPayrollContext(state, proof.effect.postingRef)?.evidence.context : undefined;
+    const observed = qualifyFsaRestrictedEvent(proof.reference, current, payroll && { ...payroll, ...context });
+    if (!samePaymentValue(observed.effect, proof.effect) || observed.planDigest !== proof.planDigest)
+      fsaInvalid("Restricted FSA source changed at release");
+  }
   observeMedicareBoundary(state, source, boundary);
 }
 
 /** Compare the exact inputs to outward source admission. Callers independently
  * validate each state's accounts, claims, proofs and identities before use. */
 export const equalAuthoritativeSourceHistory = (left: AuthoritativeState, right: AuthoritativeState): boolean =>
-  (["d2PostedTransactions", "d2SettlementReceipts", "retirementDistributionAllocations", "ssaMedicarePayments", ...medicareHistoryKeys] as const)
+  (["d2PostedTransactions", "d2SettlementReceipts", "retirementDistributionAllocations", "ssaMedicarePayments", "fsaRestrictedEvents", ...medicareHistoryKeys] as const)
     .every(key => checkpointIndex(left, key).changesSince(checkpointIndex(right, key)).changes
       .every(change => change.before !== undefined && change.after !== undefined &&
         samePaymentValue(change.before, change.after)));
@@ -5613,6 +5954,9 @@ export const applyD2SettlementAtomically = (state: AuthoritativeState, input: D2
   validateD2PostedTransactions(state);
   const receipt = freezePayment(input);
   validateD2Receipt(state, receipt.id, receipt);
+  if (receipt.kind === "fsa_paid_reimbursement" && !receipt.restrictedEvent &&
+      fsaRestrictedIndexes.get(state)?.bankScopes.has(fsaBankScopeKey(receipt.source)))
+    fsaInvalid("Active restricted FSA plans require canonical lot consumption");
   if (receipt.nativeHousehold) {
     const settlement = receipt.nativeHousehold.settlement.context;
     if (settlement.asOf !== context.asOf || settlement.dataCutoff !== context.dataCutoff)
@@ -5631,6 +5975,8 @@ export const applyD2SettlementAtomically = (state: AuthoritativeState, input: D2
   const candidate = cloneAuthoritativeState(state);
   const principalOnly = receipt.kind === "heloc_phase_service" && receipt.originalProof === "principal_only";
   const priorPosted = candidate.identities.postedTransactionIds.includes(receipt.originalTransaction.id);
+  if (receipt.kind === "fsa_paid_reimbursement" && receipt.restrictedEvent && !priorPosted)
+    fsaInvalid("Restricted reimbursement requires a preexisting funded original");
   if (priorPosted) {
     if (!matchD2PostedTransaction(candidate, receipt, "original")) return { status: "incomplete", reason: "original_journal_unavailable" };
   }
@@ -5667,6 +6013,14 @@ export const applyD2SettlementAtomically = (state: AuthoritativeState, input: D2
   const record = candidate.d2SettlementReceipts ?? indexedRecord(new PersistentStringIndex<D2SettlementReceipt>(), false, d2ReceiptWrite, freezePayment).record;
   record[receipt.id] = receipt;
   candidate.d2SettlementReceipts = record;
+  if (receipt.kind === "fsa_paid_reimbursement" && receipt.restrictedEvent) {
+    const event = receipt.restrictedContext ?? fsaInvalid("Restricted reimbursement requires its actual run context");
+    if (event.eventAt !== receipt.effectiveAt || event.asOf !== context.asOf || event.dataCutoff !== context.dataCutoff)
+      fsaInvalid("Restricted reimbursement requires a preexisting funded original and exact cutoffs");
+    const qualified = qualifyFsaRestrictedEvent(receipt.restrictedEvent, event);
+    if (qualified.effect.kind !== "reimbursement") fsaInvalid("Invalid restricted reimbursement event");
+    appendFsaRestrictedEvent(candidate, receipt.restrictedEvent, event, qualified);
+  }
   validateAuthoritativeState(candidate);
   const late = qualifyD2Receipt(receipt, context);
   if (late.status === "incomplete") return late;
@@ -6173,6 +6527,11 @@ const stageAccountingTransaction = (
     d2Invalid("SSA posting registration is native opt-in only");
   if (proofRegistration?.kind === "household_domain" && !approvedHouseholdRegistrations.delete(proofRegistration))
     d2Invalid("Household posting requires independently qualified route AND economic originals");
+  if (proofRegistration?.kind === "fsa_paid_reimbursement" && proofRegistration.role === "original") {
+    const fsa = fsaRestrictedIndexes.get(state);
+    const scope = fsa?.bankScopes.get(fsaBankScopeKey(proofRegistration));
+    if (scope && fsa?.plans.get(scope)?.head.effect.kind === "close") fsaInvalid("A closed FSA plan cannot admit a new medical payment");
+  }
   if (proofRegistration?.kind === "retirement_cash_distribution" && !approvedRetirementRegistrations.delete(proofRegistration))
     d2Invalid("Retirement posting requires the independently qualified single-writer transition");
   if (proofRegistration?.kind === "payroll_health_deduction" && !approvedPayrollHealthRegistrations.delete(proofRegistration))
@@ -6288,6 +6647,12 @@ const stageAccountingTransaction = (
     const commitment = d2PostingKey(proof);
     if (mixed !== undefined) mixedPostingCommitments.set(proof, commitment);
     registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", commitment);
+    if (proofRegistration.kind === "household_domain" && proofRegistration.evidence.version === "household-domain-posting/v3") {
+      const { fsa, context } = proofRegistration.evidence;
+      const qualified = qualifyFsaRestrictedEvent(fsa, context, context);
+      if (qualified.effect.kind !== "employee") fsaInvalid("Composed payroll requires an employee funding event");
+      appendFsaRestrictedEvent(candidate, fsa, context, qualified);
+    }
     if (proof.registration.kind === "retirement_cash_distribution") {
       const d = proof.registration.distribution;
       for (const id of retirementKeys(d)) registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", id);

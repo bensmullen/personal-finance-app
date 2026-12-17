@@ -57,7 +57,8 @@ function readYear(inventory: FsaYearOriginalInventory, query: FsaYearOriginalQue
   const { scope, period } = inventory;
   if (inventory.version !== "fsa-year-original-inventory/v1" || !same(inventory.query, query)
     || inventory.complete !== true) throw new Incomplete("ORIGINAL_INCOMPLETE");
-  const at = date(query.asOf);
+  const at = query.evaluatedAt ?? date(query.asOf);
+  if (at > date(query.dataCutoff) && query.evaluatedAt !== undefined) throw new Incomplete("ORIGINAL_NOT_KNOWN");
   const sources = new Map<FsaYearOriginalRole, { readonly publisherId: string; readonly sourceId: string;
     readonly version: string; readonly revisionId: string; readonly publishedAt: string; readonly knownAt: string;
     readonly effectiveAt: string; readonly digest: string; readonly historyDigest: string }>();
@@ -174,6 +175,9 @@ function readYear(inventory: FsaYearOriginalInventory, query: FsaYearOriginalQue
 }
 
 /** Register at trusted composition time. Only the original reference and run context cross the caller boundary. */
+const qualifiedCloseoutInputs = new WeakSet<object>();
+export const ownsQualifiedFsaCloseout = (value: object): boolean => qualifiedCloseoutInputs.has(value);
+
 export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOriginalProvider) {
   const { publisherId } = provider;
   const publishers = Object.freeze({ ...provider.publishers });
@@ -184,13 +188,15 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
   }
 
   function qualify(ref: FsaYearChainOriginalRef, context: FsaYearChainOriginalContext,
-    replay?: { readonly expected: FsaYearChainOriginalPin }) {
+    replay?: { readonly expected: FsaYearChainOriginalPin }, actual?: {
+      readonly evaluatedAt?: FsaYearOriginalQuery["evaluatedAt"]; inputs?: ReturnType<typeof bindFsaYearChain> }) {
     try {
       const { runId, asOf, dataCutoff } = context;
       if (ref.publisherId !== publisherId || ![runId, ref.chainId].every(text) || instant(dataCutoff) > instant(asOf))
         throw new Incomplete("ORIGINAL_INVALID");
       const originalRef = Object.freeze({ publisherId, chainId: ref.chainId });
-      const queries = (["prior", "successor"] as const).map(year => Object.freeze({ ref: originalRef, year, runId, asOf, dataCutoff }));
+      const queries = (["prior", "successor"] as const).map(year => Object.freeze({ ref: originalRef, year, runId, asOf, dataCutoff,
+        ...(actual?.evaluatedAt === undefined ? {} : { evaluatedAt: actual.evaluatedAt }) }));
       const snapshots = queries.map(query => immutableConfiguration(read(query)));
       const [priorInventory, successorInventory] = snapshots;
       if (!priorInventory || !successorInventory) throw new Incomplete("ORIGINAL_UNAVAILABLE");
@@ -215,7 +221,7 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
           expectedInputs: { prior: fsaYearChainFingerprint(prior.request), successor: fsaYearChainFingerprint(successor.request) },
           transferId: prior.transfers.proposedTransferId, externalCloseout: prior.closeout,
           competingTransfers: [...prior.transfers.competing, ...successor.transfers.competing,
-            ...(successor.closeout ? [successor.closeout] : [])] });
+            ...(successor.closeout ? [successor.closeout] : [])] }, actual && { inspectPriorOpening: true });
       } finally {
         // Attempt both current reads even if evaluation or one publisher read fails.
         const current = queries.map(query => {
@@ -244,6 +250,11 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
       if (replay && (!replay.expected || !same(replay.expected, pin))) throw new Incomplete("REPLAY_MISMATCH");
       const coverage = evaluations.successor.yearEndCoverage === "complete"
         && (proposalCoverage === "complete" || priorGraceAvailable.isPositive()) ? "conditional" : "incomplete";
+      if (actual && coverage === "conditional") {
+        const accepted = immutableConfiguration(evaluation);
+        qualifiedCloseoutInputs.add(accepted);
+        actual.inputs = accepted;
+      }
       return immutableConfiguration({ kind: "source_checked_fsa_year_chain" as const, ...limits, coverage,
         ref: originalRef, context: { runId, asOf, dataCutoff }, pin, sourceScope, sources, proposal });
     } catch (error) {
@@ -256,6 +267,12 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
     qualify: (ref: FsaYearChainOriginalRef, context: FsaYearChainOriginalContext) => qualify(ref, context),
     replay: (ref: FsaYearChainOriginalRef, context: FsaYearChainOriginalContext, pin: FsaYearChainOriginalPin) =>
       qualify(ref, context, { expected: pin }),
+    closeoutInputs: (ref: FsaYearChainOriginalRef, context: FsaYearChainOriginalContext, evaluatedAt?: FsaYearOriginalQuery["evaluatedAt"]) => {
+      const result: { readonly evaluatedAt?: FsaYearOriginalQuery["evaluatedAt"]; inputs?: ReturnType<typeof bindFsaYearChain> } =
+        evaluatedAt === undefined ? {} : { evaluatedAt };
+      qualify(ref, context, undefined, result);
+      return result.inputs;
+    },
   });
 }
 

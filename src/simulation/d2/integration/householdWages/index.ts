@@ -10,6 +10,9 @@ import { canonicalSerialize } from "../../../run.js";
 import { qualifyHouseholdBankRoute } from "../householdBank/index.js";
 import type { RecurringIncomeStream } from "../../../verticalSlice2.js";
 import { qualifyHouseholdPayrollHealth, type HouseholdPayrollHealthSource } from "../../health/premiums/payrollBinding/index.js";
+import { qualifyFsaRestrictedEvent } from "../../../../state/index.js";
+import type { FsaEventReference } from "../healthShared/contracts.js";
+import "../healthShared/originals.js";
 export type WageStreamOriginal = Omit<RecurringIncomeStream, "householdWageSource">;
 export const wageStreamOriginal = ({ householdWageSource: _source, ...stream }: RecurringIncomeStream): WageStreamOriginal => stream;
 
@@ -18,11 +21,14 @@ export interface HouseholdWageSourceRef {
   readonly bank: { readonly publisherId: string; readonly sourceId: string };
   readonly original: HouseholdEconomicOriginalReference;
   readonly health?: HouseholdPayrollHealthSource;
+  readonly fsa?: FsaEventReference;
 }
 /** Reconstructed by the independent employer archive, including the complete
  * signed journal. No caller amount or transaction is sent to the publisher. */
 export interface HouseholdWageOriginal {
   readonly health?: HouseholdPayrollHealthSource;
+  readonly fsa?: FsaEventReference;
+  readonly employmentId?: string;
   readonly stream: WageStreamOriginal;
   readonly sourceId: string; readonly revisionId: string;
   readonly publishedAt: Instant; readonly knownAt: Instant;
@@ -74,6 +80,11 @@ function read(ref: HouseholdEconomicOriginalReference, context: HouseholdBankEve
     (eligible[1] === undefined || eligible[1].publishedAt !== publication.publishedAt) && publication.effectiveUntil > context.eventAt &&
     householdWageOriginalDigest(publication) === ref.digest);
   const original = publication;
+  if (original.fsa !== undefined) {
+    const payroll = qualifyFsaRestrictedEvent(original.fsa, context, context).payroll;
+    need(payroll !== undefined && payroll.employmentId === original.employmentId && payroll.employerId === original.employerId &&
+      payroll.incomeId === original.incomeId && payroll.occurrenceId === original.occurrenceId && same(payroll.final, original.transaction));
+  }
   if (original.health !== undefined)
     need(original.health.version === "household-payroll-health-source/v1" && original.transaction.type === "payroll_income");
   need(original.stream.id === original.incomeId && original.stream.ownerId === original.personId && original.stream.depositAccountId === original.bankAccountId &&
@@ -97,6 +108,7 @@ export function registerHouseholdWageOriginalProvider(provider: HouseholdWageOri
   registerHouseholdEconomicOriginalAuthority("wage", provider.publisherId, { qualify: (ref, context) => {
     try { const { original, witness } = read(ref, context);
       return { witness, transaction: original.transaction, context,
+        ...(original.fsa === undefined ? {} : { fsa: original.fsa }),
         requiredFamilies: original.health === undefined ? ["wage"] : ["wage", "payroll_health"],
         ...(original.health === undefined ? {} : { payrollHealthPublisher: {
           publisherId: original.health.publisherId, sourceId: original.health.sourceId,
@@ -110,18 +122,24 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
 ): HouseholdDomainPostingEvidence {
   need(source.version === "household-wage-source/v1");
   const { original, witness } = read(source.original, context);
-  need(same(original.health, source.health) &&
+  need(same(original.health, source.health) && same(original.fsa, source.fsa) &&
     same({ stream: original.stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }, expected));
   const route = qualifyHouseholdBankRoute(source.bank.publisherId, source.bank.sourceId, context);
-  const health = source.health === undefined ? undefined : qualifyHouseholdPayrollHealth(source.health, context);
+  const health = source.health === undefined ? undefined : qualifyHouseholdPayrollHealth(source.health, context,
+    source.fsa === undefined ? undefined : "fsa_payroll");
+  const fsa = source.fsa === undefined ? undefined : qualifyFsaRestrictedEvent(source.fsa, context, context).payroll;
+  if (source.fsa !== undefined) need(fsa !== undefined && fsa.employerId === original.employerId &&
+    fsa.incomeId === expected.incomeId && fsa.occurrenceId === expected.occurrenceId &&
+    same(fsa.final, expected.transaction));
   if (health !== undefined) {
     const binding = health.payrollHealth.deduction.source;
-    need(route.personOwnerId === undefined && binding.employerId === original.employerId &&
+    need((route.personOwnerId === undefined || fsa !== undefined) && binding.employerId === original.employerId &&
       binding.incomeId === expected.incomeId && binding.occurrenceId === expected.occurrenceId &&
       binding.periodStart === expected.period.start && binding.periodEnd === expected.period.end &&
-      same(health.transaction, expected.transaction));
+      same(health.transaction, fsa?.original ?? expected.transaction));
   }
-  return immutableConfiguration({ version: "household-domain-posting/v1", context,
+  return immutableConfiguration({ ...(source.fsa === undefined ? { version: "household-domain-posting/v1" as const }
+    : { version: "household-domain-posting/v3" as const, fsa: source.fsa }), context,
     route, originals: health === undefined ? [witness] : [witness, health.witness] });
 }
 
@@ -142,8 +160,9 @@ export function qualifyDistinctWage(source: HouseholdWageSourceRef, stream: Wage
   need(doc.period.start <= context.eventAt && context.eventAt < doc.period.end);
   const actual = { ...context, eventAt: doc.transaction.date, eventId: doc.transaction.id };
   const admitted = read(source.original, actual);
-  need(admitted.original.incomeId === stream.id && same(admitted.original.stream, stream) && same(admitted.original.health, source.health));
-  if (source.health !== undefined) qualifyHouseholdWage(source, actual, {
+  need(admitted.original.incomeId === stream.id && same(admitted.original.stream, stream) &&
+    same(admitted.original.health, source.health) && same(admitted.original.fsa, source.fsa));
+  if (source.health !== undefined || source.fsa !== undefined) qualifyHouseholdWage(source, actual, {
     stream, incomeId: admitted.original.incomeId, occurrenceId: admitted.original.occurrenceId,
     period: admitted.original.period, gross: admitted.original.gross, transaction: admitted.original.transaction,
   });

@@ -352,12 +352,12 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
       if (route.personOwnerId !== undefined) return false;
     }
     if (premium) {
-      if (!w.bank.householdRoute || !premium.original || premium.original.family !== "payroll_health") return false;
+      if (!premium.original || premium.original.family !== "payroll_health") return false;
       const { publisherId, sourceId } = premium.original;
-      const qualified = qualifyHouseholdPayrollHealth({ version: "household-payroll-health-source/v1", publisherId, sourceId }, event);
+      const qualified = qualifyHouseholdPayrollHealth({ version: "household-payroll-health-source/v1", publisherId, sourceId }, event, "fsa_payroll");
       const deduction = qualified.payrollHealth.deduction;
       if (!same(qualified.witness.original, premium.original) || !same(qualified.transaction, tx)
-        || qualified.employmentId !== w.employmentId || deduction.source.incomeId !== w.incomeId
+        || qualified.employmentId !== w.employmentId || qualified.bankOwnerId !== w.bank.ownerId || deduction.source.incomeId !== w.incomeId
         || deduction.source.occurrenceId !== w.occurrenceId || deduction.source.employerId !== w.employerId
         || deduction.source.periodStart !== w.periodStart || deduction.source.periodEnd !== w.periodEnd
         || !same(deduction.contributions, w.contributions.map(({ id, character, amount }) => ({ id, character, amount })))

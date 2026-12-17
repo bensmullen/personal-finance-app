@@ -292,7 +292,7 @@ const assertSourceHistoryPreserved = (before: AuthoritativeState, after: Authori
 const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], context: RunContext, end: Instant,
   opening?: AuthoritativeState): void => {
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: invalid committed source frontier"); };
-  const rows = <K extends "d2PostedTransactions" | "d2SettlementReceipts" | "ssaMedicarePayments" | "retirementDistributionAllocations">(key: K) =>
+  const rows = <K extends "d2PostedTransactions" | "d2SettlementReceipts" | "ssaMedicarePayments" | "retirementDistributionAllocations" | "fsaRestrictedEvents">(key: K) =>
     Object.entries(records[key]?.set ?? {}).filter(([id]) => !Object.hasOwn(opening?.[key] ?? {}, id))
       .map(([, row]) => row) as NonNullable<AuthoritativeState[K]>[keyof NonNullable<AuthoritativeState[K]>][];
   for (const proof of rows("d2PostedTransactions")) {
@@ -322,6 +322,11 @@ const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], 
     if (payment.transaction.date >= end) mismatch();
   for (const distribution of rows("retirementDistributionAllocations"))
     if (distribution.effectiveAt >= end) mismatch();
+  for (const proof of rows("fsaRestrictedEvents")) {
+    const event = proof.context;
+    if (event.eventAt < context.simulationStart || event.eventAt >= end || event.runId !== context.runId ||
+        event.asOf !== context.asOf || event.dataCutoff !== context.dataCutoff) mismatch();
+  }
 };
 
 /** Sparse state changes, never transaction history or repeated identity prefixes. */

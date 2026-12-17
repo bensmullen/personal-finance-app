@@ -732,7 +732,7 @@ function executeCashFlowPeriodCandidate(
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId), bankAccountId: stream.depositAccountId,
               direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`,
             } };
-            const hasElections = Boolean(wageSource?.health || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const hasElections = Boolean(wageSource?.health || wageSource?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             const transactionId = `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`;
             const directPosting = hasElections ? undefined : transaction(transactionId, occurrence.scheduledAt, "income", [
               { posting: "debit", type: "cash", amount, accountId: stream.depositAccountId, cashFlowClass: "operating" },
