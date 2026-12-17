@@ -1,6 +1,6 @@
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction, type AccountId } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
-import { ValidationError } from "../../../../diagnostics/index.js";
+import { FsaCashIncomplete } from "../healthShared/fsaCashAuthority.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
@@ -97,14 +97,7 @@ export interface FsaCashSourceProvider {
   /** Native publishers can select the active revision at the exact query cutoff. */
   readonly lookupAt?: (sourceId: string, context: D2SettlementSourceContext) => FsaCashSource | undefined;
 }
-export type FsaCashIncompleteReason = Extract<D2SourceQualification, { status: "incomplete" }>["reason"];
-export class FsaCashIncomplete extends ValidationError {
-  readonly seam = "S7";
-  readonly coverage = "incomplete";
-  constructor(readonly reason: FsaCashIncompleteReason, detail: string) {
-    super({ severity: "error", code: reason, entityType: "fsa_cash", message: `S7 FSA_CASH_INCOMPLETE: ${reason}: ${detail}` });
-  }
-}
+export { FsaCashIncomplete, type FsaCashIncompleteReason } from "../healthShared/fsaCashAuthority.js";
 export const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
 export const fsaCashSourceFingerprint = (source: FsaCashSource): string =>
   `fsa-cash-source/v2:sha256:${sha256(canonicalSerialize(source))}`;

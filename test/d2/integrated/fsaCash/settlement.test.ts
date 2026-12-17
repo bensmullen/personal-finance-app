@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, cloneAuthoritativeState,
-  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
+  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState,
+  requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
+import { domainId } from "../../../../src/identity/index.js";
 import { money } from "../../../../src/values/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../../../../src/simulation/run.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel, replayHouseholdForecastWindow, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
@@ -153,6 +155,41 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     expect(() => inspectMonthlyMoney(result.points[1]!, model)).toThrow();
   });
 
+  it("rejects a legacy $200 reimbursement around a $1000 restricted opening and on cold import", () => {
+    const s = admit(source("legacy-before-opening", "200"));
+    const { state, context } = fixture();
+    const receipt = qualifyFsaCashSource(s, context);
+    const openAt = instant("2026-01-01T00:00:00.000Z");
+    const open: FsaRestrictedOriginal = { kind: "open", eventId: "compatibility-open", revisionId: "1", status: "active",
+      effectiveAt: openAt, publishedAt: openAt, knownAt: openAt,
+      request: { ...s.request, receipts: [], evaluatedAt: civilDate("2026-01-01"), historyThrough: civilDate("2026-01-01"),
+        plan: { ...s.request.plan, annualElection: money("1000") } } };
+    const publisherId = "439-legacy-opening-reconciliation";
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => ({ original: open, completeThrough: query.context.dataCutoff }) });
+    const openIn = (target: typeof state) => applyFsaRestrictedStateEventAtomically(target, {
+      version: "fsa-restricted-original/v1", publisherId, eventId: open.eventId, digest: fsaRestrictedOriginalDigest(open),
+      scope: { householdId: s.original.householdId, personId: s.original.personId, employerId: s.original.employerId,
+        planId: s.original.planId, planYearId: s.original.planYearId },
+    }, { ...context, eventAt: openAt });
+
+    const legacy = cloneAuthoritativeState(state);
+    expect(applyD2SettlementAtomically(legacy, receipt, context).status).toBe("committed");
+    expect(legacy.d2SettlementReceipts?.[receipt.id]?.amount).toEqual(money("200"));
+    const legacyBefore = canonicalSerialize(legacy);
+    expect(() => openIn(legacy)).toThrow(/legacy or unmatched reimbursement history/);
+    expect(canonicalSerialize(legacy)).toBe(legacyBefore);
+
+    expect(openIn(state).balance.currentRemaining).toEqual(money("1000"));
+    const restrictedBefore = canonicalSerialize(state);
+    expect(() => applyD2SettlementAtomically(state, receipt, context)).toThrow(/require canonical lot consumption/);
+    expect(canonicalSerialize(state)).toBe(restrictedBefore);
+
+    expect(() => createAuthoritativeState({ ...legacy, fsaRestrictedEvents: state.fsaRestrictedEvents!,
+      identities: { ...legacy.identities, externalIdempotencyKeys: [
+        ...legacy.identities.externalIdempotencyKeys, ...state.identities.externalIdempotencyKeys,
+      ] } })).toThrow(/legacy or unmatched reimbursement history/);
+  });
+
   it("requires the exact independent service invoice for mixed Medicare expense admission", () => {
     const legacy = admit(source()), original = legacy.original, { context } = fixture();
     const invoice: FsaMedicalServiceOriginal = { kind: "rendered_medical_service", invoiceId: "service-invoice",
@@ -184,11 +221,22 @@ describe("#202 independently source-qualified FSA physical cash", () => {
       { kind: "fsa_paid_reimbursement", amount: money("1000") },
     ]);
     const genuine = compiled.participants!.find(participant => participant.id === "d2_fsa_cash")!;
-    const impostor = { ...genuine, prepare: () => { throw new Error("Impostor prepared"); } };
-    const refused = runReference({ compiled: { ...compiled, participants: [impostor] }, runContext: context });
-    expect(refused.periods.flatMap(period => period.transactions)).toEqual([]);
-    expect(refused.status).toBe("incomplete");
-    expect(refused.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "source_not_qualified" })]));
+    const { portableCodec: _codec, ...reservedIdOnly } = genuine;
+    const prepare = () => { throw new Error("Impostor prepared"); };
+    const observe = () => { throw new Error("Impostor observed"); };
+    for (const impostor of [
+      { ...reservedIdOnly, prepare, observe },
+      { ...genuine, id: "test_fsa_codec_impostor", prepare, observe },
+    ]) {
+      const refused = runReference({ compiled: { ...compiled, participants: [impostor] }, runContext: context });
+      expect(refused.periods.flatMap(period => period.transactions)).toEqual([]);
+      expect(refused.status).toBe("incomplete");
+      expect(refused.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "source_not_qualified" })]));
+      const summary = runHouseholdKernel({ kernel, participants: [impostor], runContext: context });
+      expect(summary.status).toBe("incomplete");
+      expect(summary.state.d2PostedTransactions ?? {}).toEqual({});
+      expect(summary.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "source_not_qualified" })]));
+    }
   });
 
   it("binds full canonical UTF-8 evidence by v2 digest in both participant and canonical receipt", () => {

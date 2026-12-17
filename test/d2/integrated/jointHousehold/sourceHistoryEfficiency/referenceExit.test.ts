@@ -138,8 +138,8 @@ describe("#348 independent original-source outward observation", () => {
     let priorPostingObserved = false;
     let withdrawnPostingExposed = false;
     const external: HouseholdKernelParticipant = {
-      id: "d2_fsa_cash", version: "synthetic", economicInputs: null,
-      prepare: () => ({ id: "d2_fsa_cash", operations: [{
+      id: "test_source_withdrawal_observer", version: "synthetic", economicInputs: null,
+      prepare: () => ({ id: "test_source_withdrawal_observer", operations: [{
         descriptor: { id: "withdraw-after-installment", domain: "synthetic", sequencingInstant: monthEnd,
           dependsOn: [], resourceAccesses: [], traceRefs: [] },
         execute: opening => {

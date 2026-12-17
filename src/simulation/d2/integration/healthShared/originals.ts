@@ -3,14 +3,14 @@ import { ValidationError } from "../../../../diagnostics/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { registerFsaRestrictedAuthority, type AppliedPayrollHealthWageBase, type HouseholdBankEventContext } from "../../../../state/index.js";
-import { instant, type Instant } from "../../../../time/index.js";
+import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, fsaScopeId, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
 import type { FsaYearChainBundle } from "../../health/fsa/yearChain/index.js";
-import { ownsQualifiedFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
+import { qualifiedFsaCloseoutPin, requalifyFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
 import type { FsaEventContext, FsaEventReference, FsaRestrictedEffect, QualifiedFsaEvent } from "./contracts.js";
 
 interface FsaEventStamp {
@@ -47,7 +47,23 @@ const digest = (input: unknown) => sha256(canonicalSerialize(input));
 const same = (a: unknown, b: unknown): boolean => a === undefined || b === undefined ? a === b : canonicalSerialize(a) === canonicalSerialize(b);
 const invalid = (reason: string): never => { throw new ValidationError({ severity: "error",
   code: "FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED", entityType: "health_fsa", message: `FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED: ${reason}` }); };
-export const fsaRestrictedOriginalDigest = (original: FsaRestrictedOriginal): string => digest(original);
+const stableEvidence = ({ asOf: _asOf, verifiedThrough: _verifiedThrough, ...authority }: FsaSource) => authority;
+const stablePlanDigest = (plan: FsaRequest["plan"]) => digest({
+  ...plan,
+  planEvidence: plan.planEvidence && stableEvidence(plan.planEvidence),
+  law: plan.law && { ...plan.law, evidence: stableEvidence(plan.law.evidence) },
+  members: [...plan.members].sort((a, b) => a.memberId < b.memberId ? -1 : a.memberId > b.memberId ? 1 : 0)
+    .map(member => ({ ...member, evidence: stableEvidence(member.evidence) })),
+  yearEnd: plan.yearEnd?.kind === "carryover" && plan.yearEnd.nextEnrollment
+    ? { ...plan.yearEnd, nextEnrollment: { ...plan.yearEnd.nextEnrollment, evidence: stableEvidence(plan.yearEnd.nextEnrollment.evidence) } }
+    : plan.yearEnd,
+});
+export const fsaRestrictedOriginalDigest = (original: FsaRestrictedOriginal): string => {
+  if (original.kind !== "close") return digest(original);
+  const { closeout, ...event } = original;
+  const pin = qualifiedFsaCloseoutPin(closeout);
+  return pin === undefined ? digest(original) : digest({ ...event, closeout: pin });
+};
 
 export function registerFsaRestrictedOriginalPublisher(publisher: FsaRestrictedOriginalPublisher): void {
   const read = publisher.readActive.bind(publisher);
@@ -56,15 +72,18 @@ export function registerFsaRestrictedOriginalPublisher(publisher: FsaRestrictedO
       runId: context.runId, eventAt: context.eventAt, asOf: context.asOf, dataCutoff: context.dataCutoff,
     } });
     const result = read(query);
-    if (result?.original.kind === "close" && !ownsQualifiedFsaCloseout(result.original.closeout))
+    if (result?.original.kind === "close" &&
+        !requalifyFsaCloseout(result.original.closeout, query.context, civilDate(context.eventAt.slice(0, 10))))
       return invalid("closeout requires independently checked year-chain originals");
+    const sourceDigest = result && fsaRestrictedOriginalDigest(result.original);
     const response = immutableConfiguration(result);
     if (!response || response.completeThrough !== context.dataCutoff) return invalid("incomplete source frontier");
     const { original } = response;
     if (original.status !== "active" || original.eventId !== reference.eventId || !original.revisionId.trim() ||
         instant(original.effectiveAt) !== context.eventAt || instant(original.publishedAt) > instant(original.knownAt) ||
         original.publishedAt > context.asOf || original.knownAt > context.dataCutoff ||
-        fsaRestrictedOriginalDigest(original) !== reference.digest) return invalid("withdrawn, changed or unavailable source revision");
+        (sourceDigest !== reference.digest && (original.kind !== "close" || digest(original) !== reference.digest)))
+      return invalid("withdrawn, changed or unavailable source revision");
     return qualify(original, reference.scope, query.context, paycheck);
   });
 }
@@ -80,16 +99,24 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
   const evaluation = evaluateFsa(request);
   if (evaluation.entitlementCoverage !== "complete" || evaluation.yearEndCoverage !== "complete" || !evaluation.entitlement)
     return invalid("incomplete plan, law or evaluation");
-  const postedFunding = request.payroll.flatMap(row => row.status === "previously_posted" && row.postingRef
-    ? [{ contributionId: row.contributionId, postingRef: row.postingRef, amount: row.amount }] : []);
   const currentClaim = original.kind === "reimbursement" ? original.medicalProofId : undefined;
-  const settledClaims = evaluation.claims.flatMap(claim => claim.settlementId && claim.proofId !== currentClaim
-    ? [{ medicalProofId: claim.proofId, settlementId: claim.settlementId, amount: claim.grossAmount }] : []);
+  const { postedFunding, settledClaims } = financialHistory(request, evaluation, currentClaim);
   const paidOriginals = request.receipts.flatMap(row => row.payment.status === "paid" ? [{
     expensePaymentId: row.payment.paymentRef, receiptId: row.receiptId, memberId: row.memberId, payeeId: row.payeeId,
     paidAt: row.payment.paidAt, amount: row.payment.amount,
   }] : []);
-  const base = { planDigest: digest(plan), openingTransfer: request.priorCarryover, postedFunding, settledClaims, paidOriginals,
+  const pending = new Set(request.receipts.filter(row => row.reimbursement?.status === "pending").map(row => row.proofId));
+  let currentReserved = zero, priorReserved = zero;
+  for (const claim of evaluation.claims) {
+    if (!pending.has(claim.proofId)) continue;
+    for (const allocation of claim.allocations) {
+      if (allocation.planYearId === plan.planYearId) currentReserved = currentReserved.plus(allocation.amount);
+      else priorReserved = priorReserved.plus(allocation.amount);
+    }
+  }
+  const base = { planDigest: stablePlanDigest(plan), legacyPlanDigest: digest(plan),
+    openingTransfer: request.priorCarryover, postedFunding, settledClaims, paidOriginals,
+    reservations: { current: currentReserved, prior: priorReserved },
     baseline: { employeeElection: plan.annualElection, employerElection: plan.employerContribution,
       employeeFunded: zero, employerFunded: zero, currentRemaining: plan.annualElection.plus(plan.employerContribution),
       priorRemaining: request.priorCarryover?.amount ?? zero } };
@@ -109,7 +136,8 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
       return invalid("reimbursement has no approved paid original and exact lot allocation");
     const amountFor = (planYearId: string | undefined) => claim.allocations.filter(row => row.planYearId === planYearId)
       .reduce((sum, row) => sum.plus(row.amount), zero);
-    return { ...base, effect: { kind: "reimbursement", receiptId: original.receiptId, medicalProofId: claim.proofId,
+    return { ...base, adjudicatedAt: raw.reimbursement.adjudicatedAt,
+      effect: { kind: "reimbursement", receiptId: original.receiptId, medicalProofId: claim.proofId,
       medicalReceiptId: raw.receiptId, expensePaymentId: raw.payment.paymentRef, settlementId: claim.settlementId, claimId: claim.claimId,
       requestDigest: digest(request),
       current: amountFor(plan.planYearId), prior: amountFor(request.priorCarryover?.from.planYearId),
@@ -142,7 +170,18 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
       effectiveAt: closeout.effectiveAt, sourceClosingEntitlement: closeout.closingEntitlement, planCap: law.planCap,
       legalCap: law.legalCap, amount: closeout.proposedCarryover, yearEndKind: "carryover", finalized: true, evidence: transferEvidence };
   }
-  return { ...base, effect: { kind: "close", forfeiture: closeout.proposedForfeiture, transfer } };
+  return { ...base, effect: { kind: "close", forfeiture: closeout.proposedForfeiture, transfer },
+    successor: { planDigest: stablePlanDigest(closeout.inputs.successor.plan),
+      ...financialHistory(closeout.inputs.successor, closeout.evaluations.successor) } };
+}
+
+function financialHistory(request: FsaRequest, evaluation: ReturnType<typeof evaluateFsa>, excludeClaim?: string) {
+  return {
+    postedFunding: request.payroll.flatMap(row => row.status === "previously_posted" && row.postingRef
+      ? [{ contributionId: row.contributionId, postingRef: row.postingRef, amount: row.amount }] : []),
+    settledClaims: evaluation.claims.flatMap(claim => claim.settlementId && claim.proofId !== excludeClaim
+      ? [{ medicalProofId: claim.proofId, settlementId: claim.settlementId, amount: claim.grossAmount }] : []),
+  };
 }
 
 function qualifyPayroll(original: Extract<FsaRestrictedOriginal, { kind: "payroll" }>, scope: FsaEventReference["scope"],
@@ -198,7 +237,8 @@ function qualifyPayroll(original: Extract<FsaRestrictedOriginal, { kind: "payrol
     base.before.compare(w.gross) <= 0 && base.before.minus(base.exclusion).equals(base.after));
   return { ...base, effect: { kind: "employee", contributionId: binding.contributionId, amount,
     postingRef: w.transactionId, aliases: [...aliases, w.transactionId, digest(w.journal)] },
-    payroll: { original: noFsa, final: original.final, amount, wageBases: bases, employerId: w.employerId, employmentId: w.employmentId,
+    payroll: { original: noFsa, final: original.final, amount, wageBases: bases, wageBaseFacts: row.wageBases.facts,
+      employerId: w.employerId, employmentId: w.employmentId,
       incomeId: w.incomeId, occurrenceId: w.occurrenceId, bankAccountId: w.bank.id, bankOwnerId: w.bank.ownerId,
       withholding: w.withholding, contributions: w.contributions } };
 }

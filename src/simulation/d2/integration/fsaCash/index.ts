@@ -1,17 +1,19 @@
-import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically,
+import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, applyNativeHouseholdOriginalAtomically, applyRestrictedFsaMedicalOriginalAtomically,
   authoritativeFsaPlanReceipts, authoritativeFsaRestrictedPlan, requalifyD2SettlementReceiptHistory, registerHouseholdCallbackOwner, registerPersonBankOriginalAuthority,
   type AuthoritativeState } from "../../../../state/index.js";
 import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { instant, type Period } from "../../../../time/index.js";
-import { applyHouseholdExecutionOverlay, householdPreparationAttempt, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import { applyHouseholdExecutionOverlay, immutableConfiguration, type CompiledHouseholdKernel } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import type { HouseholdOperationFacts } from "../../../r3/domainOperations.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { evaluateFsa } from "../../health/fsa/index.js";
+import { fsaCashParticipantId as participantId, fsaCashCodec as codec, runFsaCashCodec as runCodec,
+  legacyFsaCashCodec, fsaCashPreparationAttempt, installFsaCashFactoryAuthority, ownsFsaCashParticipant } from "../healthShared/fsaCashAuthority.js";
 import { FsaCashIncomplete, depositOperationId, originalOperationId, originalRegistration, originalTransaction,
   qualifyFsaCashOriginal, qualifyFsaCashSource, qualifyFsaMedicalService, readFsaCashSource, same,
   type FsaCashReference, type FsaCashSource, type FsaCashOrder, type FsaCashSourceFormat } from "./source.js";
@@ -19,20 +21,12 @@ import { FsaCashIncomplete, depositOperationId, originalOperationId, originalReg
 export { FsaCashIncomplete, fsaCashSourceFingerprint, fsaMedicalServiceDigest, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer } from "./source.js";
 export type { FsaCashSource, FsaCashSourceProvider, FsaCashReference, FsaCashOriginal, FsaCashDeposit, FsaCashStamp } from "./source.js";
 export interface FsaCashInput { readonly sources: readonly FsaCashReference[]; readonly forecastEnd?: string }
-const participantId = "d2_fsa_cash";
-const codec = "d2-fsa-cash/v2";
-const runCodec = "d2-fsa-cash-run/v1";
 const ownedParticipants = new WeakSet<object>();
 const participantOriginals = new WeakMap<object, (context: RunContext) => readonly FsaCashSource[]>();
 const runSources = new WeakMap<object, (context: RunContext, period?: Period) => void>();
 registerHouseholdCallbackOwner("fsa", participant => ownedParticipants.has(participant));
-export const ownsFsaCashParticipant = (participant: HouseholdKernelParticipant): boolean => ownedParticipants.has(participant);
+export { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../healthShared/fsaCashAuthority.js";
 function incomplete(detail: string): never { throw new FsaCashIncomplete("source_not_qualified", detail); }
-
-export function assertFsaCashFactoryIdentity(participant: HouseholdKernelParticipant): void {
-  if ((participant.id === participantId || participant.portableCodec === codec || participant.portableCodec === runCodec || participant.portableCodec === "d2-fsa-cash/v1")
-    && !ownsFsaCashParticipant(participant)) incomplete("FSA cash execution requires the canonical factory");
-}
 
 export interface FsaCashRunReference {
   readonly version: "fsa-cash-run-reference/v1";
@@ -98,9 +92,6 @@ function checkFsaCashRun(scope: FsaCashRunScope, context: RunContext): void {
     incomplete("FSA cash inventory belongs to a different run boundary");
 }
 export const ownsRunBoundFsaCash = (participant: HouseholdKernelParticipant): boolean => runSources.has(participant);
-export function observeFsaCashRunSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext, period?: Period): void {
-  for (const participant of participants ?? []) runSources.get(participant)?.(context, period);
-}
 
 export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfiguration): HouseholdKernelParticipant {
   const { reference, scope } = configuration;
@@ -152,7 +143,7 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
   return participant;
 }
 
-export function verifyFsaCashExpenseIndependence(participant: HouseholdKernelParticipant, context: RunContext,
+function verifyExpenseIndependence(participant: HouseholdKernelParticipant, context: RunContext,
   medicareLineage: ReadonlySet<string>): void {
   const read = participantOriginals.get(participant);
   if (read === undefined) return incomplete("Missing genuine FSA cash factory authority");
@@ -173,7 +164,8 @@ registerPersonBankOriginalAuthority("fsa_paid_reimbursement", (proof, context) =
   try {
     const original = readFsaCashSource(decodeURIComponent(locator), undefined, "v2", context);
     qualifyFsaCashOriginal(original, context);
-    return same(proof.transaction, originalTransaction(original)) && same(proof.registration, originalRegistration(original));
+    return same(proof.transaction, originalTransaction(original)) && same(proof.registration, originalRegistration(original))
+      ? original.original.bankCashBefore : false;
   } catch (error) {
     if (error instanceof FsaCashIncomplete || error instanceof URIError) return false;
     throw error;
@@ -282,7 +274,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
         checkFsaCashRun(binding.scope, context);
         observeFsaCashRunFrontier(binding);
       }
-      const attempt = householdPreparationAttempt(opening);
+      const attempt = fsaCashPreparationAttempt(opening);
       const cached = attempt === undefined ? undefined : catalogs.get(attempt);
       const sources = cached?.sources ?? input.sources.map(r => readFsaCashSource(r.sourceId, r.expectedSource, format, context));
       try { if (attempt === undefined) requalifyD2SettlementReceiptHistory(opening.state, context); }
@@ -376,6 +368,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
               transaction = originalTransaction(current);
               const registration = originalRegistration(current);
               if (registration.nativeHousehold) applyNativeHouseholdOriginalAtomically(candidate.state, transaction, registration, context);
+              else if (current.restricted) applyRestrictedFsaMedicalOriginalAtomically(candidate.state, transaction, registration, context);
               else applyAccountingTransactionAtomically(candidate.state, transaction, registration);
             } else {
               checkArchive(candidate.state, current, true); checkHistory(candidate.state, current, catalog.receipts);
@@ -408,7 +401,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
       return { id: participantId, operations };
     },
     observe: (descriptor, _facts, runtime, observation) => {
-      const attempt = observation === undefined ? undefined : householdPreparationAttempt(observation);
+      const attempt = observation === undefined ? undefined : fsaCashPreparationAttempt(observation);
       const catalog = attempt === undefined ? undefined : catalogs.get(attempt);
       const events = catalog === undefined ? input.sources.flatMap(r => eventsFor(readFsaCashSource(r.sourceId, r.expectedSource, format)))
         : catalog.instants.get(descriptor.sequencingInstant) ?? [];
@@ -422,8 +415,11 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
   participantOriginals.set(participant, context => input.sources.map(r => readFsaCashSource(r.sourceId, r.expectedSource, format, context)));
   return participant;
 }
+installFsaCashFactoryAuthority({ owns: participant => ownedParticipants.has(participant),
+  observe: (participant, context, period) => runSources.get(participant)?.(context, period),
+  verifyIndependence: verifyExpenseIndependence });
 registerHouseholdParticipantCodec({ codec, restore: value => createFsaCashParticipant(value as FsaCashInput), owns: ownsFsaCashParticipant });
-registerHouseholdParticipantCodec({ codec: "d2-fsa-cash/v1", restore: value => createParticipant(value as FsaCashInput, "v1"), owns: ownsFsaCashParticipant });
+registerHouseholdParticipantCodec({ codec: legacyFsaCashCodec, restore: value => createParticipant(value as FsaCashInput, "v1"), owns: ownsFsaCashParticipant });
 registerHouseholdParticipantCodec({ codec: runCodec, restore: value => createRunBoundFsaCashParticipant(value as FsaCashRunConfiguration), owns: ownsRunBoundFsaCash });
 
 export function attachFsaCash(kernel: CompiledHouseholdKernel, input: FsaCashInput): CompiledHouseholdKernel {

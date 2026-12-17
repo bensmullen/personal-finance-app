@@ -25,7 +25,7 @@ import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth
 import type { SsaMedicareInput } from "../ssaMedicare/index.js";
 import { recheckDistinctWages } from "../ssaMedicare/wageExclusivity.js";
 import { ownsAftertaxPremiumGuard } from "../aftertaxPremiums/index.js";
-import { ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../fsaCash/index.js";
+import { ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../healthShared/fsaCashAuthority.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";

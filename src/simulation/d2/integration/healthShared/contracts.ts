@@ -3,7 +3,7 @@ import type { AppliedPayrollHealthWageBase, D2SettlementSourceContext, Household
 import type { Instant } from "../../../../time/index.js";
 import type { Money } from "../../../../values/index.js";
 import type { FsaIdentity, FsaPriorCarryover } from "../../health/fsa/index.js";
-import type { FsaOriginalPaycheck } from "../../health/fsa/payrollBinding/index.js";
+import type { FsaOriginalContribution, FsaOriginalPaycheck } from "../../health/fsa/payrollBinding/index.js";
 
 export interface FsaEventReference {
   readonly version: "fsa-restricted-original/v1";
@@ -59,12 +59,14 @@ export interface QualifiedFsaPayroll {
   readonly bankOwnerId: string;
   readonly amount: Money;
   readonly wageBases: readonly AppliedPayrollHealthWageBase[];
+  readonly wageBaseFacts: FsaOriginalContribution["wageBases"]["facts"];
   readonly withholding: FsaOriginalPaycheck["withholding"];
   readonly contributions: FsaOriginalPaycheck["contributions"];
 }
 
 export interface QualifiedFsaEvent {
   readonly planDigest: string;
+  readonly legacyPlanDigest?: string;
   readonly effect: FsaRestrictedEffect;
   readonly baseline: FsaRestrictedBalance;
   readonly openingTransfer: FsaPriorCarryover | null;
@@ -73,6 +75,13 @@ export interface QualifiedFsaEvent {
   readonly paidOriginals: readonly { readonly expensePaymentId: string; readonly receiptId: string; readonly memberId: string;
     readonly payeeId: string; readonly paidAt: string; readonly amount: Money }[];
   readonly payroll?: QualifiedFsaPayroll;
+  readonly reservations?: { readonly current: Money; readonly prior: Money };
+  readonly adjudicatedAt?: string;
+  readonly successor?: {
+    readonly planDigest: string;
+    readonly postedFunding: QualifiedFsaEvent["postedFunding"];
+    readonly settledClaims: QualifiedFsaEvent["settledClaims"];
+  };
 }
 
 export type QualifyFsaEvent = (reference: FsaEventReference, context: FsaEventContext,

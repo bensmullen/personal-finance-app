@@ -407,6 +407,26 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                 const fsa = admitted.fsa && validate(admitted.fsa.wageBases, admitted.fsa.amount);
                 if (!admitted.valid || premium && fsa && !premium.after.equals(fsa.before))
                   throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE", message: "Incomplete or inconsistent ordered premium and FSA exclusions.", entityType: "tax_execution" });
+                if (fsa && admitted.fsa) {
+                  const paycheck = admitted.fsa;
+                  const first = premium ?? fsa;
+                  const fact = paycheck.wageBaseFacts.find(row => row.jurisdiction === first.jurisdiction && row.regime === regime);
+                  const treatment = fact?.existingContributionTreatment;
+                  const rows = treatment?.rows ?? [];
+                  const byId = new Map(rows.map(row => [row.contributionId, row]));
+                  const reconciles = (treatment === undefined || treatment.ruleVersion === resolved.rule.version) &&
+                    rows.length === paycheck.contributions.length && byId.size === rows.length &&
+                    paycheck.contributions.every(contribution => {
+                      const row = byId.get(contribution.id);
+                      return row !== undefined && contribution.amount.equals(row.amount) &&
+                        row.exclusion instanceof Money && row.exclusion.currency.equals(contribution.amount.currency) &&
+                        row.exclusion.amount.fitsScale(2) && !row.exclusion.isNegative() && row.exclusion.compare(row.amount) <= 0;
+                    });
+                  if (!reconciles || !entry.income.wages.minus(rows.reduce((sum, row) => sum.plus(row.exclusion), zero())).equals(first.before))
+                    throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE",
+                      message: `Original source-qualified ${regime} health wage base is missing exact existing contribution treatment.`,
+                      entityType: "tax_execution" });
+                }
                 return fsa?.after ?? premium?.after;
               };
               const incomes = group.entries.map((entry, index) => {

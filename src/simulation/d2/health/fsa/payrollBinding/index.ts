@@ -84,7 +84,11 @@ export interface FsaOriginalContribution {
   /** Source-owned exhaustive jurisdiction inventory; missing facts never imply zero tax. */
   readonly wageBases: { readonly complete: boolean; readonly required: readonly string[];
     readonly facts: readonly { readonly jurisdiction: string; readonly regime: "income" | "payroll" | "periodic";
-      readonly ruleId: string; readonly evidence: FsaOriginalWindow }[] };
+      readonly ruleId: string; readonly evidence: FsaOriginalWindow;
+      readonly existingContributionTreatment?: {
+        readonly ruleVersion: string;
+        readonly rows: readonly { readonly contributionId: string; readonly amount: Money; readonly exclusion: Money }[];
+      } }[] };
 }
 /** Independently fetch originals, never echo caller proposals. No default state adapter or posting port. */
 export interface FsaPayrollOriginals {

@@ -13,7 +13,7 @@ import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
-import { assertFsaCashFactoryIdentity, observeFsaCashRunSources } from "./d2/integration/fsaCash/index.js";
+import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeFsaCashRunSources } from "./d2/integration/healthShared/fsaCashAuthority.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
@@ -207,6 +207,7 @@ let mixedExecutionFork: Parameters<Parameters<typeof registerMedicareExecutionFo
 registerMedicareExecutionFork("household", fork => { mixedExecutionFork = fork; });
 export const householdPreparationAttempt = (input: object): HouseholdPreparationAttempt | undefined => ownedParticipantInputs.get(input);
 registerConsumerDebtPreparationReader(householdPreparationAttempt);
+installFsaCashPreparationReader(householdPreparationAttempt);
 
 interface PreparedExpenseBinding {
   readonly householdId: VerticalSlice2Input["householdId"];

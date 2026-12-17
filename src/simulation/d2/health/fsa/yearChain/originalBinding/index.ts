@@ -175,8 +175,14 @@ function readYear(inventory: FsaYearOriginalInventory, query: FsaYearOriginalQue
 }
 
 /** Register at trusted composition time. Only the original reference and run context cross the caller boundary. */
-const qualifiedCloseoutInputs = new WeakSet<object>();
+const qualifiedCloseoutInputs = new WeakMap<object, {
+  readonly pin: FsaYearChainOriginalPin;
+  readonly requalify: (context: FsaYearChainOriginalContext, at: FsaYearOriginalQuery["evaluatedAt"]) => boolean;
+}>();
 export const ownsQualifiedFsaCloseout = (value: object): boolean => qualifiedCloseoutInputs.has(value);
+export const qualifiedFsaCloseoutPin = (value: object): FsaYearChainOriginalPin | undefined => qualifiedCloseoutInputs.get(value)?.pin;
+export const requalifyFsaCloseout = (value: object, context: FsaYearChainOriginalContext, at: FsaYearOriginalQuery["evaluatedAt"]): boolean =>
+  qualifiedCloseoutInputs.get(value)?.requalify(context, at) === true;
 
 export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOriginalProvider) {
   const { publisherId } = provider;
@@ -189,7 +195,8 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
 
   function qualify(ref: FsaYearChainOriginalRef, context: FsaYearChainOriginalContext,
     replay?: { readonly expected: FsaYearChainOriginalPin }, actual?: {
-      readonly evaluatedAt?: FsaYearOriginalQuery["evaluatedAt"]; inputs?: ReturnType<typeof bindFsaYearChain> }) {
+      readonly evaluatedAt?: FsaYearOriginalQuery["evaluatedAt"]; inputs?: ReturnType<typeof bindFsaYearChain>;
+      readonly expectedContent?: string }) {
     try {
       const { runId, asOf, dataCutoff } = context;
       if (ref.publisherId !== publisherId || ![runId, ref.chainId].every(text) || instant(dataCutoff) > instant(asOf))
@@ -197,7 +204,10 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
       const originalRef = Object.freeze({ publisherId, chainId: ref.chainId });
       const queries = (["prior", "successor"] as const).map(year => Object.freeze({ ref: originalRef, year, runId, asOf, dataCutoff,
         ...(actual?.evaluatedAt === undefined ? {} : { evaluatedAt: actual.evaluatedAt }) }));
-      const snapshots = queries.map(query => immutableConfiguration(read(query)));
+      const snapshots = queries.map(query => {
+        try { return immutableConfiguration(read(query)); }
+        catch { return undefined; }
+      });
       const [priorInventory, successorInventory] = snapshots;
       if (!priorInventory || !successorInventory) throw new Incomplete("ORIGINAL_UNAVAILABLE");
       const prior = readYear(priorInventory, queries[0]!, publishers);
@@ -245,14 +255,22 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
           reimbursement: receipt.reimbursement?.status ?? null }))).sort((a, b) => compare(canonicalSerialize(a), canonicalSerialize(b))) };
       const sourceScope = { prior: priorInventory.period, successor: successorInventory.period };
       const version = "fsa-year-chain-original/v1";
-      const pin: FsaYearChainOriginalPin = { version, digest: digest({ version, queries, sources, sourceScope, proposal,
-        ownerEvaluations: { prior: digest(evaluations.prior), successor: digest(evaluations.successor) } }) };
+      const ownerEvaluations = { prior: digest(evaluations.prior), successor: digest(evaluations.successor) };
+      const pin: FsaYearChainOriginalPin = { version, digest: digest({ version, queries, sources, sourceScope, proposal, ownerEvaluations }) };
       if (replay && (!replay.expected || !same(replay.expected, pin))) throw new Incomplete("REPLAY_MISMATCH");
+      const content = actual && digest({ version, ref: originalRef, evaluatedAt: prior.request.evaluatedAt,
+        sources, sourceScope, proposal, ownerEvaluations });
+      if (actual?.expectedContent !== undefined && actual.expectedContent !== content) throw new Incomplete("ORIGINAL_CHANGED");
       const coverage = evaluations.successor.yearEndCoverage === "complete"
         && (proposalCoverage === "complete" || priorGraceAvailable.isPositive()) ? "conditional" : "incomplete";
-      if (actual && coverage === "conditional") {
+      if (actual && actual.expectedContent === undefined && content && coverage === "conditional") {
         const accepted = immutableConfiguration(evaluation);
-        qualifiedCloseoutInputs.add(accepted);
+        const evaluatedAt = prior.request.evaluatedAt;
+        qualifiedCloseoutInputs.set(accepted, {
+          pin: Object.freeze({ version, digest: content }),
+          requalify: (current, at): boolean => at === evaluatedAt && current.runId === runId &&
+            qualify(originalRef, current, undefined, { evaluatedAt, expectedContent: content }).coverage === "conditional",
+        });
         actual.inputs = accepted;
       }
       return immutableConfiguration({ kind: "source_checked_fsa_year_chain" as const, ...limits, coverage,
