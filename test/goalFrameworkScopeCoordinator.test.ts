@@ -298,7 +298,7 @@ it.each([
               const { body: reviewedBody, parser, ...subject } = binding.item.subject;
               const retained = retainedReviewSubjects.get(subject.observation.id);
               const refs = retainedEvidence.get(subject.observation.id);
-              return subject.head === publishedCandidate.head && retained?.digest === digest(subject) &&
+              return subject.head === publishedCandidate.head && retained !== undefined && retained.digest === digest(subject) &&
                 retained.status === binding.item.ci.evidenceStatus && reviewedBody === sha256(body) && equal(parser, task.parser) &&
                 equal(refs?.companion, binding.item.evidence.files["review-evidence.json"]) &&
                 equal(refs?.observation, binding.item.evidence.files["observation.json"]) &&
