@@ -141,6 +141,7 @@ it.each([
     const allocations: string[] = [];
     const amendments: string[] = [];
     const retainedEvidence = new Map<string, { companion: ReturnType<typeof ref>; observation: ReturnType<typeof ref> }>();
+    const retainedReviewSubjects = new Map<string, { digest: string; status: string }>();
     let sourceEvidence: ReturnType<typeof publisherFixture> | undefined;
     let routes: Record<string, unknown> = {};
     let published = 0;
@@ -293,7 +294,16 @@ it.each([
             case "review_dispatch_association": return binding.association.subject.head === publishedCandidate.head && binding.association.subject.pr === 51 && equal(binding.association.evidence, ref("bound-source-attempt"));
             case "review_dispatch_roles": return binding.roles.reviewer.id === reviewer.principal && binding.roles.implementer.id === worker.principal && binding.roles.active === false;
             case "review_dispatch_retained_window": return binding.reviews.length === 0 && binding.window.intents.length === 0 && equal(binding.window.evidence, ref("window"));
-            case "supervised_exec_current_review_item": return binding.item.subject.head === publishedCandidate.head && retainedEvidence.has(binding.item.subject.observation.id) && equal(binding.runtime, reviewer);
+            case "supervised_exec_current_review_item": {
+              const { body: reviewedBody, parser, ...subject } = binding.item.subject;
+              const retained = retainedReviewSubjects.get(subject.observation.id);
+              const refs = retainedEvidence.get(subject.observation.id);
+              return subject.head === publishedCandidate.head && retained?.digest === digest(subject) &&
+                retained.status === binding.item.ci.evidenceStatus && reviewedBody === sha256(body) && equal(parser, task.parser) &&
+                equal(refs?.companion, binding.item.evidence.files["review-evidence.json"]) &&
+                equal(refs?.observation, binding.item.evidence.files["observation.json"]) &&
+                binding.item.reviewer.id === reviewer.reviewer && equal(binding.runtime, reviewer);
+            }
             case "snapshot_current_main": return binding.main.sha === base && equal(binding.main.evidence, ref("main"));
             case "snapshot_current_refs": return binding.identity.issue === issue && binding.branchRef.base === base && binding.branchRef.candidate === publishedCandidate.head;
             case "advisory_live_subject": return binding.current.issue === issue && binding.parser_revision === base && binding.parser_digest === pins.parserDigest &&
@@ -399,7 +409,7 @@ it.each([
         const run = 24 + published;
         const publisher = 88 + published;
         const red = mediated ? published === 1 : !scenario.startsWith("green") && (scenario !== "two-repairs" || published < 3);
-        const ordinary = dispatchProvider({ red, draft: true, attempt: scenario === "rerun" ? 2 : 1,
+        const ordinary = dispatchProvider({ red, explainedRed: mediated, draft: true, attempt: scenario === "rerun" ? 2 : 1,
           candidate: { head: checkpoint.head, base, branch, runId: run, runNumber: published } });
         sourceEvidence = undefined;
         const publishing = (async () => {
@@ -407,6 +417,10 @@ it.each([
           // In those cases the test holds publication open until teardown.
           if (stopBeforePublicationRead) await publicationBarrier;
           const publication = await prepareReviewEvidence({ mode: "pr", pr: 51 }, { ...ordinary, revision: base, now: at });
+          if (mediated) {
+            expect(publication.companion, JSON.stringify(publication.companion.issues)).toMatchObject({ status: "PREPARED" });
+            if (red) expect(publication.companion.aggregate_failure).toMatchObject({ job: 402, gate: "typecheck", failed_job: 401 });
+          }
           const pull = await (await ordinary.fetcher(String(route("/pulls/51")))).json();
           const runRecord = await (await ordinary.fetcher(String(route("/actions/runs/" + run)))).json();
           routes = { "/pulls/51": pull, "/actions/workflows/test.yml": { id: 20, path: ".github/workflows/test.yml", name: "test-and-deploy" },
@@ -433,9 +447,13 @@ it.each([
             implementer: { id: worker.worker, evidence: ref("implementer") }, active: false, evidence: ref("stopped-worker") },
           window: { intents: [], evidence: ref("window") }, partialReviewAuthority: ref("bounded-diagnostic") };
       },
-      retainReview({ stage, subject, references }: { stage: string; subject: { observation: { id: string } }; references?: {
+      retainReview({ stage, subject, references, companionBytes }: { stage: string; subject: { observation: { id: string } }; companionBytes?: string; references?: {
         observation: ReturnType<typeof ref>; companion: ReturnType<typeof ref> } }) {
-        if (references) retainedEvidence.set(subject.observation.id, references);
+        if (references) {
+          retainedEvidence.set(subject.observation.id, references);
+          expect(sha256(companionBytes!)).toBe(references.companion.digest);
+          retainedReviewSubjects.set(subject.observation.id, { digest: digest(subject), status: JSON.parse(companionBytes!).status });
+        }
         return ref(stage + "-" + subject.observation.id);
       },
       disposition({ item, repairs, recommendation, retained }: { item: any; repairs: number; recommendation: any; retained: any }) {

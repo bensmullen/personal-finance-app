@@ -660,13 +660,24 @@ export async function openLocalForegroundHost(authority, signal) {
       return reference;
     },
     reviewMaterial({ item, retention }) {
-      require(reviewEvidence && sameRecord(retention, reviewEvidence.reference) && item.subject.head === currentOutcome.candidate.head &&
-        item.subject.body === saved.evidence.digest && item.subject.observation.id === currentOutcome.observation.id,
+      require(reviewEvidence && sameRecord(retention, reviewEvidence.reference) && known(retention),
       'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
+      const retained = reviewEvidence.value;
+      const companion = JSON.parse(retained.companionBytes);
+      const { body, parser, ...subject } = item.subject;
+      require(sameRecord(subject, retained.subject) && body === saved.evidence.digest &&
+        sameRecord(parser, task.parser) && sameRecord(item.reviewer, currentOutcome.context.roles.reviewer) &&
+        sameRecord(item.evidence.files['review-evidence.json'], retained.references.companion) &&
+        sameRecord(item.evidence.files['observation.json'], retained.references.observation) &&
+        item.evidence.publisher.run === currentOutcome.publisher && item.evidence.publisher.preparation === retained.preparation &&
+        item.ci.disposition === currentOutcome.observation.classification && item.ci.conclusion === currentOutcome.observation.source.conclusion &&
+        item.ci.evidenceStatus === companion.status && item.unresolved.companionPartial === (companion.status === 'PARTIAL') &&
+        item.ci.integration === (companion.integration?.sha ?? null) && stoppedRoles(), 'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
       const material = { subject: item.key, approvedTask: saved.body, candidateRoot: runtimes.implementation.cwd,
-        observation: currentOutcome.observation, companion: JSON.parse(reviewEvidence.value.companionBytes),
+        observation: currentOutcome.observation, companion,
         scope: manifest.scope.plan.census, retention };
       canonicalJson(material, 192 * 1024);
+      currentOutcome.reviewItemDigest = digest(item);
       currentOutcome.reviewMaterial = material;
       return structuredClone(material);
     },
@@ -826,8 +837,9 @@ export async function openLocalForegroundHost(authority, signal) {
         case 'review_dispatch_retained_window':
           return sameRecord(value.window, currentOutcome?.context.window) && known(value.window.evidence) && value.reviews.length === 0;
         case 'supervised_exec_current_review_item':
-          return reviewEvidence && value.item.subject.head === currentOutcome.candidate.head && value.item.subject.run === currentOutcome.observation.run_id &&
-            value.item.subject.observation.id === currentOutcome.observation.id && sameRecord(value.runtime, runtimes.review) && stoppedRoles();
+          return reviewEvidence && currentOutcome.reviewItemDigest === digest(value.item) &&
+            known(reviewEvidence.reference) && sameRecord(value.runtime, runtimes.review) && stoppedRoles() &&
+            positive(value.now) && value.now < value.item.expiresAt;
         case 'supervised_exec_review_material':
           return value.item.key === currentOutcome?.reviewMaterial?.subject && sameRecord(value.material, currentOutcome.reviewMaterial) && known(value.material.retention);
         case 'supervised_pilot_independent_review_closure':

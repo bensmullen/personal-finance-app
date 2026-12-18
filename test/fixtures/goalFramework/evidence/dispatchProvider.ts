@@ -19,9 +19,9 @@ const aggregateSteps = [
   { ...step("Require exact-head successful receipts from every selected child"), number: 3 },
 ];
 
-export function dispatchProvider({ red = false, partial = false, attempt = 1, conflict = false,
+export function dispatchProvider({ red = false, explainedRed = false, partial = false, attempt = 1, conflict = false,
   drift = "", candidate = { head, base, branch, runId: 24, runNumber: 11 }, draft = false }:
-  { red?: boolean; partial?: boolean; attempt?: number; conflict?: boolean; drift?: string; draft?: boolean;
+  { red?: boolean; explainedRed?: boolean; partial?: boolean; attempt?: number; conflict?: boolean; drift?: string; draft?: boolean;
     candidate?: { head: string; base: string; branch: string; runId: number; runNumber: number } } = {}) {
   const { head, base, branch, runId, runNumber } = candidate;
   let pulls = 0;
@@ -34,7 +34,8 @@ export function dispatchProvider({ red = false, partial = false, attempt = 1, co
   const jobs = (number: number) => [
     { id: 400, name: "verification-plan", conclusion: "success", steps: [checkout, step("Select verification gates from changed surface")] },
     { id: 401, name: "typecheck", conclusion: run(number).conclusion, steps: [checkout] },
-    { id: 402, name: "test", conclusion: run(number).conclusion, steps: aggregateSteps },
+    { id: 402, name: "test", conclusion: run(number).conclusion, steps: red && explainedRed ? aggregateSteps.map((entry) =>
+      ({ ...entry, conclusion: entry.number === 1 ? "failure" : "skipped" })) : aggregateSteps },
   ].map((job) => ({ ...job, run_id: runId, run_attempt: number, head_sha: head, status: "completed" }));
   const logs = (job: number) => {
     const lines = shape.checkout_step.map((line) => line.replace("{checkout}", integration));
@@ -42,10 +43,11 @@ export function dispatchProvider({ red = false, partial = false, attempt = 1, co
       '##[group]Run node tools/ci/verification-plan.mjs --base "$BASE_SHA"', "##[endgroup]",
       ...JSON.stringify({ gates: flags }, null, 2).split("\n"),
     ].map(stamp));
-    if (job === 402 && conflict) lines.unshift(...[
+    if (job === 402 && (conflict || red && explainedRed)) lines.unshift(...[
       '##[group]Run test "$PLAN" = success', "    PLAN: success",
-      ...Object.keys(flags).map((name) => `    ${name === "architecture" ? "ARCH" : name.toUpperCase()}_ENABLED: false`),
+      ...Object.entries(flags).map(([name, enabled]) => `    ${name === "architecture" ? "ARCH" : name.toUpperCase()}_ENABLED: ${!conflict && enabled}`),
       "##[endgroup]",
+      ...(red && explainedRed ? ["    TYPECHECK: failure", "Selected gate typecheck did not succeed (failure). Browser shards require selected typecheck/build/feasibility success."] : []),
     ].map((line) => "2026-01-01T00:00:01.0001000Z " + line));
     return lines.join("\n") + "\n";
   };
