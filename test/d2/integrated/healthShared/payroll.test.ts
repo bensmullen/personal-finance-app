@@ -9,13 +9,13 @@ import { contributionCharacters } from "../../../../src/rules/contribution2026.j
 import { applyD2SettlementAtomically, applyFsaRestrictedStateEventAtomically, applyRestrictedFsaMedicalOriginalAtomically, authoritativeCheckpointDelta,
   authoritativeFsaOpeningTransfer, authoritativeFsaRestrictedPlan, cloneAuthoritativeState,
   createAuthoritativeState, createIndexedExecutionState, materializeExecutionState, observeAuthoritativeSourceHistory,
-  restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
+  qualifyFsaRestrictedEvent, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
 import { fsaScopeId, type FsaIdentity, type FsaPlan, type FsaReceipt, type FsaRequest } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, type FsaOriginalContribution } from "../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
 import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
-import { compactFsaCatalogDigest, compactFsaOriginalDigest, fsaPayrollExpenseId, fsaRestrictedOriginalDigest,
+import { compactFsaCatalogDigest, compactFsaOriginalDigest, compactFsaPrefix, fsaPayrollExpenseId, fsaRestrictedOriginalDigest,
   registerCompactFsaRestrictedPublisher, registerFsaRestrictedOriginalPublisher,
-  type CompactFsaOriginal, type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
+  type CompactFsaOriginal, type CompactFsaPrefix, type CompactFsaRestrictedPublisher, type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
 import type { FsaEventReference } from "../../../../src/simulation/d2/integration/healthShared/contracts.js";
 import { registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { originalRegistration, originalTransaction, qualifyFsaCashOriginal, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
@@ -225,8 +225,10 @@ function fixture(key: string, ownBank: boolean, options: {
     for (const [name, count] of Object.entries(counts)) indexWork[name] = (indexWork[name] ?? 0) + count;
   };
   const compactDocuments = new Map<string, CompactFsaOriginal>();
-  const activeFrontiers = new Map<string, string>();
+  const activeFrontiers = new Map<string, NonNullable<ReturnType<CompactFsaRestrictedPublisher["readFrontier"]>>>();
+  const publishedPrefixes = new Map<string, CompactFsaPrefix>();
   let compactHead: CompactFsaOriginal["predecessor"] = null;
+  let activeHead: CompactFsaPrefix | null = null;
   const catalogId = "plan-year", catalogDigest = compactFsaCatalogDigest(year);
   const publishCompact = (doc: FsaRestrictedOriginal, paidAt: typeof payday | null = null) => {
     if (doc.kind === "close") throw new Error("Adjacent-year compact closeout is unavailable");
@@ -234,30 +236,46 @@ function fixture(key: string, ownBank: boolean, options: {
     const original: CompactFsaOriginal["original"] = doc.kind === "payroll"
       ? { ...doc, request: { ...doc.request, request: local } } : { ...doc, request: local };
     const published: CompactFsaOriginal = { catalogId, catalogDigest, predecessor: compactHead, original, paidAt };
+    const complete = activeFrontiers.size === compactDocuments.size;
     compactDocuments.set(doc.eventId, published);
-    const digest = compactFsaOriginalDigest(published);
-    activeFrontiers.set(doc.eventId, digest);
-    compactHead = { eventId: doc.eventId, digest, ordinal: (compactHead?.ordinal ?? -1) + 1 };
+    const prefix = compactFsaPrefix(publisherId, scope, published, compactHead);
+    if (complete && doc.status === "active") {
+      const activePrefix = compactFsaPrefix(publisherId, scope, published, activeHead);
+      activeFrontiers.set(doc.eventId, { completeThrough: cutoff, prefix: activePrefix, predecessor: activeHead,
+        eventDigest: compactFsaOriginalDigest(published) });
+      activeHead = activePrefix;
+    }
+    publishedPrefixes.set(doc.eventId, prefix);
+    compactHead = prefix;
   };
-  // A change to a historical publication invalidates every dependent active
-  // prefix at the publisher, before any reader proposes a reference.
+  // The fixture publisher owns the active ordered inventory. Rebuild on a
+  // source revision (including same-revision edits), independently of the
+  // original declared predecessor or previously issued reference. Reads stay
+  // bounded; production append publication above builds one link per event.
+  const reviseCompact = (eventId: string, event: CompactFsaOriginal) => {
+    compactDocuments.set(eventId, event);
+    activeFrontiers.clear();
+    let predecessor: CompactFsaPrefix | null = null;
+    for (const [id, active] of compactDocuments) {
+      if (active.original.status !== "active") break;
+      const prefix = compactFsaPrefix(publisherId, scope, active, predecessor);
+      activeFrontiers.set(id, { completeThrough: cutoff, prefix, predecessor,
+        eventDigest: compactFsaOriginalDigest(active) });
+      predecessor = prefix;
+    }
+    activeHead = predecessor;
+  };
   const withdrawCompact = (eventId: string) => {
     const event = compactDocuments.get(eventId)!;
-    compactDocuments.set(eventId, { ...event, original: { ...event.original, status: "withdrawn" } });
-    let invalid = false;
-    for (const id of activeFrontiers.keys()) {
-      if (id === eventId) invalid = true;
-      if (invalid) activeFrontiers.delete(id);
-    }
+    reviseCompact(eventId, { ...event, original: { ...event.original, status: "withdrawn" } });
   };
   if (options.measureSourceWork) {
     publishCompact(open);
     publishCompact(event);
     registerCompactFsaRestrictedPublisher({ publisherId, readFrontier: query => {
       work.reads++;
-      const digest = activeFrontiers.get(query.eventId);
-      if (!digest || query.context.dataCutoff !== cutoff || fsaScopeId(query.scope) !== scopeKey) return undefined;
-      const frontier = { completeThrough: cutoff, digest };
+      const frontier = activeFrontiers.get(query.eventId);
+      if (!frontier || query.context.dataCutoff !== cutoff || fsaScopeId(query.scope) !== scopeKey) return undefined;
       work.rawBytes += Buffer.byteLength(canonicalSerialize(frontier));
       return frontier;
     }, readCatalog: query => {
@@ -294,7 +312,7 @@ function fixture(key: string, ownBank: boolean, options: {
   } });
   const ref = (doc: FsaRestrictedOriginal): FsaEventReference => ({ version: options.measureSourceWork ? "fsa-restricted-original/v2" : "fsa-restricted-original/v1",
     publisherId, scope, eventId: doc.eventId, digest: options.measureSourceWork
-      ? compactFsaOriginalDigest(compactDocuments.get(doc.eventId)!) : fsaRestrictedOriginalDigest(doc) });
+      ? publishedPrefixes.get(doc.eventId)!.digest : fsaRestrictedOriginalDigest(doc) });
   const fsa = ref(event);
   const stream = { id: incomeId, ownerId: person, depositAccountId: bank, baseMonthlyAmount: gross, start, end: period.end,
     recurrence: { kind: "utc_monthly", anchor: payday, invalidDayPolicy: "skip" } as const, growthBaseAt: payday,
@@ -338,7 +356,7 @@ function fixture(key: string, ownBank: boolean, options: {
     }, start);
     return { kernel, runContext };
   };
-  return { opening, post, context, runContext, year, at, ref, documents, publishCompact, compactDocuments, withdrawCompact, payrollEvent: event, row,
+  return { opening, post, context, runContext, year, at, ref, documents, publishCompact, compactDocuments, withdrawCompact, reviseCompact, payrollEvent: event, row,
     forecast: (observer?: PerformanceObserver) => runHouseholdForecastSummary(forecastInput(), observer),
     detail: (observer?: PerformanceObserver) => runHouseholdKernel({ ...forecastInput(), resultTier: "detail" }, observer),
     reference: (observer?: PerformanceObserver) => {
@@ -508,12 +526,19 @@ describe("actual health FSA payroll", () => {
   });
 
   it.each([[1, "990"], [12, "880"], [24, "760"]] as const)("records actual publisher and archive work for %s incremental funding/claim pairs", (count, remaining) => {
+    const setupStarted = performance.now();
     const f = fixture(`439:source-work:${count}`, true, { lifecycle: true, measureSourceWork: true });
     const snapshot = snapshotAuthoritativeCheckpoint(f.opening);
     const state = createIndexedExecutionState(f.post().state, f.meter);
     const work = f.indexWork;
     const setup = { ...work };
     const setupSource = f.sourceWork();
+    const setupMs = performance.now() - setupStarted;
+    const appendStarted = performance.now();
+    const legacyPayroll: FsaRequest["payroll"][number][] = [{ ...f.row.contribution, status: "previously_posted", postingRef: transactionId }];
+    const legacyReceipts: FsaReceipt[] = [];
+    let intrinsicLegacyHistoryBytes = 0;
+    let intrinsicLegacyMeasurementMs = 0;
     const medicalReads = { reads: 0, payrollRows: 0, receiptRows: 0, rawBytes: 0 };
     const medicalUnique = new Map<string, number>();
     // Opening and payroll must already have established the indexed root.
@@ -533,6 +558,11 @@ describe("actual health FSA payroll", () => {
         contributions: [row], journals: [], final: null, wageBases: [] };
       f.publishCompact(fund);
       applyFsaRestrictedStateEventAtomically(state, f.ref(fund), { ...f.context, eventAt: fundedAt });
+      const legacyFundingStarted = performance.now();
+      intrinsicLegacyHistoryBytes += Buffer.byteLength(canonicalSerialize({ ...f.at(date(0)),
+        payroll: [...legacyPayroll, row.contribution], receipts: legacyReceipts }));
+      legacyPayroll.push({ ...row.contribution, status: "previously_posted", postingRef: rawGrant.funding.grantId });
+      intrinsicLegacyMeasurementMs += performance.now() - legacyFundingStarted;
       const raw = medicalSource(key, "10", date(1), date(2));
       const receipt = raw.request.receipts[0]!;
       if (receipt.payment.status !== "paid" || !receipt.decision || !receipt.destination) throw new Error("Expected independent medical original");
@@ -558,9 +588,22 @@ describe("actual health FSA payroll", () => {
         medicalReads.rawBytes += bytes;
         medicalUnique.set(source.sourceId, bytes);
       });
+      if (count === 1) {
+        const openingEvent = f.compactDocuments.get("open")!;
+        const beforeDebit = canonicalSerialize(state);
+        f.withdrawCompact("open");
+        expect(() => applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(cash), originalRegistration(cash), f.context)).toThrow();
+        expect(canonicalSerialize(state)).toBe(beforeDebit);
+        f.reviseCompact("open", openingEvent);
+      }
       applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(cash), originalRegistration(cash), f.context);
       expect(applyD2SettlementAtomically(state, qualifyFsaCashSource(cash, f.context), f.context).status).toBe("committed");
+      const legacyClaimStarted = performance.now();
+      legacyReceipts.push(claim);
+      intrinsicLegacyHistoryBytes += Buffer.byteLength(canonicalSerialize({ ...request, payroll: legacyPayroll, receipts: legacyReceipts }));
+      intrinsicLegacyMeasurementMs += performance.now() - legacyClaimStarted;
     }
+    const appendMs = performance.now() - appendStarted - intrinsicLegacyMeasurementMs;
     expect(state.accounts[bank]?.cash).toEqual(money("1350"));
     expect(authoritativeFsaRestrictedPlan(state, scope)?.balance).toMatchObject({ employeeFunded: money("100"),
       employerFunded: money(String(count)), currentRemaining: money(remaining) });
@@ -568,6 +611,7 @@ describe("actual health FSA payroll", () => {
     expect(work.executionStateIndexRebuilds ?? 0).toBe(setup.executionStateIndexRebuilds ?? 0);
     expect(work.fsaRestrictedHistoryEntriesChecked! - setup.fsaRestrictedHistoryEntriesChecked!).toBe(2 * count);
     const incremental = f.sourceWork();
+    const restoreStarted = performance.now();
     const delta = authoritativeCheckpointDelta(state, snapshot, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
     const restored = restoreAuthoritativeCheckpointDelta(snapshot, delta);
     expect(canonicalSerialize(restored)).toBe(canonicalSerialize(state));
@@ -576,6 +620,7 @@ describe("actual health FSA payroll", () => {
     expect(authoritativeFsaRestrictedPlan(cold, scope)?.balance.currentRemaining).toEqual(money(remaining));
     expect(incremental.uniqueOriginals).toBe(2 + 2 * count);
     const afterRestore = f.sourceWork();
+    const restoreMs = performance.now() - restoreStarted;
     const growth = {
       reads: afterRestore.reads - setupSource.reads + medicalReads.reads,
       payrollRows: afterRestore.payrollRows - setupSource.payrollRows + medicalReads.payrollRows,
@@ -589,7 +634,8 @@ describe("actual health FSA payroll", () => {
       deltaBytes: Buffer.byteLength(canonicalSerialize(delta)),
     };
     compactGrowth.set(count, growth);
-    console.info("FSA core source work", { count, setupSource, setup, incremental, afterRestore, medicalReads, indexedWork: work, growth });
+    console.info("FSA core source work", { count, setupSource, setup, incremental, afterRestore, medicalReads, indexedWork: work, growth,
+      timingMs: { setup: setupMs, append: appendMs, restore: restoreMs, intrinsicLegacyMeasurement: intrinsicLegacyMeasurementMs }, intrinsicLegacyHistoryBytes });
     if (count === 1) {
       const original = f.compactDocuments.get("fund-work-1-00")!;
       const before = canonicalSerialize(state);
@@ -632,6 +678,69 @@ describe("actual health FSA payroll", () => {
     expect(authoritativeFsaRestrictedPlan(state, scope)?.balance.currentRemaining).toEqual(money("0"));
     expect(state.accounts[bank]?.cash).toEqual(money("1350"));
     expect(canonicalSerialize(createAuthoritativeState(materializeExecutionState(state)))).toBe(canonicalSerialize(state));
+  });
+
+  it.each(["same_revision_change", "changed_payroll_row", "withdrawal", "invalid_predecessor"] as const)(
+    "rejects an unchanged latest compact event after %s of its active prefix", change => {
+      const f = fixture(`439:compact-prefix:${change}`, true, { measureSourceWork: true, extendedLifecycle: true });
+      const state = f.post().state;
+      const snapshot = snapshotAuthoritativeCheckpoint(f.opening);
+      const delta = authoritativeCheckpointDelta(state, snapshot, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
+      const cold = materializeExecutionState(state);
+      const latest = f.ref(f.payrollEvent);
+      const latestContent = canonicalSerialize(f.compactDocuments.get(latest.eventId));
+      const posted = { ...f.row.contribution, status: "previously_posted" as const, postingRef: transactionId };
+      const terminal: FsaRestrictedOriginal = { kind: "close_no_transfer", eventId: "terminal", revisionId: "1", status: "active",
+        effectiveAt: closeAt, publishedAt: closeAt, knownAt: closeAt,
+        request: { ...f.at("2027-04-01"), receipts: [], payroll: [posted] } };
+      f.publishCompact(terminal);
+      const terminalRef = f.ref(terminal);
+      const terminalContent = canonicalSerialize(f.compactDocuments.get(terminal.eventId));
+      const before = canonicalSerialize(state);
+      expect(qualifyFsaRestrictedEvent(latest, f.context, f.context).effect.kind).toBe("employee");
+      expect(qualifyFsaRestrictedEvent(terminalRef, { ...f.context, eventAt: closeAt }).effect.kind).toBe("close");
+      const opening = f.compactDocuments.get("open")!;
+      if (change === "withdrawal") f.withdrawCompact("open");
+      else if (change === "same_revision_change") f.reviseCompact("open", {
+        ...opening, original: { ...opening.original, knownAt: opening.original.effectiveAt },
+      });
+      else if (change === "changed_payroll_row") {
+        const event = f.compactDocuments.get(latest.eventId)!;
+        if (event.original.kind !== "payroll") throw new Error("Expected compact funding original");
+        const original = event.original;
+        const request = original.request.request;
+        f.reviseCompact(latest.eventId, { ...event, original: { ...original, request: { ...original.request,
+          request: { ...request, payroll: [{ ...request.payroll[0]!, sourceAccountId: "revised-source-account" }] } } } });
+      }
+      else f.reviseCompact("open", { ...opening, predecessor: { eventId: "foreign", ordinal: 0, digest: "0".repeat(64) } });
+      if (change !== "changed_payroll_row") expect(canonicalSerialize(f.compactDocuments.get(latest.eventId))).toBe(latestContent);
+      expect(f.ref(f.payrollEvent)).toEqual(latest);
+      expect(canonicalSerialize(f.compactDocuments.get(terminal.eventId))).toBe(terminalContent);
+      // Check the latest source directly, before any state reader could detect
+      // the earlier changed row by scanning the archived history.
+      expect(() => qualifyFsaRestrictedEvent(latest, f.context, f.context)).toThrow(/active source frontier/);
+      expect(() => qualifyFsaRestrictedEvent(terminalRef, { ...f.context, eventAt: closeAt })).toThrow(/active source frontier/);
+      expect(() => applyFsaRestrictedStateEventAtomically(state, terminalRef, { ...f.context, eventAt: closeAt })).toThrow();
+      expect(() => observeAuthoritativeSourceHistory(state, f.context)).toThrow();
+      expect(() => createAuthoritativeState(cold)).toThrow();
+      expect(() => restoreAuthoritativeCheckpointDelta(snapshot, delta)).toThrow();
+      expect(canonicalSerialize(state)).toBe(before);
+    });
+
+  it("reobserves the compact prefix after a source-only forecast callback", () => {
+    const f = fixture("439:compact-source-only-callback", true, { measureSourceWork: true, noPremium: true });
+    const state = f.opening;
+    const { runContext } = f;
+    const kernel = compileHouseholdKernel({ executionMonths: 1, reconciledOpeningState: state,
+      reconciledPrimitiveState: createPrimitiveRuntimeStateStore(), scenarioIdentity: runContext.scenarioId, scenarioBindings: {} }, start);
+    let callbacks = 0;
+    const observer: PerformanceObserver = { clock: { now: () => 0 }, context: { runId: runContext.runId,
+      dataClassification: "synthetic", modelCounts: {}, executionLocation: "local_node", cacheState: "not_applicable" },
+      sink: { record: () => { if (++callbacks === 1) f.withdrawCompact("open"); } } };
+    const before = canonicalSerialize(state);
+    expect(() => runHouseholdKernel({ kernel, runContext, resultTier: "detail" }, observer)).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+    expect(callbacks).toBeGreaterThan(0);
+    expect(canonicalSerialize(state)).toBe(before);
   });
 
   it.each([false, true])("preserves capped carryover through cold and delta restore with existing successor=%s", activeSuccessor => {

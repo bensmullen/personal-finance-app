@@ -264,6 +264,9 @@ export function originalTransaction(s: FsaCashSource) {
 }
 export function qualifyFsaCashOriginal(s: FsaCashSource, context: D2SettlementSourceContext): void {
   const o = s.original;
+  if (s.restricted?.reference.version === "fsa-restricted-original/v2" &&
+      (s.yearChain || s.request.priorCarryover || s.request.payroll.length || s.request.receipts.length !== 1))
+    reject("Compact FSA cash requires the independent current claim original without an unsupported adjacent-year transfer");
   stamp(o, o.paidAt, context); instant(o.incurredAt); order(o.executionOrder);
   // A purported actually-paid bank confirmation cannot be published before
   // the cash event itself. Earlier plan/medical eligibility facts may exist,
@@ -319,7 +322,8 @@ export function qualifyFsaCashOriginal(s: FsaCashSource, context: D2SettlementSo
   }
   originalRegistration(s);
 }
-/** Re-evaluate the entire immutable raw history. Never accept a copied receipt callback. */
+/** Re-evaluate the independently published raw history or the bounded compact
+ * current claim, whose committed predecessor is checked by the state writer. */
 export function qualifyFsaCashSource(s: FsaCashSource, context: D2SettlementSourceContext, format: FsaCashSourceFormat = "v2"): D2FsaSettlementReceipt {
   try { return deriveReceipt(s, context, format); }
   catch (error) {
@@ -360,8 +364,6 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
       restricted.reference.scope.employerId !== o.employerId)) reject("Restricted FSA attachment differs from the actual deposit");
   const requestDigest = restricted === undefined ? undefined : sha256(canonicalSerialize(raw));
   if (restricted?.reference.version === "fsa-restricted-original/v2") {
-    if (s.yearChain || raw.priorCarryover?.consumedProofIds.length || raw.payroll.length || raw.receipts.length !== 1)
-      reject("Compact FSA cash requires the independent current claim original");
     const event = qualifyFsaRestrictedEvent(restricted.reference, { ...restricted.context,
       asOf: context.asOf, dataCutoff: context.dataCutoff });
     if (event.compactHistory?.mode !== "append" || event.effect.kind !== "reimbursement" ||

@@ -3860,6 +3860,11 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
   if ((compact !== undefined) !== (reference.version === "fsa-restricted-original/v2") ||
       head && head.reference.version !== reference.version)
     fsaInvalid("FSA restricted history format cannot change within a plan year");
+  // Adjacent-year compact admission requires an independently authenticated
+  // successor prefix at the close instant, including current/prior allocation
+  // history. The full-source year-chain port remains supported.
+  if (compact && (qualified.openingTransfer || effect.kind === "close" && effect.transfer))
+    fsaInvalid("Compact adjacent-year FSA transfer requires the supported successor prefix port");
   let compactElections: PersistentStringIndex<string> | undefined;
   let compactRows: PersistentStringIndex<string> | undefined;
   if (compact) {
@@ -4012,7 +4017,9 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
   }
   index.plans.set(scope, { head: proof, balance: proof.balance, reservations, planDigest: qualified.planDigest,
     openingTransferId: transfer?.transferId ?? null, ...(prior?.incomingClose ? { incomingClose: prior.incomingClose } : {}),
-    ...(compact ? { compactCatalog: { id: compact.catalogId, digest: compact.catalogDigest }, compactElections, compactRows } : {}),
+    ...(compact && compactElections && compactRows ? {
+      compactCatalog: { id: compact.catalogId, digest: compact.catalogDigest }, compactElections, compactRows,
+    } : {}),
     funding, claims, pendingClaims });
 }
 
@@ -4998,6 +5005,16 @@ const requalifyS4Posting = (proof: D2PostedTransactionProof, current: D2Settleme
 };
 const approvedNativeRegistrations = new WeakSet<D2PostingRegistration>();
 const approvedRestrictedMedicalOriginals = new WeakSet<D2PostingRegistration>();
+function observeCompactFsaMedicalPredecessor(state: AuthoritativeState, registration: D2PostingRegistration,
+  context: D2SettlementSourceContext): void {
+  if (registration.kind !== "fsa_paid_reimbursement") return;
+  const history = fsaRestrictedIndexes.get(state);
+  const scope = history?.bankScopes.get(fsaBankScopeKey(registration));
+  const head = scope === undefined ? undefined : history?.plans.get(scope)?.head;
+  if (head?.reference.version !== "fsa-restricted-original/v2") return;
+  const payroll = head.effect.kind === "employee" ? fsaPayrollContext(state, head.effect.postingRef)?.evidence.context : undefined;
+  requalifyFsaRestrictedProof(head, context, payroll);
+}
 export function applyRestrictedFsaMedicalOriginalAtomically(state: AuthoritativeState, transaction: AccountingTransaction,
   registration: D2PostingRegistration, context: D2SettlementSourceContext): void {
   const tx = freezePayment(transaction), r = freezePayment(registration);
@@ -5007,6 +5024,7 @@ export function applyRestrictedFsaMedicalOriginalAtomically(state: Authoritative
     return fsaInvalid("Restricted person BANK debit requires its active FSA plan");
   const proof: D2PostedTransactionProof = { schemaVersion: "d2-shared/posted-transaction/v1",
     writer: "applyAccountingTransactionAtomically/v1", registration: r, transaction: tx };
+  observeCompactFsaMedicalPredecessor(state, r, context);
   const admit = () => personBankOriginalAuthorities.get("fsa_paid_reimbursement")?.(proof, context);
   const opening = admit();
   const cash = state.accounts[r.bankAccountId]?.cash;
@@ -5017,6 +5035,7 @@ export function applyRestrictedFsaMedicalOriginalAtomically(state: Authoritative
   const candidate = stageAccountingTransaction(state, tx, r);
   const observed = admit();
   if (!(observed instanceof Money) || !observed.equals(opening)) fsaInvalid("Restricted medical BANK original changed at commit");
+  observeCompactFsaMedicalPredecessor(candidate, r, context);
   commitCandidate(state, candidate);
 }
 /** Original-only port for future FSA/issuer producers. Independent originals
@@ -5026,11 +5045,14 @@ export const applyNativeHouseholdOriginalAtomically = (state: AuthoritativeState
   const tx = freezePayment(transaction), r = freezePayment(registration);
   if (r.role !== "original" || !r.nativeHousehold || !["fsa_paid_reimbursement", "card_interest_payment"].includes(r.kind))
     d2Invalid("Native original port supports only original paid FSA and issuer card journals");
+  if (r.kind === "fsa_paid_reimbursement" && state.fsaRestrictedEvents !== undefined) validateFsaRestrictedHistory(state);
+  observeCompactFsaMedicalPredecessor(state, r, context);
   qualifyNativeRegistration(tx, r, context);
   const candidate = cloneAuthoritativeState(state);
   approvedNativeRegistrations.add(r);
   applyAccountingTransactionAtomically(candidate, tx, r);
   qualifyNativeRegistration(tx, r, context);
+  observeCompactFsaMedicalPredecessor(candidate, r, context);
   commitCandidate(state, candidate);
 };
 /** Authenticate twice around the sole writer on an isolated candidate. A late

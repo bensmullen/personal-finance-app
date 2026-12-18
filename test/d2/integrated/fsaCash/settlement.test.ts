@@ -120,7 +120,7 @@ describe("#202 independently source-qualified FSA physical cash", () => {
       effectiveAt: closeAt, publishedAt: closeAt, knownAt: closeAt,
       request: { ...raw.request, evaluatedAt: civilDate("2027-04-01"), historyThrough: civilDate("2027-04-01"), receipts: [denial] } };
     const publisherId = "439-denied-unpaid";
-    const originals = new Map([[open.eventId, open], [close.eventId, close]]);
+    const originals = new Map<string, FsaRestrictedOriginal>([[open.eventId, open], [close.eventId, close]]);
     registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
       const original = originals.get(query.eventId);
       return original && { original, completeThrough: context.dataCutoff };

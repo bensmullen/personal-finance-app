@@ -59,6 +59,12 @@ export interface CompactFsaOriginal {
   readonly original: CompactRestrictedOriginal;
 }
 
+export interface CompactFsaPrefix {
+  readonly eventId: string;
+  readonly ordinal: number;
+  readonly digest: string;
+}
+
 /** A publisher owns both the immutable plan catalog and the complete active
  * event prefix. Each read must resolve the prefix at the actual cutoff,
  * including withdrawals and changed historical revisions. */
@@ -74,7 +80,9 @@ export interface CompactFsaRestrictedPublisher {
    * when any historical event is revised or withdrawn. */
   readonly readFrontier: (query: Parameters<FsaRestrictedOriginalPublisher["readActive"]>[0]) => {
     readonly completeThrough: Instant;
-    readonly digest: string;
+    readonly prefix: CompactFsaPrefix;
+    readonly predecessor: CompactFsaPrefix | null;
+    readonly eventDigest: string;
   } | undefined;
 }
 
@@ -109,6 +117,21 @@ export function compactFsaOriginalDigest(event: CompactFsaOriginal): string {
   return pin === undefined ? digest(event) : digest({ ...event, original: { ...original, closeout: pin } });
 }
 
+/** Publisher-side append commitment. The predecessor must be resolved from
+ * the active source inventory at the requested cutoff, never copied from the
+ * event's declared predecessor. Changes invalidate dependent commitments. */
+export function compactFsaPrefix(publisherId: string, scope: FsaEventReference["scope"],
+  event: CompactFsaOriginal, predecessor: CompactFsaPrefix | null): CompactFsaPrefix {
+  return compactPrefixLink(publisherId, scope, event.original.eventId, compactFsaOriginalDigest(event), predecessor);
+}
+
+function compactPrefixLink(publisherId: string, scope: FsaEventReference["scope"], eventId: string,
+  eventDigest: string, predecessor: CompactFsaPrefix | null): CompactFsaPrefix {
+  const ordinal = (predecessor?.ordinal ?? -1) + 1;
+  return { eventId, ordinal, digest: digest({ version: "fsa-active-prefix/v1", publisherId, scope,
+    eventId, ordinal, predecessor, eventDigest }) };
+}
+
 function compactRows(request: FsaRequest, effect?: FsaRestrictedEffect) {
   const funding = request.payroll.map(row => ({ id: JSON.stringify(["funding", row.contributionId]),
     digest: digest(effect?.kind === "employee" || effect?.kind === "employer"
@@ -118,6 +141,7 @@ function compactRows(request: FsaRequest, effect?: FsaRestrictedEffect) {
 }
 
 export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestrictedPublisher): void {
+  const publisherId = publisher.publisherId;
   const readEvent = publisher.readEvent.bind(publisher), readCatalog = publisher.readCatalog.bind(publisher);
   const readFrontier = publisher.readFrontier.bind(publisher);
   registerFsaRestrictedAuthority(publisher.publisherId, (reference, context, paycheck) => {
@@ -132,14 +156,16 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
     const paidTimes = published?.event.original.kind === "close" ? qualifiedFsaCloseoutPaidTimes(published.event.original.closeout) : undefined;
     const sourceDigest = published && compactFsaOriginalDigest(published.event);
     const result = immutableConfiguration(published);
-    if (!result || result.completeThrough !== context.dataCutoff || sourceDigest !== reference.digest)
+    if (!result || sourceDigest === undefined || result.completeThrough !== context.dataCutoff)
       return invalid("changed, unavailable or incomplete compact source prefix");
     const { event } = result;
     const catalog = immutableConfiguration(readCatalog({ scope: reference.scope, catalogId: event.catalogId, context: query.context }));
     if (!event.catalogId.trim() || !catalog || catalog.completeThrough !== context.dataCutoff || compactFsaCatalogDigest(catalog.plan) !== event.catalogDigest)
       return invalid("changed or unavailable independent plan catalog");
-    const frontier = readFrontier(query);
-    if (!frontier || frontier.completeThrough !== context.dataCutoff || frontier.digest !== reference.digest)
+    const frontier = immutableConfiguration(readFrontier(query));
+    const expected = compactPrefixLink(publisherId, reference.scope, event.original.eventId, sourceDigest, event.predecessor);
+    if (!frontier || frontier.completeThrough !== context.dataCutoff || frontier.eventDigest !== sourceDigest ||
+        !same(frontier.predecessor, event.predecessor) || !same(frontier.prefix, expected) || expected.digest !== reference.digest)
       return invalid("independent active source frontier changed or is incomplete");
     const raw = event.original;
     if (raw.status !== "active" || raw.eventId !== reference.eventId || !raw.revisionId.trim() ||
