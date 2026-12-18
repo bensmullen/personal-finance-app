@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const tools = new URL("../../../../tools/codex/goal-framework/", import.meta.url);
-export const { executeSupervisedCodex, reviewerOutputSchema, diagnosticReviewerOutputSchema } =
+export const { executeSupervisedCodex, reviewerOutputSchema, diagnosticReviewerOutputSchema,
+  independentReviewerOutputSchema, independentDispositionVersion } =
   await import(new URL("adapters/codex-exec.mjs", tools).href);
 export const { openResourceLedger } = await import(new URL("resources.mjs", tools).href);
 export const { digest } = await import(new URL("contracts.mjs", tools).href);

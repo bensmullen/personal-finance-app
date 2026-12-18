@@ -12,6 +12,9 @@ const stdoutLimit = 2 * 1024 * 1024;
 const stderrLimit = 32 * 1024;
 const localRoleSessions = new WeakSet();
 const nativeAppServerPorts = new WeakMap();
+// Provisioned independently from the operator's task configuration. The
+// reviewer signing key is held outside the foreground operator and both roles.
+const reviewerTrustRoot = '/private/etc/pfm-goal-framework/reviewer.pem';
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const fields = (value, expected) => value && typeof value === 'object' &&
   Object.keys(value).sort().join(' ') === expected.split(' ').sort().join(' ');
@@ -78,11 +81,24 @@ function privatePinned(file, uids, maxBytes) {
 // Scope, pins and expiry are checked before sudo is invoked. The native
 // mediator separately checks the effect-specific admission and observes UID
 // and process identity at each call.
+export function readLocalReviewerKey(pin, uids) {
+  require(pin?.path === reviewerTrustRoot, 'LOCAL_REVIEWER_TRUST_ROOT');
+  protectedPath(reviewerTrustRoot, uids);
+  for (let path = reviewerTrustRoot; ; path = path.slice(0, path.lastIndexOf('/')) || '/') {
+    require(lstatSync(path).uid === 0, 'LOCAL_REVIEWER_TRUST_ROOT');
+    if (path === '/') break;
+  }
+  verifyHostFile(reviewerTrustRoot, pin.digest, { maxBytes: 4096 });
+  const publicKey = readFileSync(reviewerTrustRoot);
+  require(publicKey.length <= 4096 && sha256(publicKey) === pin.digest, 'LOCAL_REVIEWER_TRUST_ROOT');
+  return publicKey;
+}
+
 function verifyLaunchAuthority(activation, binding, uids) {
   require(fields(activation, 'record signature reviewerKey'), 'LOCAL_ACTIVATION_REQUIRED');
+  const publicKey = readLocalReviewerKey(activation.reviewerKey, uids);
   const bytes = privatePinned(activation.record, uids, 64 * 1024);
   const signature = privatePinned(activation.signature, uids, 4096);
-  const publicKey = privatePinned(activation.reviewerKey, uids, 4096);
   require(verifySignature('sha256', bytes, publicKey, signature), 'LOCAL_ACTIVATION_SIGNATURE');
   const record = decodeAppServerRecord(bytes);
   require(fields(record, 'schema mode binding expiresAt qualificationApproval enforcement') &&
@@ -123,6 +139,7 @@ class RoleConnection {
     this.failed = false;
     this.closed = false;
     this.turn = null;
+    this.generation = 0;
     this.waiter = null;
     child.stdout.on('data', (bytes) => this.consume(bytes));
     child.stderr.on('data', (bytes) => {
@@ -234,6 +251,7 @@ class RoleConnection {
   async start(wallMs, cleanupMs, signal) {
     require(!this.turn && this.observeRunner().length === 1 && !this.queue.length && positive(wallMs) &&
       positive(cleanupMs), 'LOCAL_ROLE_ACCOUNT_BUSY');
+    this.generation++;
     this.turn = { stdout: 0, stderr: 0, pid: null, ended: false, exit: null };
     await this.send({ type: 'start', wallMs, cleanupMs }, signal);
     const started = await this.next(signal);
@@ -335,6 +353,7 @@ export async function openLocalRoles({ implementation, review, python, runner, c
         cli: runtime.cli.path, cliDigest: runtime.cli.digest, configDigest: runtime.config.digest,
         model: runtime.profile.model, reasoning: runtime.profile.reasoning, schema: runtime.schema?.path ?? null,
         schemaDigest: runtime.schema?.digest ?? null, expiresAt: selected.expiresAt,
+        maxStarts: approved.mode === 'bounded-qualification' ? 2 : 3,
         protectedRoots: [implementation.runtime.source, implementation.runtime.cwd, controlRoot],
         privateRoots: [controlRoot, role === 'implementation' ? review.runtime.home : implementation.runtime.home] };
       const child = spawn('/usr/bin/sudo', ['-n', '-u', selected.account, '--', python.path, '-I', '-B', runner.path], {
@@ -403,19 +422,41 @@ export async function runLocalReviewer(session, { runtime, input, wallMs, cleanu
 export function localAppServerPorts(session, mediatorHost) {
   require(localRoleSessions.has(session), 'LOCAL_ROLE_SESSION_UNVERIFIED');
   const connection = session.implementation;
-  const { roleRunner, roleChild } = connection.processBinding;
+  // Bind on the first protocol action, after start has authenticated a child.
+  // A port from a prior turn cannot be used with a replacement child.
+  let binding;
+  const initialGeneration = connection.generation;
+  const expectedGeneration = connection.turn ? initialGeneration : initialGeneration + 1;
+  const current = () => require(connection.generation === expectedGeneration, 'LOCAL_ROLE_CHILD_UNVERIFIED');
+  const live = () => {
+    current();
+    const observed = connection.processBinding;
+    binding ??= observed;
+    require(digest(observed) === digest(binding), 'LOCAL_ROLE_CHILD_UNVERIFIED');
+  };
+  let drained = false;
   const transport = Object.freeze({
-    send: (bytes, signal) => connection.input(bytes, signal),
-    receive: (signal) => connection.receive(signal),
-    end: (signal) => connection.end(signal),
-    shutdown: (signal) => connection.shutdown(signal),
+    send: (bytes, signal) => { live(); return connection.input(bytes, signal); },
+    receive: (signal) => { live(); return connection.receive(signal); },
+    end: (signal) => { live(); return connection.end(signal); },
+    shutdown: async (signal) => {
+      current();
+      if (!drained) live();
+      else require(!connection.turn, 'LOCAL_ROLE_CHILD_UNVERIFIED');
+      const proof = await connection.shutdown(signal);
+      drained = proof.processExited && proof.groupEmpty && proof.settled;
+      return proof;
+    },
   });
   let host;
   const mediator = async (command, signal) => {
+    current();
+    if (command.method === 'close') require(drained && !connection.turn, 'LOCAL_MEDIATOR_CLEANUP_UNVERIFIED');
+    else live();
     if (!host) {
       require(command.method === 'prepare', 'LOCAL_MEDIATOR_NOT_PREPARED');
       host = Object.freeze(structuredClone(mediatorHost({ sessionId: command.sessionId, threadId: command.threadId,
-        turnId: command.turnId, roleRunner, roleChild })));
+        turnId: command.turnId, ...binding })));
       require(host.profile === 'native-local', 'LOCAL_MEDIATOR_HOST_UNVERIFIED');
     }
     return runNativeMediator(host, command, signal);

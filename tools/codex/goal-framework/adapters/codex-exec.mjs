@@ -63,9 +63,14 @@ independentSchema.properties.closure = {
     version: { type: 'string', enum: [independentDispositionVersion] },
     status: { type: 'string', enum: ['ACCEPTED', 'REPAIR_REVIEWED', 'REVIEW_PENDING', 'DECISION_NEEDED'] },
     gates: { type: 'array', items: { type: 'object', additionalProperties: false,
-      required: ['gate', 'status', 'evidence'], properties: {
+        required: ['gate', 'status', 'evidence', 'applicability'], properties: {
         gate: { type: 'string', enum: [...reviewGates] },
         status: { type: 'string', enum: ['ACCEPTED', 'NOT_APPLICABLE', 'UNRESOLVED'] }, evidence: { type: 'string' },
+        applicability: { anyOf: [{ type: 'null' }, { type: 'object', additionalProperties: false,
+          required: ['selected', 'independentlyRequired', 'selectionEvidence'], properties: {
+            selected: { type: 'boolean', enum: [false] }, independentlyRequired: { type: 'boolean', enum: [false] },
+            selectionEvidence: { type: 'string' },
+          } }] },
       } } },
     contractAndSiblings: strings,
   },
@@ -264,19 +269,27 @@ function reviewerResult(message, subject) {
     check(fields(raw, 'version status gates contractAndSiblings') && raw.version === independentDispositionVersion &&
       ['ACCEPTED', 'REPAIR_REVIEWED', 'REVIEW_PENDING', 'DECISION_NEEDED'].includes(raw.status) &&
       Array.isArray(raw.gates) && raw.gates.length <= reviewGates.length &&
-      raw.gates.every((gate) => fields(gate, 'gate status evidence') && reviewGates.includes(gate.gate) &&
-        ['ACCEPTED', 'NOT_APPLICABLE', 'UNRESOLVED'].includes(gate.status) && supplied(gate.evidence)) &&
+      raw.gates.every((gate) => fields(gate, 'gate status evidence applicability') && reviewGates.includes(gate.gate) &&
+        ['ACCEPTED', 'NOT_APPLICABLE', 'UNRESOLVED'].includes(gate.status) && supplied(gate.evidence) &&
+        (gate.status === 'NOT_APPLICABLE' && ['plan', 'traceability'].includes(gate.gate) ?
+          fields(gate.applicability, 'selected independentlyRequired selectionEvidence') &&
+          gate.applicability.selected === false && gate.applicability.independentlyRequired === false &&
+          supplied(gate.applicability.selectionEvidence) : gate.applicability === null)) &&
       new Set(raw.gates.map(({ gate }) => gate)).size === raw.gates.length &&
       Array.isArray(raw.contractAndSiblings) && raw.contractAndSiblings.length <= 16 &&
       new Set(raw.contractAndSiblings).size === raw.contractAndSiblings.length && raw.contractAndSiblings.every(supplied),
     'INDEPENDENT_REVIEW_CLOSURE');
-    const gates = Object.fromEntries(raw.gates.map(({ gate, status, evidence }) => [gate, { status, evidence: supplied(evidence) }]));
+    const gates = Object.fromEntries(raw.gates.map(({ gate, status, evidence, applicability }) => [gate, {
+      status, evidence: supplied(evidence), ...(applicability && { applicability: { selected: false,
+        independentlyRequired: false, selectionEvidence: supplied(applicability.selectionEvidence) } }),
+    }]));
     const decisive = ['ACCEPTED', 'REPAIR_REVIEWED'].includes(raw.status);
-    check(!decisive || !subject.diagnostic && raw.contractAndSiblings.length > 0, 'INDEPENDENT_REVIEW_CLOSURE');
+    check(!decisive || !subject.diagnostic && raw.contractAndSiblings.length > 0 && raw.gates.length === reviewGates.length,
+      'INDEPENDENT_REVIEW_CLOSURE');
     if (raw.status === 'ACCEPTED') check(subject.ciDisposition === 'CI_REVIEW_CANDIDATE' && reviewComplete(gates) &&
       value.recommendation === 'NO_ADDITIONAL_FINDINGS', 'INDEPENDENT_REVIEW_CLOSURE');
     if (raw.status === 'REPAIR_REVIEWED') check(subject.ciDisposition === 'REVIEW_FAILURE' &&
-      value.proposal.criteria.length > 0 && value.recommendation !== 'NO_ADDITIONAL_FINDINGS', 'INDEPENDENT_REVIEW_CLOSURE');
+      value.proposal.criteria.length > 0 && value.recommendation === 'FOLLOW_UP', 'INDEPENDENT_REVIEW_CLOSURE');
     closure = { version: raw.version, status: raw.status, gates, contractAndSiblings: raw.contractAndSiblings.map(supplied) };
   }
   return { recommendation: value.recommendation,

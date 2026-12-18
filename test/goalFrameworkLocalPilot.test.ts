@@ -3,13 +3,30 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
-const { isLocalRoleSession, localAppServerPorts, openLocalRoles } = await import(new URL("local-pilot-host.mjs", adapters).href);
+const { isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey } =
+  await import(new URL("local-pilot-host.mjs", adapters).href);
+const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
 describe("local foreground role boundary", () => {
   it("does not let an arbitrary port or role claim form a native app-server session", () => {
     const fabricated = { implementation: { processBinding: { roleRunner: {}, roleChild: {} } } };
     expect(isLocalRoleSession(fabricated)).toBe(false);
     expect(() => localAppServerPorts(fabricated, () => ({ profile: "native-local" }))).toThrow("LOCAL_ROLE_SESSION_UNVERIFIED");
+  });
+
+  it("rejects a caller-selected reviewer key before reading task or role configuration", () => {
+    expect(() => readLocalReviewerKey({ path: "/tmp/substituted-reviewer.pem", digest: "a".repeat(64) }, [501, 502]))
+      .toThrow("LOCAL_REVIEWER_TRUST_ROOT");
+  });
+
+  it("holds an unwitnessed native implementation before consulting legacy credentials", async () => {
+    const input = { runtimes: { implementation: { profile: { runtime: "codex-app-server-0.172.0" } } } };
+    const access: string[] = [];
+    const host = new Proxy({}, { get(_target, name) { access.push(String(name)); throw new Error("unexpected host access"); } });
+    const result = await runSupervisedPilot(input, host, new AbortController().signal);
+    expect(result).toMatchObject({ status: "HELD", reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE",
+      publication: "NATIVE_PUBLICATION_UNSUPPORTED", phase: "ADMISSION" });
+    expect(access).toEqual([]);
   });
 
   it("refuses same-account or unsupported-platform role startup before invoking sudo", async () => {

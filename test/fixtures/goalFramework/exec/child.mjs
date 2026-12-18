@@ -119,12 +119,22 @@ sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
 } else {
   if (Object.keys(process.env).some((key) => /TOKEN|SECRET|SSH_AUTH_SOCK/.test(key))) process.exit(92);
   const context = JSON.parse(input.trimEnd().split('\n').at(-1));
-  const proposal = mode === 'supervised-pilot' ? { proposal: {
+  const independent = mode.startsWith('independent-review');
+  const proposal = mode === 'supervised-pilot' || independent ? { proposal: {
     version: 'GF_DIAGNOSTIC_PROPOSAL_V1', findings: ['Review the exact outcome and its gates.'], paths: [], criteria: [],
   } } : {};
+  const closure = independent ? { closure: {
+    version: 'GF_INDEPENDENT_DISPOSITION_V1', status: 'ACCEPTED',
+    gates: context.gates.acceptanceGates.filter((gate) => mode !== 'independent-review-missing' || gate !== 'engineering')
+      .map((gate) => ({ gate, evidence: context.evidence.run.id,
+        status: gate === 'plan' ? 'NOT_APPLICABLE' : 'ACCEPTED', applicability: gate === 'plan' ? {
+          selected: false, independentlyRequired: mode === 'independent-review-conflict', selectionEvidence: context.evidence.plan.id,
+        } : null })),
+    contractAndSiblings: [context.evidence.artifact.id],
+  } } : {};
   emit('item.completed', { item: { type: 'agent_message', text: JSON.stringify({
-    subject: context.key, recommendation: 'HUMAN_REVIEW', evidence: [context.evidence.run.id],
-    ...proposal,
+    subject: context.key, recommendation: independent ? 'NO_ADDITIONAL_FINDINGS' : 'HUMAN_REVIEW', evidence: [context.evidence.run.id],
+    ...proposal, ...closure,
   }) } });
 }
 emit('turn.completed', { usage: { input_tokens: 12, cached_input_tokens: 2, output_tokens: 3 } });

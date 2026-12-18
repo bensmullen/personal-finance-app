@@ -163,6 +163,32 @@ Finish requests closure after the host observes matching terminal, cleanup and s
 
 The fixture exercises protocol and policy behavior without invoking a provider. Native qualification still requires independent evidence for the installed executable and effective configuration, separate worker and host OS principals, isolation of credentials and control files, actual first-write denial and admission, and prompt-free publication and repair. The separate holds remain `WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE` and `NATIVE_PUBLICATION_UNSUPPORTED`. Retain the existing manual V3 and independent review routes while these holds are in effect.
 
+For the dedicated-account role runner and native mediator, the reviewer public
+key is independently provisioned at `/private/etc/pfm-goal-framework/reviewer.pem`.
+The file and its canonical ancestors must be root-owned and protected from
+group and other writes. The task activation and mediator configuration pin the
+digest of those public key bytes. Neither configuration can select another
+signer. Provisioning and revocation of that independent trust root belong to
+the operator and reviewer before qualification.
+
+The foreground host still requires a supported independent source of final
+provider billing evidence per reserved run. The app-server terminal events and
+CLI JSONL token counts establish protocol observations. GF-05 settlement also
+requires an authenticated account, epoch, canonical unit, final billed total
+and binding to the reservation and actual native run. The existing deterministic
+exec fixture supplies synthetic provider evidence for this contract. Native
+qualification and the automated repair loop remain held pending implementation
+of the corresponding live evidence producer. Qualification consumption remains
+0/2. Preserve the existing liability and reconciliation rules.
+
+The current native mediator requires the fixed GitHub credential helper in
+the isolated source repository's effective configuration. The strict manual
+kickoff and protected supervised bootstrap configuration allowlists reject that
+key, including during repair preparation. Resolve this shared contract under
+reviewed framework authority before admitting the mediated foreground path.
+The approved observer and publication credentials must stay inside the host's
+fixed credential channels throughout bootstrap, policy checks and publication.
+
 ### Native hook and Git evidence
 
 Preparation, closed-checkpoint reconciliation and the first write require a complete bounded index inventory. Hidden flags or an unreadable or conflicted index require operator diagnosis even if `git status` appears clean. The hooks reject configuration redirected through `GIT_CONFIG` and inspect effective settings before status, diff and publication. A locked task checks manifest presence and dependency declarations in the worktree, index and every task commit that touched `package.json`. A later revert still leaves the original commit subject to the lock.

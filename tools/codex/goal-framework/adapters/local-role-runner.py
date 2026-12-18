@@ -24,9 +24,9 @@ FRAME_LIMIT = 384 * 1024
 OUTPUT_LIMIT = 2 * 1024 * 1024
 ERROR_LIMIT = 32 * 1024
 SESSION_REQUEST_LIMIT = 4096
-# This launcher is restricted to the initial qualification turn and one
-# independently reviewed repair. Both role processes reuse the same cap.
-START_LIMIT = 2
+# The host supplies the independently admitted lineage cap. Qualification
+# admits at most two starts, while a future fully witnessed pilot allows three.
+MAX_STARTS = 3
 PATH_LIMIT = 100000
 
 
@@ -91,12 +91,13 @@ def write(frame):
 
 
 def configure(raw):
-    cfg = record(raw, "role uid home codexHome cwd cli cliDigest configDigest model reasoning schema schemaDigest expiresAt protectedRoots privateRoots")
+    cfg = record(raw, "role uid home codexHome cwd cli cliDigest configDigest model reasoning schema schemaDigest expiresAt maxStarts protectedRoots privateRoots")
     require(cfg["role"] in {"implementation", "review"} and type(cfg["uid"]) is int and
             cfg["uid"] == os.getuid() == os.geteuid() and cfg["uid"] > 0 and
             re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", cfg["model"]) and
             cfg["reasoning"] in {"low", "medium", "high", "xhigh"} and
-            type(cfg["expiresAt"]) is int and time.time() * 1000 < cfg["expiresAt"] <= time.time() * 1000 + 86400000)
+            type(cfg["expiresAt"]) is int and time.time() * 1000 < cfg["expiresAt"] <= time.time() * 1000 + 86400000 and
+            type(cfg["maxStarts"]) is int and 1 <= cfg["maxStarts"] <= MAX_STARTS)
     home, codex_home = absolute(cfg["home"]), absolute(cfg["codexHome"])
     require(home in codex_home.parents and all(path.is_dir() and path.stat().st_uid == cfg["uid"] and
             not path.stat().st_mode & 0o077 for path in (home, codex_home)))
@@ -246,7 +247,7 @@ def serve(cfg):
                             require(record(raw, "type") and child is None)
                             return
                         if kind == "start":
-                            require(record(raw, "type wallMs cleanupMs") and child is None and starts < START_LIMIT and
+                            require(record(raw, "type wallMs cleanupMs") and child is None and starts < cfg["maxStarts"] and
                                     type(message["wallMs"]) is int and 0 < message["wallMs"] <= 3600000 and
                                     type(message["cleanupMs"]) is int and 0 < message["cleanupMs"] <= 10000)
                             pin(cfg["cli"], cfg["cliDigest"], executable=True)

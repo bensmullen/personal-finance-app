@@ -25,6 +25,7 @@ IDENTITY = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 CALL_LIMIT = 32
+REVIEWER_TRUST_ROOT = Path('/private/etc/pfm-goal-framework/reviewer.pem')
 OPERATION_KEYS = {
     "patch": {"patch"}, "stage": {"paths"}, "commit": {"message"},
     "push": set(), "create_draft_pr": {"title", "body"}, "finish": set(),
@@ -80,6 +81,20 @@ def external_path(raw, root):
     path = Path(raw)
     require(path.is_absolute() and path.resolve() == path and path != root and root not in path.parents)
     return path
+
+
+def trusted_reviewer_key(raw, expected):
+    # The task config may pin the independently provisioned key's digest but
+    # cannot select a different signer or modify the trust root.
+    require(Path(raw) == REVIEWER_TRUST_ROOT and REVIEWER_TRUST_ROOT.resolve() == REVIEWER_TRUST_ROOT,
+            "MEDIATOR_REVIEWER_TRUST_ROOT")
+    for path in (REVIEWER_TRUST_ROOT, *REVIEWER_TRUST_ROOT.parents):
+        info = path.lstat()
+        require(info.st_uid == 0 and not info.st_mode & 0o022 and not stat.S_ISLNK(info.st_mode),
+                "MEDIATOR_REVIEWER_TRUST_ROOT")
+    key = regular(REVIEWER_TRUST_ROOT, 4096)
+    require(digest(key) == expected, "MEDIATOR_REVIEWER_TRUST_ROOT")
+    return key
 
 
 def verify_git_binary(path, expected, limit=32 * 1024 ** 2):
@@ -652,9 +667,8 @@ def native_main(host_file, milliseconds, config_digest):
             os.environ.get("HOME") == str(Path(host_file).parent), "MEDIATOR_HOST_ENVIRONMENT_UNVERIFIED")
     admission_raw = private_file(config["admission"], root)
     require(digest(admission_raw) == config["admissionDigest"], "MEDIATOR_ADMISSION_UNVERIFIED")
-    key = private_file(config["reviewerKey"], root, 4096)
-    require(digest(key) == config["reviewerKeyDigest"] and
-            len(private_file(config["admissionSignature"], root, 4096)) > 0, "MEDIATOR_ADMISSION_UNVERIFIED")
+    trusted_reviewer_key(config["reviewerKey"], config["reviewerKeyDigest"])
+    require(len(private_file(config["admissionSignature"], root, 4096)) > 0, "MEDIATOR_ADMISSION_UNVERIFIED")
     # The independently provisioned review key signs the exact scope and
     # enforcement evidence. A hash alone is not admission authority.
     signature = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", config["reviewerKey"],

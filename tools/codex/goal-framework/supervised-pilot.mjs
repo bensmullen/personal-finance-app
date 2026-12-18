@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { githubEvidenceProvider, pinContents } from '../../ci/goal-framework-evidence.mjs';
 import { pinnedV3Parser, sha256, verifyHostFile } from './authorization.mjs';
-import { diagnosticReviewVersion, diagnosticReviewerOutputSchema, executeSupervisedCodex,
+import { diagnosticReviewVersion, diagnosticReviewerOutputSchema, independentDispositionVersion,
+  independentReviewerOutputSchema, executeSupervisedCodex,
   prepareSupervisedCodex, verifySupervisedRuntime } from './adapters/codex-exec.mjs';
 import { canonicalJson, digest } from './contracts.mjs';
 import { ciRepairBody, covers } from './decision-routing.mjs';
@@ -14,6 +15,8 @@ import { prepareReviewDispatch } from './review-dispatch.mjs';
 import { fields, hash, key, positive, ref, repository, reviewComplete, sameRef, sha } from './scheduler.mjs';
 import { materializeAmendment, proposeAmendment } from './scope-coordinator.mjs';
 import { buildSnapshot } from './snapshot-builder.mjs';
+import { isLocalRoleSession } from './adapters/local-pilot-host.mjs';
+import { appServerNativeHold } from './adapters/codex-app-server.mjs';
 
 const api = 'https://api.github.com/repos/' + repository;
 const publisherPath = '.github/workflows/goal-framework-events.yml';
@@ -124,6 +127,14 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
   try {
     check(stop instanceof AbortSignal && !stop.aborted, 'OPERATOR_STOP');
     const { task: initial, runtimes, ledger, limits, approval, workflows, pythonPin } = copy(input);
+    // Native publication remains gated before the legacy host credential
+    // ports are consulted. A profile selection alone cannot admit a worker.
+    const nativeHold = appServerNativeHold(runtimes?.implementation);
+    if (nativeHold) return { ...nativeHold, phase, repairs, costs, candidate: null, ordinary: null,
+      recommendation: null, retained: null, lastTurn: null };
+    const localRoles = host?.localRoles;
+    const independent = localRoles !== undefined;
+    check(!independent || isLocalRoleSession(localRoles), 'LOCAL_ROLE_SESSION_UNVERIFIED');
     check(['verify', 'foreground', 'workerGitHubToken', 'start', 'reconcile', 'checkpoint', 'readCredential',
       'publication', 'allocation', 'reviewContext', 'retainReview', 'disposition', 'issueWriter', 'snapshot', 'preparationState']
       .every((name) => typeof host?.[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
@@ -153,7 +164,8 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       implementation.principal === implementation.worker && review.principal === review.reviewer &&
       implementation.worker !== review.reviewer && implementation.source === review.source && review.cwd === review.source &&
       implementation.home !== review.home && implementation.codexHome !== review.codexHome &&
-      review.schema.digest === sha256(diagnosticReviewerOutputSchema), 'PILOT_SUBJECT_OR_ROLES');
+      review.schema.digest === sha256(independent ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema),
+    'PILOT_SUBJECT_OR_ROLES');
     verifyHostFile(review.schema.path, review.schema.digest, { maxBytes: 4096 });
     verifyHostFile(pythonPin.path, pythonPin.digest, { executable: true });
     const foreground = host.foreground();
@@ -399,8 +411,9 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       phase = 'INDEPENDENT_REVIEW';
       const reviewerTurn = await executeSupervisedCodex(turnRequest('review', {
         advisory, diagnosticProposal: { version: diagnosticReviewVersion, taskKind: v3.taskKind },
+        ...(independent && { independentDisposition: independentDispositionVersion }),
         partialReviewAuthority: context.partialReviewAuthority,
-      }), execHost, signal);
+      }), independent ? { ...execHost, localRoles } : execHost, signal);
       settle(reviewerTurn);
       recommendation = { authority: 'NOT_AUTHORIZATION', outcome: reviewerTurn.outcome, intent: reviewerTurn.intent };
       const recommendationRef = host.retainReview({ stage: 'recommendation', subject, retention, recommendation });
@@ -423,6 +436,15 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       check(disposition?.issue === fixed.issue && disposition.pr === prNumber && disposition.head === candidate.head &&
         disposition.base === fixed.base && disposition.run === event.run_id && disposition.attempt === event.attempt &&
         disposition.observation === ci.digest && ref(disposition.evidence), 'REVIEW_CLOSURE_SUBJECT_CHANGED');
+      if (independent) {
+        const explicit = reviewerTurn.outcome?.closure;
+        check(explicit?.version === independentDispositionVersion && explicit.status === disposition.status &&
+          (explicit.status !== 'ACCEPTED' || same(explicit.gates, disposition.gates)) &&
+          (!['ACCEPTED', 'REPAIR_REVIEWED'].includes(explicit.status) || explicit.contractAndSiblings.length > 0) &&
+          (explicit.status !== 'REPAIR_REVIEWED' || closure.gateFacts?.digest === digest(explicit.gates) &&
+            closure.contractAndSiblings?.digest === digest(explicit.contractAndSiblings)),
+        pendingReview);
+      }
       if (disposition.status === 'DECISION_NEEDED') throw new Hold('PM_DECISION_REQUIRED');
       await recheck(ci);
       await recheckPublisher(ci, publisher);
