@@ -3,7 +3,8 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
-const { isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey } =
+const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey,
+  verifyLocalMediatorAdmission } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
@@ -12,6 +13,8 @@ describe("local foreground role boundary", () => {
     const fabricated = { implementation: { processBinding: { roleRunner: {}, roleChild: {} } } };
     expect(isLocalRoleSession(fabricated)).toBe(false);
     expect(() => localAppServerPorts(fabricated, () => ({ profile: "native-local" }))).toThrow("LOCAL_ROLE_SESSION_UNVERIFIED");
+    expect(() => bindLocalPilotInput(fabricated, {})).toThrow("LOCAL_ACTIVATION_UNVERIFIED");
+    expect(() => verifyLocalMediatorAdmission(fabricated, {})).toThrow("LOCAL_ROLE_SESSION_UNVERIFIED");
   });
 
   it("rejects a caller-selected reviewer key before reading task or role configuration", () => {

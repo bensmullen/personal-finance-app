@@ -185,6 +185,10 @@ function server(f: Fixture, options: {
         }
         packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
           item: completedItem } });
+        const usage = { inputTokens: 3, outputTokens: 2, totalTokens: 5 };
+        packet({ method: "thread/tokenUsage/updated", params: { ...session,
+          tokenUsage: { last: usage, total: options.fault === "invalid-token-telemetry" ? { ...usage, inputTokens: -1 } : usage } } });
+        if (options.fault === "invalid-token-telemetry") return;
         if (options.fault === "duplicate-terminal-item") {
           packet(complete("completed", [completedItem, completedItem]));
           emit(null);
@@ -311,6 +315,7 @@ describe("offline 0.172.0 app-server profile", () => {
     ["foreign-completed-item", "APP_SERVER_CALL_STATE"],
     ["different-completed-item", "APP_SERVER_CALL_IDENTITY"],
     ["invalid-completed-token-count", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
+    ["invalid-token-telemetry", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
     ["duplicate-terminal-item", "APP_SERVER_CALL_IDENTITY"],
     ["duplicate-resolved-rpc", "APP_SERVER_CALL_IDENTITY"],
   ])("holds %s after a single admitted patch", async (fault, reason) => {

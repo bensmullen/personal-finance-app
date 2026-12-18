@@ -26,6 +26,7 @@ describe("offline V3 mutation mediator", () => {
       const prepared = await f.prepare();
       expect(prepared.status).toBe("prepared");
       const first = prepared.authorization;
+      const baseConfig = f.gitRoot("config", "--local", "--list").split("\n");
       expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: true });
       for (const [index, operation] of publication.entries()) {
         expect(await f.invoke(call(operation, index + 1, first))).toEqual({
@@ -41,6 +42,10 @@ describe("offline V3 mutation mediator", () => {
         STOP_DISPOSITION: "published", ADMISSION_TOOL_USE_ID: "call-1" });
       const draft = readFileSync(f.draftReceipt, "utf8");
       expect(JSON.parse(draft)).toMatchObject({ number: 1, base: "main", head: "codex/mediator-fixture", draft: true });
+      const pushedConfig = f.gitRoot("config", "--local", "--list").split("\n");
+      const nonTracking = (line: string) => !line.startsWith("branch.codex/mediator-fixture.");
+      expect(pushedConfig.filter(nonTracking)).toEqual(baseConfig.filter(nonTracking));
+      expect(pushedConfig.some((line: string) => line.startsWith("credential."))).toBe(false);
 
       f.configure("amended", f.pointer().sha256);
       const second = await f.prepare(repair);
@@ -58,10 +63,24 @@ describe("offline V3 mutation mediator", () => {
       expect(f.receipt()).toMatchObject({ MEDIATOR: { transport: repair }, STOP_DISPOSITION: "published" });
       expect(f.observe()).toMatchObject({ worktree: "", content: "repaired\n" });
       expect(readFileSync(f.draftReceipt, "utf8")).toBe(draft);
+      expect(f.gitRoot("config", "--local", "--list").split("\n")).toEqual(pushedConfig);
     } finally {
       await f.dispose();
     }
   }, 40_000);
+
+  it("refuses persisted even allowlisted Git credential helpers before preparation", async () => {
+    const f = setupMediator();
+    try {
+      f.gitRoot("config", "credential.https://github.com.helper", "!/usr/local/bin/gh auth git-credential");
+      const before = f.observe();
+      expect(await f.prepare()).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(before);
+      expect(existsSync(f.draftReceipt)).toBe(false);
+    } finally {
+      await f.dispose();
+    }
+  });
 
   it("cannot treat an unwritten or active partial task as published", async () => {
     const f = setupMediator();

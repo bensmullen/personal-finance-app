@@ -171,23 +171,31 @@ digest of those public key bytes. Neither configuration can select another
 signer. Provisioning and revocation of that independent trust root belong to
 the operator and reviewer before qualification.
 
-The foreground host still requires a supported independent source of final
-provider billing evidence per reserved run. The app-server terminal events and
-CLI JSONL token counts establish protocol observations. GF-05 settlement also
-requires an authenticated account, epoch, canonical unit, final billed total
-and binding to the reservation and actual native run. The existing deterministic
-exec fixture supplies synthetic provider evidence for this contract. Native
-qualification and the automated repair loop remain held pending implementation
-of the corresponding live evidence producer. Qualification consumption remains
-0/2. Preserve the existing liability and reconciliation rules.
+The app-server terminal events and CLI JSONL token counts establish protocol
+observations. GF-05 settlement requires an independently authenticated account,
+epoch, canonical unit, final billed total and binding to the reservation and
+actual native run. In the bounded foreground canary, a positively reconciled
+terminal run with a matching observed profile may retain its pending bill at
+the original conservative liability. The same signed foreground session may
+recognize those exact completed reservations when checking readiness for another
+approved turn. Each subsequent reservation still passes the existing GF-05
+capacity and cumulative liability checks. A new session, changed epoch, unknown
+start, active or ambiguous run, or unrelated unsettled reservation holds.
+Qualification consumption remains 0/2.
 
-The current native mediator requires the fixed GitHub credential helper in
-the isolated source repository's effective configuration. The strict manual
-kickoff and protected supervised bootstrap configuration allowlists reject that
-key, including during repair preparation. Resolve this shared contract under
-reviewed framework authority before admitting the mediated foreground path.
-The approved observer and publication credentials must stay inside the host's
-fixed credential channels throughout bootstrap, policy checks and publication.
+Keep credential helpers out of the isolated repository configuration. After
+shared policy admits the exact branch push, the native mediator supplies the
+pinned GitHub helper using Git's per-command configuration, with the publication
+token scoped to that subprocess. The mediator restores its observer token
+before subsequent policy and remote checks. The disposable file-origin fixture
+exercises the same Git command shape without credentials.
+
+The signed native admission currently binds an exact issue body digest. The
+same-issue repair changes that digest only after independent review. A missing
+fresh signed admission therefore holds before the issue amendment, with the
+prior published receipt and conservative liabilities preserved. A reviewed
+delegation or independently authenticated signing mechanism for the exact
+repair admission is required to complete the automated repair path.
 
 ### Native hook and Git evidence
 

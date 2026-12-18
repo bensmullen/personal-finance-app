@@ -256,6 +256,21 @@ def checked_git(policy, root, args):
     return result.stdout
 
 
+def push_arguments(config):
+    # The disposable file-origin fixture exercises the same per-command
+    # configuration without invoking a credential helper or using a token.
+    gh = config["gh"] if config["profile"] == "native-local" else "/usr/local/bin/gh"
+    require(gh in {"/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"}, "MEDIATOR_GH_UNVERIFIED")
+    return ["-c", "credential.helper=", "-c",
+            "credential.https://github.com.helper=!" + gh + " auth git-credential",
+            "push", "-u", "origin", config["branch"]]
+
+
+def no_persistent_credentials(policy, root):
+    return not any(key.lower().startswith("credential.") for key in
+                   checked_git(policy, root, ["config", "--no-includes", "--name-only", "--list"]).splitlines())
+
+
 def snapshot(policy, root, state):
     config = checked_git(policy, root, ["config", "--null", "--list", "--no-includes"])
     _, index = policy.index_inventory(root)
@@ -278,11 +293,9 @@ def write_state(policy, root, identity, state):
     require(policy.acknowledge_receipt(root, identity, state), "MEDIATOR_RECEIPT_READBACK_UNVERIFIED")
 
 
-def preparation(policy, root, config, identity, transport):
+def preparation_inputs(policy, root, config):
     pointer = root / ".codex/runtime/latest-task.json"
     owner = policy.prior_state(root, include_closed=True)
-    require(not policy.state_path(root, identity).exists() and not policy.state_path(root, identity).is_symlink(),
-            "MEDIATOR_RECEIPT_CONFLICT")
     if owner is None:
         require(config["prior"] is None and not pointer.exists() and not pointer.is_symlink() and
                 not list(pointer.parent.glob("*.json")) and not list(pointer.parent.glob("*.tmp")),
@@ -290,7 +303,6 @@ def preparation(policy, root, config, identity, transport):
     else:
         require(not owner["ACTIVE"] and not owner.get("PREPARED") and
                 owner.get("TARGET_BRANCH") == config["branch"] and owner.get("CLOSED_HEAD") == config["head"] and
-                owner["SESSION_ID"] != identity["session_id"] and
                 (owner.get("TASK_ISSUE") or {}).get("number") == config["issue"] and
                 owner["TASK_ISSUE"]["sha256"] != config["issueDigest"] and
                 read_record(regular(pointer))["sha256"] == config["prior"], "MEDIATOR_RECEIPT_CONFLICT")
@@ -298,6 +310,14 @@ def preparation(policy, root, config, identity, transport):
     errors, values, paths = policy.validate_task(body)
     require(body.splitlines()[0] == "PFM_TASK_V3" and not errors and values["TARGET_BRANCH"] == config["branch"] and
             metadata["sha256"] == config["issueDigest"], "MEDIATOR_ISSUE_UNVERIFIED")
+    return owner, body, metadata, values, paths
+
+
+def preparation(policy, root, config, identity, transport):
+    require(not policy.state_path(root, identity).exists() and not policy.state_path(root, identity).is_symlink(),
+            "MEDIATOR_RECEIPT_CONFLICT")
+    owner, body, metadata, values, paths = preparation_inputs(policy, root, config)
+    require(owner is None or owner["SESSION_ID"] != identity["session_id"], "MEDIATOR_RECEIPT_CONFLICT")
     state = policy.task_receipt(body, {"issue": metadata}, values, paths, root, config["head"],
                                 identity["session_id"], identity["turn_id"])
     state["MEDIATOR"] = {"transport": transport, "host": digest(canonical(config)), "calls": [],
@@ -316,6 +336,26 @@ def preparation(policy, root, config, identity, transport):
     require(not policy.prepared_local_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
     write_state(policy, root, identity, state)
     return {"status": "prepared", "authorization": state["AUTHORIZATION_ID"]}
+
+
+def native_preflight(policy, root, config, enforcement):
+    # Read the exact live issue and prior closed checkpoint without creating
+    # a hypothetical thread, turn or task receipt. The actual prepare call
+    # must repeat these checks once the real protocol identities exist.
+    require(config["transport"] is None and config["roleChild"] is None, "MEDIATOR_CALL_IDENTITY")
+    with policy.policy_lock(root) as acquired:
+        require(acquired, "MEDIATOR_LOCK_BUSY")
+        native_process_check(config, enforcement, "preflight", policy.admission_remaining())
+        owner, _, _, _, _ = preparation_inputs(policy, root, config)
+        state = {"TARGET_BRANCH": config["branch"], "BASE_HEAD": config["head"]}
+        require(not policy.prepared_checkpoint_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        refs = policy.prepared_remote_refs(root, config["branch"])
+        require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        if (owner or {}).get("STOP_DISPOSITION") == "published":
+            check_pr(policy, Path(config["draftReceipt"]), config, owner)
+        else:
+            require(not Path(config["draftReceipt"]).exists(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+    return {"status": "preflight-verified", "admission": config["admissionDigest"], "head": config["head"]}
 
 
 def check_pr(policy, file, config, state):
@@ -449,7 +489,8 @@ def operation(policy, root, config, identity, state, request, enforcement=None):
     elif name == "push":
         require(not policy.actionable_preflight_failure(root, state))
         require(policy.safe_push(f"git push -u origin {branch}", root, branch)[0])
-        argv = ["push", "-u", "origin", branch]
+        require(no_persistent_credentials(policy, root), "MEDIATOR_NATIVE_ORIGIN_UNVERIFIED")
+        argv = push_arguments(config)
     elif name == "create_draft_pr":
         require(wire_text(args["title"], 256) and wire_text(args["body"], 8192, multiline=True))
         require(policy.safe_pr_create_args(["gh", "pr", "create", "--draft", "--repo", policy.APPROVED_REPOSITORY,
@@ -623,6 +664,7 @@ def main(host_file, milliseconds):
             not policy.git_publication_config_error(root) and
             policy.config_values(root, "remote.origin.url") == [str(remote)] and
             not policy.config_values(root, "remote.origin.pushurl") and
+            no_persistent_credentials(policy, root) and
             policy.git_value(["rev-parse", "--is-bare-repository"], remote) == "true" and
             not policy.git_publication_config_error(remote, inspection_only=True) and
             not (remote / "hooks").is_symlink() and
@@ -727,11 +769,13 @@ def native_main(host_file, milliseconds, config_digest):
             not policy.git_publication_config_error(root) and
             policy.config_values(root, "remote.origin.url") == ["https://github.com/" + policy.APPROVED_REPOSITORY + ".git"] and
             not policy.config_values(root, "remote.origin.pushurl") and
-            policy.config_values(root, "credential.https://github.com.helper") == ["", "!" + str(gh) + " auth git-credential"],
+            no_persistent_credentials(policy, root),
             "MEDIATOR_NATIVE_ORIGIN_UNVERIFIED")
     draft = external_path(config["draftReceipt"], root)
     require(draft.parent == Path(host_file).parent and not draft.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
     request = read_record(sys.stdin.buffer.read(LIMIT + 1))
+    if request == {"method": "preflight"}:
+        return native_preflight(policy, root, config, enforcement)
     require(keys(config["transport"], {"sessionId", "threadId", "turnId"}) and
             all(request.get(key) == value for key, value in config["transport"].items()), "MEDIATOR_CALL_IDENTITY")
     return dispatch(policy, root, config, request, enforcement)
@@ -749,6 +793,10 @@ def native_process_check(config, enforcement, method, remaining):
             observed.append({"uid": int(uid), "pid": int(pid), "parent": int(parent), "group": int(group),
                              "session": session, "executable": executable})
     runner, child = config["roleRunner"], config["roleChild"]
+    if method == "preflight":
+        require(child is None and observed == [runner] and runner["executable"] == enforcement["runnerExecutable"],
+                "MEDIATOR_ROLE_CENSUS_UNVERIFIED")
+        return
     require(runner in observed and runner["executable"] == enforcement["runnerExecutable"] and
             child["uid"] == runner["uid"] and child["parent"] == runner["pid"] and child["group"] == child["pid"] and
             child["session"] != runner["session"] and child["executable"] == enforcement["childExecutable"],

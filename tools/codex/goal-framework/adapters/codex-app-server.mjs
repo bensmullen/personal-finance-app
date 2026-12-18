@@ -206,6 +206,7 @@ export function runNativeAppServer(input) {
 
 async function driveAppServer({ task, transport, mediator, wallMs, cleanupMs, signal, onThread }, native) {
   let identity, turnId, authorization, pendingReply, effect, terminal, closed, failure;
+  let observedTokenUsage = null;
   let effectSignal = signal;
   let threadStarted, turnStarted, eof = false, inputEnded = false;
   let order = 0, stdout = 0, stderr = 0, outbound = 0, messages = 0;
@@ -312,6 +313,23 @@ async function driveAppServer({ task, transport, mediator, wallMs, cleanupMs, si
       check(fields(params, 'threadId status'));
       useThread(params.threadId);
       threadStatus(params.status);
+      return;
+    }
+    if (method === 'thread/tokenUsage/updated') {
+      check(fields(params, 'threadId turnId tokenUsage') && turnStarted && !terminal);
+      useThread(params.threadId);
+      useTurn(params.turnId);
+      const usage = params.tokenUsage;
+      check(fields(usage, 'last total', 'modelContextWindow') &&
+        (usage.modelContextWindow == null || count(usage.modelContextWindow)));
+      for (const breakdown of [usage.last, usage.total]) {
+        check(fields(breakdown, 'inputTokens outputTokens totalTokens', 'cachedInputTokens reasoningOutputTokens') &&
+          Object.values(breakdown).every(count) && (breakdown.cachedInputTokens ?? 0) <= breakdown.inputTokens &&
+          (breakdown.reasoningOutputTokens ?? 0) <= breakdown.outputTokens);
+      }
+      // Token telemetry is approximate and does not establish a canonical
+      // billed amount, account epoch or provider settlement.
+      observedTokenUsage = structuredClone(usage);
       return;
     }
     if (method === 'turn/started' || method === 'turn/completed') {
@@ -622,7 +640,7 @@ async function driveAppServer({ task, transport, mediator, wallMs, cleanupMs, si
       typeof result.head === 'string' && hexSha.test(result.head) &&
       ((terminal === 'completed' && result.status === 'published') || result.status === 'blocked')) {
     return { status: result.status === 'published' ? (native ? 'NATIVE_CHECKPOINT' : 'OFFLINE_CHECKPOINT') : 'HELD',
-      terminal, head: result.head, ...(native && { ...identity, turnId, authorization }) };
+      terminal, head: result.head, ...(native && { ...identity, turnId, authorization, observedTokenUsage }) };
   }
   return { status: 'HELD', reason: closeReason, terminal, cleanup: 'verified' };
 }

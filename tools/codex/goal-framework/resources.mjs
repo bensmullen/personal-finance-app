@@ -596,6 +596,32 @@ export function openResourceLedger({ directory, ledgerId, initialize = false, po
           actual: run.actual ?? null, actual_profile_status, billed: run.final, liability: liability(run) };
       });
     },
+    // The foreground supervisor may recognize terminal, conservatively
+    // charged runs from its own current canary. This read never settles a
+    // bill, changes a fence, or grants admission to the next reservation.
+    supervisedReady({ pendingTerminalIds = [], currentReservationId = null, subject = null } = {}) {
+      return transaction((state, now) => {
+        const pending = new Set(pendingTerminalIds);
+        return [...state.runs.values()].every((run) => {
+          const reservation = run.reservation;
+          if (reservation.id === currentReservationId) {
+            return run.status === 'ambiguous' && now < resourceTime(reservation.expires_at);
+          }
+          if (run.status !== 'terminal') return false;
+          if (run.final !== null) return true;
+          const limits = reservation.limits;
+          const pool = policy.pools.find(({ pool_id }) => pool_id === limits.pool_id);
+          const epoch = state.pools.get(limits.pool_id)?.account_epoch ?? pool?.initial_epoch;
+          return pending.has(reservation.id) && run.pilot === true && run.parent === null &&
+            run.fence === 'gf-supervised-exec' && run.outcome === 'completed' && run.start_acknowledged === true &&
+            run.matches_profile === true && run.native !== null && limits.account_epoch === epoch &&
+            subject !== null && reservation.repository === subject.repository &&
+            reservation.task_issue === subject.issue && reservation.goal_issue === subject.goal.issue &&
+            reservation.goal_revision === subject.goal.revision && reservation.goal_control_digest === subject.goal.control &&
+            reservation.lineage_id === subject.lineage;
+        });
+      });
+    },
     summary() {
       return transaction((state, now) => ({
         records: state.sequence,

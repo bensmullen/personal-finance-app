@@ -7,7 +7,9 @@ import { openResourceLedger, resourceAttest, resourceRef, resourceTime } from '.
 import { identifier, inspectWorkspace, readBoundedFile, sha } from '../workspace.mjs';
 import { reviewComplete, reviewGates, repository } from '../scheduler.mjs';
 import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.mjs';
-import { isLocalRoleSession, runLocalReviewer } from './local-pilot-host.mjs';
+import { canCarryLocalPendingBills, isLocalRoleSession, localPilotAuthority, localPilotControlHome,
+  pendingLocalBills, preflightLocalAppServer, retainLocalPendingBill,
+  runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest } from './local-pilot-host.mjs';
 
 const version = '0.172.0';
 const wallMax = 60 * 60_000;
@@ -97,15 +99,24 @@ function pinned(file, options) {
   return file.path;
 }
 
+export function hasNativePilotSession(runtime, host) {
+  // Preserve the fail-closed profile response for an incomplete or ordinary
+  // caller. Role sessions are minted only by signed dedicated-account launch.
+  return runtime?.profile?.runtime === 'codex-app-server-0.172.0' && id(runtime.provider) &&
+    canCarryLocalPendingBills(Object.getOwnPropertyDescriptor(host ?? {}, 'localRoles')?.value) &&
+    typeof host.nativeMediator === 'function' && typeof host.readCredential === 'function';
+}
+
 function checkRuntime(request, host, preparing = false) {
   const { runtime, role } = request;
   const held = appServerNativeHold(runtime);
-  check(!held, held?.reason);
+  const mediated = role === 'implementation' && hasNativePilotSession(runtime, host);
+  check(!held || mediated, held?.reason);
   const { cli, config, home, codexHome, tools, cwd, source, worker, reviewer, profile } = runtime;
   check(runtime.version === version && id(worker) && id(reviewer) && worker !== reviewer &&
     runtime.principal === (role === 'implementation' ? worker : reviewer) &&
     id(profile.model) && ['low', 'medium', 'high', 'xhigh'].includes(profile.reasoning) &&
-    profile.surface === 'local' && profile.runtime === 'codex-exec-0.172.0', 'RUNTIME_IDENTITY');
+    profile.surface === 'local' && profile.runtime === (mediated ? 'codex-app-server-0.172.0' : 'codex-exec-0.172.0'), 'RUNTIME_IDENTITY');
   for (const path of [source, home, codexHome, tools]) directory(path);
   if (preparing) check(isAbsolute(cwd) && resolve(cwd) === cwd, 'DIRECTORY_PIN');
   else directory(cwd);
@@ -131,11 +142,16 @@ export function verifySupervisedRuntime(runtime, role, host) {
 
 function environment(request, host) {
   const { home, codexHome, tools } = request.runtime;
-  const env = { HOME: home, CODEX_HOME: codexHome, PATH: tools + ':/usr/bin:/bin', LC_ALL: 'C',
+  const mediated = hasNativePilotSession(request.runtime, host);
+  const env = { HOME: mediated ? localPilotControlHome(host.localRoles) : home,
+    ...(mediated ? {} : { CODEX_HOME: codexHome }), PATH: mediated ? '/usr/bin:/bin' : tools + ':/usr/bin:/bin', LC_ALL: 'C',
     GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GIT_TERMINAL_PROMPT: '0' };
   if (request.role === 'implementation') {
-    const token = host.workerGitHubToken();
+    // This environment is used only for the host's kickoff subprocess on
+    // the mediated path. The model is launched by the dedicated role runner.
+    const token = mediated ? host.readCredential() : host.workerGitHubToken();
     check(typeof token === 'string' && /^[\x21-\x7e]{1,1024}$/.test(token), 'WORKER_CREDENTIAL');
+    if (mediated) check(sha256(token) === localPilotAuthority(host.localRoles).observerDigest, 'WORKER_CREDENTIAL');
     env.GH_TOKEN = token;
   }
   return env;
@@ -562,6 +578,7 @@ export async function prepareSupervisedCodex(request, host, signal) {
     positive(request.preflightMs) && request.preflightMs <= 120_000 && positive(request.cleanupMs) &&
     request.cleanupMs <= cleanupMax, 'PREPARATION_LIMITS');
   if (task.mode === 'new') check(!task.restart && task.receipt === 'absent' && task.head === task.base, 'PREPARATION_IDENTITY');
+  if (hasNativePilotSession(r, host)) verifyLocalPilotRequest(host.localRoles, request);
   checkRuntime(request, host, true);
   check(pinned(r.config, { maxBytes: 256 * 1024 }) && hash(task.configDigest) && positive(task.issue) &&
     branchPattern.test(task.branch) && commit(task.base) && commit(task.head) && hash(task.body?.digest) &&
@@ -687,7 +704,7 @@ function reserve(request, subject, host) {
   // One independently approved pilot ledger and one fence across all roles.
   const ledger = openResourceLedger({ directory: config.directory, ledgerId: config.ledgerId,
     policy: config.policy, registry: config.registry, fault: config.fault, verify: host.verify });
-  check(ledger.summary().pools.every((pool) => pool.active === 0 && pool.unsettled_terminal === 0), 'LEDGER_RECONCILE');
+  check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(host.localRoles), subject: identity }), 'LEDGER_RECONCILE');
   // The slot deduplicates across reservations. The appended reference binds the
   // exact approved intent, even if a later caller changes the head or body.
   const intentRef = { id: 'gf-subject-' + slot, digest: digest(binding) };
@@ -702,22 +719,24 @@ function reserve(request, subject, host) {
 // command, caller-supplied prompts, substitute spawn or native admission.
 export async function executeSupervisedCodex(request, host, signal) {
   const held = appServerNativeHold(request?.runtime);
-  if (held) return held;
-  let phase = 'ADMISSION', reservationId, intent, local, binding, events, observedTurn;
+  const mediated = hasNativePilotSession(request?.runtime, host);
+  if (held && !mediated) return held;
+  let phase = 'ADMISSION', reservationId, intent, local, binding, events, observedTurn, nativeCheckpoint;
   let start = null;
   try {
     // Hold an immutable snapshot across the final read-only subprocess.
     const { ledger: { fault, ...config }, ...description } = request;
     request = { ...structuredClone(description), ledger: { ...structuredClone(config), fault } };
     const role = request.role;
+    if (canCarryLocalPendingBills(host.localRoles)) verifyLocalPilotRequest(host.localRoles, request);
     check(request.mode === 'SUPERVISED_PILOT' && ['implementation', 'review'].includes(role) &&
       (role === 'implementation' ? !request.advisory : !request.workerTask) &&
       signal instanceof AbortSignal && !signal.aborted && ['darwin', 'linux'].includes(process.platform),
     'SUPERVISED_MODE');
-    if (host.localRoles !== undefined) check(role === 'review' && isLocalRoleSession(host.localRoles),
+    if (host.localRoles !== undefined) check((role === 'review' || mediated) && isLocalRoleSession(host.localRoles),
       'LOCAL_ROLE_SESSION_UNVERIFIED');
     const ports = ['verify', 'foreground', 'start', 'reconcile',
-      ...(role === 'implementation' ? ['checkpoint', 'workerGitHubToken'] : [])];
+      ...(role === 'implementation' ? ['checkpoint', ...(mediated ? ['nativeMediator', 'readCredential'] : ['workerGitHubToken'])] : [])];
     check(ports.every((name) => typeof host?.[name] === 'function'), 'SUPERVISOR_PORTS');
     check(positive(request.wallMs) && request.wallMs <= wallMax && positive(request.cleanupMs) &&
       request.cleanupMs <= cleanupMax && positive(request.preflightMs) && request.preflightMs <= 120_000,
@@ -725,9 +744,24 @@ export async function executeSupervisedCodex(request, host, signal) {
     checkRuntime(request, host);
     const subject = role === 'implementation' ? workerSubject(request, host.verify) :
       reviewSubject(request, host.verify, Date.now());
-    if (role === 'implementation') subject.writerAdmission = writerAdmission(request, host);
+    let nativeGrant;
+    const nativePreflight = async () => preflightLocalAppServer(host.localRoles, {
+      runtime: request.runtime, task: request.workerTask,
+      host: host.nativeMediator({ task: request.workerTask, runtime: request.runtime,
+        roleRunner: host.localRoles.implementation.identity }),
+    }, signal);
+    if (mediated) {
+      check(typeof request.workerTaskBody === 'string' && Buffer.byteLength(request.workerTaskBody) <= 96 * 1024 &&
+        sha256(request.workerTaskBody) === request.workerTask.body.digest, 'WORKER_TASK_IDENTITY');
+      subject.prompt = 'Implement this exact authorized task using the six pfm dynamic tools. Native writing is prohibited. ' +
+        'Complete patch, exact stage, commit, push, draft association and finish in order.\n' + request.workerTaskBody;
+      nativeGrant = await nativePreflight();
+      check(Date.now() + request.wallMs + request.preflightMs + request.cleanupMs < nativeGrant.expiresAt,
+        'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
+      subject.writerAdmission = { mode: 'bounded-qualification', admission: nativeGrant.admission, task: nativeGrant.task };
+    } else if (role === 'implementation') subject.writerAdmission = writerAdmission(request, host);
     const env = environment(request, host);
-    cliArgs(request);
+    if (!mediated) cliArgs(request);
     check(!signal.aborted, 'OPERATOR_STOP');
     phase = 'RESERVATION';
     const admission = reserve(request, subject, host);
@@ -738,38 +772,58 @@ export async function executeSupervisedCodex(request, host, signal) {
     const begun = ledger.begin(event('intent'), reservationId);
     check(begun.disposition === 'committed', 'INTENT_ALREADY_EXISTS');
     intent = begun.reference;
-    const current = ledger.summary();
-    check(current.pools.reduce((sum, pool) => sum + pool.active, 0) === 1 &&
-      current.pools.every((pool) => pool.unsettled_terminal === 0) &&
+    check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(host.localRoles), subject: binding.identity,
+      currentReservationId: reservationId }) &&
       ledger.lookup(reservationId).status === 'ambiguous', 'LEDGER_RECONCILE');
     binding = { ...binding, intent, reservationId };
     phase = 'FINAL_PREFLIGHT';
     if (role === 'implementation') await verifyPrepared(request, host, env, signal);
     checkRuntime(request, host);
-    if (role === 'implementation') writerAdmission(request, host, subject.writerAdmission);
+    if (mediated) {
+      nativeGrant = await nativePreflight();
+      check(nativeGrant.admission === subject.writerAdmission.admission && nativeGrant.task === subject.writerAdmission.task,
+        'WRITER_ADMISSION_ENFORCEMENT_CHANGED');
+      check(Date.now() + request.wallMs + request.cleanupMs < nativeGrant.expiresAt, 'WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE');
+    } else if (role === 'implementation') writerAdmission(request, host, subject.writerAdmission);
     if (role === 'review') reviewSubject(request, host.verify, Date.now());
     if (subject.diagnostic) resourceAttest(host.verify, 'supervised_exec_partial_review', admission.binding);
-    const args = cliArgs(request);
+    const args = mediated ? null : cliArgs(request);
     let pid;
-    events = parseEvents(role === 'review', (thread) => {
-      const proof = host.start({ binding, pid, thread });
+    const recordStart = (thread, session = null) => {
+      const proof = host.start({ binding, pid, thread, ...(session && { session }) });
       if (proof == null) return;
       resourceRef(proof.evidence);
       check(id(proof.nativeRunId) && same(proof.actual, { model: request.runtime.profile.model,
-        reasoning: request.runtime.profile.reasoning, surface: 'local', runtime: 'codex-exec-0.172.0' }), 'START_PROFILE');
-      resourceAttest(host.verify, 'supervised_exec_start', { binding, pid, thread, proof });
+        reasoning: request.runtime.profile.reasoning, surface: 'local', runtime: request.runtime.profile.runtime }), 'START_PROFILE');
+      resourceAttest(host.verify, 'supervised_exec_start', { binding, pid, thread, ...(session && { session }), proof });
       ledger.started(event('started'), { reservation_id: reservationId, native_run_id: proof.nativeRunId,
         actual: proof.actual, evidence: proof.evidence });
       check(ledger.lookup(reservationId).status === 'started', 'START_ACK_UNKNOWN');
       start = proof;
-    });
+    };
+    events = parseEvents(role === 'review', recordStart);
     const wallMs = Math.min(request.wallMs, deadline - Date.now() - request.cleanupMs);
     phase = 'PROCESS';
     const processOptions = { cwd: request.runtime.cwd, env, input: subject.prompt + '\n',
       wallMs, cleanupMs: request.cleanupMs, signal, consume: events.consume, onSpawn: (value) => { pid = value; },
       onStop: () => ledger.requestStop(event('stop'), reservationId) };
     if (wallMs <= 0) local = { reason: 'DEADLINE', pid: null, reaped: true };
-    else if (host.localRoles !== undefined) {
+    else if (mediated) {
+      const result = await runLocalImplementation(host.localRoles, nativeGrant, { ...processOptions,
+        runtime: request.runtime, prompt: subject.prompt, onThread: ({ threadId, sessionId }) => {
+          recordStart(threadId, sessionId);
+          check(start && start.nativeRunId, 'START_ACK_UNKNOWN');
+          events.data.thread = sessionId;
+        } });
+      const app = result.result;
+      nativeCheckpoint = app;
+      local = { pid: result.pid, reaped: result.reaped, code: app.status === 'NATIVE_CHECKPOINT' ? 0 : null,
+        exitSignal: null, reason: app.status === 'NATIVE_CHECKPOINT' ? null : app.reason ?? 'APP_SERVER_CHECKPOINT_UNVERIFIED' };
+      events.data.turn = app.turnId ?? null;
+      events.data.terminal = app.terminal === 'completed' ? 'turn.completed' : app.terminal ?? null;
+      events.data.turnStarted = Boolean(app.turnId);
+      events.data.usage = app.observedTokenUsage ?? null;
+    } else if (host.localRoles !== undefined) {
       check(role === 'review' && isLocalRoleSession(host.localRoles), 'LOCAL_ROLE_SESSION_UNVERIFIED');
       local = await runLocalReviewer(host.localRoles, { ...processOptions, runtime: request.runtime });
     } else local = await runChild(request.runtime.cli.path, args, processOptions);
@@ -779,10 +833,11 @@ export async function executeSupervisedCodex(request, host, signal) {
       ledger.requestStop(event('stop'), reservationId);
     }
     let eventIssue = local.reason;
-    try { events.finish(); }
+    try { if (!mediated) events.finish(); }
     catch (error) { eventIssue ??= error instanceof Refusal ? error.message : 'EVENT_FORMAT'; }
     const { thread, turn, turnStarted, terminal, usage, message } = events.data;
-    const facts = { ...local, eventIssue, thread, turn, turnStarted, terminal, usage };
+    const facts = { ...local, eventIssue, thread, turn, turnStarted, terminal, usage,
+      ...(mediated && { nativeCheckpoint }) };
     phase = 'RECONCILIATION';
     check(local.reaped, 'CLEANUP_UNKNOWN');
     const evidence = host.reconcile({ binding, facts, start });
@@ -796,28 +851,40 @@ export async function executeSupervisedCodex(request, host, signal) {
     observedTurn = proof.turn;
     if (evidence.observation) ledger.observe(event('observed'), evidence.observation);
     const settlement = evidence.settlement;
-    check(settlement && counter(settlement.billed) && (proof.outcome !== 'not_started' || settlement.billed === 0),
-      'USAGE_UNSETTLED');
-    resourceRef(settlement.evidence);
-    resourceAttest(host.verify, 'supervised_exec_final_usage', { binding, facts, proof, settlement,
-      observation: evidence.observation ?? null });
+    if (settlement != null) {
+      check(counter(settlement.billed) && (proof.outcome !== 'not_started' || settlement.billed === 0), 'USAGE_UNSETTLED');
+      resourceRef(settlement.evidence);
+      resourceAttest(host.verify, 'supervised_exec_final_usage', { binding, facts, proof, settlement,
+        observation: evidence.observation ?? null });
+    } else {
+      check(canCarryLocalPendingBills(host.localRoles) && request.allocation.pilot === true &&
+        proof.outcome === 'completed' && ledger.lookup(reservationId).actual_profile_status === 'matches', 'USAGE_UNSETTLED');
+    }
     let outcome;
     if (role === 'implementation' && proof.outcome !== 'not_started') {
       outcome = workerCheckpoint(request, host, { ...binding, thread }, proof);
+      if (mediated) check(nativeCheckpoint?.status === 'NATIVE_CHECKPOINT' && nativeCheckpoint.head === outcome.head &&
+        nativeCheckpoint.sessionId === thread && nativeCheckpoint.turnId === proof.turn,
+      'WORKER_PUBLICATION');
     }
     ledger.terminal(event('terminal'), { reservation_id: reservationId, native_run_id: proof.nativeRunId,
       outcome: proof.outcome, evidence: proof.evidence });
-    ledger.settle(event('settled'), { reservation_id: reservationId, native_run_id: proof.nativeRunId,
-      billed: settlement.billed, evidence: settlement.evidence });
+    if (settlement != null) {
+      ledger.settle(event('settled'), { reservation_id: reservationId, native_run_id: proof.nativeRunId,
+        billed: settlement.billed, evidence: settlement.evidence });
+    }
     phase = 'RESULT';
     const eligible = !eventIssue && local.code === 0 && local.exitSignal === null &&
       terminal === 'turn.completed' && proof.outcome === 'completed';
     if (eligible && role === 'review') outcome = reviewerResult(message, subject);
+    if (eligible && settlement == null) retainLocalPendingBill(host.localRoles, reservationId);
     return { status: eligible ? (role === 'review' ? 'RECOMMENDATION' : 'CHECKPOINT') : 'HELD',
       reason: eligible ? null : eventIssue ?? 'PROCESS_OUTCOME', intent, reservationId, outcome: outcome ?? null,
-      session: thread, turn: proof.turn ?? null, observedProfile: start?.actual ?? null, observedTokenUsage: usage };
+      session: thread, turn: proof.turn ?? null, observedProfile: start?.actual ?? null, observedTokenUsage: usage,
+      ...(settlement == null && { billing: 'PENDING' }) };
   } catch (error) {
-    return { status: 'HELD', reason: error instanceof Refusal ? error.message : 'AUTHORITY_OR_ACK_UNKNOWN',
+    const nativeHold = mediated && typeof error?.message === 'string' && /^(LOCAL|MEDIATOR)_[A-Z_]{1,64}$/.test(error.message);
+    return { status: 'HELD', reason: error instanceof Refusal || nativeHold ? error.message : 'AUTHORITY_OR_ACK_UNKNOWN',
       phase, reservationId: reservationId ?? null, intent: intent ?? null, processReaped: local?.reaped ?? null,
       session: events?.data.thread ?? null, turn: observedTurn ?? events?.data.turn ?? null,
       observedProfile: start?.actual ?? null, observedTokenUsage: events?.data.usage ?? null };
