@@ -20,6 +20,7 @@ function server(f: Fixture, options: {
     preview: "", projectId: null, source: "appServer", status: { type: "idle" }, turns: [] };
   const turn = { id: worker.turnId, status: "inProgress", items: [] };
   const session = { threadId: worker.threadId, turnId: worker.turnId };
+  const messageItem = { type: "agentMessage", id: "fixture-message", text: "Fixture message" };
   const task = { profile: "offline-fixture", cwd: f.root, model: "test-model", provider: "test-provider",
     prompt: "Approved fixture task", workerEnvironment: {} };
   const received: RecordValue[] = [];
@@ -69,6 +70,14 @@ function server(f: Fixture, options: {
     } else if (options.fault === "unknown-args") {
       packet(start, reply, { ...first.call, params: { ...first.call.params,
         arguments: { ...first.call.params.arguments, ref: "main" } } });
+    } else if (options.fault === "telemetry-before-rpc" || options.fault === "telemetry-after-rpc" ||
+        options.fault === "delta-call-identity") {
+      const messageItem = { method: "item/started", params: { ...session, startedAtMs: 1,
+        item: { type: "agentMessage", id: first.item.id, text: "Fixture message" } } };
+      const messageDelta = { method: "item/agentMessage/delta", params: { ...session,
+        itemId: first.item.id, delta: "Fixture message" } };
+      packet(start, reply, ...(options.fault === "telemetry-before-rpc" ? [messageItem, first.call] :
+        [first.call, options.fault === "delta-call-identity" ? messageDelta : messageItem]));
     } else if (["missing-item-type", "unknown-item-type", "extra-item-field", "wrong-item-namespace",
       "wrong-item-digest", "wrong-rpc-digest"].includes(options.fault ?? "")) {
       const item: RecordValue = { ...first.item };
@@ -107,7 +116,10 @@ function server(f: Fixture, options: {
       packet(start, reply);
     } else if (options.batch) {
       const second = operation(next++);
-      packet(start, first.start, first.call, second.start, second.call, reply);
+      packet(start, first.start, first.call, second.call, second.start,
+        { method: "item/started", params: { ...session, startedAtMs: 1, item: messageItem } },
+        { method: "item/agentMessage/delta", params: { ...session, itemId: messageItem.id, delta: messageItem.text } },
+        { method: "item/completed", params: { ...session, completedAtMs: 2, item: messageItem } }, reply);
     } else {
       // Early frames are intentionally split across chunks.
       const bytes = JSON.stringify(start) + "\n";
@@ -166,13 +178,20 @@ function server(f: Fixture, options: {
               { ...completedItem, arguments: { patch: "different valid argument" } } } });
           return;
         }
+        if (options.fault === "invalid-completed-token-count") {
+          packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
+            contentTokenCount: -1, item: completedItem } });
+          return;
+        }
         packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
           item: completedItem } });
         if (options.fault === "duplicate-terminal-item") {
           packet(complete("completed", [completedItem, completedItem]));
           emit(null);
         } else if (index === publication.length - 1) {
-          packet(complete("completed", [completedItem]));
+          const terminalItem = options.fault === "terminal-item-type-changed" ?
+            { type: "agentMessage", id: completedItem.id, text: "Fixture message" } : completedItem;
+          packet(complete("completed", options.batch ? [messageItem, terminalItem] : [terminalItem]));
           emit(null);
         } else if (next === index + 1) {
           const following = operation(next++);
@@ -267,6 +286,8 @@ describe("offline 0.172.0 app-server profile", () => {
     ["native-item", "APP_SERVER_ITEM_UNSUPPORTED"], ["wrong-thread", "APP_SERVER_THREAD_IDENTITY"],
     ["wrong-turn", "APP_SERVER_TURN_IDENTITY"], ["duplicate-call", "APP_SERVER_CALL_IDENTITY"],
     ["duplicate-rpc", "APP_SERVER_CALL_IDENTITY"], ["unknown-args", "APP_SERVER_ARGUMENTS_REFUSED"],
+    ["telemetry-before-rpc", "APP_SERVER_CALL_IDENTITY"], ["telemetry-after-rpc", "APP_SERVER_CALL_IDENTITY"],
+    ["delta-call-identity", "APP_SERVER_CALL_IDENTITY"],
     ["missing-item-type", "APP_SERVER_ITEM_UNSUPPORTED"], ["unknown-item-type", "APP_SERVER_ITEM_UNSUPPORTED"],
     ["extra-item-field", "APP_SERVER_PROTOCOL_UNSUPPORTED"], ["wrong-item-namespace", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
     ["wrong-item-digest", "APP_SERVER_CALL_IDENTITY"], ["wrong-rpc-digest", "APP_SERVER_CALL_IDENTITY"],
@@ -289,6 +310,7 @@ describe("offline 0.172.0 app-server profile", () => {
   it.each([
     ["foreign-completed-item", "APP_SERVER_CALL_STATE"],
     ["different-completed-item", "APP_SERVER_CALL_IDENTITY"],
+    ["invalid-completed-token-count", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
     ["duplicate-terminal-item", "APP_SERVER_CALL_IDENTITY"],
     ["duplicate-resolved-rpc", "APP_SERVER_CALL_IDENTITY"],
   ])("holds %s after a single admitted patch", async (fault, reason) => {
@@ -394,6 +416,23 @@ describe("offline 0.172.0 app-server profile", () => {
       expect(fixture.received.some(({ method }) => method === "close")).toBe(false);
     } finally { await f.dispose(); }
   }, 35_000);
+
+  it("holds a terminal snapshot that changes a completed dynamic call's item type", async () => {
+    const f = setupMediator();
+    try {
+      const fixture = server(f, { fault: "terminal-item-type-changed" });
+      expect(await fixture.run()).toMatchObject({ status: "HELD", reason: "APP_SERVER_CALL_IDENTITY", cleanup: "verified" });
+      expect(fixture.received.map(({ method, tool }) => tool ?? method)).toEqual([
+        "prepare", "patch", "stage", "commit", "push", "create_draft_pr", "finish",
+      ]);
+      expect(fixture.settlement).toEqual(["pre-close"]);
+      expect(fixture.active()).toBe(0);
+      const { head, worktree, remote } = f.observe();
+      expect(worktree).toBe("");
+      expect(remote.split("\n")).toContain(head + "\trefs/heads/" + branch);
+      expect(f.receipt()).toMatchObject({ ACTIVE: true, MEDIATOR: { phase: "finish" } });
+    } finally { await f.dispose(); }
+  }, 50_000);
 
   it("holds native selection and rejects ambient fixture credentials before any dispatch", async () => {
     const profile = { runtime: "codex-app-server-0.172.0" };

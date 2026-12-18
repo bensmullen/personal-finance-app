@@ -199,6 +199,7 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
   const queue = [];
   const requests = new Map();
   const items = new Map();
+  const itemTypes = new Map();
   const pendingWork = new Set();
   const stop = new AbortController();
   const output = [];
@@ -222,7 +223,14 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     check(turnId === value, 'APP_SERVER_TURN_IDENTITY');
   }
 
+  function itemType(itemId, type) {
+    const previous = itemTypes.get(itemId);
+    check(previous === undefined || previous === type, 'APP_SERVER_CALL_IDENTITY');
+    itemTypes.set(itemId, type);
+  }
+
   function callIdentity(callId, argumentDigest) {
+    itemType(callId, 'dynamicToolCall');
     const seen = items.get(callId);
     if (seen) {
       check(seen.argumentDigest === argumentDigest, 'APP_SERVER_CALL_IDENTITY');
@@ -240,6 +248,7 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       check(Object.hasOwn(telemetry, value.type), 'APP_SERVER_ITEM_UNSUPPORTED');
       const [required, optional, validate] = telemetry[value.type];
       check(fields(value, required, optional) && validate(value), 'APP_SERVER_ITEM_UNSUPPORTED');
+      itemType(value.id, value.type);
       return;
     }
     check(fields(value, 'arguments id namespace status tool type', 'contentItems durationMs success') &&
@@ -314,16 +323,19 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       const started = method === 'item/started';
       const timestamp = started ? 'startedAtMs' : 'completedAtMs';
       check(fields(params, 'item threadId turnId ' + timestamp, started ? '' : 'contentTokenCount') &&
-        Number.isSafeInteger(params[timestamp]) && !terminal && turnStarted);
+        Number.isSafeInteger(params[timestamp]) && (params.contentTokenCount == null || count(params.contentTokenCount)) &&
+        !terminal && turnStarted);
       useThread(params.threadId);
       useTurn(params.turnId);
       item(params.item, started ? 'started' : 'completed');
       return;
     }
     if (method === 'item/agentMessage/delta') {
-      check(fields(params, 'threadId turnId itemId delta') && id(params.itemId) && typeof params.delta === 'string');
+      check(fields(params, 'threadId turnId itemId delta') && id(params.itemId) && typeof params.delta === 'string' &&
+        !terminal && turnStarted);
       useThread(params.threadId);
       useTurn(params.turnId);
+      itemType(params.itemId, 'agentMessage');
       return;
     }
     if (method === 'serverRequest/resolved') {
