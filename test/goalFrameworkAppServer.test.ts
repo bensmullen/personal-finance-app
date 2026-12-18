@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { branch, publication, setupMediator, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
-const { runOfflineAppServer } = await import(new URL("codex-app-server.mjs", adapters).href);
+const { runNativeAppServer, runOfflineAppServer } = await import(new URL("codex-app-server.mjs", adapters).href);
 const { executeSupervisedCodex } = await import(new URL("codex-exec.mjs", adapters).href);
 
 type Fixture = ReturnType<typeof setupMediator>;
@@ -439,6 +439,9 @@ describe("offline 0.172.0 app-server profile", () => {
     const { signal } = new AbortController();
     expect(await executeSupervisedCodex({ runtime: { profile } }, {}, signal)).toMatchObject({
       status: "HELD", reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE", publication: "NATIVE_PUBLICATION_UNSUPPORTED",
+    });
+    expect(await runNativeAppServer({ transport: {}, mediator: () => ({ status: "published" }) })).toEqual({
+      status: "HELD", reason: "APP_SERVER_NATIVE_HOST_UNVERIFIED",
     });
     const f = setupMediator();
     try {

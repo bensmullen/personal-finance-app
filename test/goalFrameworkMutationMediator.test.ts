@@ -4,6 +4,22 @@ import { describe, expect, it } from "vitest";
 import { call, primary, publication, repair, setupMediator, update, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 describe("offline V3 mutation mediator", () => {
+  it("refuses to promote a disposable fixture to native authority", async () => {
+    const f = setupMediator();
+    try {
+      const before = f.observe();
+      expect(await f.invokeNative({ method: "prepare", ...worker })).toMatchObject({ status: "held" });
+      const config = JSON.parse(readFileSync(f.config, "utf8"));
+      writeFileSync(f.config, JSON.stringify({ ...config, profile: "native-local" }));
+      expect(await f.invokeNative({ method: "prepare", ...worker })).toMatchObject({ status: "held" });
+      expect(await f.prepare()).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(before);
+      expect(existsSync(f.draftReceipt)).toBe(false);
+    } finally {
+      await f.dispose();
+    }
+  }, 20_000);
+
   it("reads back the actual first call, publishes one draft, and binds a fresh repair to the closed receipt", async () => {
     const f = setupMediator();
     try {

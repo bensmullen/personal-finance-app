@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Trusted-host entry for disposable, offline GF-07 fixtures.
+"""Trusted-host mutation policy for the offline fixture and native pilot.
 
-There is intentionally no native launcher or provider selection in this entry.
-Its caller owns the policy checkout, fixture credentials, transport and deadline.
+The host owns policy, provider credentials, transport and deadline. Native
+admission requires a separate protected, independently signed record.
 """
 
 import hashlib
@@ -11,8 +11,11 @@ import json
 import os
 import re
 import stat
+import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 import unicodedata
 from pathlib import Path
 
@@ -79,11 +82,11 @@ def external_path(raw, root):
     return path
 
 
-def verify_git_binary(path, expected):
+def verify_git_binary(path, expected, limit=32 * 1024 ** 2):
     checksum = hashlib.sha256()
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         info = os.fstat(handle.fileno())
-        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 32 * 1024 ** 2 and
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= limit and
                 info.st_mode & stat.S_IXUSR and not info.st_mode & 0o022 and info.st_uid in {0, os.getuid()},
                 "MEDIATOR_GIT_UNVERIFIED")
         remaining = info.st_size
@@ -302,6 +305,16 @@ def preparation(policy, root, config, identity, transport):
 
 def check_pr(policy, file, config, state):
     record = read_record(regular(file))
+    if config["profile"] == "native-local":
+        require(keys(record, {"number", "repository", "base", "head", "draft", "content"}) and
+                type(record["number"]) is int and record["number"] > 0 and record == {
+                    "number": record["number"], "repository": policy.APPROVED_REPOSITORY, "base": "main",
+                    "head": config["branch"], "draft": True, "content": state["MEDIATOR"]["prContent"]},
+                "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+        pull = github(policy, config, "/pulls/" + str(record["number"]))
+        head = policy.git_value(["rev-parse", "HEAD"], Path(config["root"]))
+        verify_pull(policy, config, pull, record["number"], head)
+        return record
     require(keys(record, {"number", "repository", "base", "head", "draft", "content"}) and
             type(record["number"]) is int and record["draft"] is True and
             record == {"number": 1, "repository": policy.APPROVED_REPOSITORY, "base": "main",
@@ -310,7 +323,79 @@ def check_pr(policy, file, config, state):
     return record
 
 
-def operation(policy, root, config, identity, state, request):
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_args, **_kwargs):
+        return None
+
+
+def private_file(raw, root, limit=LIMIT):
+    file = external_path(raw, root)
+    info = file.stat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o077 and
+            file.parent.stat().st_uid == os.getuid() and not file.parent.stat().st_mode & 0o077,
+            "MEDIATOR_HOST_FILE_UNVERIFIED")
+    require(all(parent.stat().st_uid in {0, os.getuid()} and not parent.stat().st_mode & 0o022
+                for parent in file.parents), "MEDIATOR_HOST_FILE_UNVERIFIED")
+    return regular(file, limit)
+
+
+def credential(config, name):
+    raw = private_file(config[name], Path(config["root"]), 1024).decode("ascii")
+    require(re.fullmatch(r"[\x21-\x7e]{1,1024}", raw), "MEDIATOR_CREDENTIAL_UNVERIFIED")
+    return raw
+
+
+def github(policy, config, route, data=None):
+    # Only the fixed repository's draft creation and exact pull readback are
+    # exposed here. No endpoint, credential, or header originates in a model.
+    require((data is None and re.fullmatch(r"/pulls/[1-9][0-9]*", route)) or
+            (data is not None and route == "/pulls"), "MEDIATOR_PROVIDER_ROUTE_REFUSED")
+    token = credential(config, "observerCredential" if data is None else "publicationCredential")
+    request = urllib.request.Request("https://api.github.com/repos/" + policy.APPROVED_REPOSITORY + route,
+                                     data=canonical(data) if data is not None else None,
+                                     method="POST" if data is not None else "GET", headers={
+                                         "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+                                         "Content-Type": "application/json", "User-Agent": "pfm-goal-framework",
+                                         "X-GitHub-Api-Version": "2022-11-28"})
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with opener.open(request, timeout=min(8, policy.admission_remaining())) as response:
+            require(response.status == (201 if data is not None else 200), "MEDIATOR_PROVIDER_ACK_UNKNOWN")
+            raw = response.read(LIMIT + 1)
+        policy.admission_remaining()
+        return read_record(raw)
+    except (OSError, ValueError, urllib.error.URLError):
+        raise Hold("MEDIATOR_PROVIDER_ACK_UNKNOWN")
+
+
+def verify_pull(policy, config, pull, number, head):
+    require(type(number) is int and number > 0 and pull.get("number") == number and
+            pull.get("state") == "open" and pull.get("draft") is True and
+            pull.get("head", {}).get("ref") == config["branch"] and pull["head"].get("sha") == head and
+            pull.get("base", {}).get("ref") == "main" and pull["base"].get("sha") == config["base"] and
+            all(pull[side].get("repo", {}).get("full_name") == policy.APPROVED_REPOSITORY and
+                pull[side]["repo"].get("id") == config["repositoryId"] for side in ("head", "base")),
+            "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+
+
+def publish_draft(policy, root, config, args, argument_digest):
+    branch = config["branch"]
+    if config["profile"] == "offline-fixture":
+        number = 1
+    else:
+        head = policy.git_value(["rev-parse", "HEAD"], root)
+        pull = github(policy, config, "/pulls", {"head": branch, "base": "main", "draft": True,
+                                                 "title": args["title"], "body": args["body"]})
+        number = pull.get("number")
+        verify_pull(policy, config, pull, number, head)
+        require(pull.get("title") == args["title"] and pull.get("body") == args["body"],
+                "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+        verify_pull(policy, config, github(policy, config, "/pulls/" + str(number)), number, head)
+    return {"number": number, "repository": policy.APPROVED_REPOSITORY, "base": "main", "head": branch,
+            "draft": True, "content": argument_digest}
+
+
+def operation(policy, root, config, identity, state, request, enforcement=None):
     ledger = state["MEDIATOR"]
     name, args = request["tool"], request["arguments"]
     require(name in OPERATION_KEYS and keys(args, OPERATION_KEYS[name]), "MEDIATOR_OPERATION_INVALID")
@@ -370,6 +455,8 @@ def operation(policy, root, config, identity, state, request):
         error = policy.routine_publication_error(root, identity, state, require_published=name in {"create_draft_pr", "finish"})
     require(not error and snapshot(policy, root, state) == ledger["expected"] and
             policy.current_grant(root, identity, state), "MEDIATOR_PRE_EFFECT_UNVERIFIED")
+    if enforcement is not None:
+        native_process_check(config, enforcement, "call", policy.admission_remaining())
     record = {"callId": call, "rpcId": rpc, "argumentDigest": argument_digest, "tool": name}
     ledger["pending"] = record
     if state["PREPARED"]:
@@ -378,14 +465,25 @@ def operation(policy, root, config, identity, state, request):
     policy.admission_remaining()
     require(snapshot(policy, root, state) == ledger["expected"] and policy.current_grant(root, identity, state),
             "MEDIATOR_PRE_EFFECT_UNVERIFIED")
+    if enforcement is not None:
+        native_process_check(config, enforcement, "call", policy.admission_remaining())
     if plan is not None:
         apply_plan(policy, root, plan)
     elif argv is not None:
-        checked_git(policy, root, argv)
+        if name == "push" and config["profile"] == "native-local":
+            # The existing shared policy keeps its observer credential. Only
+            # this exact pre-admitted push gets the limited publication token.
+            observer = os.environ["GH_TOKEN"]
+            try:
+                os.environ["GH_TOKEN"] = credential(config, "publicationCredential")
+                checked_git(policy, root, argv)
+            finally:
+                os.environ["GH_TOKEN"] = observer
+        else:
+            checked_git(policy, root, argv)
     elif name == "create_draft_pr" and "prContent" not in ledger:
         ledger["prContent"] = argument_digest
-        provider_record = {"number": 1, "repository": policy.APPROVED_REPOSITORY, "base": "main", "head": branch,
-                           "draft": True, "content": argument_digest}
+        provider_record = publish_draft(policy, root, config, args, argument_digest)
         with pr_file.open("xb") as handle:
             handle.write(canonical(provider_record))
             handle.flush()
@@ -430,7 +528,7 @@ def close(policy, root, config, identity, state, terminal):
     return {"status": disposition, "authorization": state["AUTHORIZATION_ID"], "head": state["CLOSED_HEAD"]}
 
 
-def dispatch(policy, root, config, request):
+def dispatch(policy, root, config, request, enforcement=None):
     method = request["method"]
     fields = {"method", "sessionId", "threadId", "turnId"}
     additions = {"prepare": set(), "call": {"authorization", "rpcId", "callId", "order", "tool", "arguments", "argumentDigest"},
@@ -442,6 +540,8 @@ def dispatch(policy, root, config, request):
     require(not policy.git_environment_error() and policy.repo_root(root) == root)
     with policy.policy_lock(root) as acquired:
         require(acquired, "MEDIATOR_LOCK_BUSY")
+        if enforcement is not None:
+            native_process_check(config, enforcement, method, policy.admission_remaining())
         if method == "prepare":
             return preparation(policy, root, config, identity, transport)
         state = policy.load_state(root, identity)
@@ -454,7 +554,7 @@ def dispatch(policy, root, config, request):
                 policy.current_branch(root) == config["branch"] and snapshot(policy, root, state) == ledger["expected"],
                 "MEDIATOR_CHECKPOINT_UNVERIFIED")
         if method == "call":
-            return operation(policy, root, config, identity, state, request)
+            return operation(policy, root, config, identity, state, request, enforcement)
         require(request["terminal"] in {"completed", "interrupted", "failed"})
         return close(policy, root, config, identity, state, request["terminal"])
 
@@ -518,10 +618,142 @@ def main(host_file, milliseconds):
     return dispatch(policy, root, config, read_record(sys.stdin.buffer.read(LIMIT + 1)))
 
 
+def native_main(host_file, milliseconds, config_digest):
+    """Native entry receives only a private supervisor-owned pinned record.
+
+    No fixture environment, local origin, synthetic issue, or synthetic PR is
+    accepted at this entry. The foreground host must independently acquire
+    the qualification/admission evidence before creating the configuration.
+    """
+    require(0 < milliseconds <= 14000 and matches(DIGEST, config_digest), "MEDIATOR_DEADLINE")
+    deadline = time.monotonic() + milliseconds / 1000
+    raw = regular(Path(host_file))
+    require(digest(raw) == config_digest, "MEDIATOR_HOST_CONFIG_UNVERIFIED")
+    config = read_record(raw)
+    require(keys(config, {"profile", "root", "source", "git", "gitDigest", "policy", "policyDigest", "gh", "ghDigest",
+                          "issue", "issueDigest", "branch", "head", "base", "prior", "draftReceipt", "repositoryId",
+                          "observerCredential", "publicationCredential", "admission", "admissionDigest",
+                          "admissionSignature", "reviewerKey", "reviewerKeyDigest", "enforcementFile", "transport",
+                          "roleRunner", "roleChild"}) and
+            config["profile"] == "native-local" and type(config["issue"]) is int and config["issue"] > 0 and
+            type(config["repositoryId"]) is int and config["repositoryId"] > 0 and
+            all(matches(DIGEST, config[name]) for name in ("gitDigest", "policyDigest", "ghDigest", "issueDigest", "admissionDigest",
+                                                           "reviewerKeyDigest")) and
+            all(matches(SHA, config[name]) for name in ("head", "base")) and
+            (config["prior"] is None or matches(DIGEST, config["prior"])), "MEDIATOR_HOST_CONFIG_UNVERIFIED")
+    root = Path(config["root"])
+    require(root.is_absolute() and root.resolve() == root and root.is_dir() and root.stat().st_uid == os.getuid() and
+            os.getuid() != 0 and sys.platform == "darwin", "MEDIATOR_NATIVE_ROOT_UNVERIFIED")
+    require(private_file(host_file, root) == raw, "MEDIATOR_HOST_CONFIG_UNVERIFIED")
+    require(set(os.environ) <= {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_NOSYSTEM",
+                                "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT"} and
+            os.environ.get("GIT_ALLOW_PROTOCOL") == "https" and os.environ.get("GIT_CONFIG_NOSYSTEM") == "1" and
+            os.environ.get("GIT_CONFIG_GLOBAL") == "/dev/null" and os.environ.get("GIT_TERMINAL_PROMPT") == "0" and
+            os.environ.get("HOME") == str(Path(host_file).parent), "MEDIATOR_HOST_ENVIRONMENT_UNVERIFIED")
+    admission_raw = private_file(config["admission"], root)
+    require(digest(admission_raw) == config["admissionDigest"], "MEDIATOR_ADMISSION_UNVERIFIED")
+    key = private_file(config["reviewerKey"], root, 4096)
+    require(digest(key) == config["reviewerKeyDigest"] and
+            len(private_file(config["admissionSignature"], root, 4096)) > 0, "MEDIATOR_ADMISSION_UNVERIFIED")
+    # The independently provisioned review key signs the exact scope and
+    # enforcement evidence. A hash alone is not admission authority.
+    signature = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", config["reviewerKey"],
+                                "-signature", config["admissionSignature"]], input=admission_raw,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=max(0.001, min(2, deadline - time.monotonic())))
+    require(signature.returncode == 0, "MEDIATOR_ADMISSION_UNVERIFIED")
+    admission = read_record(admission_raw)
+    require(keys(admission, {"schema", "repositoryId", "issue", "body", "branch", "base", "root", "expiresAt", "mode",
+                             "enforcement", "qualificationApproval", "publicationWitness"}) and
+            admission["schema"] == "GF_LOCAL_NATIVE_ADMISSION_V1" and admission["repositoryId"] == config["repositoryId"] and
+            admission["issue"] == config["issue"] and admission["body"] == config["issueDigest"] and
+            all(admission[name] == config[name] for name in ("branch", "base", "root")) and
+            type(admission["expiresAt"]) is int and time.time() * 1000 + milliseconds < admission["expiresAt"] and
+            matches(DIGEST, admission["enforcement"]), "MEDIATOR_ADMISSION_UNVERIFIED")
+    require(admission["mode"] == "bounded-qualification" and matches(DIGEST, admission["qualificationApproval"]) and
+            admission["publicationWitness"] is None,
+            "MEDIATOR_NATIVE_PUBLICATION_UNSUPPORTED")
+    raw_enforcement = private_file(config["enforcementFile"], root)
+    require(digest(raw_enforcement) == admission["enforcement"], "MEDIATOR_ADMISSION_UNVERIFIED")
+    enforcement = read_record(raw_enforcement)
+    require(keys(enforcement, {"schema", "mode", "root", "source", "base", "branch", "roleUid", "runnerExecutable", "childExecutable",
+                               "entryDigest", "policyDigest", "gitDigest", "ghDigest",
+                               "directWrite", "missingPolicy", "refusedPolicy", "timedOutPolicy", "credentialIsolation",
+                               "processDrainage", "observerCredentialDigest", "publicationCredentialDigest"}) and
+            enforcement["schema"] == "GF_NATIVE_WRITER_ENFORCEMENT_V1" and
+            enforcement["mode"] == "observed-native" and
+            all(enforcement[name] == config[name] for name in ("root", "source", "base", "branch", "policyDigest", "gitDigest", "ghDigest")) and
+            digest(regular(Path(__file__).resolve())) == enforcement["entryDigest"] and
+            type(enforcement["roleUid"]) is int and enforcement["roleUid"] >= 501 and
+            enforcement["roleUid"] != os.getuid() and
+            all(enforcement[name] == "blocked-before-effect" for name in ("directWrite", "missingPolicy", "refusedPolicy",
+                                                                          "timedOutPolicy")) and
+            enforcement["credentialIsolation"] == "observed" and enforcement["processDrainage"] == "observed",
+            "MEDIATOR_ADMISSION_UNVERIFIED")
+    git = external_path(config["git"], root)
+    gh = Path(config["gh"])
+    require(str(gh) in {"/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"}, "MEDIATOR_GH_UNVERIFIED")
+    verify_git_binary(git, config["gitDigest"])
+    verify_git_binary(external_path(str(gh.resolve()), root), config["ghDigest"], limit=128 * 1024 ** 2)
+    policy = load_policy(external_path(config["policy"], root), config["policyDigest"])
+    policy.ADMISSION_DEADLINE = deadline
+    policy.HOST_GIT_EXECUTABLE = str(git)
+    observer = credential(config, "observerCredential")
+    publisher = credential(config, "publicationCredential")
+    require(observer != publisher and digest(observer.encode()) == enforcement["observerCredentialDigest"] and
+            digest(publisher.encode()) == enforcement["publicationCredentialDigest"], "MEDIATOR_CREDENTIAL_UNVERIFIED")
+    os.environ["GH_TOKEN"] = observer
+    source = external_path(config["source"], root)
+    admin = source / ".git"
+    common = policy.git_value(["rev-parse", "--git-common-dir"], root)
+    git_dir = policy.git_value(["rev-parse", "--git-dir"], root)
+    require(admin.resolve() == admin and admin.is_dir() and admin.stat().st_uid == os.getuid() and
+            common and git_dir and (root / common).resolve() == admin and
+            (root / git_dir).resolve().parent == admin / "worktrees" and
+            not policy.git_publication_config_error(root) and
+            policy.config_values(root, "remote.origin.url") == ["https://github.com/" + policy.APPROVED_REPOSITORY + ".git"] and
+            not policy.config_values(root, "remote.origin.pushurl") and
+            policy.config_values(root, "credential.https://github.com.helper") == ["", "!" + str(gh) + " auth git-credential"],
+            "MEDIATOR_NATIVE_ORIGIN_UNVERIFIED")
+    draft = external_path(config["draftReceipt"], root)
+    require(draft.parent == Path(host_file).parent and not draft.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+    request = read_record(sys.stdin.buffer.read(LIMIT + 1))
+    require(keys(config["transport"], {"sessionId", "threadId", "turnId"}) and
+            all(request.get(key) == value for key, value in config["transport"].items()), "MEDIATOR_CALL_IDENTITY")
+    return dispatch(policy, root, config, request, enforcement)
+
+
+def native_process_check(config, enforcement, method, remaining):
+    """Independently observe the role process, never signal from this view."""
+    result = subprocess.run(["/bin/ps", "-axww", "-o", "uid=,pid=,ppid=,pgid=,sess=,comm="],
+                            capture_output=True, timeout=min(2, remaining), check=True)
+    require(len(result.stdout) <= 1024 ** 2, "MEDIATOR_ROLE_CENSUS_UNVERIFIED")
+    observed = []
+    for line in result.stdout.decode().splitlines():
+        uid, pid, parent, group, session, executable = line.split(None, 5)
+        if int(uid) == enforcement["roleUid"]:
+            observed.append({"uid": int(uid), "pid": int(pid), "parent": int(parent), "group": int(group),
+                             "session": session, "executable": executable})
+    runner, child = config["roleRunner"], config["roleChild"]
+    require(runner in observed and runner["executable"] == enforcement["runnerExecutable"] and
+            child["uid"] == runner["uid"] and child["parent"] == runner["pid"] and child["group"] == child["pid"] and
+            child["session"] != runner["session"] and child["executable"] == enforcement["childExecutable"],
+            "MEDIATOR_ROLE_CENSUS_UNVERIFIED")
+    if method == "close":
+        require(observed == [runner], "MEDIATOR_ROLE_CENSUS_UNVERIFIED")
+    else:
+        require(child in observed and len(observed) == 2, "MEDIATOR_ROLE_CENSUS_UNVERIFIED")
+
+
 if __name__ == "__main__":
     try:
-        require(len(sys.argv) == 4 and sys.argv[1] == "--offline-fixture")
-        print(json.dumps(main(sys.argv[2], int(sys.argv[3])), separators=(",", ":")))
+        if len(sys.argv) == 4 and sys.argv[1] == "--offline-fixture":
+            result = main(sys.argv[2], int(sys.argv[3]))
+        elif len(sys.argv) == 5 and sys.argv[1] == "--native-local":
+            result = native_main(sys.argv[2], int(sys.argv[3]), sys.argv[4])
+        else:
+            raise Hold("MEDIATOR_HOST_CONFIG_UNVERIFIED")
+        print(json.dumps(result, separators=(",", ":")))
     except Hold as error:
         print(json.dumps({"status": "held", "reason": str(error)}, separators=(",", ":")))
     except (TimeoutError,):
