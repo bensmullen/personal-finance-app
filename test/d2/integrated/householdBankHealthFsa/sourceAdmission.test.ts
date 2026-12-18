@@ -514,6 +514,8 @@ describe("S4 authoritative BANK source admission", () => {
         owner_id: person, insured_person_id: person, premium: "300", premium_frequency: "monthly", start_date: coverage.start,
         end_date: coverage.endExclusive, premium_account_id: bank, provider: coverage.recipientId, policy_number: coverage.planId };
       const model: PortableModelEnvelope = { ...baseModel, objects: { ...baseModel.objects, Insurance: [policy] } };
+      const unselected = createPortableHouseholdReplayArtifact(runHouseholdForecastSummary({ kernel: base.value.kernel, runContext: context }));
+      expect(() => restoreHouseholdForecastEvidence(unselected, model)).toThrow("canonical health policy selection is absent");
       const source = { version: "household-expense-source/v1" as const, bank: bankRef,
         original: original.original.witness.original, beneficiary: person };
       const { eventId, eventAt, personId, bankAccountId } = original.original.context;

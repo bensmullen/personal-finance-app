@@ -44,7 +44,8 @@ import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } fr
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
 import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
 import { selectScenario } from "./compiler/scenarioSelection.js";
-import { observeFsaCashRunSources, ownsRunBoundFsaCash } from "../simulation/d2/integration/fsaCash/index.js";
+import { observeFsaCashRunSources, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../simulation/d2/integration/fsaCash/index.js";
+import { objects } from "./compiler/shared.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { restoreHouseholdParticipant } from "../simulation/r3/participantCodec.js";
@@ -363,8 +364,13 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
 /** Application-owned restore entry: the model is supplied independently of the
  * portable proposal. Legacy artifacts do not require it. */
 export const restoreHouseholdForecastEvidence = (artifact: unknown, model?: PortableModelEnvelope,
-  observer?: import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver) =>
-  restorePortableHouseholdReplayArtifact(artifact, observer, model);
+  observer?: import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver) => {
+  const restored = restorePortableHouseholdReplayArtifact(artifact, observer, model);
+  if (model && objects(model, "Insurance").some(row => row.insurance_type === "health") &&
+      !restored.replay.kernel.executable.participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: canonical health policy selection is absent");
+  return restored;
+};
 export interface HouseholdMoneyReadModel {
   readonly amount: string;
   readonly currency: string;
