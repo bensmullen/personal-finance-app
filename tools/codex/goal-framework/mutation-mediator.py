@@ -402,7 +402,7 @@ def check_pr(policy, file, config, state):
         return record
     require(keys(record, {"number", "repository", "base", "head", "draft", "content"}) and
             type(record["number"]) is int and record["draft"] is True and
-            record == {"number": 1, "repository": policy.APPROVED_REPOSITORY, "base": "main",
+            record == {"number": config.get("draftNumber", 1), "repository": policy.APPROVED_REPOSITORY, "base": "main",
                        "head": config["branch"], "draft": True, "content": state["MEDIATOR"]["prContent"]},
             "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
     return record
@@ -530,7 +530,7 @@ def verify_pull(policy, config, pull, number, head):
 def publish_draft(policy, root, config, args, argument_digest):
     branch = config["branch"]
     if config["profile"] == "offline-fixture":
-        number = 1
+        number = config.get("draftNumber", 1)
     else:
         head = policy.git_value(["rev-parse", "HEAD"], root)
         pull = github(policy, config, "/pulls", {"head": branch, "base": "main", "draft": True,
@@ -727,11 +727,15 @@ def main(host_file, milliseconds):
     require(0 < milliseconds <= 14000, "MEDIATOR_DEADLINE")
     deadline = time.monotonic() + milliseconds / 1000
     config = read_record(regular(Path(host_file)))
-    require(keys(config, {"profile", "root", "git", "gitDigest", "policy", "policyDigest", "issue", "issueFile", "issueDigest",
-                          "branch", "head", "prior", "remote", "draftReceipt"}) and
+    config_fields = {"profile", "root", "git", "gitDigest", "policy", "policyDigest", "issue", "issueFile", "issueDigest",
+                     "branch", "head", "prior", "remote", "draftReceipt"}
+    composed = keys(config, config_fields | {"draftNumber", "canonicalOrigin", "fixtureAdmission", "fixtureSignature",
+                                             "fixturePublicKey", "fixtureRepair"})
+    require((keys(config, config_fields) or composed) and
             config["profile"] == "offline-fixture" and type(config["issue"]) is int and config["issue"] > 0 and
             all(matches(DIGEST, config[key]) for key in ("issueDigest", "policyDigest", "gitDigest")) and
-            matches(SHA, config["head"]) and (config["prior"] is None or matches(DIGEST, config["prior"])))
+            matches(SHA, config["head"]) and (config["prior"] is None or matches(DIGEST, config["prior"])) and
+            (not composed or type(config["draftNumber"]) is int and config["draftNumber"] > 0 and config["canonicalOrigin"] is True))
     root = Path(config["root"])
     require(root.is_absolute() and root.resolve() == root and root.is_dir())
     host_path = external_path(host_file, root)
@@ -767,10 +771,23 @@ def main(host_file, milliseconds):
     policy.HOST_GIT_EXECUTABLE = str(git)
     common = policy.git_value(["rev-parse", "--git-common-dir"], root)
     git_dir = policy.git_value(["rev-parse", "--git-dir"], root)
+    origin = f"https://github.com/{policy.APPROVED_REPOSITORY}.git" if composed else str(remote)
+    if composed:
+        # The composed kickoff fixture preserves its canonical repository URL.
+        # Its pinned Git executable must resolve network operations to this
+        # exact disposable bare origin under the file-only protocol boundary.
+        rewrite = f"url.{remote.as_uri()}.insteadOf={origin}"
+        quoted = "'" + rewrite.replace("'", "'\\''") + "'"
+        wrapper = ('#!/bin/sh\nfor arg in "$@"; do\n case "$arg" in\n'
+                   f'  ls-remote|fetch|push|get-url) exec /usr/bin/git -c {quoted} "$@" ;;\n'
+                   ' esac\ndone\nexec /usr/bin/git "$@"\n').encode()
+        require(git == home / "git" and regular(git, 4096) == wrapper and
+                policy.git_value(["remote", "get-url", "origin"], root) in {str(remote), remote.as_uri()},
+                "MEDIATOR_OFFLINE_ORIGIN_UNVERIFIED")
     require(common and git_dir and (root / common).resolve() == admin and
             (root / git_dir).resolve().parent == admin / "worktrees" and
             not policy.git_publication_config_error(root) and
-            policy.config_values(root, "remote.origin.url") == [str(remote)] and
+            policy.config_values(root, "remote.origin.url") == [origin] and
             not policy.config_values(root, "remote.origin.pushurl") and
             no_persistent_credentials(policy, root) and
             policy.git_value(["rev-parse", "--is-bare-repository"], remote) == "true" and
@@ -780,7 +797,64 @@ def main(host_file, milliseconds):
             "MEDIATOR_OFFLINE_ORIGIN_UNVERIFIED")
     os.environ["PFM_POLICY_TEST_ORIGIN"] = f"https://github.com/{policy.APPROVED_REPOSITORY}.git"
     os.environ["PFM_POLICY_TEST_ISSUE_BODY_FILE"] = str(issue_file)
+    if composed:
+        verify_composed_fixture_admission(config, root, home, policy, issue_file, deadline)
     return dispatch(policy, root, config, read_record(sys.stdin.buffer.read(LIMIT + 1)))
+
+
+def verify_composed_fixture_admission(config, root, home, policy, issue_file, deadline):
+    """Synthetic signing authority is deliberately confined to the disposable
+    file-origin fixture. The native entry still requires its root-owned key.
+    """
+    def pinned(name, limit):
+        pin = config[name]
+        require(keys(pin, {"path", "digest"}) and matches(DIGEST, pin["digest"]), "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+        path = external_path(pin["path"], root)
+        require(path.parent == home, "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+        require(path.stat().st_uid == os.getuid() and not path.stat().st_mode & 0o077 and
+                home.stat().st_uid == os.getuid() and not home.stat().st_mode & 0o077,
+                "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+        data = regular(path, limit)
+        require(digest(data) == pin["digest"], "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+        return path, data
+
+    _, original_bytes = pinned("fixtureAdmission", 16 * 1024)
+    signature, _ = pinned("fixtureSignature", 4096)
+    key, _ = pinned("fixturePublicKey", 4096)
+    proof = subprocess.run(["/usr/bin/openssl", "dgst", "-sha256", "-verify", str(key), "-signature", str(signature)],
+                           input=original_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=max(0.001, min(2, deadline - time.monotonic())))
+    require(proof.returncode == 0, "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+    original = read_record(original_bytes)
+    require(keys(original, {"schema", "repository", "issue", "body", "branch", "base", "root", "paths", "taskKind", "dependencyPolicy", "maxRepairs"}) and
+            original["schema"] == "GF_OFFLINE_COMPOSED_ADMISSION_V1" and original["repository"] == policy.APPROVED_REPOSITORY and
+            original["issue"] == config["issue"] and original["branch"] == config["branch"] and original["root"] == str(root) and
+            original["maxRepairs"] == 1 and matches(DIGEST, original["body"]) and matches(SHA, original["base"]),
+            "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+    body = regular(issue_file, 256 * 1024)
+    errors, values, paths = policy.validate_task(body.decode("utf-8"))
+    require(not errors and digest(body) == config["issueDigest"] and paths == original["paths"] and
+            values["TARGET_BRANCH"] == original["branch"] and values["TASK_KIND"] == original["taskKind"] and
+            values["DEPENDENCY_POLICY"] == original["dependencyPolicy"], "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+    if config["prior"] is None:
+        require(config["fixtureRepair"] is None and config["head"] == original["base"] and config["issueDigest"] == original["body"],
+                "MEDIATOR_FIXTURE_ADMISSION_UNVERIFIED")
+        return
+    _, repair_bytes = pinned("fixtureRepair", 16 * 1024)
+    repair = read_record(repair_bytes)
+    require(keys(repair, {"schema", "original", "ordinal", "prior", "receiptPath", "head", "body", "review"}) and
+            repair["schema"] == "GF_OFFLINE_COMPOSED_REPAIR_V1" and repair["original"] == config["fixtureAdmission"]["digest"] and
+            repair["ordinal"] == 1 and repair["prior"] == config["prior"] and repair["head"] == config["head"] and
+            repair["body"] == config["issueDigest"] and matches(DIGEST, repair["review"]) and
+            re.fullmatch(r"[A-Za-z0-9_.-]+\.json", repair["receiptPath"]) and repair["receiptPath"] != "latest-task.json",
+            "MEDIATOR_FIXTURE_REPAIR_UNVERIFIED")
+    prior_bytes = regular(root / ".codex/runtime" / repair["receiptPath"], 512 * 1024)
+    prior = read_record(prior_bytes)
+    require(digest(prior_bytes) == config["prior"] and prior.get("ACTIVE") is False and prior.get("PREPARED") is False and
+            prior.get("STOP_DISPOSITION") == "published" and prior.get("CLOSED_HEAD") == repair["head"] and
+            prior.get("TASK_ISSUE", {}).get("sha256") == original["body"] and prior.get("TARGET_BRANCH") == original["branch"] and
+            prior.get("MEDIATOR", {}).get("phase") == "finish" and prior["MEDIATOR"].get("pending") is None,
+            "MEDIATOR_FIXTURE_REPAIR_UNVERIFIED")
 
 
 def native_initial_delegation(admission, config, root):

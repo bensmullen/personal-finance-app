@@ -1,5 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { dirname, join } from 'node:path';
@@ -36,7 +36,12 @@ emit('thread.started', { thread_id: session });
 if (mode === 'multiple') emit('thread.started', { thread_id: 'unexpected-thread' });
 emit('turn.started');
 if (input.startsWith('PFM_TASK_ISSUE:')) {
-  if (mode === 'admitted-writer' || composedWorker) {
+  if (composedWorker?.offline) {
+    if (Object.keys(process.env).some((key) => /TOKEN|SECRET|SSH_AUTH_SOCK/.test(key))) process.exit(92);
+    const { publishMediatedFixture } = await import(pathToFileURL(composedWorker.offline.fixture).href);
+    const result = await publishMediatedFixture({ ...composedWorker, ...composedWorker.offline, root: process.cwd() });
+    if (result.status !== 'OFFLINE_CHECKPOINT' || result.terminal !== 'completed') process.exit(97);
+  } else if (mode === 'admitted-writer' || composedWorker) {
     const cwd = process.cwd();
     const { policy, entry, remote, body } = composedWorker ?? JSON.parse(readFileSync(join(root, 'hook-fixture.json'), 'utf8'));
     const bin = join(root, 'fixture-transport');
@@ -119,21 +124,24 @@ sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
 } else {
   if (Object.keys(process.env).some((key) => /TOKEN|SECRET|SSH_AUTH_SOCK/.test(key))) process.exit(92);
   const context = JSON.parse(input.trimEnd().split('\n').at(-1));
-  const independent = mode.startsWith('independent-review');
+  const composedReview = existsSync(join(root, 'composed-review.json')) ? JSON.parse(readFileSync(join(root, 'composed-review.json'), 'utf8')) : null;
+  const independent = mode.startsWith('independent-review') || composedReview !== null;
+  const red = composedReview !== null && composedReview.repair === 0;
   const proposal = mode === 'supervised-pilot' || independent ? { proposal: {
-    version: 'GF_DIAGNOSTIC_PROPOSAL_V1', findings: ['Review the exact outcome and its gates.'], paths: [], criteria: [],
+    version: 'GF_DIAGNOSTIC_PROPOSAL_V1', findings: ['Review the exact outcome and its gates.'],
+    paths: red ? [composedReview.path] : [], criteria: red ? ['Cover fixture sibling ' + context.subject.run + ' and replay.'] : [],
   } } : {};
   const closure = independent ? { closure: {
-    version: 'GF_INDEPENDENT_DISPOSITION_V1', status: 'ACCEPTED',
+    version: 'GF_INDEPENDENT_DISPOSITION_V1', status: red ? 'REPAIR_REVIEWED' : 'ACCEPTED',
     gates: context.gates.acceptanceGates.filter((gate) => mode !== 'independent-review-missing' || gate !== 'engineering')
       .map((gate) => ({ gate, evidence: context.evidence.run.id,
-        status: gate === 'plan' ? 'NOT_APPLICABLE' : 'ACCEPTED', applicability: gate === 'plan' ? {
+        status: gate === 'plan' && !composedReview ? 'NOT_APPLICABLE' : red && gate === 'engineering' ? 'UNRESOLVED' : 'ACCEPTED', applicability: gate === 'plan' && !composedReview ? {
           selected: false, independentlyRequired: mode === 'independent-review-conflict', selectionEvidence: context.evidence.plan.id,
         } : null })),
     contractAndSiblings: [context.evidence.artifact.id],
   } } : {};
   emit('item.completed', { item: { type: 'agent_message', text: JSON.stringify({
-    subject: context.key, recommendation: independent ? 'NO_ADDITIONAL_FINDINGS' : 'HUMAN_REVIEW', evidence: [context.evidence.run.id],
+    subject: context.key, recommendation: red ? 'FOLLOW_UP' : independent ? 'NO_ADDITIONAL_FINDINGS' : 'HUMAN_REVIEW', evidence: [context.evidence.run.id],
     ...proposal, ...closure,
   }) } });
 }

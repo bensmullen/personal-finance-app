@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -21,6 +22,8 @@ const { schedule } = await import(new URL("scheduler.mjs", tools).href);
 const { observeCI, validateObservation } = await import(new URL("events.mjs", tools).href);
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
 const { runSupervisedPilot } = await import(new URL("supervised-pilot.mjs", tools).href);
+const { independentReviewerOutputSchema } = await import(new URL("adapters/codex-exec.mjs", tools).href);
+const { openOfflineFixtureBilling, projectLocalRepairClosure } = await import(new URL("adapters/local-pilot-host.mjs", tools).href);
 const { reviewGates } = await import(new URL("scheduler.mjs", tools).href);
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
@@ -42,6 +45,11 @@ it.each([
   ["green", 1, 1, 0, "PM_MERGE_HANDOFF"],
   ["green-awaits-review", 1, 1, 0, "CI_GREEN_REVIEW_PENDING"],
   ["two-repairs", 3, 3, 2, "PM_MERGE_HANDOFF"],
+  ["mediated-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
+  ["mediated-scope-denial", 1, 1, 0, "HELD"],
+  ["mediated-lost-ack", 1, 1, 1, "HELD"],
+  ["mediated-budget-denial", 0, 0, 0, "HELD"],
+  ["mediated-signer-denial", 0, 0, 0, "HELD"],
   ["exhausted", 3, 3, 2, "HELD"],
   ["lost-ack", 1, 1, 1, "HELD"],
   ["pending-ci", 1, 0, 0, "HELD"],
@@ -61,24 +69,34 @@ it.each([
   scenario, workers, reviewers, writes, status,
 ) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
+  const mediated = scenario.startsWith("mediated-");
   const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
   const publicationFailure = new Error("Fixture publisher rejected during teardown");
   const publications: Promise<PromiseSettledResult<void>>[] = [];
+  const mediatedStarts: string[] = [];
   let releasePublication = () => {};
   const publicationBarrier = new Promise<void>((resolve) => { releasePublication = resolve; });
   const teardown = async () => {
     releasePublication();
     const settled = await Promise.all(publications);
+    for (const session of mediatedStarts) {
+      const cleanup = JSON.parse(readFileSync(join(root, "pfm-mediator-composed", "host", "drained-" + session + ".json"), "utf8"));
+      expect(cleanup.cleanup).toBe("verified");
+    }
     rmSync(root, { recursive: true, force: true });
     const failures = settled.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     if (failures.length) throw new AggregateError(failures, "Fixture publication failed");
   };
   try {
     const f = harness(root, "implementation", "supervised-pilot");
-    const dir = join(root, "repo");
-    mkdirSync(dir);
+    const dir = join(root, mediated ? "pfm-mediator-composed" : "repo");
+    mkdirSync(dir, { mode: 0o700 });
     const pins = restartFixture("pilot-setup", dir, {});
     const { source, target, base, remote } = pins;
+    if (mediated) {
+      git(source, "config", "user.name", "Fixture");
+      git(source, "config", "user.email", "fixture@example.invalid");
+    }
     const original = materials(base, base, false);
     const goal = original.current.goal;
     let body = original.issue.body;
@@ -88,7 +106,7 @@ it.each([
     const reviewHome = join(root, "review");
     mkdirSync(join(reviewHome, "codex"), { recursive: true });
     writeFileSync(join(reviewHome, "codex/config.toml"), "fixture_config = true\n");
-    writeFileSync(schema, diagnosticReviewerOutputSchema);
+    writeFileSync(schema, mediated ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema);
     const worker = { ...f.request.runtime, source, cwd: target, python: pinKickoffProxy(root, dir),
       gh: f.request.runtime.cli, kickoff: pinExecFile(join(source, "tools/codex/goal-framework/manual-kickoff.py")) };
     const reviewer = { ...f.request.runtime, source, cwd: source, home: reviewHome, codexHome: join(reviewHome, "codex"),
@@ -97,9 +115,25 @@ it.each([
     const task = { issue, revision: 1, goal, branch, head: base, base, lineage, mode: "new", receipt: "absent",
       body: { id: "github-issue:" + issue, digest: sha256(body) }, parser: { id: "parser-" + base, digest: pins.parserDigest },
       configDigest: pins.configDigest, model: "gpt-6.2-sol", reasoning: "medium" };
+    let fixtureAdmission: ReturnType<typeof pinExecFile> | undefined;
+    let fixtureSignature: ReturnType<typeof pinExecFile> | undefined;
+    let fixturePublicKey: ReturnType<typeof pinExecFile> | undefined;
+    if (mediated) {
+      const home = join(dir, "host");
+      mkdirSync(home, { mode: 0o700 });
+      const admission = join(home, "signed-admission.json"), signature = join(home, "signed-admission.sig"), key = join(home, "fixture-reviewer.pem");
+      const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+      const bytes = canonicalJson({ schema: "GF_OFFLINE_COMPOSED_ADMISSION_V1", repository, issue, body: task.body.digest,
+        branch, base, root: target, paths: [writer], taskKind: "product", dependencyPolicy: "locked", maxRepairs: 1 });
+      writeFileSync(admission, bytes, { mode: 0o600 });
+      writeFileSync(signature, sign("sha256", Buffer.from(bytes), privateKey), { mode: 0o600 });
+      const selectedKey = scenario === "mediated-signer-denial" ? generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey : publicKey;
+      writeFileSync(key, selectedKey.export({ type: "spki", format: "pem" }), { mode: 0o600 });
+      fixtureAdmission = pinExecFile(admission); fixtureSignature = pinExecFile(signature); fixturePublicKey = pinExecFile(key);
+    }
     const input = { task, ledger, runtimes: { implementation: worker, review: reviewer }, workflows: { ordinary: 20, publisher: 80 },
       approval: ref("pilot-activation"), pythonPin: pinExecFile(realpathSync("/usr/bin/python3")),
-      limits: { wallMs: 45_000, workerMs: 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: 750,
+      limits: { wallMs: mediated ? 80_000 : 45_000, workerMs: mediated ? 25_000 : 2500, reviewMs: 1500, prepareMs: 9000, cleanupMs: mediated ? 8000 : 750,
         requestMs: 2000, intervalMs: 5, ciPolls: scenario === "pending-ci" ? 2 : 5, callbackPolls: 5,
         requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
     const receipts: { head: string; digest: string; owner: string }[] = [];
@@ -110,6 +144,11 @@ it.each([
     let sourceEvidence: ReturnType<typeof publisherFixture> | undefined;
     let routes: Record<string, unknown> = {};
     let published = 0;
+    let publishedCandidate: any;
+    const starts = new Map<string, any>();
+    const terminals = new Map<string, any>();
+    let reviewedDisposition: any;
+    const equal = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
     let currentAmendment: ReturnType<typeof materials>["correction"] | null = null;
     const operatorStop = new AbortController();
     const syncKickoff = () => writeFileSync(join(dir, "pilot-provider.json"), JSON.stringify({ branch, issue, body, routes }));
@@ -129,6 +168,16 @@ it.each([
             requiredPaths: [writer], dependencies: [], acceptance: null, repair, evidence: ref("task-plan") } }] };
     };
     const route = (path: string) => new URL(api + path);
+    const approvedAllocation = (role: string, revision: number, repairs: number) => {
+      const allocation = structuredClone(f.request.allocation);
+      const id = "pilot-" + role + "-" + repairs;
+      Object.assign(allocation, { operation: role, attempt: role === "implementation" && repairs > 0 ? "repair" : "initial" });
+      Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: revision, goal_issue: goal.issue,
+        goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
+      if (mediated) allocation.reservation.estimated_ceiling = scenario === "mediated-budget-denial" ? 12 : 6;
+      return allocation;
+    };
+    const plannedAllocations = () => [0, 1].flatMap((ordinal) => ["implementation", "review"].map((role) => approvedAllocation(role, task.revision + ordinal, ordinal)));
     const issueResponse = () => Response.json({ number: issue, state: "open", repository_url: api, body });
     const fetcher = async (address: string, init: RequestInit) => {
       const url = new URL(address);
@@ -139,7 +188,7 @@ it.each([
         body = JSON.parse(String(init.body)).body;
         amendments.push(body);
         syncKickoff();
-        if (scenario === "lost-ack") throw new Error("Fixture dropped write acknowledgement");
+        if (scenario === "lost-ack" || scenario === "mediated-lost-ack") throw new Error("Fixture dropped write acknowledgement");
         return issueResponse();
       }
       if (path === "/issues/" + issue) return issueResponse();
@@ -171,6 +220,8 @@ it.each([
     };
     const host = {
       ...f.host,
+      ...(mediated && { offlineBilling: openOfflineFixtureBilling({ root, cli: worker.cli, ledgerDirectory: ledger.directory }) }),
+      lineageAllocations: plannedAllocations,
       writerAdmission(binding: unknown) {
         if (scenario === "missing-enforcement") return undefined;
         const witness = f.host.writerAdmission(binding);
@@ -187,35 +238,123 @@ it.each([
         }
         if (boundary === "supervised_pilot_independent_review_closure") {
           return retainedEvidence.has(binding.subject.observation.id) &&
-            binding.recommendation.outcome.recommendation === "HUMAN_REVIEW" &&
+            (mediated ? binding.recommendation.outcome.closure?.status === binding.closure.disposition.status :
+              binding.recommendation.outcome.recommendation === "HUMAN_REVIEW") &&
             binding.closure.disposition.observation === binding.subject.observation.digest;
         }
         if (boundary === "snapshot_ci_restart_host_receipt") {
           return receipts.some(({ head, digest }) => head === binding.identity.head && digest === binding.receiptBytesDigest);
         }
+        if (mediated) {
+          const selected = binding.task ?? binding.identity ?? binding.current;
+          const closed = currentAmendment?.checkpoint;
+          const current = currentAmendment?.plan.current;
+          const reservation = binding.reservation ?? binding.allocation?.reservation ?? binding.run?.reservation;
+          const knownReceipt = (head: string, pin: string) => receipts.some((row) => row.head === head && row.digest === pin);
+          switch (boundary) {
+            case "supervised_pilot_activation": return equal(binding.task, task) && equal(binding.runtimes, input.runtimes) && equal(binding.ledger, ledger);
+            case "supervised_pilot_live_adapters": return binding.fixed.issue === issue && binding.fixed.branch === branch && binding.fixed.base === base && equal(binding.workflows, input.workflows);
+            case "supervised_pilot_initial_task": return equal(binding.task, task) && binding.saved.body === body && binding.v3.issueBodyDigest === sha256(body);
+            case "supervised_exec_foreground": return binding.foreground.id === "fixture-foreground" && [worker.principal, reviewer.principal].includes(binding.principal);
+            case "supervised_exec_runtime": return equal(binding.runtime, binding.role === "implementation" ? worker : reviewer);
+            case "supervised_exec_prepare_only":
+            case "supervised_exec_preparation":
+            case "supervised_exec_final_prepared": return selected.issue === issue && selected.branch === branch && selected.body.digest === sha256(body) && equal(binding.runtime, worker);
+            case "supervised_exec_preparation_process": return equal(binding.evidence, ref("fixture-kickoff-" + binding.stage)) && binding.subject.task.issue === issue;
+            case "supervised_exec_publication_enforcement": return equal(binding.publicationEvidence, ref("fixture-publication-enforcement"));
+            case "supervised_exec_restart": return knownReceipt(selected.head, selected.receipt) && selected.body.digest === sha256(body);
+            case "merged_v3_parser": return binding.revision === base && binding.digest === pins.parserDigest;
+            case "private_resource_ledger": return binding.directory === ledger.directory && binding.ledgerId === ledger.ledgerId && equal(binding.policy, { headroom_percent: 20, ...ledger.policy }) && equal(binding.registry, ledger.registry);
+            case "resource_clock": return binding.now >= binding.ledger_high_water_ms && binding.now <= Date.now();
+            case "verified_resource_profile": return plannedAllocations().some(({ reservation, operation }) => reservation.id === binding.reservation && operation === binding.operation) && equal(binding.profile, worker.profile);
+            case "resource_reservation_authority":
+            case "resource_mode": return allocations.includes(reservation.id) && reservation.task_issue === issue && reservation.lineage_id === lineage && binding.pilot === true;
+            case "resource_pilot_lineage_plan": return binding.ledgerId === ledger.ledgerId && equal(binding.allocations, plannedAllocations());
+            case "foreground_capacity": return equal(binding.host, f.request.allocation.host);
+            case "supervised_exec_pilot_approval": return allocations.includes(reservation.id) && reservation.task_issue === issue && equal(binding.approval, ref("allocation-" + reservation.id));
+            case "supervised_exec_start": return equal(starts.get(binding.binding.reservationId), binding.proof);
+            case "resource_start_ack": return equal(starts.get(binding.data.reservation_id)?.evidence, binding.data.evidence) &&
+              starts.get(binding.data.reservation_id)?.nativeRunId === binding.data.native_run_id && equal(starts.get(binding.data.reservation_id)?.actual, binding.data.actual);
+            case "supervised_exec_terminal": return equal(terminals.get(binding.binding.reservationId), binding.proof);
+            case "resource_terminal_ack": return equal(terminals.get(binding.data.reservation_id)?.evidence, binding.data.evidence) &&
+              terminals.get(binding.data.reservation_id)?.nativeRunId === binding.data.native_run_id && terminals.get(binding.data.reservation_id)?.outcome === binding.data.outcome;
+            case "readonly_git_environment": return binding.directory === target && binding.git === worker.git.path && binding.repository === repository;
+            case "supervised_exec_worker_checkpoint": return knownReceipt(binding.closure.head, binding.closure.receipt) && binding.observation.receipt.digest === binding.closure.receipt;
+            case "review_dispatch_association": return binding.association.subject.head === publishedCandidate.head && binding.association.subject.pr === 51 && equal(binding.association.evidence, ref("bound-source-attempt"));
+            case "review_dispatch_roles": return binding.roles.reviewer.id === reviewer.principal && binding.roles.implementer.id === worker.principal && binding.roles.active === false;
+            case "review_dispatch_retained_window": return binding.reviews.length === 0 && binding.window.intents.length === 0 && equal(binding.window.evidence, ref("window"));
+            case "supervised_exec_current_review_item": return binding.item.subject.head === publishedCandidate.head && retainedEvidence.has(binding.item.subject.observation.id) && equal(binding.runtime, reviewer);
+            case "snapshot_current_main": return binding.main.sha === base && equal(binding.main.evidence, ref("main"));
+            case "snapshot_current_refs": return binding.identity.issue === issue && binding.branchRef.base === base && binding.branchRef.candidate === publishedCandidate.head;
+            case "advisory_live_subject": return binding.current.issue === issue && binding.parser_revision === base && binding.parser_digest === pins.parserDigest &&
+              [sha256(body), task.body.digest].includes(binding.current.body);
+            case "snapshot_task_plan": return binding.identity.issue === issue && equal(binding.scope.paths, [writer]) && binding.plan.independent === true && binding.dependencies.length === 0;
+            case "snapshot_manual_capacity": return binding.capacity.writers.length === 0 && binding.capacity.readers === 0 && binding.capacity.outcomes.length === 0;
+            case "snapshot_current_pull_attempt": return binding.pr.head === publishedCandidate.head && binding.pr.number === 51;
+            case "snapshot_observer_artifact": return equal(retainedEvidence.get(binding.id)?.observation, binding.evidence);
+            case "snapshot_ci_reviewer_disposition": return equal(reviewedDisposition, binding);
+            case "snapshot_retained_observations": return binding.every(({ id }: { id: string }) => retainedEvidence.has(id));
+            case "human_approval": return equal(binding, currentAmendment?.plan.alignment.approval);
+            case "live_goal_control": return binding.goal_issue === goal.issue && binding.goal_revision === goal.revision && binding.goal_control_digest === goal.control;
+            case "independent_scope_review": return equal(binding.census, currentAmendment?.plan.census) && equal(binding.v3.allowedPaths, [writer]);
+            case "advisory_scope_materials": return equal(binding.current, current) && equal(binding.paths, [writer]) && binding.census.digest === digest(currentAmendment?.plan.census);
+            case "advisory_same_root_history": return equal(binding.history, currentAmendment?.history);
+            case "live_checkpoint_authority":
+            case "stopped_checkpoint_writer": return equal(binding.checkpoint, closed?.context.checkpoint) && equal(binding.workspace, closed?.context.receipt);
+            case "checkpoint_gate_inventory": return equal(binding.checkpoint, closed?.context.checkpoint) && binding.gates.length === 0;
+            case "checkpoint_compaction_accounting": return equal(binding.checkpoint, closed?.context.checkpoint) && binding.compaction.kind === "deterministic";
+            case "advisory_stopped_published_checkpoint": return equal(binding.receipt, closed?.receipt) && equal(binding.published, closed?.published);
+            case "closed_turn_ci_repair_review": return equal(binding.current, current) && equal(binding.paths, [writer]) && binding.expected === task.body.digest;
+            case "supervised_pilot_review_slot_released": return binding.closure.disposition.status === "REPAIR_REVIEWED" && equal(binding.closure.disposition, reviewedDisposition);
+            case "supervised_pilot_serialized_issue_writer": return binding.fixed.issue === issue && binding.proposal.expected === sha256(body) && knownReceipt(binding.subject.head, binding.receipt);
+            case "snapshot_saved_level_one_correction": return binding.identity.body === sha256(body) && equal(binding.receipt, closed?.receipt);
+            case "review_evidence_retrieval": return binding.current.head === publishedCandidate.head && [...retainedEvidence.values()].some((refs) => equal(refs.companion, binding.references.companion));
+            case "snapshot_ci_restart_failure_closure": return equal(binding.ci.closure, reviewedDisposition.evidence) && binding.identity.head === publishedCandidate.head;
+            default: return false;
+          }
+        }
         return f.host.verify(boundary);
       },
       readCredential: () => "fixture-read",
       allocation({ role, subject, repairs }: { role: string; subject: typeof task; repairs: number }) {
-        const allocation = structuredClone(f.request.allocation);
-        const id = "pilot-" + role + "-" + repairs;
+        const allocation = approvedAllocation(role, subject.revision, repairs);
+        const id = allocation.reservation.id;
         allocations.push(id);
-        Object.assign(allocation, { operation: role, attempt: role === "implementation" && repairs > 0 ? "repair" : "initial" });
-        Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: subject.revision, goal_issue: goal.issue,
-          goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
         if (role === "implementation") {
           const savedBody = join(root, "composed-saved-issue.md");
           writeFileSync(savedBody, body);
+          let fixtureRepair: ReturnType<typeof pinExecFile> | null = null;
+          if (mediated && repairs === 1) {
+            const pointer = JSON.parse(readFileSync(join(target, ".codex/runtime/latest-task.json"), "utf8"));
+            const prior = receipts.at(-1)!;
+            expect(pointer.sha256).toBe(prior.digest);
+            const repairPath = join(dir, "host", "one-use-repair.json");
+            writeFileSync(repairPath, canonicalJson({ schema: "GF_OFFLINE_COMPOSED_REPAIR_V1", original: fixtureAdmission!.digest,
+              ordinal: 1, prior: prior.digest, receiptPath: pointer.path, head: prior.head, body: sha256(body),
+              review: currentAmendment!.amendmentReview.digest }), { flag: "wx", mode: 0o600 });
+            fixtureRepair = pinExecFile(repairPath);
+          }
           writeFileSync(join(root, "composed-worker.json"), JSON.stringify({ path: writer, remote, body: savedBody,
             repair: repairs, session: `fixture-thread-${repairs}`, policy: join(target, ".codex/hooks/pfm-policy.py"),
-            entry: join(target, ".codex/hooks/pfm-hook-entry.py") }));
+            entry: join(target, ".codex/hooks/pfm-hook-entry.py"), ...(mediated && { offline: {
+              fixture: fileURLToPath(new URL("./fixtures/goalFramework/exec/mediated.mjs", import.meta.url)),
+              adapter: fileURLToPath(new URL("adapters/local-pilot-host.mjs", tools)),
+              entry: fileURLToPath(new URL("mutation-mediator.py", tools)), python: realpathSync("/usr/bin/python3"),
+              fixtureAdmission, fixtureSignature, fixturePublicKey, fixtureRepair,
+            } }) }));
+        } else if (mediated) {
+          writeFileSync(join(root, "composed-review.json"), JSON.stringify({ repair: repairs, path: scenario === "mediated-scope-denial" ? "src/outside.ts" : writer }));
         }
         return { allocation, approval: ref("allocation-" + id) };
       },
       start({ binding, pid, thread }: Parameters<typeof f.host.start>[0]) {
         const number = /^pilot-implementation-(\d+)$/.exec(binding.reservationId)?.[1];
         if (thread !== (number === undefined ? "fixture-thread" : `fixture-thread-${number}`)) return null;
-        return f.host.start({ binding, pid, thread: "fixture-thread" });
+        const proof = f.host.start({ binding, pid, thread: "fixture-thread" });
+        if (mediated && proof) proof.evidence = { id: "fixture-start-" + binding.reservationId, digest: digest({ pid, thread, binding }) };
+        starts.set(binding.reservationId, proof);
+        if (mediated && number !== undefined) mediatedStarts.push(thread);
+        return proof;
       },
       checkpoint({ observation }: { observation: { head: string; receipt: { digest: string; owner: string } } }) {
         const runtime = join(target, ".codex/runtime");
@@ -223,24 +362,33 @@ it.each([
         const bytes = readFileSync(join(runtime, pointer.path));
         expect(sha256(bytes)).toBe(observation.receipt.digest);
         expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ ACTIVE: false, PREPARED: false,
-          ADMISSION_TOOL_USE_ID: "fixture-native-first-edit", SESSION_ID: observation.receipt.owner });
+          ADMISSION_TOOL_USE_ID: mediated ? "fixture-call-0" : "fixture-native-first-edit", SESSION_ID: observation.receipt.owner });
+        if (mediated) {
+          const closed = JSON.parse(bytes.toString("utf8"));
+          expect(closed.MEDIATOR).toMatchObject({ phase: "finish", pending: null });
+          expect(closed.MEDIATOR.calls.map(({ tool }: { tool: string }) => tool)).toEqual(["patch", "stage", "commit", "push", "create_draft_pr", "finish"]);
+          expect(JSON.parse(readFileSync(join(dir, "host/draft.json"), "utf8"))).toMatchObject({ number: 51, head: branch, draft: true });
+        }
         expect(git(target, "log", "-1", "--format=%B")).toBe("Fixture implementation");
         receipts.push({ head: observation.head, digest: observation.receipt.digest, owner: observation.receipt.owner });
         return { disposition: "published", head: observation.head, remoteHead: git(remote, "rev-parse", "refs/heads/" + branch),
-          receipt: observation.receipt.digest, firstWrite: "fixture-native-first-edit", evidence: ref("publication-" + observation.head) };
+          receipt: observation.receipt.digest, firstWrite: mediated ? "fixture-call-0" : "fixture-native-first-edit", evidence: ref("publication-" + observation.head) };
       },
-      reconcile({ binding, facts }: { binding: { reservationId: string }; facts: { terminal: string; reaped: boolean } }) {
+      reconcile({ binding, facts }: { binding: { reservationId: string }; facts: { terminal: string; reaped: boolean; code: number | null; pid: number | null; thread: string } }) {
         if (!facts.reaped || facts.terminal !== "turn.completed") return null;
-        return { terminal: { nativeRunId: "native-" + binding.reservationId, turn: "fixture-turn", outcome: "completed",
-          evidence: ref("terminal-" + binding.reservationId) }, settlement: { billed: 4, evidence: ref("billing-" + binding.reservationId) } };
+        if (mediated && (facts.code !== 0 || !facts.pid || !starts.has(binding.reservationId))) return null;
+        const terminal = { nativeRunId: "native-" + binding.reservationId, turn: "fixture-turn", outcome: "completed",
+          evidence: mediated ? { id: "terminal-" + binding.reservationId, digest: digest({ binding, facts, start: starts.get(binding.reservationId) }) } : ref("terminal-" + binding.reservationId) };
+        terminals.set(binding.reservationId, terminal);
+        return { terminal, settlement: mediated ? null : { billed: 4, evidence: ref("billing-" + binding.reservationId) } };
       },
-      publication({ checkpoint }: { checkpoint: { head: string } }) {
+      publication({ checkpoint }: { checkpoint: { head: string; receipt: string } }) {
         // The HTTP fixture models the new head after the real pushed
         // receipt. Its companion is produced by the real hosted observer.
         ++published;
         const run = 24 + published;
         const publisher = 88 + published;
-        const red = !scenario.startsWith("green") && (scenario !== "two-repairs" || published < 3);
+        const red = mediated ? published === 1 : !scenario.startsWith("green") && (scenario !== "two-repairs" || published < 3);
         const ordinary = dispatchProvider({ red, draft: true, attempt: scenario === "rerun" ? 2 : 1,
           candidate: { head: checkpoint.head, base, branch, runId: run, runNumber: published } });
         sourceEvidence = undefined;
@@ -264,7 +412,10 @@ it.each([
           () => ({ status: "fulfilled", value: undefined }),
           (reason: unknown) => ({ status: "rejected", reason }),
         ));
-        return { pr: 51, evidence: ref("actual-published-pr") };
+        const evidence = mediated ? { id: "actual-published-pr", digest: digest({ draft: sha256(readFileSync(join(dir, "host/draft.json"))),
+          head: checkpoint.head, receipt: checkpoint.receipt }) } : ref("actual-published-pr");
+        publishedCandidate = { ...checkpoint, pr: 51, publication: evidence };
+        return { pr: 51, evidence };
       },
       reviewContext({ task, candidate }: { task: { revision: number }; candidate: { head: string } }) {
         return { snapshot: snapshot(task.revision, candidate.head), association: ref("bound-source-attempt"),
@@ -277,16 +428,18 @@ it.each([
         if (references) retainedEvidence.set(subject.observation.id, references);
         return ref(stage + "-" + subject.observation.id);
       },
-      disposition({ item, repairs }: { item: any; repairs: number }) {
+      disposition({ item, repairs, recommendation, retained }: { item: any; repairs: number; recommendation: any; retained: any }) {
         if (scenario === "green-awaits-review") return null;
         const { subject, ci } = item;
         const green = ci.disposition === "CI_REVIEW_CANDIDATE";
         const evidence = ref("independent-closure-" + subject.run);
+        const explicit = mediated ? recommendation.outcome.closure : null;
         const disposition = { issue, pr: 51, head: subject.head, base, run: subject.run, attempt: subject.attempt,
           observation: scenario === "substituted-closure" ? digest("different-attempt") : subject.observation.digest,
-          status: green ? "ACCEPTED" : "REPAIR_REVIEWED", evidence,
-          gates: green ? Object.fromEntries((reviewGates as string[]).map((name) =>
+          status: explicit?.status ?? (green ? "ACCEPTED" : "REPAIR_REVIEWED"), evidence,
+          gates: green ? explicit?.gates ?? Object.fromEntries((reviewGates as string[]).map((name) =>
             [name, { status: "ACCEPTED", evidence: ref("independent-" + name) }])) : null };
+        reviewedDisposition = disposition;
         const recorded = materials(base, subject.head, false);
         recorded.issue.body = body;
         recorded.current.body = sha256(body);
@@ -299,6 +452,31 @@ it.each([
         recorded.plan.census.read_only_exclusions = [cold, late, reader];
         for (const row of [...recorded.plan.locations, ...recorded.plan.census.rows]) {
           if (row.path !== writer) row.ownership = "read_only";
+        }
+        if (mediated && !green) {
+          // The separate fixture reviewer really ran and its structured
+          // disposition was parsed and settled by the existing executor.
+          const billed = f.ledger.lookup("pilot-review-" + repairs);
+          expect(billed.status).toBe("terminal");
+          const independent = { id: "fixture-independent-review", digest: digest({ recommendation, subject, billed,
+            start: starts.get("pilot-review-" + repairs), terminal: terminals.get("pilot-review-" + repairs) }) };
+          const retain = (kind: string, value: unknown) => {
+            const bytes = canonicalJson(value);
+            const reference = { id: kind, digest: sha256(bytes) };
+            writeFileSync(join(dir, "host", kind + ".json"), bytes, { flag: "wx", mode: 0o600 });
+            return reference;
+          };
+          const pointer = JSON.parse(readFileSync(join(target, ".codex/runtime/latest-task.json"), "utf8"));
+          const raw = readFileSync(join(target, ".codex/runtime", pointer.path));
+          expect(sha256(raw)).toBe(publishedCandidate.receipt);
+          recorded.plan.baseline.tree = git(source, "rev-parse", base + "^{tree}");
+          const closure = projectLocalRepairClosure({ scope: { plan: recorded.plan, unresolvedCriteria: ["retain-negative-and-replay"], writerFence: 1 },
+            principal: "fixture-controller", task, currentOutcome: { candidate: publishedCandidate, refs: publishedCandidate.publication },
+            saved: { ...recorded.issue, evidence: { id: "github-issue:" + issue, digest: sha256(body) } }, subject,
+            retained: { ...retained, independent }, review: explicit, recommendation, disposition, retain, runtime: worker,
+            receipt: JSON.parse(raw.toString("utf8")), tree: git(target, "rev-parse", subject.head + "^{tree}") });
+          currentAmendment = closure.amendmentInput;
+          return closure;
         }
         recorded.correction.history.count = repairs;
         const { checkpoint } = recorded.correction;
@@ -313,7 +491,8 @@ it.each([
         Object.assign(checkpoint.context.current, checkpoint.context.checkpoint, { issue_body_digest: sha256(body) });
         currentAmendment = recorded.correction;
         return { disposition, reviewedAt: at(), hostReview: ref("host-reviewed-receipt"), savedReview: ref("reviewed-re-fetch"),
-          contractAndSiblings: ref("independent-sibling-closure"), gateFacts: ref("independently-closed-gates"),
+          contractAndSiblings: explicit ? { id: "reviewed-siblings", digest: digest(explicit.contractAndSiblings) } : ref("independent-sibling-closure"),
+          gateFacts: explicit ? { id: "reviewed-gates", digest: digest(explicit.gates) } : ref("independently-closed-gates"),
           slotRelease: ref("reviewed-slot-release"), partialResolution: ref("resolved-independent-gaps"),
           amendmentInput: { ...recorded.correction, ciRepair: { criteria: ["Cover fixture sibling " + subject.run + " and replay."],
             additions: [], ci: { pr: 51, base, run: subject.run, attempt: subject.attempt, repositoryId: subject.repositoryId,
@@ -338,10 +517,26 @@ it.each([
     });
     expect(outcome).toMatchObject({ status });
     if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
-    if (scenario === "lost-ack") expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
+    if (scenario === "lost-ack" || scenario === "mediated-lost-ack") expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
       issueSave: { status: "EXACT_SAVED_BODY_OBSERVED", issue, proposedBody: sha256(amendments[0]!),
         body: { id: "github-issue:" + issue, digest: sha256(amendments[0]!) } } });
     if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
+    if (scenario === "mediated-scope-denial") expect(outcome.reason).toBe("REPAIR_PATH_REVIEW_REQUIRED");
+    if (scenario === "mediated-budget-denial") {
+      expect(outcome.reason).toBe("PILOT_LINEAGE_CAPACITY_REQUIRED");
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.summary().pools[0]).toMatchObject({ active: 0, unsettled_terminal: 0 });
+      return;
+    }
+    if (scenario === "mediated-signer-denial") {
+      expect(outcome.status).toBe("HELD");
+      expect(existsSync(join(target, writer))).toBe(false);
+      expect(existsSync(join(target, ".codex/runtime/latest-task.json"))).toBe(false);
+      expect(receipts).toHaveLength(0);
+      expect(amendments).toHaveLength(0);
+      expect(f.ledger.lookup("pilot-implementation-0")).toMatchObject({ billed: null });
+      return;
+    }
     if (stopBeforePublicationRead) {
       expect(outcome).toMatchObject({ phase: "ORDINARY_CI", costs: { requests: 3 } });
       expect(publications).toHaveLength(1);
@@ -357,7 +552,11 @@ it.each([
       return;
     }
     expect(readFileSync(join(root, "effects"), "utf8").trim().split("\n")).toHaveLength(workers + reviewers);
-    for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: 4, status: "terminal" });
+    for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: mediated ? null : 4, status: "terminal" });
+    if (mediated) {
+      if (status === "PM_MERGE_HANDOFF") expect(outcome.billing).toBe("PENDING");
+      expect(f.ledger.summary().pools[0]).toMatchObject({ active: 0, unsettled_terminal: workers + reviewers });
+    }
     expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);
     expect(JSON.stringify(outcome)).not.toMatch(/companionBytes|fixture-issue-control/);
   } finally {
@@ -368,7 +567,7 @@ it.each([
       await teardown();
     }
   }
-}, 50_000);
+}, 85_000);
 
 function git(directory: string, ...args: string[]) {
   return execFileSync("/usr/bin/git", ["-C", directory, ...args], { encoding: "utf8", env: {

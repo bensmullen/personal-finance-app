@@ -17,7 +17,7 @@ import { materializeAmendment, proposeAmendment } from './scope-coordinator.mjs'
 import { buildSnapshot } from './snapshot-builder.mjs';
 import { bindLocalPilotInput, bindSavedLocalRepair, isLocalRoleSession, localPilotAuthority, localRepairNativeHost,
   pendingLocalBills, prepareLocalRepairCapability, readLocalNativePublication,
-  verifyLocalIndependentReview, verifyProspectiveLocalRepair } from './adapters/local-pilot-host.mjs';
+  verifyLocalIndependentReview, verifyOfflineFixtureBilling, verifyProspectiveLocalRepair } from './adapters/local-pilot-host.mjs';
 import { appServerNativeHold } from './adapters/codex-app-server.mjs';
 
 const api = 'https://api.github.com/repos/' + repository;
@@ -142,6 +142,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       'start', 'reconcile', 'readCredential',
       'allocation', 'reviewContext', 'retainReview', 'disposition', 'issueWriter', 'snapshot', 'preparationState']
       .every((name) => typeof host?.[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
+    check(!mediated || ['observePilot', 'reviewMaterial', 'prepared', 'lineageAllocations'].every((name) => typeof host[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
     const verify = (boundary, binding) => host.verify(boundary, binding) === true;
     const attest = (boundary, binding, reason = 'PILOT_AUTHORITY_REQUIRED') => check(verify(boundary, binding), reason);
     const requestLimits = ['wallMs', 'requestMs', 'intervalMs', 'ciPolls', 'callbackPolls', 'requests', 'bytes',
@@ -158,6 +159,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       check(!signal.aborted && performance.now() + reserve < expires, 'PILOT_DEADLINE');
     };
     const { implementation, review } = runtimes;
+    const explicitDisposition = independent || review?.schema?.digest === sha256(independentReviewerOutputSchema);
     check(positive(initial.issue) && positive(initial.revision) && positive(initial.goal?.issue) &&
       positive(initial.goal?.revision) && hash(initial.goal?.control) && key(initial.lineage) &&
       initial.mode === 'new' && initial.receipt === 'absent' && !initial.preparation && !initial.restart &&
@@ -168,7 +170,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       implementation.principal === implementation.worker && review.principal === review.reviewer &&
       implementation.worker !== review.reviewer && implementation.source === review.source && review.cwd === review.source &&
       implementation.home !== review.home && implementation.codexHome !== review.codexHome &&
-      review.schema.digest === sha256(independent ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema),
+      review.schema.digest === sha256(explicitDisposition ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema),
     'PILOT_SUBJECT_OR_ROLES');
     verifyHostFile(review.schema.path, review.schema.digest, { maxBytes: 4096 });
     verifyHostFile(pythonPin.path, pythonPin.digest, { executable: true });
@@ -179,6 +181,12 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     const publicationCredential = mediated ? host.publicationCredentialDigest() : sha256(workerToken);
     check(hash(publicationCredential) && sha256(readToken) !== publicationCredential, 'PILOT_CREDENTIALS');
     const pilotAuthority = mediated ? localPilotAuthority(localRoles) : null;
+    const billingSession = localRoles ?? host.offlineBilling;
+    if (host.offlineBilling !== undefined) {
+      check(!independent && fetcher !== fetch && readToken === 'fixture-read' && workerToken === 'fixture-credential', 'OFFLINE_FIXTURE_CREDENTIAL');
+      verifyOfflineFixtureBilling(host.offlineBilling, implementation, ledger.directory);
+      verifyOfflineFixtureBilling(host.offlineBilling, review, ledger.directory);
+    }
     if (mediated) check(pilotAuthority?.inputDigest === sha256(canonicalJson(input, inputLimit)) &&
       pilotAuthority.observerDigest === sha256(readToken) && pilotAuthority.publicationDigest === publicationCredential,
     'PILOT_ACTIVATION_REQUIRED');
@@ -189,9 +197,10 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     attest('supervised_pilot_live_adapters', { fixed, foreground, workflows }, 'PILOT_LIVE_ADAPTERS_REQUIRED');
     const execHost = {
       verify, foreground: () => host.foreground(),
-      ...(mediated ? { localRoles, readCredential: () => readToken, nativeMediator: (binding) =>
+      ...(mediated ? { localRoles, readCredential: () => readToken, prepared: (binding) => host.prepared(binding), nativeMediator: (binding) =>
         binding.task.mode === 'resume' ? localRepairNativeHost(localRoles, binding.task) : host.nativeMediator(binding) } :
         { workerGitHubToken: () => workerToken }),
+      ...(host.offlineBilling !== undefined && { offlineBilling: host.offlineBilling }),
       writerAdmission: (binding) => host.writerAdmission?.(binding),
       start: (input) => host.start(input), reconcile: (input) => host.reconcile(input),
       checkpoint: (input) => host.checkpoint(input), preparationState: (input) => host.preparationState(input),
@@ -199,24 +208,38 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     verifySupervisedRuntime(implementation, 'implementation', execHost);
     verifySupervisedRuntime(review, 'review', execHost);
     const meter = openResourceLedger({ ...ledger, verify });
-    const readyLedger = () => check(meter.supervisedReady({ pendingTerminalIds: pendingLocalBills(localRoles),
+    const readyLedger = () => check(meter.supervisedReady({ pendingTerminalIds: pendingLocalBills(billingSession),
       subject: { ...fixed, repository } }), 'PILOT_LEDGER_NOT_SETTLED');
     readyLedger();
+    if (mediated || host.offlineBilling !== undefined) {
+      try {
+        check(typeof host.lineageAllocations === 'function' && meter.previewSupervisedLineage(host.lineageAllocations()) === true,
+          'PILOT_LINEAGE_CAPACITY_REQUIRED');
+      } catch {
+        throw new Hold('PILOT_LINEAGE_CAPACITY_REQUIRED');
+      }
+    }
     const metered = boundedTransport(fetcher, limits, signal, guard, costs);
     const provider = githubEvidenceProvider(readToken, metered, {
       deadlineMs: limits.wallMs, requests: limits.requests, apiBytes: limits.bytes, expired: () => signal.aborted,
     });
 
     const liveMain = async () => check(currentRef(await provider.json('/git/ref/heads/main'), 'main', fixed.base), 'MAIN_CHANGED');
+    const liveGoal = async () => {
+      if (mediated) host.observePilot({ stage: 'goal', issue: await provider.json('/issues/' + initial.goal.issue) });
+    };
     const liveIssue = async (expected) => {
       const raw = await provider.json('/issues/' + fixed.issue);
       check(raw.number === fixed.issue && raw.state === 'open' && !raw.pull_request && raw.repository_url === api &&
         typeof raw.body === 'string' && Buffer.byteLength(raw.body) <= 256 * 1024 && sha256(raw.body) === expected,
       'ISSUE_CHANGED');
-      return { repository, number: raw.number, state: raw.state, kind: 'issue', body: raw.body,
+      const issue = { repository, number: raw.number, state: raw.state, kind: 'issue', body: raw.body,
         evidence: { id: 'github-issue:' + raw.number, digest: expected } };
+      if (mediated) host.observePilot({ stage: 'saved', issue });
+      return issue;
     };
     await liveMain();
+    await liveGoal();
     let saved = await liveIssue(initial.body.digest);
     const parserBytes = await pinContents(provider, fixed.base, { path: parserPath, digest: initial.parser.digest });
     const parser = { source: new TextDecoder('utf-8', { fatal: true }).decode(parserBytes), revision: fixed.base };
@@ -227,6 +250,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     };
     const v3 = parseSaved(saved);
     check(v3.branch === fixed.branch && v3.issueBodyDigest === initial.body.digest, 'PILOT_V3_CHANGED');
+    if (mediated) host.observePilot({ stage: 'parsed', parsed: v3 });
     attest('supervised_pilot_initial_task', { task: initial, saved, v3, foreground });
     const approvalAuthority = { get now() { guard(); return new Date().toISOString(); }, verify, consumedNonces: new Set() };
     const ports = { verify, parser, parseSaved, approvalAuthority };
@@ -255,7 +279,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       check(['CHECKPOINT', 'RECOMMENDATION'].includes(turn.status), turn.reason ?? 'TURN_HELD');
       const charge = meter.lookup(turn.reservationId);
       const pendingBill = charge.billed === null && turn.billing === 'PENDING' &&
-        pendingLocalBills(localRoles).includes(turn.reservationId);
+        pendingLocalBills(billingSession).includes(turn.reservationId);
       check(charge.status === 'terminal' && charge.actual_profile_status === 'matches' &&
         (pendingBill || Number.isSafeInteger(charge.billed) && charge.billed >= 0), 'PILOT_USAGE_UNSETTLED');
       check(charge.liability <= charge.reservation.estimated_ceiling + charge.reservation.limits.cleanup_reserve,
@@ -271,6 +295,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       if (mediated) check(candidate.nativeRefs?.repositoryId === pull.base.repo.id &&
         candidate.nativeRefs.main === fixed.base && candidate.nativeRefs.feature === candidate.head &&
         hash(candidate.nativeRefs.evidence), 'MEDIATOR_REMOTE_REF_UNVERIFIED');
+      if (mediated) host.observePilot({ stage: 'publication', candidate, pull });
       attest('supervised_pilot_publication', { fixed, body: task.body, candidate, pull }, 'DRAFT_PR_ASSOCIATION_REQUIRED');
       return pull.base.repo.id;
     };
@@ -307,6 +332,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
 
     async function recheck(ci, body = task.body.digest) {
       check(await livePull() === ci.id, 'ORDINARY_REPOSITORY_CHANGED');
+      await liveGoal();
       await liveIssue(body);
       const run = await ci.recheck({ get: provider.json, list: provider.list });
       check(run.check_suite_id === ci.checkSuite, 'ORDINARY_ATTEMPT_CHANGED');
@@ -363,6 +389,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
 
     for (;;) {
       phase = 'PREPARE';
+      await liveGoal();
       const request = turnRequest('implementation', { workerTask: task });
       guard(limits.prepareMs + limits.cleanupMs);
       const preparation = await prepareSupervisedCodex(request, execHost, signal);
@@ -402,6 +429,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       ordinary = { id: event.id, digest: ci.digest, run: event.run_id, attempt: event.attempt, classification: event.classification };
       phase = 'HOSTED_CALLBACK';
       const publisher = await callback(ci);
+      if (mediated) host.observePilot({ stage: 'ci', candidate, observation: event, publisher });
       phase = 'REVIEW_DISPATCH';
       const context = copy(host.reviewContext({ fixed, task, candidate, observation: event, publisher, previous: observed }));
       for (const entry of observed) {
@@ -435,7 +463,8 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       phase = 'INDEPENDENT_REVIEW';
       const reviewerTurn = await executeSupervisedCodex(turnRequest('review', {
         advisory, diagnosticProposal: { version: diagnosticReviewVersion, taskKind: v3.taskKind },
-        ...(independent && { independentDisposition: independentDispositionVersion }),
+        ...(explicitDisposition && { independentDisposition: independentDispositionVersion }),
+        ...(mediated && { reviewMaterial: host.reviewMaterial({ item: advisory.item, retention }) }),
         partialReviewAuthority: context.partialReviewAuthority,
       }), independent ? { ...execHost, localRoles } : execHost, signal);
       settle(reviewerTurn);
@@ -466,7 +495,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       check(disposition?.issue === fixed.issue && disposition.pr === prNumber && disposition.head === candidate.head &&
         disposition.base === fixed.base && disposition.run === event.run_id && disposition.attempt === event.attempt &&
         disposition.observation === ci.digest && ref(disposition.evidence), 'REVIEW_CLOSURE_SUBJECT_CHANGED');
-      if (independent) {
+      if (explicitDisposition) {
         const explicit = reviewerTurn.outcome?.closure;
         check(explicit?.version === independentDispositionVersion && explicit.status === disposition.status &&
           (explicit.status !== 'ACCEPTED' || same(explicit.gates, disposition.gates)) &&
@@ -517,7 +546,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       const proposedPaths = recommendation.outcome.proposal.paths;
       check(proposedPaths.every((path) => v3.allowedPaths.some((pattern) => covers(pattern, path))),
         'REPAIR_PATH_REVIEW_REQUIRED');
-      if (independent) {
+      if (explicitDisposition) {
         check(same(change.ciRepair.criteria, recommendation.outcome.proposal.criteria),
           'REPAIR_CRITERIA_REVIEW_REQUIRED');
       }
@@ -557,6 +586,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
         token(writer.token) && sha256(writer.token) !== publicationCredential && writer.token !== readToken && ref(writer.evidence),
       'SERIALIZED_ISSUE_WRITER_REQUIRED');
       if (mediated) check(sha256(writer.token) === pilotAuthority.issueWriterDigest, 'SERIALIZED_ISSUE_WRITER_REQUIRED');
+      if (host.offlineBilling !== undefined) check(writer.token === 'fixture-issue-control', 'OFFLINE_FIXTURE_CREDENTIAL');
       await recheck(ci);
       await recheckPublisher(ci, publisher);
       attest('supervised_pilot_serialized_issue_writer', { fixed, subject, proposal, receipt: candidate.receipt,

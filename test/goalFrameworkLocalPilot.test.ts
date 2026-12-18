@@ -4,12 +4,25 @@ import { describe, expect, it } from "vitest";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
 const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey,
+  localForegroundInput, openLocalForegroundHost, verifyOfflineFixtureBilling, runLocalOfflineFixture,
   bindSavedLocalRepair, prepareLocalRepairCapability, localRepairNativeHost,
   readLocalNativePublication, retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission, verifyLocalPublishedRefs } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
 describe("local foreground role boundary", () => {
+  it("rejects a fabricated signed foreground capability before role or credential access", async () => {
+    const supplied = new Proxy({}, { get() { throw new Error("unexpected caller access"); } });
+    expect(() => localForegroundInput(supplied)).toThrow("LOCAL_ACTIVATION_UNVERIFIED");
+    await expect(openLocalForegroundHost(supplied, new AbortController().signal)).rejects.toThrow("LOCAL_ACTIVATION_UNVERIFIED");
+  });
+
+  it("rejects unbranded fixture billing and a credential-bearing offline protocol before launch", () => {
+    expect(() => verifyOfflineFixtureBilling({}, {}, "/tmp/foreign-ledger")).toThrow("LOCAL_OFFLINE_FIXTURE_UNVERIFIED");
+    expect(() => runLocalOfflineFixture({ task: { profile: "offline-fixture", cwd: "/tmp/fixture", workerEnvironment: { GH_TOKEN: "fixture" } },
+      host: { profile: "offline-fixture", root: "/tmp/fixture" } })).toThrow("LOCAL_OFFLINE_FIXTURE_UNVERIFIED");
+  });
+
   it("does not let an arbitrary port or role claim form a native app-server session", () => {
     const fabricated = { implementation: { processBinding: { roleRunner: {}, roleChild: {} } } };
     expect(isLocalRoleSession(fabricated)).toBe(false);

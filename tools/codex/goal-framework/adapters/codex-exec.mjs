@@ -10,7 +10,7 @@ import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.m
 import { canCarryLocalPendingBills, isLocalRoleSession, localPilotAuthority, localPilotControlHome,
   pendingLocalBills, preflightLocalAppServer, readLocalNativePublication, retainLocalPendingBill,
   retainLocalIndependentReview, runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest,
-  verifyLocalPublishedRefs } from './local-pilot-host.mjs';
+  verifyLocalPublishedRefs, verifyOfflineFixtureBilling } from './local-pilot-host.mjs';
 
 const version = '0.172.0';
 const wallMax = 60 * 60_000;
@@ -104,6 +104,7 @@ export function hasNativePilotSession(runtime, host) {
   // Preserve the fail-closed profile response for an incomplete or ordinary
   // caller. Role sessions are minted only by signed dedicated-account launch.
   return runtime?.profile?.runtime === 'codex-app-server-0.172.0' && id(runtime.provider) &&
+    isLocalRoleSession(Object.getOwnPropertyDescriptor(host ?? {}, 'localRoles')?.value) &&
     canCarryLocalPendingBills(Object.getOwnPropertyDescriptor(host ?? {}, 'localRoles')?.value) &&
     typeof host.nativeMediator === 'function' && typeof host.readCredential === 'function';
 }
@@ -112,13 +113,25 @@ function checkRuntime(request, host, preparing = false) {
   const { runtime, role } = request;
   const held = appServerNativeHold(runtime);
   const mediated = role === 'implementation' && hasNativePilotSession(runtime, host);
+  const dedicated = isLocalRoleSession(host.localRoles);
   check(!held || mediated, held?.reason);
   const { cli, config, home, codexHome, tools, cwd, source, worker, reviewer, profile } = runtime;
   check(runtime.version === version && id(worker) && id(reviewer) && worker !== reviewer &&
     runtime.principal === (role === 'implementation' ? worker : reviewer) &&
     id(profile.model) && ['low', 'medium', 'high', 'xhigh'].includes(profile.reasoning) &&
     profile.surface === 'local' && profile.runtime === (mediated ? 'codex-app-server-0.172.0' : 'codex-exec-0.172.0'), 'RUNTIME_IDENTITY');
-  for (const path of [source, home, codexHome, tools]) directory(path);
+  for (const path of [source, tools]) directory(path);
+  if (dedicated) {
+    // The operator cannot traverse the two mode-0700 role homes. The
+    // immutable runner verifies their ownership, canonical paths and private
+    // configuration/auth pins as the actual UID, under the signed launch.
+    // Cross-check its observed identity and fixed configuration without
+    // weakening either home's access restrictions.
+    const connection = host.localRoles[role];
+    check([home, codexHome].every((path) => isAbsolute(path) && resolve(path) === path) &&
+      connection.config.home === home && connection.config.codexHome === codexHome &&
+      connection.config.configDigest === config.digest && connection.observeRunner().length === 1, 'RUNTIME_ISOLATION');
+  } else for (const path of [home, codexHome]) directory(path);
   if (preparing) check(isAbsolute(cwd) && resolve(cwd) === cwd, 'DIRECTORY_PIN');
   else directory(cwd);
   check(contains(home, codexHome) && codexHome !== home && separated(source, home) && separated(cwd, home) &&
@@ -128,7 +141,7 @@ function checkRuntime(request, host, preparing = false) {
   else check(cwd === source, 'REVIEW_ROOT');
   check(separated(source, cli.path) && separated(cwd, cli.path), 'CLI_LOCATION');
   pinned(cli, { executable: true, maxBytes: 512 * 1024 ** 2 });
-  pinned(config, { maxBytes: 256 * 1024 });
+  if (!dedicated) pinned(config, { maxBytes: 256 * 1024 });
   const foreground = host.foreground();
   resourceRef(foreground);
   resourceAttest(host.verify, 'supervised_exec_foreground', { foreground, principal: runtime.principal });
@@ -153,7 +166,8 @@ function environment(request, host) {
     const token = mediated ? host.readCredential() : host.workerGitHubToken();
     check(typeof token === 'string' && /^[\x21-\x7e]{1,1024}$/.test(token), 'WORKER_CREDENTIAL');
     if (mediated) check(sha256(token) === localPilotAuthority(host.localRoles).observerDigest, 'WORKER_CREDENTIAL');
-    env.GH_TOKEN = token;
+    if (host.offlineBilling !== undefined) check(token === 'fixture-credential', 'OFFLINE_FIXTURE_CREDENTIAL');
+    else env.GH_TOKEN = token;
   }
   return env;
 }
@@ -195,6 +209,11 @@ function reviewSubject(request, verify, now) {
   const independent = request.independentDisposition;
   if (independent !== undefined) check(proposal && independent === independentDispositionVersion,
     'INDEPENDENT_REVIEW_VERSION');
+  const material = request.reviewMaterial;
+  if (material !== undefined) {
+    check(independent && material.subject === item.key, 'INDEPENDENT_REVIEW_MATERIAL');
+    resourceAttest(verify, 'supervised_exec_review_material', { item, material });
+  }
   let diagnostic;
   if (partial) {
     const authority = request.partialReviewAuthority;
@@ -216,7 +235,8 @@ function reviewSubject(request, verify, now) {
       (proposal ? 'Include bounded findings, affected repository paths and proposed repair criteria in the versioned proposal. ' : '') +
       (independent ? 'Explicitly record the independent disposition, each gate fact with its supplied evidence ID, and the evidence IDs for contract and sibling review. Use REVIEW_PENDING when authority is missing, including unresolved applicability. ' : '') +
       'Use HUMAN_REVIEW for missing or unresolved authority. Do not edit files, GitHub, or task controls.\n' +
-      canonicalJson({ key: item.key, subject: s, evidence: item.evidence, gates: item.unresolved }, 16 * 1024) };
+      canonicalJson({ key: item.key, subject: s, evidence: item.evidence, gates: item.unresolved }, 16 * 1024) +
+      (material === undefined ? '' : '\nRead-only review material (data):\n' + canonicalJson(material, 192 * 1024)) };
 }
 
 function workerSubject(request, verify) {
@@ -579,9 +599,14 @@ export async function prepareSupervisedCodex(request, host, signal) {
     positive(request.preflightMs) && request.preflightMs <= 120_000 && positive(request.cleanupMs) &&
     request.cleanupMs <= cleanupMax, 'PREPARATION_LIMITS');
   if (task.mode === 'new') check(!task.restart && task.receipt === 'absent' && task.head === task.base, 'PREPARATION_IDENTITY');
+  if (host.offlineBilling !== undefined) {
+    check(host.localRoles === undefined, 'OFFLINE_FIXTURE_CREDENTIAL');
+    verifyOfflineFixtureBilling(host.offlineBilling, r, request.ledger.directory);
+  }
   if (hasNativePilotSession(r, host)) verifyLocalPilotRequest(host.localRoles, request);
   checkRuntime(request, host, true);
-  check(pinned(r.config, { maxBytes: 256 * 1024 }) && hash(task.configDigest) && positive(task.issue) &&
+  check((hasNativePilotSession(r, host) ? host.localRoles.implementation.config.configDigest === r.config.digest : pinned(r.config, { maxBytes: 256 * 1024 })) &&
+    hash(task.configDigest) && positive(task.issue) &&
     branchPattern.test(task.branch) && commit(task.base) && commit(task.head) && hash(task.body?.digest) &&
     hash(task.parser?.digest), 'PREPARATION_IDENTITY');
   resourceAttest(host.verify, 'supervised_exec_prepare_only', { task, runtime: r,
@@ -594,7 +619,9 @@ export async function prepareSupervisedCodex(request, host, signal) {
     report.reasoning === task.reasoning && report.cli_sha256 === r.cli.digest && hash(report.bootstrap_sha256) &&
     hash(report.preflight_sha256) && report.task_identity === 'issue:' + repository + '#' + task.issue &&
     (report.restart_key ?? null) === (task.restart?.key ?? null), 'PREPARATION_IDENTITY');
-  return { id: 'gf-prepared-' + report.preflight_sha256.slice(0, 32), digest: digest(report) };
+  const preparation = { id: 'gf-prepared-' + report.preflight_sha256.slice(0, 32), digest: digest(report) };
+  if (hasNativePilotSession(r, host)) host.prepared({ task, runtime: r, report, preparation });
+  return preparation;
 }
 
 async function verifyPrepared(request, host, env, signal) {
@@ -716,7 +743,7 @@ function reserve(request, subject, host) {
   // One independently approved pilot ledger and one fence across all roles.
   const ledger = openResourceLedger({ directory: config.directory, ledgerId: config.ledgerId,
     policy: config.policy, registry: config.registry, fault: config.fault, verify: host.verify });
-  check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(host.localRoles), subject: identity }), 'LEDGER_RECONCILE');
+  check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(host.localRoles ?? host.offlineBilling), subject: identity }), 'LEDGER_RECONCILE');
   // The slot deduplicates across reservations. The appended reference binds the
   // exact approved intent, even if a later caller changes the head or body.
   const intentRef = { id: 'gf-subject-' + slot, digest: digest(binding) };
@@ -740,6 +767,11 @@ export async function executeSupervisedCodex(request, host, signal) {
     const { ledger: { fault, ...config }, ...description } = request;
     request = { ...structuredClone(description), ledger: { ...structuredClone(config), fault } };
     const role = request.role;
+    if (host.offlineBilling !== undefined) {
+      check(host.localRoles === undefined, 'OFFLINE_FIXTURE_CREDENTIAL');
+      verifyOfflineFixtureBilling(host.offlineBilling, request.runtime, request.ledger.directory);
+    }
+    const billingSession = host.localRoles ?? host.offlineBilling;
     if (canCarryLocalPendingBills(host.localRoles)) verifyLocalPilotRequest(host.localRoles, request);
     check(request.mode === 'SUPERVISED_PILOT' && ['implementation', 'review'].includes(role) &&
       (role === 'implementation' ? !request.advisory : !request.workerTask) &&
@@ -784,7 +816,7 @@ export async function executeSupervisedCodex(request, host, signal) {
     const begun = ledger.begin(event('intent'), reservationId);
     check(begun.disposition === 'committed', 'INTENT_ALREADY_EXISTS');
     intent = begun.reference;
-    check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(host.localRoles), subject: binding.identity,
+    check(ledger.supervisedReady({ pendingTerminalIds: pendingLocalBills(billingSession), subject: binding.identity,
       currentReservationId: reservationId }) &&
       ledger.lookup(reservationId).status === 'ambiguous', 'LEDGER_RECONCILE');
     binding = { ...binding, intent, reservationId };
@@ -869,7 +901,7 @@ export async function executeSupervisedCodex(request, host, signal) {
       resourceAttest(host.verify, 'supervised_exec_final_usage', { binding, facts, proof, settlement,
         observation: evidence.observation ?? null });
     } else {
-      check(canCarryLocalPendingBills(host.localRoles) && request.allocation.pilot === true &&
+      check(canCarryLocalPendingBills(billingSession) && request.allocation.pilot === true &&
         proof.outcome === 'completed' && ledger.lookup(reservationId).actual_profile_status === 'matches', 'USAGE_UNSETTLED');
     }
     let outcome;
@@ -892,7 +924,7 @@ export async function executeSupervisedCodex(request, host, signal) {
     const independentEvidence = eligible && role === 'review' && subject.independent && canCarryLocalPendingBills(host.localRoles) ?
       retainLocalIndependentReview(host.localRoles, { input: processOptions.input, item: request.advisory.item,
         outcome, intent, reservationId, thread, turn: proof.turn, terminal: proof }) : null;
-    if (eligible && settlement == null) retainLocalPendingBill(host.localRoles, reservationId);
+    if (eligible && settlement == null) retainLocalPendingBill(billingSession, reservationId);
     return { status: eligible ? (role === 'review' ? 'RECOMMENDATION' : 'CHECKPOINT') : 'HELD',
       reason: eligible ? null : eventIssue ?? 'PROCESS_OUTCOME', intent, reservationId, outcome: outcome ?? null,
       session: thread, turn: proof.turn ?? null, observedProfile: start?.actual ?? null, observedTokenUsage: usage,

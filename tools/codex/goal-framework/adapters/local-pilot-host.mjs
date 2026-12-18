@@ -4,15 +4,19 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { sha256, verifyHostFile } from '../authorization.mjs';
-import { canonicalJson, digest } from '../contracts.mjs';
-import { decodeAppServerRecord, runNativeAppServer } from './codex-app-server.mjs';
-import { runNativeMediator } from './codex-exec.mjs';
+import { canonicalJson, digest, planAlignedTask, validateRecord, validateScopeCensus } from '../contracts.mjs';
+import { decodeAppServerRecord, runNativeAppServer, runOfflineAppServer } from './codex-app-server.mjs';
+import { runNativeMediator, runOfflineMediator } from './codex-exec.mjs';
+import { ciRepairBody, covers } from '../decision-routing.mjs';
+import { validateObservation } from '../events.mjs';
+import { reviewComplete, repository } from '../scheduler.mjs';
 
 const frameLimit = 384 * 1024;
 const stdoutLimit = 2 * 1024 * 1024;
 const stderrLimit = 32 * 1024;
 const localRoleSessions = new WeakSet();
 const pendingCanaryBills = new WeakMap();
+const offlineBillingSessions = new WeakMap();
 const nativePreflights = new WeakMap();
 const roleAuthorities = new WeakMap();
 const boundPilotInputs = new WeakMap();
@@ -21,6 +25,7 @@ const completedReviewerRuns = new WeakMap();
 const retainedReviewerDispositions = new WeakMap();
 const initialNativeAdmissions = new WeakMap();
 const localRepairCapabilities = new WeakMap();
+const foregroundAuthorities = new WeakMap();
 // Provisioned independently from the operator's task configuration. The
 // reviewer signing key is held outside the foreground operator and both roles.
 const reviewerTrustRoot = '/private/etc/pfm-goal-framework/reviewer.pem';
@@ -90,6 +95,830 @@ function privatePinned(file, uids, maxBytes) {
   const bytes = readFileSync(file.path);
   require(bytes.length <= maxBytes && sha256(bytes) === file.digest, 'LOCAL_AUTHORITY_FILE_CHANGED');
   return bytes;
+}
+
+// The foreground manifest is independently signed in addition to the role
+// launch grant. It binds the task input, all credential pins, resource
+// allocations and the pre-reviewed scope materials before any role starts.
+// No inline credential or callback is part of this transport.
+export function readLocalForegroundManifest({ record, signature, reviewerKey }) {
+  require(process.platform === 'darwin' && positive(process.getuid()), 'LOCAL_ROLE_PLATFORM_OR_IDENTITY');
+  const bytes = privatePinned(record, [], 1024 ** 2);
+  const signed = privatePinned(signature, [], 4096);
+  const key = readLocalReviewerKey(reviewerKey, []);
+  require(verifySignature('sha256', bytes, key, signed), 'LOCAL_ACTIVATION_SIGNATURE');
+  const manifest = decodeAppServerRecord(bytes);
+  require(fields(manifest, 'schema expiresAt node roles input inputFile mediator credentials credentialAuthorities allocations taskPlan scope attestations goalBodyDigest') &&
+    manifest.schema === 'GF_LOCAL_FOREGROUND_V1' && positive(manifest.expiresAt) &&
+    manifest.expiresAt > Date.now() && /^[a-f0-9]{64}$/.test(manifest.goalBodyDigest) && canonicalJson(manifest, 1024 ** 2) === bytes.toString('utf8'),
+  'LOCAL_ACTIVATION_UNVERIFIED');
+  const { roles, input, credentials } = manifest;
+  const uids = [roles.implementation.uid, roles.review.uid];
+  require(manifest.node.path === realpathSync(process.execPath) && process.versions.node === '22.23.3', 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  protectedPath(manifest.node.path, uids);
+  verifyHostFile(manifest.node.path, manifest.node.digest, { executable: true, maxBytes: 512 * 1024 ** 2 });
+  require(uids.every(positive) && uids[0] !== uids[1] &&
+    digest(roles.activation.reviewerKey) === digest(reviewerKey) &&
+    digest(input.runtimes.implementation) === digest(roles.implementation.runtime) &&
+    digest(input.runtimes.review) === digest(roles.review.runtime) &&
+    roles.pilot.inputDigest === sha256(canonicalJson(input, 1024 ** 2)) &&
+    manifest.inputFile.digest === roles.pilot.inputDigest &&
+    dirname(manifest.inputFile.path) === roles.controlRoot &&
+    manifest.expiresAt >= Date.now() + input.limits.wallMs + input.limits.cleanupMs &&
+    fields(credentials, 'observer publication issueWriter principal') &&
+    credentials.observer.digest === roles.pilot.observerDigest &&
+    credentials.publication.digest === roles.pilot.publicationDigest &&
+    credentials.issueWriter.digest === roles.pilot.issueWriterDigest &&
+    Array.isArray(manifest.allocations) && manifest.allocations.length === 4,
+  'LOCAL_ACTIVATION_UNVERIFIED');
+  const permissions = {
+    observer: { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read', checks: 'read' },
+    publication: { metadata: 'read', contents: 'write', pull_requests: 'write' },
+    issueWriter: { metadata: 'read', issues: 'write' },
+  };
+  const credentialAuthorities = manifest.credentialAuthorities;
+  require(fields(credentialAuthorities, 'observer publication issueWriter') && Object.entries(credentialAuthorities).every(([name, grant]) =>
+    fields(grant, 'principal repositoryId credential permissions evidence') && typeof grant.principal === 'string' &&
+    /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(grant.principal) &&
+    ![input.runtimes.implementation.principal, input.runtimes.review.principal].includes(grant.principal) &&
+    grant.credential === credentials[name].digest && grant.repositoryId === manifest.mediator.repositoryId &&
+    sameRecord(grant.permissions, permissions[name]) && typeof grant.evidence?.id === 'string' && /^[a-f0-9]{64}$/.test(grant.evidence.digest)) &&
+    credentialAuthorities.issueWriter.principal === credentials.principal &&
+    new Set(Object.values(credentialAuthorities).map(({ principal }) => principal)).size === 3,
+  'LOCAL_CREDENTIAL_AUTHORITY_UNVERIFIED');
+  require(manifest.attestations && !Array.isArray(manifest.attestations) &&
+    Object.entries(manifest.attestations).every(([name, pins]) => /^[a-z_]+$/.test(name) && Array.isArray(pins) &&
+      pins.length <= 64 && pins.every((pin) => /^[a-f0-9]{64}$/.test(pin))) &&
+    fields(manifest.scope, 'plan unresolvedCriteria writerFence') && manifest.taskPlan?.independent === true &&
+    manifest.taskPlan.coherent === true && manifest.taskPlan.acceptance === null && manifest.taskPlan.repair === null &&
+    Array.isArray(manifest.taskPlan.dependencies) && manifest.taskPlan.dependencies.length === 0,
+  'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
+  const census = validateRecord(manifest.scope.plan.census, 'SCOPE_CENSUS_V1');
+  require(census.review !== null && census.unresolved.length === 0 && census.task_issue === input.task.issue &&
+    census.baseline_sha === input.task.base && census.goal_control_digest === input.task.goal.control,
+  'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
+  privatePinned(record, uids, 1024 ** 2);
+  privatePinned(signature, uids, 4096);
+  require(privatePinned(manifest.inputFile, uids, 1024 ** 2).toString('utf8') === canonicalJson(input, 1024 ** 2),
+    'LOCAL_ACTIVATION_UNVERIFIED');
+  const authority = Object.freeze({ reference: Object.freeze({ id: 'local-foreground-' + record.digest, digest: record.digest }) });
+  foregroundAuthorities.set(authority, manifest);
+  return authority;
+}
+
+export function localForegroundInput(authority) {
+  const manifest = foregroundAuthorities.get(authority);
+  require(manifest && manifest.expiresAt > Date.now(), 'LOCAL_ACTIVATION_UNVERIFIED');
+  return structuredClone(manifest.input);
+}
+
+// Disposable integration fixture only. The same protocol driver and Python
+// policy mediator run with the offline profile's file-origin restrictions.
+// This entry cannot mint a local role session, native preflight or live grant.
+export function runLocalOfflineFixture({ task, host, transport, wallMs, cleanupMs, signal }) {
+  require(task?.profile === 'offline-fixture' && host?.profile === 'offline-fixture' && task.cwd === host.root &&
+    fields(task.workerEnvironment, ''), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const pending = new Set();
+  let drained = true;
+  return runOfflineAppServer({ task, wallMs, cleanupMs, signal,
+    transport: { ...transport, async shutdown(stop) {
+      const settled = await Promise.allSettled([...pending]);
+      const proof = await transport.shutdown(stop);
+      return { ...proof, settled: proof.settled && drained && settled.every(({ status }) => status === 'fulfilled') };
+    } },
+    mediator(command, effectSignal) {
+      const effect = runOfflineMediator(host, command, effectSignal).then((result) => {
+        if (result.reason === 'MEDIATOR_CLEANUP_UNVERIFIED') drained = false;
+        return result;
+      }, (error) => { drained = false; throw error; });
+      pending.add(effect);
+      return effect.finally(() => pending.delete(effect));
+    } });
+}
+
+// The composed offline fixture exercises conservative terminal liability with
+// its exact test executable. This capability carries billing references only;
+// it cannot be used as a native role, preflight, mediator or activation.
+export function openOfflineFixtureBilling({ root, cli, ledgerDirectory }) {
+  require(isAbsolute(root) && realpathSync(root) === root && /\/gf-pilot-composed-[^/]+$/.test(root) &&
+    lstatSync(root).uid === process.getuid() && !(lstatSync(root).mode & 0o077) &&
+    cli.path === join(root, 'codex.mjs') && ledgerDirectory === join(root, 'ledger'), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const fixture = fileURLToPath(new URL('../../../../test/fixtures/goalFramework/exec/child.mjs', import.meta.url));
+  const expected = Buffer.concat([Buffer.from('#!' + process.execPath + '\n'), readFileSync(fixture)]);
+  require(sha256(expected) === cli.digest, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  verifyHostFile(cli.path, cli.digest, { executable: true, maxBytes: 128 * 1024 });
+  const session = Object.freeze({});
+  offlineBillingSessions.set(session, { root, cli: structuredClone(cli), ledgerDirectory, pending: new Set() });
+  return session;
+}
+
+export function verifyOfflineFixtureBilling(session, runtime, ledgerDirectory) {
+  const fixture = offlineBillingSessions.get(session);
+  require(fixture && sameRecord(runtime.cli, fixture.cli) && runtime.profile.runtime === 'codex-exec-0.172.0' &&
+    runtime.cwd.startsWith(fixture.root + '/') && ledgerDirectory === fixture.ledgerDirectory,
+  'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  verifyHostFile(fixture.cli.path, fixture.cli.digest, { executable: true, maxBytes: 128 * 1024 });
+}
+
+const sameRecord = (left, right) => canonicalJson(left, 1024 ** 2) === canonicalJson(right, 1024 ** 2);
+
+function buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subject, retained, review,
+  recommendation, disposition, retain, runtime }) {
+  const scope = manifest.scope;
+  require(fields(scope, 'plan unresolvedCriteria writerFence') && positive(scope.writerFence) &&
+    Array.isArray(scope.unresolvedCriteria) && scope.unresolvedCriteria.length > 0 &&
+    subject.body === saved.evidence.digest && review.contractAndSiblings.length > 0, 'LOCAL_REPAIR_SCOPE_UNVERIFIED');
+  const { candidate } = currentOutcome;
+  const directory = join(runtime.cwd, '.codex/runtime');
+  const uids = [manifest.roles.implementation.uid, manifest.roles.review.uid];
+  const pointerFile = join(directory, 'latest-task.json');
+  protectedPath(pointerFile, uids);
+  require(lstatSync(pointerFile).size <= 2048, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const pointer = decodeAppServerRecord(readFileSync(pointerFile));
+  require(fields(pointer, 'path sha256') && /^[A-Za-z0-9_.-]+\.json$/.test(pointer.path) && pointer.sha256 === candidate.receipt,
+    'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const receiptPath = join(directory, pointer.path);
+  protectedPath(receiptPath, uids);
+  verifyHostFile(receiptPath, candidate.receipt, { maxBytes: 512 * 1024 });
+  const receiptBytes = readFileSync(receiptPath);
+  require(sha256(receiptBytes) === candidate.receipt, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const receipt = decodeAppServerRecord(receiptBytes);
+  require(receipt.ACTIVE === false && receipt.PREPARED === false && receipt.STOP_DISPOSITION === 'published' &&
+    receipt.CLOSED_HEAD === candidate.head && receipt.TASK_ISSUE?.sha256 === saved.evidence.digest &&
+    receipt.TARGET_BRANCH === task.branch && receipt.WORKTREE === runtime.cwd, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const git = spawnSync(runtime.git.path, ['--no-optional-locks', 'rev-parse', candidate.head + '^{tree}'], {
+    cwd: runtime.cwd, env: { ...hostEnvironment, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_NO_REPLACE_OBJECTS: '1' },
+    encoding: 'utf8', timeout: 1000, maxBuffer: 1024 });
+  require(git.status === 0 && /^[a-f0-9]{40}$/.test(git.stdout.trim()), 'LOCAL_REPAIR_TREE_UNVERIFIED');
+  return projectLocalRepairClosure({ scope, principal: manifest.credentials.principal, task, currentOutcome, saved, subject,
+    retained, review, recommendation, disposition, retain, runtime, receipt, tree: git.stdout.trim() });
+}
+
+// Deterministic projection shared with the disposable-policy fixture. Its
+// output is advisory material for the scope coordinator, never an admission
+// capability. Native callers independently read and verify the receipt above.
+export function projectLocalRepairClosure({ scope, principal, task, currentOutcome, saved, subject, retained, review,
+  recommendation, disposition, retain, runtime, receipt, tree }) {
+  const { candidate } = currentOutcome;
+  require(fields(scope, 'plan unresolvedCriteria writerFence') && scope.unresolvedCriteria.length > 0 &&
+    positive(scope.writerFence) && /^[a-f0-9]{40}$/.test(tree) && subject.head === candidate.head &&
+    subject.body === saved.evidence.digest && receipt.ACTIVE === false && receipt.PREPARED === false &&
+    receipt.STOP_DISPOSITION === 'published' && receipt.CLOSED_HEAD === candidate.head &&
+    receipt.TASK_ISSUE?.sha256 === saved.evidence.digest && receipt.TARGET_BRANCH === task.branch &&
+    receipt.WORKTREE === runtime.cwd && disposition.status === 'REPAIR_REVIEWED' && review.contractAndSiblings.length > 0,
+  'LOCAL_REPAIR_SCOPE_UNVERIFIED');
+  const current = { repository, issue: task.issue, revision: task.revision, body: saved.evidence.digest,
+    branch: task.branch, head: candidate.head, goal: task.goal };
+  const plan = { ...structuredClone(scope.plan), issue: saved, current, implementer: receipt.SESSION_ID,
+    candidate: { commit: candidate.head, tree, evidence: currentOutcome.refs }, reviewed: retained.independent };
+  const created_at = new Date().toISOString();
+  const producer = { actor: principal, role: 'supervisor', session: 'foreground-' + candidate.receipt.slice(0, 32) };
+  const common = { repository, revision: 1, created_at, producer, references: [retained.independent, candidate.publication] };
+  const closed = { id: 'local-closed-receipt', digest: candidate.receipt };
+  const workspace = { ...common, schema: 'WORKSPACE_RECEIPT_V1', id: 'workspace-' + candidate.receipt.slice(0, 32),
+    task_issue: task.issue, issue_body_digest: current.body, directory: runtime.cwd, environment: runtime.principal,
+    origin_repository: repository, branch: task.branch, head_sha: candidate.head, upstream_head_sha: candidate.head,
+    state: 'ready', receipt_owner: receipt.SESSION_ID, writer_fence: scope.writerFence, ready_proof: closed };
+  const context = { ...common, schema: 'CONTEXT_CHECKPOINT_V1', id: 'checkpoint-' + candidate.receipt.slice(0, 32),
+    goal_issue: task.goal.issue, goal_revision: task.goal.revision, goal_control_digest: task.goal.control,
+    task_issue: task.issue, task_revision: task.revision, lineage_id: task.lineage, branch: task.branch, head_sha: candidate.head,
+    workspace_receipt_ref: { id: workspace.id, digest: digest(workspace) }, artifacts: [retained.retention, retained.recommendation],
+    settled_decisions: plan.alignment.task.decisions, unresolved_criteria: scope.unresolvedCriteria, blockers: [],
+    stopped_writer_ack: closed, next_action: 'review' };
+  const checkpoint = { context: { checkpoint: context, receipt: workspace,
+    current: { ...context, issue_body_digest: current.body, open_gates: [], required_artifacts: context.artifacts },
+    compaction: { kind: 'deterministic' } }, receipt: { status: 'closed', clean: true, stopped: true,
+    owner: receipt.SESSION_ID, head: candidate.head, evidence: closed }, published: candidate.publication,
+    evidence: retain('stopped-checkpoint', { context, workspace, closed, candidate: candidate.publication }) };
+  const slotRelease = retain('review-slot-release', { subject, independent: retained.independent });
+  const gateFacts = { id: 'reviewed-gate-facts', digest: digest(review.gates) };
+  const contractAndSiblings = { id: 'reviewed-contract-and-siblings', digest: digest(review.contractAndSiblings) };
+  const history = { root: 'ci-' + subject.observation.id.slice(0, 48), lineage: task.lineage, count: 0,
+    evidence: retain('repair-history', { subject, lineage: task.lineage, ordinal: 0 }) };
+  const ci = { pr: subject.pr, base: subject.base, run: subject.run, attempt: subject.attempt,
+    repositoryId: subject.repositoryId, workflowId: subject.workflowId, failure: subject.observation,
+    closure: disposition.evidence, companion: retained.evidence.companion };
+  return { disposition, reviewedAt: Date.now(), hostReview: checkpoint.evidence, savedReview: retained.independent,
+    slotRelease, gateFacts, contractAndSiblings, amendmentInput: { plan, checkpoint, history,
+      amendmentReview: retained.independent, gateDispositions: [], ciRepair: { ci, criteria: recommendation.outcome.proposal.criteria, additions: [] } } };
+}
+
+export async function openLocalForegroundHost(authority, signal) {
+  const openedAt = Date.now();
+  const manifest = foregroundAuthorities.get(authority);
+  require(manifest && manifest.expiresAt > Date.now() && signal instanceof AbortSignal && !signal.aborted,
+    'LOCAL_ACTIVATION_UNVERIFIED');
+  const { roles, input, mediator, credentials, allocations } = manifest;
+  const { task, runtimes, limits, ledger } = input;
+  const uids = [roles.implementation.uid, roles.review.uid];
+  require([roles.implementation, roles.review].every(({ expiresAt }) => positive(expiresAt) &&
+    expiresAt >= Date.now() + limits.wallMs + limits.cleanupMs), 'LOCAL_ACTIVATION_EXPIRED');
+  require(runtimes.implementation.git.path === realpathSync('/usr/bin/git') &&
+    sameRecord(runtimes.implementation.python, roles.python) && sameRecord(input.pythonPin, roles.python), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  for (const pin of [runtimes.implementation.git, runtimes.implementation.gh, roles.python]) {
+    protectedPath(pin.path, uids);
+    verifyHostFile(pin.path, pin.digest, { executable: true, maxBytes: 128 * 1024 ** 2 });
+  }
+  const orderedAllocations = [0, 1].flatMap((ordinal) => ['implementation', 'review'].map((role) => {
+    const matches = allocations.filter((entry) => entry.ordinal === ordinal && entry.role === role);
+    require(matches.length === 1, 'LOCAL_ALLOCATION_UNVERIFIED');
+    const { allocation } = matches[0];
+    const reservation = validateRecord(allocation.reservation, 'BUDGET_RESERVATION_V1');
+    require(allocation.operation === role && allocation.attempt === (role === 'implementation' && ordinal === 1 ? 'repair' : 'initial') &&
+      allocation.pilot === true && reservation.repository === repository && reservation.task_issue === task.issue &&
+      reservation.task_revision === task.revision + ordinal && reservation.goal_issue === task.goal.issue &&
+      reservation.goal_revision === task.goal.revision && reservation.goal_control_digest === task.goal.control &&
+      reservation.lineage_id === task.lineage && reservation.runtime_profile_ref.digest === digest(runtimes[role].profile) &&
+      reservation.max_admitted_model_calls === 1 && reservation.max_admitted_continuations === 0,
+    'LOCAL_ALLOCATION_UNVERIFIED');
+    return allocation;
+  }));
+  const foreground = fixedRead('/bin/ps', ['-p', String(process.pid), '-o', 'pgid=,tpgid=']).split(/\s+/).map(Number);
+  require(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY && foreground.length === 2 &&
+    positive(foreground[0]) && foreground[0] === foreground[1], 'LOCAL_FOREGROUND_REQUIRED');
+  protectedPath(roles.controlRoot, uids);
+  const control = lstatSync(roles.controlRoot);
+  require(control.isDirectory() && control.uid === process.getuid() && !(control.mode & 0o077), 'LOCAL_HOST_CONTROL_DIRECTORY');
+  const readCredential = (pin) => {
+    const value = privatePinned(pin, uids, 1024).toString('utf8');
+    require(/^[\x21-\x7e]{1,1024}$/.test(value), 'LOCAL_CREDENTIAL_UNVERIFIED');
+    return value;
+  };
+  const observer = readCredential(credentials.observer);
+  readCredential(credentials.publication);
+  const issueToken = readCredential(credentials.issueWriter);
+  require(fields(mediator, 'entry admission admissionSignature enforcement repositoryId gh wallMs cleanupMs') && positive(mediator.repositoryId) &&
+    positive(mediator.wallMs) && mediator.wallMs <= 14_000 && positive(mediator.cleanupMs) &&
+    mediator.cleanupMs <= limits.cleanupMs &&
+    ['/usr/bin/gh', '/usr/local/bin/gh', '/opt/homebrew/bin/gh'].includes(mediator.gh) &&
+    realpathSync(mediator.gh) === runtimes.implementation.gh.path,
+    'LOCAL_MEDIATOR_HOST_UNVERIFIED');
+  const admissionBytes = privatePinned(mediator.admission, uids, 64 * 1024);
+  const admissionSignature = privatePinned(mediator.admissionSignature, uids, 4096);
+  require(verifySignature('sha256', admissionBytes, readLocalReviewerKey(roles.activation.reviewerKey, uids), admissionSignature),
+    'LOCAL_ACTIVATION_SIGNATURE');
+  const admission = decodeAppServerRecord(admissionBytes);
+  require(admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && admission.mode === 'bounded-qualification' &&
+    admission.publicationWitness === null && admission.issue === task.issue && admission.body === task.body.digest &&
+    admission.branch === task.branch && admission.base === task.base && admission.root === runtimes.implementation.cwd &&
+    admission.repositoryId === mediator.repositoryId && admission.enforcement === mediator.enforcement.digest &&
+    admission.delegation?.inputDigest === roles.pilot.inputDigest && admission.expiresAt > Date.now() + limits.wallMs + limits.cleanupMs,
+  'LOCAL_ACTIVATION_UNVERIFIED');
+  require(sameRecord(admission.delegation.paths, manifest.taskPlan.requiredPaths) &&
+    admission.delegation.maxRepairs === 1 && admission.delegation.maxWorkerTurns === 2 &&
+    fields(admission.delegation.hostFiles, delegatedHostFiles.join(' ')), 'LOCAL_DELEGATION_UNVERIFIED');
+  const hostSource = join(runtimes.implementation.source, 'tools/codex/goal-framework');
+  require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs'), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
+  for (const name of delegatedHostFiles) {
+    const path = join(hostSource, name);
+    protectedPath(path, uids);
+    verifyHostFile(path, admission.delegation.hostFiles[name], { maxBytes: 512 * 1024 });
+  }
+  privatePinned(mediator.enforcement, uids, 64 * 1024);
+  protectedPath(mediator.entry.path, uids);
+  verifyHostFile(mediator.entry.path, mediator.entry.digest, { maxBytes: 128 * 1024 });
+  const records = new Map();
+  const ensureActive = () => require(!signal.aborted && Date.now() < Math.min(manifest.expiresAt, admission.expiresAt), 'LOCAL_ACTIVATION_EXPIRED');
+  const retain = (kind, value) => {
+    const bytes = canonicalJson({ schema: 'GF_LOCAL_FOREGROUND_EVIDENCE_V1', activation: authority.reference, kind, value }, 1024 ** 2);
+    const digest = sha256(bytes);
+    const reference = { id: 'foreground-' + kind + '-' + digest.slice(0, 24), digest };
+    const path = join(roles.controlRoot, reference.id + '.json');
+    if (!records.has(reference.id)) {
+      writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      records.set(reference.id, { reference, path });
+    }
+    privatePinned({ path, digest }, uids, 1024 ** 2);
+    return reference;
+  };
+  const known = (reference) => {
+    const entry = records.get(reference?.id);
+    return Boolean(entry && sameRecord(entry.reference, reference) && privatePinned({ path: entry.path, digest: reference.digest }, uids, 1024 ** 2));
+  };
+  const knownValue = (kind, reference, value) => known(reference) && reference.digest === sha256(canonicalJson({
+    schema: 'GF_LOCAL_FOREGROUND_EVIDENCE_V1', activation: authority.reference, kind, value,
+  }, 1024 ** 2));
+  // An activation cannot be relaunched after a crash, uncertain mutation or
+  // terminal result. Reusing it would reset the qualification ordinal and
+  // in-memory pending-bill window.
+  retain('launch', { pid: process.pid, input: roles.pilot.inputDigest, admission: mediator.admission.digest });
+  writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
+    { flag: 'wx', mode: 0o600, flush: true });
+  const localRoles = await openLocalRoles(roles, signal);
+  let nativeHost;
+  try {
+    const runtime = runtimes.implementation;
+    const config = { profile: 'native-local', root: runtime.cwd, source: runtime.source,
+      git: runtime.git.path, gitDigest: runtime.git.digest, policy: join(runtime.source, '.codex/hooks/pfm-policy.py'),
+      policyDigest: task.parser.digest, gh: mediator.gh, ghDigest: runtime.gh.digest,
+      issue: task.issue, issueDigest: task.body.digest, branch: task.branch, head: task.head, base: task.base, prior: null,
+      draftReceipt: join(roles.controlRoot, 'draft-' + mediator.admission.digest + '.json'), repositoryId: mediator.repositoryId,
+      observerCredential: credentials.observer.path, publicationCredential: credentials.publication.path,
+      admission: mediator.admission.path, admissionDigest: mediator.admission.digest, admissionSignature: mediator.admissionSignature.path,
+      reviewerKey: roles.activation.reviewerKey.path, reviewerKeyDigest: roles.activation.reviewerKey.digest,
+      enforcementFile: mediator.enforcement.path, transport: null, roleRunner: localRoles.implementation.identity, roleChild: null,
+      pilotInput: manifest.inputFile.path };
+    const bytes = canonicalJson(config);
+    const path = join(roles.controlRoot, 'native-' + mediator.admission.digest + '.json');
+    writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
+    nativeHost = { profile: 'native-local', root: runtime.cwd, home: roles.controlRoot, python: roles.python,
+      wallMs: mediator.wallMs, cleanupMs: mediator.cleanupMs,
+      entry: mediator.entry, config: { path, digest: sha256(bytes) } };
+  } catch (error) {
+    await localRoles.close(AbortSignal.timeout(limits.cleanupMs));
+    throw error;
+  }
+
+  const starts = new Map(), terminals = new Map(), permitted = new Map();
+  const staticAttestations = manifest.attestations;
+  const checkAllocation = (run) => {
+    const allowed = permitted.get(run.reservation.id);
+    if (!allowed) return false;
+    const reservation = { ...run.reservation };
+    const approved = allowed.allocation.reservation;
+    if (!Array.isArray(reservation.references) || reservation.references.length !== approved.references.length + 1 ||
+      !sameRecord(reservation.references.slice(0, -1), approved.references) || !reservation.references.at(-1).id.startsWith('gf-subject-')) return false;
+    reservation.references = approved.references;
+    reservation.carries = approved.carries;
+    const allocation = allowed.allocation;
+    return sameRecord(reservation, approved) && ['operation', 'attempt', 'pilot', 'host', 'parent', 'fence', 'goal_key']
+      .every((key) => sameRecord(run[key], allocation[key]));
+  };
+  let preparation = null, prepared = null, saved = null, currentOutcome = null, reviewEvidence = null, recommendationEvidence = null, closure = null;
+  const fixedTask = (value) => value.issue === task.issue && value.branch === task.branch && value.base === task.base &&
+    value.lineage === task.lineage && sameRecord(value.goal, task.goal) &&
+    [task.revision, task.revision + 1].includes(value.revision);
+  const stoppedRoles = () => [localRoles.implementation, localRoles.review].every((role) => !role.turn && role.observeRunner().length === 1);
+  const host = {
+    localRoles,
+    foreground: () => authority.reference,
+    readCredential: () => observer,
+    publicationCredentialDigest: () => credentials.publication.digest,
+    lineageAllocations: () => structuredClone(orderedAllocations),
+    nativeMediator({ task: selected, runtime, roleRunner }) {
+      ensureActive();
+      require(fixedTask(selected) && selected.mode === 'new' && selected.body.digest === task.body.digest &&
+        sameRecord(runtime, runtimes.implementation) && sameRecord(roleRunner, localRoles.implementation.identity),
+      'LOCAL_MEDIATOR_HOST_UNVERIFIED');
+      return structuredClone(nativeHost);
+    },
+    allocation({ role, subject, repairs, wallMs }) {
+      ensureActive();
+      require(['implementation', 'review'].includes(role) && [0, 1].includes(repairs) && subject.issue === task.issue &&
+        subject.revision === task.revision + repairs && wallMs === (role === 'implementation' ? limits.workerMs : limits.reviewMs),
+      'LOCAL_ALLOCATION_UNVERIFIED');
+      const matches = allocations.filter((entry) => entry.role === role && entry.ordinal === repairs);
+      require(matches.length === 1 && !permitted.has(matches[0].allocation.reservation.id), 'LOCAL_ALLOCATION_UNVERIFIED');
+      const selected = matches[0];
+      require(selected.allocation.reservation.max_admitted_model_calls === 1 &&
+        selected.allocation.reservation.max_admitted_continuations === 0 && selected.allocation.pilot === true &&
+        selected.allocation.reservation.task_revision === subject.revision && selected.allocation.reservation.task_issue === task.issue,
+      'LOCAL_ALLOCATION_UNVERIFIED');
+      permitted.set(selected.allocation.reservation.id, selected);
+      return structuredClone({ allocation: selected.allocation, approval: selected.approval });
+    },
+    preparationState({ stage, subject, child }) {
+      require(fixedTask(subject.task) && sameRecord(subject.runtime, runtimes.implementation), 'LOCAL_PREPARATION_UNVERIFIED');
+      if (stage === 'armed') {
+        ensureActive();
+        require(!preparation && stoppedRoles(), 'LOCAL_PREPARATION_UNVERIFIED');
+        preparation = { subject: digest(subject), baseline: processInventory().filter(({ uid }) => uid === process.getuid()), pid: null };
+      } else if (stage === 'started') {
+        require(preparation?.subject === digest(subject) && preparation.pid === null, 'LOCAL_PREPARATION_UNVERIFIED');
+        const rows = processInventory();
+        const entry = rows.find(({ pid }) => pid === child.pid);
+        require(entry?.parent === process.pid && entry.uid === process.getuid() && entry.group === entry.pid &&
+          entry.executable === subject.runtime.python.path, 'LOCAL_PREPARATION_UNVERIFIED');
+        preparation.pid = child.pid;
+      } else {
+        require(stage === 'drained' && preparation?.subject === digest(subject) && preparation.pid === child.pid &&
+          child.reaped && stoppedRoles(), 'LOCAL_PREPARATION_UNVERIFIED');
+        const baseline = preparation.baseline;
+        require(processInventory().filter(({ uid }) => uid === process.getuid()).every((row) =>
+          baseline.some((prior) => sameRecord(prior, row)) || row.parent === process.pid && ['/bin/ps', 'ps'].includes(row.executable)),
+        'LOCAL_PREPARATION_RESIDUAL_PROCESS');
+        preparation = null;
+      }
+      return retain('preparation', { stage, subject, child });
+    },
+    prepared({ task: selected, runtime, report, preparation: reference }) {
+      require(!preparation && stoppedRoles() && fixedTask(selected) && sameRecord(runtime, runtimes.implementation) &&
+        report.status === 'PREPARED' && report.launch === 'PREPARE_ONLY' && report.worktree === runtime.cwd &&
+        report.head === selected.head && report.body_sha256 === selected.body.digest && reference.digest === digest(report),
+      'LOCAL_PREPARATION_UNVERIFIED');
+      prepared = { task: structuredClone(selected), reference, evidence: retain('prepared', { task: selected, runtime, report, reference }) };
+    },
+    start({ binding, pid, thread, session }) {
+      ensureActive();
+      const role = localRoles[binding.role];
+      const processBinding = role.processBinding;
+      require(permitted.has(binding.reservationId) && !starts.has(binding.reservationId) &&
+        processBinding.roleChild.pid === pid && role.observeRunner().some((row) => sameRecord(row, processBinding.roleChild)) &&
+        typeof thread === 'string' && thread.length > 0, 'LOCAL_START_UNVERIFIED');
+      const actual = Object.fromEntries(['model', 'reasoning', 'surface', 'runtime'].map((name) => [name, binding.runtime.profile[name]]));
+      const proof = { nativeRunId: 'local-' + digest({ processBinding, thread, session: session ?? null, reservation: binding.reservationId }),
+        actual, evidence: retain('start', { binding, processBinding, thread, session: session ?? null }) };
+      starts.set(binding.reservationId, { proof, binding: digest(binding), pid, thread, session: session ?? thread, generation: role.generation });
+      return proof;
+    },
+    reconcile({ binding, facts, start }) {
+      const observed = starts.get(binding.reservationId);
+      const role = localRoles[binding.role];
+      require(observed && observed.binding === digest(binding) && sameRecord(observed.proof, start) &&
+        role.generation === observed.generation && facts.pid === observed.pid && facts.thread === observed.session &&
+        facts.reaped && !role.turn && role.observeRunner().length === 1 && role.lastExit?.code === 0 &&
+        facts.code === 0 && !facts.eventIssue && facts.terminal === 'turn.completed' &&
+        (binding.role === 'review' || typeof facts.turn === 'string') &&
+        !terminals.has(binding.reservationId), 'LOCAL_TERMINAL_UNVERIFIED');
+      const terminal = { nativeRunId: start.nativeRunId, turn: facts.turn ?? 'local-turn-' + digest({ run: start.nativeRunId, thread: facts.thread }), outcome: 'completed',
+        evidence: retain('terminal', { binding, facts, start }) };
+      terminals.set(binding.reservationId, terminal);
+      return { terminal, settlement: null };
+    },
+    async close(cleanup) {
+      await localRoles.close(cleanup);
+      require(preparation === null, 'LOCAL_PREPARATION_CLEANUP_UNVERIFIED');
+    },
+    recordResult(result, cleanup) {
+      return retain('result', { status: result.status, reason: result.reason ?? null, phase: result.phase ?? null,
+        elapsedMs: Math.max(0, Date.now() - openedAt), foregroundLaunches: 1, workerStarts: [...starts.values()]
+          .filter(({ proof }) => proof.actual.runtime === 'codex-app-server-0.172.0').length,
+        reviewerStarts: [...starts.values()].filter(({ proof }) => proof.actual.runtime === 'codex-exec-0.172.0').length,
+        verifiedTerminals: terminals.size, interrupted: signal.aborted, cleanup, costs: result.costs ?? null,
+        candidate: result.candidate?.receipt ?? null, ordinary: result.ordinary ?? null,
+        disposition: result.disposition ?? null, lastTurn: result.lastTurn ?? null, issueSave: result.issueSave ?? null });
+    },
+  };
+  const observedBodies = new Map();
+  const outcomes = [];
+  let issueWrite = null, observedGoal = null;
+  const currentIdentity = (identity) => identity?.repository === repository && identity.issue === task.issue &&
+    identity.branch === task.branch && sameRecord(identity.goal, task.goal) &&
+    ((identity.revision === task.revision && identity.body === task.body.digest) ||
+      (identity.revision === task.revision + 1 && identity.body === issueWrite?.desired)) &&
+    identity.head === currentOutcome?.candidate.head;
+  const snapshot = (revision) => {
+    require(currentOutcome && stoppedRoles() && saved, 'LOCAL_SNAPSHOT_UNVERIFIED');
+    const now = Date.now();
+    return { now, main: { sha: task.base, evidence: currentOutcome.refs }, observations: [], reviews: [],
+      retained: [], previous: null, usage: null,
+      capacity: { at: now, readers: 0, writers: [], outcomes: [], evidence: retain('capacity', { now, roles: uids,
+        candidate: currentOutcome.candidate.receipt }) },
+      issues: [{ at: now, issue: saved, revision, goal: task.goal, pr: null, routes: [],
+        branchRef: { branch: task.branch, base: task.base, candidate: currentOutcome.candidate.head, evidence: currentOutcome.refs },
+        checkpoint: null, plan: structuredClone(manifest.taskPlan) }] };
+  };
+  Object.assign(host, {
+    // Only the supervisor's pinned, successful provider observations reach
+    // this port. It accepts an issue body or exact candidate/CI subject and
+    // never accepts worker/reviewer supplied authority records.
+    observePilot({ stage, issue, candidate, observation, publisher, pull, parsed }) {
+      ensureActive();
+      if (stage === 'goal') {
+        require(issue.number === task.goal.issue && issue.state === 'open' && !issue.pull_request &&
+          issue.repository_url === 'https://api.github.com/repos/' + repository && typeof issue.body === 'string' &&
+          Buffer.byteLength(issue.body) <= 256 * 1024 && sha256(issue.body) === manifest.goalBodyDigest, 'LOCAL_GOAL_CHANGED');
+        observedGoal = retain('goal', { number: issue.number, body: manifest.goalBodyDigest, control: task.goal.control });
+      } else if (stage === 'saved') {
+        require(issue.number === task.issue && issue.state === 'open' && issue.evidence.digest === sha256(issue.body) &&
+          [task.body.digest, issueWrite?.desired].includes(issue.evidence.digest), 'LOCAL_ISSUE_UNVERIFIED');
+        saved = structuredClone(issue);
+        observedBodies.set(issue.evidence.digest, saved.evidence);
+      } else if (stage === 'parsed') {
+        require(saved && parsed.issueBodyDigest === saved.evidence.digest && parsed.branch === task.branch &&
+          sameRecord(parsed.allowedPaths, admission.delegation.paths) && parsed.taskKind === admission.delegation.taskKind &&
+          parsed.dependencyPolicy === admission.delegation.dependencyPolicy, 'LOCAL_ISSUE_UNVERIFIED');
+        const plan = manifest.scope.plan;
+        const alignment = planAlignedTask(plan.alignment.goal, plan.alignment.approval, plan.alignment.task, {
+          now: new Date().toISOString(), verify: host.verify, consumedNonces: new Set(),
+        });
+        require(alignment.disposition === 'aligned' && alignment.sizing !== 'reuse' && plan.alignment.goal.uat_policy === 'not_required' &&
+          plan.alignment.goal.goal_issue === task.goal.issue && plan.alignment.task.goal_control_digest === task.goal.control &&
+          manifest.taskPlan.approved.goal === task.goal.issue && manifest.taskPlan.approved.revision === task.goal.revision &&
+          manifest.taskPlan.approved.control === task.goal.control, 'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
+        validateScopeCensus(plan.census, { v3: parsed, requirements: plan.routes.map(({ entry, alternative }) => ({ entry, alternative })),
+          implementer: runtimes.implementation.principal, verify: host.verify });
+      } else if (stage === 'publication') {
+        require(candidate.nativeRefs?.repositoryId === mediator.repositoryId && candidate.nativeRefs.main === task.base &&
+          candidate.nativeRefs.feature === candidate.head && pull.head.sha === candidate.head && pull.base.sha === task.base &&
+          pull.number === candidate.pr && pull.draft === true && pull.head.ref === task.branch && stoppedRoles(), 'LOCAL_PUBLICATION_UNVERIFIED');
+        if (!currentOutcome || currentOutcome.candidate.head !== candidate.head) {
+          require(outcomes.length < 2, 'LOCAL_PUBLICATION_UNVERIFIED');
+          currentOutcome = { candidate: structuredClone(candidate), refs: retain('publication', { candidate, pull }) };
+          outcomes.push(currentOutcome);
+          reviewEvidence = recommendationEvidence = closure = null;
+        }
+      } else {
+        require(stage === 'ci' && currentOutcome && sameRecord(candidate, currentOutcome.candidate) &&
+          observation.head === candidate.head && observation.base === task.base && observation.pr === candidate.pr && positive(publisher),
+        'LOCAL_CI_UNVERIFIED');
+        currentOutcome.observationDigest = validateObservation(observation);
+        currentOutcome.observation = structuredClone(observation);
+        currentOutcome.publisher = publisher;
+        currentOutcome.ci = retain('ci', { observation, publisher, candidate: candidate.publication });
+      }
+    },
+    reviewContext({ task: selected, candidate, observation, publisher }) {
+      require(fixedTask(selected) && currentOutcome && sameRecord(candidate, currentOutcome.candidate) &&
+        sameRecord(observation, currentOutcome.observation) && publisher === currentOutcome.publisher && stoppedRoles(), 'LOCAL_REVIEW_CONTEXT_UNVERIFIED');
+      const state = snapshot(selected.revision);
+      const rolesProof = retain('review-roles', { implementation: localRoles.implementation.identity, review: localRoles.review.identity,
+        subject: currentOutcome.ci, capacity: state.capacity.evidence });
+      const context = { snapshot: state, association: currentOutcome.ci,
+        roles: { reviewer: { id: runtimes.review.principal, evidence: rolesProof },
+          implementer: { id: runtimes.implementation.principal, evidence: rolesProof }, active: false, evidence: rolesProof },
+        window: { intents: [], evidence: retain('review-window', { current: currentOutcome.ci, previous: outcomes.slice(0, -1).map(({ ci }) => ci) }) } };
+      currentOutcome.context = context;
+      return structuredClone(context);
+    },
+    retainReview(value) {
+      require(currentOutcome && value.subject.head === currentOutcome.candidate.head && value.subject.pr === currentOutcome.candidate.pr &&
+        value.subject.run === currentOutcome.observation.run_id && value.subject.attempt === currentOutcome.observation.attempt &&
+        value.subject.observation.id === currentOutcome.observation.id && value.subject.observation.digest === currentOutcome.observationDigest,
+      'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
+      if (value.stage === 'evidence') require(value.references.observation.digest === sha256(value.observationBytes) &&
+        value.references.companion.digest === sha256(value.companionBytes) &&
+        sameRecord(value.attachment.observation, currentOutcome.observation) && value.publisher.id === currentOutcome.publisher,
+      'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
+      const reference = retain('review-' + value.stage, value);
+      if (value.stage === 'evidence') reviewEvidence = { value: structuredClone(value), reference };
+      else {
+        require(value.stage === 'recommendation' && sameRecord(value.retention, reviewEvidence.reference), 'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
+        recommendationEvidence = { value: structuredClone(value), reference };
+      }
+      return reference;
+    },
+    reviewMaterial({ item, retention }) {
+      require(reviewEvidence && sameRecord(retention, reviewEvidence.reference) && item.subject.head === currentOutcome.candidate.head &&
+        item.subject.body === saved.evidence.digest && item.subject.observation.id === currentOutcome.observation.id,
+      'LOCAL_REVIEW_EVIDENCE_UNVERIFIED');
+      const material = { subject: item.key, approvedTask: saved.body, candidateRoot: runtimes.implementation.cwd,
+        observation: currentOutcome.observation, companion: JSON.parse(reviewEvidence.value.companionBytes),
+        scope: manifest.scope.plan.census, retention };
+      canonicalJson(material, 192 * 1024);
+      currentOutcome.reviewMaterial = material;
+      return structuredClone(material);
+    },
+    disposition({ item, recommendation, retained, repairs }) {
+      require(stoppedRoles() && reviewEvidence && recommendationEvidence &&
+        sameRecord(recommendationEvidence.value.recommendation, recommendation) && sameRecord(reviewEvidence.reference, retained.retention) &&
+        sameRecord(recommendationEvidence.reference, retained.recommendation) &&
+        sameRecord(verifyLocalIndependentReview(localRoles, { item, recommendation, ref: retained.independent }), retained.independent),
+      'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
+      const review = recommendation.outcome.closure;
+      if (!['ACCEPTED', 'REPAIR_REVIEWED', 'DECISION_NEEDED'].includes(review.status)) return null;
+      if (review.status === 'ACCEPTED' && (!reviewComplete(review.gates) || item.ci.disposition !== 'CI_REVIEW_CANDIDATE')) return null;
+      if (['ACCEPTED', 'REPAIR_REVIEWED'].includes(review.status)) {
+        const companion = JSON.parse(reviewEvidence.value.companionBytes);
+        if (companion.status !== 'PREPARED' || !companion.integration?.sha || companion.integration.sha !== item.ci.integration ||
+          !companion.selection || review.gates.integration_sha?.status !== 'ACCEPTED') return null;
+        for (const [gate, workflow] of [['plan', 'goal-framework-plan.yml'], ['traceability', 'issue-milestone-traceability.yml']]) {
+          const observed = companion.related[workflow];
+          const supplied = review.gates[gate];
+          if (observed?.status !== 'COMPLETED' || !supplied ||
+            supplied.status === 'ACCEPTED' && observed.conclusion !== 'success' ||
+            supplied.status === 'NOT_APPLICABLE' && !['skipped', 'neutral'].includes(observed.conclusion)) return null;
+        }
+        if (manifest.scope.plan.alignment.goal.uat_policy === 'required') return null;
+      }
+      const subject = item.subject;
+      const disposition = { issue: subject.issue, pr: subject.pr, head: subject.head, base: subject.base, run: subject.run,
+        attempt: subject.attempt, observation: subject.observation.digest, status: review.status, evidence: retained.independent,
+        gates: review.status === 'ACCEPTED' ? review.gates : null };
+      closure = { disposition };
+      if (review.status === 'REPAIR_REVIEWED') {
+        if (repairs !== 0 || item.ci.disposition !== 'REVIEW_FAILURE' ||
+          !recommendation.outcome.proposal.paths.every((path) => admission.delegation.paths.some((pattern) => covers(pattern, path)))) return null;
+        // The independently signed baseline inventory is reused only within
+        // the original task grant. Actual head, stopped receipt and reviewed
+        // criteria are supplied by the completed worker/reviewer pair below.
+        closure = buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subject, retained, review,
+          recommendation, disposition, retain, runtime: runtimes.implementation });
+      }
+      currentOutcome.closure = { item, recommendation, retained, closure };
+      return structuredClone(closure);
+    },
+    issueWriter({ fixed, subject, proposal, desired }) {
+      ensureActive();
+      const repair = localRepairCapabilities.get(localRoles);
+      require(!issueWrite && closure?.disposition.status === 'REPAIR_REVIEWED' && fixed.issue === task.issue &&
+        subject.head === currentOutcome.candidate.head && subject.run === currentOutcome.observation.run_id && stoppedRoles() &&
+        repair?.prospective === true && repair.record.amendment.id === proposal && repair.record.amendment.body === desired &&
+        repair.record.expiresAt > Date.now(), 'LOCAL_ISSUE_WRITER_UNVERIFIED');
+      issueWrite = { proposal, desired };
+      return { principal: credentials.principal, token: issueToken, evidence: retain('issue-writer', { fixed, subject, proposal, desired }) };
+    },
+    snapshot({ stage, task: selected, candidate, disposition, correction }) {
+      require(fixedTask(selected) && sameRecord(candidate, currentOutcome.candidate) && sameRecord(disposition, closure?.disposition),
+        'LOCAL_SNAPSHOT_UNVERIFIED');
+      const value = snapshot(selected.revision + Number(stage === 'repair'));
+      if (stage === 'repair') {
+        require(correction && closure.amendmentInput && saved.evidence.digest === issueWrite?.desired, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+        const row = value.issues[0];
+        row.checkpoint = structuredClone(closure.amendmentInput.checkpoint);
+        row.plan.repair = { root: correction.proposal.root, sameRootRepairs: correction.proposal.count,
+          failure: correction.proposal.ci.failure, closure: disposition.evidence };
+        currentOutcome.correction = correction;
+      }
+      currentOutcome.snapshot = value;
+      return structuredClone(value);
+    },
+  });
+  host.verify = (boundary, value) => {
+    try {
+      const now = Date.now();
+      const run = value.run ?? value;
+      const state = currentOutcome?.snapshot ?? currentOutcome?.context?.snapshot;
+      const subject = currentOutcome?.closure?.item.subject;
+      const reviewed = currentOutcome?.closure;
+      const amendment = closure?.amendmentInput;
+      const checkpoint = amendment?.checkpoint;
+      const context = checkpoint?.context;
+      const currentBody = (body) => observedBodies.has(body);
+      switch (boundary) {
+        case 'supervised_pilot_activation': {
+          const { repository: selectedRepository, foreground, ...selected } = value;
+          return selectedRepository === repository && sameRecord(foreground, authority.reference) && sameRecord(selected, input);
+        }
+        case 'supervised_pilot_live_adapters':
+          return value.fixed.issue === task.issue && value.fixed.branch === task.branch && value.fixed.base === task.base &&
+            value.fixed.lineage === task.lineage && sameRecord(value.fixed.goal, task.goal) && sameRecord(value.workflows, input.workflows) && sameRecord(value.foreground, authority.reference);
+        case 'supervised_pilot_initial_task':
+          return sameRecord(value.task, task) && sameRecord(value.saved, saved) && value.v3.issueBodyDigest === task.body.digest;
+        case 'supervised_exec_foreground':
+          return sameRecord(value.foreground, authority.reference) && [runtimes.implementation.principal, runtimes.review.principal].includes(value.principal);
+        case 'supervised_exec_runtime':
+          return sameRecord(value.runtime, runtimes[value.role]) && sameRecord(value.foreground, authority.reference) && localRoles[value.role].observeRunner().length >= 1;
+        case 'supervised_exec_prepare_only':
+          return fixedTask(value.task) && sameRecord(value.runtime, runtimes.implementation) && value.preflightMs === limits.prepareMs && value.cleanupMs === limits.cleanupMs;
+        case 'supervised_exec_preparation_process':
+          return knownValue('preparation', value.evidence, { stage: value.stage, subject: value.subject, child: value.child }) &&
+            fixedTask(value.subject.task) && sameRecord(value.subject.runtime, runtimes.implementation);
+        case 'supervised_exec_preparation':
+        case 'supervised_exec_final_prepared':
+          return prepared && fixedTask(value.task) && currentBody(value.task.body.digest) && sameRecord(value.runtime, runtimes.implementation) &&
+            sameRecord(value.task, { ...prepared.task, preparation: prepared.reference }) && known(prepared.evidence) && !preparation;
+        case 'supervised_exec_restart':
+          return fixedTask(value.task) && value.task.mode === 'resume' && value.task.body.digest === issueWrite?.desired && value.task.receipt === currentOutcome?.candidate.receipt;
+        case 'private_resource_ledger':
+          protectedPath(value.directory, uids);
+          return lstatSync(value.directory).uid === process.getuid() && !(lstatSync(value.directory).mode & 0o077) &&
+            !value.initialize && value.directory === ledger.directory && value.ledgerId === ledger.ledgerId &&
+            sameRecord(value.policy, { headroom_percent: 20, ...ledger.policy }) && sameRecord(value.registry, ledger.registry);
+        case 'resource_clock':
+          return positive(value.now) && value.now >= value.ledger_high_water_ms && value.now <= now && now - value.now < 2000;
+        case 'verified_resource_profile':
+          return orderedAllocations.some(({ reservation, operation }) => reservation.id === value.reservation &&
+            operation === value.operation && reservation.runtime_profile_ref.digest === digest(value.profile) && reservation.risk === value.risk) &&
+            ledger.registry.profiles.some((entry) => sameRecord(entry, value.profile));
+        case 'resource_reservation_authority':
+        case 'resource_mode':
+          return checkAllocation(run);
+        case 'resource_pilot_lineage_plan':
+          return value.ledgerId === ledger.ledgerId && stoppedRoles() && sameRecord(value.allocations, orderedAllocations);
+        case 'foreground_capacity':
+          return positive(value.now) && value.now <= now && stoppedRoles() && [...permitted.values()].some(({ allocation }) => sameRecord(allocation.host, value.host));
+        case 'supervised_exec_pilot_approval': {
+          const approved = permitted.get(value.allocation.reservation.id);
+          return approved && sameRecord(value.allocation, approved.allocation) && sameRecord(value.approval, approved.approval) &&
+            sameRecord(value.runtime, runtimes[value.role]) && value.identity.issue === task.issue && value.identity.lineage === task.lineage;
+        }
+        case 'supervised_exec_start':
+          return sameRecord(starts.get(value.binding.reservationId)?.proof, value.proof) && known(value.proof.evidence);
+        case 'resource_start_ack': {
+          const proof = starts.get(value.data.reservation_id)?.proof;
+          return proof && proof.nativeRunId === value.data.native_run_id && sameRecord(proof.actual, value.data.actual) && sameRecord(proof.evidence, value.data.evidence);
+        }
+        case 'supervised_exec_terminal':
+          return sameRecord(terminals.get(value.binding.reservationId), value.proof) && known(value.proof.evidence);
+        case 'resource_terminal_ack': {
+          const proof = terminals.get(value.data.reservation_id);
+          return proof && proof.nativeRunId === value.data.native_run_id && proof.outcome === value.data.outcome && sameRecord(proof.evidence, value.data.evidence);
+        }
+        case 'readonly_git_environment':
+          return value.directory === runtimes.implementation.cwd && value.git === runtimes.implementation.git.path && value.environment === runtimes.implementation.principal && value.repository === repository;
+        case 'supervised_exec_worker_checkpoint':
+          return value.closure.disposition === 'published' && value.nativeRefs?.repositoryId === mediator.repositoryId &&
+            value.nativeRefs.feature === value.closure.head && value.nativeRefs.main === task.base && value.observation.receipt.digest === value.closure.receipt;
+        case 'merged_v3_parser':
+          return value.revision === task.base && value.digest === task.parser.digest;
+        case 'live_saved_issue':
+          return value.task_issue === task.issue && currentBody(value.body_digest) && sameRecord(observedBodies.get(value.body_digest), value.evidence);
+        case 'supervised_pilot_publication':
+          return sameRecord(value.candidate, currentOutcome?.candidate) && value.pull.head.sha === currentOutcome.candidate.head && known(currentOutcome.refs);
+        case 'review_dispatch_association':
+          return sameRecord(value.association.evidence, currentOutcome?.ci) && value.association.subject.head === currentOutcome.candidate.head &&
+            value.association.subject.run === currentOutcome.observation.run_id && value.association.subject.attempt === currentOutcome.observation.attempt &&
+            value.association.subject.observation.digest === currentOutcome.observationDigest && value.intake.publisher === currentOutcome.publisher;
+        case 'review_dispatch_roles':
+          return sameRecord(value.roles, currentOutcome?.context.roles) && stoppedRoles() && known(value.roles.evidence);
+        case 'review_dispatch_retained_window':
+          return sameRecord(value.window, currentOutcome?.context.window) && known(value.window.evidence) && value.reviews.length === 0;
+        case 'supervised_exec_current_review_item':
+          return reviewEvidence && value.item.subject.head === currentOutcome.candidate.head && value.item.subject.run === currentOutcome.observation.run_id &&
+            value.item.subject.observation.id === currentOutcome.observation.id && sameRecord(value.runtime, runtimes.review) && stoppedRoles();
+        case 'supervised_exec_review_material':
+          return value.item.key === currentOutcome?.reviewMaterial?.subject && sameRecord(value.material, currentOutcome.reviewMaterial) && known(value.material.retention);
+        case 'supervised_pilot_independent_review_closure':
+          return reviewed && sameRecord(value.subject, subject) && sameRecord(value.closure, reviewed.closure) && sameRecord(value.independent, reviewed.retained.independent) &&
+            sameRecord(value.recommendation, reviewed.recommendation) && sameRecord(value.retention, reviewed.retained.retention) &&
+            sameRecord(value.recommendationRef, reviewed.retained.recommendation) && value.workItem.digest === digest(reviewed.item) &&
+            value.reviewer === runtimes.review.principal;
+        case 'supervised_pilot_review_slot_released':
+          return reviewed && sameRecord(value.closure, reviewed.closure) && stoppedRoles();
+        case 'supervised_pilot_serialized_issue_writer':
+          return issueWrite?.proposal === value.proposal.id && issueWrite.desired === value.proposal.desired &&
+            value.receipt === currentOutcome.candidate.receipt && known(value.writer.evidence) && stoppedRoles();
+        case 'snapshot_current_main':
+          return state && sameRecord(value.main, state.main) && value.now === state.now && known(value.main.evidence);
+        case 'snapshot_current_refs':
+          return currentIdentity(value.identity) && state && sameRecord(value.branchRef, state.issues[0].branchRef) && known(value.branchRef.evidence);
+        case 'advisory_live_subject':
+          return currentIdentity(value.current) && value.state === 'open' && value.parser_revision === task.base && value.parser_digest === task.parser.digest &&
+            sameRecord(value.issue, observedBodies.get(value.current.body));
+        case 'snapshot_task_plan':
+          return currentIdentity(value.identity) && state && sameRecord(value.plan, state.issues[0].plan) &&
+            sameRecord(value.scope.paths, admission.delegation.paths) && sameRecord(value.scope.resources, manifest.taskPlan.resources) &&
+            value.dependencies.length === 0 && value.routeRoots.length === 0;
+        case 'snapshot_manual_capacity':
+          return state && sameRecord(value.capacity, state.capacity) && sameRecord(value.main, state.main) && stoppedRoles();
+        case 'snapshot_current_pull_attempt':
+          return currentIdentity(value.identity) && reviewEvidence && sameRecord(value.pr, reviewEvidence.value.pr);
+        case 'snapshot_observer_artifact':
+          return reviewEvidence && value.id === currentOutcome.observation.id && value.digest === subject?.observation.digest &&
+            sameRecord(value.evidence, reviewEvidence.value.attachment.evidence);
+        case 'snapshot_ci_reviewer_disposition':
+          return Boolean(closure && sameRecord(value, closure.disposition));
+        case 'snapshot_retained_observations':
+          return sameRecord(value, outcomes.slice(0, -1).map(({ closure: prior }) => prior.item.retain));
+        case 'live_checkpoint_authority':
+        case 'stopped_checkpoint_writer':
+          return context && sameRecord(value.checkpoint, context.checkpoint) && sameRecord(value.workspace, context.receipt) &&
+            known(checkpoint.evidence) && stoppedRoles();
+        case 'checkpoint_gate_inventory':
+          return context && sameRecord(value.checkpoint, context.checkpoint) && value.gates.length === 0 && sameRecord(value.evidence, context.checkpoint.artifacts);
+        case 'checkpoint_compaction_accounting':
+          return context && sameRecord(value.checkpoint, context.checkpoint) && sameRecord(value.compaction, context.compaction);
+        case 'advisory_stopped_published_checkpoint':
+          return checkpoint && sameRecord(value.current, amendment.plan.current) && value.context.digest === digest(context.checkpoint) &&
+            sameRecord(value.receipt, checkpoint.receipt) && sameRecord(value.published, checkpoint.published) && sameRecord(value.evidence, checkpoint.evidence);
+        case 'advisory_same_root_history':
+          return amendment && sameRecord(value.current, amendment.plan.current) && sameRecord(value.history, amendment.history) && known(value.history.evidence);
+        case 'independent_scope_review':
+          return sameRecord(value.census, manifest.scope.plan.census) && value.implementer === (amendment?.plan.implementer ?? runtimes.implementation.principal) &&
+            sameRecord(value.requirements, manifest.scope.plan.routes.map(({ entry, alternative }) => ({ entry, alternative }))) &&
+            sameRecord(value.v3.allowedPaths, admission.delegation.paths) && value.v3.issueBodyDigest === task.body.digest &&
+            value.v3.branch === task.branch && (!amendment || reviewed.closure.contractAndSiblings.digest === digest(reviewed.recommendation.outcome.closure.contractAndSiblings));
+        case 'advisory_scope_materials': {
+          if (!amendment) return false;
+          const { locations, routes, subtrees, requiredCases, census, candidate, baseline, current, reviewed: approval } = amendment.plan;
+          return sameRecord(value.current, current) && sameRecord(value.baseline, baseline) && sameRecord(value.candidate, candidate) &&
+            value.census.digest === digest(census) && sameRecord(value.reviewed, approval) &&
+            value.materials === sha256(canonicalJson({ locations, routes, subtrees, requiredCases }, 512 * 1024)) &&
+            sameRecord([...value.paths].sort(), [...admission.delegation.paths].sort());
+        }
+        case 'closed_turn_ci_repair_review':
+          return amendment && sameRecord(value.current, amendment.plan.current) && value.root === amendment.history.root && value.count === 0 &&
+            value.expected === task.body.digest && value.desired === sha256(ciRepairBody(amendment.plan.issue.body, admission.delegation.paths, amendment.ciRepair.criteria)) &&
+            sameRecord(value.paths, admission.delegation.paths) && sameRecord(value.ci, amendment.ciRepair.ci) &&
+            sameRecord(value.criteria, amendment.ciRepair.criteria) && value.census.digest === digest(amendment.plan.census) &&
+            value.checkpoint.digest === digest(context.checkpoint) && sameRecord(value.reviewed, amendment.amendmentReview) &&
+            sameRecord(value.history, amendment.history.evidence) && sameRecord(value.acceptance, context.checkpoint.unresolved_criteria) &&
+            sameRecord(value.settled, context.checkpoint.settled_decisions) && value.gateDispositions.length === 0;
+        case 'snapshot_saved_level_one_correction':
+          return amendment && currentIdentity(value.identity) && sameRecord(value.savedIssue, saved.evidence) &&
+            value.amendment.id === currentOutcome.correction?.proposal.id && value.checkpoint.digest === digest(context.checkpoint) &&
+            sameRecord(value.receipt, checkpoint.receipt) && sameRecord(value.workspace, context.checkpoint.workspace_receipt_ref) &&
+            sameRecord(value.savedReview, closure.savedReview);
+        case 'review_evidence_retrieval':
+          return reviewEvidence && sameRecord(value.references, reviewEvidence.value.references) &&
+            value.current.head === currentOutcome.candidate.head && value.current.run === currentOutcome.observation.run_id &&
+            value.observationDigest === subject?.observation.digest;
+        case 'snapshot_ci_restart_failure_closure':
+          return amendment && currentIdentity(value.identity) && sameRecord(value.ci, amendment.ciRepair.ci) &&
+            value.checkpoint.digest === digest(context.checkpoint) && value.amendment.id === currentOutcome.correction?.proposal.id &&
+            value.reviewedAt === closure.reviewedAt && value.companionStatus === 'PREPARED';
+        case 'snapshot_ci_restart_host_receipt':
+          return amendment && currentIdentity(value.identity) && sameRecord(value.ci, amendment.ciRepair.ci) &&
+            value.receiptBytesDigest === currentOutcome.candidate.receipt && value.checkpoint.digest === digest(context.checkpoint) &&
+            sameRecord(value.evidence, checkpoint.evidence) && sameRecord(value.workspace, context.checkpoint.workspace_receipt_ref) && stoppedRoles();
+        case 'live_goal_control':
+          return observedGoal && known(observedGoal) && value.repository === repository && value.goal_issue === task.goal.issue &&
+            value.goal_revision === task.goal.revision && value.goal_control_digest === task.goal.control;
+        case 'human_approval':
+        case 'resolved_framework_dependencies':
+        case 'task_dependencies_satisfied':
+          // Static independent approvals (goal, census, policy and allocation
+          // authority) can be supplied only as exact binding digests under the
+          // signed foreground manifest. The dynamic ports above cannot be
+          // satisfied by a manifest assertion.
+          return Object.hasOwn(staticAttestations, boundary) && staticAttestations[boundary].includes(sha256(canonicalJson(value, 1024 ** 2)));
+        default:
+          return false;
+      }
+    } catch { return false; }
+  };
+  return Object.freeze(host);
 }
 
 // The role launch itself needs a distinct, signed operator/reviewer grant.
@@ -358,6 +1187,13 @@ export async function openLocalRoles({ implementation, review, python, runner, c
     'LOCAL_ACTIVATION_UNVERIFIED');
   require([implementation, review].every(({ expiresAt }) => positive(expiresAt) && expiresAt <= approved.expiresAt),
     'LOCAL_ACTIVATION_EXPIRED');
+  const providerSessions = [implementation.providerSession, review.providerSession];
+  require(providerSessions.every((session, index) => fields(session, 'principal provider authDigest evidence') &&
+    typeof session.principal === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(session.principal) &&
+    session.provider === [implementation, review][index].runtime.provider && /^[a-f0-9]{64}$/.test(session.authDigest) &&
+    typeof session.evidence?.id === 'string' && /^[a-f0-9]{64}$/.test(session.evidence.digest)) &&
+    providerSessions[0].principal !== providerSessions[1].principal && providerSessions[0].authDigest !== providerSessions[1].authDigest,
+  'LOCAL_PROVIDER_SESSION_UNVERIFIED');
   require(!processInventory().some(({ uid }) => uids.includes(uid)), 'LOCAL_ROLE_ACCOUNT_BUSY');
   for (const pin of [python, runner, implementation.runtime.cli, review.runtime.cli]) {
     protectedPath(pin.path, uids);
@@ -372,7 +1208,7 @@ export async function openLocalRoles({ implementation, review, python, runner, c
     for (const [role, selected] of Object.entries({ implementation, review })) {
       const runtime = selected.runtime;
       const config = { role, uid: selected.uid, home: runtime.home, codexHome: runtime.codexHome, cwd: runtime.cwd,
-        cli: runtime.cli.path, cliDigest: runtime.cli.digest, configDigest: runtime.config.digest,
+        cli: runtime.cli.path, cliDigest: runtime.cli.digest, configDigest: runtime.config.digest, authDigest: selected.providerSession.authDigest,
         model: runtime.profile.model, reasoning: runtime.profile.reasoning, schema: runtime.schema?.path ?? null,
         schemaDigest: runtime.schema?.digest ?? null, expiresAt: selected.expiresAt,
         maxStarts: approved.mode === 'bounded-qualification' ? 2 : 3,
@@ -425,11 +1261,11 @@ export function isLocalRoleSession(session) {
 // Only the signed, actual dedicated-role session may carry terminal bills
 // between its bounded turns. A fresh session starts with an empty set.
 export function pendingLocalBills(session) {
-  return [...(pendingCanaryBills.get(session) ?? [])];
+  return [...(pendingCanaryBills.get(session) ?? offlineBillingSessions.get(session)?.pending ?? [])];
 }
 
 export function canCarryLocalPendingBills(session) {
-  return pendingCanaryBills.has(session);
+  return pendingCanaryBills.has(session) || offlineBillingSessions.has(session);
 }
 
 export function localPilotAuthority(session) {
@@ -472,13 +1308,13 @@ export function verifyLocalPilotRequest(session, request) {
 }
 
 export function retainLocalPendingBill(session, reservationId) {
-  const pending = pendingCanaryBills.get(session);
+  const pending = pendingCanaryBills.get(session) ?? offlineBillingSessions.get(session)?.pending;
   require(pending && typeof reservationId === 'string' && pending.size < 4, 'LOCAL_BILLING_SCOPE');
   pending.add(reservationId);
 }
 
 export function verifyLocalMediatorAdmission(session, { runtime, task, host, prospective = false }) {
-  require(canCarryLocalPendingBills(session), 'LOCAL_ROLE_SESSION_UNVERIFIED');
+  require(isLocalRoleSession(session) && pendingCanaryBills.has(session), 'LOCAL_ROLE_SESSION_UNVERIFIED');
   const role = session.implementation;
   const authority = roleAuthorities.get(session);
   require(role.observeRunner().length === 1 && !role.turn && role.config.cwd === runtime.cwd &&
@@ -837,11 +1673,12 @@ export async function verifyProspectiveLocalRepair(session, { runtime, task, hos
   require(fields(proof, 'status capability head refs') && proof.status === 'prospective-repair-verified' &&
     proof.capability === repair.capability.digest && proof.head === task.head && validPreflightRefs(proof.refs, task),
   proof.reason ?? 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  repair.prospective = true;
 }
 
 export function bindSavedLocalRepair(session, issue) {
   const repair = localRepairCapabilities.get(session);
-  require(repair && !repair.saved && repair.record.expiresAt > Date.now() && issue.number === repair.record.issue &&
+  require(repair?.prospective === true && !repair.saved && repair.record.expiresAt > Date.now() && issue.number === repair.record.issue &&
     issue.state === 'open' && issue.kind === 'issue' && issue.evidence.digest === repair.record.amendment.body &&
     sha256(issue.body) === repair.record.amendment.body, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
   repair.saved = true;

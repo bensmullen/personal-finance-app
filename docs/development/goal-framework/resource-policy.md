@@ -12,6 +12,8 @@ Use the approved deadline and stable goal/task lineage across issues, threads, r
 
 Reserve CPU millicores, memory MiB, process slots, disk MiB, CI runner-minutes and test/browser slots. Keep live allocations until terminal proof. CI minutes also have a lifetime ledger cap. Recheck foreground app development and UAT before reserve and start. Zero CI minutes or test slots excludes that activity from the admitted workload. Hold the cleanup allocation inside the same run liability and admitted call envelope. Reconciliation remains available when admissions are exhausted. Separate paid cleanup or diagnostic work needs its own admission.
 
+For the bounded GF-07 foreground canary, the existing ledger checks the full initial worker/reviewer and prospective repair worker/reviewer allowance before the first model admission. This read-only capacity calculation uses the existing account, goal, task, call, repair and host limits and includes each proposed turn's conservative liability. Each actual turn then reserves its own intent under the existing ledger lock. A completed, independently drained turn with unavailable provider billing retains its estimated ceiling plus cleanup reserve (`billed: null`). Continuation within the same independently activated lineage is bounded by that retained liability and the signed allowance. Reopening an activation or starting a new lineage requires independent reconciliation of outstanding bills.
+
 ## Admission and recovery
 
 The host supplies bounded, redacted records and an independently implemented verifier that returns literal true for authenticated facts. Keep credentials, provider payloads, raw conversations and household data outside the ledger.

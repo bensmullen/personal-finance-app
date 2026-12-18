@@ -77,7 +77,12 @@ The approved #369 exception within wave 5 permits one foreground, isolated
 nonfinancial qualification lineage after independent exact-head review and
 merge, independently observed native enforcement, and task-specific live
 admission. It covers at most two worker turns, including one independently
-reviewed same-issue repair under the original signed delegation. The original
+reviewed same-issue repair under the original signed delegation. Use the
+operator-owned foreground entrypoint with two dedicated standard accounts,
+private host credentials, independently checked native enforcement and a
+durable used-admission marker. Unknown process drainage, publication, saved
+issue acknowledgement or provider liability requires a hold and independent
+reconciliation. The original
 GF-06 dependencies for full P3 exit and P4 remain in wave 6. Measure operator
 launches, routine PM interventions, review latency, usage and settlement on
 the comparable canary evidence before widening activation.

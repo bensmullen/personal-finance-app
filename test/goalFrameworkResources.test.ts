@@ -97,6 +97,22 @@ const stopped = (reservation_id: string) => ({ reservation_id, native_run_id: "n
   outcome: "stopped", evidence: ref("proved-stopped") });
 
 describe("shared resource ledger", () => {
+  it("previews the whole bounded foreground lineage without reserving future turns or resetting liability", () => {
+    const f = ledgerFixture();
+    const plan = (estimated: number) => [0, 1].flatMap((ordinal) => ["implementation", "review"].map((operation) => {
+      const run = reservation(`${operation}-${ordinal}`, 1, estimated);
+      return { ...run, operation, attempt: operation === "implementation" && ordinal === 1 ? "repair" : "initial",
+        pilot: true, fence: "gf-supervised-exec", reservation: { ...run.reservation, task_revision: ordinal + 1 } };
+    }));
+    const before = f.ledger.summary();
+    expect(f.ledger.previewSupervisedLineage(plan(2))).toBe(true);
+    expect(f.ledger.summary()).toEqual(before);
+    expect(() => f.ledger.previewSupervisedLineage(plan(4))).toThrow("PILOT_EXHAUSTED");
+    expect(f.ledger.summary()).toEqual(before);
+    const denied = ledgerFixture({ verify: (boundary) => boundary !== "resource_pilot_lineage_plan" });
+    expect(() => denied.ledger.previewSupervisedLineage(plan(2))).toThrow("resource_pilot_lineage_plan");
+  });
+
   it("serializes concurrent goals and combines Work and Codex in the same headroom calculation", () => {
     let contender: (() => void) | undefined;
     const f = ledgerFixture({ verify: (boundary) => {

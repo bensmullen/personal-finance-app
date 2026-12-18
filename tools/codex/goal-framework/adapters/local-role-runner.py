@@ -76,6 +76,23 @@ def pin(raw, digest, executable=False):
     return str(path)
 
 
+def verify_provider_session(cfg):
+    # The independent launch signature pins the dedicated account's private
+    # provider login. Read its bytes only inside that account and communicate
+    # failure through the closed runner protocol, never through stdout.
+    path = absolute(str(Path(cfg["codexHome"]) / "auth.json"))
+    require(re.fullmatch(r"[a-f0-9]{64}", cfg["authDigest"]))
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        require(stat.S_ISREG(before.st_mode) and before.st_uid == cfg["uid"] and before.st_nlink == 1 and
+                not before.st_mode & 0o077 and 0 < before.st_size <= 128 * 1024)
+        data = stream.read(128 * 1024 + 1)
+        after = os.fstat(stream.fileno())
+        require(len(data) == before.st_size and hashlib.sha256(data).hexdigest() == cfg["authDigest"] and
+                (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns))
+
+
 def write(frame):
     data = json.dumps(frame, separators=(",", ":")).encode() + b"\n"
     require(len(data) <= FRAME_LIMIT)
@@ -91,7 +108,7 @@ def write(frame):
 
 
 def configure(raw):
-    cfg = record(raw, "role uid home codexHome cwd cli cliDigest configDigest model reasoning schema schemaDigest expiresAt maxStarts protectedRoots privateRoots")
+    cfg = record(raw, "role uid home codexHome cwd cli cliDigest configDigest authDigest model reasoning schema schemaDigest expiresAt maxStarts protectedRoots privateRoots")
     require(cfg["role"] in {"implementation", "review"} and type(cfg["uid"]) is int and
             cfg["uid"] == os.getuid() == os.geteuid() and cfg["uid"] > 0 and
             re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", cfg["model"]) and
@@ -109,6 +126,7 @@ def configure(raw):
                 not os.access(cwd.parent, os.W_OK))
     cfg["cli"] = pin(cfg["cli"], cfg["cliDigest"], executable=True)
     pin(str(codex_home / "config.toml"), cfg["configDigest"])
+    verify_provider_session(cfg)
     if cfg["role"] == "review":
         cfg["schema"] = pin(cfg["schema"], cfg["schemaDigest"])
     else:
@@ -127,6 +145,12 @@ def verify_read_only(cfg):
     count = 0
     deadline = time.monotonic() + 5
     require(all(not any(os.access(path, mode) for mode in (os.R_OK, os.W_OK, os.X_OK)) for path in cfg["privateRoots"]))
+    # A reviewer must be able to inspect the exact candidate checkout and the
+    # pinned source. Refuse a configuration that merely hides the target from
+    # the reviewer while offering a read-only source checkout.
+    if cfg["role"] == "review":
+        require(all(os.access(path, os.R_OK | os.X_OK) for path in cfg["protectedRoots"]
+                    if path not in cfg["privateRoots"]))
     for raw in [cfg["cwd"], *cfg["protectedRoots"]]:
         root = Path(raw)
         for parent in (root, *root.parents):
@@ -257,6 +281,9 @@ def serve(cfg):
                                     type(message["cleanupMs"]) is int and 0 < message["cleanupMs"] <= 10000)
                             pin(cfg["cli"], cfg["cliDigest"], executable=True)
                             pin(str(Path(cfg["codexHome"]) / "config.toml"), cfg["configDigest"])
+                            verify_provider_session(cfg)
+                            if cfg["role"] == "review":
+                                pin(cfg["schema"], cfg["schemaDigest"])
                             cwd = absolute(cfg["cwd"])
                             require(cwd.is_dir() and cwd.stat().st_uid != cfg["uid"] and not os.access(cwd, os.W_OK))
                             verify_read_only(cfg)
