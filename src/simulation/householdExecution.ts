@@ -201,7 +201,10 @@ export interface HouseholdKernelParticipant {
 
 // Only a built-in prepare call inside this execution may use the scheduler's
 // opening and release admissions. Standalone prepare calls admit their own history.
-interface HouseholdPreparationAttempt { readonly hasExternalParticipants: boolean }
+interface HouseholdPreparationAttempt {
+  readonly hasExternalParticipants: boolean;
+  readonly runContext: RunContext;
+}
 const ownedParticipantInputs = new WeakMap<object, HouseholdPreparationAttempt>();
 let mixedExecutionFork: Parameters<Parameters<typeof registerMedicareExecutionFork>[1]>[0];
 registerMedicareExecutionFork("household", fork => { mixedExecutionFork = fork; });
@@ -478,7 +481,7 @@ const runCompiledHouseholdProjectionInternal = (
   const mixedMode = participants.some(isMixedMedicareAuthorityParticipant);
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant) &&
     (!mixedMode || !isDomainMechanicsParticipant(participant))));
-  const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
+  const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0, runContext });
   const participantIds = new Set(participants.map(participant => participant.id));
   const countParticipantWork = (counts: Readonly<Record<string, number>>) => performance.counters(counts);
   const { dispatch, validateDueBinding, hasInvalidBinding } = planPremiumGuardDispatch(participants,
@@ -1672,10 +1675,12 @@ const collectHouseholdForecastSummary = (
   } finally {
     performance.finish();
   }
+  if (!privateComparison) {
+    observeFsaCashRunSources(kernel.executable.participants, runContext);
+  }
   if (!privateComparison && (verifyMedicareRelease || verifyConsumerDebtRelease)) {
     verifyMedicareRelease?.();
     verifyConsumerDebtRelease?.();
-    if (verifyMedicareRelease) observeFsaCashRunSources(kernel.executable.participants, runContext);
     observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
   }
   return forecast;

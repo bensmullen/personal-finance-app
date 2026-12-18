@@ -10,7 +10,7 @@ import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, fsaScopeId, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
 import type { FsaYearChainBundle } from "../../health/fsa/yearChain/index.js";
-import { qualifiedFsaCloseoutPin, requalifyFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
+import { qualifiedFsaCloseoutPaidTimes, qualifiedFsaCloseoutPin, requalifyFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
 import type { FsaEventContext, FsaEventReference, FsaRestrictedEffect, QualifiedFsaEvent } from "./contracts.js";
 
 interface FsaEventStamp {
@@ -76,6 +76,7 @@ export function registerFsaRestrictedOriginalPublisher(publisher: FsaRestrictedO
         !requalifyFsaCloseout(result.original.closeout, query.context, civilDate(context.eventAt.slice(0, 10))))
       return invalid("closeout requires independently checked year-chain originals");
     const sourceDigest = result && fsaRestrictedOriginalDigest(result.original);
+    const paidTimes = result?.original.kind === "close" ? qualifiedFsaCloseoutPaidTimes(result.original.closeout) : undefined;
     const response = immutableConfiguration(result);
     if (!response || response.completeThrough !== context.dataCutoff) return invalid("incomplete source frontier");
     const { original } = response;
@@ -84,12 +85,13 @@ export function registerFsaRestrictedOriginalPublisher(publisher: FsaRestrictedO
         original.publishedAt > context.asOf || original.knownAt > context.dataCutoff ||
         (sourceDigest !== reference.digest && (original.kind !== "close" || digest(original) !== reference.digest)))
       return invalid("withdrawn, changed or unavailable source revision");
-    return qualify(original, reference.scope, query.context, paycheck);
+    return qualify(original, reference.scope, query.context, paycheck, paidTimes);
   });
 }
 
 function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scope"],
-  context: FsaEventContext, paycheck?: HouseholdBankEventContext): QualifiedFsaEvent {
+  context: FsaEventContext, paycheck?: HouseholdBankEventContext,
+  paidTimes?: ReturnType<typeof qualifiedFsaCloseoutPaidTimes>): QualifiedFsaEvent {
   const request = original.kind === "close" ? original.closeout.inputs.prior
     : original.kind === "payroll" ? original.request.request : original.request;
   const { plan } = request;
@@ -100,29 +102,14 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
   if (evaluation.entitlementCoverage !== "complete" || evaluation.yearEndCoverage !== "complete" || !evaluation.entitlement)
     return invalid("incomplete plan, law or evaluation");
   const currentClaim = original.kind === "reimbursement" ? original.medicalProofId : undefined;
-  const { postedFunding, settledClaims } = financialHistory(request, evaluation, currentClaim);
-  const paidOriginals = request.receipts.flatMap(row => row.payment.status === "paid" ? [{
-    expensePaymentId: row.payment.paymentRef, receiptId: row.receiptId, memberId: row.memberId, payeeId: row.payeeId,
-    paidAt: row.payment.paidAt, amount: row.payment.amount,
-  }] : []);
-  const pending = new Set(request.receipts.filter(row => row.reimbursement?.status === "pending").map(row => row.proofId));
-  let currentReserved = zero, priorReserved = zero;
-  for (const claim of evaluation.claims) {
-    if (!pending.has(claim.proofId)) continue;
-    for (const allocation of claim.allocations) {
-      if (allocation.planYearId === plan.planYearId) currentReserved = currentReserved.plus(allocation.amount);
-      else priorReserved = priorReserved.plus(allocation.amount);
-    }
-  }
   const base = { planDigest: stablePlanDigest(plan), legacyPlanDigest: digest(plan),
-    openingTransfer: request.priorCarryover, postedFunding, settledClaims, paidOriginals,
-    reservations: { current: currentReserved, prior: priorReserved },
+    openingTransfer: request.priorCarryover, ...financialHistory(request, evaluation, currentClaim),
     baseline: { employeeElection: plan.annualElection, employerElection: plan.employerContribution,
       employeeFunded: zero, employerFunded: zero, currentRemaining: plan.annualElection.plus(plan.employerContribution),
       priorRemaining: request.priorCarryover?.amount ?? zero } };
 
   if (original.kind === "open") {
-    if (date < plan.period.start || date >= plan.period.endExclusive || postedFunding.length || settledClaims.length)
+    if (date < plan.period.start || date >= plan.period.endExclusive || base.postedFunding.length || base.settledClaims.length)
       return invalid("opening cannot manufacture actual funding or a historical reimbursement");
     return { ...base, effect: { kind: "open", transferId: request.priorCarryover?.transferId ?? null } };
   }
@@ -156,6 +143,7 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
     return { ...base, effect: { kind: "close", forfeiture: disposition.forfeiture, transfer: null } };
   }
   const { closeout, transferEvidence } = original;
+  if (!paidTimes) return invalid("closeout requires exact independently sourced paid instants");
   if (closeout.proposalCoverage !== "complete" || date < closeout.closeDueAt || !closeout.closingEntitlement)
     return invalid("closeout has unexpired runout, unsettled claims or incomplete plan terms");
   let transfer: Extract<FsaRestrictedEffect, { kind: "close" }>["transfer"] = null;
@@ -170,17 +158,33 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
       effectiveAt: closeout.effectiveAt, sourceClosingEntitlement: closeout.closingEntitlement, planCap: law.planCap,
       legalCap: law.legalCap, amount: closeout.proposedCarryover, yearEndKind: "carryover", finalized: true, evidence: transferEvidence };
   }
-  return { ...base, effect: { kind: "close", forfeiture: closeout.proposedForfeiture, transfer },
+  return { ...base, paidTimes: paidTimes.prior, effect: { kind: "close", forfeiture: closeout.proposedForfeiture, transfer },
     successor: { planDigest: stablePlanDigest(closeout.inputs.successor.plan),
-      ...financialHistory(closeout.inputs.successor, closeout.evaluations.successor) } };
+      ...financialHistory(closeout.inputs.successor, closeout.evaluations.successor), paidTimes: paidTimes.successor } };
 }
 
 function financialHistory(request: FsaRequest, evaluation: ReturnType<typeof evaluateFsa>, excludeClaim?: string) {
+  const paidOriginals = request.receipts.flatMap(row => row.payment.status === "paid" ? [{
+    expensePaymentId: row.payment.paymentRef, receiptId: row.receiptId, memberId: row.memberId, payeeId: row.payeeId,
+    paidAt: row.payment.paidAt, amount: row.payment.amount,
+  }] : []);
+  const pending = new Set(request.receipts.filter(row => row.reimbursement?.status === "pending").map(row => row.proofId));
+  let currentReserved = zero, priorReserved = zero;
+  for (const claim of evaluation.claims) {
+    if (!pending.has(claim.proofId)) continue;
+    for (const allocation of claim.allocations) {
+      if (allocation.planYearId === request.plan.planYearId) currentReserved = currentReserved.plus(allocation.amount);
+      else priorReserved = priorReserved.plus(allocation.amount);
+    }
+  }
   return {
+    paidOriginals, reservations: { current: currentReserved, prior: priorReserved },
     postedFunding: request.payroll.flatMap(row => row.status === "previously_posted" && row.postingRef
       ? [{ contributionId: row.contributionId, postingRef: row.postingRef, amount: row.amount }] : []),
     settledClaims: evaluation.claims.flatMap(claim => claim.settlementId && claim.proofId !== excludeClaim
-      ? [{ medicalProofId: claim.proofId, settlementId: claim.settlementId, amount: claim.grossAmount }] : []),
+      ? [{ medicalProofId: claim.proofId, settlementId: claim.settlementId, amount: claim.grossAmount,
+        current: claim.allocations.find(row => row.planYearId === request.plan.planYearId)?.amount ?? zero,
+        prior: claim.allocations.find(row => row.planYearId === request.priorCarryover?.from.planYearId)?.amount ?? zero }] : []),
   };
 }
 
@@ -188,13 +192,14 @@ function qualifyPayroll(original: Extract<FsaRestrictedOriginal, { kind: "payrol
   context: FsaEventContext, paycheck: HouseholdBankEventContext | undefined,
   base: Omit<QualifiedFsaEvent, "effect">): QualifiedFsaEvent {
   const { request, contributions, journals } = original;
+  const byContribution = new Map(contributions.map(row => [row.contribution.contributionId, row]));
+  const byJournal = new Map(journals.map(row => [canonicalSerialize(row.ref), row.transaction]));
   if (contributions.length !== request.request.payroll.length ||
-      new Set(contributions.map(row => row.contribution.contributionId)).size !== contributions.length ||
-      new Set(journals.map(row => digest(row.ref))).size !== journals.length)
+      byContribution.size !== contributions.length || byJournal.size !== journals.length)
     return invalid("ambiguous payroll source inventory");
   const originals: FsaPayrollOriginals = { request: () => request,
-    contribution: id => contributions.find(row => row.contribution.contributionId === id),
-    journal: ref => journals.find(row => same(row.ref, ref))?.transaction };
+    contribution: id => byContribution.get(id),
+    journal: ref => byJournal.get(canonicalSerialize(ref)) };
   const decision = proposeFsaPayrollBindings({ scope, context, originals });
   const row = originals.contribution(original.contributionId);
   const binding = decision.bindings.find(item => item.contributionId === original.contributionId);

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, cloneAuthoritativeState,
-  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState,
+  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState, materializeExecutionState,
   requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { domainId } from "../../../../src/identity/index.js";
@@ -14,7 +14,7 @@ import { canonicalSerialize, createInputFingerprint } from "../../../../src/simu
 import { applyHouseholdExecutionOverlay, runHouseholdKernel, replayHouseholdForecastWindow, type HouseholdKernelParticipant } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
-import { attachFsaCash, createFsaCashParticipant, FsaCashIncomplete, fsaCashSourceFingerprint,
+import { attachFsaCash, createFsaCashParticipant, createRunBoundFsaCashParticipant, FsaCashIncomplete, fsaCashSourceFingerprint,
   fsaMedicalServiceDigest, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer, fsaCashInventoryDigest, registerFsaCashRunPublisher,
   verifyFsaCashExpenseIndependence, type FsaCashSource, type FsaCashInventory } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
@@ -120,6 +120,10 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     expect(authoritativeFsaRestrictedPlan(result.state, original)?.balance).toMatchObject({
       employeeFunded: money("0"), currentRemaining: money("800"),
     });
+    for (const state of [materializeExecutionState(result.state), cloneAuthoritativeState(result.state)])
+      expect(authoritativeFsaRestrictedPlan(state, original)?.balance.currentRemaining).toEqual(money("800"));
+    const missing = { ...result.state, d2PostedTransactions: {} };
+    expect(() => authoritativeFsaRestrictedPlan(missing, original)).toThrow();
   });
   it("binds a cash-only canonical forecast and replays the reimbursement month through the application", () => {
     const raw = createSyntheticPersonalDraft();
@@ -145,6 +149,7 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     } };
     const result = runPersonalHouseholdForecast(model, request);
     if (result.status === "unavailable") throw new Error(result.message);
+    expect(result.status, JSON.stringify(result.diagnostics)).toBe("completed");
     expect(result.requiresHealthSourceObservation).toBe(true);
     expect(result.points.map(point => point.cash.amount)).toEqual(["500", "1500"]);
     const coldPoint = structuredClone(result.points[1]!);
@@ -153,6 +158,70 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     inventory.set(published.sourceId, { ...published, sources: [] });
     expect(runPersonalHouseholdForecast(model, request).status).toBe("unavailable");
     expect(() => inspectMonthlyMoney(result.points[1]!, model)).toThrow();
+  });
+
+  it("uses the actual full run for both engines and portable monthly replay", () => {
+    const f = fixture(), s = admit(source());
+    const published: FsaCashInventory = { status: "complete", sourceId: "two-months", revision: "1", sources: input(s).sources,
+      scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: "synthetic-model", run: {
+        runId: f.context.runId, scenarioId: f.context.scenarioId, asOf: f.context.asOf, dataCutoff: f.context.dataCutoff,
+        simulationStart: f.context.simulationStart, simulationEnd: f.context.simulationEnd,
+      } } };
+    inventory.set(published.sourceId, published);
+    const participant = createRunBoundFsaCashParticipant({ scope: published.scope, reference: {
+      version: "fsa-cash-run-reference/v1", publisherId: "synthetic-fsa-inventory", sourceId: published.sourceId,
+      revision: published.revision, digest: fsaCashInventoryDigest(published),
+    } });
+    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [participant] });
+    const summary = runHouseholdKernel({ kernel, runContext: f.context });
+    const detail = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+    const reference = runReference({ compiled: kernel.executable, runContext: f.context });
+    for (const result of [summary, detail, reference]) {
+      expect(result.status, JSON.stringify(result.diagnostics)).toBe("completed");
+      expect(result.periods).toHaveLength(2);
+      expect(result.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    }
+    expect(reference.periods.map(p => p.transactions.map(tx => tx.type))).toEqual([
+      ["fsa_medical_expense_payment"], ["fsa_expense_reimbursement"],
+    ]);
+    const selected = detail.periods[1]!.period;
+    const artifact = createPortableHouseholdReplayArtifact(summary);
+    const restored = restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)));
+    for (const forecast of [summary, restored]) {
+      const replay = replayHouseholdForecastWindow(forecast, selected);
+      expect(replay.periods).toEqual(detail.periods.slice(1));
+      expect(replay.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    }
+    const foreign = { ...f.context, runId: domainId("run", "43910000-0000-4000-8000-000000000099") };
+    expect(() => runHouseholdKernel({ kernel, runContext: foreign })).toThrow(/different run boundary/);
+    expect(() => runReference({ compiled: kernel.executable, runContext: foreign })).toThrow(/different run boundary/);
+    inventory.set(published.sourceId, { ...published, sources: [] });
+    expect(() => replayHouseholdForecastWindow(summary, selected)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+  });
+
+  it("retains only the committed monthly prefix for an independently published conflicting deposit", () => {
+    const f = fixture(), raw = source("run-prefix");
+    const s = admit({ ...raw, deposit: { ...raw.deposit, bankCashBefore: money("499.99") } });
+    const published: FsaCashInventory = { status: "complete", sourceId: "run-prefix", revision: "1", sources: input(s).sources,
+      scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: "synthetic-prefix", run: {
+        runId: f.context.runId, scenarioId: f.context.scenarioId, asOf: f.context.asOf, dataCutoff: f.context.dataCutoff,
+        simulationStart: f.context.simulationStart, simulationEnd: f.context.simulationEnd,
+      } } };
+    inventory.set(published.sourceId, published);
+    const participant = createRunBoundFsaCashParticipant({ scope: published.scope, reference: {
+      version: "fsa-cash-run-reference/v1", publisherId: "synthetic-fsa-inventory", sourceId: published.sourceId,
+      revision: published.revision, digest: fsaCashInventoryDigest(published),
+    } });
+    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [participant] });
+    for (const result of [runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" }),
+      runReference({ compiled: kernel.executable, runContext: f.context })]) {
+      expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
+      expect(result.diagnostics.some(d => d.severity === "error")).toBe(true);
+      expect(result.periods).toHaveLength(1);
+      expect(result.state.accounts[ids.bank]?.cash).toEqual(money("500"));
+      expect(Object.keys(result.state.d2SettlementReceipts ?? {})).toHaveLength(0);
+    }
   });
 
   it("rejects a legacy $200 reimbursement around a $1000 restricted opening and on cold import", () => {

@@ -342,8 +342,15 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     else Object.values(v).forEach(visit);
   };
   visit(raw); if (s.yearChain) visit(s.yearChain);
+  const publications = new Map<string, FsaCashSource["provenance"][number][]>();
+  for (const publication of s.provenance) {
+    const key = canonicalSerialize(publication.evidence);
+    const rows = publications.get(key) ?? [];
+    rows.push(publication);
+    publications.set(key, rows);
+  }
   for (const e of evidence) {
-    const matches = s.provenance.filter(p => same(p.evidence, e));
+    const matches = publications.get(canonicalSerialize(e)) ?? [];
     if (matches.length !== 1) reject("Every raw source needs one exact independent publication/availability record");
     stamp(matches[0]!, d.settledAt, context);
     if (matches[0]!.knownAt.slice(0, 10) < e.asOf) reject("Evidence predates its source as-of");

@@ -473,7 +473,7 @@ const runCompiledHouseholdProjectionInternal = (
     : participants.filter(participant => !isMixedMedicareAuthorityParticipant(participant));
   const externalParticipants = new Set(additional.filter(participant =>
     !isOwnedHouseholdCallbackParticipant(participant) && !isDomainMechanicsParticipant(participant)));
-  const attempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0 });
+  const attempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0, runContext });
   const withWriter = <T extends { readonly state: AuthoritativeState }>(opening: AuthoritativeState, period: Period, execute: (state: AuthoritativeState) => T): T => {
     if (medicare === undefined) return execute(opening);
     const fork = mixedExecutionFork(medicare, runContext, opening, period.start);

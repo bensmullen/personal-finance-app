@@ -7,7 +7,7 @@ import { calculationTraceId, calculationTraceRef } from "../../../../src/lineage
 import { contributionCharacters } from "../../../../src/rules/contribution2026.js";
 import { applyD2SettlementAtomically, applyFsaRestrictedStateEventAtomically, applyRestrictedFsaMedicalOriginalAtomically, authoritativeCheckpointDelta,
   authoritativeFsaOpeningTransfer, authoritativeFsaRestrictedPlan, cloneAuthoritativeState,
-  createAuthoritativeState, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
+  createAuthoritativeState, materializeExecutionState, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
 import { fsaScopeId, type FsaIdentity, type FsaPlan, type FsaReceipt, type FsaRequest } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, type FsaOriginalContribution } from "../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
 import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
@@ -16,7 +16,7 @@ import { fsaPayrollExpenseId, fsaRestrictedOriginalDigest, registerFsaRestricted
 import type { FsaEventReference } from "../../../../src/simulation/d2/integration/healthShared/contracts.js";
 import { registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { originalRegistration, originalTransaction, qualifyFsaCashOriginal, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
-import { registerFsaYearChainOriginalProvider, type FsaYearOriginalInventory, type FsaYearOriginalRole,
+import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYearOriginalRole,
   type FsaYearOriginalRoles } from "../../../../src/simulation/d2/health/fsa/yearChain/originalBinding/index.js";
 import { registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider,
@@ -62,9 +62,15 @@ function fixture(key: string, ownBank: boolean, options: {
   readonly missingLaw?: boolean; readonly missingFunding?: boolean; readonly highFsa?: boolean; readonly zeroFsa?: boolean;
   readonly incomeContributionExclusion?: string;
   readonly lifecycle?: boolean;
+  readonly extendedLifecycle?: boolean;
   readonly noPremium?: boolean;
+  readonly noWithholding?: boolean;
+  readonly zeroNet?: boolean;
+  readonly invalidSigned?: "missing_original" | "different_original" | "missing_final" | "different_final";
+  readonly measureSourceWork?: boolean;
 } = {}) {
-  const cutoff = options.lifecycle ? instant("2027-04-01T23:59:59.999Z") : instant("2026-01-31T23:59:59.999Z");
+  const cutoff = options.extendedLifecycle ? instant("2028-04-01T23:59:59.999Z") :
+    options.lifecycle ? instant("2027-04-01T23:59:59.999Z") : instant("2026-01-31T23:59:59.999Z");
   const receivingOwner = ownBank ? person : household;
   const rule = taxRule(1, { jurisdiction, effectiveFrom: start, effectiveUntil: instant("2027-01-01T00:00:00.000Z"),
     income: { ...taxRule().income!, standardDeduction: money("0") },
@@ -75,12 +81,16 @@ function fixture(key: string, ownBank: boolean, options: {
     scheduledAt: payday, semanticEffectType: "income-recognition", economicTargetId: incomeId });
   const context = { runId: runContext.runId, eventId: transactionId, eventAt: payday, asOf: cutoff, dataCutoff: cutoff,
     householdId: household, personId: person, bankAccountId: bank, direction: "credit" as const };
+  const employmentId = `job:${employer}`;
   const plan = coverage("synthetic-premium", "2026-01-01", "2026-02-01", "2026-01-15", employer);
   const premiumPlan = { ...plan, quote: { ...plan.quote, gross: money("1000"), member: money("300"), employer: money("700") } };
   const raw = payroll(premiumPlan, payday);
   const election = { ...raw.facts.withholding[0]!.election, incomeId,
     calculation: { kind: "fixed" as const, amount: money("150") } };
-  const withholding = [election];
+  const withholding = options.noWithholding ? [] : [election];
+  const withheld = money(options.noWithholding ? "0" : "150");
+  const originalNet = gross.minus(money("100")).minus(withheld).minus(money(options.noPremium ? "0" : "300"));
+  const fsaAmount = options.zeroNet ? originalNet : money(options.highFsa ? "1450.01" : options.zeroFsa ? "0" : "100");
   const allocation: PayrollContributionAllocation = {
     id: "retirement", priority: 1, accountId: retirement, positionId: position,
     calculation: { kind: "fixed", amount: money("100") }, vestedFraction: "1",
@@ -96,28 +106,30 @@ function fixture(key: string, ownBank: boolean, options: {
   const traceRefs = [
     calculationTraceRef(calculationTraceId(`payroll:${transactionId}:gross:${incomeId}`),
       allocation.policy.limits.map(binding => domainId("tax-rule", binding.ruleId))),
-    calculationTraceRef(calculationTraceId(`payroll:withholding:${election.id}:income:${incomeId}:owner:${person}:employer:${employer}:occurrence:${occurrenceId}:year:2026:jurisdiction:${jurisdiction}:provenance:${election.provenance}`)),
+    ...withholding.map(e => calculationTraceRef(calculationTraceId(`payroll:withholding:${e.id}:income:${incomeId}:owner:${person}:employer:${employer}:occurrence:${occurrenceId}:year:2026:jurisdiction:${jurisdiction}:provenance:${e.provenance}`))),
   ];
   const tx = { id: transactionId, date: payday, type: "payroll_income", traceRefs };
-  const cash = (amount: string) => createAccountingLeg({ type: "cash", posting: "debit", accountId: bank, amount: money(amount), cashFlowClass: "operating" });
+  const cash = (amount: ReturnType<typeof money>) => createAccountingLeg({ type: "cash", posting: "debit", accountId: bank, amount, cashFlowClass: "operating" });
   const income = createAccountingLeg({ type: "income", posting: "credit", amount: gross });
   const assets = [
     createAccountingLeg({ type: "asset", posting: "debit", entityId: position, amount: money("100"), quantity: Quantity.parse("1", SHARE) }),
-    createAccountingLeg({ type: "asset", posting: "debit", entityId: credit.creditPositionId, amount: money("150"),
-      quantity: Quantity.parse("150", Unit.of("usd_tax_credit")) }),
+    ...(options.noWithholding ? [] : [createAccountingLeg({ type: "asset", posting: "debit", entityId: credit.creditPositionId, amount: money("150"),
+      quantity: Quantity.parse("150", Unit.of("usd_tax_credit")) })]),
   ];
   const premium = createAccountingLeg({ type: "expense", posting: "debit", entityId: expenseId, amount: money("300") });
   const deductions = options.noPremium ? assets : [...assets, premium];
-  const noFsa = createAccountingTransaction({ ...tx, legs: [...deductions, cash(options.noPremium ? "1750" : "1450"), income] });
+  const noFsa = createAccountingTransaction({ ...tx, legs: [...deductions, cash(originalNet), income] });
   const template = employee();
   if (template.row.funding.kind !== "employee") throw new Error("Expected employee fixture");
   const fsaExpense = createAccountingLeg({ type: "expense", posting: "debit",
-    entityId: fsaPayrollExpenseId(scope, template.row.claimId), amount: money("100") });
-  const final = options.zeroFsa ? noFsa : createAccountingTransaction({ ...tx,
-    legs: [...deductions, fsaExpense, cash(options.noPremium ? "1650" : "1350"), income] });
+    entityId: fsaPayrollExpenseId(scope, template.row.claimId), amount: fsaAmount });
+  const finalNet = originalNet.minus(fsaAmount);
+  // The over-capacity case cannot have a valid independently signed final.
+  const final = options.highFsa || options.zeroFsa ? noFsa : createAccountingTransaction({ ...tx,
+    legs: [...deductions, fsaExpense, ...(finalNet.isPositive() ? [cash(finalNet)] : []), income] });
   const inventory = {
     contributions: [{ id: `${transactionId}:${allocation.id}`, character: "traditional_401k" as const, amount: money("100") }],
-    withholding: [{ election, amount: money("150") }],
+    withholding: withholding.map(election => ({ election, amount: withheld })),
   };
   const bases = raw.bases.slice(0, 2).map(base => ({ ...base, ruleId: rule.id, ruleVersion: rule.version,
     before: money(base.regime === "income" ? "1900" : "2000"), exclusion: money("300"),
@@ -127,12 +139,16 @@ function fixture(key: string, ownBank: boolean, options: {
     payroll: { ...raw.facts, ...inventory, bankOwnerId: receivingOwner, gross,
       source: { ...raw.facts.source, incomeId, transactionId, occurrenceId },
       election: { ...raw.facts.election, incomeId }, requiredBases: bases,
-      transaction: createAccountingTransaction({ ...tx, legs: [...assets, cash("1750"), income] }) },
+      transaction: createAccountingTransaction({ ...tx, legs: [...assets, cash(gross.minus(money("100")).minus(withheld)), income] }) },
   };
-  const healthSource = { version: "household-payroll-health-source/v1" as const, publisherId: `${key}:premium`, sourceId: health.payroll.source.sourceId };
-  registerHouseholdPayrollHealthProvider({ publisherId: healthSource.publisherId, readActiveOriginal: query =>
-    query.sourceId === healthSource.sourceId ? { context: query.context, completeThrough: query.context.dataCutoff, original: health } : undefined });
-  const qualifiedPremium = qualifyHouseholdPayrollHealth(healthSource, context);
+  const healthSource = options.noPremium ? undefined : {
+    version: "household-payroll-health-source/v1" as const, publisherId: `${key}:premium`, sourceId: health.payroll.source.sourceId,
+  };
+  const qualifiedPremium = healthSource === undefined ? undefined : (() => {
+    registerHouseholdPayrollHealthProvider({ publisherId: healthSource.publisherId, readActiveOriginal: query =>
+      query.sourceId === healthSource.sourceId ? { context: query.context, completeThrough: query.context.dataCutoff, original: health } : undefined });
+    return qualifyHouseholdPayrollHealth(healthSource, context);
+  })();
   const bankPublisher = `${key}:bank`;
   const publication = { revisionId: "1", status: "active" as const, publishedAt: known, knownAt: known, effectiveFrom: start, effectiveUntil: period.end };
   registerHouseholdBankOriginalProvider({ publisherId: bankPublisher, readOriginals: query => query.sourceId === "paycheck"
@@ -144,26 +160,26 @@ function fixture(key: string, ownBank: boolean, options: {
         { ...publication, kind: "membership", sourceId: "membership", householdId: household, personId: person },
         { ...publication, kind: "permission", sourceId: "credit", householdId: household, personId: person, bankAccountId: bank, direction: "credit" },
       ] } : undefined });
-  const fsaBases = bases.map(b => ({ ...b, before: options.noPremium ? b.before : b.after,
-    exclusion: money(b.regime === "income" && !options.zeroFsa ? "100" : "0"),
-    after: money(options.noPremium
-      ? (b.regime === "income" ? (options.zeroFsa ? "1900" : "1800") : "2000")
-      : (b.regime === "income" ? (options.zeroFsa ? "1600" : "1500") : "1700")), legalPlanSourceId: `fsa:${b.regime}`,
+  const fsaBases = bases.map(b => {
+    const before = options.noPremium ? b.before : b.after;
+    const exclusion = b.regime === "income" ? fsaAmount : money("0");
+    return { ...b, before, exclusion, after: before.minus(exclusion), legalPlanSourceId: `fsa:${b.regime}`,
     legalPlanSourceVersion: "synthetic/v1", publishedAt: known, knownAt: known,
-    effectiveFrom: window("law").effectiveFrom, effectiveUntil: window("law").effectiveUntil }));
+    effectiveFrom: window("law").effectiveFrom, effectiveUntil: window("law").effectiveUntil };
+  });
   const row: FsaOriginalContribution = { ...template.row, election: { ...template.row.election, scope, memberId: person,
-    annualEmployee: money(options.highFsa ? "2000" : options.lifecycle ? "975" : "1000"),
+    annualEmployee: money(options.highFsa || options.zeroNet ? "2000" : options.lifecycle ? "975" : "1000"),
     annualEmployer: money(options.lifecycle ? "25" : "0") },
     contribution: { ...template.row.contribution, ...scope, sourceAccountId: incomeId,
-      amount: money(options.highFsa ? "1450.01" : options.zeroFsa ? "0" : "100") },
+      amount: fsaAmount },
     funding: { kind: "employee", paycheck: { ...template.row.funding.paycheck, incomeId, transactionId, occurrenceId,
-      ownerId: person, householdId: household, employerId: employer, employmentId: health.payroll.employmentId,
-      periodStart: start, periodEnd: period.end, gross, netCash: money(options.noPremium ? "1750" : "1450"), signedJournalDigest: fsaPayrollDigest(noFsa),
+      ownerId: person, householdId: household, employerId: employer, employmentId,
+      periodStart: start, periodEnd: period.end, gross, netCash: originalNet, signedJournalDigest: fsaPayrollDigest(noFsa),
       bank: { ...template.row.funding.paycheck.bank, ownerId: receivingOwner, householdId: household,
         ...(ownBank ? {} : { householdRoute: { publisherId: bankPublisher, sourceId: "paycheck" } }) },
       contributions: inventory.contributions.map(c => ({ ...c, positionId: position })), withholding: inventory.withholding,
       premiumInventory: { version: "fsa-paycheck-premium-inventory/v1",
-        deduction: options.noPremium ? null :
+        deduction: qualifiedPremium === undefined ? null :
           { expenseId, amount: money("300"), evidence: window("premium"), original: qualifiedPremium.witness.original } } } },
     wageBases: { complete: !options.missingLaw, required: [jurisdiction], facts: fsaBases.map(b => ({
       jurisdiction, regime: b.regime, ruleId: b.ruleId, evidence: window(b.legalPlanSourceId),
@@ -182,18 +198,32 @@ function fixture(key: string, ownBank: boolean, options: {
         evidence: evidence("health_fsa_next_enrollment", fsaScopeId(successorScope)) } } : base.plan.yearEnd };
   const at = (date: string) => ({ ...base, plan: year, evaluatedAt: civilDate(date), historyThrough: civilDate(date),
     historyEvidence: evidence("health_fsa_complete_history", scopeKey) });
+  if (!year.planEvidence || !year.law) throw new Error("Expected independently sourced plan and law");
   const open: FsaRestrictedOriginal = { ...publication, eventId: "open", effectiveAt: start, kind: "open", request: at("2026-01-01") };
   const event: FsaRestrictedOriginal = { ...publication, eventId: "salary", effectiveAt: payday, kind: "payroll",
     contributionId: row.contribution.contributionId, request: { ref: window("payroll-request"), planRef: window(year.planEvidence.ruleSnapshotId),
-      lawRef: window(year.law!.evidence.ruleSnapshotId), request: { ...at("2026-01-15"), payroll: [row.contribution] } },
-    contributions: [row], journals: [{ ref: template.row.funding.paycheck.journal, transaction: noFsa }], final, wageBases: fsaBases };
+      lawRef: window(year.law.evidence.ruleSnapshotId), request: { ...at("2026-01-15"), payroll: [row.contribution] } },
+    contributions: [row], journals: options.invalidSigned === "missing_original" ? [] : [{
+      ref: template.row.funding.paycheck.journal, transaction: options.invalidSigned === "different_original" ? final : noFsa,
+    }], final: options.invalidSigned === "missing_final" ? null : options.invalidSigned === "different_final" ? noFsa : final, wageBases: fsaBases };
   const publisherId = `${key}:fsa`;
   const documents = new Map([[open.eventId, open], [event.eventId, event]] as [string, FsaRestrictedOriginal][]);
   let reads = 0;
   let unavailableAt = Number.POSITIVE_INFINITY;
+  const work = { reads: 0, payrollRows: 0, receiptRows: 0, rawBytes: 0 };
+  const uniqueOriginals = new Map<string, number>();
   registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
     if (query.eventId === "salary" && ++reads >= unavailableAt) return undefined;
     const original = documents.get(query.eventId);
+    if (original && options.measureSourceWork) {
+      const raw = original.kind === "close" ? original.closeout.inputs.prior : original.kind === "payroll" ? original.request.request : original.request;
+      const bytes = Buffer.byteLength(canonicalSerialize(original));
+      work.reads++;
+      work.payrollRows += raw.payroll.length;
+      work.receiptRows += raw.receipts.length;
+      work.rawBytes += bytes;
+      uniqueOriginals.set(fsaRestrictedOriginalDigest(original), bytes);
+    }
     return original && { completeThrough: query.context.dataCutoff, original };
   } });
   const ref = (doc: FsaRestrictedOriginal): FsaEventReference => ({ version: "fsa-restricted-original/v1",
@@ -203,10 +233,10 @@ function fixture(key: string, ownBank: boolean, options: {
     recurrence: { kind: "utc_monthly", anchor: payday, invalidDayPolicy: "skip" } as const, growthBaseAt: payday,
     growthRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()), primitiveIds: { recurrence, growth: domainId("primitive-instance", id(9)) },
     payrollContributions: [allocation], payrollWithholding: withholding, payrollTaxCreditAccountId: bank };
-  const premiumSource = options.noPremium ? {} : { health: healthSource };
+  const premiumSource = healthSource === undefined ? {} : { health: healthSource };
   const wage: HouseholdWageOriginal = { ...publication, ...premiumSource, fsa, stream, gross, transaction: final, occurrenceId, incomeId,
     sourceId: "wage", bankAccountId: bank, householdId: household, personId: person, employerId: employer,
-    employmentId: health.payroll.employmentId, period };
+    employmentId, period };
   const wagePublisher = `${key}:wage`;
   registerHouseholdWageOriginalProvider({ publisherId: wagePublisher, readOriginals: query => query.sourceId === "wage"
     ? { version: "household-wage-inventory/v1", publisherId: wagePublisher, sourceId: "wage", context: query.context,
@@ -247,7 +277,9 @@ function fixture(key: string, ownBank: boolean, options: {
       const { kernel, runContext } = forecastInput();
       return runReference({ compiled: kernel.executable, runContext });
     }, qualifiedPremium,
-    withdrawAfter: (n: number) => { unavailableAt = reads + n; } };
+    withdrawAfter: (n: number) => { unavailableAt = reads + n; },
+    sourceWork: () => ({ ...work, uniqueOriginals: uniqueOriginals.size,
+      uniqueRawBytes: [...uniqueOriginals.values()].reduce((sum, size) => sum + size, 0) }) };
 }
 
 describe("actual health FSA payroll", () => {
@@ -260,7 +292,7 @@ describe("actual health FSA payroll", () => {
     expect(actual.state.positions[position]!.carryingValue).toEqual(money("100"));
     expect(actual.state.positions[credit.creditPositionId]!.carryingValue).toEqual(money("150"));
     expect(actual.transactions[0]!.legs.filter(leg => leg.type === "expense").map(leg => leg.amount)).toEqual([money("300"), money("100")]);
-    expect(f.qualifiedPremium.payrollHealth.deduction.employerAmount).toEqual(money("700"));
+    expect(f.qualifiedPremium?.payrollHealth.deduction.employerAmount).toEqual(money("700"));
     expect(authoritativeFsaRestrictedPlan(actual.state, scope)?.balance).toMatchObject({ employeeFunded: money("100"), currentRemaining: money("1000") });
     expect(authoritativeFsaRestrictedPlan(f.opening, scope)?.balance.employeeFunded).toEqual(money("0"));
     const initial = snapshotAuthoritativeCheckpoint(f.opening);
@@ -320,8 +352,8 @@ describe("actual health FSA payroll", () => {
     expect(authoritativeFsaRestrictedPlan(actual.state, scope)?.effect).toMatchObject({ kind: "employee", amount: money("0") });
   });
 
-  it("uses independently signed FSA-only payroll in the direct, summary and reference writers", () => {
-    const f = fixture("439:fsa-only", true, { noPremium: true });
+  it.each([true, false])("uses independently signed FSA-only payroll with person BANK=%s", ownBank => {
+    const f = fixture(`439:fsa-only:${ownBank}`, ownBank, { noPremium: true });
     const direct = f.post();
     expect(direct.transactions[0]?.legs.filter(leg => leg.type === "expense").map(leg => leg.amount)).toEqual([money("100")]);
     expect(direct.state.accounts[bank]!.cash).toEqual(money("1650"));
@@ -331,6 +363,26 @@ describe("actual health FSA payroll", () => {
       expect(actual.state.liabilities[credit.liabilityId]?.balance).toEqual(money("230"));
       expect(actual.state.positions[credit.creditPositionId]?.carryingValue).toEqual(money("0"));
     }
+    const journals = f.detail().periods.flatMap(p => p.transactions);
+    expect(journals.find(tx => tx.type === "tax_liability")?.legs).toMatchObject([
+      { type: "tax", posting: "debit", amount: money("380") },
+      { type: "liability", posting: "credit", amount: money("380") },
+    ]);
+    expect(journals.find(tx => tx.type === "tax_credit_application")?.legs).toMatchObject([
+      { type: "liability", posting: "debit", amount: money("150") },
+      { type: "asset", posting: "credit", amount: money("150") },
+    ]);
+  });
+
+  it.each([true, false])("posts zero net and no-withholding FSA-only paychecks with person BANK=%s", ownBank => {
+    const zero = fixture(`439:zero-net:${ownBank}`, ownBank, { noPremium: true, zeroNet: true }).post();
+    expect(zero.state.accounts[bank]?.cash).toEqual(money("0"));
+    expect(zero.transactions[0]?.legs.some(leg => leg.type === "cash")).toBe(false);
+    expect(authoritativeFsaRestrictedPlan(zero.state, scope)?.balance.employeeFunded).toEqual(money("1750"));
+    const noTax = fixture(`439:no-withholding:${ownBank}`, ownBank, { noPremium: true, noWithholding: true }).post();
+    expect(noTax.state.accounts[bank]?.cash).toEqual(money("1800"));
+    expect(noTax.state.positions[credit.creditPositionId]).toBeUndefined();
+    expect(authoritativeFsaRestrictedPlan(noTax.state, scope)?.balance.employeeFunded).toEqual(money("100"));
   });
 
   it("rejects a single cent over signed cash capacity without advancing state", () => {
@@ -340,6 +392,14 @@ describe("actual health FSA payroll", () => {
     expect(canonicalSerialize(f.opening)).toBe(before);
   });
 
+  it.each(["missing_original", "different_original", "missing_final", "different_final"] as const)(
+    "rejects an independently published %s paycheck before any canonical write", invalidSigned => {
+      const f = fixture(`439:invalid:${invalidSigned}`, true, { noPremium: true, invalidSigned });
+      const before = canonicalSerialize(f.opening);
+      expect(() => f.post()).toThrow();
+      expect(canonicalSerialize(f.opening)).toBe(before);
+    });
+
   it("rolls back a publication withdrawal during canonical payroll admission", () => {
     const f = fixture("439:withdraw", false);
     const before = canonicalSerialize(f.opening);
@@ -348,8 +408,69 @@ describe("actual health FSA payroll", () => {
     expect(canonicalSerialize(f.opening)).toBe(before);
   });
 
-  it("preserves a single signed payroll, medical and capped carryover lifecycle through cold and delta restore", () => {
-    const f = fixture("439:canonical-lifecycle", true, { lifecycle: true });
+  it.each([[1, "990"], [12, "880"], [24, "760"]] as const)("records actual publisher and archive work for %s incremental funding/claim pairs", (count, remaining) => {
+    const f = fixture(`439:source-work:${count}`, true, { lifecycle: true, measureSourceWork: true });
+    const snapshot = snapshotAuthoritativeCheckpoint(f.opening);
+    const { state } = f.post();
+    const postedEmployee = { ...f.row.contribution, status: "previously_posted" as const, postingRef: transactionId };
+    const payrollHistory: FsaRequest["payroll"][number][] = [postedEmployee];
+    const priorRows: FsaOriginalContribution[] = [{ ...f.row, alreadyAllocated: true, contribution: postedEmployee }];
+    const claims: FsaReceipt[] = [];
+    for (let i = 0; i < count; i++) {
+      const key = `work-${count}-${String(i).padStart(2, "0")}`;
+      const date = (offset: number) => civilDate(new Date(Date.UTC(2026, 0, 17 + i * 3 + offset)).toISOString().slice(0, 10));
+      const fundedAt = instant(`${date(0)}T08:00:00.000Z`);
+      const rawGrant = grant(`grant-${key}`, "1");
+      if (rawGrant.funding.kind !== "employer_grant") throw new Error("Expected independent employer funding");
+      const row: FsaOriginalContribution = { ...rawGrant, effectiveAt: fundedAt, election: f.row.election,
+        contribution: { ...rawGrant.contribution, ...scope, effectiveAt: date(0) },
+        funding: { ...rawGrant.funding, employerId: employer, fundingOwnerId: employer } };
+      const fund: FsaRestrictedOriginal = { kind: "payroll", eventId: `fund-${key}`, revisionId: "1", status: "active",
+        effectiveAt: fundedAt, publishedAt: fundedAt, knownAt: fundedAt, contributionId: row.contribution.contributionId,
+        request: { ...f.payrollEvent.request, request: { ...f.at(date(0)), payroll: [...payrollHistory, row.contribution], receipts: [...claims] } },
+        contributions: [...priorRows, row], journals: f.payrollEvent.journals, final: null, wageBases: [] };
+      f.documents.set(fund.eventId, fund);
+      applyFsaRestrictedStateEventAtomically(state, f.ref(fund), { ...f.context, eventAt: fundedAt });
+      const posted = { ...row.contribution, status: "previously_posted" as const, postingRef: row.contribution.contributionId };
+      payrollHistory.push(posted);
+      priorRows.push({ ...row, alreadyAllocated: true, contribution: posted });
+      const raw = medicalSource(key, "10", date(1), date(2));
+      const receipt = raw.request.receipts[0]!;
+      if (receipt.payment.status !== "paid" || !receipt.decision || !receipt.destination) throw new Error("Expected independent medical original");
+      claims.push({ ...receipt, ...scope, memberId: person, incurredAmount: money("10"), payment: { ...receipt.payment, amount: money("10") },
+        decision: { ...receipt.decision, eligibleAmount: money("10") }, destination: { ...receipt.destination,
+          accountId: bank, ownerId: person, householdId: household, evidence: evidence("health_fsa_destination", bank) } });
+      const request = { ...f.at(date(2)), payroll: [...payrollHistory], receipts: [...claims] };
+      const original = { ...raw.original, ...scope, memberId: person, bankAccountId: bank, amount: money("10"), bankCashBefore: money("1350") };
+      const deposit = { ...raw.deposit, bankAccountId: bank, ownerId: person, householdId: household, bankCashBefore: money("1340") };
+      const event: FsaRestrictedOriginal = { kind: "reimbursement", eventId: `claim-${key}`, revisionId: "1", status: "active",
+        effectiveAt: deposit.settledAt, publishedAt: deposit.settledAt, knownAt: deposit.settledAt, request,
+        medicalProofId: original.proofId, medicalReceiptId: original.medicalReceiptId, expensePaymentId: original.expensePaymentId,
+        receiptId: `fsa-cash:${encodeURIComponent(raw.sourceId)}:receipt` };
+      f.documents.set(event.eventId, event);
+      const cash = { ...raw, request, original, deposit, provenance: provenance(request).map(row => ({ ...row, publishedAt: known, knownAt: known })),
+        restricted: { reference: f.ref(event), context: { runId: f.context.runId, asOf: f.context.asOf, dataCutoff: f.context.dataCutoff, eventAt: deposit.settledAt } } };
+      medicalOriginals.set(cash.sourceId, cash);
+      applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(cash), originalRegistration(cash), f.context);
+      expect(applyD2SettlementAtomically(state, qualifyFsaCashSource(cash, f.context), f.context).status).toBe("committed");
+    }
+    expect(state.accounts[bank]?.cash).toEqual(money("1350"));
+    expect(authoritativeFsaRestrictedPlan(state, scope)?.balance).toMatchObject({ employeeFunded: money("100"),
+      employerFunded: money(String(count)), currentRemaining: money(remaining) });
+    expect(Object.keys(state.fsaRestrictedEvents ?? {})).toHaveLength(2 + 2 * count);
+    const incremental = f.sourceWork();
+    const delta = authoritativeCheckpointDelta(state, snapshot, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
+    const restored = restoreAuthoritativeCheckpointDelta(snapshot, delta);
+    expect(canonicalSerialize(restored)).toBe(canonicalSerialize(state));
+    expect(incremental.uniqueOriginals).toBe(2 + 2 * count);
+    console.info("FSA core source work", { count, incremental, afterRestore: f.sourceWork(),
+      restrictedArchiveBytes: Buffer.byteLength(canonicalSerialize(state.fsaRestrictedEvents)),
+      postingArchiveBytes: Buffer.byteLength(canonicalSerialize(state.d2PostedTransactions)),
+      deltaBytes: Buffer.byteLength(canonicalSerialize(delta)) });
+  });
+
+  it.each([false, true])("preserves capped carryover through cold and delta restore with existing successor=%s", activeSuccessor => {
+    const f = fixture(`439:canonical-lifecycle:${activeSuccessor}`, true, { lifecycle: true, extendedLifecycle: activeSuccessor });
     const opening = snapshotAuthoritativeCheckpoint(f.opening);
     const { state } = f.post();
     const commit = (doc: FsaRestrictedOriginal, identity = scope) => {
@@ -377,19 +498,23 @@ describe("actual health FSA payroll", () => {
     const payrollHistory = [postedEmployee, postedGrant];
     const claims: FsaReceipt[] = [];
     const originals: FsaCashSource[] = [];
-    for (const [key, amount, paid, settled, remaining, postDebit] of [
-      ["first", "200", "2026-01-20", "2026-01-22", "800", "1150"],
-      ["second", "620", "2026-03-10", "2026-03-12", "180", "730"],
-    ] as const) {
+    const postMedical = (key: string, amount: string, paid: string, settled: string, remaining: string, postDebit: string,
+      identity: FsaIdentity, request: FsaRequest, history: FsaReceipt[], cashHistory: FsaCashSource[], priorAmount = "0") => {
       const raw = medicalSource(`canonical-${key}`, amount, paid, settled);
       const template = raw.request.receipts[0]!;
-      if (template.payment.status !== "paid" || !template.decision || !template.destination) throw new Error("Expected paid medical facts");
-      claims.push({ ...template, ...scope, memberId: person, incurredAmount: money(amount),
+      if (template.payment.status !== "paid" || !template.decision || !template.destination || template.reimbursement?.status !== "settled")
+        throw new Error("Expected paid medical facts");
+      const allocations = [{ planYearId: identity.planYearId, amount: money(amount).minus(money(priorAmount)) }];
+      if (request.priorCarryover && money(priorAmount).isPositive()) allocations.unshift({
+        planYearId: request.priorCarryover.from.planYearId, amount: money(priorAmount),
+      });
+      history.push({ ...template, ...identity, memberId: person, incurredAmount: money(amount),
         payment: { ...template.payment, amount: money(amount) }, decision: { ...template.decision, eligibleAmount: money(amount) },
+        reimbursement: { ...template.reimbursement, allocations },
         destination: { ...template.destination, accountId: bank, householdId: household, ownerId: person,
-          evidence: evidence("health_fsa_destination", bank) } });
-      const sourceRequest = { ...f.at(settled), receipts: [...claims], payroll: payrollHistory };
-      const original = { ...raw.original, ...scope, memberId: person, bankAccountId: bank,
+          evidence: { ...evidence("health_fsa_destination", bank), endExclusive: civilDate("2030-01-01"), verifiedThrough: civilDate("2029-12-31") } } });
+      const sourceRequest = { ...request, evaluatedAt: civilDate(settled), historyThrough: civilDate(settled), receipts: [...history] };
+      const original = { ...raw.original, ...identity, memberId: person, bankAccountId: bank,
         amount: money(amount), bankCashBefore: money("1350") };
       const deposit = { ...raw.deposit, bankAccountId: bank, householdId: household, ownerId: person, bankCashBefore: money(postDebit) };
       const event: FsaRestrictedOriginal = { ...stamp(`reimburse-${key}`, deposit.settledAt), kind: "reimbursement", request: sourceRequest,
@@ -399,10 +524,10 @@ describe("actual health FSA payroll", () => {
       const restrictedContext = { ...f.context, eventAt: deposit.settledAt };
       const cash = { ...raw, request: sourceRequest, provenance: provenance(sourceRequest).map(row =>
         ({ ...row, publishedAt: known, knownAt: known })), original, deposit,
-        restricted: { reference: f.ref(event), context: { runId: restrictedContext.runId, eventAt: restrictedContext.eventAt,
+        restricted: { reference: { ...f.ref(event), scope: identity }, context: { runId: restrictedContext.runId, eventAt: restrictedContext.eventAt,
           asOf: restrictedContext.asOf, dataCutoff: restrictedContext.dataCutoff } } };
       medicalOriginals.set(cash.sourceId, cash);
-      originals.push(cash);
+      cashHistory.push(cash);
       const reimbursement = qualifyFsaCashSource(cash, f.context);
       qualifyFsaCashOriginal(cash, f.context);
       applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(cash), originalRegistration(cash), f.context);
@@ -414,68 +539,176 @@ describe("actual health FSA payroll", () => {
       f.documents.set(event.eventId, event);
       expect(applyD2SettlementAtomically(state, reimbursement, f.context).status).toBe("committed");
       expect(state.accounts[bank]!.cash).toEqual(money("1350"));
-      expect(authoritativeFsaRestrictedPlan(state, scope)?.balance.currentRemaining).toEqual(money(remaining));
-    }
+      expect(authoritativeFsaRestrictedPlan(state, identity)?.balance.currentRemaining).toEqual(money(remaining));
+    };
+    for (const [key, amount, paid, settled, remaining, postDebit] of [
+      ["first", "200", "2026-01-20", "2026-01-22", "800", "1150"],
+      ["second", "620", "2026-03-10", "2026-03-12", "180", "730"],
+    ] as const) postMedical(key, amount, paid, settled, remaining, postDebit, scope,
+      { ...f.at(settled), payroll: payrollHistory }, claims, originals);
+    const thirdScope = { ...scope, planYearId: "2028" };
+    const thirdYear = { start: civilDate("2028-01-01"), endExclusive: civilDate("2029-01-01") };
+    const futureEvidence = (family: string, subject: string) => ({ ...evidence(family, subject),
+      endExclusive: civilDate("2030-01-01"), verifiedThrough: civilDate("2029-12-31") });
     const successorPlan: FsaPlan = { ...f.year, ...successorScope, period: successorYear, coverage: successorYear,
-      planEvidence: evidence("health_fsa_plan", fsaScopeId(successorScope)), yearEnd: { kind: "forfeiture" },
-      submitEndExclusive: civilDate("2028-04-01"), law: { ...f.year.law!, planYearId: "2027", evidence: evidence("health_fsa_law", "2027") },
+      planEvidence: futureEvidence("health_fsa_plan", fsaScopeId(successorScope)),
+      yearEnd: activeSuccessor ? { kind: "carryover", planCap: money("100"), legalCap: money("150"), nextEnrollment: {
+        ...thirdScope, period: thirdYear, enrolled: true, evidence: futureEvidence("health_fsa_next_enrollment", fsaScopeId(thirdScope)),
+      } } : { kind: "forfeiture" },
+      submitEndExclusive: civilDate("2028-04-01"), law: { ...f.year.law!, planYearId: "2027", evidence: futureEvidence("health_fsa_law", "2027") },
       members: [{ memberId: person, coverage: successorYear,
-        evidence: evidence("health_fsa_member", [fsaScopeId(successorScope), person].map(encodeURIComponent).join("/")) }] };
-    const successorRequest: FsaRequest = { ...f.at("2027-04-01"), plan: successorPlan,
-      historyEvidence: evidence("health_fsa_complete_history", fsaScopeId(successorScope)) };
+        evidence: futureEvidence("health_fsa_member", [fsaScopeId(successorScope), person].map(encodeURIComponent).join("/")) }] };
+    let successorRequest: FsaRequest = { ...f.at("2027-04-01"), plan: successorPlan,
+      historyEvidence: futureEvidence("health_fsa_complete_history", fsaScopeId(successorScope)) };
+    const successorClaims: FsaReceipt[] = [], successorOriginals: FsaCashSource[] = [];
+    if (activeSuccessor) {
+      const successorStart = instant("2027-01-01T00:00:00.000Z");
+      commit({ ...stamp("successor-open", successorStart), kind: "open", request: { ...successorRequest,
+        evaluatedAt: civilDate("2027-01-01"), historyThrough: civilDate("2027-01-01") } }, successorScope);
+      const successorGrant = grant("successor-grant", "25");
+      if (successorGrant.funding.kind !== "employer_grant" || !successorPlan.planEvidence || !successorPlan.law)
+        throw new Error("Expected successor funding and plan originals");
+      const extended = (sourceId: string) => ({ ...window(sourceId), effectiveUntil: instant("2028-01-01T00:00:00.000Z") });
+      const at = instant("2027-01-15T17:00:00.000Z");
+      const row: FsaOriginalContribution = { ...successorGrant, effectiveAt: at,
+        ref: extended("successor-grant"), authorization: extended("successor-grant-authorization"),
+        election: { ...successorGrant.election, scope: successorScope, memberId: person, annualEmployee: successorPlan.annualElection,
+          annualEmployer: successorPlan.employerContribution, evidence: extended("successor-election") },
+        contribution: { ...successorGrant.contribution, ...successorScope, effectiveAt: civilDate("2027-01-15"),
+          evidence: futureEvidence("health_fsa_payroll", successorGrant.contribution.contributionId) },
+        funding: { ...successorGrant.funding, employerId: employer, fundingOwnerId: employer, evidence: extended("successor-funding") } };
+      commit({ ...stamp("successor-funding", at), kind: "payroll", contributionId: row.contribution.contributionId,
+        request: { ref: extended("successor-request"), planRef: extended(successorPlan.planEvidence.ruleSnapshotId),
+          lawRef: extended(successorPlan.law.evidence.ruleSnapshotId), request: { ...successorRequest,
+            evaluatedAt: civilDate("2027-01-15"), historyThrough: civilDate("2027-01-15"), payroll: [row.contribution] } },
+        contributions: [row], journals: [], final: null, wageBases: [] }, successorScope);
+      successorRequest = { ...successorRequest, payroll: [{ ...row.contribution, status: "previously_posted", postingRef: "successor-grant" }] };
+      postMedical("successor", "200", "2027-02-10", "2027-02-12", "800", "1150", successorScope,
+        successorRequest, successorClaims, successorOriginals);
+      successorRequest = { ...successorRequest, receipts: [...successorClaims] };
+      expect(authoritativeFsaRestrictedPlan(state, successorScope)?.balance).toMatchObject({
+        employerFunded: money("25"), currentRemaining: money("800"), priorRemaining: money("0"),
+      });
+      expect(authoritativeFsaOpeningTransfer(state, "canonical-transfer")).toBeUndefined();
+    }
     const priorRequest = { ...f.at("2027-04-01"), receipts: claims, payroll: payrollHistory };
     const publishers = { plan: "employer", election: "employer", calendar: "employer", law: "law", yearEnd: "employer",
       carryoverLaw: "law", termination: "employer", enrollment: "employer", history: "plan-administrator", claims: "plan-administrator",
       paid: "medical-bank", reimbursed: "deposit-bank", payroll: "payroll", closeout: "plan-administrator", transfers: "plan-administrator" };
-    const chain = { publisherId: "439-payroll-cash-closeout", chainId: "2026-2027" };
-    const chainOwner = registerFsaYearChainOriginalProvider({ publisherId: chain.publisherId, publishers, read: query => {
+    const chain = { publisherId: `439-payroll-cash-closeout:${activeSuccessor}`, chainId: "2026-2027" };
+    let changedPaidTime = false, available = true;
+    const chainProvider = (publisherId: string, previous: FsaRequest, next: FsaRequest, previousCash: readonly FsaCashSource[],
+      nextCash: readonly FsaCashSource[], transferId: string, publishedAt: typeof closeAt) => registerFsaYearChainOriginalProvider({ publisherId, publishers, read: query => {
+      if (!available) return undefined;
       const prior = query.year === "prior";
-      const raw = prior ? priorRequest : successorRequest;
+      const raw = prior ? previous : next;
       const { plan } = raw;
-      const identity = prior ? scope : successorScope;
+      if (!raw.historyEvidence || !plan.law || !plan.yearEnd || !plan.termination)
+        throw new Error("Expected complete original plan-year facts");
+      const identity = { householdId: plan.householdId, personId: plan.personId, employerId: plan.employerId, planId: plan.planId, planYearId: plan.planYearId };
       const subject = fsaScopeId(identity);
-      const bankFacts = prior ? originals.map(({ original, deposit }) => ({
+      const bankFacts = (prior ? previousCash : nextCash).map(({ original, deposit }) => ({
         proofId: original.proofId, receiptId: original.medicalReceiptId, memberId: person, accountId: bank,
         ownerId: person, householdBank: false, amount: original.amount, original, deposit,
-      })) : [];
+      }));
       const values: FsaYearOriginalRoles = {
         plan: { instrumentFamily: plan.instrumentFamily, planEvidence: plan.planEvidence, planElectionLimit: plan.planElectionLimit,
           planEmployerLimit: plan.planEmployerLimit, uniformCoverage: plan.uniformCoverage,
           allocationPolicy: plan.allocationPolicy, submitEndExclusive: plan.submitEndExclusive },
         election: { annualElection: plan.annualElection, employerContribution: plan.employerContribution },
-        calendar: evidence("health_fsa_calendar", subject), law: plan.law!, yearEnd: plan.yearEnd!,
-        carryoverLaw: prior ? { planYearId: "2026", planCap: money("100"), legalCap: money("150"),
-          evidence: evidence("health_fsa_carryover_law", subject) } : null,
-        termination: plan.termination!, enrollment: { coverage: plan.coverage, members: plan.members, enrolledAtStart: true },
+        calendar: futureEvidence("health_fsa_calendar", subject), law: plan.law, yearEnd: plan.yearEnd,
+        carryoverLaw: plan.yearEnd.kind === "carryover" ? { planYearId: plan.planYearId, planCap: plan.yearEnd.planCap, legalCap: plan.yearEnd.legalCap,
+          evidence: futureEvidence("health_fsa_carryover_law", subject) } : null,
+        termination: plan.termination, enrollment: { coverage: plan.coverage, members: plan.members, enrolledAtStart: true },
         history: { through: raw.historyThrough, evidence: raw.historyEvidence }, claims: raw.receipts, payroll: raw.payroll,
         paid: bankFacts.map(({ original, deposit: _deposit, ...facts }) => ({ ...facts, bankEventId: original.expensePaymentId,
-          paymentRef: original.expensePaymentId, payeeId: original.payeeId, occurredAt: original.paidAt })),
-        reimbursed: bankFacts.map(({ original: _original, deposit, ...facts }, index) => ({ ...facts,
-          bankEventId: deposit.paymentId, employerId: employer, occurredAt: deposit.settledAt, settlementId: `settlement:canonical-${index === 0 ? "first" : "second"}` })),
-        transfers: { proposedTransferId: "canonical-transfer", openingTransfer: null, competing: [] }, closeout: null,
+          paymentRef: original.expensePaymentId, payeeId: original.payeeId,
+          occurredAt: changedPaidTime && (activeSuccessor ? !prior : prior)
+            ? instant(`${original.paidAt.slice(0, 10)}T00:00:01.000Z`) : original.paidAt })),
+        reimbursed: bankFacts.map(({ original, deposit, ...facts }) => {
+          const claim = raw.receipts.find(receipt => receipt.proofId === original.proofId);
+          if (claim?.reimbursement?.status !== "settled" || !claim.reimbursement.settlementId) throw new Error("Expected settled original");
+          return { ...facts, bankEventId: deposit.paymentId, employerId: employer, occurredAt: deposit.settledAt,
+            settlementId: claim.reimbursement.settlementId };
+        }),
+        transfers: { proposedTransferId: transferId, openingTransfer: raw.priorCarryover, competing: [] }, closeout: null,
       };
-      return { version: "fsa-year-original-inventory/v1", complete: true, query, scope: identity, period: plan.period,
-        roles: Object.fromEntries((Object.keys(values) as FsaYearOriginalRole[]).map(role => [role, [{
+      const rows = <R extends FsaYearOriginalRole>(role: R): readonly FsaYearOriginal<R>[] => [{
           publisherId: publishers[role], scope: identity, period: plan.period, sourceId: `${subject}:${role}`,
-          revisionId: "1", version: "synthetic/v1", replaces: null, publishedAt: closeAt, knownAt: closeAt,
-          effectiveAt: closeAt, originalContent: `synthetic original ${role}`, status: "published", value: values[role],
-        }]])) as FsaYearOriginalInventory["roles"] };
+          revisionId: "1", version: "synthetic/v1", replaces: null, publishedAt, knownAt: publishedAt,
+          effectiveAt: publishedAt, originalContent: `synthetic original ${role}`, status: "published", value: values[role],
+        }];
+      return { version: "fsa-year-original-inventory/v1", complete: true, query, scope: identity, period: plan.period,
+        roles: { plan: rows("plan"), election: rows("election"), calendar: rows("calendar"), law: rows("law"),
+          yearEnd: rows("yearEnd"), carryoverLaw: rows("carryoverLaw"), termination: rows("termination"),
+          enrollment: rows("enrollment"), history: rows("history"), claims: rows("claims"), paid: rows("paid"),
+          reimbursed: rows("reimbursed"), payroll: rows("payroll"), closeout: rows("closeout"), transfers: rows("transfers") } };
     } });
+    const chainOwner = chainProvider(chain.publisherId, priorRequest, successorRequest, [...originals], [...successorOriginals], "canonical-transfer", closeAt);
     const closeout = chainOwner.closeoutInputs(chain, f.context, civilDate("2027-04-01"));
     if (!closeout) throw new Error("Missing independently sourced closeout");
     const beforeClose = canonicalSerialize(state.identities.postedTransactionIds);
-    const close = commit({ ...stamp("close", closeAt), kind: "close", closeout,
-      transferEvidence: evidence("health_fsa_finalized_carryover", "canonical-transfer") });
+    const closeDocument = { ...stamp("close", closeAt), kind: "close" as const, closeout,
+      transferEvidence: futureEvidence("health_fsa_finalized_carryover", "canonical-transfer") };
+    const beforeRejectedClose = canonicalSerialize(state);
+    available = false;
+    expect(() => commit(closeDocument)).toThrow();
+    expect(canonicalSerialize(state)).toBe(beforeRejectedClose);
+    available = true;
+    changedPaidTime = true;
+    expect(() => commit(closeDocument)).toThrow();
+    expect(canonicalSerialize(state)).toBe(beforeRejectedClose);
+    const forgedTime = chainOwner.closeoutInputs(chain, f.context, civilDate("2027-04-01"));
+    if (!forgedTime) throw new Error("Expected civil-date-consistent but instant-mismatched original");
+    expect(() => commit({ ...closeDocument, closeout: forgedTime })).toThrow(/paid/);
+    expect(canonicalSerialize(state)).toBe(beforeRejectedClose);
+    changedPaidTime = false;
+    const close = commit(closeDocument);
     expect(close.effect).toMatchObject({ kind: "close", transfer: { amount: money("100") }, forfeiture: money("80") });
     const transfer = authoritativeFsaOpeningTransfer(state, "canonical-transfer")!;
-    expect(commit({ ...stamp("successor", closeAt), kind: "open",
+    if (!activeSuccessor) expect(commit({ ...stamp("successor", closeAt), kind: "open",
       request: { ...successorRequest, priorCarryover: transfer } }, successorScope).balance.priorRemaining).toEqual(money("100"));
+    else expect(authoritativeFsaRestrictedPlan(state, successorScope)?.balance).toMatchObject({
+      employerFunded: money("25"), currentRemaining: money("800"), priorRemaining: money("100"),
+    });
     expect(state.accounts[bank]!.cash).toEqual(money("1350"));
     expect(canonicalSerialize(state.identities.postedTransactionIds)).toBe(beforeClose);
     expect(state.positions[position]!.carryingValue).toEqual(money("100"));
+    if (activeSuccessor) {
+      const successorAfterClose = { ...successorRequest, priorCarryover: transfer };
+      postMedical("successor-after-close", "150", "2027-05-10", "2027-05-12", "750", "1200", successorScope,
+        successorAfterClose, successorClaims, successorOriginals, "100");
+      expect(authoritativeFsaRestrictedPlan(state, successorScope)?.balance).toMatchObject({
+        employerFunded: money("25"), currentRemaining: money("750"), priorRemaining: money("0"),
+      });
+      const thirdPlan: FsaPlan = { ...successorPlan, ...thirdScope, period: thirdYear, coverage: thirdYear,
+        planEvidence: futureEvidence("health_fsa_plan", fsaScopeId(thirdScope)), yearEnd: { kind: "forfeiture" },
+        submitEndExclusive: civilDate("2029-04-01"), law: { ...successorPlan.law!, planYearId: "2028", evidence: futureEvidence("health_fsa_law", "2028") },
+        members: [{ memberId: person, coverage: thirdYear, evidence: futureEvidence("health_fsa_member", [fsaScopeId(thirdScope), person].map(encodeURIComponent).join("/")) }] };
+      const thirdRequest: FsaRequest = { ...request(), plan: thirdPlan, evaluatedAt: civilDate("2028-04-01"), historyThrough: civilDate("2028-04-01"),
+        historyEvidence: futureEvidence("health_fsa_complete_history", fsaScopeId(thirdScope)) };
+      const successorCloseRequest: FsaRequest = { ...successorAfterClose, receipts: [...successorClaims],
+        evaluatedAt: civilDate("2028-04-01"), historyThrough: civilDate("2028-04-01") };
+      const thirdCloseAt = instant("2028-04-01T18:00:00.000Z");
+      const thirdChain = { publisherId: `${chain.publisherId}:third`, chainId: "2027-2028" };
+      const thirdOwner = chainProvider(thirdChain.publisherId, successorCloseRequest, thirdRequest, [...successorOriginals], [], "third-transfer", thirdCloseAt);
+      const thirdCloseout = thirdOwner.closeoutInputs(thirdChain, f.context, civilDate("2028-04-01"));
+      if (!thirdCloseout) throw new Error("Expected independent third-year closeout");
+      const beforeThird = canonicalSerialize(state.identities.postedTransactionIds);
+      expect(commit({ ...stamp("successor-close", thirdCloseAt), kind: "close", closeout: thirdCloseout,
+        transferEvidence: futureEvidence("health_fsa_finalized_carryover", "third-transfer") }, successorScope).effect)
+        .toMatchObject({ kind: "close", transfer: { amount: money("100") }, forfeiture: money("650") });
+      const thirdTransfer = authoritativeFsaOpeningTransfer(state, "third-transfer");
+      if (!thirdTransfer) throw new Error("Expected actual successor closeout transfer");
+      commit({ ...stamp("third-open", thirdCloseAt), kind: "open", request: { ...thirdRequest, priorCarryover: thirdTransfer } }, thirdScope);
+      expect(state.accounts[bank]!.cash).toEqual(money("1350"));
+      expect(canonicalSerialize(state.identities.postedTransactionIds)).toBe(beforeThird);
+      expect(authoritativeFsaRestrictedPlan(state, thirdScope)?.balance.priorRemaining).toEqual(money("100"));
+    }
     const delta = authoritativeCheckpointDelta(state, opening, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
-    for (const restored of [createAuthoritativeState(state), restoreAuthoritativeCheckpointDelta(opening, delta)]) {
-      expect(authoritativeFsaRestrictedPlan(restored, successorScope)?.balance.priorRemaining).toEqual(money("100"));
+    for (const restored of [materializeExecutionState(state), createAuthoritativeState(state), restoreAuthoritativeCheckpointDelta(opening, delta)]) {
+      expect(authoritativeFsaRestrictedPlan(restored, activeSuccessor ? thirdScope : successorScope)?.balance.priorRemaining).toEqual(money("100"));
+      expect(authoritativeFsaOpeningTransfer(restored, "canonical-transfer")).toEqual(transfer);
       expect(canonicalSerialize(restored)).toBe(canonicalSerialize(state));
     }
     const clone = cloneAuthoritativeState(state);

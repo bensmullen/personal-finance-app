@@ -54,7 +54,10 @@ export function verifyFsaCashExpenseIndependence(participant: HouseholdKernelPar
   factory.verifyIndependence(participant, context, lineage);
 }
 
-type PreparationReader = (input: object) => object | undefined;
+interface OwnedPreparationAttempt {
+  readonly runContext: RunContext;
+}
+type PreparationReader = (input: object) => OwnedPreparationAttempt | undefined;
 let preparationReader: PreparationReader | undefined;
 export function installFsaCashPreparationReader(read: PreparationReader): void {
   if (preparationReader) throw new Error("FSA_CASH_PREPARATION_READER_DUPLICATE");

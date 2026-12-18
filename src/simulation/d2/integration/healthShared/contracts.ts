@@ -71,9 +71,11 @@ export interface QualifiedFsaEvent {
   readonly baseline: FsaRestrictedBalance;
   readonly openingTransfer: FsaPriorCarryover | null;
   readonly postedFunding: readonly { readonly contributionId: string; readonly postingRef: string; readonly amount: Money }[];
-  readonly settledClaims: readonly { readonly medicalProofId: string; readonly settlementId: string; readonly amount: Money }[];
+  readonly settledClaims: readonly { readonly medicalProofId: string; readonly settlementId: string; readonly amount: Money;
+    readonly current: Money; readonly prior: Money }[];
   readonly paidOriginals: readonly { readonly expensePaymentId: string; readonly receiptId: string; readonly memberId: string;
     readonly payeeId: string; readonly paidAt: string; readonly amount: Money }[];
+  readonly paidTimes?: readonly { readonly expensePaymentId: string; readonly occurredAt: Instant }[];
   readonly payroll?: QualifiedFsaPayroll;
   readonly reservations?: { readonly current: Money; readonly prior: Money };
   readonly adjudicatedAt?: string;
@@ -81,6 +83,9 @@ export interface QualifiedFsaEvent {
     readonly planDigest: string;
     readonly postedFunding: QualifiedFsaEvent["postedFunding"];
     readonly settledClaims: QualifiedFsaEvent["settledClaims"];
+    readonly paidOriginals: QualifiedFsaEvent["paidOriginals"];
+    readonly paidTimes: NonNullable<QualifiedFsaEvent["paidTimes"]>;
+    readonly reservations: NonNullable<QualifiedFsaEvent["reservations"]>;
   };
 }
 

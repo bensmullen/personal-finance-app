@@ -3767,6 +3767,21 @@ function matchesFsaPlanHistory(funding: FsaPlanHistory["funding"], claims: FsaPl
     actual.settledClaims.every(row => samePaymentValue(claims.get(row.medicalProofId), row));
 }
 
+function matchesFsaPaidPrefix(paid: FsaPaidHistory | undefined, at: Instant,
+  originals: QualifiedFsaEvent["paidOriginals"], includeAt: boolean,
+  exactTimes?: QualifiedFsaEvent["paidTimes"]): boolean {
+  const boundary = includeAt ? `${at}~` : at;
+  const instants = exactTimes === undefined ? undefined : new Map(exactTimes.map(row => [row.expensePaymentId, row.occurredAt]));
+  return (paid?.byTime.countBefore(boundary) ?? 0) === originals.length &&
+    (instants === undefined || instants.size === exactTimes!.length && instants.size === originals.length) &&
+    new Set(originals.map(row => row.expensePaymentId)).size === originals.length &&
+    originals.every(row => {
+      const archived = paid?.byId.get(row.expensePaymentId);
+      return archived !== undefined && (includeAt ? archived.at <= at : archived.at < at) &&
+        (instants === undefined || instants.get(row.expensePaymentId) === archived.at) && samePaymentValue(archived.original, row);
+    });
+}
+
 function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestrictedIndex, proof: FsaRestrictedProof,
   qualified: QualifiedFsaEvent): void {
   const { reference, context, effect } = proof;
@@ -3786,12 +3801,7 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
     fsaInvalid("Original FSA history differs from actual payroll or settlements");
   const bankScope = fsaBankScopeKey(reference.scope);
   const paid = index.paidOriginals.get(bankScope);
-  if ((paid?.byTime.countBefore(`${context.eventAt}~`) ?? 0) !== qualified.paidOriginals.length ||
-      new Set(qualified.paidOriginals.map(row => row.expensePaymentId)).size !== qualified.paidOriginals.length ||
-      qualified.paidOriginals.some(row => {
-        const archived = paid?.byId.get(row.expensePaymentId);
-        return !archived || archived.at > context.eventAt || !samePaymentValue(archived.original, row);
-      }))
+  if (!matchesFsaPaidPrefix(paid, context.eventAt, qualified.paidOriginals, true, qualified.paidTimes))
     fsaInvalid("FSA source history does not reconcile the actual paid medical originals");
 
   const transfer = qualified.openingTransfer;
@@ -3840,12 +3850,13 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
         receipt.claimId !== effect.claimId || receipt.settlementId !== effect.settlementId ||
         receipt.restrictedRequestDigest !== effect.requestDigest ||
         (effect.prior.isPositive() && (!opening || !qualified.adjudicatedAt ||
-          qualified.adjudicatedAt < opening.context.eventAt.slice(0, 10))) ||
+          qualified.adjudicatedAt <= opening.context.eventAt.slice(0, 10))) ||
         !matchD2PostedTransaction(state, receipt, "original") || !matchD2PostedTransaction(state, receipt, "settlement") ||
         claims.has(effect.medicalProofId)) return fsaInvalid("FSA consumption requires both actual BANK journals and a unique claim");
     expected = { ...balance, currentRemaining: balance.currentRemaining.minus(effect.current),
       priorRemaining: balance.priorRemaining.minus(effect.prior) };
-    claims.set(effect.medicalProofId, { medicalProofId: effect.medicalProofId, settlementId: receipt.settlementId, amount: receipt.amount });
+    claims.set(effect.medicalProofId, { medicalProofId: effect.medicalProofId, settlementId: receipt.settlementId,
+      amount: receipt.amount, current: effect.current, prior: effect.prior });
     aliases.push(...effect.aliases);
   } else if (effect.kind === "close") {
     if ((paid?.byId.size ?? 0) !== qualified.paidOriginals.length)
@@ -3858,17 +3869,25 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
       if (index.transfers.has(effect.transfer.transferId) || index.transferDestinations.has(destination))
         fsaInvalid("FSA transfer identity or destination already used");
       const successor = index.plans.get(destination);
+      const witness = qualified.successor;
+      const successorPaid = index.paidOriginals.get(fsaBankScopeKey(effect.transfer.to));
+      if (!witness || !matchesFsaPaidPrefix(successorPaid, context.eventAt, witness.paidOriginals, false, witness.paidTimes) ||
+          (successorPaid?.byTime.countBefore(`${context.eventAt}~`) ?? 0) !== witness.paidOriginals.length)
+        fsaInvalid("FSA carryover requires the exact successor paid prefix before actual close");
       if (successor) {
-        const witness = qualified.successor;
         if (!witness || witness.planDigest !== successor.planDigest ||
             successor.head.effect.kind === "close" || successor.head.context.eventAt >= context.eventAt ||
             successor.openingTransferId !== null || !successor.balance.priorRemaining.isZero() ||
-            !matchesFsaPlanHistory(successor.funding, successor.claims, witness))
+            !matchesFsaPlanHistory(successor.funding, successor.claims, witness) ||
+            !witness.reservations.prior.isZero() || !exactRestricted(witness.reservations.current) ||
+            witness.reservations.current.compare(successor.balance.currentRemaining) > 0)
           fsaInvalid("FSA carryover requires the exact active successor history at actual close");
         index.plans.set(destination, { ...successor, openingTransferId: effect.transfer.transferId, incomingClose: proof,
+          reservations: witness!.reservations,
           balance: { ...successor.balance, priorRemaining: effect.transfer.amount } });
         aliases.push(JSON.stringify(["use-transfer", effect.transfer.transferId]));
-      } else if (qualified.successor?.postedFunding.length || qualified.successor?.settledClaims.length) {
+      } else if (witness?.postedFunding.length || witness?.settledClaims.length || witness?.paidOriginals.length ||
+          witness?.reservations.current.isPositive() || witness?.reservations.prior.isPositive()) {
         fsaInvalid("FSA successor has source history without an actual opening");
       }
       index.transferDestinations.set(destination, effect.transfer.transferId);
@@ -3892,6 +3911,10 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
 }
 
 function validateFsaRestrictedHistory(state: AuthoritativeState): void {
+  // Public materialization intentionally drops process-local indexes. Rebuild
+  // the canonical posting and receipt dependencies before admitting lot history.
+  if (!d2PostingHistories.has(state)) validateD2PostingHistory(state);
+  if (!d2ReceiptHistories.has(state)) validateD2SettlementReceipts(state);
   const prior = fsaRestrictedIndexes.get(state);
   const records = checkpointIndex(state, "fsaRestrictedEvents");
   const changes = records.changesSince(prior?.records ?? new PersistentStringIndex<object>()).changes;
@@ -3915,10 +3938,12 @@ function validateFsaRestrictedHistory(state: AuthoritativeState): void {
     const paid = paidOriginals.get(scope);
     const before = prior?.paidOriginals.get(scope);
     const priorScope = prior?.bankScopes.get(scope);
-    const priorHead = priorScope === undefined ? undefined : prior?.plans.get(priorScope)?.head;
+    const priorPlan = priorScope === undefined ? undefined : prior?.plans.get(priorScope);
+    const priorHead = priorPlan?.head;
     if (plan && paid && paid.byId.changesSince(before?.byId ?? new PersistentStringIndex()).changes.some(change =>
       change.after && (plan.head.effect.kind === "close" && change.after.at > plan.head.context.eventAt ||
-        priorHead && change.after.at <= priorHead.context.eventAt)))
+        priorHead && change.after.at <= priorHead.context.eventAt ||
+        priorPlan?.incomingClose && change.after.at <= priorPlan.incomingClose.context.eventAt)))
       fsaInvalid("Paid medical posting conflicts with an already committed FSA event frontier");
   };
   if (changes.length === 0 && identityChanges.length === 0 && prior) {
@@ -4857,6 +4882,7 @@ const approvedRestrictedMedicalOriginals = new WeakSet<D2PostingRegistration>();
 export function applyRestrictedFsaMedicalOriginalAtomically(state: AuthoritativeState, transaction: AccountingTransaction,
   registration: D2PostingRegistration, context: D2SettlementSourceContext): void {
   const tx = freezePayment(transaction), r = freezePayment(registration);
+  validateFsaRestrictedHistory(state);
   if (r.kind !== "fsa_paid_reimbursement" || r.role !== "original" || r.nativeHousehold ||
       !fsaRestrictedIndexes.get(state)?.bankScopes.has(fsaBankScopeKey(r)))
     return fsaInvalid("Restricted person BANK debit requires its active FSA plan");

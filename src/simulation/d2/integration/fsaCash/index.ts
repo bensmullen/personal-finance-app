@@ -270,11 +270,16 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
   const participant = Object.freeze({ id: participantId, version: binding === undefined ? `paid-expense-reimbursement/${format}` : "cash-inventory/v1",
     portableCodec: binding !== undefined ? runCodec : format === "v1" ? "d2-fsa-cash/v1" : codec, economicInputs: binding ?? input,
     prepare: (context, period, opening, work = [], tier = "detail") => {
+      const attempt = fsaCashPreparationAttempt(opening);
       if (binding !== undefined) {
-        checkFsaCashRun(binding.scope, context);
+        if (!attempt) return incomplete("Run-bound FSA cash requires an engine-owned preparation boundary");
+        const fullRun = attempt.runContext;
+        checkFsaCashRun(binding.scope, fullRun);
+        if (!same(context, { ...fullRun, simulationStart: period.start, simulationEnd: period.end }) ||
+            period.start < fullRun.simulationStart || period.end > fullRun.simulationEnd || period.start >= period.end)
+          return incomplete("FSA cash preparation is outside the selected run period");
         observeFsaCashRunFrontier(binding);
       }
-      const attempt = fsaCashPreparationAttempt(opening);
       const cached = attempt === undefined ? undefined : catalogs.get(attempt);
       const sources = cached?.sources ?? input.sources.map(r => readFsaCashSource(r.sourceId, r.expectedSource, format, context));
       try { if (attempt === undefined) requalifyD2SettlementReceiptHistory(opening.state, context); }

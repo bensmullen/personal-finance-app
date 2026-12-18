@@ -1,5 +1,5 @@
 import { sha256 } from "../../../../../../rules/tax/t1b/contentIdentity.js";
-import { civilDate, instant } from "../../../../../../time/index.js";
+import { civilDate, instant, type Instant } from "../../../../../../time/index.js";
 import { Money, USD } from "../../../../../../values/index.js";
 import { immutableConfiguration } from "../../../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../../../run.js";
@@ -170,6 +170,7 @@ function readYear(inventory: FsaYearOriginalInventory, query: FsaYearOriginalQue
       allocationPolicy: plan.allocationPolicy, submitEndExclusive: plan.submitEndExclusive } };
   return { request, calendar, carryoverLaw, closeout, transfers, enrolledAtStart: enrollment.enrolledAtStart,
     sources: [...sources].map(([role, reference]) => ({ role, ...reference })),
+    paidTimes: paid.value.map(row => ({ expensePaymentId: row.paymentRef, occurredAt: row.occurredAt })),
     bankIds: [...paid.value, ...reimbursed.value].map(row => row.bankEventId),
     paymentRefs: [...paidById.keys()], settlementIds: [...reimbursedById.keys()] };
 }
@@ -177,10 +178,12 @@ function readYear(inventory: FsaYearOriginalInventory, query: FsaYearOriginalQue
 /** Register at trusted composition time. Only the original reference and run context cross the caller boundary. */
 const qualifiedCloseoutInputs = new WeakMap<object, {
   readonly pin: FsaYearChainOriginalPin;
+  readonly paidTimes: Readonly<Record<"prior" | "successor", readonly { readonly expensePaymentId: string; readonly occurredAt: Instant }[]>>;
   readonly requalify: (context: FsaYearChainOriginalContext, at: FsaYearOriginalQuery["evaluatedAt"]) => boolean;
 }>();
 export const ownsQualifiedFsaCloseout = (value: object): boolean => qualifiedCloseoutInputs.has(value);
 export const qualifiedFsaCloseoutPin = (value: object): FsaYearChainOriginalPin | undefined => qualifiedCloseoutInputs.get(value)?.pin;
+export const qualifiedFsaCloseoutPaidTimes = (value: object) => qualifiedCloseoutInputs.get(value)?.paidTimes;
 export const requalifyFsaCloseout = (value: object, context: FsaYearChainOriginalContext, at: FsaYearOriginalQuery["evaluatedAt"]): boolean =>
   qualifiedCloseoutInputs.get(value)?.requalify(context, at) === true;
 
@@ -268,6 +271,7 @@ export function registerFsaYearChainOriginalProvider(provider: FsaYearChainOrigi
         const evaluatedAt = prior.request.evaluatedAt;
         qualifiedCloseoutInputs.set(accepted, {
           pin: Object.freeze({ version, digest: content }),
+          paidTimes: immutableConfiguration({ prior: prior.paidTimes, successor: successor.paidTimes }),
           requalify: (current, at): boolean => at === evaluatedAt && current.runId === runId &&
             qualify(originalRef, current, undefined, { evaluatedAt, expectedContent: content }).coverage === "conditional",
         });
