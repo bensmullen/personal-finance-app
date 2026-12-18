@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
 const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey,
   bindSavedLocalRepair, prepareLocalRepairCapability, localRepairNativeHost,
-  retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission } =
+  readLocalNativePublication, retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission, verifyLocalPublishedRefs } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
@@ -39,6 +39,10 @@ describe("local foreground role boundary", () => {
     expect(() => bindSavedLocalRepair(fabricated, { number: 1, body: "amended" }))
       .toThrow("LOCAL_REPAIR_ADMISSION_UNVERIFIED");
     expect(() => localRepairNativeHost(fabricated, {})).toThrow("LOCAL_REPAIR_ADMISSION_UNVERIFIED");
+    expect(() => verifyLocalPublishedRefs(fabricated, {}, { MEDIATOR: { phase: "finish", pending: null } }))
+      .toThrow("LOCAL_REMOTE_REF_UNVERIFIED");
+    expect(() => readLocalNativePublication(fabricated, {}, { disposition: "published", receipt: "a".repeat(64) }))
+      .toThrow("LOCAL_NATIVE_PUBLICATION_UNVERIFIED");
   });
 
   it("holds an unwitnessed native implementation before consulting legacy credentials", async () => {

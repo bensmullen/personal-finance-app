@@ -6,6 +6,40 @@ import { describe, expect, it } from "vitest";
 import { call, primary, publication, repair, setupMediator, update, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 describe("offline V3 mutation mediator", () => {
+  it("cross-checks authenticated ref responses with the original Git policy before and after publication", async () => {
+    const f = setupMediator();
+    const entry = fileURLToPath(new URL("../tools/codex/goal-framework/mutation-mediator.py", import.meta.url));
+    const probe = fileURLToPath(new URL("./fixtures/goalFramework/mediator/ref-evidence.py", import.meta.url));
+    const checkRefs = () => {
+      const child = spawnSync("/usr/bin/python3", ["-I", "-B", probe, entry, f.policy, f.config], {
+        env: { PATH: "/usr/bin:/bin", LC_ALL: "C", GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", timeout: 20_000, maxBuffer: 4096,
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(0);
+    };
+    try {
+      const before = f.observe();
+      checkRefs();
+      expect(f.observe()).toEqual(before);
+      const prepared = await f.prepare();
+      expect(prepared.status).toBe("prepared");
+      for (const [index, operation] of publication.entries()) {
+        expect(await f.invoke(call(operation, index + 1, prepared.authorization))).toMatchObject({ status: "applied" });
+      }
+      expect(await f.close(prepared.authorization)).toMatchObject({ status: "published" });
+      f.configure("amended", f.pointer().sha256);
+      const published = f.observe();
+      const receipt = f.pointer();
+      checkRefs();
+      expect(f.observe()).toEqual(published);
+      expect(f.pointer()).toEqual(receipt);
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
   it("checks delegated scope against the actual V3 parser before admitting any changed paths or policy", () => {
     const entry = fileURLToPath(new URL("../tools/codex/goal-framework/mutation-mediator.py", import.meta.url));
     const policy = fileURLToPath(new URL("../.codex/hooks/pfm-policy.py", import.meta.url));

@@ -190,6 +190,20 @@ token scoped to that subprocess. The mediator restores its observer token
 before subsequent policy and remote checks. The disposable file-origin fixture
 exercises the same Git command shape without credentials.
 
+The native mediator also uses the separate read-only observer credential to
+read the pinned repository and its exact `main` and task-branch REST refs.
+These observations must agree with the shared policy's bounded Git ref
+observations before and after each effect. A feature-ref 404 is admissible
+only while the unpublished bootstrap branch is independently absent from Git.
+The mediator requires the approved repository ID, exact ref names, commit
+object types and expected SHAs. It refuses redirects, ambiguous responses,
+changed refs and missing authentication. The first preparation binds fresh
+observations to the actual preflight and receipt. The closed receipt retains
+the compact before/after evidence for each call, including the transition to
+the pushed commit. Publication and a derived repair consume this history and
+recheck the current exact remote head. A failed post-effect verification
+keeps the pending operation for reconciliation.
+
 `GF_LOCAL_NATIVE_ADMISSION_V1` binds the exact original issue body and permits
 only the initial native qualification turn. It holds before an issue amendment.
 The versioned `GF_LOCAL_NATIVE_ADMISSION_V2` envelope adds an explicit signed

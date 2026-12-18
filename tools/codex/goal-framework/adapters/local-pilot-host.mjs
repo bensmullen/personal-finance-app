@@ -572,17 +572,95 @@ export async function preflightLocalAppServer(session, { runtime, task, host }, 
   const { config, admission, expiresAt } = verifyLocalMediatorAdmission(session, { runtime, task, host });
   const role = session.implementation;
   const proof = await runNativeMediator(host, { method: 'preflight' }, signal);
-  require(fields(proof, 'status admission head') && proof.status === 'preflight-verified' &&
-    proof.admission === config.admissionDigest && proof.head === task.head, proof.reason ?? 'LOCAL_MEDIATOR_HOST_UNVERIFIED');
-  if (admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && task.mode === 'new') {
+  require(fields(proof, 'status admission head refs') && proof.status === 'preflight-verified' &&
+    proof.admission === config.admissionDigest && proof.head === task.head && validPreflightRefs(proof.refs, task),
+  proof.reason ?? 'LOCAL_MEDIATOR_HOST_UNVERIFIED');
+  if (task.mode === 'new') {
     const prior = initialNativeAdmissions.get(session);
     require(!prior || prior.config.admissionDigest === config.admissionDigest && digest(prior.config) === digest(config),
       'LOCAL_DELEGATION_UNVERIFIED');
     initialNativeAdmissions.set(session, { config: structuredClone(config), admission: structuredClone(admission), host: structuredClone(host) });
   }
   const grant = Object.freeze({ generation: role.generation, task: digest(task), admission: proof.admission, expiresAt });
-  nativePreflights.set(grant, { session, host: structuredClone(host), config, generation: role.generation });
+  nativePreflights.set(grant, { session, host: structuredClone(host), config, refs: structuredClone(proof.refs), generation: role.generation });
   return grant;
+}
+
+function validPreflightRefs(refs, task) {
+  return fields(refs, 'main feature observedAt') && refs.main === task.base &&
+    (refs.feature === task.head || refs.feature === null && task.mode === 'new' && task.head === task.base) &&
+    positive(refs.observedAt) && refs.observedAt <= Date.now();
+}
+
+export function verifyLocalPublishedRefs(session, task, receipt) {
+  const initial = initialNativeAdmissions.get(session);
+  const repair = localRepairCapabilities.get(session);
+  const ledger = receipt?.MEDIATOR;
+  require(initial && ledger && receipt.STOP_DISPOSITION === 'published' && receipt.TARGET_BRANCH === task.branch &&
+    receipt.BASE_HEAD === task.head && receipt.TASK_ISSUE?.number === task.issue && receipt.TASK_ISSUE.sha256 === task.body.digest &&
+    ledger.nativeAdmission === initial.config.admissionDigest && ledger.refRepositoryId === initial.config.repositoryId &&
+    ledger.repairCapability === (task.mode === 'resume' ? repair?.capability.digest : null) &&
+    ledger.phase === 'finish' && ledger.pending === null && ledger.remoteFeature === receipt.CLOSED_HEAD &&
+    Array.isArray(ledger.calls) && ledger.calls.length <= 32 && validPreflightRefs(ledger.preflightRefs, task),
+  'LOCAL_REMOTE_REF_UNVERIFIED');
+  let feature = ledger.preflightRefs.feature;
+  let at = ledger.preflightRefs.observedAt;
+  const advance = (proof) => {
+    require(fields(proof, 'main feature observedAt') && proof.main === task.base && proof.feature === feature &&
+      positive(proof.observedAt) && proof.observedAt >= at && proof.observedAt <= Date.now(), 'LOCAL_REMOTE_REF_UNVERIFIED');
+    at = proof.observedAt;
+  };
+  advance(ledger.initialRefs);
+  let pushes = 0;
+  for (const call of ledger.calls) {
+    advance(call.refsBefore);
+    if (call.tool === 'push') {
+      pushes++;
+      feature = receipt.CLOSED_HEAD;
+    }
+    advance(call.refsAfter);
+  }
+  require(pushes === 1, 'LOCAL_REMOTE_REF_UNVERIFIED');
+  advance(ledger.closedRefs);
+  return { repositoryId: ledger.refRepositoryId, main: task.base, feature, evidence: digest(ledger.closedRefs) };
+}
+
+export function readLocalNativePublication(session, task, checkpoint) {
+  const initial = initialNativeAdmissions.get(session);
+  require(initial && checkpoint?.disposition === 'published' && /^[a-f0-9]{64}$/.test(checkpoint.receipt),
+    'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  const { config } = initial;
+  const uids = [session.implementation.uid, session.review.uid];
+  const directory = join(config.root, '.codex/runtime');
+  const pointerPath = join(directory, 'latest-task.json');
+  protectedPath(pointerPath, uids);
+  require(lstatSync(pointerPath).isFile() && lstatSync(pointerPath).size <= 2048, 'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  const pointerBytes = readFileSync(pointerPath);
+  const pointer = decodeAppServerRecord(pointerBytes);
+  require(fields(pointer, 'path sha256') && /^[A-Za-z0-9_.-]+\.json$/.test(pointer.path) &&
+    pointer.path !== 'latest-task.json' && pointer.sha256 === checkpoint.receipt, 'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  const receiptPath = join(directory, pointer.path);
+  protectedPath(receiptPath, uids);
+  verifyHostFile(receiptPath, checkpoint.receipt, { maxBytes: 512 * 1024 });
+  const receiptBytes = readFileSync(receiptPath);
+  require(sha256(receiptBytes) === checkpoint.receipt, 'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  const receipt = decodeAppServerRecord(receiptBytes);
+  require(receipt.ACTIVE === false && receipt.PREPARED === false && receipt.CLOSED_HEAD === checkpoint.head &&
+    receipt.WORKTREE === config.root && digest(verifyLocalPublishedRefs(session, task, receipt)) === digest(checkpoint.nativeRefs),
+  'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  protectedPath(config.draftReceipt, uids);
+  const info = lstatSync(config.draftReceipt);
+  require(info.isFile() && info.uid === process.getuid() && !(info.mode & 0o077) && info.size <= 4096,
+    'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  const draftBytes = readFileSync(config.draftReceipt);
+  const draft = decodeAppServerRecord(draftBytes);
+  require(fields(draft, 'number repository base head draft content') && positive(draft.number) &&
+    draft.repository === 'bensmullen/personal-finance-app' && draft.base === 'main' && draft.head === task.branch &&
+    draft.draft === true && draft.content === receipt.MEDIATOR.prContent && /^[a-f0-9]{64}$/.test(draft.content) &&
+    sha256(readFileSync(pointerPath)) === sha256(pointerBytes) && sha256(readFileSync(receiptPath)) === checkpoint.receipt &&
+    sha256(readFileSync(config.draftReceipt)) === sha256(draftBytes), 'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+  return { pr: draft.number, evidence: { id: 'local-draft-' + draft.number,
+    digest: digest({ draft: sha256(draftBytes), receipt: checkpoint.receipt, refs: checkpoint.nativeRefs }) } };
 }
 
 export async function runLocalReviewer(session, { runtime, input, wallMs, cleanupMs, signal, onSpawn, consume, onStop }) {
@@ -673,7 +751,8 @@ export function verifyLocalIndependentReview(session, { item, recommendation, re
 export function prepareLocalRepairCapability(session, { task, candidate, priorTurn, item, recommendation, review, closure, proposal, desired }) {
   const initial = initialNativeAdmissions.get(session);
   const retained = retainedReviewerDispositions.get(session);
-  require(initial && retained && !localRepairCapabilities.has(session) && initial.admission.expiresAt > Date.now() && task.mode === 'new' &&
+  require(initial?.admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && retained && !localRepairCapabilities.has(session) &&
+    initial.admission.expiresAt > Date.now() && task.mode === 'new' &&
     task.revision === initial.admission.delegation.revision && task.body.digest === initial.admission.body &&
     retained.record.disposition.status === 'REPAIR_REVIEWED' &&
     digest(verifyLocalIndependentReview(session, { item, recommendation, ref: review })) === digest(review),
@@ -718,6 +797,7 @@ export function prepareLocalRepairCapability(session, { task, candidate, priorTu
     receipt.MEDIATOR.transport.sessionId === priorTurn.session && receipt.MEDIATOR.transport.turnId === priorTurn.turn &&
     typeof receipt.ADMISSION_TOOL_USE_ID === 'string' && receipt.MEDIATOR.calls[0]?.callId === receipt.ADMISSION_TOOL_USE_ID &&
     receipt.MEDIATOR.calls.at(-1)?.tool === 'finish', 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  verifyLocalPublishedRefs(session, task, receipt);
   const capability = { schema: 'GF_LOCAL_REPAIR_ADMISSION_V1', original: config.admissionDigest,
     repositoryId: admission.repositoryId, issue: admission.issue, originalBody: admission.body, revision: scope.revision + 1,
     branch: admission.branch, base: admission.base, root: admission.root, source: config.source,
@@ -754,8 +834,9 @@ export async function verifyProspectiveLocalRepair(session, { runtime, task, hos
   verifyLocalMediatorAdmission(session, { runtime, task, host, prospective: true });
   const proof = await runNativeMediator(host, { method: 'prospective-repair' }, signal);
   const repair = localRepairCapabilities.get(session);
-  require(fields(proof, 'status capability head') && proof.status === 'prospective-repair-verified' &&
-    proof.capability === repair.capability.digest && proof.head === task.head, proof.reason ?? 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  require(fields(proof, 'status capability head refs') && proof.status === 'prospective-repair-verified' &&
+    proof.capability === repair.capability.digest && proof.head === task.head && validPreflightRefs(proof.refs, task),
+  proof.reason ?? 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
 }
 
 export function bindSavedLocalRepair(session, issue) {
@@ -840,7 +921,7 @@ export function localAppServerPorts(session, grant) {
     if (!host) {
       require(command.method === 'prepare', 'LOCAL_MEDIATOR_NOT_PREPARED');
       const transport = { sessionId: command.sessionId, threadId: command.threadId, turnId: command.turnId };
-      const config = { ...authorized.config, ...binding, transport };
+      const config = { ...authorized.config, ...binding, transport, preflightRefs: authorized.refs };
       const bytes = Buffer.from(canonicalJson(config));
       const path = join(authorized.host.home, `mediator-${digest(transport)}.json`);
       writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 });

@@ -16,7 +16,8 @@ import { fields, hash, key, positive, ref, repository, reviewComplete, sameRef, 
 import { materializeAmendment, proposeAmendment } from './scope-coordinator.mjs';
 import { buildSnapshot } from './snapshot-builder.mjs';
 import { bindLocalPilotInput, bindSavedLocalRepair, isLocalRoleSession, localPilotAuthority, localRepairNativeHost,
-  pendingLocalBills, prepareLocalRepairCapability, verifyLocalIndependentReview, verifyProspectiveLocalRepair } from './adapters/local-pilot-host.mjs';
+  pendingLocalBills, prepareLocalRepairCapability, readLocalNativePublication,
+  verifyLocalIndependentReview, verifyProspectiveLocalRepair } from './adapters/local-pilot-host.mjs';
 import { appServerNativeHold } from './adapters/codex-app-server.mjs';
 
 const api = 'https://api.github.com/repos/' + repository;
@@ -137,9 +138,9 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     const localRoles = host?.localRoles;
     const independent = localRoles !== undefined;
     check(!independent || isLocalRoleSession(localRoles), 'LOCAL_ROLE_SESSION_UNVERIFIED');
-    check(['verify', 'foreground', ...(mediated ? ['nativeMediator', 'publicationCredentialDigest'] : ['workerGitHubToken']),
-      'start', 'reconcile', 'checkpoint', 'readCredential',
-      'publication', 'allocation', 'reviewContext', 'retainReview', 'disposition', 'issueWriter', 'snapshot', 'preparationState']
+    check(['verify', 'foreground', ...(mediated ? ['nativeMediator', 'publicationCredentialDigest'] : ['workerGitHubToken', 'publication', 'checkpoint']),
+      'start', 'reconcile', 'readCredential',
+      'allocation', 'reviewContext', 'retainReview', 'disposition', 'issueWriter', 'snapshot', 'preparationState']
       .every((name) => typeof host?.[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
     const verify = (boundary, binding) => host.verify(boundary, binding) === true;
     const attest = (boundary, binding, reason = 'PILOT_AUTHORITY_REQUIRED') => check(verify(boundary, binding), reason);
@@ -267,6 +268,9 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       const pull = await provider.json('/pulls/' + candidate.pr);
       check(publishedPull(pull, task, candidate) &&
         currentRef(await provider.json('/git/ref/heads/' + fixed.branch), fixed.branch, candidate.head), 'DRAFT_PR_CHANGED');
+      if (mediated) check(candidate.nativeRefs?.repositoryId === pull.base.repo.id &&
+        candidate.nativeRefs.main === fixed.base && candidate.nativeRefs.feature === candidate.head &&
+        hash(candidate.nativeRefs.evidence), 'MEDIATOR_REMOTE_REF_UNVERIFIED');
       attest('supervised_pilot_publication', { fixed, body: task.body, candidate, pull }, 'DRAFT_PR_ASSOCIATION_REQUIRED');
       return pull.base.repo.id;
     };
@@ -377,7 +381,11 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
         sha(implementationTurn.outcome.head) && implementationTurn.outcome.head !== lastHead &&
         hash(implementationTurn.outcome.receipt), 'IMPLEMENTATION_NOT_PUBLISHED');
       phase = 'PUBLICATION';
-      const publication = copy(host.publication({ fixed, task, checkpoint: implementationTurn.outcome }));
+      let publication;
+      if (mediated) {
+        try { publication = readLocalNativePublication(localRoles, task, implementationTurn.outcome); }
+        catch { throw new Hold('LOCAL_NATIVE_PUBLICATION_UNVERIFIED'); }
+      } else publication = copy(host.publication({ fixed, task, checkpoint: implementationTurn.outcome }));
       check(positive(publication.pr) && (prNumber === null || prNumber === publication.pr) &&
         ref(publication.evidence), 'DRAFT_PR_UNBOUND');
       prNumber = publication.pr;

@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import unicodedata
 from pathlib import Path
@@ -340,6 +341,8 @@ def preparation(policy, root, config, identity, transport, scope=None):
     if config["profile"] == "native-local":
         state["MEDIATOR"]["nativeAdmission"] = config["admissionDigest"]
         state["MEDIATOR"]["repairCapability"] = (config.get("repairCapability") or {}).get("digest")
+        state["MEDIATOR"]["refRepositoryId"] = config["repositoryId"]
+        state["MEDIATOR"]["preflightRefs"] = config["preflightRefs"]
     if (owner or {}).get("STOP_DISPOSITION") == "published":
         previous = (owner.get("MEDIATOR") or {}).get("prContent")
         require(matches(DIGEST, previous), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
@@ -350,6 +353,9 @@ def preparation(policy, root, config, identity, transport, scope=None):
         require(not draft.exists() and not draft.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
     error = policy.prepared_checkpoint_error(root, state, capture_index=True)
     require(not error, "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    if config["profile"] == "native-local":
+        state["MEDIATOR"]["initialRefs"] = initial_ref_evidence(policy, root, config)
+        state["MEDIATOR"]["remoteFeature"] = state["MEDIATOR"]["initialRefs"]["feature"]
     state["MEDIATOR"]["expected"] = snapshot(policy, root, state)
     require(not policy.prepared_local_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
     write_state(policy, root, identity, state)
@@ -374,17 +380,16 @@ def native_preflight(policy, root, config, enforcement, scope=None, repair=None)
         owner, _, _, _, _ = preparation_inputs(policy, root, config, scope)
         state = {"TARGET_BRANCH": config["branch"], "BASE_HEAD": config["head"]}
         require(not policy.prepared_checkpoint_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
-        refs = policy.prepared_remote_refs(root, config["branch"])
-        require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        refs = initial_ref_evidence(policy, root, config)
         if (owner or {}).get("STOP_DISPOSITION") == "published":
             check_pr(policy, Path(config["draftReceipt"]), config, owner)
         else:
             require(not Path(config["draftReceipt"]).exists(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
-    return {"status": "preflight-verified", "admission": config["admissionDigest"], "head": config["head"]}
+    return {"status": "preflight-verified", "admission": config["admissionDigest"], "head": config["head"], "refs": refs}
 
 
 def check_pr(policy, file, config, state):
-    record = read_record(regular(file))
+    record = read_record(private_file(str(file), Path(config["root"])) if config["profile"] == "native-local" else regular(file))
     if config["profile"] == "native-local":
         require(keys(record, {"number", "repository", "base", "head", "draft", "content"}) and
                 type(record["number"]) is int and record["number"] > 0 and record == {
@@ -425,11 +430,15 @@ def credential(config, name):
     return raw
 
 
-def github(policy, config, route, data=None):
-    # Only the fixed repository's draft creation and exact pull readback are
+def github(policy, config, route, data=None, allow_absent=False):
+    # Only fixed repository operations and the two exact ref reads are
     # exposed here. No endpoint, credential, or header originates in a model.
+    feature_route = "/git/ref/heads/" + urllib.parse.quote(config["branch"], safe="/")
+    require(not allow_absent or data is None and route == feature_route,
+            "MEDIATOR_PROVIDER_ROUTE_REFUSED")
     require((data is None and (re.fullmatch(r"/pulls/[1-9][0-9]*", route) or
-                              re.fullmatch(r"/actions/runs/[1-9][0-9]*/attempts/1", route))) or
+                              re.fullmatch(r"/actions/runs/[1-9][0-9]*/attempts/1", route) or
+                              route in {"", "/git/ref/heads/main", feature_route})) or
             (data is not None and route == "/pulls"), "MEDIATOR_PROVIDER_ROUTE_REFUSED")
     token = credential(config, "observerCredential" if data is None else "publicationCredential")
     request = urllib.request.Request("https://api.github.com/repos/" + policy.APPROVED_REPOSITORY + route,
@@ -441,12 +450,71 @@ def github(policy, config, route, data=None):
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with opener.open(request, timeout=min(8, policy.admission_remaining())) as response:
-            require(response.status == (201 if data is not None else 200), "MEDIATOR_PROVIDER_ACK_UNKNOWN")
+            require(response.geturl() == request.full_url and
+                    response.status == (201 if data is not None else 200), "MEDIATOR_PROVIDER_ACK_UNKNOWN")
             raw = response.read(LIMIT + 1)
         policy.admission_remaining()
-        return read_record(raw)
+        record = read_record(raw)
+        require(isinstance(record, dict), "MEDIATOR_PROVIDER_ACK_UNKNOWN")
+        return record
+    except urllib.error.HTTPError as error:
+        with error:
+            if allow_absent and error.code == 404 and error.geturl() == request.full_url:
+                require(len(error.read(LIMIT + 1)) <= LIMIT, "MEDIATOR_INPUT_LIMIT")
+                policy.admission_remaining()
+                return None
+        raise Hold("MEDIATOR_PROVIDER_ACK_UNKNOWN")
     except (OSError, ValueError, urllib.error.URLError):
         raise Hold("MEDIATOR_PROVIDER_ACK_UNKNOWN")
+
+
+def authenticated_ref_evidence(policy, root, config, expected_features):
+    """Cross-check a fresh observer snapshot against unchanged Git policy.
+
+    Call inside the writer lock. The caller supplies the permitted *remote*
+    checkpoint (the local commit ahead of a push is not yet remote evidence).
+    """
+    feature = "refs/heads/" + config["branch"]
+    main = "refs/heads/main"
+    api = "https://api.github.com/repos/" + policy.APPROVED_REPOSITORY
+    before = policy.prepared_remote_refs(root, config["branch"])
+    require(isinstance(before, dict) and set(before) <= {main, feature} and
+            before.get(main) == config["base"] and before.get(feature) in expected_features,
+            "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    repository = github(policy, config, "")
+    require(isinstance(repository, dict) and repository.get("id") == config["repositoryId"] and
+            type(repository["id"]) is int and repository.get("full_name") == policy.APPROVED_REPOSITORY and
+            repository.get("url") == api, "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    for ref in (main, feature):
+        escaped = urllib.parse.quote(ref[len("refs/"):], safe="/")
+        expected = before.get(ref)
+        record = github(policy, config, "/git/ref/" + escaped, allow_absent=expected is None)
+        if expected is None:
+            require(record is None, "MEDIATOR_REMOTE_REF_UNVERIFIED")
+            continue
+        require(isinstance(record, dict) and record.get("ref") == ref and
+                record.get("url") == api + "/git/refs/" + escaped and
+                isinstance(record.get("object"), dict) and record["object"].get("type") == "commit" and
+                record["object"].get("sha") == expected and matches(SHA, expected) and
+                record["object"].get("url") == api + "/git/commits/" + expected,
+                "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    require(policy.prepared_remote_refs(root, config["branch"]) == before, "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    policy.admission_remaining()
+    return {"main": before[main], "feature": before.get(feature), "observedAt": time.time_ns() // 1_000_000}
+
+
+def initial_ref_evidence(policy, root, config):
+    permitted = {config["head"]}
+    if config["prior"] is None and config["head"] == config["base"]:
+        permitted.add(None)
+    if "preflightRefs" in config:
+        proof = config["preflightRefs"]
+        require(keys(proof, {"main", "feature", "observedAt"}) and proof["main"] == config["base"] and
+                proof["feature"] in permitted and type(proof["observedAt"]) is int and
+                0 < proof["observedAt"] <= time.time_ns() // 1_000_000,
+                "MEDIATOR_REMOTE_REF_UNVERIFIED")
+        permitted = {proof["feature"]}
+    return authenticated_ref_evidence(policy, root, config, permitted)
 
 
 def verify_pull(policy, config, pull, number, head):
@@ -540,6 +608,8 @@ def operation(policy, root, config, identity, state, request, enforcement=None):
     if enforcement is not None:
         native_process_check(config, enforcement, "call", policy.admission_remaining())
     record = {"callId": call, "rpcId": rpc, "argumentDigest": argument_digest, "tool": name}
+    if config["profile"] == "native-local":
+        record["refsBefore"] = authenticated_ref_evidence(policy, root, config, {ledger["remoteFeature"]})
     ledger["pending"] = record
     if state["PREPARED"]:
         state.update(ACTIVE=True, PREPARED=False, ADMISSION_TOOL_USE_ID=call)
@@ -566,7 +636,7 @@ def operation(policy, root, config, identity, state, request, enforcement=None):
     elif name == "create_draft_pr" and "prContent" not in ledger:
         ledger["prContent"] = argument_digest
         provider_record = publish_draft(policy, root, config, args, argument_digest)
-        with pr_file.open("xb") as handle:
+        with os.fdopen(os.open(pr_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as handle:
             handle.write(canonical(provider_record))
             handle.flush()
             os.fsync(handle.fileno())
@@ -576,6 +646,11 @@ def operation(policy, root, config, identity, state, request, enforcement=None):
     if name == "push":
         require(not policy.publication_tracking_error(root, state, exact=True), "MEDIATOR_REMOTE_UNVERIFIED")
     after = snapshot(policy, root, state)
+    if config["profile"] == "native-local":
+        expected_remote = after["head"] if name == "push" else ledger["remoteFeature"]
+        record["refsAfter"] = authenticated_ref_evidence(policy, root, config, {expected_remote})
+        require(not policy.live_task_issue_error(state), "MEDIATOR_POST_EFFECT_UNVERIFIED")
+        ledger["remoteFeature"] = expected_remote
     before = ledger["expected"]
     allowed_changes = {"patch": {"status", "content"}, "stage": {"index", "status"},
                        "commit": {"head", "status"}, "push": {"config"}}
@@ -605,6 +680,11 @@ def close(policy, root, config, identity, state, terminal):
         disposition = "published"
     require(policy.current_grant(root, identity, state) and
             snapshot(policy, root, state) == ledger["expected"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    if config["profile"] == "native-local":
+        ledger["closedRefs"] = authenticated_ref_evidence(policy, root, config, {ledger["remoteFeature"]})
+        require(not policy.live_task_issue_error(state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        if disposition == "published":
+            verify_published_ref_history(ledger, config, ledger["expected"]["head"], config["head"], config["prior"] is None)
     state.update(CLOSED_HEAD=ledger["expected"]["head"], STOP_DISPOSITION=disposition, ACTIVE=False, PREPARED=False)
     write_state(policy, root, identity, state)
     return {"status": disposition, "authorization": state["AUTHORIZATION_ID"], "head": state["CLOSED_HEAD"]}
@@ -624,8 +704,6 @@ def dispatch(policy, root, config, request, enforcement=None, scope=None, repair
         require(acquired, "MEDIATOR_LOCK_BUSY")
         if enforcement is not None:
             native_process_check(config, enforcement, method, policy.admission_remaining())
-            refs = policy.prepared_remote_refs(root, config["branch"])
-            require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
         if method == "prepare":
             verify_repair_pointer(root, repair)
             return preparation(policy, root, config, identity, transport, scope)
@@ -757,6 +835,38 @@ def evidence_ref(value):
     return keys(value, {"id", "digest"}) and isinstance(value["id"], str) and 0 < len(value["id"]) <= 256 and matches(DIGEST, value["digest"])
 
 
+def verify_published_ref_history(ledger, config, head, start_head, unpublished):
+    """A derived repair must consume a receipt with a complete ref history."""
+    require(ledger.get("refRepositoryId") == config["repositoryId"] and ledger.get("remoteFeature") == head,
+            "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    latest = ledger.get("preflightRefs")
+    permitted = {start_head, None} if unpublished and start_head == config["base"] else {start_head}
+    require(keys(latest, {"main", "feature", "observedAt"}) and latest["main"] == config["base"] and
+            latest["feature"] in permitted and type(latest["observedAt"]) is int and latest["observedAt"] > 0 and
+            isinstance(ledger.get("calls"), list) and 1 <= len(ledger["calls"]) <= CALL_LIMIT,
+            "MEDIATOR_REMOTE_REF_UNVERIFIED")
+
+    def advance(proof, feature):
+        nonlocal latest
+        require(keys(proof, {"main", "feature", "observedAt"}) and proof["main"] == config["base"] and
+                proof["feature"] == feature and type(proof["observedAt"]) is int and
+                latest["observedAt"] <= proof["observedAt"] <= time.time_ns() // 1_000_000,
+                "MEDIATOR_REMOTE_REF_UNVERIFIED")
+        latest = proof
+
+    feature = latest["feature"]
+    advance(ledger.get("initialRefs"), feature)
+    pushes = 0
+    for call in ledger["calls"]:
+        advance(call.get("refsBefore"), feature)
+        if call["tool"] == "push":
+            pushes += 1
+            feature = head
+        advance(call.get("refsAfter"), feature)
+    require(pushes == 1, "MEDIATOR_REMOTE_REF_UNVERIFIED")
+    advance(ledger.get("closedRefs"), head)
+
+
 def verify_native_repair(admission, config, root, scope, pilot):
     require(all(Path(config[name]["path"]).parent == Path(scope["controlRoot"]) for name in
                 ("repairCapability", "repairReviewer", "repairBody")), "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
@@ -795,6 +905,7 @@ def verify_native_repair(admission, config, root, scope, pilot):
             ledger["transport"]["sessionId"] == prior["session"] and ledger["transport"]["turnId"] == prior["turn"] and
             ledger["phase"] == "finish" and ledger["pending"] is None and ledger["calls"][0]["callId"] == prior["firstWrite"] and
             ledger["calls"][-1]["tool"] == "finish", "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+    verify_published_ref_history(ledger, config, prior["head"], config["base"], True)
     verify_delegated_scope(scope, receipt, receipt["ALLOWED_PATHS"])
     ci = repair["ci"]
     subject = review["subject"]
@@ -845,6 +956,8 @@ def native_main(host_file, milliseconds, config_digest):
                           "observerCredential", "publicationCredential", "admission", "admissionDigest",
                           "admissionSignature", "reviewerKey", "reviewerKeyDigest", "enforcementFile", "transport",
                           "roleRunner", "roleChild"}
+    if config.get("transport") is not None:
+        config_fields.add("preflightRefs")
     is_repair = keys(config, config_fields | {"pilotInput", "repairCapability", "repairReviewer", "repairBody"})
     require((keys(config, config_fields) or keys(config, config_fields | {"pilotInput"}) or is_repair) and
             config["profile"] == "native-local" and type(config["issue"]) is int and config["issue"] > 0 and
@@ -988,9 +1101,9 @@ def native_main(host_file, milliseconds, config_digest):
                 verify_delegated_scope(scope, values, paths)
                 state = {"TARGET_BRANCH": config["branch"], "BASE_HEAD": config["head"]}
                 require(not policy.prepared_checkpoint_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
-                refs = policy.prepared_remote_refs(root, config["branch"])
-                require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
-            return {"status": "prospective-repair-verified", "capability": config["repairCapability"]["digest"], "head": config["head"]}
+                refs = initial_ref_evidence(policy, root, config)
+            return {"status": "prospective-repair-verified", "capability": config["repairCapability"]["digest"],
+                    "head": config["head"], "refs": refs}
     if request == {"method": "preflight"}:
         return native_preflight(policy, root, config, enforcement, scope, repair)
     require(keys(config["transport"], {"sessionId", "threadId", "turnId"}) and

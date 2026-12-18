@@ -8,8 +8,9 @@ import { identifier, inspectWorkspace, readBoundedFile, sha } from '../workspace
 import { reviewComplete, reviewGates, repository } from '../scheduler.mjs';
 import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.mjs';
 import { canCarryLocalPendingBills, isLocalRoleSession, localPilotAuthority, localPilotControlHome,
-  pendingLocalBills, preflightLocalAppServer, retainLocalPendingBill,
-  retainLocalIndependentReview, runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest } from './local-pilot-host.mjs';
+  pendingLocalBills, preflightLocalAppServer, readLocalNativePublication, retainLocalPendingBill,
+  retainLocalIndependentReview, runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest,
+  verifyLocalPublishedRefs } from './local-pilot-host.mjs';
 
 const version = '0.172.0';
 const wallMax = 60 * 60_000;
@@ -642,7 +643,17 @@ function workerCheckpoint(request, host, binding, proof) {
   const closure = { authorization: receipt.authorization_id, firstWrite, head: observation.head,
     receipt: receipt.digest, disposition: raw.STOP_DISPOSITION };
   check(['published', 'blocked'].includes(closure.disposition), 'WORKER_RECEIPT');
-  const checkpoint = host.checkpoint(structuredClone({ binding, observation, proof, closure }));
+  const mediated = hasNativePilotSession(runtime, host);
+  const nativeRefs = mediated && closure.disposition === 'published' ?
+    verifyLocalPublishedRefs(host.localRoles, task, raw) : null;
+  let checkpoint;
+  if (mediated) {
+    check(nativeRefs, 'LOCAL_NATIVE_PUBLICATION_UNVERIFIED');
+    const publication = readLocalNativePublication(host.localRoles, task, { ...closure, nativeRefs });
+    checkpoint = { disposition: closure.disposition, head: closure.head, receipt: closure.receipt,
+      firstWrite: closure.firstWrite, remoteHead: nativeRefs.feature,
+      evidence: { id: 'local-closed-' + closure.authorization, digest: digest({ closure, publication, nativeRefs }) } };
+  } else checkpoint = host.checkpoint(structuredClone({ binding, observation, proof, closure }));
   check(checkpoint && checkpoint.disposition === closure.disposition && checkpoint.head === closure.head &&
     checkpoint.receipt === closure.receipt && checkpoint.firstWrite === closure.firstWrite, 'WORKER_CHECKPOINT');
   resourceRef(checkpoint.evidence);
@@ -666,9 +677,10 @@ function workerCheckpoint(request, host, binding, proof) {
   }
   check(sha256(readBoundedFile(join(runtimeDir, pointer.path), 512 * 1024)) === closure.receipt &&
     same(JSON.parse(utf8.decode(readBoundedFile(join(runtimeDir, 'latest-task.json'), 1024))), pointer), 'WORKER_RECEIPT');
-  resourceAttest(host.verify, 'supervised_exec_worker_checkpoint', { binding, observation, checkpoint, proof, closure });
+  resourceAttest(host.verify, 'supervised_exec_worker_checkpoint', { binding, observation, checkpoint, proof, closure,
+    ...(nativeRefs && { nativeRefs }) });
   return { disposition: checkpoint.disposition, head: observation.head, receipt: receipt.digest,
-    evidence: checkpoint.evidence };
+    evidence: checkpoint.evidence, ...(nativeRefs && { nativeRefs }) };
 }
 
 function reserve(request, subject, host) {
@@ -736,7 +748,7 @@ export async function executeSupervisedCodex(request, host, signal) {
     if (host.localRoles !== undefined) check((role === 'review' || mediated) && isLocalRoleSession(host.localRoles),
       'LOCAL_ROLE_SESSION_UNVERIFIED');
     const ports = ['verify', 'foreground', 'start', 'reconcile',
-      ...(role === 'implementation' ? ['checkpoint', ...(mediated ? ['nativeMediator', 'readCredential'] : ['workerGitHubToken'])] : [])];
+      ...(role === 'implementation' ? mediated ? ['nativeMediator', 'readCredential'] : ['checkpoint', 'workerGitHubToken'] : [])];
     check(ports.every((name) => typeof host?.[name] === 'function'), 'SUPERVISOR_PORTS');
     check(positive(request.wallMs) && request.wallMs <= wallMax && positive(request.cleanupMs) &&
       request.cleanupMs <= cleanupMax && positive(request.preflightMs) && request.preflightMs <= 120_000,

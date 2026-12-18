@@ -22,6 +22,10 @@ it("rechecks the prepared worktree without another bootstrap, preflight helper o
     task_identity: "issue:bensmullen/personal-finance-app#369" });
 });
 
+it("signals only an owned, unreaped preparation process and probes drainage after exit", () => {
+  expect(fixture("process-drainage")).toEqual({ nonzero: [0], timeout: [9, 0] });
+});
+
 it("refuses moved issue, source, exact scope, branch, receipt and lock evidence before launch", () => {
   expect(fixture("refusals")).toEqual([
     "ISSUE_BODY_PIN", "ISSUE_CONTRACT_REFUSED", "ISSUE_CONTRACT_REFUSED", "ISSUE_SCOPE_REFUSED", "REMOTE_REF_CHANGED",
