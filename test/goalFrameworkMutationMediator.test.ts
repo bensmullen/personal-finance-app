@@ -1,0 +1,177 @@
+import { existsSync, linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { call, primary, publication, repair, setupMediator, update, worker } from "./fixtures/goalFramework/mediator/harness.js";
+
+describe("offline V3 mutation mediator", () => {
+  it("reads back the actual first call, publishes one draft, and binds a fresh repair to the closed receipt", async () => {
+    const f = setupMediator();
+    try {
+      const prepared = await f.prepare();
+      expect(prepared.status).toBe("prepared");
+      const first = prepared.authorization;
+      expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: true });
+      for (const [index, operation] of publication.entries()) {
+        expect(await f.invoke(call(operation, index + 1, first))).toEqual({
+          status: "applied", authorization: first, callId: "call-" + (index + 1),
+        });
+        expect(f.receipt()).toMatchObject({ ACTIVE: true, PREPARED: false, ADMISSION_TOOL_USE_ID: "call-1",
+          MEDIATOR: { pending: null, transport: worker } });
+      }
+      const published = await f.close(first);
+      expect(published).toMatchObject({ status: "published", authorization: first,
+        head: f.gitRoot("rev-parse", "@{u}") });
+      expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: false, CLOSED_HEAD: published.head,
+        STOP_DISPOSITION: "published", ADMISSION_TOOL_USE_ID: "call-1" });
+      const draft = readFileSync(f.draftReceipt, "utf8");
+      expect(JSON.parse(draft)).toMatchObject({ number: 1, base: "main", head: "codex/mediator-fixture", draft: true });
+
+      f.configure("amended", f.pointer().sha256);
+      const second = await f.prepare(repair);
+      expect(second).toMatchObject({ status: "prepared" });
+      expect(second.authorization).not.toBe(first);
+      const beforeRepair = f.observe();
+      expect(await f.invoke(call(publication[0], 1, first))).toMatchObject({ status: "held" });
+      expect(await f.close(first)).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(beforeRepair);
+      const followUp = [{ tool: "patch", arguments: { patch: update("updated", "repaired") } }, ...publication.slice(1)];
+      for (const [index, operation] of followUp.entries()) {
+        expect(await f.invoke(call(operation, index + 1, second.authorization, repair))).toMatchObject({ status: "applied" });
+      }
+      expect(await f.close(second.authorization, repair)).toMatchObject({ status: "published" });
+      expect(f.receipt()).toMatchObject({ MEDIATOR: { transport: repair }, STOP_DISPOSITION: "published" });
+      expect(f.observe()).toMatchObject({ worktree: "", content: "repaired\n" });
+      expect(readFileSync(f.draftReceipt, "utf8")).toBe(draft);
+    } finally {
+      await f.dispose();
+    }
+  }, 40_000);
+
+  it("cannot treat an unwritten or active partial task as published", async () => {
+    const f = setupMediator();
+    try {
+      const before = f.observe();
+      const prepared = await f.prepare();
+      expect(await f.prepare(repair)).toMatchObject({ status: "held" });
+      expect(await f.close(prepared.authorization, worker, "interrupted")).toMatchObject({ status: "blocked", head: before.head });
+      expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: false, STOP_DISPOSITION: "blocked" });
+      expect(f.observe()).toEqual(before);
+      f.configure("amended", f.pointer().sha256);
+      const repaired = await f.prepare(repair);
+      expect(await f.invoke(call(publication[0], 1, repaired.authorization, repair))).toMatchObject({ status: "applied" });
+      const partial = f.observe();
+      const heldReceipt = f.pointer();
+      expect(await f.close(repaired.authorization, repair, "failed")).toMatchObject({ status: "held" });
+      expect(f.pointer()).toEqual(heldReceipt);
+      expect(f.observe()).toEqual(partial);
+    } finally {
+      await f.dispose();
+    }
+  }, 20_000);
+
+  it("refuses native alternate effects and repeated calls while preserving the same writer", async () => {
+    const f = setupMediator();
+    try {
+      const prepared = await f.prepare();
+      const first = call(publication[0], 1, prepared.authorization);
+      expect(await f.invoke(first)).toMatchObject({ status: "applied" });
+      const observed = f.observe();
+      const pointer = f.pointer();
+      for (const [tool_name, command] of [["Bash", "git add -A"], ["apply_patch", update("updated", "alternate")]]) {
+        expect(f.native({ hook_event_name: "PreToolUse", tool_name, tool_input: { command }, tool_use_id: "alternate" }))
+          .toMatchObject({ hookSpecificOutput: { permissionDecision: "deny" } });
+      }
+      expect(f.native({ hook_event_name: "Stop", last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: fixture" }))
+        .toMatchObject({ decision: "block" });
+      expect(await f.invoke(first)).toMatchObject({ status: "held", reason: "MEDIATOR_CALL_IDENTITY" });
+      expect(await f.invoke({ ...call(publication[1], 2, prepared.authorization), callId: first.callId }))
+        .toMatchObject({ status: "held", reason: "MEDIATOR_CALL_IDENTITY" });
+      expect(await f.invoke({ ...call(publication[1], 2, prepared.authorization), argumentDigest: first.argumentDigest }))
+        .toMatchObject({ status: "held", reason: "MEDIATOR_CALL_IDENTITY" });
+      expect(f.observe()).toEqual(observed);
+      expect(f.pointer()).toEqual(pointer);
+    } finally { await f.dispose(); }
+  }, 20_000);
+
+  it.each(["mixed", "alias", "traversal", "protected", "unexpected-directive", "no-op", "manifest", "hardlink",
+    "head", "index", "config", "changed-issue", "wrong-thread", "wrong-turn", "unknown-tool", "extra-argument",
+    "missing-receipt", "foreign-receipt", "non-patch-first"])("denies %s before any target or remote effect", async (kind) => {
+    const f = setupMediator();
+    try {
+      const prepared = await f.prepare();
+      expect(prepared.status).toBe("prepared");
+      let op = publication[0];
+      let identity = worker;
+      if (kind === "mixed") {
+        op = { tool: "patch", arguments: { patch: update().replace("*** End Patch", "*** Add File: outside.txt\n+fixture\n*** End Patch") } };
+      } else if (kind === "alias") {
+        op = { tool: "patch", arguments: { patch: update("original", "updated", "./" + primary) } };
+      } else if (kind === "traversal") {
+        op = { tool: "patch", arguments: { patch: update("original", "updated", "src/../" + primary) } };
+      } else if (kind === "protected") {
+        op = { tool: "patch", arguments: { patch: update("original", "updated", ".codex/runtime/latest-task.json") } };
+      } else if (kind === "unexpected-directive") {
+        op = { tool: "patch", arguments: { patch: update().replace("@@", "*** Run: git status") } };
+      } else if (kind === "no-op") {
+        op = { tool: "patch", arguments: { patch: update("original", "original") } };
+      } else if (kind === "manifest") {
+        op = { tool: "patch", arguments: { patch: update('{"dependencies":{"fixture":"1.0.0"}}',
+          '{"dependencies":{"fixture":"2.0.0"}}', "package.json") } };
+      } else if (kind === "hardlink") {
+        linkSync(join(f.root, primary), join(f.root, "src", "new.ts"));
+      } else if (kind === "head") {
+        f.gitRoot("commit", "--allow-empty", "-m", "Unexpected fixture move");
+      } else if (kind === "index") {
+        f.gitRoot("update-index", "--assume-unchanged", primary);
+      } else if (kind === "config") {
+        f.gitRoot("config", "user.email", "changed@example.invalid");
+      } else if (kind === "changed-issue") {
+        writeFileSync(f.liveIssue, f.issue("changed"));
+      } else if (kind === "wrong-thread") {
+        identity = { ...worker, threadId: "different-thread" };
+      } else if (kind === "wrong-turn") {
+        identity = { ...worker, turnId: "different-turn" };
+      } else if (kind === "unknown-tool") {
+        op = { tool: "shell", arguments: {} };
+      } else if (kind === "extra-argument") {
+        op = { ...op, arguments: { ...op.arguments, argv: ["git", "status"] } };
+      } else if (kind === "missing-receipt") {
+        unlinkSync(join(f.runtime, "latest-task.json"));
+      } else if (kind === "foreign-receipt") {
+        writeFileSync(join(f.runtime, "latest-task.json"), JSON.stringify({ ...f.pointer(), sha256: "f".repeat(64) }));
+      } else if (kind === "non-patch-first") {
+        op = publication[1];
+      }
+      const before = f.observe();
+      const durable = readFileSync(join(f.runtime, worker.sessionId + "-" + worker.turnId + ".json"), "utf8");
+      expect(await f.invoke(call(op, 1, prepared.authorization, identity))).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(before);
+      expect(readFileSync(join(f.runtime, worker.sessionId + "-" + worker.turnId + ".json"), "utf8")).toBe(durable);
+      expect(existsSync(join(f.root, "outside.txt"))).toBe(false);
+    } finally {
+      await f.dispose();
+    }
+  }, 15_000);
+
+  it.each(["failure-after-admission", "deadline-after-admission"])("retains the first-write receipt on %s", async (fault) => {
+    const f = setupMediator({ fault, wallMs: 4500 });
+    try {
+      const prepared = await f.prepare();
+      expect(prepared.status).toBe("prepared");
+      const before = f.observe();
+      const request = call(publication[0], 1, prepared.authorization);
+      expect(await f.invoke(request)).toMatchObject({ status: "held", reason: fault.startsWith("deadline") ?
+        "MEDIATOR_DEADLINE" : "MEDIATOR_POLICY_FAILED" });
+      expect(f.observe()).toEqual(before);
+      expect(f.receipt()).toMatchObject({ ACTIVE: true, ADMISSION_TOOL_USE_ID: "call-1",
+        MEDIATOR: { pending: { callId: "call-1", argumentDigest: request.argumentDigest } } });
+      const heldReceipt = f.pointer();
+      expect(await f.invoke(request)).toMatchObject({ status: "held", reason: "MEDIATOR_EFFECT_UNCERTAIN" });
+      expect(await f.prepare(repair)).toMatchObject({ status: "held" });
+      expect(f.pointer()).toEqual(heldReceipt);
+      expect(f.observe()).toEqual(before);
+    } finally {
+      await f.dispose();
+    }
+  }, 20_000);
+});

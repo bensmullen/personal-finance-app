@@ -15,6 +15,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 APPROVED_REPOSITORY = "bensmullen/personal-finance-app"
@@ -34,6 +35,7 @@ TASK_ISSUE_MAX_BYTES = 256 * 1024
 ISSUE_RESPONSE_MAX_BYTES = 2 * 1024 * 1024
 ADMISSION_DEADLINE = None
 ADMISSION_ENTRY_ROOT = None
+HOST_GIT_EXECUTABLE = None
 GIT_STREAM_MAX_BYTES = 4 * 1024 * 1024
 STATE_MAX_BYTES = 1024 * 1024
 GIT_INJECTED_ENV = {
@@ -56,7 +58,7 @@ def emit(value):
 
 
 def run_git(args, cwd, bounded=False):
-    command = ["git", *args]
+    command = [HOST_GIT_EXECUTABLE or "git", *args]
     if ADMISSION_DEADLINE is None and not bounded:
         result = subprocess.run(command, cwd=cwd, capture_output=True)
         return subprocess.CompletedProcess(command, result.returncode,
@@ -147,6 +149,27 @@ def state_path(root, payload):
     if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", item) for item in (sid, tid)):
         raise ValueError("Invalid hook session or turn identity")
     return runtime_directory(root) / f"{sid}-{tid}.json"
+
+
+def task_receipt(task_prompt, metadata, values, paths, root, head, session, turn):
+    state = {
+        **values,
+        "ALLOWED_PATHS": paths,
+        "BASE_HEAD": head,
+        "OBJECTIVE": section(task_prompt, "OBJECTIVE"),
+        "ACCEPTANCE": section(task_prompt, "ACCEPTANCE"),
+        "WORKTREE": str(root.resolve()),
+        "ACTIVE": False,
+        "PREPARED": True,
+        "TASK_IDENTITY": task_identity(task_prompt, metadata),
+        "AUTHORIZATION_ID": os.urandom(16).hex(),
+        "SESSION_ID": session,
+        "TURN_ID": turn,
+    }
+    for key, field in (("attachment", "TASK_ATTACHMENT"), ("issue", "TASK_ISSUE")):
+        if metadata and metadata.get(key) is not None:
+            state[field] = metadata[key]
+    return state
 
 
 def runtime_directory(root):
@@ -249,6 +272,11 @@ def current_grant(root, payload, state):
             state.get("TURN_ID", str(payload.get("turn_id") or "turn")) ==
             str(payload.get("turn_id") or "turn") and
             (state.get("ACTIVE") or state.get("PREPARED")))
+
+
+def acknowledge_receipt(root, identity, state, active=False):
+    return (prior_state(root, include_closed=True) == state and load_state(root, identity) == state and
+            (not active or current_grant(root, identity, state)))
 
 
 def receipt_diagnostic(root, state=None):
@@ -1593,7 +1621,10 @@ def safe_push(command, root, expected_branch):
 
 
 def safe_pr_create(command, root, expected_branch):
-    parts = literal_shell_args(command)
+    return safe_pr_create_args(literal_shell_args(command), root, expected_branch)
+
+
+def safe_pr_create_args(parts, root, expected_branch):
     if len(parts) < 3 or parts[0:3] != ["gh", "pr", "create"]:
         return False, "not a gh pr create command"
     if current_branch(root) != expected_branch:
@@ -1792,31 +1823,19 @@ def user_prompt(payload, root):
         )
         return
 
-    state = {
-        **values,
-        "ALLOWED_PATHS": writes,
-        "BASE_HEAD": git_value(["rev-parse", "HEAD"], root),
-        "OBJECTIVE": section(task_prompt, "OBJECTIVE"),
-        "ACCEPTANCE": section(task_prompt, "ACCEPTANCE"),
-        "WORKTREE": str(root.resolve()),
-        "ACTIVE": False,
-        "PREPARED": True,
-        "TASK_IDENTITY": task_identity(task_prompt, attachment_metadata),
-        "AUTHORIZATION_ID": os.urandom(16).hex(),
-        "SESSION_ID": str(payload.get("session_id") or "session"),
-        "TURN_ID": str(payload.get("turn_id") or "turn"),
-    }
-    if attachment_metadata:
-        if attachment_metadata.get("attachment") is not None:
-            state["TASK_ATTACHMENT"] = attachment_metadata["attachment"]
-        if attachment_metadata.get("issue") is not None:
-            state["TASK_ISSUE"] = attachment_metadata["issue"]
+    state = task_receipt(task_prompt, attachment_metadata, values, writes, root,
+                         git_value(["rev-parse", "HEAD"], root),
+                         str(payload.get("session_id") or "session"),
+                         str(payload.get("turn_id") or "turn"))
     prior = prior_state(root)
     pointer = root / '.codex/runtime/latest-task.json'
     receipt_exists = pointer.exists() or pointer.is_symlink()
     owner = prior_state(root, include_closed=True)
     if receipt_exists and not owner:
         emit({"decision": "block", "reason": receipt_diagnostic(root, state) + " Missing valid prior provenance."})
+        return
+    if owner and owner.get("MEDIATOR") is not None and (owner["ACTIVE"] or owner.get("PREPARED")):
+        emit({"decision": "block", "reason": "MEDIATOR_OWNERSHIP: preserve the mediated task receipt."})
         return
     if (owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED") and
             owner.get("SESSION_ID") == state["SESSION_ID"]):
@@ -2010,6 +2029,9 @@ def pre_tool(payload, root):
         deny("TOOL_IDENTITY_INVALID: missing or malformed session or turn identity.")
         return
     state = load_state(root, payload)
+    if state and state.get("MEDIATOR") is not None:
+        deny("MEDIATOR_OWNERSHIP: native tools cannot mutate a mediated task.")
+        return
 
     # One strictly read-only diagnostic, usable even after a task receipt
     # closes. Never authorize a modified script or launcher from a task branch.
@@ -2170,7 +2192,7 @@ def pre_tool(payload, root):
         state["ADMISSION_TOOL_USE_ID"] = payload.get("tool_use_id")
         save_state(root, payload, state, durable=True)
         admission_remaining()
-        if not current_grant(root, payload, state) or load_state(root, payload) != state:
+        if not acknowledge_receipt(root, payload, state, active=True):
             deny("WRITER_ADMISSION_READBACK_FAILED: preserve the receipt and worktree.")
             return
         if ADMISSION_ENTRY_ROOT is not None:
@@ -2217,7 +2239,7 @@ def permission_request(payload, root):
     is_push = parts[:2] == ["git", "push"]
     is_pr_create = parts[:3] == ["gh", "pr", "create"]
     state = load_state(root, payload)
-    if not (state and state.get("ACTIVE") and current_grant(root, payload, state) and
+    if not (state and state.get("MEDIATOR") is None and state.get("ACTIVE") and current_grant(root, payload, state) and
             current_branch(root) == state["TARGET_BRANCH"]):
         reason = receipt_diagnostic(root, state) if state else "No active PFM task authorization."
         emit({"hookSpecificOutput": {
@@ -2269,7 +2291,7 @@ def permission_request(payload, root):
 
 def post_tool(payload, root):
     state = load_state(root, payload)
-    if state is None or not current_grant(root, payload, state):
+    if state is None or state.get("MEDIATOR") is not None or not current_grant(root, payload, state):
         emit({})
         return
 
@@ -2401,6 +2423,9 @@ def stop(payload, root):
     complete = "TASK_STATUS: COMPLETE" in message
     blocked = ("TASK_STATUS: BLOCKED" in message and
                ("BLOCKER:" in message or "LOOKUP_REQUIRED:" in message))
+    if state and state.get("MEDIATOR") is not None:
+        block_or_stop(payload, "MEDIATOR_OWNERSHIP: native Stop cannot close a mediated receipt.")
+        return
     if state is None:
         if complete:
             block_or_stop(payload, "Cannot report COMPLETE without a valid task receipt")
@@ -2514,6 +2539,16 @@ def acquire_policy_lock(lock):
             time.sleep(min(0.05, remaining))
 
 
+@contextmanager
+def policy_lock(root):
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(runtime_directory(root) / "policy.lock", flags, 0o600), "a") as lock:
+        info = os.fstat(lock.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Unsafe worktree policy lock")
+        yield acquire_policy_lock(lock)
+
+
 def recovery_issue(root, old_branch, new_branch, number):
     """Read-only operator check, called from a verified origin/main blob."""
     state = prior_state(root)
@@ -2585,13 +2620,8 @@ def main():
             emit({})
             return
         if event in {"UserPromptSubmit", "Stop", "PreToolUse"}:
-            directory = runtime_directory(root)
-            flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(directory / "policy.lock", flags, 0o600), "a") as lock:
-                info = os.fstat(lock.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError("Unsafe worktree policy lock")
-                if not acquire_policy_lock(lock):
+            with policy_lock(root) as acquired:
+                if not acquired:
                     reason = (
                         f"POLICY_LOCK_BUSY: {event} could not acquire the worktree policy lock within 1.5s. "
                         "Another hook is authorizing/checkpointing; let it finish, then retry this event "
