@@ -13,7 +13,7 @@ import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
-import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeFsaCashRunSources } from "./d2/integration/healthShared/fsaCashAuthority.js";
+import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeFsaCashRunSources, ownsFsaCashParticipant } from "./d2/integration/healthShared/fsaCashAuthority.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
@@ -484,7 +484,7 @@ const runCompiledHouseholdProjectionInternal = (
   const preparationAttempt = Object.freeze({ hasExternalParticipants: externalParticipants.size > 0, runContext });
   const participantIds = new Set(participants.map(participant => participant.id));
   const countParticipantWork = (counts: Readonly<Record<string, number>>) => performance.counters(counts);
-  const { dispatch, validateDueBinding, hasInvalidBinding } = planPremiumGuardDispatch(participants,
+  const { dispatch, validateDueBinding, hasInvalidBinding, verifyCommitted: verifyCommittedPremiums } = planPremiumGuardDispatch(participants,
     compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, countParticipantWork,
     externalParticipants.size === 0 && participantIds.size === participants.length);
   const observers = dispatch.filter(entry => !("id" in entry) || (entry.observe !== undefined && !hasInvalidBinding(entry)));
@@ -1116,7 +1116,8 @@ const runCompiledHouseholdProjectionInternal = (
         const summary = Object.freeze({ ...currentSummary, ...(periodCapabilities === undefined ? {} : { outputCapabilities: periodCapabilities }) });
         medicareOverlap?.verifyWages(period);
         observations?.recheck();
-        observeFsaCashRunSources(participants, runContext, period);
+        verifyCommittedPremiums(candidateState, period);
+        observeFsaCashRunSources(participants, runContext, period, candidateState);
         medicare?.advance(state, candidateState, period);
         outputCapabilities = periodCapabilities;
         diagnostics.push(...(prepared.cash?.diagnostics ?? []), ...additionalFacts.flatMap(fact => [
@@ -1357,7 +1358,8 @@ const runCompiledHouseholdProjectionInternal = (
       });
       medicareOverlap?.verifyWages(period);
       observations?.recheck();
-      observeFsaCashRunSources(participants, runContext, period);
+      verifyCommittedPremiums(candidateState, period);
+      observeFsaCashRunSources(participants, runContext, period, candidateState);
       medicare?.advance(state, candidateState, period);
       if (periodRetention?.retainDiagnostics === undefined || periodRetention.retainDiagnostics(period)) diagnostics.push(
         ...(prepared.cash?.diagnostics ?? []),
@@ -1716,8 +1718,10 @@ export const assertHouseholdReplayRegenerates = (
   const { kernel, runContext } = forecast.replay;
   const mixed = isMixedReplayKernel(kernel);
   const boundDebt = hasBoundConsumerDebt(kernel.executable);
+  const selectedHealth = kernel.executable.participants?.some(participant => ownsFsaCashParticipant(participant) &&
+    participant.version === "health-inventory/v3") === true;
   const expected = collectHouseholdForecastSummary({ kernel, runContext }, undefined, true,
-    mixed ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
+    mixed || selectedHealth ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
   const mismatch = (boundary: string): never => {
     // Regeneration may stop on a missing original. Observe the actual
     // archived postings before classifying the result as a replay mismatch.
@@ -1737,10 +1741,11 @@ export const assertHouseholdReplayRegenerates = (
     const oldAdds = new Set(actual.identities.externalIdempotencyKeys?.add);
     const newAdds = new Set(regenerated.identities.externalIdempotencyKeys?.add);
     const recordKeys = Object.keys(regenerated.records);
-    for (const key of mixed || boundDebt ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
+    for (const key of mixed || boundDebt || selectedHealth ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
       const old = actual.records[key]!, next = regenerated.records[key]!;
+      if (!old || !next) mismatch(`${boundary} records: ${key}`);
       if (equal(old, next)) continue;
-      if (mixed || !old || !next || key !== "d2PostedTransactions" || old.present !== next.present || !equal(old.remove, next.remove) ||
+      if (mixed || selectedHealth || key !== "d2PostedTransactions" || old.present !== next.present || !equal(old.remove, next.remove) ||
           !equal(Object.keys(old.set).sort(), Object.keys(next.set).sort())) mismatch(`${boundary} records: ${key}`);
       for (const [id, expected] of Object.entries(next.set)) {
         const observed = old.set[id];
@@ -1754,8 +1759,9 @@ export const assertHouseholdReplayRegenerates = (
       }
     }
     const identityKeys = Object.keys(regenerated.identities);
-    for (const key of boundDebt ? new Set([...identityKeys, ...Object.keys(actual.identities)]) : identityKeys) {
+    for (const key of boundDebt || selectedHealth ? new Set([...identityKeys, ...Object.keys(actual.identities)]) : identityKeys) {
       const old = actual.identities[key]!, next = regenerated.identities[key]!;
+      if (!old || !next) mismatch(`${boundary} identities: ${key}`);
       if (key === "externalIdempotencyKeys" && legacyKeys.size) {
         if (!equal(old.remove, next.remove) ||
             !equal(old.add.filter(id => !legacyKeys.has(id)), next.add.filter(id => !newKeys.has(id))))

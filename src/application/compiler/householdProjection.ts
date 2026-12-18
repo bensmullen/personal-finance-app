@@ -172,7 +172,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (policyValidation.status === "invalid_model") return policyValidation;
   const scope = resolveHouseholdScope(model);
   if (scope.status !== "compiled") return scope;
-  if (request.fsaCashSource?.version === "fsa-cash-run-reference/v2" && selectedFsaRun === undefined)
+  if (request.fsaCashSource !== undefined && request.fsaCashSource.version !== "fsa-cash-run-reference/v1" && selectedFsaRun === undefined)
     return unsupported([capability("FSA_SELECTED_RUN_REQUIRED", "The selected FSA election inventory requires actual run qualification.",
       "household_projection")]);
   const healthMembers = selectedFsaRunMembers(model, request.fsaCashSource, selectedFsaRun);
@@ -201,7 +201,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     return invalid("B1_HISTORICAL_OPENING_INVALID", "Every compiler must use the authored simulation opening as its asOf in B1 historical mode.");
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
-      request.tax !== undefined || request.forecastLawPolicy !== undefined || request.fsaCashSource?.version === "fsa-cash-run-reference/v2" ||
+      request.tax !== undefined || request.forecastLawPolicy !== undefined ||
+      request.fsaCashSource !== undefined && request.fsaCashSource.version !== "fsa-cash-run-reference/v1" ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {
@@ -260,11 +261,11 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const taxLocations = [...tax.value.incomes.flatMap(income => [...income.residence, ...income.work]),
     ...objects(model, "Person").filter(person => scope.value.memberIds.includes(canonicalId(person, "person_id") ?? "")).flatMap(person => (person.residence_jurisdiction_periods ?? []) as readonly CanonicalObject[])];
   const taxJurisdictions = new Set(taxLocations.flatMap(taxLocation => [String(taxLocation.state_jurisdiction).replace(/^US-/, "US:"), String(taxLocation.local_jurisdiction ?? "")]));
-  const domains = hasDomainMechanics(model) ? compileDomainMechanics(model, {
+  const domains = hasDomainMechanics(model, selectedFsaRun) ? compileDomainMechanics(model, {
     baseCurrency: firstBoundary.baseCurrency, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     executionOwnerId: String(compiled[0]!.input.ownerId), ...(firstBoundary.scenarioId === undefined ? {} : { scenarioId: firstBoundary.scenarioId }),
-  }) : undefined;
+  }, selectedFsaRun) : undefined;
   if (domains !== undefined && domains.status !== "compiled") return domains;
   const mortgages = compileMortgageLifecycle(model, liabilities?.value.input, compiled[0]!.scenarioIdentity, firstBoundary.simulationStart, firstBoundary.simulationEnd);
   if (mortgages.status !== "compiled") return mortgages;

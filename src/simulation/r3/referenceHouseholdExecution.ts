@@ -10,7 +10,7 @@ import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/
 import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/bank.js";
 import { createDebtPeriodObservations, recheckDebtObservationPhase, withFixedLoanOriginalObservations, withoutDebtObservationCapture } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
-import { ownsAftertaxPremiumGuard } from "../d2/integration/aftertaxPremiums/index.js";
+import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -465,7 +465,10 @@ const runCompiledHouseholdProjectionInternal = (
   const ownsHealth = (participant: HouseholdKernelParticipant) =>
     ownsAftertaxPremiumGuard(participant) || ownsFsaCashParticipant(participant);
   const hasHealthWork = participants.some(ownsHealth) ||
-    compiled.cashFlowInput?.incomes.some(stream => Boolean(stream.householdWageSource?.health || stream.householdWageSource?.fsa)) === true;
+    compiled.cashFlowInput?.incomes.some(stream => Boolean(stream.householdWageSource?.health || stream.householdWageSource?.fsa ||
+      stream.householdWageSource?.version === "household-wage-source/v2")) === true;
+  const { verifyCommitted: verifyCommittedPremiums } = planPremiumGuardDispatch(participants,
+    compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, () => {}, false);
   const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork);
   const additional = medicare === undefined ? participants.filter(participant =>
     isConsumerDebtOriginalParticipant(participant) || ownsHealth(participant) ||
@@ -1419,7 +1422,8 @@ const runCompiledHouseholdProjectionInternal = (
       });
       overlap?.verifyWages(period);
       observations?.recheck();
-      observeFsaCashRunSources(participants, runContext, period);
+      verifyCommittedPremiums(candidateState, period);
+      observeFsaCashRunSources(participants, runContext, period, candidateState);
       medicare?.advance(state, candidateState, period);
       outputCapabilities = periodCapabilities;
       diagnostics.push(

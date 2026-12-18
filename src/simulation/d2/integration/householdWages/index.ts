@@ -2,7 +2,7 @@ import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { failValidation, issueCodes } from "../../../../diagnostics/index.js";
 import { registerHouseholdEconomicOriginalAuthority, type HouseholdBankEventContext, type HouseholdDomainPostingEvidence,
   type HouseholdEconomicOriginalReference } from "../../../../state/index.js";
-import { instant, type Instant, type Period } from "../../../../time/index.js";
+import { instant, utcMonthlyOccurrences, utcMonthlyPeriods, type Instant, type Period } from "../../../../time/index.js";
 import type { Money } from "../../../../values/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
@@ -16,13 +16,24 @@ import "../healthShared/originals.js";
 export type WageStreamOriginal = Omit<RecurringIncomeStream, "householdWageSource">;
 export const wageStreamOriginal = ({ householdWageSource: _source, ...stream }: RecurringIncomeStream): WageStreamOriginal => stream;
 
-export interface HouseholdWageSourceRef {
+export interface HouseholdWageOccurrenceSourceRef {
   readonly version: "household-wage-source/v1";
   readonly bank: { readonly publisherId: string; readonly sourceId: string };
   readonly original: HouseholdEconomicOriginalReference;
   readonly health?: HouseholdPayrollHealthSource;
   readonly fsa?: FsaEventReference;
 }
+export type HouseholdWageSourceRef = HouseholdWageOccurrenceSourceRef | {
+  readonly version: "household-wage-source/v2";
+  /** The first actual original retains stream-level exclusivity identity.
+   * Every installment still resolves and qualifies its own signed original. */
+  readonly original: HouseholdEconomicOriginalReference;
+  readonly bank: HouseholdWageOccurrenceSourceRef["bank"];
+  readonly health?: never;
+  readonly fsa?: never;
+  readonly firstAt: Instant;
+  readonly installments: Readonly<Record<string, HouseholdWageOccurrenceSourceRef>>;
+};
 /** Reconstructed by the independent employer archive, including the complete
  * signed journal. No caller amount or transaction is sent to the publisher. */
 export interface HouseholdWageOriginal {
@@ -55,6 +66,14 @@ const same = (a: unknown, b: unknown) => a === undefined || b === undefined
 const invalid = (): never => failValidation({ severity: "error", code: issueCodes.verticalSlice2InputInvalid,
   entityType: "vertical_slice_2", fieldPath: "incomes.householdWageSource", message: "HOUSEHOLD_WAGE_ORIGINAL_NOT_ADMITTED" });
 function need(ok: boolean): asserts ok { if (!ok) invalid(); }
+export function selectHouseholdWageOccurrence(source: HouseholdWageSourceRef, at: Instant): HouseholdWageOccurrenceSourceRef {
+  if (source.version === "household-wage-source/v1") return source;
+  const first = source.installments[source.firstAt], selected = source.installments[at];
+  need(source.version === "household-wage-source/v2" && first !== undefined && selected !== undefined &&
+    first.version === "household-wage-source/v1" && selected.version === "household-wage-source/v1" &&
+    source.firstAt <= at && same(first.original, source.original) && same(first.bank, source.bank));
+  return selected;
+}
 function sourceRead<T>(fn: () => T): T { try { return fn(); } catch { return invalid(); } }
 /** Stable publication commitment. Distinct installment journals are freshly
  * reconstructed by the registered archive, never copied into every period. */
@@ -120,7 +139,7 @@ export function registerHouseholdWageOriginalProvider(provider: HouseholdWageOri
 export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: HouseholdBankEventContext,
   expected: { readonly stream: WageStreamOriginal; readonly incomeId: string; readonly occurrenceId: string; readonly period: Period; readonly gross: Money; readonly transaction: AccountingTransaction },
 ): HouseholdDomainPostingEvidence {
-  need(source.version === "household-wage-source/v1");
+  source = selectHouseholdWageOccurrence(source, context.eventAt);
   const { original, witness } = read(source.original, context);
   need(same(original.health, source.health) && same(original.fsa, source.fsa) &&
     same({ stream: original.stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }, expected));
@@ -133,7 +152,8 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
     same(fsa.final, expected.transaction));
   if (health !== undefined) {
     const binding = health.payrollHealth.deduction.source;
-    need((route.personOwnerId === undefined || fsa !== undefined) && binding.employerId === original.employerId &&
+    need(health.bankOwnerId === (route.personOwnerId ?? context.householdId) && binding.employerId === original.employerId &&
+      (original.employmentId === undefined || health.employmentId === original.employmentId) &&
       binding.incomeId === expected.incomeId && binding.occurrenceId === expected.occurrenceId &&
       binding.periodStart === expected.period.start && binding.periodEnd === expected.period.end &&
       same(health.transaction, fsa?.original ?? expected.transaction));
@@ -143,9 +163,29 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
     route, originals: health === undefined ? [witness] : [witness, health.witness] });
 }
 
+/** Bind the selected compiler stream to the original installment before the
+ * actual optimized/reference payroll writer independently reconstructs it. */
+export function qualifySelectedHouseholdWage(source: HouseholdWageOccurrenceSourceRef, stream: WageStreamOriginal,
+  context: HouseholdBankEventContext): HouseholdDomainPostingEvidence {
+  const { original } = read(source.original, context);
+  need(original.employmentId !== undefined && original.employmentId.trim().length > 0);
+  return qualifyHouseholdWage(source, context, { stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId,
+    period: original.period, gross: original.gross, transaction: original.transaction });
+}
+
 /** Exclusivity admission uses employer publications, never stream labels or
  * trace references. Actual wage execution still checks its entire journal. */
 export function qualifyDistinctWage(source: HouseholdWageSourceRef, stream: WageStreamOriginal, context: HouseholdBankEventContext): void {
+  if (source.version === "household-wage-source/v2") {
+    const month = utcMonthlyPeriods(instant(`${context.eventAt.slice(0, 7)}-01T00:00:00.000Z`), 1)[0]!;
+    const dues = utcMonthlyOccurrences(stream.recurrence.anchor, month, stream.recurrence.invalidDayPolicy)
+      .filter(at => at >= stream.start && (stream.end === undefined || at < stream.end));
+    need(dues.length === 1);
+    const at = dues[0]!;
+    qualifyDistinctWage(selectHouseholdWageOccurrence(source, at), stream,
+      { ...context, eventAt: at, eventId: `tx:recognition:income:${stream.id}:${at}` });
+    return;
+  }
   need(source.version === "household-wage-source/v1" && source.original.family === "wage");
   const provider = providers.get(source.original.publisherId);
   need(provider !== undefined);

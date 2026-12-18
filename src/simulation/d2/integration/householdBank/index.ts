@@ -87,7 +87,7 @@ function assertDebitHistoryIdentity(original: HouseholdBankOriginal, context: Ho
 }
 
 function readAdmission(publisherId: string, sourceId: string, context: HouseholdBankEventContext,
-  checkedDebit: boolean): HouseholdBankRouteAdmission {
+  checkedDebit: boolean, healthPremiumDebit = false): HouseholdBankRouteAdmission {
   instant(context.asOf); instant(context.dataCutoff); instant(context.eventAt);
   need(token(publisherId) && token(sourceId) && context.dataCutoff <= context.asOf);
   const provider = providers.get(publisherId);
@@ -135,7 +135,8 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   const account = selected[0]!, household = selected[1]!, member = selected[2]!, permission = selected[3];
   need(account.kind === "account" && account.bankAccountId === context.bankAccountId &&
     (account.owner.kind === "household" && account.owner.id === context.householdId ||
-      account.owner.kind === "person" && account.owner.id === context.personId && context.direction === "credit") &&
+      account.owner.kind === "person" && account.owner.id === context.personId &&
+        (context.direction === "credit" || healthPremiumDebit && context.direction === "debit")) &&
     (account.accountKind === "checking" || account.accountKind === "savings"));
   need(household.kind === "household" && household.householdId === context.householdId);
   need(member.kind === "membership" && member.householdId === context.householdId && member.personId === context.personId);
@@ -151,8 +152,9 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   return Object.freeze({ kind: "qualified", pin, inventoryDigest });
 }
 
-function read(publisherId: string, sourceId: string, context: HouseholdBankEventContext): HouseholdBankRoutePin {
-  const admission = readAdmission(publisherId, sourceId, context, false);
+function read(publisherId: string, sourceId: string, context: HouseholdBankEventContext,
+  family?: "health_premium"): HouseholdBankRoutePin {
+  const admission = readAdmission(publisherId, sourceId, context, false, family === "health_premium");
   need(admission.kind === "qualified");
   return admission.pin;
 }
@@ -161,8 +163,8 @@ function read(publisherId: string, sourceId: string, context: HouseholdBankEvent
  * No provider, source inventory or callback travels in state/replay artifacts. */
 export function registerHouseholdBankOriginalProvider(provider: HouseholdBankOriginalProvider): void {
   need(token(provider.publisherId) && !providers.has(provider.publisherId));
-  if (providers.size === 0) registerHouseholdBankRouteAuthority({ qualify: (pin, context) => {
-    try { return canonical(read(pin.publisherId, pin.sourceId, context)) === canonical(pin); } catch { return false; }
+  if (providers.size === 0) registerHouseholdBankRouteAuthority({ qualify: (pin, context, family) => {
+    try { return canonical(read(pin.publisherId, pin.sourceId, context, family)) === canonical(pin); } catch { return false; }
   } });
   providers.set(provider.publisherId, Object.freeze({ publisherId: provider.publisherId, readOriginals: provider.readOriginals.bind(provider) }));
 }
@@ -171,6 +173,14 @@ export function registerHouseholdBankOriginalProvider(provider: HouseholdBankOri
  * State re-reads this independently around the actual canonical commit. */
 export const qualifyHouseholdBankRoute = (publisherId: string, sourceId: string,
   context: HouseholdBankEventContext): HouseholdBankRoutePin => read(publisherId, sourceId, context);
+
+/** Only the original-backed health expense port may request a person debit.
+ * State independently requalifies the corresponding economic witness. */
+export const qualifyHealthPremiumBankRoute = (publisherId: string, sourceId: string,
+  context: HouseholdBankEventContext): HouseholdBankRoutePin => {
+  need(context.direction === "debit");
+  return read(publisherId, sourceId, context, "health_premium");
+};
 
 /** Invalid or indeterminate originals throw. A denial carries no posting pin. */
 export function checkHouseholdBankDebitAdmission(publisherId: string, sourceId: string,

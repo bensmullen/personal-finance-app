@@ -1,5 +1,5 @@
 import { ValidationError } from "../../../../diagnostics/index.js";
-import type { D2SourceQualification } from "../../../../state/index.js";
+import type { AuthoritativeState, D2SourceQualification } from "../../../../state/index.js";
 import type { Period } from "../../../../time/index.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
 import type { RunContext } from "../../../run.js";
@@ -20,7 +20,7 @@ export class FsaCashIncomplete extends ValidationError {
 
 type FsaCashFactoryAuthority = {
   readonly owns: (participant: object) => boolean;
-  readonly observe: (participant: HouseholdKernelParticipant, context: RunContext, period?: Period) => void;
+  readonly observe: (participant: HouseholdKernelParticipant, context: RunContext, period?: Period, committed?: AuthoritativeState) => void;
   readonly verifyIndependence: (participant: HouseholdKernelParticipant, context: RunContext, lineage: ReadonlySet<string>) => void;
 };
 let factory: FsaCashFactoryAuthority | undefined;
@@ -41,9 +41,10 @@ export function assertFsaCashFactoryIdentity(participant: HouseholdKernelPartici
     throw new FsaCashIncomplete("source_not_qualified", "FSA cash execution requires the canonical factory");
 }
 
-export function observeFsaCashRunSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext, period?: Period): void {
+export function observeFsaCashRunSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext,
+  period?: Period, committed?: AuthoritativeState): void {
   for (const participant of participants ?? []) {
-    if (factory?.owns(participant)) factory.observe(participant, context, period);
+    if (factory?.owns(participant)) factory.observe(participant, context, period, committed);
   }
 }
 

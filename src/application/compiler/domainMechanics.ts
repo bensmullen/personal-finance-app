@@ -10,6 +10,7 @@ import { selectScenario } from "./scenarioSelection.js";
 import { resolveTaxEligibility } from "../../simulation/tax/facts.js";
 import type { TaxEligibilityPeriod } from "../../simulation/tax/contracts.js";
 import type { CompileResult } from "./types.js";
+import { selectedHealthPolicyOwnership, type SelectedFsaRunBinding } from "./healthSources.js";
 
 const ADAPTER = "d1-domain-operation/v1";
 const record = (value: unknown): value is Readonly<Record<string, JsonValue>> => typeof value === "object" && value !== null && !Array.isArray(value);
@@ -35,9 +36,12 @@ export const authorOpeningInvestmentLot = (model: PortableModelEnvelope, investm
 const accountKinds: Readonly<Record<string, AccountKind>> = { checking: "checking", savings: "savings", cash: "cash", taxable_brokerage: "brokerage", traditional_401k: "retirement", roth_401k: "retirement", traditional_ira: "retirement", roth_ira: "retirement", "403b": "retirement", "457b": "retirement" };
 const kinds: readonly DomainOperationKind[] = ["purchase", "sale", "ordinary_dividend", "qualified_dividend", "interest", "reinvest_dividend", "call_exercise", "conversion", "direct_rollover", "mixed_rollover", "indirect_distribution", "indirect_deposit"];
 const subtypeKinds = new Set(["treasury_bill", "treasury_note", "treasury_bond", "cd", "long_equity_call"]);
-export const hasDomainMechanics = (model: PortableModelEnvelope): boolean =>
-  objects(model, "PrimitiveInstance").some(item => record(item.parameters) && item.parameters.adapter === ADAPTER && item.enabled === true) ||
-  objects(model, "Account").some(item => item.interest_rate != null) || objects(model, "Investment").some(item => item.instrument_subtype != null || ["crypto", "option", "bond"].includes(String(item.investment_type))) || objects(model, "Insurance").length > 0;
+export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding): boolean => {
+  const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
+  return objects(model, "PrimitiveInstance").some(item => record(item.parameters) && item.parameters.adapter === ADAPTER && item.enabled === true) ||
+    objects(model, "Account").some(item => item.interest_rate != null) || objects(model, "Investment").some(item => item.instrument_subtype != null || ["crypto", "option", "bond"].includes(String(item.investment_type))) ||
+    objects(model, "Insurance").some(policy => !ownedByHealth(String(policy.insurance_id)));
+};
 
 /** One event/effect/primitive is one economic operation, including a linked rollover deposit. */
 export interface AuthoredDomainOperation {
@@ -74,7 +78,8 @@ export const authorDomainOperation = (model: PortableModelEnvelope, plan: Author
     Scenario: objects(model, "Scenario").map(item => item === roots[0] ? { ...item, event_ids: [...new Set([...(Array.isArray(item.event_ids) ? item.event_ids : []), plan.eventId])] } : item) } };
 };
 
-export const compileDomainMechanics = (model: PortableModelEnvelope, request: DomainCompilerRequest): CompileResult<CompiledDomainMechanics> => {
+export const compileDomainMechanics = (model: PortableModelEnvelope, request: DomainCompilerRequest,
+  selectedHealth?: SelectedFsaRunBinding): CompileResult<CompiledDomainMechanics> => {
   const preflight = preflightCanonicalCollections(model, ["Account", "Investment", "Insurance", "Event", "EventEffect", "PrimitiveInstance"]);
   if (preflight.status !== "compiled") return preflight;
   const selected = selectScenario(model, { capabilityName: "domain_mechanics", executionLabel: "Domain mechanics", ...(request.scenarioId === undefined ? {} : { scenarioId: request.scenarioId }), simulationStart: request.simulationStart, simulationEnd: request.simulationEnd });
@@ -88,7 +93,9 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
     const accounts = new Map(objects(model, "Account").map(item => [String(item.account_id), item]));
     const investments = new Map(objects(model, "Investment").map(item => [String(item.investment_id), item]));
     const ownedAccounts = new Map([...accounts].filter(([, item]) => item.owner_id === request.executionOwnerId));
-    const policyAccounts = new Set(objects(model, "Insurance").flatMap(item => [String(item.premium_account_id), String(item.benefit_account_id)]));
+    const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
+    const domainPolicies = objects(model, "Insurance").filter(policy => !ownedByHealth(String(policy.insurance_id)));
+    const policyAccounts = new Set(domainPolicies.flatMap(item => [String(item.premium_account_id), String(item.benefit_account_id)]));
     const participatingAccounts = new Map([...accounts].filter(([id, item]) => ownedAccounts.has(id) || policyAccounts.has(id) && (scope.value.memberIds.includes(String(item.owner_id)) || item.owner_id === scope.value.householdId)));
     const lookup = (id: unknown, map: ReadonlyMap<string, CanonicalObject>, label: string) => {
       const found = map.get(required(id, label)); if (!found) throw new Error(label); return found;
@@ -194,7 +201,7 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
       if (anchor < utcDate(account.opening_date)!) throw new Error("Cash interest cannot credit before the account opens.");
       for (const at of utcMonthlyOccurrences(anchor, { start, end }, "skip")) add({ id: id + ":interest:" + at, at, order: 900010, kind: "cash_interest", cashAccountId: id, amount: "0", annualEffectiveRate: rate, taxFacts });
     }
-    for (const policy of objects(model, "Insurance")) {
+    for (const policy of domainPolicies) {
       const owner = required(policy.owner_id, "Choose the explicit personal policy owner.");
       if (!scope.value.memberIds.includes(owner)) throw new Error("Term-life policies require a household-member personal owner.");
       if (policy.insurance_type !== "life" || policy.policy_family !== "term_life_lump_sum" || policy.premium_frequency !== "monthly" || policy.claim_probability_model_id != null) throw new Error("Only personally owned term life with monthly premiums and lump-sum scheduled death benefits is supported.");

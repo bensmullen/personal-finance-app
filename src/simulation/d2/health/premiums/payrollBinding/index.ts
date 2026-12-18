@@ -69,8 +69,9 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
         binding.bankAccountId !== context.bankAccountId || binding.dueAt !== context.eventAt ||
         binding.transactionId !== context.eventId || context.direction !== "credit")
       return incompleteHouseholdHealth();
+    const proposals = proposePremiums(premiumRequest).proposals;
     const { intents } = inspectPayrollPremiumBindings({
-      context, proposals: proposePremiums(premiumRequest).proposals, bindings: [binding],
+      context, proposals, bindings: [binding],
       originals: { premiumRequest: () => premiumRequest, payroll: () => payroll, legalBases: () => legalBases },
     }, payroll.bankOwnerId === context.householdId);
     const intent = intents[0];
@@ -104,6 +105,8 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
         ? intent.legalBaseCandidate.appliedBases : [],
     } };
     return immutableConfiguration({ witness, transaction, payrollHealth, employmentId: payroll.employmentId,
+      premiumProposal: proposals.find(proposal => proposal.operationId === intent.premiumOperationId)!,
+      withholdingOriginals: payroll.withholding,
       bankOwnerId: payroll.bankOwnerId, context, payrollHealthCommitCutoff: {
       asOf: original.event.asOf, dataCutoff: original.event.dataCutoff,
     }, requiredFamilies: ["wage", "payroll_health"] as const });

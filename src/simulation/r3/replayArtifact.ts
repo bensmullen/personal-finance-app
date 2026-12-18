@@ -33,8 +33,9 @@ import "../mortgageLifecycle.js";
 import { validateSsaMedicareReplayHistory } from "../d2/integration/ssaMedicare/index.js";
 import type { MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
-import { ownsFsaCashParticipant, ownsRunBoundFsaCash } from "../d2/integration/fsaCash/index.js";
+import { ownsFsaCashParticipant, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../d2/integration/fsaCash/index.js";
 import { observeFsaCashRunSources } from "../d2/integration/healthShared/fsaCashAuthority.js";
+import { planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
 import "../d2/integration/b1Shared/helocDraw.js";
@@ -456,7 +457,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
   const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
-  const retainTerminalExecution = b1Graph || mixed || currentRevolving;
+  const retainTerminalExecution = b1Graph || mixed || currentRevolving || participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
@@ -619,7 +620,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     replay: Object.freeze({ kernel, runContext: restored.runContext }) });
   const terminalAt = restored.periods.at(-1)?.period.end ?? restored.runContext.simulationStart;
   const currentRevolving = hasCurrentRevolvingDebt(executable);
-  const verifyTerminalExecution = b1Graph || mixed || currentRevolving;
+  const verifyTerminalExecution = b1Graph || mixed || currentRevolving ||
+    admittedExecutable.participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   if (verifyTerminalExecution && (restored.committedThrough !== terminalAt || restored.terminalExecution === undefined))
     throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${mixed ? "mixed Medicare " : "consumer debt "}committed boundary differs from the period prefix`);
   if (hasDeltas) {
@@ -679,6 +681,9 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       ownsHelocServicingParticipant(participant) || participant.portableCodec === "d2-retirement-cash/v3") ?? false);
   const { recheckSsa, recheckFixedLoans } = measure("sourceRequalificationMs", () => {
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, prefix);
+    const { verifyCommitted } = planPremiumGuardDispatch(kernel.executable.participants ?? [], kernel.cash?.input.expenses ?? [],
+      kernel.cash?.input.householdId, () => {}, false);
+    for (const period of restored.periods) verifyCommitted(sourceHistoryState, period.period, true);
     if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
       verifyTerminalExecution ? restored.terminalExecution : undefined) };

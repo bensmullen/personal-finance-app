@@ -700,7 +700,7 @@ export function compileHouseholdKernelForRun(
 ): CompileResult<{ readonly executable: ExecutableHouseholdProjection; readonly kernel: ReturnType<typeof compileHouseholdKernel> }> {
   try {
     const context = createRunContext({ ...runContext, runId: runId(runContext.runId), scenarioId: scenarioId(runContext.scenarioId) });
-    if (compiler.fsaCashSource?.version === "fsa-cash-run-reference/v2") {
+    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
       validateForecastBoundary(compiler, context);
       const selection = boundary(compiler);
       const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
@@ -1095,7 +1095,7 @@ const executeInternal = (
       baseCurrency: Currency.of(selected.baseCurrency),
     });
     let selectedFsaRun: SelectedFsaRunBinding | undefined;
-    if (compiler.fsaCashSource?.version === "fsa-cash-run-reference/v2") {
+    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
       const rootScenario = boundary(compiler)?.scenarioId;
       const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
         ...(rootScenario === undefined ? {} : { scenarioId: rootScenario }),

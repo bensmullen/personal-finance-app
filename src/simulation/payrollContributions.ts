@@ -11,7 +11,7 @@ import { contributionPolicyAt, projectedContributionDiagnostics } from "./contri
 import { taxBalanceIds, type TaxCapabilityDiagnostic, type PayrollWithholdingElection, type PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { canonicalSerialize } from "./run.js";
 import { applyHouseholdDomainTransactionAtomically, qualifyFsaRestrictedEvent, type HouseholdBankEventContext } from "../state/index.js";
-import { qualifyHouseholdWage, type HouseholdWageSourceRef, type WageStreamOriginal } from "./d2/integration/householdWages/index.js";
+import { qualifyHouseholdWage, selectHouseholdWageOccurrence, type HouseholdWageSourceRef, type WageStreamOriginal } from "./d2/integration/householdWages/index.js";
 import type { Period } from "../time/index.js";
 import { assertModeledPayrollOccurrence, type ModeledPayrollOccurrence } from "./d2/integration/householdWages/modeledPayroll.js";
 import { qualifyHouseholdPayrollHealth } from "./d2/health/premiums/payrollBinding/index.js";
@@ -46,6 +46,9 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   readonly runContext?: import("./run.js").RunContext;
   readonly householdWage?: { readonly source: HouseholdWageSourceRef; readonly stream: WageStreamOriginal; readonly context: HouseholdBankEventContext; readonly period: Period };
 }) => {
+  if (input.householdWage?.source.version === "household-wage-source/v2") input = { ...input, householdWage: {
+    ...input.householdWage, source: selectHouseholdWageOccurrence(input.householdWage.source, input.at),
+  } };
   // Contribution-only paychecks obey the same recipient boundary as withholding.
   if (input.modeledPayroll !== undefined) {
     assertModeledPayrollOccurrence(input.modeledPayroll, opening.accounts[input.depositAccountId], input);
@@ -130,8 +133,9 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   if (elections.length && (!candidate.accounts[creditAccountId] || input.taxCreditAccountId === undefined && Object.values(candidate.accounts).filter(account => ["cash", "checking", "savings"].includes(account.kind)).length > 1)) return invalid("Multiple receiving banks require the shared tax credit account binding");
   const credits = elections.map(election => {
     if (election.version !== "payroll-withholding/v1" || election.userConfirmed !== true || !election.provenance.trim() || !election.employerId.trim() || election.incomeId !== input.incomeId || election.ownerId !== input.ownerId || election.depositAccountId !== input.depositAccountId || election.end !== undefined && election.end <= election.start) return invalid("Withholding must bind the exact salary source, owner, bank and effective interval");
-    const original = fsa?.withholding.find(row => row.election.id === election.id);
-    if (fsa && (!original || canonicalSerialize(original.election) !== canonicalSerialize(election)))
+    const original = fsa ? fsa.withholding.find(row => row.election.id === election.id) :
+      composite?.withholdingOriginals.find(row => row.election.id === election.id);
+    if ((fsa || composite) && (!original || canonicalSerialize(original.election) !== canonicalSerialize(election)))
       return invalid("Withholding election differs from the independent paycheck original");
     const amount = original?.amount ?? (election.calculation.kind === "fixed" ? election.calculation.amount
       : input.gross.times(percent(election.calculation.rate)).round(rounding));

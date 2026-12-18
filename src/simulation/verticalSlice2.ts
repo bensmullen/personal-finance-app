@@ -72,7 +72,7 @@ import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "./payrollContributions.js";
 import type { PayrollWithholdingElection, PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { qualifyHouseholdExpense, type HouseholdExpenseSourceRef } from "./d2/integration/householdBank/expenses.js";
-import { qualifyHouseholdWage, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
+import { qualifyHouseholdWage, selectHouseholdWageOccurrence, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
 import { assertModeledIncomeSources, modeledIncomeFingerprintInput, modeledPayrollOccurrence, type ModeledPayrollReference } from "./d2/integration/householdWages/modeledPayroll.js";
 
 export type HouseholdId = DomainId<"household">;
@@ -718,7 +718,7 @@ function executeCashFlowPeriodCandidate(
           const traceRefs = freezeTraceRefs([...recurrenceTraces, ...(request.preparedEventTraceRefs ?? eventEligibility.traceRefs)])!;
           const provenance = generatedProvenance(stream.primitiveIds.recurrence, occurrence.scheduledAt, occurrence.occurrenceId);
           actions.push({ scheduledAt: occurrence.scheduledAt, kind: "income", priority: payrollPriority(stream) ?? Number.MAX_SAFE_INTEGER, id: `${stream.id}:${occurrence.occurrenceId}`, execute: () => {
-            const wageSource = stream.householdWageSource;
+            const wageSource = stream.householdWageSource === undefined ? undefined : selectHouseholdWageOccurrence(stream.householdWageSource, occurrence.scheduledAt);
             const modeledPayroll = stream.modeledPayroll === undefined ? undefined : modeledPayrollOccurrence({
               householdId: request.input.householdId, stream: request.modeledSourceIncome ?? stream, context: request.runContext,
               at: occurrence.scheduledAt, period: targetPeriod, occurrenceId: occurrence.occurrenceId, gross: amount,
@@ -798,7 +798,8 @@ function executeCashFlowPeriodCandidate(
             // Qualified expenses support a single, fully funded BANK debit.
             // Reject unsupported partial/multi-account policies before claims.
             if (source !== undefined && (stream.ownerId === request.input.householdId ||
-                state.accounts[stream.paymentAccountId]?.ownerId !== request.input.householdId ||
+                (state.accounts[stream.paymentAccountId]?.ownerId !== request.input.householdId &&
+                  (source.original.family !== "health_premium" || state.accounts[stream.paymentAccountId]?.ownerId !== stream.ownerId)) ||
                 !["checking", "savings"].includes(state.accounts[stream.paymentAccountId]?.kind ?? "") ||
                 stream.fundingPolicy.allowPartial || stream.fundingPolicy.orderedSources.length !== 1 ||
                 stream.fundingPolicy.orderedSources[0]!.accountId !== stream.paymentAccountId))

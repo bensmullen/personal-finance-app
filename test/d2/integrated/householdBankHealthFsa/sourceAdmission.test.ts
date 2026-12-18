@@ -9,18 +9,24 @@ import { runCompiledHouseholdProjection as runReference } from "../../../../src/
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { applyHouseholdExecutionOverlay } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { SummaryOperationSink } from "../../../../src/simulation/r3/summarySink.js";
-import { registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
+import { qualifyHouseholdBankRoute, registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { aftertaxPremiumOriginalDigest, attachAftertaxPremiums, registerAftertaxPremiumSourcePort, type AftertaxPremiumOriginal } from "../../../../src/simulation/d2/integration/aftertaxPremiums/index.js";
 import { proposePremiums } from "../../../../src/simulation/d2/health/premiums/index.js";
-import { registerHouseholdPayrollHealthProvider, type HouseholdPayrollHealthOriginal } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
-import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider, type HouseholdWageOriginal } from "../../../../src/simulation/d2/integration/householdWages/index.js";
+import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider, type HouseholdPayrollHealthOriginal } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
+import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider, wageStreamOriginal, type HouseholdWageOriginal,
+  type WageStreamOriginal } from "../../../../src/simulation/d2/integration/householdWages/index.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "../../../../src/simulation/payrollContributions.js";
 import { contributionCharacters, type D1CapacityKind } from "../../../../src/rules/contribution2026.js";
 import { stableContributionRuleId } from "../../../../src/application/compiler/contributionAuthoring.js";
 import { taxBalanceIds, type PayrollWithholdingElection } from "../../../../src/simulation/tax/contracts.js";
 import { createHouseholdTaxParticipant } from "../../../../src/simulation/tax/participant.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
-import { attachFsaCash, registerFsaCashSourceProvider, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
+import { attachFsaCash, fsaCashInventoryDigest, registerFsaCashRunPublisher, registerFsaCashSourceProvider,
+  type FsaCashInventory, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
+import { modeledPayrollKey, withoutModeledPayroll } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
+import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
+import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { depositOperationId, originalOperationId, originalTransaction, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
 import { admitS4OpeningSources, applyD2SettlementAtomically, createAuthoritativeState, householdPayrollHealthPostingEvidence,
   requalifyD2SettlementReceiptHistory, type HouseholdBankEventContext } from "../../../../src/state/index.js";
@@ -54,6 +60,9 @@ let fsa: FsaCashSource | undefined;
 let premium: AftertaxPremiumOriginal | undefined;
 let premiumReads = 0;
 let observePremium: ((original: AftertaxPremiumOriginal) => AftertaxPremiumOriginal) | undefined;
+let personPremiumBank = false;
+let denyPremiumDebit = false;
+let selectedHealthInventory: FsaCashInventory | undefined;
 let healthReads = 0;
 let withdrawOnRead = Number.POSITIVE_INFINITY;
 let amendedHealth = false;
@@ -71,11 +80,13 @@ beforeAll(() => {
     return { version: "household-bank-original-inventory/v1", publisherId: bankRef.publisherId, query,
       checkedAt: event.asOf, completeThrough: event.dataCutoff, completeness: "complete", originals: [
         { ...base, kind: "account", sourceId: "deed", bankAccountId: event.bankAccountId,
-          accountKind: "checking", owner: { kind: "household", id: event.householdId } },
+          accountKind: "checking", owner: personPremiumBank && event.bankAccountId === bank
+            ? { kind: "person", id: person } : { kind: "household", id: event.householdId } },
         { ...base, kind: "household", sourceId: "household", householdId: event.householdId },
         { ...base, kind: "membership", sourceId: "membership", householdId: event.householdId, personId: event.personId },
         { ...base, kind: "permission", sourceId: "permission", householdId: event.householdId,
-          personId: event.personId, bankAccountId: event.bankAccountId, direction: event.direction },
+          personId: event.personId, bankAccountId: event.bankAccountId,
+          direction: denyPremiumDebit && event.bankAccountId === bank ? "credit" : event.direction },
       ] };
   } });
   registerHouseholdWageOriginalProvider({ publisherId: "s4-wages", readOriginals: query => {
@@ -90,6 +101,12 @@ beforeAll(() => {
       original: amendedHealth && query.context.dataCutoff >= amended ? { ...health, revisionId: "2" } : health };
   } });
   registerFsaCashSourceProvider({ lookup: id => fsa?.sourceId === id ? fsa : undefined }, "s4-fsa");
+  registerFsaCashRunPublisher("s4-selected-health", { readInventory: id => selectedHealthInventory?.sourceId === id ? selectedHealthInventory : undefined,
+    readFrontier: id => {
+      const original = selectedHealthInventory;
+      return original?.sourceId === id ? { sourceId: original.sourceId, revision: original.revision, scope: original.scope,
+        status: original.status, digest: fsaCashInventoryDigest(original) } : undefined;
+    } });
   registerAftertaxPremiumSourcePort({ publisherId: "s4-aftertax", readOriginal: ref => {
     if (!premium || ref.sourceId !== premium.original.witness.original.sourceId) return undefined;
     premiumReads++;
@@ -119,26 +136,28 @@ const federalRule = taxRule(1, {
   payroll: [{ key: "synthetic-payroll", rate: Ratio.parse("0.1"), basis: "per_employee", threshold: money("0") }],
 });
 
-function paycheck(zeroNet = false, elected = false, withTax = false) {
+function paycheck(zeroNet = false, elected = false, withTax = false, personBank = false, canonical?: WageStreamOriginal) {
   healthReads = 0;
   withdrawOnRead = Number.POSITIVE_INFINITY;
   amendedHealth = false;
-  const plan = coverage("A", "2026-01-01", "2026-02-01", "2026-01-15");
-  const raw = payroll(plan, payday);
+  const actualPayday = canonical?.recurrence.anchor ?? payday;
+  const quoted = coverage("A", "2026-01-01", "2026-02-01", actualPayday.slice(0, 10));
+  const plan = canonical === undefined ? quoted : { ...quoted, memberIds: [person], eligibility: quoted.eligibility.filter(row => row.memberId === person) };
+  const raw = payroll(plan, actualPayday);
   const s = raw.facts.source;
   const gross = zeroNet ? money("200") : money("1000");
-  const incomeId = domainId("income", "27900000-0000-4000-8000-000000000005");
+  const incomeId = canonical?.id ?? domainId("income", "27900000-0000-4000-8000-000000000005");
   const election: PayrollWithholdingElection = { ...raw.facts.withholding[0]!.election, incomeId };
   const withholding = elected ? [election] : [];
   const allocations = elected ? [contribution(10, "traditional_401k", "50", ["401k_additions", "401k_elective"]),
     contribution(11, "employee_hsa", "20", ["hsa_individual"])] : [];
-  const stream = { id: incomeId, ownerId: person, payrollWithholding: withholding, payrollContributions: allocations,
+  const stream = canonical ?? { id: incomeId, ownerId: person, payrollWithholding: withholding, payrollContributions: allocations,
     depositAccountId: bank, baseMonthlyAmount: gross, start: healthPeriod.start, end: healthPeriod.end,
     recurrence: { kind: "utc_monthly", anchor: s.dueAt, invalidDayPolicy: "skip" } as const,
     growthBaseAt: s.dueAt, growthRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()),
     primitiveIds: { recurrence: primitive, growth } };
   const transactionId = accountingTransactionId(`tx:recognition:income:${stream.id}:${s.dueAt}`);
-  const occurrenceId = generatedOccurrenceKey({ scenarioId: context.scenarioId, primitiveInstanceId: primitive,
+  const occurrenceId = generatedOccurrenceKey({ scenarioId: context.scenarioId, primitiveInstanceId: stream.primitiveIds.recurrence,
     scheduledAt: s.dueAt, semanticEffectType: "income-recognition", economicTargetId: stream.id });
   const binding = { ...s, incomeId: stream.id, transactionId, occurrenceId };
   const traceRefs = [calculationTraceRef(calculationTraceId(`payroll:${transactionId}:gross:${stream.id}`),
@@ -170,25 +189,28 @@ function paycheck(zeroNet = false, elected = false, withTax = false) {
     return { ...row, ...(federal ? { ruleId: federalRule.id, ruleVersion: federalRule.version } : {}),
       before, after: before.minus(row.exclusion) };
   });
-  health = { revisionId: "1", status: "active", expenseId, transaction, legalBases, premiumRequest: scenario([plan]).request,
+  health = { revisionId: "1", status: "active", expenseId, transaction, legalBases, premiumRequest: { ...scenario([plan]).request,
+    ...(canonical === undefined ? {} : { memberIds: [person] }) },
     event: { runId: context.runId, eventId: transactionId, eventAt: s.dueAt, asOf: cutoff, dataCutoff: cutoff },
-    payroll: { ...raw.facts, source: binding, bankOwnerId: household, gross, contributions: signedContributions,
+    payroll: { ...raw.facts, source: binding, bankOwnerId: personBank ? person : household, gross, contributions: signedContributions,
       requiredBases: legalBases.map(({ jurisdiction, regime, ruleId, ruleVersion }) => ({ jurisdiction, regime, ruleId, ruleVersion })),
       withholding: withholding.map(row => ({ election: row, amount: money("100") })),
       election: { ...raw.facts.election, incomeId: stream.id },
       transaction: createAccountingTransaction({ ...draft, legs: [...contributionLegs, ...creditLegs, cash(signedCashBeforeHealth), income] }) } };
-  wage = { health: healthRef, stream, gross, incomeId: stream.id, householdId: household, personId: person,
+  const healthSource = { ...healthRef, sourceId: s.sourceId };
+  wage = { health: healthSource, stream, gross, incomeId: stream.id, householdId: household, personId: person,
+    ...(canonical === undefined ? {} : { employmentId: raw.facts.employmentId }),
     bankAccountId: bank, employerId: s.employerId, period: healthPeriod, occurrenceId,
     transaction, sourceId: "employer", revisionId: "1", status: "active", publishedAt: s.publishedAt,
     knownAt: s.knownAt, effectiveFrom: healthPeriod.start, effectiveUntil: healthPeriod.end };
   const event: HouseholdBankEventContext = { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff,
     eventId: transactionId, eventAt: s.dueAt, personId: person, householdId: household, bankAccountId: bank, direction: "credit" };
-  const opening = createAuthoritativeState({ accounts: { [bank]: { id: bank, kind: "checking", ownerId: household, cash: money("100") },
+  const opening = createAuthoritativeState({ accounts: { [bank]: { id: bank, kind: "checking", ownerId: personBank ? person : household, cash: money("100") },
     ...Object.fromEntries(allocations.map(item => [item.accountId, { id: item.accountId, kind: "retirement" as const, ownerId: person, cash: money("0") }])) },
     positions: Object.fromEntries(allocations.map(item => [item.positionId, { id: item.positionId, accountId: item.accountId,
       price: money("100"), quantity: Quantity.parse("0", SHARE), carryingValue: money("0") }])),
     liabilities: { [payable]: { id: payable, balance: money("0") } } });
-  const source = { version: "household-wage-source/v1", health: healthRef, bank: bankRef,
+  const source = { version: "household-wage-source/v1", health: healthSource, bank: bankRef,
     original: { version: "household-economic-original/v1", family: "wage", publisherId: "s4-wages",
       sourceId: "employer", revisionId: "1", digest: householdWageOriginalDigest(wage) } } as const;
   const run = () => payrollContributionCandidate(opening, { runContext: context, id: transactionId, incomeId: stream.id,
@@ -204,17 +226,21 @@ const emptyRun = (state: ReturnType<typeof createAuthoritativeState>, runContext
     reconciledOpeningState: state, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(), scenarioBindings: {} },
 });
 
-function attachPremium(kernel: ReturnType<typeof compileHouseholdKernel>, day: string, plan = "A") {
+function attachPremium(kernel: ReturnType<typeof compileHouseholdKernel>, day: string, plan = "A", employee = "60", gross = "160",
+  frequency: "monthly" | "annual" = "monthly", singleMember = false) {
   const at = instant(`2026-01-${day}T00:00:00.000Z`);
   const rawCoverage = coverage(plan, "2026-01-01", "2026-02-01", civilDate(at.slice(0, 10)));
-  const request = scenario([{ ...rawCoverage,
+  const request = { ...scenario([{ ...rawCoverage,
+    ...(singleMember ? { memberIds: [person], eligibility: rawCoverage.eligibility.filter(row => row.memberId === person) } : {}),
     route: { kind: "aftertax_bank", payerId: person, sourceAccountId: bank, evidence: premiumEvidence },
-    quote: { ...rawCoverage.quote, member: money("60"), gross: money("160") },
-  }]).request;
+    quote: { ...rawCoverage.quote, member: money(employee), gross: money(gross), employer: money(gross).minus(money(employee)),
+      schedule: { ...rawCoverage.quote.schedule, frequency } },
+  }]).request, ...(singleMember ? { memberIds: [person] } : {}) };
   const p = proposePremiums(request).proposals[0]!;
   const base = aftertaxConfirmation();
+  const payableId = kernel.cash?.input.expensePayableLiabilityId ?? payable;
   const confirmation = { ...base, proposal: p, bank: { ...base.bank, accountId: bank, householdId: household,
-    payerId: person, evidence: premiumEvidence }, payable: { ...base.payable, liabilityId: payable,
+    payerId: person, evidence: premiumEvidence }, payable: { ...base.payable, liabilityId: payableId,
     householdId: household, payerId: person, coverageId: p.coverageId, evidence: premiumEvidence } };
   const raw = { version: "1", publishedAt: cutoff, knownAt: cutoff, request, confirmation };
   const original = { version: "household-economic-original/v1", family: "health_premium", publisherId: "s4-aftertax",
@@ -239,10 +265,10 @@ function attachPremium(kernel: ReturnType<typeof compileHouseholdKernel>, day: s
     witness: { original, source: { kind: "organization", id: p.recipientId }, payer: { kind: "person", id: person }, beneficiary: person },
     recognition: signed(`tx:recognition:recognition:expense:${id}:${at}`, "expense_recognition", [
       { type: "expense", posting: "debit", amount: p.memberAmount },
-      { type: "liability", posting: "credit", amount: p.memberAmount, entityId: payable },
+      { type: "liability", posting: "credit", amount: p.memberAmount, entityId: payableId },
     ]),
     settlement: signed(`tx:${eventId}`, "expense_settlement", [
-      { type: "liability", posting: "debit", amount: p.memberAmount, entityId: payable },
+      { type: "liability", posting: "debit", amount: p.memberAmount, entityId: payableId },
       { type: "cash", posting: "credit", amount: p.memberAmount, accountId: bank, cashFlowClass: "operating" },
     ]),
   } };
@@ -265,6 +291,22 @@ describe("S4 authoritative BANK source admission", () => {
     expect(householdPayrollHealthPostingEvidence(proof, context)?.deduction).toEqual(result.withholdingEvidence?.healthDeduction);
     expect(runCompiledHouseholdProjection(emptyRun(result.state)).state.accounts[bank]!.cash)
       .toEqual(runReference(emptyRun(result.state)).state.accounts[bank]!.cash);
+  });
+
+  it("posts the independently qualified person BANK health paycheck with no FSA event", () => {
+    personPremiumBank = true;
+    try {
+      const { run, transaction } = paycheck(false, false, false, true);
+      const result = run();
+      expect(result.state.accounts[bank]!.cash).toEqual(money("900"));
+      const proof = result.state.d2PostedTransactions![transaction.id]!;
+      expect(proof.registration).toMatchObject({ kind: "household_domain", evidence: {
+        version: "household-domain-posting/v1", route: { personOwnerId: person },
+      } });
+      expect(householdPayrollHealthPostingEvidence(proof, context)?.deduction.employeeAmount).toEqual(money("200"));
+      personPremiumBank = false;
+      expect(() => admitS4OpeningSources(result.state, context)).toThrow();
+    } finally { personPremiumBank = false; }
   });
 
   it("preflights both household runners without streams or participants", () => {
@@ -386,6 +428,207 @@ describe("S4 authoritative BANK source admission", () => {
       expect(forecast.state.accounts[bank]!.cash).toEqual(money("840"));
       const debit = premium!.original.settlement;
       expect(forecast.state.d2PostedTransactions?.[debit.id]?.transaction).toEqual(debit);
+    }
+  });
+
+  it.each(["300", "299.99"])("commits a person premium with independently authorized BANK cash %s", openingCash => {
+    const { opening, cashFlowInput } = paycheck();
+    personPremiumBank = true;
+    try {
+      const state = createAuthoritativeState({ ...opening, accounts: { ...opening.accounts,
+        [bank]: { ...opening.accounts[bank]!, ownerId: person, cash: money(openingCash) } } });
+      const kernel = attachPremium(compileHouseholdKernel({ ...emptyRun(state).compiled,
+        cashFlowInput: { ...cashFlowInput, incomes: [] } }, context.simulationStart), "20", "A", "300", "1000",
+        openingCash === "300" ? "annual" : "monthly");
+      const original = premium!.original;
+      expect(() => qualifyHouseholdBankRoute(bankRef.publisherId, bankRef.sourceId, original.context)).toThrow();
+      const request = { kernel, runContext: context };
+      const summary = runHouseholdForecastSummary(request);
+      const reference = runReference({ compiled: kernel.executable, runContext: context });
+      const funded = openingCash === "300";
+      for (const result of [summary, reference]) {
+        expect(result.reachedThrough).toBe(context.simulationEnd);
+        expect(result.state.accounts[bank]!.cash).toEqual(money(funded ? "0" : openingCash));
+        expect(result.state.liabilities[payable]!.balance).toEqual(money(funded ? "0" : "300"));
+        const claim = result.state.obligations[original.claimId]!;
+        expect(claim.economicOwnerId).toBe(person);
+        expect(claim.originalAmount).toEqual(money("300"));
+        expect(claim.outstandingAmount).toEqual(money(funded ? "0" : "300"));
+        expect(claim.settlementIds).toHaveLength(funded ? 1 : 0);
+        const archive = result.state.d2PostedTransactions!;
+        expect(archive[original.settlement.id]?.transaction).toEqual(funded ? original.settlement : undefined);
+        if (!funded) {
+          expect(archive[original.recognition.id]?.transaction).toEqual(original.recognition);
+          expect(archive[original.recognition.id]?.registration).toMatchObject({ kind: "household_domain", operationId: original.recognition.id,
+            evidence: { version: "household-domain-posting/v4", originals: [original.witness] } });
+          expect(result.state.identities.settlementIds).not.toContain(original.context.eventId);
+          expect(Object.keys(result.state.d2SettlementReceipts ?? {})).toHaveLength(0);
+        }
+      }
+      const artifact = createPortableHouseholdReplayArtifact(summary, true);
+      const restored = restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)));
+      const replay = replayHouseholdForecastWindow(restored, summary.periods[0]!.period);
+      expect(replay.state.d2PostedTransactions).toEqual(summary.state.d2PostedTransactions);
+      expect(() => runHouseholdForecastSummary(request, { clock: { now: () => performance.now() },
+        context: { runId: context.runId, modelCounts: { premiums: 1 }, dataClassification: "synthetic", executionLocation: "local_node", cacheState: "not_applicable" },
+        sink: { record: () => { denyPremiumDebit = true; } } })).toThrow();
+      denyPremiumDebit = true;
+      expect(() => admitS4OpeningSources(summary.state, context)).toThrow();
+      expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+      const rejected = runHouseholdForecastSummary(request);
+      expect(rejected.periods).toHaveLength(0);
+      expect(canonicalSerialize(rejected.state)).toBe(canonicalSerialize(state));
+      denyPremiumDebit = false;
+      personPremiumBank = false;
+      const rebound = runHouseholdForecastSummary(request);
+      expect(rebound.periods).toHaveLength(0);
+      expect(canonicalSerialize(rebound.state)).toBe(canonicalSerialize(state));
+      personPremiumBank = true;
+      observePremium = value => ({ ...value, original: amendPaidExpense(value.original, paidExpenseEdits[0]!) });
+      expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+      expect(() => admitS4OpeningSources(summary.state, context)).toThrow();
+    } finally {
+      personPremiumBank = false;
+      denyPremiumDebit = false;
+      observePremium = undefined;
+    }
+  });
+
+  it("hands a canonical health Insurance row to the actual selected BANK premium compiler", () => {
+    const draft = createSyntheticPersonalDraft();
+    const baseModel = JSON.parse(JSON.stringify({ ...draft, objects: { ...draft.objects, Income: [], Expense: [], Investment: [], Liability: [], Insurance: [] } })
+      .replaceAll("90000000-0000-4000-8000-000000000002", household)
+      .replaceAll("90000000-0000-4000-8000-000000000003", person)
+      .replaceAll("90000000-0000-4000-8000-000000000004", bank)
+      .replaceAll("90000000-0000-4000-8000-000000000011", context.scenarioId)
+      .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"300.00"')) as PortableModelEnvelope;
+    const compiler = { cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-02-01", months: 1,
+      baseCurrency: "USD", sameInstantCashFlowOrder: "income_before_expense" as const } };
+    const base = compileHouseholdKernelForRun(baseModel, compiler, context);
+    if (base.status !== "compiled") throw new Error(JSON.stringify(base.diagnostics));
+    personPremiumBank = true;
+    try {
+      attachPremium(base.value.kernel, "20", "A", "300", "1000", "monthly", true);
+      const original = premium!, coverage = original.request.coverages[0]!;
+      const policy = { insurance_id: "27900000-0000-4000-8000-000000000088", insurance_type: "health", policy_family: "health_insurance",
+        owner_id: person, insured_person_id: person, premium: "300", premium_frequency: "monthly", start_date: coverage.start,
+        end_date: coverage.endExclusive, premium_account_id: bank, provider: coverage.recipientId, policy_number: coverage.planId };
+      const model: PortableModelEnvelope = { ...baseModel, objects: { ...baseModel.objects, Insurance: [policy] } };
+      const source = { version: "household-expense-source/v1" as const, bank: bankRef,
+        original: original.original.witness.original, beneficiary: person };
+      const { eventId, eventAt, personId, bankAccountId } = original.original.context;
+      selectedHealthInventory = { sourceId: "selected-c1", revision: "1", status: "complete", sources: [], stateEvents: [],
+        scope: { householdId: household, memberIds: [person], modelFingerprint: modeledPayrollKey(model), run: {
+          runId: context.runId, scenarioId: context.scenarioId, asOf: context.asOf, dataCutoff: context.dataCutoff,
+          simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
+        } }, memberSelections: [{ personId: person, status: "no_election" as const }], healthPremiums: {
+          request: original.request, policies: [{ policyId: policy.insurance_id, policyFingerprint: modeledPayrollKey(policy),
+            coverageId: coverage.id, premiumBasis: "member", provider: policy.provider, policyNumber: policy.policy_number }],
+          events: [{ operationId: original.confirmation.proposal.operationId, source, context: { eventId, eventAt, personId, bankAccountId }, representations: [] }], wages: [], modeledSalaries: [],
+        } };
+      const configured = { ...compiler, fsaCashSource: { version: "health-cash-run-reference/v3" as const, publisherId: "s4-selected-health",
+        sourceId: selectedHealthInventory.sourceId, revision: selectedHealthInventory.revision, digest: fsaCashInventoryDigest(selectedHealthInventory) } };
+      expect(compileHouseholdKernelForRun(model, compiler, context).status).not.toBe("compiled");
+      const actual = compileHouseholdKernelForRun(model, configured, context);
+      if (actual.status !== "compiled") throw new Error(JSON.stringify(actual.diagnostics));
+      const request = { kernel: actual.value.kernel, runContext: context };
+      const summary = runHouseholdForecastSummary(request);
+      const reference = runReference({ compiled: actual.value.kernel.executable, runContext: context });
+      for (const result of [summary, reference]) {
+        expect(result.reachedThrough).toBe(context.simulationEnd);
+        expect(result.state.accounts[bank]?.cash).toEqual(money("0"));
+        expect(result.state.d2PostedTransactions?.[original.original.settlement.id]?.transaction).toEqual(original.original.settlement);
+      }
+      const application = runPersonalHouseholdForecast(model, { compiler: configured, runIdentity: context.runId,
+        asOf: cutoff.slice(0, 10), dataCutoff: cutoff.slice(0, 10) });
+      if (application.status === "unavailable") throw new Error(application.message);
+      const address = application.points.at(-1)!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+      const portable = JSON.parse(JSON.stringify(address.basis));
+      const restored = restoreHouseholdForecastEvidence(portable, model);
+      expect(replayHouseholdForecastWindow(restored, summary.periods[0]!.period).state.accounts[bank]?.cash).toEqual(money("0"));
+      const active = selectedHealthInventory!;
+      const omitted: FsaCashInventory = { ...active, stateEvents: [], memberSelections: [{ personId: person, status: "no_election" as const }],
+        healthPremiums: { ...active.healthPremiums!, events: [] } };
+      selectedHealthInventory = omitted;
+      expect(compileHouseholdKernelForRun(model, { ...configured, fsaCashSource: { ...configured.fsaCashSource,
+        digest: fsaCashInventoryDigest(omitted) } }, context).status).not.toBe("compiled");
+      const zeroPolicy = { ...policy, premium: "0" };
+      const zeroModel = { ...model, objects: { ...model.objects, Insurance: [zeroPolicy] } };
+      const zero: FsaCashInventory = { ...omitted, stateEvents: [], memberSelections: [{ personId: person, status: "no_election" as const }],
+        scope: { ...omitted.scope, modelFingerprint: modeledPayrollKey(zeroModel) }, healthPremiums: {
+          ...omitted.healthPremiums!, policies: [{ ...active.healthPremiums!.policies[0]!, policyFingerprint: modeledPayrollKey(zeroPolicy) }],
+          request: { ...original.request, coverages: [{ ...coverage, quote: { ...coverage.quote, member: money("0"), employer: money("1000") } }] },
+        } };
+      selectedHealthInventory = zero;
+      const zeroRun = compileHouseholdKernelForRun(zeroModel, { ...configured, fsaCashSource: { ...configured.fsaCashSource,
+        digest: fsaCashInventoryDigest(zero) } }, context);
+      if (zeroRun.status !== "compiled") throw new Error(JSON.stringify(zeroRun.diagnostics));
+      const zeroResult = runHouseholdForecastSummary({ kernel: zeroRun.value.kernel, runContext: context });
+      expect(zeroResult.reachedThrough).toBe(context.simulationEnd);
+      expect(zeroResult.state.accounts[bank]?.cash).toEqual(money("300"));
+      expect(Object.keys(zeroResult.state.d2PostedTransactions ?? {})).toHaveLength(0);
+      selectedHealthInventory = undefined;
+      expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+    } finally {
+      selectedHealthInventory = undefined;
+      personPremiumBank = false;
+    }
+  });
+
+  it("binds the selected canonical salary and pretax premium to the signed person BANK paycheck", () => {
+    const draft = createSyntheticPersonalDraft();
+    const salary = { ...(draft.objects.Income![0] as Record<string, import("../../../../src/model/modelVersion.js").JsonValue>),
+      amount: "1000.00", source: "employer-A", income_type: "salary", growth_model_id: null };
+    const baseModel = JSON.parse(JSON.stringify({ ...draft, objects: { ...draft.objects, Income: [salary], Expense: [],
+      Investment: [], Liability: [], Insurance: [] } })
+      .replaceAll("90000000-0000-4000-8000-000000000002", household)
+      .replaceAll("90000000-0000-4000-8000-000000000003", person)
+      .replaceAll("90000000-0000-4000-8000-000000000004", bank)
+      .replaceAll("90000000-0000-4000-8000-000000000011", context.scenarioId)
+      .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"100.00"')) as PortableModelEnvelope;
+    const compiler = { cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-02-01", months: 1,
+      baseCurrency: "USD", sameInstantCashFlowOrder: "income_before_expense" as const } };
+    const base = compileHouseholdKernelForRun(baseModel, compiler, context);
+    if (base.status !== "compiled") throw new Error(JSON.stringify(base.diagnostics));
+    const stream = wageStreamOriginal(withoutModeledPayroll(base.value.kernel.cash!.input.incomes[0]!));
+    personPremiumBank = true;
+    try {
+      const signed = paycheck(false, false, false, true, stream);
+      const source = signed.cashFlowInput.incomes[0]!.householdWageSource;
+      const request = health!.premiumRequest, coverage = request.coverages[0]!;
+      const eventContext: HouseholdBankEventContext = { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff,
+        householdId: household, personId: person, bankAccountId: bank, direction: "credit", eventAt: signed.transaction.date, eventId: signed.transaction.id };
+      const { premiumProposal, witness } = qualifyHouseholdPayrollHealth(source.health, eventContext);
+      const policy = { insurance_id: "27900000-0000-4000-8000-000000000089", insurance_type: "health", policy_family: "health_insurance",
+        owner_id: person, insured_person_id: person, premium: "200", premium_frequency: "monthly", start_date: coverage.start,
+        end_date: coverage.endExclusive, premium_account_id: null, provider: coverage.recipientId, policy_number: coverage.planId };
+      const model: PortableModelEnvelope = { ...baseModel, objects: { ...baseModel.objects, Insurance: [policy] } };
+      const { eventId, eventAt, personId, bankAccountId } = eventContext;
+      selectedHealthInventory = { sourceId: "selected-pretax", revision: "1", status: "complete", sources: [], stateEvents: [],
+        scope: { householdId: household, memberIds: [person], modelFingerprint: modeledPayrollKey(model), run: {
+          runId: context.runId, scenarioId: context.scenarioId, asOf: context.asOf, dataCutoff: context.dataCutoff,
+          simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
+        } }, memberSelections: [{ personId: person, status: "no_election" as const }], healthPremiums: {
+          request, policies: [{ policyId: policy.insurance_id, policyFingerprint: modeledPayrollKey(policy), coverageId: coverage.id,
+            premiumBasis: "member", provider: policy.provider, policyNumber: policy.policy_number }], events: [], modeledSalaries: [],
+          wages: [{ incomeId: stream.id, incomeFingerprint: modeledPayrollKey(model.objects.Income![0]!), source,
+            context: { eventId, eventAt, personId, bankAccountId }, premiumOperationId: premiumProposal.operationId, premiumOriginal: witness.original }],
+        } };
+      const configured = { ...compiler, fsaCashSource: { version: "health-cash-run-reference/v3" as const, publisherId: "s4-selected-health",
+        sourceId: selectedHealthInventory.sourceId, revision: selectedHealthInventory.revision, digest: fsaCashInventoryDigest(selectedHealthInventory) } };
+      const actual = compileHouseholdKernelForRun(model, configured, context);
+      if (actual.status !== "compiled") throw new Error(JSON.stringify(actual.diagnostics));
+      expect(actual.value.kernel.cash!.input.expenses).toEqual([]);
+      expect(actual.value.kernel.cash!.input.incomes[0]?.modeledPayroll).toBeUndefined();
+      for (const result of [runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
+        runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
+        expect(result.reachedThrough).toBe(context.simulationEnd);
+        expect(result.state.accounts[bank]?.cash).toEqual(money("900"));
+        expect(result.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
+      }
+    } finally {
+      selectedHealthInventory = undefined;
+      personPremiumBank = false;
     }
   });
 
