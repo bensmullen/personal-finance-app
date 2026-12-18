@@ -3701,7 +3701,7 @@ export function registerFsaRestrictedAuthority(publisherId: string, qualify: Qua
 export function qualifyFsaRestrictedEvent(reference: FsaEventReference, context: FsaEventContext,
   payrollContext?: HouseholdBankEventContext): QualifiedFsaEvent {
   const { scope } = reference;
-  if (reference.version !== "fsa-restricted-original/v1" || !/^[a-f0-9]{64}$/.test(reference.digest) ||
+  if (!["fsa-restricted-original/v1", "fsa-restricted-original/v2"].includes(reference.version) || !/^[a-f0-9]{64}$/.test(reference.digest) ||
       ![reference.publisherId, reference.eventId, context.runId, ...[scope.householdId, scope.personId,
         scope.employerId, scope.planId, scope.planYearId]].every(householdToken) ||
       instant(context.dataCutoff) > instant(context.asOf) || instant(context.eventAt) > context.dataCutoff)
@@ -3731,6 +3731,9 @@ interface FsaPlanHistory {
   readonly funding: PersistentStringIndex<QualifiedFsaEvent["postedFunding"][number]>;
   readonly claims: PersistentStringIndex<QualifiedFsaEvent["settledClaims"][number]>;
   readonly pendingClaims: ReadonlyMap<string, QualifiedFsaEvent["pendingClaims"][number]>;
+  readonly compactCatalog?: { readonly id: string; readonly digest: string };
+  readonly compactElections?: PersistentStringIndex<string>;
+  readonly compactRows?: PersistentStringIndex<string>;
 }
 interface FsaRestrictedIndex {
   readonly records: PersistentStringIndex<object>;
@@ -3795,7 +3798,7 @@ function matchesFsaPaidPrefix(paid: FsaPaidHistory | undefined, at: Instant,
 }
 
 function reconcileFsaPendingClaims(index: FsaRestrictedIndex, scope: string, prior: FsaPlanHistory | undefined,
-  qualified: Pick<QualifiedFsaEvent, "pendingClaims" | "reservations" | "adjudicatedAt">,
+  qualified: Pick<QualifiedFsaEvent, "pendingClaims" | "reservations" | "adjudicatedAt" | "approvalDigest">,
   effect?: FsaRestrictedEffect, opening?: FsaRestrictedProof): FsaPlanHistory["pendingClaims"] {
   const pending = new Map(qualified.pendingClaims.map(row => [row.medicalProofId, row]));
   const aliases = (row: QualifiedFsaEvent["pendingClaims"][number]) => new Set([
@@ -3811,14 +3814,18 @@ function reconcileFsaPendingClaims(index: FsaRestrictedIndex, scope: string, pri
     } else {
       if (effect?.kind !== "reimbursement" || effect.medicalProofId !== id || effect.medicalReceiptId !== before.medicalReceiptId ||
           effect.claimId !== before.claimId || before.expensePaymentId !== null && effect.expensePaymentId !== before.expensePaymentId ||
-          qualified.adjudicatedAt !== before.adjudicatedAt || !effect.current.equals(before.current) || !effect.prior.equals(before.prior))
+          qualified.adjudicatedAt !== before.adjudicatedAt || qualified.approvalDigest !== before.approvalDigest ||
+          !effect.current.equals(before.current) || !effect.prior.equals(before.prior))
         fsaInvalid("Pending FSA approval disappeared without its exact actual reimbursement");
       for (const alias of aliases(before)) index.pendingAliases.delete(alias);
     }
   }
   let current = restrictedZero, previous = restrictedZero;
   for (const row of pending.values()) {
-    if (!exactRestricted(row.current) || !exactRestricted(row.prior) || !row.current.plus(row.prior).isPositive() ||
+    if (prior && !prior.pendingClaims.has(row.medicalProofId))
+      fsaInvalid("New pending FSA approval requires an admitted adjudication event");
+    if (aliases(row).size !== (row.expensePaymentId === null ? 3 : 4) ||
+        !exactRestricted(row.current) || !exactRestricted(row.prior) || !row.current.plus(row.prior).isPositive() ||
         row.prior.isPositive() && (!opening || row.adjudicatedAt <= opening.context.eventAt.slice(0, 10)))
       fsaInvalid("Pending FSA approval requires actual available lots");
     current = current.plus(row.current);
@@ -3849,13 +3856,48 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
       proof.ordinal !== (head?.ordinal ?? -1) + 1 || proof.predecessor !== (head?.reference.eventId ?? null) ||
       (effect.kind === "open") !== (head === undefined)) fsaInvalid("FSA scope, plan, predecessor or closeout differs");
 
+  const compact = qualified.compactHistory;
+  if ((compact !== undefined) !== (reference.version === "fsa-restricted-original/v2") ||
+      head && head.reference.version !== reference.version)
+    fsaInvalid("FSA restricted history format cannot change within a plan year");
+  let compactElections: PersistentStringIndex<string> | undefined;
+  let compactRows: PersistentStringIndex<string> | undefined;
+  if (compact) {
+    const preceding = head ? { eventId: head.reference.eventId, digest: head.reference.digest, ordinal: head.ordinal } : null;
+    if (!samePaymentValue(compact.predecessor, preceding) || head && (head.reference.publisherId !== reference.publisherId ||
+        prior?.compactCatalog?.id !== compact.catalogId || prior?.compactCatalog?.digest !== compact.catalogDigest))
+      fsaInvalid("Independent compact FSA prefix or plan catalog differs from the canonical predecessor");
+    compactElections = prior?.compactElections?.fork() ?? new PersistentStringIndex<string>();
+    compactRows = prior?.compactRows?.fork() ?? new PersistentStringIndex<string>();
+    if (compact.mode === "terminal") {
+      if (compactRows.size !== compact.rows.length || new Set(compact.rows.map(row => row.id)).size !== compactRows.size ||
+          compact.rows.some(row => compactRows!.get(row.id) !== row.digest))
+        fsaInvalid("Terminal compact FSA source changed or omitted a committed original row");
+    } else for (const row of compact.rows) {
+      if (compactRows.has(row.id)) fsaInvalid("Compact FSA original row already admitted");
+      compactRows.set(row.id, row.digest);
+    }
+    if (compact.election) {
+      const owner = compactElections.get(compact.election.id);
+      if (owner !== undefined && owner !== compact.election.ownerDigest) fsaInvalid("Compact FSA election changed owner or job");
+      compactElections.set(compact.election.id, compact.election.ownerDigest);
+    }
+  }
+
   const funding = prior?.funding.fork() ?? new PersistentStringIndex<QualifiedFsaEvent["postedFunding"][number]>();
   const claims = prior?.claims.fork() ?? new PersistentStringIndex<QualifiedFsaEvent["settledClaims"][number]>();
-  if (!matchesFsaPlanHistory(funding, claims, qualified))
+  if (compact?.mode !== "append" && !matchesFsaPlanHistory(funding, claims, qualified))
     fsaInvalid("Original FSA history differs from actual payroll or settlements");
   const bankScope = fsaBankScopeKey(reference.scope);
   const paid = index.paidOriginals.get(bankScope);
-  if (!matchesFsaPaidPrefix(paid, context.eventAt, qualified.paidOriginals, true, qualified.paidTimes))
+  if (compact?.mode === "append" ?
+      (paid?.byTime.countBefore(`${context.eventAt}~`) ?? 0) !== claims.size + qualified.paidOriginals.length ||
+      qualified.paidOriginals.some(row => {
+        const archived = paid?.byId.get(row.expensePaymentId);
+        return !archived || archived.at > context.eventAt || (head && archived.at <= head.context.eventAt) ||
+          qualified.paidTimes?.find(time => time.expensePaymentId === row.expensePaymentId)?.occurredAt !== archived.at ||
+          !samePaymentValue(archived.original, row);
+      }) : !matchesFsaPaidPrefix(paid, context.eventAt, qualified.paidOriginals, true, qualified.paidTimes))
     fsaInvalid("FSA source history does not reconcile the actual paid medical originals");
 
   const transfer = qualified.openingTransfer;
@@ -3865,10 +3907,11 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
   if (transfer) {
     const { consumedProofIds, ...terms } = transfer;
     const from = index.plans.get(fsaScopeKey(transfer.from));
-    if (!opening || opening.effect.kind !== "close" || !samePaymentValue(opening.effect.transfer, terms) ||
+    if (!opening || opening.effect.kind !== "close" || opening.reference.version !== reference.version || !samePaymentValue(opening.effect.transfer, terms) ||
         fsaScopeKey(transfer.to) !== scope || opening.context.eventAt > context.eventAt || !from ||
-        from.claims.size !== consumedProofIds.length || new Set(consumedProofIds).size !== consumedProofIds.length ||
-        consumedProofIds.some(id => !from.claims.has(id)))
+        (compact?.mode === "append" ? consumedProofIds.length !== 0 :
+          from.claims.size !== consumedProofIds.length || new Set(consumedProofIds).size !== consumedProofIds.length ||
+          consumedProofIds.some(id => !from.claims.has(id))))
       fsaInvalid("FSA opening transfer requires its exact committed closeout");
   }
 
@@ -3936,6 +3979,12 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
             !witness.reservations.prior.isZero() || !exactRestricted(witness.reservations.current) ||
             witness.reservations.current.compare(successor.balance.currentRemaining) > 0)
           fsaInvalid("FSA carryover requires the exact active successor history at actual close");
+        if (successor.compactRows && (!compact?.successorRows || successor.compactRows.size !== compact.successorRows.length ||
+            new Set(compact.successorRows.map(row => row.id)).size !== successor.compactRows.size ||
+            compact.successorRows.some(row => successor.compactRows!.get(row.id) !== row.digest)))
+          fsaInvalid("FSA carryover changed the compact successor original prefix");
+        if ((successor.head.reference.version === "fsa-restricted-original/v2") !== (compact !== undefined))
+          fsaInvalid("FSA carryover cannot mix compact and legacy original histories");
         index.plans.set(destination, { ...successor, openingTransferId: effect.transfer.transferId, incomingClose: proof,
           reservations: witness!.reservations,
           pendingClaims: reconcileFsaPendingClaims(index, destination, successor, witness!),
@@ -3963,6 +4012,7 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
   }
   index.plans.set(scope, { head: proof, balance: proof.balance, reservations, planDigest: qualified.planDigest,
     openingTransferId: transfer?.transferId ?? null, ...(prior?.incomingClose ? { incomingClose: prior.incomingClose } : {}),
+    ...(compact ? { compactCatalog: { id: compact.catalogId, digest: compact.catalogDigest }, compactElections, compactRows } : {}),
     funding, claims, pendingClaims });
 }
 

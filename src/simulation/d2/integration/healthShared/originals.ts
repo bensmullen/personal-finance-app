@@ -7,7 +7,7 @@ import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
-import { evaluateFsa, fsaScopeId, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
+import { evaluateFsa, fsaScopeId, type FsaReceipt, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
 import type { FsaYearChainBundle } from "../../health/fsa/yearChain/index.js";
 import { qualifiedFsaCloseoutPaidTimes, qualifiedFsaCloseoutPin, requalifyFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
@@ -42,12 +42,55 @@ export interface FsaRestrictedOriginalPublisher {
   } | undefined;
 }
 
+type CompactRequest = Omit<FsaRequest, "plan">;
+type CompactPayroll = Extract<FsaRestrictedOriginal, { kind: "payroll" }>;
+type CompactRestrictedOriginal =
+  | (Omit<Extract<FsaRestrictedOriginal, { kind: "open" }>, "request"> & { readonly request: CompactRequest })
+  | (Omit<CompactPayroll, "request"> & { readonly request: Omit<CompactPayroll["request"], "request"> & { readonly request: CompactRequest } })
+  | (Omit<Extract<FsaRestrictedOriginal, { kind: "reimbursement" }>, "request"> & { readonly request: CompactRequest })
+  | (Omit<Extract<FsaRestrictedOriginal, { kind: "close_no_transfer" }>, "request"> & { readonly request: CompactRequest })
+  | Extract<FsaRestrictedOriginal, { kind: "close" }>;
+
+export interface CompactFsaOriginal {
+  readonly catalogId: string;
+  readonly catalogDigest: string;
+  readonly predecessor: NonNullable<QualifiedFsaEvent["compactHistory"]>["predecessor"];
+  readonly paidAt: Instant | null;
+  readonly original: CompactRestrictedOriginal;
+}
+
+/** A publisher owns both the immutable plan catalog and the complete active
+ * event prefix. Each read must resolve the prefix at the actual cutoff,
+ * including withdrawals and changed historical revisions. */
+export interface CompactFsaRestrictedPublisher {
+  readonly publisherId: string;
+  readonly readEvent: (query: Parameters<FsaRestrictedOriginalPublisher["readActive"]>[0]) => {
+    readonly completeThrough: Instant;
+    readonly event: CompactFsaOriginal;
+  } | undefined;
+  readonly readCatalog: (query: { readonly scope: FsaEventReference["scope"]; readonly catalogId: string;
+    readonly context: FsaEventContext }) => { readonly completeThrough: Instant; readonly plan: FsaRequest["plan"] } | undefined;
+  /** Current prefix commitment at the selected event, independently maintained
+   * when any historical event is revised or withdrawn. */
+  readonly readFrontier: (query: Parameters<FsaRestrictedOriginalPublisher["readActive"]>[0]) => {
+    readonly completeThrough: Instant;
+    readonly digest: string;
+  } | undefined;
+}
+
 const zero = Money.zero(USD);
 const digest = (input: unknown) => sha256(canonicalSerialize(input));
 const same = (a: unknown, b: unknown): boolean => a === undefined || b === undefined ? a === b : canonicalSerialize(a) === canonicalSerialize(b);
 const invalid = (reason: string): never => { throw new ValidationError({ severity: "error",
   code: "FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED", entityType: "health_fsa", message: `FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED: ${reason}` }); };
 const stableEvidence = ({ asOf: _asOf, verifiedThrough: _verifiedThrough, ...authority }: FsaSource) => authority;
+function approvalDigest(receipt: FsaReceipt): string {
+  const { payment: _payment, reimbursement, ...original } = receipt;
+  if (!reimbursement || reimbursement.status !== "pending" && reimbursement.status !== "settled")
+    return invalid("missing actual reimbursement approval");
+  const { status: _status, settlementId: _settlementId, settledAt: _settledAt, ...approval } = reimbursement;
+  return digest({ receipt: original, approval });
+}
 const stablePlanDigest = (plan: FsaRequest["plan"]) => digest({
   ...plan,
   planEvidence: plan.planEvidence && stableEvidence(plan.planEvidence),
@@ -58,6 +101,87 @@ const stablePlanDigest = (plan: FsaRequest["plan"]) => digest({
     ? { ...plan.yearEnd, nextEnrollment: { ...plan.yearEnd.nextEnrollment, evidence: stableEvidence(plan.yearEnd.nextEnrollment.evidence) } }
     : plan.yearEnd,
 });
+export const compactFsaCatalogDigest = (plan: FsaRequest["plan"]): string => digest(plan);
+export function compactFsaOriginalDigest(event: CompactFsaOriginal): string {
+  if (event.original.kind !== "close") return digest(event);
+  const { closeout, ...original } = event.original;
+  const pin = qualifiedFsaCloseoutPin(closeout);
+  return pin === undefined ? digest(event) : digest({ ...event, original: { ...original, closeout: pin } });
+}
+
+function compactRows(request: FsaRequest, effect?: FsaRestrictedEffect) {
+  const funding = request.payroll.map(row => ({ id: JSON.stringify(["funding", row.contributionId]),
+    digest: digest(effect?.kind === "employee" || effect?.kind === "employer"
+      ? { ...row, status: "previously_posted", postingRef: effect.postingRef } : row) }));
+  const claims = request.receipts.map(row => ({ id: JSON.stringify(["claim", row.proofId]), digest: digest(row) }));
+  return [...funding, ...claims];
+}
+
+export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestrictedPublisher): void {
+  const readEvent = publisher.readEvent.bind(publisher), readCatalog = publisher.readCatalog.bind(publisher);
+  const readFrontier = publisher.readFrontier.bind(publisher);
+  registerFsaRestrictedAuthority(publisher.publisherId, (reference, context, paycheck) => {
+    if (reference.version !== "fsa-restricted-original/v2") return invalid("compact publisher requires its versioned reference");
+    const query = immutableConfiguration({ scope: reference.scope, eventId: reference.eventId, context: {
+      runId: context.runId, eventAt: context.eventAt, asOf: context.asOf, dataCutoff: context.dataCutoff,
+    } });
+    const published = readEvent(query);
+    if (published?.event.original.kind === "close" &&
+        !requalifyFsaCloseout(published.event.original.closeout, query.context, civilDate(context.eventAt.slice(0, 10))))
+      return invalid("compact closeout requires independently checked adjacent-year originals");
+    const paidTimes = published?.event.original.kind === "close" ? qualifiedFsaCloseoutPaidTimes(published.event.original.closeout) : undefined;
+    const sourceDigest = published && compactFsaOriginalDigest(published.event);
+    const result = immutableConfiguration(published);
+    if (!result || result.completeThrough !== context.dataCutoff || sourceDigest !== reference.digest)
+      return invalid("changed, unavailable or incomplete compact source prefix");
+    const { event } = result;
+    const catalog = immutableConfiguration(readCatalog({ scope: reference.scope, catalogId: event.catalogId, context: query.context }));
+    if (!event.catalogId.trim() || !catalog || catalog.completeThrough !== context.dataCutoff || compactFsaCatalogDigest(catalog.plan) !== event.catalogDigest)
+      return invalid("changed or unavailable independent plan catalog");
+    const frontier = readFrontier(query);
+    if (!frontier || frontier.completeThrough !== context.dataCutoff || frontier.digest !== reference.digest)
+      return invalid("independent active source frontier changed or is incomplete");
+    const raw = event.original;
+    if (raw.status !== "active" || raw.eventId !== reference.eventId || !raw.revisionId.trim() ||
+        instant(raw.effectiveAt) !== context.eventAt || instant(raw.publishedAt) > instant(raw.knownAt) ||
+        raw.publishedAt > context.asOf || raw.knownAt > context.dataCutoff)
+      return invalid("withdrawn, changed or unavailable compact original");
+    const local = raw.kind === "close" ? raw.closeout.inputs.prior : raw.kind === "payroll" ? raw.request.request : raw.request;
+    const request: FsaRequest = { ...local, plan: catalog.plan };
+    // Append qualification uses only independently sourced new rows. Historical
+    // amounts and identities are reconciled against the committed predecessor
+    // by the canonical state writer. Terminal evaluation still receives the
+    // full independently published history and uses the unchanged owner.
+    const terminal = raw.kind === "close_no_transfer" || raw.kind === "close";
+    if (!terminal && (request.priorCarryover?.consumedProofIds.length || raw.kind === "open" && (request.payroll.length || request.receipts.length) ||
+        raw.kind === "payroll" && (request.payroll.length !== 1 || request.payroll[0]?.status !== "pending" || request.receipts.length) ||
+        raw.kind === "reimbursement" && (request.payroll.length || request.receipts.length !== 1)))
+      return invalid("compact event requires an exact append-only current-year inventory");
+    if (raw.kind === "close" && compactFsaCatalogDigest(raw.closeout.inputs.prior.plan) !== event.catalogDigest)
+      return invalid("compact closeout requires independently checked adjacent-year originals");
+    const original: FsaRestrictedOriginal = raw.kind === "close" ? raw : raw.kind === "payroll"
+      ? { ...raw, request: { ...raw.request, request } } : { ...raw, request };
+    const qualified = qualify(original, reference.scope, query.context, paycheck, paidTimes);
+    if (!terminal && (qualified.pendingClaims.length || qualified.postedFunding.length || qualified.settledClaims.length))
+      return invalid("compact append cannot omit an actual historical or pending approval transition");
+    if ((raw.kind === "reimbursement") !== (event.paidAt !== null) ||
+        event.paidAt !== null && (instant(event.paidAt) > context.eventAt || qualified.paidOriginals.length !== 1 ||
+          qualified.paidOriginals[0]!.paidAt !== event.paidAt.slice(0, 10)))
+      return invalid("compact reimbursement requires the exact paid instant");
+    const row = raw.kind === "payroll" ? raw.contributions.find(row => row.contribution.contributionId === raw.contributionId) : undefined;
+    const election = row?.funding.kind === "employee" ? { id: row.election.id,
+      ownerDigest: digest({ election: row.election, job: [row.funding.paycheck.employmentId, row.funding.paycheck.incomeId] }) } : undefined;
+    const effect = qualified.effect.kind === "employee" && row?.funding.kind === "employee" ? { ...qualified.effect,
+      aliases: [...qualified.effect.aliases, digest(["payroll-occurrence", row.funding.paycheck.incomeId, row.funding.paycheck.occurrenceId])] }
+      : qualified.effect;
+    return { ...qualified, effect,
+      ...(event.paidAt === null ? {} : { paidTimes: [{ expensePaymentId: qualified.paidOriginals[0]!.expensePaymentId, occurredAt: event.paidAt }] }),
+      compactHistory: { catalogId: event.catalogId, catalogDigest: event.catalogDigest,
+      predecessor: event.predecessor, mode: terminal ? "terminal" : "append", rows: compactRows(request, effect),
+      ...(raw.kind === "close" ? { successorRows: compactRows(raw.closeout.inputs.successor) } : {}),
+      ...(election ? { election } : {}) } };
+  });
+}
 export const fsaRestrictedOriginalDigest = (original: FsaRestrictedOriginal): string => {
   if (original.kind !== "close") return digest(original);
   const { closeout, ...event } = original;
@@ -68,6 +192,7 @@ export const fsaRestrictedOriginalDigest = (original: FsaRestrictedOriginal): st
 export function registerFsaRestrictedOriginalPublisher(publisher: FsaRestrictedOriginalPublisher): void {
   const read = publisher.readActive.bind(publisher);
   registerFsaRestrictedAuthority(publisher.publisherId, (reference, context, paycheck) => {
+    if (reference.version !== "fsa-restricted-original/v1") return invalid("legacy publisher requires its original reference");
     const query = immutableConfiguration({ scope: reference.scope, eventId: reference.eventId, context: {
       runId: context.runId, eventAt: context.eventAt, asOf: context.asOf, dataCutoff: context.dataCutoff,
     } });
@@ -123,7 +248,7 @@ function qualify(original: FsaRestrictedOriginal, scope: FsaEventReference["scop
       return invalid("reimbursement has no approved paid original and exact lot allocation");
     const amountFor = (planYearId: string | undefined) => claim.allocations.filter(row => row.planYearId === planYearId)
       .reduce((sum, row) => sum.plus(row.amount), zero);
-    return { ...base, adjudicatedAt: raw.reimbursement.adjudicatedAt,
+    return { ...base, adjudicatedAt: raw.reimbursement.adjudicatedAt, approvalDigest: approvalDigest(raw),
       effect: { kind: "reimbursement", receiptId: original.receiptId, medicalProofId: claim.proofId,
       medicalReceiptId: raw.receiptId, expensePaymentId: raw.payment.paymentRef, settlementId: claim.settlementId, claimId: claim.claimId,
       requestDigest: digest(request),
@@ -168,19 +293,27 @@ function financialHistory(request: FsaRequest, evaluation: ReturnType<typeof eva
     expensePaymentId: row.payment.paymentRef, receiptId: row.receiptId, memberId: row.memberId, payeeId: row.payeeId,
     paidAt: row.payment.paidAt, amount: row.payment.amount,
   }] : []);
-  const pending = new Set(request.receipts.filter(row => row.reimbursement?.status === "pending").map(row => row.proofId));
+  const pending = new Map(request.receipts.flatMap(row => row.reimbursement?.status === "pending"
+    ? [[row.proofId, { row, approval: row.reimbursement }] as const] : []));
   const pendingClaims: QualifiedFsaEvent["pendingClaims"][number][] = [];
   let currentReserved = zero, priorReserved = zero;
   for (const claim of evaluation.claims) {
-    if (!pending.has(claim.proofId)) continue;
+    const pendingOriginal = pending.get(claim.proofId);
+    if (!pendingOriginal) continue;
+    const { row, approval } = pendingOriginal;
     const current = claim.allocations.find(row => row.planYearId === request.plan.planYearId)?.amount ?? zero;
     const prior = claim.allocations.find(row => row.planYearId === request.priorCarryover?.from.planYearId)?.amount ?? zero;
+    if (claim.status !== "pending" || !claim.settlementRequired || claim.settlementId !== null ||
+        !current.plus(prior).isPositive() || !current.plus(prior).equals(approval.approvedAmount) ||
+        claim.effectiveAt !== approval.adjudicatedAt)
+      return invalid("pending approval requires exact owner-qualified positive allocation and adjudication date");
     currentReserved = currentReserved.plus(current);
     priorReserved = priorReserved.plus(prior);
     pendingClaims.push({ medicalProofId: claim.proofId, medicalReceiptId: claim.receiptId,
       expensePaymentId: claim.payment.status === "paid" ? claim.payment.paymentRef : null,
-      claimId: claim.claimId, adjudicatedAt: claim.effectiveAt, current, prior });
+      claimId: claim.claimId, adjudicatedAt: approval.adjudicatedAt, approvalDigest: approvalDigest(row), current, prior });
   }
+  if (pendingClaims.length !== pending.size) return invalid("documentary pending approval lacks an owner-qualified claim");
   return {
     paidOriginals, pendingClaims, reservations: { current: currentReserved, prior: priorReserved },
     postedFunding: request.payroll.flatMap(row => row.status === "previously_posted" && row.postingRef

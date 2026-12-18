@@ -18,7 +18,8 @@ import { attachFsaCash, createFsaCashParticipant, createRunBoundFsaCashParticipa
   fsaMedicalServiceDigest, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer, fsaCashInventoryDigest, registerFsaCashRunPublisher,
   verifyFsaCashExpenseIndependence, type FsaCashSource, type FsaCashInventory } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
-import { runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
+import { comparePersonalHouseholdScenarios, compileHouseholdKernelForRun, observeHouseholdReadModelSources,
+  restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
 import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
@@ -47,6 +48,29 @@ registerFsaCashRunPublisher("synthetic-fsa-inventory", {
 });
 beforeEach(() => { store.clear(); invoices.clear(); inventory.clear(); });
 const admit = (s: FsaCashSource) => { store.set(s.sourceId, s); return s; };
+function authoredCashRun(s: FsaCashSource) {
+  const raw = createSyntheticPersonalDraft();
+  const model = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
+    .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
+    .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
+    .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
+    .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
+  const context = { ...fixture().context, scenarioId: domainId("scenario", "90000000-0000-4000-8000-000000000011"),
+    asOf: instant("2029-12-31T00:00:00.000Z"), dataCutoff: instant("2029-12-31T00:00:00.000Z") };
+  const published: FsaCashInventory = { status: "complete", sourceId: "configured-cash", revision: "1", sources: input(s).sources,
+    scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: modeledPayrollKey(model), run: {
+      runId: context.runId, scenarioId: context.scenarioId, asOf: context.asOf, dataCutoff: context.dataCutoff,
+      simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
+    } } };
+  inventory.set(published.sourceId, published);
+  const request = { runIdentity: context.runId, asOf: "2029-12-31", dataCutoff: "2029-12-31", compiler: {
+    cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-03-01", months: 2, baseCurrency: "USD",
+      sameInstantCashFlowOrder: "income_before_expense" as const },
+    fsaCashSource: { version: "fsa-cash-run-reference/v1" as const, publisherId: "synthetic-fsa-inventory",
+      sourceId: published.sourceId, revision: published.revision, digest: fsaCashInventoryDigest(published) },
+  } };
+  return { model, context, published, request };
+}
 const execute = (s = admit(source()), f = fixture()) => runHouseholdKernel({ kernel: attachFsaCash(f.kernel, input(s)), runContext: f.context, resultTier: "detail" });
 const receipt = (s: FsaCashSource, patch: Partial<FsaReceipt>): FsaCashSource => {
   const request = { ...s.request, receipts: [{ ...s.request.receipts[0]!, ...patch }] };
@@ -81,6 +105,38 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("retains full entitlement for a sourced unpaid denial until actual forfeiture", () => {
+    const { state, context } = fixture();
+    const raw = source("denied-unpaid"), row = raw.request.receipts[0]!;
+    if (!row.decision) throw new Error("Expected independent adjudication");
+    const denial: FsaReceipt = { ...row, payment: { status: "unpaid" },
+      decision: { ...row.decision, kind: "denied", eligibleAmount: money("0") }, reimbursement: { status: "not_adjudicated" } };
+    const openAt = raw.original.paidAt;
+    const open: FsaRestrictedOriginal = { kind: "open", eventId: "denial-open", revisionId: "1", status: "active",
+      effectiveAt: openAt, publishedAt: openAt, knownAt: openAt,
+      request: { ...raw.request, evaluatedAt: civilDate("2026-01-10"), historyThrough: civilDate("2026-01-10"), receipts: [denial] } };
+    const closeAt = at("2027-04-01");
+    const close: FsaRestrictedOriginal = { kind: "close_no_transfer", eventId: "denial-close", revisionId: "1", status: "active",
+      effectiveAt: closeAt, publishedAt: closeAt, knownAt: closeAt,
+      request: { ...raw.request, evaluatedAt: civilDate("2027-04-01"), historyThrough: civilDate("2027-04-01"), receipts: [denial] } };
+    const publisherId = "439-denied-unpaid";
+    const originals = new Map([[open.eventId, open], [close.eventId, close]]);
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
+      const original = originals.get(query.eventId);
+      return original && { original, completeThrough: context.dataCutoff };
+    } });
+    const { householdId, personId, employerId, planId, planYearId } = raw.original;
+    const commit = (original: FsaRestrictedOriginal) => applyFsaRestrictedStateEventAtomically(state, {
+      version: "fsa-restricted-original/v1", publisherId, eventId: original.eventId, digest: fsaRestrictedOriginalDigest(original),
+      scope: { householdId, personId, employerId, planId, planYearId },
+    }, { ...context, eventAt: original.effectiveAt });
+    expect(commit(open).balance.currentRemaining).toEqual(money("2000"));
+    expect(authoritativeFsaRestrictedPlan(state, raw.original)?.reservations.current).toEqual(money("0"));
+    expect(commit(close).effect).toMatchObject({ kind: "close", forfeiture: money("2000"), transfer: null });
+    expect(state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    expect(Object.keys(state.d2PostedTransactions ?? {})).toHaveLength(0);
+  });
+
   it("holds an exact pending lot without a BANK payment and consumes it once after actual funding", () => {
     const { state, context } = fixture();
     const raw = source("pending-lot");
@@ -132,6 +188,38 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(s), originalRegistration(s), context);
     expect(state.accounts[ids.bank]?.cash).toEqual(money("500"));
     const receipt = qualifyFsaCashSource(s, context);
+    const paidState = canonicalSerialize(state);
+    docs.delete(event.eventId);
+    expect(() => applyD2SettlementAtomically(state, receipt, context)).toThrow();
+    expect(canonicalSerialize(state)).toBe(paidState);
+    docs.set(event.eventId, event);
+    // Decision and adjudication are independent of the actual paid BANK date.
+    // A replacement receipt cannot spend the earlier reservation after changing
+    // that approval, even with a freshly published source digest.
+    const changedClaim: FsaReceipt = { ...paidClaim, reimbursement: {
+      ...claim.reimbursement, adjudicatedAt: civilDate("2026-01-10"),
+    } };
+    const changedRequest = { ...request, receipts: [changedClaim] };
+    const changedEvent = { ...event, request: changedRequest };
+    docs.set(event.eventId, changedEvent);
+    const changed = admit({ ...s, request: changedRequest, provenance: provenance(changedRequest),
+      restricted: { reference: reference(changedEvent), context: s.restricted!.context } });
+    expect(() => applyD2SettlementAtomically(state, qualifyFsaCashSource(changed, context), context)).toThrow();
+    expect(canonicalSerialize(state)).toBe(paidState);
+    const other = source("new-pending").request.receipts[0]!;
+    if (other.reimbursement?.status !== "settled") throw new Error("Expected independent approval");
+    const newPending: FsaReceipt = { ...other, payment: { status: "unpaid" }, reimbursement: {
+      ...other.reimbursement, status: "pending", settlementId: null, settledAt: null,
+    } };
+    const extraRequest = { ...request, receipts: [paidClaim, newPending] };
+    const extraEvent = { ...event, request: extraRequest };
+    docs.set(event.eventId, extraEvent);
+    const extra = admit({ ...s, request: extraRequest, provenance: provenance(extraRequest),
+      restricted: { reference: reference(extraEvent), context: s.restricted!.context } });
+    expect(() => applyD2SettlementAtomically(state, qualifyFsaCashSource(extra, context), context)).toThrow(/admitted adjudication event/);
+    expect(canonicalSerialize(state)).toBe(paidState);
+    docs.set(event.eventId, event);
+    admit(s);
     expect(applyD2SettlementAtomically(state, receipt, context).status).toBe("committed");
     expect(applyD2SettlementAtomically(state, receipt, context).status).toBe("already_committed");
     expect(state.accounts[ids.bank]?.cash).toEqual(money("1500"));
@@ -188,31 +276,12 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     expect(() => authoritativeFsaRestrictedPlan(changedIndexedRoot, original)).toThrow();
   });
   it("binds a cash-only canonical forecast and replays the reimbursement month through the application", () => {
-    const raw = createSyntheticPersonalDraft();
-    const model = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
-      .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
-      .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
-      .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
-      .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
-    const { context } = fixture();
-    const s = admit(source()), observed = "2029-12-31";
-    const published: FsaCashInventory = { status: "complete", sourceId: "configured-cash", revision: "1", sources: input(s).sources,
-      scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: modeledPayrollKey(model), run: {
-        runId: context.runId, scenarioId: domainId("scenario", "90000000-0000-4000-8000-000000000011"),
-        asOf: instant(`${observed}T00:00:00.000Z`), dataCutoff: instant(`${observed}T00:00:00.000Z`),
-        simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
-      } } };
-    inventory.set(published.sourceId, published);
-    const request = { runIdentity: context.runId, asOf: observed, dataCutoff: observed, compiler: {
-      cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-03-01", months: 2, baseCurrency: "USD",
-        sameInstantCashFlowOrder: "income_before_expense" as const },
-      fsaCashSource: { version: "fsa-cash-run-reference/v1" as const, publisherId: "synthetic-fsa-inventory",
-        sourceId: published.sourceId, revision: published.revision, digest: fsaCashInventoryDigest(published) },
-    } };
+    const { model, context, published, request } = authoredCashRun(admit(source()));
     const result = runPersonalHouseholdForecast(model, request);
     if (result.status === "unavailable") throw new Error(result.message);
     expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
-    expect(result.diagnostics.every(d => d.severity !== "error")).toBe(true);
+    expect(result.diagnostics.every(d => "severity" in d && d.severity === "warning" && d.code === "FSA_PAYROLL_TAX_INCOMPLETE")).toBe(true);
+    expect(new Set(result.diagnostics.map(d => d.code))).toEqual(new Set(["FSA_PAYROLL_TAX_INCOMPLETE"]));
     expect(result.reachedThrough).toBe(context.simulationEnd);
     expect(result.requiresHealthSourceObservation).toBe(true);
     expect(result.points.map(point => point.cash.amount)).toEqual(["500", "1500"]);
@@ -222,24 +291,24 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const coldPoint = structuredClone(result.points[1]!);
     expect(inspectMonthlyMoney(coldPoint, model)).toMatchObject({ income: "0", cashChange: "1000", unallocated: "1000",
       health: { medicalPaid: "0", medicalReimbursed: "1000", netMedicalCashUse: "-1000" } });
+    const comparison = comparePersonalHouseholdScenarios({ baselineScenarioId: context.scenarioId,
+      baseline: { name: "Baseline", model, request }, alternatives: [{ name: "Same source", model, request }] });
+    expect(comparison.status, JSON.stringify(comparison.diagnostics)).toBe("incomplete");
+    expect(comparison.alternatives[0]?.points).toHaveLength(2);
+    observeHouseholdReadModelSources(comparison, model);
     inventory.set(published.sourceId, { ...published, sources: [] });
     expect(runPersonalHouseholdForecast(model, request).status).toBe("unavailable");
     expect(() => inspectMonthlyMoney(result.points[1]!, model)).toThrow();
+    expect(() => observeHouseholdReadModelSources(comparison, model)).toThrow();
+    expect(() => observeHouseholdReadModelSources(structuredClone(comparison), model)).toThrow();
   });
 
   it("uses the actual full run for both engines and portable monthly replay", () => {
-    const f = fixture(), s = admit(source());
-    const published: FsaCashInventory = { status: "complete", sourceId: "two-months", revision: "1", sources: input(s).sources,
-      scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: "synthetic-model", run: {
-        runId: f.context.runId, scenarioId: f.context.scenarioId, asOf: f.context.asOf, dataCutoff: f.context.dataCutoff,
-        simulationStart: f.context.simulationStart, simulationEnd: f.context.simulationEnd,
-      } } };
-    inventory.set(published.sourceId, published);
-    const participant = createRunBoundFsaCashParticipant({ scope: published.scope, reference: {
-      version: "fsa-cash-run-reference/v1", publisherId: "synthetic-fsa-inventory", sourceId: published.sourceId,
-      revision: published.revision, digest: fsaCashInventoryDigest(published),
-    } });
-    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [participant] });
+    const f = authoredCashRun(admit(source()));
+    const { model, published, request } = f;
+    const compilation = compileHouseholdKernelForRun(model, request.compiler, f.context);
+    if (compilation.status !== "compiled") throw new Error(JSON.stringify(compilation.diagnostics));
+    const { kernel } = compilation.value;
     const summary = runHouseholdKernel({ kernel, runContext: f.context });
     const detail = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
     const reference = runReference({ compiled: kernel.executable, runContext: f.context });
@@ -261,13 +330,23 @@ describe("#202 independently source-qualified FSA physical cash", () => {
       ["fsa_medical_expense_payment"], ["fsa_expense_reimbursement"],
     ]);
     const selected = detail.periods[1]!.period;
-    const artifact = createPortableHouseholdReplayArtifact(summary);
+    expect(() => createPortableHouseholdReplayArtifact(summary)).toThrow(/HOUSEHOLD_REPLAY_BASIS_MISMATCH/);
+    const application = runPersonalHouseholdForecast(model, request);
+    if (application.status === "unavailable") throw new Error(application.message);
+    const address = application.points[1]!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+    expect(address.basis).toBeDefined();
+    const artifact = address.basis;
     const portable = JSON.parse(JSON.stringify(artifact));
-    const restored = restorePortableHouseholdReplayArtifact(portable);
-    for (const forecast of [summary, restored]) {
+    const restored = restoreHouseholdForecastEvidence(portable, model);
+    for (const forecast of [summary, restored, restoreHouseholdForecastEvidence(portable, model)]) {
       const replay = replayHouseholdForecastWindow(forecast, selected);
       expect(replay.periods).toEqual(detail.periods.slice(1));
       expect(replay.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    }
+    const foreignModel = createSyntheticPersonalDraft();
+    for (const proof of [portable, JSON.parse(JSON.stringify(artifact))]) {
+      expect(() => restoreHouseholdForecastEvidence(proof)).toThrow(/HOUSEHOLD_REPLAY_BASIS_MISMATCH/);
+      expect(() => restoreHouseholdForecastEvidence(proof, foreignModel)).toThrow(/HOUSEHOLD_REPLAY_BASIS_MISMATCH/);
     }
     const foreign = { ...f.context, runId: domainId("run", "43910000-0000-4000-8000-000000000099") };
     expect(() => runHouseholdKernel({ kernel, runContext: foreign })).toThrow(/different run boundary/);
@@ -279,8 +358,10 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     }
     inventory.set(published.sourceId, { ...published, sources: [] });
     expect(() => replayHouseholdForecastWindow(summary, selected)).toThrow();
-    expect(() => restorePortableHouseholdReplayArtifact(portable)).toThrow();
-    expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+    expect(() => replayHouseholdForecastWindow(restored, selected)).toThrow();
+    expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+    expect(() => restoreHouseholdForecastEvidence(JSON.parse(JSON.stringify(artifact)), model)).toThrow();
+    expect(() => restoreHouseholdForecastEvidence(artifact, model)).toThrow();
   });
 
   it("retains only the committed monthly prefix for an independently published conflicting deposit", () => {

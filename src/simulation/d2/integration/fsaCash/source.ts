@@ -4,7 +4,7 @@ import { FsaCashIncomplete } from "../healthShared/fsaCashAuthority.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
-import { d2SettlementSourceFingerprint, registerD2SettlementSourceAuthority, registerHouseholdEconomicOriginalAuthority,
+import { d2SettlementSourceFingerprint, qualifyFsaRestrictedEvent, registerD2SettlementSourceAuthority, registerHouseholdEconomicOriginalAuthority,
   type D2FsaSettlementReceipt, type D2FsaSourceBinding, type D2SettlementSourceContext,
   type D2SourceQualification, type D2PostingRegistration, type HouseholdBankEventContext,
   type HouseholdEconomicWitness, type NativeHouseholdPostingAttachment } from "../../../../state/index.js";
@@ -358,6 +358,18 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
   const restricted = s.restricted;
   if (restricted && (format !== "v2" || restricted.context.eventAt !== d.settledAt ||
       restricted.reference.scope.employerId !== o.employerId)) reject("Restricted FSA attachment differs from the actual deposit");
+  const requestDigest = restricted === undefined ? undefined : sha256(canonicalSerialize(raw));
+  if (restricted?.reference.version === "fsa-restricted-original/v2") {
+    if (s.yearChain || raw.priorCarryover?.consumedProofIds.length || raw.payroll.length || raw.receipts.length !== 1)
+      reject("Compact FSA cash requires the independent current claim original");
+    const event = qualifyFsaRestrictedEvent(restricted.reference, { ...restricted.context,
+      asOf: context.asOf, dataCutoff: context.dataCutoff });
+    if (event.compactHistory?.mode !== "append" || event.effect.kind !== "reimbursement" ||
+        event.effect.requestDigest !== requestDigest || event.effect.medicalProofId !== o.proofId ||
+        event.effect.medicalReceiptId !== o.medicalReceiptId || event.effect.expensePaymentId !== o.expensePaymentId ||
+        event.paidTimes?.[0]?.occurredAt !== o.paidAt)
+      reject("Compact FSA cash original differs from its independently published event");
+  }
   if (raw.priorCarryover && !restricted) reject("No authenticated applied carryover port");
   if (s.yearChain) {
     const chain = bindFsaYearChain(s.yearChain);
@@ -405,7 +417,7 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     schemaVersion: restricted ? "d2-shared/settlement-receipt/v3" : s.householdBank === undefined
       ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2",
     ...(restricted === undefined ? {} : { restrictedEvent: restricted.reference, restrictedContext: restricted.context,
-      restrictedRequestDigest: sha256(canonicalSerialize(raw)) }),
+      restrictedRequestDigest: requestDigest! }),
     ...(s.householdBank === undefined ? {} : { nativeHousehold: {
       original: nativeAttachment(s, "original"), settlement: nativeAttachment(s, "settlement"),
     } }),

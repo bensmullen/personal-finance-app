@@ -6,7 +6,7 @@ import type { FsaIdentity, FsaPriorCarryover } from "../../health/fsa/index.js";
 import type { FsaOriginalContribution, FsaOriginalPaycheck } from "../../health/fsa/payrollBinding/index.js";
 
 export interface FsaEventReference {
-  readonly version: "fsa-restricted-original/v1";
+  readonly version: "fsa-restricted-original/v1" | "fsa-restricted-original/v2";
   readonly publisherId: string;
   readonly scope: FsaIdentity;
   readonly eventId: string;
@@ -70,11 +70,23 @@ export interface QualifiedFsaPendingClaim {
   readonly expensePaymentId: string | null;
   readonly claimId: string;
   readonly adjudicatedAt: string;
+  readonly approvalDigest: string;
   readonly current: Money;
   readonly prior: Money;
 }
 
 export interface QualifiedFsaEvent {
+  /** The independent publisher commits the complete preceding event prefix.
+   * A null predecessor denotes an empty source history. */
+  readonly compactHistory?: {
+    readonly catalogId: string;
+    readonly catalogDigest: string;
+    readonly predecessor: { readonly eventId: string; readonly digest: string; readonly ordinal: number } | null;
+    readonly mode: "append" | "terminal";
+    readonly election?: { readonly id: string; readonly ownerDigest: string };
+    readonly rows: readonly { readonly id: string; readonly digest: string }[];
+    readonly successorRows?: readonly { readonly id: string; readonly digest: string }[];
+  };
   readonly planDigest: string;
   readonly legacyPlanDigest?: string;
   readonly effect: FsaRestrictedEffect;
@@ -90,6 +102,7 @@ export interface QualifiedFsaEvent {
   readonly reservations?: { readonly current: Money; readonly prior: Money };
   readonly pendingClaims: readonly QualifiedFsaPendingClaim[];
   readonly adjudicatedAt?: string;
+  readonly approvalDigest?: string;
   readonly successor?: {
     readonly planDigest: string;
     readonly postedFunding: QualifiedFsaEvent["postedFunding"];

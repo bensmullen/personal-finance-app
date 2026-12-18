@@ -186,6 +186,10 @@ function checkArchive(state: AuthoritativeState, s: FsaCashSource, required: boo
 }
 const medicalKey = (planId: string, proofId: string, receiptId: string) => JSON.stringify([planId, proofId, receiptId]);
 function checkHistory(state: AuthoritativeState, s: FsaCashSource, receipts: ReadonlyMap<string, FsaCashSource>): void {
+  // The versioned compact source is reconciled with the canonical predecessor,
+  // exact paid frontier and committed claim identities inside the atomic
+  // restricted settlement writer. The legacy full-history route remains below.
+  if (s.restricted?.reference.version === "fsa-restricted-original/v2") return;
   const result = evaluateFsa(s.request);
   const history = authoritativeFsaPlanReceipts(state, { ...s.original,
     householdId: domainId("household", s.original.householdId), personId: domainId("person", s.original.personId),
