@@ -207,6 +207,11 @@ def serve(cfg):
                 if child is not None and child.poll() is not None and not any(
                         key.data in counts for key in poll.get_map().values()):
                     require(group_empty(child.pid))
+                    # A stopped child can leave undispatched stdin bytes.
+                    # They belong to this invocation, never the next one.
+                    if not child.stdin.closed and child.stdin.fileno() in poll.get_map():
+                        poll.unregister(child.stdin)
+                    input_bytes.clear()
                     write({"type": "exit", "pid": child.pid, "code": child.returncode})
                     if not child.stdin.closed:
                         child.stdin.close()

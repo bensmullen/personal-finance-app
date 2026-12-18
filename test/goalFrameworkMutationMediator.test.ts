@@ -1,9 +1,75 @@
 import { existsSync, linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { call, primary, publication, repair, setupMediator, update, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 describe("offline V3 mutation mediator", () => {
+  it("checks delegated scope against the actual V3 parser before admitting any changed paths or policy", () => {
+    const entry = fileURLToPath(new URL("../tools/codex/goal-framework/mutation-mediator.py", import.meta.url));
+    const policy = fileURLToPath(new URL("../.codex/hooks/pfm-policy.py", import.meta.url));
+    const source = `
+import importlib.util
+import os
+from pathlib import Path
+import sys
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+mediator = load('mediator', sys.argv[1])
+policy = load('policy', sys.argv[2])
+body = '''PFM_TASK_V3
+TASK_KIND: product
+TARGET_BRANCH: codex/mediator-fixture
+DEPENDENCY_POLICY: locked
+
+ALLOWED_PATHS:
+- src/primary.ts
+
+OBJECTIVE:
+Fixture change.
+
+ACCEPTANCE:
+Fixture acceptance.
+'''
+scope = {'dependencyPolicy': 'locked', 'taskKind': 'product', 'paths': ['src/primary.ts']}
+errors, values, paths = policy.validate_task(body)
+assert not errors, errors
+mediator.verify_delegated_scope(scope, values, paths)
+for changed in [body.replace('src/primary.ts', 'src/**'), body.replace('locked', 'manifest_edit'),
+                body.replace('TASK_KIND: product', 'TASK_KIND: repair')]:
+    errors, values, paths = policy.validate_task(changed)
+    assert not errors, errors
+    try:
+        mediator.verify_delegated_scope(scope, values, paths)
+    except mediator.Hold as error:
+        assert str(error) == 'MEDIATOR_DELEGATION_SCOPE_CHANGED'
+    else:
+        raise AssertionError('Changed scope accepted')
+delegation = dict(scope, inputDigest='a' * 64, activationBinding='b' * 64, controlRoot='/private-control',
+                  implementationUid=os.getuid() + 1001, reviewUid=os.getuid() + 1002, revision=1,
+                  goal={'issue': 10, 'revision': 1, 'control': 'c' * 64}, lineage='fixture-lineage',
+                  maxRepairs=1, maxWorkerTurns=2, hostFiles={})
+for altered, expected in [(dict(delegation, maxRepairs=2), 'MEDIATOR_DELEGATION_UNVERIFIED'),
+                          (dict(delegation, reviewUid=delegation['implementationUid']), 'MEDIATOR_DELEGATION_UNVERIFIED'),
+                          (delegation, 'MEDIATOR_DELEGATION_HOST_UNVERIFIED')]:
+    try:
+        mediator.native_initial_delegation({'delegation': altered}, {}, Path('/fixture-target'))
+    except mediator.Hold as error:
+        assert str(error) == expected
+    else:
+        raise AssertionError('Unverified delegation accepted')
+`;
+    const child = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", source, entry, policy], {
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.stderr).toBe("");
+    expect(child.status).toBe(0);
+  });
   it("refuses to promote a disposable fixture to native authority", async () => {
     const f = setupMediator();
     try {

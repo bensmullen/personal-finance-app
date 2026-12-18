@@ -41,4 +41,13 @@ The offline app-server fixture exercises the mediator on disposable Git data. Th
 
 The PM-approved foreground qualification exception permits one isolated, nonfinancial canary lineage after independent exact-head acceptance, merge and task-specific live admission. It uses the existing operator as supervisor and distinct standard macOS accounts for implementation and review. The limit is two implementation turns, including at most one independently reviewed repair, and one independent review per exact outcome. Verify the actual enforcement, credentials, role separation, resource reservation, cancellation, drainage and independent provider settlement before relying on this route. Uncertain effects or liabilities require a hold. Full GF-07/P3 closure and P4 retain the original GF-06 certification gate; #368 remains paused.
 
+The original native admission must explicitly delegate one repair in the signed
+V2 envelope to allow an automated same-issue correction. For that repair,
+retain the separate reviewer disposition, prospective bytes, exclusive
+capability marker and exact first-turn closed receipt in the protected host
+control directory. The original signed envelope remains the authority. See
+[the native admission and execution boundary](execution.md#native-hook-and-git-evidence)
+for the binding and hold conditions. The foreground host composition and
+end-to-end acceptance evidence remain prerequisites to live qualification.
+
 Roll back to manual V3 bootstrap, read-only preflight and issue-pointer flow by setting the coordinator aside. Actions admins can separately disable **Ordinary CI review observation** if the observer needs rollback. The original full pilot acceptance remains applicable. [Original pilot acceptance](https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7536971474) · [Manual MVP contract](https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7555160760)

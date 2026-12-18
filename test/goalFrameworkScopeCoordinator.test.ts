@@ -338,7 +338,9 @@ it.each([
     });
     expect(outcome).toMatchObject({ status });
     if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
-    if (scenario === "lost-ack") expect(outcome.reason).toBe("ISSUE_WRITE_ACK_UNKNOWN");
+    if (scenario === "lost-ack") expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
+      issueSave: { status: "EXACT_SAVED_BODY_OBSERVED", issue, proposedBody: sha256(amendments[0]!),
+        body: { id: "github-issue:" + issue, digest: sha256(amendments[0]!) } } });
     if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
     if (stopBeforePublicationRead) {
       expect(outcome).toMatchObject({ phase: "ORDINARY_CI", costs: { requests: 3 } });

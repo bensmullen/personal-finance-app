@@ -9,7 +9,7 @@ import { reviewComplete, reviewGates, repository } from '../scheduler.mjs';
 import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.mjs';
 import { canCarryLocalPendingBills, isLocalRoleSession, localPilotAuthority, localPilotControlHome,
   pendingLocalBills, preflightLocalAppServer, retainLocalPendingBill,
-  runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest } from './local-pilot-host.mjs';
+  retainLocalIndependentReview, runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest } from './local-pilot-host.mjs';
 
 const version = '0.172.0';
 const wallMax = 60 * 60_000;
@@ -877,10 +877,14 @@ export async function executeSupervisedCodex(request, host, signal) {
     const eligible = !eventIssue && local.code === 0 && local.exitSignal === null &&
       terminal === 'turn.completed' && proof.outcome === 'completed';
     if (eligible && role === 'review') outcome = reviewerResult(message, subject);
+    const independentEvidence = eligible && role === 'review' && subject.independent && canCarryLocalPendingBills(host.localRoles) ?
+      retainLocalIndependentReview(host.localRoles, { input: processOptions.input, item: request.advisory.item,
+        outcome, intent, reservationId, thread, turn: proof.turn, terminal: proof }) : null;
     if (eligible && settlement == null) retainLocalPendingBill(host.localRoles, reservationId);
     return { status: eligible ? (role === 'review' ? 'RECOMMENDATION' : 'CHECKPOINT') : 'HELD',
       reason: eligible ? null : eventIssue ?? 'PROCESS_OUTCOME', intent, reservationId, outcome: outcome ?? null,
       session: thread, turn: proof.turn ?? null, observedProfile: start?.actual ?? null, observedTokenUsage: usage,
+      ...(independentEvidence && { independentEvidence }),
       ...(settlement == null && { billing: 'PENDING' }) };
   } catch (error) {
     const nativeHold = mediated && typeof error?.message === 'string' && /^(LOCAL|MEDIATOR)_[A-Z_]{1,64}$/.test(error.message);

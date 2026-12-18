@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
 const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey,
-  verifyLocalMediatorAdmission } =
+  bindSavedLocalRepair, prepareLocalRepairCapability, localRepairNativeHost,
+  retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
@@ -20,6 +21,24 @@ describe("local foreground role boundary", () => {
   it("rejects a caller-selected reviewer key before reading task or role configuration", () => {
     expect(() => readLocalReviewerKey({ path: "/tmp/substituted-reviewer.pem", digest: "a".repeat(64) }, [501, 502]))
       .toThrow("LOCAL_REVIEWER_TRUST_ROOT");
+  });
+
+  it("cannot manufacture independent review provenance from caller-provided role and disposition claims", () => {
+    const fabricated = { review: { generation: 1, lastExit: { code: 0 }, observeRunner: () => [{}] } };
+    const outcome = { closure: { status: "REPAIR_REVIEWED" } };
+    expect(() => retainLocalIndependentReview(fabricated, { outcome, terminal: { outcome: "completed" } }))
+      .toThrow("LOCAL_REVIEW_PROVENANCE_UNVERIFIED");
+    expect(() => verifyLocalIndependentReview(fabricated, { item: {}, recommendation: { outcome },
+      ref: { id: "local-independent-review-1", digest: "a".repeat(64) } }))
+      .toThrow("LOCAL_REVIEW_PROVENANCE_UNVERIFIED");
+  });
+
+  it("refuses prospective and saved repair authority without an actual initial native admission", () => {
+    const fabricated = { implementation: {}, review: {} };
+    expect(() => prepareLocalRepairCapability(fabricated, {})).toThrow("LOCAL_REPAIR_ADMISSION_UNVERIFIED");
+    expect(() => bindSavedLocalRepair(fabricated, { number: 1, body: "amended" }))
+      .toThrow("LOCAL_REPAIR_ADMISSION_UNVERIFIED");
+    expect(() => localRepairNativeHost(fabricated, {})).toThrow("LOCAL_REPAIR_ADMISSION_UNVERIFIED");
   });
 
   it("holds an unwitnessed native implementation before consulting legacy credentials", async () => {

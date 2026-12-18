@@ -190,12 +190,44 @@ token scoped to that subprocess. The mediator restores its observer token
 before subsequent policy and remote checks. The disposable file-origin fixture
 exercises the same Git command shape without credentials.
 
-The signed native admission currently binds an exact issue body digest. The
-same-issue repair changes that digest only after independent review. A missing
-fresh signed admission therefore holds before the issue amendment, with the
-prior published receipt and conservative liabilities preserved. A reviewed
-delegation or independently authenticated signing mechanism for the exact
-repair admission is required to complete the automated repair path.
+`GF_LOCAL_NATIVE_ADMISSION_V1` binds the exact original issue body and permits
+only the initial native qualification turn. It holds before an issue amendment.
+The versioned `GF_LOCAL_NATIVE_ADMISSION_V2` envelope adds an explicit signed
+`delegation` with `inputDigest`, `activationBinding`, `controlRoot`, the two
+dedicated `implementationUid` and `reviewUid`, original `revision`, `goal`,
+`lineage`, exact `paths`, `dependencyPolicy`, `taskKind`, `maxRepairs: 1` and
+`maxWorkerTurns: 2`. Its `hostFiles` map pins the reviewed foreground entrypoint,
+role runner, supervisor, mediator, resource and review modules by exact source
+file digest. The outer signed admission retains the original issue,
+repository ID, original body digest, branch, base, target, enforcement evidence,
+qualification approval and expiry. The canonical original pilot input is held
+as a private digest-pinned file in `controlRoot`. The input binds the runtime
+profiles, ledger, parser, workflow identities and cumulative limits. The
+original signature is required throughout the lineage.
+
+The independent reviewer invocation retains a bounded `GF_LOCAL_REVIEW_DISPOSITION_V1`
+record of the actual role child, prompt and stdout digests, exact work item,
+terminal resource evidence and explicit disposition. A reviewed repair derives
+`GF_LOCAL_REPAIR_ADMISSION_V1` only after checking that record and the actual
+published, closed first-write receipt. Its exclusive file name includes the
+original signed admission digest. It binds the original scope and lineage,
+prior pointer and receipt, first-write identity, exact failed CI and publisher
+attempt, companion, reviewer principal, repair ordinal and prospective issue
+body digest. Before PATCH, both the supervisor and native mediator check the
+proposed bytes with the pinned V3 parser. After PATCH, the supervisor independently
+fetches and parses the exact saved bytes. The native mediator repeats live-issue,
+archived receipt, signed delegation, role and CI checks at the repaired turn's
+admission and effects. An uncertain PATCH is reconciled through a bounded read
+of the original issue and preserved for recovery without repeating the write.
+No second signature or additional worker turn is authorized by this derivation.
+
+The delegated admission implementation remains subject to the integrated
+foreground host and disposable-policy acceptance gates described in the pilot.
+Provisioning and live qualification remain pending. Preserve private review,
+capability, prospective body and configuration files on holds, including an
+uncertain effect. A missing original signed delegation or independently bound
+record holds before amendment with the prior published receipt and conservative
+liabilities preserved.
 
 ### Native hook and Git evidence
 

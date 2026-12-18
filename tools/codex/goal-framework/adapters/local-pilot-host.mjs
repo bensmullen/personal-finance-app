@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { verify as verifySignature } from 'node:crypto';
+import { createHash, verify as verifySignature } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { sha256, verifyHostFile } from '../authorization.mjs';
 import { canonicalJson, digest } from '../contracts.mjs';
 import { decodeAppServerRecord, runNativeAppServer } from './codex-app-server.mjs';
@@ -16,9 +17,19 @@ const nativePreflights = new WeakMap();
 const roleAuthorities = new WeakMap();
 const boundPilotInputs = new WeakMap();
 const nativeAppServerPorts = new WeakMap();
+const completedReviewerRuns = new WeakMap();
+const retainedReviewerDispositions = new WeakMap();
+const initialNativeAdmissions = new WeakMap();
+const localRepairCapabilities = new WeakMap();
 // Provisioned independently from the operator's task configuration. The
 // reviewer signing key is held outside the foreground operator and both roles.
 const reviewerTrustRoot = '/private/etc/pfm-goal-framework/reviewer.pem';
+const delegatedHostFiles = [
+  'local-pilot.mjs', 'supervised-pilot.mjs', 'adapters/local-pilot-host.mjs', 'adapters/local-role-runner.py',
+  'adapters/codex-app-server.mjs', 'adapters/codex-exec.mjs', 'authorization.mjs', 'contracts.mjs', 'resources.mjs',
+  'review-dispatch.mjs', 'review-intake.mjs', 'review-evidence.mjs', 'scope-coordinator.mjs', 'snapshot-builder.mjs',
+  'scheduler.mjs', 'decision-routing.mjs', 'workspace.mjs', 'manual-kickoff.py', 'mutation-mediator.py',
+];
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const fields = (value, expected) => value && typeof value === 'object' &&
   Object.keys(value).sort().join(' ') === expected.split(' ').sort().join(' ');
@@ -383,6 +394,10 @@ export async function openLocalRoles({ implementation, review, python, runner, c
         pendingCanaryBills.delete(session);
         roleAuthorities.delete(session);
         boundPilotInputs.delete(session);
+        completedReviewerRuns.delete(session);
+        retainedReviewerDispositions.delete(session);
+        initialNativeAdmissions.delete(session);
+        localRepairCapabilities.delete(session);
       }
     } };
     localRoleSessions.add(session);
@@ -462,7 +477,7 @@ export function retainLocalPendingBill(session, reservationId) {
   pending.add(reservationId);
 }
 
-export function verifyLocalMediatorAdmission(session, { runtime, task, host }) {
+export function verifyLocalMediatorAdmission(session, { runtime, task, host, prospective = false }) {
   require(canCarryLocalPendingBills(session), 'LOCAL_ROLE_SESSION_UNVERIFIED');
   const role = session.implementation;
   const authority = roleAuthorities.get(session);
@@ -490,10 +505,56 @@ export function verifyLocalMediatorAdmission(session, { runtime, task, host }) {
   const publicKey = readLocalReviewerKey(authority.reviewerKey, uids);
   require(signature.length <= 4096 && verifySignature('sha256', admissionBytes, publicKey, signature), 'LOCAL_ACTIVATION_SIGNATURE');
   const admission = decodeAppServerRecord(admissionBytes);
+  const admissionFields = 'schema repositoryId issue body branch base root expiresAt mode enforcement qualificationApproval publicationWitness';
+  const delegated = admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2';
+  const repair = task.mode === 'resume' ? localRepairCapabilities.get(session) : null;
+  require(fields(admission, admissionFields + (delegated ? ' delegation' : '')) &&
+    (delegated || admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V1') &&
+    admission.repositoryId === config.repositoryId, 'LOCAL_ACTIVATION_UNVERIFIED');
+  if (delegated) {
+    const scope = admission.delegation;
+    const input = boundPilotInputs.get(session);
+    require(input && fields(scope, 'inputDigest activationBinding controlRoot implementationUid reviewUid revision goal lineage paths dependencyPolicy taskKind maxRepairs maxWorkerTurns hostFiles') &&
+      scope.inputDigest === authority.pilot.inputDigest && scope.activationBinding === authority.approved.binding &&
+      scope.controlRoot === authority.controlRoot && scope.implementationUid === role.uid && scope.reviewUid === session.review.uid &&
+      scope.controlRoot !== config.source && !scope.controlRoot.startsWith(config.source + '/') &&
+      scope.revision === input.task.revision && digest(scope.goal) === digest(input.task.goal) && scope.lineage === input.task.lineage &&
+      input.task.body.digest === admission.body &&
+      Array.isArray(scope.paths) && scope.paths.length > 0 && scope.paths.every((path) => typeof path === 'string') &&
+      new Set(scope.paths).size === scope.paths.length && ['locked', 'manifest_edit'].includes(scope.dependencyPolicy) &&
+      ['framework', 'product', 'repair'].includes(scope.taskKind) && scope.maxRepairs === 1 && scope.maxWorkerTurns === 2 &&
+      canonicalJson(admission) === admissionBytes.toString('utf8') && typeof config.pilotInput === 'string' &&
+      dirname(config.pilotInput) === scope.controlRoot,
+    'LOCAL_DELEGATION_UNVERIFIED');
+    const hostSource = join(config.source, 'tools/codex/goal-framework');
+    require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs') &&
+      fields(scope.hostFiles, delegatedHostFiles.join(' ')), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
+    for (const name of delegatedHostFiles) {
+      const path = join(hostSource, name);
+      protectedPath(path, uids);
+      verifyHostFile(path, scope.hostFiles[name], { maxBytes: 512 * 1024 });
+    }
+    const signedInput = privatePinned({ path: config.pilotInput, digest: scope.inputDigest }, uids, 1024 ** 2);
+    require(signedInput.toString('utf8') === canonicalJson(input, 1024 ** 2), 'LOCAL_DELEGATION_UNVERIFIED');
+    if (repair) {
+      require((prospective || repair.saved) && repair.record.original === config.admissionDigest &&
+        task.revision === scope.revision + 1 && task.body.digest === repair.record.amendment.body &&
+        task.head === repair.record.prior.head && task.receipt === repair.record.prior.receipt &&
+        digest(host) === digest(repair.host) && digest(config.repairCapability) === digest(repair.capability) &&
+        digest(config.repairReviewer) === digest(repair.reviewer) && digest(config.repairBody) === digest(repair.body),
+      'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+      privatePinned(repair.capability, uids, 128 * 1024);
+      privatePinned(repair.reviewer, uids, 128 * 1024);
+      privatePinned(repair.body, uids, 256 * 1024);
+    } else require(task.mode === 'new' && task.revision === scope.revision && config.prior === null &&
+      config.repairCapability === undefined && config.repairReviewer === undefined && config.repairBody === undefined,
+    'LOCAL_DELEGATION_UNVERIFIED');
+  } else require(task.mode === 'new' && config.prior === null && !repair && config.pilotInput === undefined && config.repairCapability === undefined &&
+    config.repairReviewer === undefined && config.repairBody === undefined, 'LOCAL_DELEGATION_UNVERIFIED');
   require(admission.mode === 'bounded-qualification' && admission.publicationWitness === null &&
     admission.qualificationApproval === authority.approved.qualificationApproval && admission.enforcement === authority.approved.enforcement &&
     admission.expiresAt <= authority.approved.expiresAt && admission.expiresAt > Date.now() &&
-    admission.body === task.body.digest && admission.issue === task.issue && admission.base === task.base &&
+    (delegated && repair || admission.body === task.body.digest) && admission.issue === task.issue && admission.base === task.base &&
     admission.branch === task.branch && admission.root === runtime.cwd, 'LOCAL_ACTIVATION_UNVERIFIED');
   const enforcementBytes = privatePinned({ path: config.enforcementFile, digest: admission.enforcement }, uids, 64 * 1024);
   const enforcement = decodeAppServerRecord(enforcementBytes);
@@ -504,15 +565,21 @@ export function verifyLocalMediatorAdmission(session, { runtime, task, host }) {
   'LOCAL_MEDIATOR_HOST_UNVERIFIED');
   protectedPath(host.entry.path, uids);
   verifyHostFile(host.entry.path, host.entry.digest, { maxBytes: 128 * 1024 });
-  return { config, expiresAt: admission.expiresAt };
+  return { config, admission, expiresAt: admission.expiresAt };
 }
 
 export async function preflightLocalAppServer(session, { runtime, task, host }, signal) {
-  const { config, expiresAt } = verifyLocalMediatorAdmission(session, { runtime, task, host });
+  const { config, admission, expiresAt } = verifyLocalMediatorAdmission(session, { runtime, task, host });
   const role = session.implementation;
   const proof = await runNativeMediator(host, { method: 'preflight' }, signal);
   require(fields(proof, 'status admission head') && proof.status === 'preflight-verified' &&
     proof.admission === config.admissionDigest && proof.head === task.head, proof.reason ?? 'LOCAL_MEDIATOR_HOST_UNVERIFIED');
+  if (admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && task.mode === 'new') {
+    const prior = initialNativeAdmissions.get(session);
+    require(!prior || prior.config.admissionDigest === config.admissionDigest && digest(prior.config) === digest(config),
+      'LOCAL_DELEGATION_UNVERIFIED');
+    initialNativeAdmissions.set(session, { config: structuredClone(config), admission: structuredClone(admission), host: structuredClone(host) });
+  }
   const grant = Object.freeze({ generation: role.generation, task: digest(task), admission: proof.admission, expiresAt });
   nativePreflights.set(grant, { session, host: structuredClone(host), config, generation: role.generation });
   return grant;
@@ -527,9 +594,13 @@ export async function runLocalReviewer(session, { runtime, input, wallMs, cleanu
     role.config.reasoning === runtime.profile.reasoning && role.config.home === runtime.home &&
     role.config.codexHome === runtime.codexHome, 'LOCAL_ROLE_RUNTIME_CHANGED');
   const active = AbortSignal.any([signal, AbortSignal.timeout(wallMs)]);
+  completedReviewerRuns.delete(session);
+  const output = createHash('sha256');
+  let processBinding;
   let pid = null, code = null, reason = null;
   try {
     const identity = await role.start(wallMs, cleanupMs, active);
+    processBinding = role.processBinding;
     pid = identity.pid;
     onSpawn(pid);
     await role.input(input, active);
@@ -537,7 +608,10 @@ export async function runLocalReviewer(session, { runtime, input, wallMs, cleanu
     for (;;) {
       const chunk = await role.receive(active);
       if (chunk === null) break;
-      if (chunk.stream === 'stdout') consume(chunk.bytes);
+      if (chunk.stream === 'stdout') {
+        output.update(chunk.bytes);
+        consume(chunk.bytes);
+      }
     }
     code = role.turn.exit.code;
   } catch {
@@ -545,7 +619,158 @@ export async function runLocalReviewer(session, { runtime, input, wallMs, cleanu
     try { onStop(); } catch { reason = 'STOP_ACK_UNKNOWN'; }
   }
   const proof = await role.shutdown(AbortSignal.timeout(cleanupMs));
-  return { pid, code, reason, exitSignal: null, reaped: proof.processExited && proof.groupEmpty && proof.settled };
+  const reaped = proof.processExited && proof.groupEmpty && proof.settled;
+  if (canCarryLocalPendingBills(session) && reaped && reason === null && code === 0) {
+    completedReviewerRuns.set(session, { generation: role.generation, processBinding,
+      input: sha256(input), output: output.digest('hex') });
+  }
+  return { pid, code, reason, exitSignal: null, reaped };
+}
+
+// The executor calls this only after validating the structured reviewer result
+// and committing terminal resource evidence. Keep one small provenance record
+// per actual role turn. A host-supplied closure alone cannot substitute for it.
+export function retainLocalIndependentReview(session, { input, item, outcome, intent, reservationId, thread, turn, terminal }) {
+  const run = completedReviewerRuns.get(session);
+  const role = session.review;
+  require(canCarryLocalPendingBills(session) && run && run.generation === role.generation && !role.turn &&
+    role.lastExit?.code === 0 && role.observeRunner().length === 1 && run.input === sha256(input) &&
+    outcome?.closure && terminal?.outcome === 'completed' && terminal.turn === turn,
+  'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
+  completedReviewerRuns.delete(session);
+  const authority = roleAuthorities.get(session);
+  const record = { schema: 'GF_LOCAL_REVIEW_DISPOSITION_V1', activation: authority.approved.binding,
+    principal: boundPilotInputs.get(session).runtimes.review.principal,
+    generation: run.generation, processes: run.processBinding, prompt: run.input, stdout: run.output,
+    subject: item.subject, workItem: { id: 'gf-review-item-' + item.key, digest: digest(item) },
+    evidence: { companion: item.evidence.files['review-evidence.json'], artifact: item.evidence.artifact,
+      publisher: item.evidence.publisher },
+    reservationId, intent, thread, turn, terminal, outcome: digest(outcome),
+    disposition: outcome.closure, proposal: outcome.proposal };
+  const ref = { id: 'local-independent-review-' + run.generation, digest: digest(record) };
+  const path = join(authority.controlRoot, ref.id + '-' + ref.digest + '.json');
+  writeFileSync(path, canonicalJson(record), { flag: 'wx', mode: 0o600, flush: true });
+  privatePinned({ path, digest: ref.digest }, [session.implementation.uid, role.uid], 128 * 1024);
+  retainedReviewerDispositions.set(session, { record, path, ref });
+  return ref;
+}
+
+export function verifyLocalIndependentReview(session, { item, recommendation, ref }) {
+  const retained = retainedReviewerDispositions.get(session);
+  require(canCarryLocalPendingBills(session) && retained && digest(retained.ref) === digest(ref) &&
+    retained.record.generation === session.review.generation && !session.review.turn &&
+    session.review.observeRunner().length === 1 &&
+    retained.record.workItem.digest === digest(item) && retained.record.outcome === digest(recommendation.outcome) &&
+    digest(retained.record.intent) === digest(recommendation.intent), 'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
+  privatePinned({ path: retained.path, digest: ref.digest }, [session.implementation.uid, session.review.uid], 128 * 1024);
+  return structuredClone(retained.ref);
+}
+
+// Derive a prospective repair under the original signed delegation. The
+// marker is exclusive to that grant and is never overwritten, even after an
+// uncertain issue save. It records a prospective authorization, not a fresh
+// receipt or proof that GitHub accepted the requested amendment.
+export function prepareLocalRepairCapability(session, { task, candidate, priorTurn, item, recommendation, review, closure, proposal, desired }) {
+  const initial = initialNativeAdmissions.get(session);
+  const retained = retainedReviewerDispositions.get(session);
+  require(initial && retained && !localRepairCapabilities.has(session) && initial.admission.expiresAt > Date.now() && task.mode === 'new' &&
+    task.revision === initial.admission.delegation.revision && task.body.digest === initial.admission.body &&
+    retained.record.disposition.status === 'REPAIR_REVIEWED' &&
+    digest(verifyLocalIndependentReview(session, { item, recommendation, ref: review })) === digest(review),
+  'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  const { config, admission } = initial;
+  const scope = admission.delegation;
+  const subject = item.subject;
+  require(candidate.pr === subject.pr && candidate.head === subject.head && subject.issue === admission.issue &&
+    subject.base === admission.base && subject.branch === admission.branch && subject.repositoryId === admission.repositoryId &&
+    subject.revision === scope.revision && subject.body === admission.body && digest(subject.goal) === digest(scope.goal) &&
+    digest(subject.parser) === digest(task.parser) &&
+    item.ci.disposition === 'REVIEW_FAILURE' && closure.disposition.status === 'REPAIR_REVIEWED' &&
+    closure.disposition.observation === subject.observation.digest && closure.disposition.head === candidate.head &&
+    closure.disposition.pr === candidate.pr && closure.disposition.run === subject.run && closure.disposition.attempt === subject.attempt &&
+    digest(proposal.paths) === digest(scope.paths) && sha256(desired) === proposal.desired &&
+    digest(closure.amendmentInput.ciRepair.criteria) === digest(retained.record.proposal.criteria),
+  'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  const uids = [session.implementation.uid, session.review.uid];
+  const directory = join(config.root, '.codex/runtime');
+  const pointerPath = join(directory, 'latest-task.json');
+  protectedPath(pointerPath, uids);
+  const pointerInfo = lstatSync(pointerPath);
+  require(pointerInfo.isFile() && pointerInfo.size <= 2048, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const pointerBytes = readFileSync(pointerPath);
+  const pointer = decodeAppServerRecord(pointerBytes);
+  require(fields(pointer, 'path sha256') && /^[A-Za-z0-9_.-]+\.json$/.test(pointer.path) &&
+    pointer.path !== 'latest-task.json' && pointer.sha256 === candidate.receipt, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const receiptPath = join(directory, pointer.path);
+  protectedPath(receiptPath, uids);
+  verifyHostFile(receiptPath, pointer.sha256, { maxBytes: 512 * 1024 });
+  const receiptBytes = readFileSync(receiptPath);
+  require(sha256(receiptBytes) === pointer.sha256, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const receipt = decodeAppServerRecord(receiptBytes);
+  require(receipt.ACTIVE === false && receipt.PREPARED === false && receipt.STOP_DISPOSITION === 'published' &&
+    receipt.WORKTREE === config.root && receipt.TARGET_BRANCH === admission.branch && receipt.BASE_HEAD === admission.base &&
+    receipt.CLOSED_HEAD === candidate.head && receipt.TASK_ISSUE?.number === admission.issue &&
+    receipt.TASK_ISSUE.sha256 === admission.body && digest(receipt.ALLOWED_PATHS) === digest(scope.paths) &&
+    receipt.DEPENDENCY_POLICY === scope.dependencyPolicy && receipt.TASK_KIND === scope.taskKind &&
+    receipt.MEDIATOR?.phase === 'finish' && receipt.MEDIATOR.pending === null &&
+    receipt.MEDIATOR.nativeAdmission === config.admissionDigest && receipt.MEDIATOR.repairCapability === null &&
+    priorTurn.status === 'CHECKPOINT' && priorTurn.outcome.head === candidate.head && priorTurn.outcome.receipt === candidate.receipt &&
+    receipt.MEDIATOR.transport.sessionId === priorTurn.session && receipt.MEDIATOR.transport.turnId === priorTurn.turn &&
+    typeof receipt.ADMISSION_TOOL_USE_ID === 'string' && receipt.MEDIATOR.calls[0]?.callId === receipt.ADMISSION_TOOL_USE_ID &&
+    receipt.MEDIATOR.calls.at(-1)?.tool === 'finish', 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  const capability = { schema: 'GF_LOCAL_REPAIR_ADMISSION_V1', original: config.admissionDigest,
+    repositoryId: admission.repositoryId, issue: admission.issue, originalBody: admission.body, revision: scope.revision + 1,
+    branch: admission.branch, base: admission.base, root: admission.root, source: config.source,
+    scope: digest(scope), inputDigest: scope.inputDigest, lineage: scope.lineage, goal: scope.goal, ordinal: 1,
+    expiresAt: admission.expiresAt, review: { ...review, principal: retained.record.principal },
+    prior: { pointer: sha256(pointerBytes), path: pointer.path, receipt: pointer.sha256, head: candidate.head,
+      firstWrite: receipt.ADMISSION_TOOL_USE_ID, reservationId: priorTurn.reservationId, intent: priorTurn.intent,
+      session: priorTurn.session, turn: priorTurn.turn },
+    ci: { pr: subject.pr, head: subject.head, run: subject.run, attempt: subject.attempt, workflowId: subject.workflowId,
+      observation: subject.observation, ...retained.record.evidence },
+    disposition: closure.disposition.evidence, slotRelease: closure.slotRelease,
+    amendment: { id: proposal.id, body: proposal.desired } };
+  const bytes = canonicalJson(capability);
+  const path = join(roleAuthorities.get(session).controlRoot, 'repair-' + config.admissionDigest + '.json');
+  writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
+  const pin = { path, digest: sha256(bytes) };
+  privatePinned(pin, uids, 128 * 1024);
+  const reviewer = { path: retained.path, digest: review.digest };
+  const body = { path: join(roleAuthorities.get(session).controlRoot, 'repair-body-' + config.admissionDigest + '.md'),
+    digest: proposal.desired };
+  require(Buffer.byteLength(desired) <= 256 * 1024, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  writeFileSync(body.path, desired, { flag: 'wx', mode: 0o600, flush: true });
+  privatePinned(body, uids, 256 * 1024);
+  const configBytes = canonicalJson({ ...config, issueDigest: proposal.desired, head: candidate.head,
+    prior: candidate.receipt, repairCapability: pin, repairReviewer: reviewer, repairBody: body });
+  const configPath = join(initial.host.home, 'repair-config-' + config.admissionDigest + '.json');
+  writeFileSync(configPath, configBytes, { flag: 'wx', mode: 0o600, flush: true });
+  const host = { ...initial.host, config: { path: configPath, digest: sha256(configBytes) } };
+  localRepairCapabilities.set(session, { record: capability, capability: pin, reviewer, body, host, saved: false });
+  return structuredClone(host);
+}
+
+export async function verifyProspectiveLocalRepair(session, { runtime, task, host }, signal) {
+  verifyLocalMediatorAdmission(session, { runtime, task, host, prospective: true });
+  const proof = await runNativeMediator(host, { method: 'prospective-repair' }, signal);
+  const repair = localRepairCapabilities.get(session);
+  require(fields(proof, 'status capability head') && proof.status === 'prospective-repair-verified' &&
+    proof.capability === repair.capability.digest && proof.head === task.head, proof.reason ?? 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+}
+
+export function bindSavedLocalRepair(session, issue) {
+  const repair = localRepairCapabilities.get(session);
+  require(repair && !repair.saved && repair.record.expiresAt > Date.now() && issue.number === repair.record.issue &&
+    issue.state === 'open' && issue.kind === 'issue' && issue.evidence.digest === repair.record.amendment.body &&
+    sha256(issue.body) === repair.record.amendment.body, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  repair.saved = true;
+}
+
+export function localRepairNativeHost(session, task) {
+  const repair = localRepairCapabilities.get(session);
+  require(repair?.saved && repair.record.expiresAt > Date.now() && task.revision === repair.record.revision && task.body.digest === repair.record.amendment.body &&
+    task.receipt === repair.record.prior.receipt && task.head === repair.record.prior.head, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+  return structuredClone(repair.host);
 }
 
 export async function runLocalImplementation(session, grant, { runtime, prompt, wallMs, cleanupMs, signal, onSpawn, onThread }) {

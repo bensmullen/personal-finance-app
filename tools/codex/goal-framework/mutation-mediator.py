@@ -22,10 +22,17 @@ from pathlib import Path
 
 LIMIT = 256 * 1024
 IDENTITY = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+RESOURCE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}")
 SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 CALL_LIMIT = 32
 REVIEWER_TRUST_ROOT = Path('/private/etc/pfm-goal-framework/reviewer.pem')
+DELEGATED_HOST_FILES = {
+    "local-pilot.mjs", "supervised-pilot.mjs", "adapters/local-pilot-host.mjs", "adapters/local-role-runner.py",
+    "adapters/codex-app-server.mjs", "adapters/codex-exec.mjs", "authorization.mjs", "contracts.mjs", "resources.mjs",
+    "review-dispatch.mjs", "review-intake.mjs", "review-evidence.mjs", "scope-coordinator.mjs", "snapshot-builder.mjs",
+    "scheduler.mjs", "decision-routing.mjs", "workspace.mjs", "manual-kickoff.py", "mutation-mediator.py",
+}
 OPERATION_KEYS = {
     "patch": {"patch"}, "stage": {"paths"}, "commit": {"message"},
     "push": set(), "create_draft_pr": {"title", "body"}, "finish": set(),
@@ -293,7 +300,14 @@ def write_state(policy, root, identity, state):
     require(policy.acknowledge_receipt(root, identity, state), "MEDIATOR_RECEIPT_READBACK_UNVERIFIED")
 
 
-def preparation_inputs(policy, root, config):
+def verify_delegated_scope(scope, values, paths):
+    if scope is not None:
+        require(values.get("DEPENDENCY_POLICY") == scope["dependencyPolicy"] and
+                values.get("TASK_KIND") == scope["taskKind"] and paths == scope["paths"],
+                "MEDIATOR_DELEGATION_SCOPE_CHANGED")
+
+
+def preparation_inputs(policy, root, config, scope=None):
     pointer = root / ".codex/runtime/latest-task.json"
     owner = policy.prior_state(root, include_closed=True)
     if owner is None:
@@ -310,18 +324,22 @@ def preparation_inputs(policy, root, config):
     errors, values, paths = policy.validate_task(body)
     require(body.splitlines()[0] == "PFM_TASK_V3" and not errors and values["TARGET_BRANCH"] == config["branch"] and
             metadata["sha256"] == config["issueDigest"], "MEDIATOR_ISSUE_UNVERIFIED")
+    verify_delegated_scope(scope, values, paths)
     return owner, body, metadata, values, paths
 
 
-def preparation(policy, root, config, identity, transport):
+def preparation(policy, root, config, identity, transport, scope=None):
     require(not policy.state_path(root, identity).exists() and not policy.state_path(root, identity).is_symlink(),
             "MEDIATOR_RECEIPT_CONFLICT")
-    owner, body, metadata, values, paths = preparation_inputs(policy, root, config)
+    owner, body, metadata, values, paths = preparation_inputs(policy, root, config, scope)
     require(owner is None or owner["SESSION_ID"] != identity["session_id"], "MEDIATOR_RECEIPT_CONFLICT")
     state = policy.task_receipt(body, {"issue": metadata}, values, paths, root, config["head"],
                                 identity["session_id"], identity["turn_id"])
     state["MEDIATOR"] = {"transport": transport, "host": digest(canonical(config)), "calls": [],
                          "phase": "prepare", "pending": None}
+    if config["profile"] == "native-local":
+        state["MEDIATOR"]["nativeAdmission"] = config["admissionDigest"]
+        state["MEDIATOR"]["repairCapability"] = (config.get("repairCapability") or {}).get("digest")
     if (owner or {}).get("STOP_DISPOSITION") == "published":
         previous = (owner.get("MEDIATOR") or {}).get("prContent")
         require(matches(DIGEST, previous), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
@@ -338,7 +356,13 @@ def preparation(policy, root, config, identity, transport):
     return {"status": "prepared", "authorization": state["AUTHORIZATION_ID"]}
 
 
-def native_preflight(policy, root, config, enforcement):
+def verify_repair_pointer(root, repair):
+    if repair is not None:
+        require(digest(regular(root / ".codex/runtime/latest-task.json", 2048)) == repair["prior"]["pointer"],
+                "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+
+
+def native_preflight(policy, root, config, enforcement, scope=None, repair=None):
     # Read the exact live issue and prior closed checkpoint without creating
     # a hypothetical thread, turn or task receipt. The actual prepare call
     # must repeat these checks once the real protocol identities exist.
@@ -346,7 +370,8 @@ def native_preflight(policy, root, config, enforcement):
     with policy.policy_lock(root) as acquired:
         require(acquired, "MEDIATOR_LOCK_BUSY")
         native_process_check(config, enforcement, "preflight", policy.admission_remaining())
-        owner, _, _, _, _ = preparation_inputs(policy, root, config)
+        verify_repair_pointer(root, repair)
+        owner, _, _, _, _ = preparation_inputs(policy, root, config, scope)
         state = {"TARGET_BRANCH": config["branch"], "BASE_HEAD": config["head"]}
         require(not policy.prepared_checkpoint_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
         refs = policy.prepared_remote_refs(root, config["branch"])
@@ -403,7 +428,8 @@ def credential(config, name):
 def github(policy, config, route, data=None):
     # Only the fixed repository's draft creation and exact pull readback are
     # exposed here. No endpoint, credential, or header originates in a model.
-    require((data is None and re.fullmatch(r"/pulls/[1-9][0-9]*", route)) or
+    require((data is None and (re.fullmatch(r"/pulls/[1-9][0-9]*", route) or
+                              re.fullmatch(r"/actions/runs/[1-9][0-9]*/attempts/1", route))) or
             (data is not None and route == "/pulls"), "MEDIATOR_PROVIDER_ROUTE_REFUSED")
     token = credential(config, "observerCredential" if data is None else "publicationCredential")
     request = urllib.request.Request("https://api.github.com/repos/" + policy.APPROVED_REPOSITORY + route,
@@ -584,7 +610,7 @@ def close(policy, root, config, identity, state, terminal):
     return {"status": disposition, "authorization": state["AUTHORIZATION_ID"], "head": state["CLOSED_HEAD"]}
 
 
-def dispatch(policy, root, config, request, enforcement=None):
+def dispatch(policy, root, config, request, enforcement=None, scope=None, repair=None):
     method = request["method"]
     fields = {"method", "sessionId", "threadId", "turnId"}
     additions = {"prepare": set(), "call": {"authorization", "rpcId", "callId", "order", "tool", "arguments", "argumentDigest"},
@@ -598,13 +624,17 @@ def dispatch(policy, root, config, request, enforcement=None):
         require(acquired, "MEDIATOR_LOCK_BUSY")
         if enforcement is not None:
             native_process_check(config, enforcement, method, policy.admission_remaining())
+            refs = policy.prepared_remote_refs(root, config["branch"])
+            require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
         if method == "prepare":
-            return preparation(policy, root, config, identity, transport)
+            verify_repair_pointer(root, repair)
+            return preparation(policy, root, config, identity, transport, scope)
         state = policy.load_state(root, identity)
         ledger = (state or {}).get("MEDIATOR")
         require(ledger and ledger["transport"] == transport and ledger["host"] == digest(canonical(config)) and
                 request["authorization"] == state["AUTHORIZATION_ID"] and policy.current_grant(root, identity, state),
                 "MEDIATOR_RECEIPT_CONFLICT")
+        verify_delegated_scope(scope, state, state["ALLOWED_PATHS"])
         require(ledger["pending"] is None, "MEDIATOR_EFFECT_UNCERTAIN")
         require(not policy.git_publication_config_error(root) and not policy.git_operation_error(root) and
                 policy.current_branch(root) == config["branch"] and snapshot(policy, root, state) == ledger["expected"],
@@ -675,6 +705,129 @@ def main(host_file, milliseconds):
     return dispatch(policy, root, config, read_record(sys.stdin.buffer.read(LIMIT + 1)))
 
 
+def native_initial_delegation(admission, config, root):
+    scope = admission["delegation"]
+    require(keys(scope, {"inputDigest", "activationBinding", "controlRoot", "implementationUid", "reviewUid", "revision", "goal", "lineage", "paths",
+                         "dependencyPolicy", "taskKind", "maxRepairs", "maxWorkerTurns", "hostFiles"}) and
+            matches(DIGEST, scope["inputDigest"]) and matches(DIGEST, scope["activationBinding"]) and
+            all(type(scope[name]) is int and scope[name] >= 501 and scope[name] != os.getuid() for name in ("implementationUid", "reviewUid")) and
+            scope["implementationUid"] != scope["reviewUid"] and
+            type(scope["revision"]) is int and scope["revision"] > 0 and
+            type(scope["maxRepairs"]) is int and scope["maxRepairs"] == 1 and
+            type(scope["maxWorkerTurns"]) is int and scope["maxWorkerTurns"] == 2 and
+            isinstance(scope["paths"], list) and len(scope["paths"]) > 0 and
+            all(isinstance(path, str) for path in scope["paths"]) and len(set(scope["paths"])) == len(scope["paths"]) and
+            scope["dependencyPolicy"] in {"locked", "manifest_edit"} and scope["taskKind"] in {"framework", "product", "repair"},
+            "MEDIATOR_DELEGATION_UNVERIFIED")
+    require(keys(scope["hostFiles"], DELEGATED_HOST_FILES), "MEDIATOR_DELEGATION_HOST_UNVERIFIED")
+    source = external_path(config["source"], root) / "tools/codex/goal-framework"
+    for name, expected in scope["hostFiles"].items():
+        path = external_path(str(source / name), root)
+        require(matches(DIGEST, expected) and digest(regular(path, 512 * 1024)) == expected and
+                all(parent.stat().st_uid in {0, os.getuid()} and not parent.stat().st_mode & 0o022 for parent in (path, *path.parents)),
+                "MEDIATOR_DELEGATION_HOST_UNVERIFIED")
+    control = external_path(scope["controlRoot"], root)
+    require(control != Path(config["source"]) and Path(config["source"]) not in control.parents and
+            control.is_dir() and control.stat().st_uid == os.getuid() and not control.stat().st_mode & 0o077 and
+            Path(config["pilotInput"]).parent == control, "MEDIATOR_DELEGATION_UNVERIFIED")
+    raw = private_file(config["pilotInput"], root, 1024 ** 2)
+    require(digest(raw) == scope["inputDigest"], "MEDIATOR_DELEGATION_UNVERIFIED")
+    pilot = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+    task = pilot["task"]
+    implementation = pilot["runtimes"]["implementation"]
+    require(task["mode"] == "new" and task["receipt"] == "absent" and task["head"] == task["base"] and
+            task["body"]["digest"] == admission["body"] and task["revision"] == scope["revision"] and
+            task["goal"] == scope["goal"] and task["lineage"] == scope["lineage"] and
+            all(task[name] == config[name] for name in ("issue", "branch", "base")) and
+            implementation["cwd"] == config["root"] and implementation["source"] == config["source"],
+            "MEDIATOR_DELEGATION_UNVERIFIED")
+    return scope, pilot
+
+
+def pinned_private_record(pin, root):
+    require(keys(pin, {"path", "digest"}) and matches(DIGEST, pin["digest"]), "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    raw = private_file(pin["path"], root, 128 * 1024)
+    require(digest(raw) == pin["digest"], "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    record = read_record(raw)
+    require(canonical(record) == raw, "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    return record
+
+
+def evidence_ref(value):
+    return keys(value, {"id", "digest"}) and isinstance(value["id"], str) and 0 < len(value["id"]) <= 256 and matches(DIGEST, value["digest"])
+
+
+def verify_native_repair(admission, config, root, scope, pilot):
+    require(all(Path(config[name]["path"]).parent == Path(scope["controlRoot"]) for name in
+                ("repairCapability", "repairReviewer", "repairBody")), "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    repair = pinned_private_record(config["repairCapability"], root)
+    review = pinned_private_record(config["repairReviewer"], root)
+    require(keys(repair, {"schema", "original", "repositoryId", "issue", "originalBody", "revision", "branch", "base", "root", "source",
+                          "scope", "inputDigest", "lineage", "goal", "ordinal", "expiresAt", "review", "prior", "ci", "disposition",
+                          "slotRelease", "amendment"}) and repair["schema"] == "GF_LOCAL_REPAIR_ADMISSION_V1" and
+            repair["original"] == config["admissionDigest"] and repair["originalBody"] == admission["body"] and
+            all(repair[name] == config[name] for name in ("repositoryId", "issue", "branch", "base", "root", "source")) and
+            repair["revision"] == scope["revision"] + 1 and repair["scope"] == digest(canonical(scope)) and
+            all(repair[name] == scope[name] for name in ("inputDigest", "lineage", "goal")) and
+            type(repair["ordinal"]) is int and repair["ordinal"] == 1 and repair["expiresAt"] == admission["expiresAt"] and
+            keys(repair["amendment"], {"id", "body"}) and repair["amendment"]["body"] == config["issueDigest"] != admission["body"] and
+            evidence_ref(repair["disposition"]) and evidence_ref(repair["slotRelease"]), "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    require(Path(config["repairCapability"]["path"]).name == "repair-" + config["admissionDigest"] + ".json",
+            "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    prior = repair["prior"]
+    require(keys(prior, {"pointer", "path", "receipt", "head", "firstWrite", "reservationId", "intent", "session", "turn"}) and matches(DIGEST, prior["pointer"]) and
+            matches(DIGEST, prior["receipt"]) and prior["receipt"] == config["prior"] and prior["head"] == config["head"] and
+            re.fullmatch(r"[A-Za-z0-9_.-]+\.json", prior["path"]) and prior["path"] != "latest-task.json" and
+            all(matches(IDENTITY, prior[name]) for name in ("firstWrite", "session", "turn")) and
+            matches(RESOURCE_ID, prior["reservationId"]) and evidence_ref(prior["intent"]),
+            "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+    directory = root / ".codex/runtime"
+    require(directory.resolve() == directory and directory.stat().st_uid == os.getuid(), "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+    raw = regular(directory / prior["path"], 512 * 1024)
+    require(digest(raw) == prior["receipt"], "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+    receipt = json.loads(raw.decode(), object_pairs_hook=pairs)
+    ledger = receipt["MEDIATOR"]
+    require(receipt["ACTIVE"] is False and receipt["PREPARED"] is False and receipt["STOP_DISPOSITION"] == "published" and
+            receipt["WORKTREE"] == str(root) and receipt["TARGET_BRANCH"] == config["branch"] and receipt["BASE_HEAD"] == config["base"] and
+            receipt["CLOSED_HEAD"] == prior["head"] and receipt["TASK_ISSUE"]["number"] == config["issue"] and
+            receipt["TASK_ISSUE"]["sha256"] == admission["body"] and receipt["ADMISSION_TOOL_USE_ID"] == prior["firstWrite"] and
+            ledger["nativeAdmission"] == config["admissionDigest"] and ledger["repairCapability"] is None and
+            ledger["transport"]["sessionId"] == prior["session"] and ledger["transport"]["turnId"] == prior["turn"] and
+            ledger["phase"] == "finish" and ledger["pending"] is None and ledger["calls"][0]["callId"] == prior["firstWrite"] and
+            ledger["calls"][-1]["tool"] == "finish", "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+    verify_delegated_scope(scope, receipt, receipt["ALLOWED_PATHS"])
+    ci = repair["ci"]
+    subject = review["subject"]
+    require(keys(ci, {"pr", "head", "run", "attempt", "workflowId", "observation", "companion", "artifact", "publisher"}) and
+            all(type(ci[name]) is int and ci[name] > 0 for name in ("pr", "run", "attempt", "workflowId")) and ci["attempt"] == 1 and
+            ci["workflowId"] == pilot["workflows"]["ordinary"] and ci["head"] == prior["head"] and
+            evidence_ref(ci["observation"]) and evidence_ref(ci["companion"]) and evidence_ref(ci["artifact"]) and
+            ci["companion"]["id"] == ci["artifact"]["id"] + ":review-evidence.json" and
+            keys(ci["publisher"], {"run", "attempt", "preparation"}) and type(ci["publisher"]["run"]) is int and
+            ci["publisher"]["run"] > 0 and ci["publisher"]["attempt"] == 1 and ci["publisher"]["preparation"] == config["base"] and
+            all(ci[name] == review["evidence"][name] for name in ("companion", "artifact", "publisher")) and
+            all(ci[name] == subject[name] for name in ("pr", "head", "run", "attempt", "workflowId", "observation")) and
+            all(subject[name] == config[name] for name in ("repositoryId", "issue", "branch", "base")) and
+            subject["body"] == admission["body"] and subject["revision"] == scope["revision"] and subject["goal"] == scope["goal"] and
+            subject["parser"] == pilot["task"]["parser"] and
+            keys(repair["review"], {"id", "digest", "principal"}) and repair["review"]["digest"] == config["repairReviewer"]["digest"] and
+            repair["review"]["id"] == "local-independent-review-1" and
+            Path(config["repairReviewer"]["path"]).name == repair["review"]["id"] + "-" + repair["review"]["digest"] + ".json" and
+            review["schema"] == "GF_LOCAL_REVIEW_DISPOSITION_V1" and review["activation"] == scope["activationBinding"] and
+            review["principal"] == repair["review"]["principal"] == pilot["runtimes"]["review"]["principal"] and review["generation"] == 1 and
+            review["disposition"]["status"] == "REPAIR_REVIEWED" and review["disposition"]["contractAndSiblings"] and
+            review["proposal"]["criteria"] and review["terminal"]["outcome"] == "completed" and review["terminal"]["turn"] == review["turn"] and
+            all(matches(RESOURCE_ID, review[name]) for name in ("reservationId", "thread", "turn")) and
+            evidence_ref(review["intent"]) and evidence_ref(review["terminal"]["evidence"]) and matches(DIGEST, review["outcome"]) and
+            matches(DIGEST, review["prompt"]) and matches(DIGEST, review["stdout"]),
+            "MEDIATOR_REPAIR_REVIEW_UNVERIFIED")
+    require(keys(config["repairBody"], {"path", "digest"}) and config["repairBody"]["digest"] == repair["amendment"]["body"],
+            "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    body = private_file(config["repairBody"]["path"], root, 256 * 1024)
+    require(digest(body) == config["repairBody"]["digest"], "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+    return repair, receipt, review, body.decode("utf-8")
+
+
 def native_main(host_file, milliseconds, config_digest):
     """Native entry receives only a private supervisor-owned pinned record.
 
@@ -687,11 +840,13 @@ def native_main(host_file, milliseconds, config_digest):
     raw = regular(Path(host_file))
     require(digest(raw) == config_digest, "MEDIATOR_HOST_CONFIG_UNVERIFIED")
     config = read_record(raw)
-    require(keys(config, {"profile", "root", "source", "git", "gitDigest", "policy", "policyDigest", "gh", "ghDigest",
+    config_fields = {"profile", "root", "source", "git", "gitDigest", "policy", "policyDigest", "gh", "ghDigest",
                           "issue", "issueDigest", "branch", "head", "base", "prior", "draftReceipt", "repositoryId",
                           "observerCredential", "publicationCredential", "admission", "admissionDigest",
                           "admissionSignature", "reviewerKey", "reviewerKeyDigest", "enforcementFile", "transport",
-                          "roleRunner", "roleChild"}) and
+                          "roleRunner", "roleChild"}
+    is_repair = keys(config, config_fields | {"pilotInput", "repairCapability", "repairReviewer", "repairBody"})
+    require((keys(config, config_fields) or keys(config, config_fields | {"pilotInput"}) or is_repair) and
             config["profile"] == "native-local" and type(config["issue"]) is int and config["issue"] > 0 and
             type(config["repositoryId"]) is int and config["repositoryId"] > 0 and
             all(matches(DIGEST, config[name]) for name in ("gitDigest", "policyDigest", "ghDigest", "issueDigest", "admissionDigest",
@@ -719,13 +874,20 @@ def native_main(host_file, milliseconds, config_digest):
                                timeout=max(0.001, min(2, deadline - time.monotonic())))
     require(signature.returncode == 0, "MEDIATOR_ADMISSION_UNVERIFIED")
     admission = read_record(admission_raw)
-    require(keys(admission, {"schema", "repositoryId", "issue", "body", "branch", "base", "root", "expiresAt", "mode",
-                             "enforcement", "qualificationApproval", "publicationWitness"}) and
-            admission["schema"] == "GF_LOCAL_NATIVE_ADMISSION_V1" and admission["repositoryId"] == config["repositoryId"] and
-            admission["issue"] == config["issue"] and admission["body"] == config["issueDigest"] and
+    admission_fields = {"schema", "repositoryId", "issue", "body", "branch", "base", "root", "expiresAt", "mode",
+                        "enforcement", "qualificationApproval", "publicationWitness"}
+    delegated = admission.get("schema") == "GF_LOCAL_NATIVE_ADMISSION_V2"
+    require(keys(admission, admission_fields | ({"delegation"} if delegated else set())) and
+            (delegated or admission["schema"] == "GF_LOCAL_NATIVE_ADMISSION_V1") and admission["repositoryId"] == config["repositoryId"] and
+            admission["issue"] == config["issue"] and (is_repair or admission["body"] == config["issueDigest"]) and
             all(admission[name] == config[name] for name in ("branch", "base", "root")) and
             type(admission["expiresAt"]) is int and time.time() * 1000 + milliseconds < admission["expiresAt"] and
             matches(DIGEST, admission["enforcement"]), "MEDIATOR_ADMISSION_UNVERIFIED")
+    require(delegated == ("pilotInput" in config) and (not is_repair or delegated) and
+            (is_repair or config["prior"] is None and config["head"] == config["base"]),
+            "MEDIATOR_DELEGATION_UNVERIFIED")
+    scope, pilot = native_initial_delegation(admission, config, root) if delegated else (None, None)
+    repair, prior_receipt, review, repair_body = verify_native_repair(admission, config, root, scope, pilot) if is_repair else (None, None, None, None)
     require(admission["mode"] == "bounded-qualification" and matches(DIGEST, admission["qualificationApproval"]) and
             admission["publicationWitness"] is None,
             "MEDIATOR_NATIVE_PUBLICATION_UNSUPPORTED")
@@ -746,6 +908,7 @@ def native_main(host_file, milliseconds, config_digest):
                                                                           "timedOutPolicy")) and
             enforcement["credentialIsolation"] == "observed" and enforcement["processDrainage"] == "observed",
             "MEDIATOR_ADMISSION_UNVERIFIED")
+    require(scope is None or scope["implementationUid"] == enforcement["roleUid"], "MEDIATOR_DELEGATION_UNVERIFIED")
     git = external_path(config["git"], root)
     gh = Path(config["gh"])
     require(str(gh) in {"/usr/bin/gh", "/usr/local/bin/gh", "/opt/homebrew/bin/gh"}, "MEDIATOR_GH_UNVERIFIED")
@@ -774,11 +937,65 @@ def native_main(host_file, milliseconds, config_digest):
     draft = external_path(config["draftReceipt"], root)
     require(draft.parent == Path(host_file).parent and not draft.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
     request = read_record(sys.stdin.buffer.read(LIMIT + 1))
+    if repair:
+        errors, values, paths = policy.validate_task(repair_body)
+        require(repair_body.splitlines()[0] == "PFM_TASK_V3" and not errors and values["TARGET_BRANCH"] == config["branch"],
+                "MEDIATOR_REPAIR_ADMISSION_UNVERIFIED")
+        verify_delegated_scope(scope, values, paths)
+        reviewer_runner = review["processes"]["roleRunner"]
+        reviewer_child = review["processes"]["roleChild"]
+        require(reviewer_runner["uid"] == scope["reviewUid"] and type(reviewer_runner["uid"]) is int and reviewer_runner["uid"] >= 501 and
+                reviewer_runner["uid"] not in {os.getuid(), enforcement["roleUid"]} and
+                reviewer_child["uid"] == reviewer_runner["uid"] and reviewer_child["parent"] == reviewer_runner["pid"] and
+                reviewer_child["group"] == reviewer_child["pid"] and reviewer_child["session"] != reviewer_runner["session"] and
+                reviewer_child["executable"] == pilot["runtimes"]["review"]["cli"]["path"], "MEDIATOR_REPAIR_REVIEW_UNVERIFIED")
+        native_process_check({"roleRunner": reviewer_runner, "roleChild": None},
+                             {"roleUid": reviewer_runner["uid"], "runnerExecutable": enforcement["runnerExecutable"]},
+                             "preflight", policy.admission_remaining())
+        ci = repair["ci"]
+        run = github(policy, config, "/actions/runs/" + str(ci["run"]) + "/attempts/1")
+        require(run["id"] == ci["run"] and run["run_attempt"] == ci["attempt"] and run["workflow_id"] == ci["workflowId"] and
+                run["head_sha"] == ci["head"] and run["head_branch"] == config["branch"] and run["event"] == "pull_request" and
+                run["status"] == "completed" and run["conclusion"] == "failure" and
+                run["repository"]["id"] == run["head_repository"]["id"] == config["repositoryId"], "MEDIATOR_REPAIR_CI_UNVERIFIED")
+        publisher = github(policy, config, "/actions/runs/" + str(ci["publisher"]["run"]) + "/attempts/1")
+        require(publisher["id"] == ci["publisher"]["run"] and publisher["run_attempt"] == 1 and
+                publisher["workflow_id"] == pilot["workflows"]["publisher"] and publisher["event"] == "workflow_run" and
+                publisher["head_sha"] == config["base"] and publisher["head_branch"] == "main" and
+                publisher["display_title"] == "Ordinary CI source " + str(ci["run"]) + "/1" and
+                publisher["status"] == "completed" and publisher["conclusion"] in {"success", "failure"} and
+                publisher["repository"]["id"] == publisher["head_repository"]["id"] == config["repositoryId"],
+                "MEDIATOR_REPAIR_CI_UNVERIFIED")
+        if request in ({"method": "preflight"}, {"method": "prospective-repair"}) or request.get("method") == "prepare":
+            # Prior pointer is consumed by the fresh receipt. All later calls
+            # still verify the immutable archived closed receipt above.
+            require(digest(regular(root / ".codex/runtime/latest-task.json", 2048)) == repair["prior"]["pointer"] and
+                    policy.prior_state(root, include_closed=True) == prior_receipt, "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+            require(check_pr(policy, draft, config, prior_receipt)["number"] == ci["pr"], "MEDIATOR_REPAIR_CI_UNVERIFIED")
+        if request == {"method": "prospective-repair"}:
+            prospective = dict(config, issueDigest=admission["body"], prior=None)
+            require(config["transport"] is None and config["roleChild"] is None, "MEDIATOR_CALL_IDENTITY")
+            with policy.policy_lock(root) as acquired:
+                require(acquired, "MEDIATOR_LOCK_BUSY")
+                native_process_check(config, enforcement, "preflight", policy.admission_remaining())
+                require(policy.prior_state(root, include_closed=True) == prior_receipt and
+                        digest(regular(root / ".codex/runtime/latest-task.json", 2048)) == repair["prior"]["pointer"],
+                        "MEDIATOR_REPAIR_RECEIPT_UNVERIFIED")
+                body, metadata = policy.read_task_issue(f"PFM_TASK_ISSUE: {config['issue']}")
+                errors, values, paths = policy.validate_task(body)
+                require(not errors and metadata["sha256"] == prospective["issueDigest"] and values["TARGET_BRANCH"] == config["branch"],
+                        "MEDIATOR_ISSUE_UNVERIFIED")
+                verify_delegated_scope(scope, values, paths)
+                state = {"TARGET_BRANCH": config["branch"], "BASE_HEAD": config["head"]}
+                require(not policy.prepared_checkpoint_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
+                refs = policy.prepared_remote_refs(root, config["branch"])
+                require(refs is not None and refs.get("refs/heads/main") == config["base"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+            return {"status": "prospective-repair-verified", "capability": config["repairCapability"]["digest"], "head": config["head"]}
     if request == {"method": "preflight"}:
-        return native_preflight(policy, root, config, enforcement)
+        return native_preflight(policy, root, config, enforcement, scope, repair)
     require(keys(config["transport"], {"sessionId", "threadId", "turnId"}) and
             all(request.get(key) == value for key, value in config["transport"].items()), "MEDIATOR_CALL_IDENTITY")
-    return dispatch(policy, root, config, request, enforcement)
+    return dispatch(policy, root, config, request, enforcement, scope, repair)
 
 
 def native_process_check(config, enforcement, method, remaining):
