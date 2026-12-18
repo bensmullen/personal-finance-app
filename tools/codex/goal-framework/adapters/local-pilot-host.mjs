@@ -10,6 +10,7 @@ import { runNativeMediator, runOfflineMediator } from './codex-exec.mjs';
 import { ciRepairBody, covers } from '../decision-routing.mjs';
 import { validateObservation } from '../events.mjs';
 import { reviewComplete, repository } from '../scheduler.mjs';
+import { resourceTime } from '../resources.mjs';
 
 const frameLimit = 384 * 1024;
 const stdoutLimit = 2 * 1024 * 1024;
@@ -221,6 +222,16 @@ export function verifyOfflineFixtureBilling(session, runtime, ledgerDirectory) {
 }
 
 const sameRecord = (left, right) => canonicalJson(left, 1024 ** 2) === canonicalJson(right, 1024 ** 2);
+
+// The ledger attests its canonical ISO timestamp and the replayed high-water
+// mark in milliseconds. Compare the same units without relaxing freshness.
+export function verifyLocalResourceClock(binding, now) {
+  try {
+    const observed = resourceTime(binding.now);
+    return positive(now) && Number.isSafeInteger(binding.ledger_high_water_ms) && binding.ledger_high_water_ms >= 0 &&
+      observed >= binding.ledger_high_water_ms && observed <= now && now - observed < 2000;
+  } catch { return false; }
+}
 
 function buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subject, retained, review,
   recommendation, disposition, retain, runtime }) {
@@ -766,7 +777,7 @@ export async function openLocalForegroundHost(authority, signal) {
             !value.initialize && value.directory === ledger.directory && value.ledgerId === ledger.ledgerId &&
             sameRecord(value.policy, { headroom_percent: 20, ...ledger.policy }) && sameRecord(value.registry, ledger.registry);
         case 'resource_clock':
-          return positive(value.now) && value.now >= value.ledger_high_water_ms && value.now <= now && now - value.now < 2000;
+          return verifyLocalResourceClock(value, now);
         case 'verified_resource_profile':
           return orderedAllocations.some(({ reservation, operation }) => reservation.id === value.reservation &&
             operation === value.operation && reservation.runtime_profile_ref.digest === digest(value.profile) && reservation.risk === value.risk) &&

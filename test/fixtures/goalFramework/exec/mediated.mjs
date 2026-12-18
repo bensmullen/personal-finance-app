@@ -111,7 +111,8 @@ export async function publishMediatedFixture({ root, remote, body, policy, sessi
   try {
     const result = await runLocalOfflineFixture({ task, host, transport, wallMs: 45_000, cleanupMs: 2500, signal: stop.signal });
     if (result.status === 'OFFLINE_CHECKPOINT' || result.cleanup === 'verified') {
-      writeFileSync(join(home, 'drained-' + session + '.json'), JSON.stringify({ status: result.status, cleanup: 'verified' }), { flag: 'wx' });
+      writeFileSync(join(home, 'drained-' + session + '.json'), JSON.stringify({ status: result.status,
+        reason: result.reason ?? null, terminal: result.terminal ?? null, cleanup: 'verified' }), { flag: 'wx' });
     }
     return result;
   } finally {

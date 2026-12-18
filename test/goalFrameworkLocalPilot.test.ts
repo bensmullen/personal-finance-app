@@ -4,17 +4,35 @@ import { describe, expect, it } from "vitest";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
 const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalRoles, readLocalReviewerKey,
-  localForegroundInput, openLocalForegroundHost, verifyOfflineFixtureBilling, runLocalOfflineFixture,
+  localForegroundInput, openLocalForegroundHost, readLocalForegroundManifest, verifyOfflineFixtureBilling, runLocalOfflineFixture,
+  verifyLocalResourceClock,
   bindSavedLocalRepair, prepareLocalRepairCapability, localRepairNativeHost,
   readLocalNativePublication, retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission, verifyLocalPublishedRefs } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 
 describe("local foreground role boundary", () => {
+  it("authenticates only canonical fresh ledger clock evidence above the replay high-water mark", () => {
+    const now = Date.parse("2026-12-18T10:00:00.000Z");
+    const binding = { now: new Date(now - 1).toISOString(), ledger_high_water_ms: now - 2 };
+    expect(verifyLocalResourceClock(binding, now)).toBe(true);
+    expect(verifyLocalResourceClock({ ...binding, now: now - 1 }, now)).toBe(false);
+    expect(verifyLocalResourceClock({ ...binding, ledger_high_water_ms: now }, now)).toBe(false);
+    expect(verifyLocalResourceClock({ ...binding, now: new Date(now + 1).toISOString() }, now)).toBe(false);
+    expect(verifyLocalResourceClock({ ...binding, now: new Date(now - 2000).toISOString(), ledger_high_water_ms: now - 2000 }, now)).toBe(false);
+  });
+
   it("rejects a fabricated signed foreground capability before role or credential access", async () => {
     const supplied = new Proxy({}, { get() { throw new Error("unexpected caller access"); } });
     expect(() => localForegroundInput(supplied)).toThrow("LOCAL_ACTIVATION_UNVERIFIED");
     await expect(openLocalForegroundHost(supplied, new AbortController().signal)).rejects.toThrow("LOCAL_ACTIVATION_UNVERIFIED");
+  });
+
+  it("refuses an unpinned manifest before accessing its signature or reviewer key", () => {
+    const inaccessible = new Proxy({}, { get() { throw new Error("unexpected authority access"); } });
+    expect(() => readLocalForegroundManifest({ record: { path: "relative.json", digest: "a".repeat(64) },
+      signature: inaccessible, reviewerKey: inaccessible })).toThrow(process.platform === "darwin" && process.getuid!() > 0 ?
+      "LOCAL_PATH_PIN" : "LOCAL_ROLE_PLATFORM_OR_IDENTITY");
   });
 
   it("rejects unbranded fixture billing and a credential-bearing offline protocol before launch", () => {

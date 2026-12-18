@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { generateKeyPairSync, sign, verify as verifySignature } from "node:crypto";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -23,7 +23,7 @@ const { observeCI, validateObservation } = await import(new URL("events.mjs", to
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
 const { runSupervisedPilot } = await import(new URL("supervised-pilot.mjs", tools).href);
 const { independentReviewerOutputSchema } = await import(new URL("adapters/codex-exec.mjs", tools).href);
-const { openOfflineFixtureBilling, projectLocalRepairClosure } = await import(new URL("adapters/local-pilot-host.mjs", tools).href);
+const { openOfflineFixtureBilling, projectLocalRepairClosure, verifyLocalResourceClock } = await import(new URL("adapters/local-pilot-host.mjs", tools).href);
 const { reviewGates } = await import(new URL("scheduler.mjs", tools).href);
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
@@ -148,7 +148,7 @@ it.each([
     const starts = new Map<string, any>();
     const terminals = new Map<string, any>();
     let reviewedDisposition: any;
-    const equal = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
+    const equal = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonicalJson(a) === canonicalJson(b);
     let currentAmendment: ReturnType<typeof materials>["correction"] | null = null;
     const operatorStop = new AbortController();
     const syncKickoff = () => writeFileSync(join(dir, "pilot-provider.json"), JSON.stringify({ branch, issue, body, routes }));
@@ -252,7 +252,17 @@ it.each([
           const reservation = binding.reservation ?? binding.allocation?.reservation ?? binding.run?.reservation;
           const knownReceipt = (head: string, pin: string) => receipts.some((row) => row.head === head && row.digest === pin);
           switch (boundary) {
-            case "supervised_pilot_activation": return equal(binding.task, task) && equal(binding.runtimes, input.runtimes) && equal(binding.ledger, ledger);
+            case "supervised_pilot_activation": {
+              const admission = readFileSync(fixtureAdmission!.path);
+              const signature = readFileSync(fixtureSignature!.path);
+              const publicKey = readFileSync(fixturePublicKey!.path);
+              return equal(binding.task, task) && equal(binding.runtimes, input.runtimes) && equal(binding.ledger, ledger) &&
+                sha256(admission) === fixtureAdmission!.digest && sha256(signature) === fixtureSignature!.digest &&
+                sha256(publicKey) === fixturePublicKey!.digest && equal(JSON.parse(admission.toString("utf8")), {
+                  schema: "GF_OFFLINE_COMPOSED_ADMISSION_V1", repository, issue, body: binding.task.body.digest,
+                  branch, base, root: target, paths: [writer], taskKind: "product", dependencyPolicy: "locked", maxRepairs: 1,
+                }) && verifySignature("sha256", admission, publicKey, signature);
+            }
             case "supervised_pilot_live_adapters": return binding.fixed.issue === issue && binding.fixed.branch === branch && binding.fixed.base === base && equal(binding.workflows, input.workflows);
             case "supervised_pilot_initial_task": return equal(binding.task, task) && binding.saved.body === body && binding.v3.issueBodyDigest === sha256(body);
             case "supervised_exec_foreground": return binding.foreground.id === "fixture-foreground" && [worker.principal, reviewer.principal].includes(binding.principal);
@@ -265,7 +275,7 @@ it.each([
             case "supervised_exec_restart": return knownReceipt(selected.head, selected.receipt) && selected.body.digest === sha256(body);
             case "merged_v3_parser": return binding.revision === base && binding.digest === pins.parserDigest;
             case "private_resource_ledger": return binding.directory === ledger.directory && binding.ledgerId === ledger.ledgerId && equal(binding.policy, { headroom_percent: 20, ...ledger.policy }) && equal(binding.registry, ledger.registry);
-            case "resource_clock": return binding.now >= binding.ledger_high_water_ms && binding.now <= Date.now();
+            case "resource_clock": return verifyLocalResourceClock(binding, Date.now());
             case "verified_resource_profile": return plannedAllocations().some(({ reservation, operation }) => reservation.id === binding.reservation && operation === binding.operation) && equal(binding.profile, worker.profile);
             case "resource_reservation_authority":
             case "resource_mode": return allocations.includes(reservation.id) && reservation.task_issue === issue && reservation.lineage_id === lineage && binding.pilot === true;
@@ -506,6 +516,22 @@ it.each([
         } : null);
       },
     };
+    // Record only named authority boundaries, never their payloads, to keep
+    // any upstream refusal visible in the bounded composed-test diagnostics.
+    let firstRefusal: string | null = null;
+    const verifiedBoundaries = new Set<string>();
+    const verifyBoundary = host.verify.bind(host);
+    if (mediated) host.verify = (boundary, binding) => {
+      try {
+        const verified = verifyBoundary(boundary, binding);
+        if (verified) verifiedBoundaries.add(boundary);
+        else firstRefusal ??= boundary;
+        return verified;
+      } catch (error) {
+        firstRefusal ??= boundary;
+        throw error;
+      }
+    };
     const outcome = await runSupervisedPilot(input, host, operatorStop.signal, {
       async fetcher(address: string, init: RequestInit) {
         const publication = publications.at(-1);
@@ -515,26 +541,45 @@ it.each([
         return fetcher(address, init);
       },
     });
-    expect(outcome).toMatchObject({ status });
+    const protocolResults = mediatedStarts.map((session) => {
+      const path = join(dir, "host", "drained-" + session + ".json");
+      if (!existsSync(path)) return { session, cleanup: "unverified" };
+      const { status, reason, terminal, cleanup } = JSON.parse(readFileSync(path, "utf8"));
+      return { session, status, reason, terminal, cleanup };
+    });
+    const diagnostic = JSON.stringify({ phase: outcome.phase, reason: outcome.reason, lastTurn: outcome.lastTurn,
+      firstRefusal, lastBoundary: [...verifiedBoundaries].at(-1), protocolResults });
+    expect(outcome.status, diagnostic).toBe(status);
     if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
-    if (scenario === "lost-ack" || scenario === "mediated-lost-ack") expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
-      issueSave: { status: "EXACT_SAVED_BODY_OBSERVED", issue, proposedBody: sha256(amendments[0]!),
-        body: { id: "github-issue:" + issue, digest: sha256(amendments[0]!) } } });
+    if (scenario === "lost-ack" || scenario === "mediated-lost-ack") {
+      expect(amendments, diagnostic).toHaveLength(1);
+      expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
+        issueSave: { status: "EXACT_SAVED_BODY_OBSERVED", issue, proposedBody: sha256(amendments[0]!),
+          body: { id: "github-issue:" + issue, digest: sha256(amendments[0]!) } } });
+    }
     if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
-    if (scenario === "mediated-scope-denial") expect(outcome.reason).toBe("REPAIR_PATH_REVIEW_REQUIRED");
+    if (scenario === "mediated-scope-denial") expect(outcome.reason, diagnostic).toBe("REPAIR_PATH_REVIEW_REQUIRED");
     if (scenario === "mediated-budget-denial") {
-      expect(outcome.reason).toBe("PILOT_LINEAGE_CAPACITY_REQUIRED");
+      expect(outcome.reason, diagnostic).toBe("PILOT_LINEAGE_CAPACITY_REQUIRED");
+      expect(firstRefusal).toBeNull();
+      expect(verifiedBoundaries.has("resource_pilot_lineage_plan")).toBe(true);
+      expect(verifiedBoundaries.has("verified_resource_profile")).toBe(true);
+      expect(allocations).toHaveLength(0);
       expect(existsSync(join(root, "effects"))).toBe(false);
       expect(f.ledger.summary().pools[0]).toMatchObject({ active: 0, unsettled_terminal: 0 });
       return;
     }
     if (scenario === "mediated-signer-denial") {
-      expect(outcome.status).toBe("HELD");
+      expect(outcome).toMatchObject({ status: "HELD", reason: "PILOT_ACTIVATION_REQUIRED", phase: "ADMISSION" });
+      expect(firstRefusal).toBe("supervised_pilot_activation");
       expect(existsSync(join(target, writer))).toBe(false);
       expect(existsSync(join(target, ".codex/runtime/latest-task.json"))).toBe(false);
       expect(receipts).toHaveLength(0);
       expect(amendments).toHaveLength(0);
-      expect(f.ledger.lookup("pilot-implementation-0")).toMatchObject({ billed: null });
+      expect(allocations).toHaveLength(0);
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      expect(f.ledger.lookup.bind(f.ledger, "pilot-implementation-0")).toThrow("UNKNOWN_RESERVATION");
+      expect(f.ledger.summary().pools[0]).toMatchObject({ active: 0, unsettled_terminal: 0, lifetime_liability: 0 });
       return;
     }
     if (stopBeforePublicationRead) {
@@ -554,7 +599,18 @@ it.each([
     expect(readFileSync(join(root, "effects"), "utf8").trim().split("\n")).toHaveLength(workers + reviewers);
     for (const id of allocations) expect(f.ledger.lookup(id)).toMatchObject({ billed: mediated ? null : 4, status: "terminal" });
     if (mediated) {
-      if (status === "PM_MERGE_HANDOFF") expect(outcome.billing).toBe("PENDING");
+      if (status === "PM_MERGE_HANDOFF") {
+        expect(outcome.billing).toBe("PENDING");
+        expect(firstRefusal, diagnostic).toBeNull();
+        for (const boundary of ["supervised_exec_prepare_only", "supervised_exec_worker_checkpoint",
+          "supervised_pilot_publication", "review_dispatch_association", "supervised_exec_current_review_item",
+          "supervised_pilot_independent_review_closure", "closed_turn_ci_repair_review", "supervised_pilot_serialized_issue_writer",
+          "snapshot_ci_restart_failure_closure", "supervised_exec_restart", "resource_terminal_ack"]) {
+          expect(verifiedBoundaries.has(boundary), boundary).toBe(true);
+        }
+        expect(protocolResults).toMatchObject([0, 1].map((ordinal) => ({ session: `fixture-thread-${ordinal}`,
+          status: "OFFLINE_CHECKPOINT", terminal: "completed", cleanup: "verified" })));
+      }
       expect(f.ledger.summary().pools[0]).toMatchObject({ active: 0, unsettled_terminal: workers + reviewers });
     }
     expect(new Set(receipts.map(({ head }) => head)).size).toBe(workers);
