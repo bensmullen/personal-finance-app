@@ -6,7 +6,8 @@ import { instant, utcMonthlyOccurrences, utcMonthlyPeriods, type Instant, type P
 import type { Money } from "../../../../values/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
-import { canonicalSerialize } from "../../../run.js";
+import { canonicalSerialize, type RunContext } from "../../../run.js";
+import { domainId } from "../../../../identity/index.js";
 import { qualifyHouseholdBankRoute } from "../householdBank/index.js";
 import type { RecurringIncomeStream } from "../../../verticalSlice2.js";
 import { qualifyHouseholdPayrollHealth, type HouseholdPayrollHealthSource } from "../../health/premiums/payrollBinding/index.js";
@@ -22,6 +23,8 @@ export interface HouseholdWageOccurrenceSourceRef {
   readonly original: HouseholdEconomicOriginalReference;
   readonly health?: HouseholdPayrollHealthSource;
   readonly fsa?: FsaEventReference;
+  /** Compiler-selected original journal kind, including payroll with no deductions. */
+  readonly journalKind?: "income" | "payroll_income";
 }
 export type HouseholdWageSourceRef = HouseholdWageOccurrenceSourceRef | {
   readonly version: "household-wage-source/v2";
@@ -74,6 +77,23 @@ export function selectHouseholdWageOccurrence(source: HouseholdWageSourceRef, at
     source.firstAt <= at && same(first.original, source.original) && same(first.bank, source.bank));
   return selected;
 }
+
+/** The exact signed transition inventory must explain all selected pay dates. */
+export function assertQualifiedEmploymentEvents(stream: RecurringIncomeStream, householdId: string, context: RunContext,
+  events: readonly import("../../../verticalSlice2.js").ScheduledCashFlowEvent[]): void {
+  const source = stream.householdWageSource;
+  const transitions = stream.employmentEvents ?? [];
+  need(source !== undefined && stream.modeledPayroll === undefined && same(transitions, events));
+  need(source.version === "household-wage-source/v2");
+  const eventAt = source.firstAt;
+  need(eventAt >= context.simulationStart && eventAt < context.simulationEnd && eventAt >= stream.start &&
+    (stream.end === undefined || eventAt < stream.end));
+  qualifySelectedHouseholdWage(selectHouseholdWageOccurrence(source, eventAt), wageStreamOriginal(stream), {
+    runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff, householdId: domainId("household", householdId),
+    personId: domainId("person", stream.ownerId), bankAccountId: stream.depositAccountId, direction: "credit",
+    eventAt, eventId: `tx:recognition:income:${stream.id}:${eventAt}`,
+  });
+}
 function sourceRead<T>(fn: () => T): T { try { return fn(); } catch { return invalid(); } }
 /** Stable publication commitment. Distinct installment journals are freshly
  * reconstructed by the registered archive, never copied into every period. */
@@ -99,6 +119,14 @@ function read(ref: HouseholdEconomicOriginalReference, context: HouseholdBankEve
     (eligible[1] === undefined || eligible[1].publishedAt !== publication.publishedAt) && publication.effectiveUntil > context.eventAt &&
     householdWageOriginalDigest(publication) === ref.digest);
   const original = publication;
+  const events = original.stream.employmentEvents ?? [];
+  if (events.length || original.stream.activationEventId !== undefined || original.stream.terminationEventId !== undefined) {
+    need(original.employmentId !== undefined && original.employmentId.trim().length > 0 &&
+      events.length === Number(original.stream.activationEventId !== undefined) + Number(original.stream.terminationEventId !== undefined) &&
+      new Set(events.map(event => event.id)).size === events.length && events.every(event => event.targetId === original.incomeId &&
+        (event.kind === "activation" ? event.id === original.stream.activationEventId && context.eventAt >= instant(event.effectiveAt)
+          : event.kind === "termination" && event.id === original.stream.terminationEventId && context.eventAt < instant(event.effectiveAt))));
+  }
   if (original.fsa !== undefined) {
     const payroll = qualifyFsaRestrictedEvent(original.fsa, context, context).payroll;
     need(payroll !== undefined && payroll.employmentId === original.employmentId && payroll.employerId === original.employerId &&
@@ -142,6 +170,7 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
   source = selectHouseholdWageOccurrence(source, context.eventAt);
   const { original, witness } = read(source.original, context);
   need(same(original.health, source.health) && same(original.fsa, source.fsa) &&
+    (source.journalKind === undefined || source.journalKind === original.transaction.type) &&
     same({ stream: original.stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }, expected));
   const route = qualifyHouseholdBankRoute(source.bank.publisherId, source.bank.sourceId, context);
   const health = source.health === undefined ? undefined : qualifyHouseholdPayrollHealth(source.health, context,
@@ -166,11 +195,12 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
 /** Bind the selected compiler stream to the original installment before the
  * actual optimized/reference payroll writer independently reconstructs it. */
 export function qualifySelectedHouseholdWage(source: HouseholdWageOccurrenceSourceRef, stream: WageStreamOriginal,
-  context: HouseholdBankEventContext): HouseholdDomainPostingEvidence {
+  context: HouseholdBankEventContext): { readonly evidence: HouseholdDomainPostingEvidence; readonly journalKind: "income" | "payroll_income" } {
   const { original } = read(source.original, context);
   need(original.employmentId !== undefined && original.employmentId.trim().length > 0);
-  return qualifyHouseholdWage(source, context, { stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId,
-    period: original.period, gross: original.gross, transaction: original.transaction });
+  need(original.transaction.type === "income" || original.transaction.type === "payroll_income");
+  return { journalKind: original.transaction.type, evidence: qualifyHouseholdWage(source, context, { stream,
+    incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }) };
 }
 
 /** Exclusivity admission uses employer publications, never stream labels or
@@ -179,7 +209,14 @@ export function qualifyDistinctWage(source: HouseholdWageSourceRef, stream: Wage
   if (source.version === "household-wage-source/v2") {
     const month = utcMonthlyPeriods(instant(`${context.eventAt.slice(0, 7)}-01T00:00:00.000Z`), 1)[0]!;
     const dues = utcMonthlyOccurrences(stream.recurrence.anchor, month, stream.recurrence.invalidDayPolicy)
-      .filter(at => at >= stream.start && (stream.end === undefined || at < stream.end));
+      .filter(at => at >= stream.start && (stream.end === undefined || at < stream.end) &&
+        (stream.employmentEvents ?? []).every(event => event.kind === "activation" ? at >= event.effectiveAt : at < event.effectiveAt));
+    if (dues.length === 0 && stream.employmentEvents?.length) {
+      const at = source.firstAt;
+      qualifySelectedHouseholdWage(selectHouseholdWageOccurrence(source, at), stream,
+        { ...context, eventAt: at, eventId: `tx:recognition:income:${stream.id}:${at}` });
+      return;
+    }
     need(dues.length === 1);
     const at = dues[0]!;
     qualifyDistinctWage(selectHouseholdWageOccurrence(source, at), stream,

@@ -157,18 +157,21 @@ function bindSelectedWages(executable: ExecutableHouseholdProjection, inventory:
     const selected = byIncome.get(stream.id);
     if (!selected) return stream;
     byIncome.delete(stream.id);
-    if (stream.activationEventId !== undefined || stream.terminationEventId !== undefined || stream.householdWageSource !== undefined)
-      return invalidPremium("Selected wage requires an independently established effective stream without an unresolved event transition.");
+    if (stream.householdWageSource !== undefined)
+      return invalidPremium("Selected wage cannot replace another independent wage source.");
+    const employmentEvents = cash.events.filter(event => event.targetId === stream.id);
     const dues = utcMonthlyOccurrences(stream.recurrence.anchor, { start: context.simulationStart, end: context.simulationEnd }, "skip")
-      .filter(at => at >= stream.start && (stream.end === undefined || at < stream.end));
+      .filter(at => at >= stream.start && (stream.end === undefined || at < stream.end) &&
+        employmentEvents.every(event => event.kind === "activation" ? at >= event.effectiveAt : at < event.effectiveAt));
     const ordered = [...selected].sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt));
     if (canonicalSerialize(dues) !== canonicalSerialize(ordered.map(wage => wage.context.eventAt)))
       return invalidPremium("Selected original wage dates do not cover the actual recurring salary stream.");
-    const originalStream = wageStreamOriginal(withoutModeledPayroll(stream));
-    for (const wage of ordered) {
+    const originalStream = wageStreamOriginal({ ...withoutModeledPayroll(stream),
+      ...(employmentEvents.length === 0 ? {} : { employmentEvents }) });
+    const signed = ordered.map(wage => {
       if (wage.context.personId !== stream.ownerId || wage.context.bankAccountId !== stream.depositAccountId)
         return invalidPremium("Selected original wage does not bind the actual salary owner and receiving BANK.");
-      const evidence = qualifySelectedHouseholdWage(wage.source, originalStream, { ...wage.context, runId: context.runId,
+      const { evidence, journalKind } = qualifySelectedHouseholdWage(wage.source, originalStream, { ...wage.context, runId: context.runId,
         asOf: context.asOf, dataCutoff: context.dataCutoff, householdId: domainId("household", householdId), direction: "credit" });
       const bank = executable.reconciledOpeningState.accounts[stream.depositAccountId];
       if (!bank || bank.ownerId !== (evidence.route.personOwnerId ?? householdId) || bank.kind !== evidence.route.accountKind)
@@ -180,11 +183,14 @@ function bindSelectedWages(executable: ExecutableHouseholdProjection, inventory:
           return invalidPremium("Selected payroll premium lost its original coverage.");
         verifyDistinctExpenses(proposal, wage.representations, cash.expenses, context);
       }
-    }
-    const first = ordered[0]!;
-    const source: HouseholdWageSourceRef = ordered.length === 1 ? first.source : immutableConfiguration({
+      const noElections = wage.source.health === undefined && wage.source.fsa === undefined &&
+        !stream.payrollContributions?.length && !stream.payrollWithholding?.length;
+      return journalKind === "payroll_income" && noElections ? { ...wage, source: { ...wage.source, journalKind } } : wage;
+    });
+    const first = signed[0]!;
+    const source: HouseholdWageSourceRef = signed.length === 1 && employmentEvents.length === 0 ? first.source : immutableConfiguration({
       version: "household-wage-source/v2" as const, original: first.source.original, bank: first.source.bank, firstAt: first.context.eventAt,
-      installments: Object.fromEntries(ordered.map(wage => [wage.context.eventAt, wage.source])),
+      installments: Object.fromEntries(signed.map(wage => [wage.context.eventAt, wage.source])),
     });
     return { ...originalStream, householdWageSource: source };
   });
@@ -274,7 +280,8 @@ export function bindFsaCashForRun(model: PortableModelEnvelope, reference: FsaCa
       groups.set(key, group);
     }
     for (const group of groups.values()) {
-      const attached = attachAftertaxPremiums({ kernel, runContext: context, asOf: civilDate(context.asOf.slice(0, 10)), ...group });
+      const attached = attachAftertaxPremiums({ kernel, runContext: context, asOf: civilDate(context.asOf.slice(0, 10)),
+        recognitionProof: "household-domain-posting/v4", ...group });
       if (attached.netCashCoverage !== "complete" || attached.admittedOperationIds.length !== group.confirmed.length)
         return invalidPremium("Selected health expense could not bind the actual canonical BANK and representation.");
       kernel = attached.kernel;

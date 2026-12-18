@@ -120,7 +120,7 @@ interface MonthlyStreamBase<Id extends IncomeId | ExpenseId> {
 }
 
 export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId>,
-  Pick<CurrentIncomeStream, "modeledPayroll" | "householdWageSource" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
+  Pick<CurrentIncomeStream, "modeledPayroll" | "householdWageSource" | "employmentEvents" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
   readonly depositAccountId: AccountId;
   readonly growthRate: Rate;
   readonly growthBaseAt: Instant;
@@ -134,6 +134,7 @@ export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId>,
 
 export interface RecurringExpenseStream extends MonthlyStreamBase<ExpenseId> {
   readonly householdExpenseSource?: HouseholdExpenseSourceRef;
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly paymentAccountId: AccountId;
   readonly payableLiabilityId: LiabilityId;
   readonly fundingPolicy: FundingPolicy;
@@ -741,7 +742,7 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
               bankAccountId: stream.depositAccountId, direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: transactionId,
             } };
-            const elected = Boolean(wage?.health || wage?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const elected = Boolean(wage?.journalKind === "payroll_income" || wage?.health || wage?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             if (elected && modeledPayroll === undefined && householdWage === undefined)
               invalidInput("Elected payroll requires an authenticated salary source", `incomes.${stream.id}`);
             // Reference scheduling and gross recognition feed the common payroll domain operation.
@@ -865,6 +866,10 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
               return evidence;
             };
             const original = qualify?.();
+            const premiumRecognition = original === undefined || stream.recognitionProof === undefined
+              ? undefined : unfundedHealthPremiumEvidence(original, occurrence.occurrenceId);
+            if (stream.recognitionProof !== undefined && (stream.recognitionProof !== "household-domain-posting/v4" || premiumRecognition === undefined))
+              invalidInput("Durable unpaid recognition requires a qualified health premium original", `expenses.${stream.id}.recognitionProof`);
             registerAuthoritativeIdentity(state.identities, "generatedOccurrenceKeys", occurrence.occurrenceId);
             const recognition = createRecognitionFact({ id: recognitionKey, category: "recurring_expense", amount, recognizedAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, provenance, traceRefs }, state.identities.recognitionIds);
             registerAuthoritativeIdentity(state.identities, "recognitionIds", recognition.id);
@@ -873,7 +878,6 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
             state.obligations[obligation.id] = obligation;
             effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, provenance, traceRefs }));
             effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${obligation.id}`), kind: "claim", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, claimId: obligation.id, provenance, traceRefs }));
-            const premiumRecognition = original === undefined ? undefined : unfundedHealthPremiumEvidence(original, occurrence.occurrenceId);
             if (premiumRecognition === undefined) applyTransaction(recognitionJournal);
             const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${obligation.id}`), claimId: obligation.id, requestedAmount: amount, requestedAt: occurrence.scheduledAt, fundingPolicyId: stream.fundingPolicy.id, provenance, traceRefs }, obligation);
             proposals.push(proposal);

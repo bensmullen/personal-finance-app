@@ -58,6 +58,7 @@ export interface PremiumRepresentation {
 export interface AftertaxPremiumInput {
   /** Required for source-qualified Household BANK admission. */
   readonly runContext?: RunContext;
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly kernel: CompiledHouseholdKernel;
   readonly request: PremiumRequest;
   readonly asOf: CivilDate;
@@ -304,6 +305,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
     }
     const eventAt = stream.recurrence.anchor;
     if (!c || typeof c !== "object" || !same(stream.householdExpenseSource, binding.source) || c.direction !== "debit"
+      || stream.recognitionProof !== binding.recognitionProof
       || c.householdId !== householdId
       || c.personId !== stream.ownerId || c.bankAccountId !== stream.paymentAccountId
       || c.eventId !== `settlement:obligation:recognition:expense:${stream.id}:${c.eventAt}`
@@ -418,6 +420,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
       const recognized = state.d2PostedTransactions?.[recognition.id];
       const expected = paid ? evidence : unfundedHealthPremiumEvidence(evidence, occurrenceId as GeneratedOccurrenceKey);
       const archive = paid ?? recognized;
+      const requiresArchive = paid !== undefined || guard.binding.recognitionProof !== undefined;
       const amount = recognition.legs[0]!.amount;
       const payable = recognition.legs[1];
       if (!claim || claim.kind !== "obligation" || claim.category !== "expense_payable" ||
@@ -427,8 +430,9 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
           (paid !== undefined && claim.settlementIds[0] !== context.eventId) ||
           !state.identities.postedTransactionIds.includes(recognition.id) ||
           !state.identities.generatedOccurrenceKeys.includes(occurrenceId as GeneratedOccurrenceKey) ||
-          !archive || archive.registration.kind !== "household_domain" || !same(archive.registration.evidence, expected) ||
-          !same(archive.transaction, paid ? settlement : recognition) || (paid !== undefined && recognized !== undefined))
+          (requiresArchive && (!archive || archive.registration.kind !== "household_domain" || !same(archive.registration.evidence, expected) ||
+            !same(archive.transaction, paid ? settlement : recognition))) || (!requiresArchive && archive !== undefined) ||
+          (paid !== undefined && recognized !== undefined))
         reject("PREMIUM_COMMITTED_DUE_MISMATCH");
     }
   } };
@@ -519,11 +523,12 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
             { expenseId, occurrenceId, claimId, period, recognition, settlement });
           if (account.ownerId !== (evidence.route.personOwnerId ?? context.householdId) || account.kind !== evidence.route.accountKind)
             throw new Error("PREMIUM_BANK_OWNER_CHANGED");
-          const guard = premiumGuard({ source: b.householdExpenseSource, context, recognitionProof: "household-domain-posting/v4" });
+          const guard = premiumGuard({ source: b.householdExpenseSource, context,
+            ...(input.recognitionProof === undefined ? {} : { recognitionProof: input.recognitionProof }) });
           const prior = participants.find(p => p.id === guard.id);
           if (prior) {
             const originalGuard = ownedParticipants.get(prior);
-            if (!originalGuard || !same(originalGuard.binding.source, b.householdExpenseSource) || !same(originalGuard.binding.context, context))
+            if (!originalGuard || !same(originalGuard.binding, ownedParticipants.get(guard)!.binding))
               throw new Error("PREMIUM_SOURCE_BINDING_CHANGED");
           }
           if (!prior) guards.push(guard);
@@ -543,6 +548,7 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
         const stream: RecurringExpenseStream = {
           id: b.expenseId, ownerId: b.householdExpenseSource ? domainId("person", p.payerId) : cash.householdId,
           ...(b.householdExpenseSource === undefined ? {} : { householdExpenseSource: b.householdExpenseSource }), paymentAccountId: b.bank.accountId,
+          ...(b.householdExpenseSource === undefined || input.recognitionProof === undefined ? {} : { recognitionProof: input.recognitionProof }),
           payableLiabilityId: b.payable.liabilityId, baseMonthlyAmount: p.memberAmount, start: at(start), end: at(end),
           recurrence: { kind: "utc_monthly", anchor: at(p.effectiveAt), invalidDayPolicy: "skip" },
           inflationRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()), inflationBaseAt: at(p.effectiveAt),

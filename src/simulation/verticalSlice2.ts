@@ -110,6 +110,8 @@ interface MonthlyStreamBase<Id extends IncomeId | ExpenseId> {
 
 export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId> {
   readonly householdWageSource?: HouseholdWageSourceRef;
+  /** Exact employer-published transitions for a source-qualified salary. */
+  readonly employmentEvents?: readonly ScheduledCashFlowEvent[];
   readonly modeledPayroll?: ModeledPayrollReference;
   readonly payrollTaxCreditAccountId?: AccountId;
   readonly payrollWithholding?: readonly PayrollWithholdingElection[];
@@ -128,6 +130,8 @@ export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId> {
 export interface RecurringExpenseStream extends MonthlyStreamBase<ExpenseId> {
   /** Opt-in independent economic original and household BANK route addresses. */
   readonly householdExpenseSource?: HouseholdExpenseSourceRef;
+  /** Selected health runs archive unpaid originals as well as paid settlements. */
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly paymentAccountId: AccountId;
   readonly payableLiabilityId: LiabilityId;
   readonly fundingPolicy: FundingPolicy;
@@ -732,7 +736,7 @@ function executeCashFlowPeriodCandidate(
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId), bankAccountId: stream.depositAccountId,
               direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`,
             } };
-            const hasElections = Boolean(wageSource?.health || wageSource?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const hasElections = Boolean(wageSource?.journalKind === "payroll_income" || wageSource?.health || wageSource?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             const transactionId = `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`;
             const directPosting = hasElections ? undefined : transaction(transactionId, occurrence.scheduledAt, "income", [
               { posting: "debit", type: "cash", amount, accountId: stream.depositAccountId, cashFlowClass: "operating" },
@@ -808,6 +812,7 @@ function executeCashFlowPeriodCandidate(
               expenseId: stream.id, payerId: stream.ownerId, bankAccountId: stream.paymentAccountId,
               payableId: stream.payableLiabilityId, occurrenceId: occurrence.occurrenceId, at: occurrence.scheduledAt,
               period: targetPeriod, amount, traceRefs, provenance, fundingPolicy: stream.fundingPolicy,
+              ...(stream.recognitionProof === undefined ? {} : { recognitionProof: stream.recognitionProof }),
             }, source === undefined ? undefined : expected => qualifyHouseholdExpense(source, {
               runId: request.runContext.runId, asOf: request.runContext.asOf, dataCutoff: request.runContext.dataCutoff,
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),

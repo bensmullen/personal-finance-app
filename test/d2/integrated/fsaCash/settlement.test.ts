@@ -445,15 +445,18 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
   });
 
-  it.each([false, true])("executes selected legacy-original carryover with an already open successor = %s", overlapping) => {
+  it.each([false, true])("executes selected legacy-original carryover with an already open successor = %s", overlapping => {
     const raw = source();
     const { model, context: initial, published, request } = authoredCashRun(raw);
-    const context = { ...initial, simulationEnd: instant("2027-05-01T00:00:00.000Z") };
+    const context = { ...initial, simulationEnd: instant("2028-05-01T00:00:00.000Z") };
     const closeDate = civilDate("2027-04-01"), closeAt = at(closeDate);
     const priorScope = { householdId: ids.household, personId: ids.person, employerId: raw.original.employerId,
       planId: raw.original.planId, planYearId: "2026" };
     const successorScope = { ...priorScope, planYearId: "2027" };
+    const thirdScope = { ...priorScope, planYearId: "2028" };
     const successorPeriod = { start: civilDate("2027-01-01"), endExclusive: civilDate("2028-01-01") };
+    const thirdPeriod = { start: civilDate("2028-01-01"), endExclusive: civilDate("2029-01-01") };
+    const secondCloseDate = civilDate("2028-04-01"), secondCloseAt = at(secondCloseDate);
     const priorPlan: FsaPlan = { ...raw.request.plan, annualElection: money("180"), yearEnd: {
       kind: "carryover", planCap: money("100"), legalCap: money("150"), nextEnrollment: { ...successorScope,
         period: successorPeriod, enrolled: true, evidence: evidence("health_fsa_next_enrollment", fsaScopeId(successorScope)) },
@@ -463,37 +466,69 @@ describe("#202 independently source-qualified FSA physical cash", () => {
       law: { ...raw.request.plan.law!, planYearId: "2027", evidence: evidence("health_fsa_law", "2027") },
       members: [{ memberId: ids.person, coverage: successorPeriod,
         evidence: evidence("health_fsa_member", [fsaScopeId(successorScope), ids.person].map(encodeURIComponent).join("/")) }],
-      submitEndExclusive: civilDate("2028-04-01"), yearEnd: { kind: "forfeiture" } };
+      submitEndExclusive: secondCloseDate, yearEnd: { kind: "carryover", planCap: money("100"), legalCap: money("150"),
+        nextEnrollment: { ...thirdScope, period: thirdPeriod, enrolled: true, evidence: evidence("health_fsa_next_enrollment", fsaScopeId(thirdScope)) } } };
+    const thirdPlan: FsaPlan = { ...successorPlan, ...thirdScope, period: thirdPeriod, coverage: thirdPeriod,
+      planEvidence: evidence("health_fsa_plan", fsaScopeId(thirdScope)),
+      law: { ...successorPlan.law!, planYearId: "2028", evidence: evidence("health_fsa_law", "2028") },
+      members: [{ memberId: ids.person, coverage: thirdPeriod,
+        evidence: evidence("health_fsa_member", [fsaScopeId(thirdScope), ids.person].map(encodeURIComponent).join("/")) }],
+      submitEndExclusive: civilDate("2029-04-01"), yearEnd: { kind: "forfeiture" } };
     const requestAt = (plan: FsaPlan, date: ReturnType<typeof civilDate>): FsaRequest => ({
       ...raw.request, plan, receipts: [], payroll: [], evaluatedAt: date, historyThrough: date,
       historyEvidence: evidence("health_fsa_complete_history", fsaScopeId(plan)), priorCarryover: null,
     });
     const chain = { publisherId: `selected-legacy-chain:${overlapping}`, chainId: "2026-2027" };
+    const secondChain = { ...chain, chainId: "2027-2028" };
     const transferId = `selected-legacy-transfer:${overlapping}`;
+    const secondTransferId = `${transferId}:second`;
+    const transferEvidence = evidence("health_fsa_finalized_carryover", transferId);
+    const expectedTransfer: FsaPriorCarryover = { from: priorScope, to: successorScope, fromPeriod: priorPlan.period,
+      transferId, effectiveAt: successorPeriod.start, sourceClosingEntitlement: money("180"), planCap: money("100"), legalCap: money("150"),
+      amount: money("100"), yearEndKind: "carryover", finalized: true, consumedProofIds: [], evidence: transferEvidence };
+    const medical = source(`selected-carryover:${overlapping}`, "150", "2027-04-10", "2027-04-15");
+    const row = medical.request.receipts[0]!;
+    if (row.payment.status !== "paid" || row.reimbursement?.status !== "settled" || !row.decision)
+      throw new Error("Expected an independently paid successor medical claim");
+    const claim: FsaReceipt = { ...row, ...successorScope, incurredAmount: money("150"),
+      payment: { ...row.payment, amount: money("150") }, decision: { ...row.decision, eligibleAmount: money("150") },
+      reimbursement: { ...row.reimbursement, allocations: [{ planYearId: "2026", amount: money("100") },
+        { planYearId: "2027", amount: money("50") }] } };
+    const medicalRequest: FsaRequest = { ...requestAt(successorPlan, civilDate("2027-04-15")), receipts: [claim], priorCarryover: expectedTransfer };
+    const paid = { ...medical.original, ...successorScope, amount: money("150") };
+    const deposit = { ...medical.deposit, bankCashBefore: money("1350") };
     const publishers = { plan: "employer", election: "employer", calendar: "employer", law: "law", yearEnd: "employer",
       carryoverLaw: "law", termination: "employer", enrollment: "employer", history: "administrator", claims: "administrator",
       paid: "medical-bank", reimbursed: "deposit-bank", payroll: "payroll", closeout: "administrator", transfers: "administrator" };
     let available = true;
     const owner = registerFsaYearChainOriginalProvider({ publisherId: chain.publisherId, publishers, read: query => {
       if (!available) return undefined;
-      const prior = query.year === "prior", plan = prior ? priorPlan : successorPlan;
-      const scope = prior ? priorScope : successorScope, subject = fsaScopeId(scope);
+      const prior = query.year === "prior", second = query.ref.chainId === secondChain.chainId;
+      const plan = second ? prior ? successorPlan : thirdPlan : prior ? priorPlan : successorPlan;
+      const scope = second ? prior ? successorScope : thirdScope : prior ? priorScope : successorScope;
+      const subject = fsaScopeId(scope), evaluatedAt = second ? secondCloseDate : closeDate, publishedAt = second ? secondCloseAt : closeAt;
+      const hasClaim = second && prior;
+      const bankFact = { proofId: paid.proofId, receiptId: paid.medicalReceiptId, memberId: paid.memberId,
+        accountId: ids.bank, ownerId: ids.person, householdBank: false, amount: money("150") };
       const values: FsaYearOriginalRoles = {
         plan: { instrumentFamily: plan.instrumentFamily, planEvidence: plan.planEvidence, planElectionLimit: plan.planElectionLimit,
           planEmployerLimit: plan.planEmployerLimit, uniformCoverage: plan.uniformCoverage, allocationPolicy: plan.allocationPolicy,
           submitEndExclusive: plan.submitEndExclusive },
         election: { annualElection: plan.annualElection, employerContribution: plan.employerContribution },
         calendar: evidence("health_fsa_calendar", subject), law: plan.law!, yearEnd: plan.yearEnd!,
-        carryoverLaw: prior ? { planYearId: "2026", planCap: money("100"), legalCap: money("150"),
+        carryoverLaw: plan.yearEnd?.kind === "carryover" ? { planYearId: scope.planYearId, planCap: money("100"), legalCap: money("150"),
           evidence: evidence("health_fsa_carryover_law", subject) } : null,
         termination: plan.termination!, enrollment: { coverage: plan.coverage, members: plan.members, enrolledAtStart: true },
-        history: { through: closeDate, evidence: evidence("health_fsa_complete_history", subject) },
-        claims: [], paid: [], reimbursed: [], payroll: [], closeout: null,
-        transfers: { proposedTransferId: transferId, openingTransfer: null, competing: [] },
+        history: { through: evaluatedAt, evidence: evidence("health_fsa_complete_history", subject) },
+        claims: hasClaim ? [claim] : [], paid: hasClaim ? [{ ...bankFact, bankEventId: paid.approvalId,
+          paymentRef: paid.expensePaymentId, payeeId: paid.payeeId, occurredAt: paid.paidAt }] : [],
+        reimbursed: hasClaim ? [{ ...bankFact, bankEventId: deposit.paymentId, settlementId: `settlement:selected-carryover:${overlapping}`,
+          employerId: paid.employerId, occurredAt: deposit.settledAt }] : [], payroll: [], closeout: null,
+        transfers: { proposedTransferId: second ? secondTransferId : transferId, openingTransfer: hasClaim ? expectedTransfer : null, competing: [] },
       };
       const rows = <R extends FsaYearOriginalRole>(role: R): readonly FsaYearOriginal<R>[] => [{
-        publisherId: publishers[role], scope, period: plan.period, sourceId: `${subject}:${role}`, revisionId: "1",
-        version: "synthetic/v1", replaces: null, publishedAt: closeAt, knownAt: closeAt, effectiveAt: closeAt,
+        publisherId: publishers[role], scope, period: plan.period, sourceId: `${query.ref.chainId}:${subject}:${role}`, revisionId: "1",
+        version: "synthetic/v1", replaces: null, publishedAt, knownAt: publishedAt, effectiveAt: publishedAt,
         originalContent: `synthetic ${role}`, status: "published", value: values[role],
       }];
       return { version: "fsa-year-original-inventory/v1", query, complete: true, scope, period: plan.period,
@@ -503,10 +538,12 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     } });
     const closeout = owner.closeoutInputs(chain, context, closeDate);
     if (!closeout) throw new Error("Expected independently sourced year-chain closeout");
-    const transferEvidence = evidence("health_fsa_finalized_carryover", transferId);
-    const expectedTransfer: FsaPriorCarryover = { from: priorScope, to: successorScope, fromPeriod: priorPlan.period,
-      transferId, effectiveAt: successorPeriod.start, sourceClosingEntitlement: money("180"), planCap: money("100"), legalCap: money("150"),
-      amount: money("100"), yearEndKind: "carryover", finalized: true, consumedProofIds: [], evidence: transferEvidence };
+    const secondCloseout = owner.closeoutInputs(secondChain, context, secondCloseDate);
+    if (!secondCloseout) throw new Error("Expected independently sourced successor closeout after medical reimbursement");
+    const secondTransferEvidence = evidence("health_fsa_finalized_carryover", secondTransferId);
+    const secondTransfer: FsaPriorCarryover = { from: successorScope, to: thirdScope, fromPeriod: successorPeriod,
+      transferId: secondTransferId, effectiveAt: thirdPeriod.start, sourceClosingEntitlement: money("950"), planCap: money("100"), legalCap: money("150"),
+      amount: money("100"), yearEndKind: "carryover", finalized: true, consumedProofIds: [paid.proofId], evidence: secondTransferEvidence };
     const stamp = (eventId: string, effectiveAt: typeof closeAt) => ({ eventId, effectiveAt, publishedAt: effectiveAt,
       knownAt: effectiveAt, revisionId: "1", status: "active" as const });
     const first: FsaRestrictedOriginal = { ...stamp("first", context.simulationStart), kind: "open",
@@ -516,21 +553,35 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const next: FsaRestrictedOriginal = { ...stamp("next", nextAt), kind: "open", request: {
       ...requestAt(successorPlan, civilDate(nextAt.slice(0, 10))), priorCarryover: overlapping ? null : expectedTransfer,
     } };
-    const documents = new Map([first, close, next].map(doc => [doc.eventId, doc] as const));
+    const reimbursement: FsaRestrictedOriginal = { ...stamp("reimbursement", deposit.settledAt), kind: "reimbursement", request: medicalRequest,
+      medicalProofId: paid.proofId, medicalReceiptId: paid.medicalReceiptId, expensePaymentId: paid.expensePaymentId,
+      receiptId: `fsa-cash:${encodeURIComponent(medical.sourceId)}:receipt` };
+    const secondClose: FsaRestrictedOriginal = { ...stamp("second-close", secondCloseAt), kind: "close", closeout: secondCloseout,
+      transferEvidence: secondTransferEvidence };
+    const thirdAt = overlapping ? instant("2028-01-01T00:00:00.000Z") : secondCloseAt;
+    const third: FsaRestrictedOriginal = { ...stamp("third", thirdAt), kind: "open", request: {
+      ...requestAt(thirdPlan, civilDate(thirdAt.slice(0, 10))), priorCarryover: overlapping ? null : secondTransfer,
+    } };
+    const documents = new Map([first, close, next, reimbursement, secondClose, third].map(doc => [doc.eventId, doc] as const));
     const publisherId = `selected-legacy-restricted:${overlapping}`;
     registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
       const original = documents.get(query.eventId);
       return original && { original, completeThrough: query.context.dataCutoff };
     } });
-    const stateEvents = [next, close, first].map(doc => ({ at: doc.effectiveAt, reference: {
+    const reference = (doc: FsaRestrictedOriginal, scope: typeof priorScope): FsaEventReference => ({
       version: "fsa-restricted-original/v1" as const, publisherId, eventId: doc.eventId, digest: fsaRestrictedOriginalDigest(doc),
-      scope: doc.eventId === "next" ? successorScope : priorScope,
-    } }));
+      scope,
+    });
+    const stateEvents = [third, secondClose, next, close, first].map(doc => ({ at: doc.effectiveAt,
+      reference: reference(doc, doc.eventId === "third" ? thirdScope : doc.eventId === "next" || doc.eventId === "second-close" ? successorScope : priorScope) }));
+    const actualMedical = admit({ ...medical, original: paid, deposit, request: medicalRequest, provenance: provenance(medicalRequest),
+      restricted: { reference: reference(reimbursement, successorScope), context: { runId: context.runId, eventAt: deposit.settledAt,
+        asOf: context.asOf, dataCutoff: context.dataCutoff } } });
     const selected: FsaCashInventory = { ...published, scope: { ...published.scope, run: { ...published.scope.run,
-      simulationEnd: context.simulationEnd } }, sources: [], stateEvents,
-      memberSelections: [{ personId: ids.person, status: "elected" as const, plans: [priorScope, successorScope] }] };
+      simulationEnd: context.simulationEnd } }, sources: input(actualMedical).sources, stateEvents,
+      memberSelections: [{ personId: ids.person, status: "elected" as const, plans: [priorScope, successorScope, thirdScope] }] };
     inventory.set(published.sourceId, selected);
-    const compiler = { ...request.compiler, cashFlow: { ...request.compiler.cashFlow, months: 16, simulationEnd: "2027-05-01" },
+    const compiler = { ...request.compiler, cashFlow: { ...request.compiler.cashFlow, months: 28, simulationEnd: "2028-05-01" },
       fsaCashSource: { ...request.compiler.fsaCashSource, version: "fsa-cash-run-reference/v2" as const,
         digest: fsaCashInventoryDigest(selected) } };
     const compiled = compileHouseholdKernelForRun(model, compiler, context);
@@ -540,19 +591,28 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const reference = runReference({ compiled: kernel.executable, runContext: context });
     for (const result of [summary, reference]) {
       expect(result.reachedThrough).toBe(context.simulationEnd);
-      expect(authoritativeFsaRestrictedPlan(result.state, successorScope)?.balance).toMatchObject({
+      expect(authoritativeFsaRestrictedPlan(result.state, thirdScope)?.balance).toMatchObject({
         currentRemaining: money("1000"), priorRemaining: money("100"),
       });
       expect(result.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
-      expect(result.state.identities.postedTransactionIds).toEqual([]);
-      expect(Object.keys(result.state.fsaRestrictedEvents ?? {})).toHaveLength(3);
+      expect(result.state.identities.postedTransactionIds).toHaveLength(2);
+      expect(Object.keys(result.state.fsaRestrictedEvents ?? {})).toHaveLength(6);
+      expect(Object.values(result.state.fsaRestrictedEvents ?? {}).map(proof => proof.effect)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: "close", forfeiture: money("80"), transfer: expect.objectContaining({ amount: money("100") }) }),
+        expect.objectContaining({ kind: "reimbursement", prior: money("100"), current: money("50") }),
+        expect.objectContaining({ kind: "close", forfeiture: money("850"), transfer: expect.objectContaining({ amount: money("100") }) }),
+      ]));
     }
     const application = runPersonalHouseholdForecast(model, { ...request, compiler });
     if (application.status === "unavailable") throw new Error(application.message);
     const address = application.points.at(-1)!.traceRefs.find(row => row.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
     const restored = restoreHouseholdForecastEvidence(JSON.parse(JSON.stringify(address.basis)), model);
     const replay = replayHouseholdForecastWindow(restored, summary.periods.at(-1)!.period);
-    expect(authoritativeFsaRestrictedPlan(replay.state, successorScope)?.balance.priorRemaining).toEqual(money("100"));
+    expect(authoritativeFsaRestrictedPlan(replay.state, thirdScope)?.balance.priorRemaining).toEqual(money("100"));
+    const paidMonth = summary.periods.find(period => period.period.start === instant("2027-04-01T00:00:00.000Z"))!;
+    const paidReplay = replayHouseholdForecastWindow(restored, paidMonth.period);
+    expect(authoritativeFsaRestrictedPlan(paidReplay.state, successorScope)?.balance).toMatchObject({ currentRemaining: money("950"), priorRemaining: money("0") });
+    expect(paidReplay.periods.flatMap(period => period.transactions).map(tx => tx.type)).toEqual(["fsa_medical_expense_payment", "fsa_expense_reimbursement"]);
     available = false;
     expect(() => replayHouseholdForecastWindow(restored, summary.periods.at(-1)!.period)).toThrow();
   });

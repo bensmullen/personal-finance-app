@@ -5167,6 +5167,7 @@ interface RecurringExpenseOccurrence {
   readonly provenance: ModelGeneratedFactProvenance;
   readonly traceRefs: readonly CalculationTraceRef[];
   readonly fundingPolicy: FundingPolicy;
+  readonly recognitionProof?: "household-domain-posting/v4";
 }
 
 type QualifyRecurringExpense = (expected: HouseholdPaidExpenseOriginal) => HouseholdDomainPostingEvidence;
@@ -5200,6 +5201,9 @@ function transitionRecurringExpense(state: AuthoritativeState, input: RecurringE
   };
   const evidence = original === undefined ? undefined : qualify!(original);
   if (evidence !== undefined) validateHealthPremiumExpenseAdmission(state, evidence, original!, payerId, fundingPolicy);
+  if (input.recognitionProof !== undefined && (input.recognitionProof !== "household-domain-posting/v4" ||
+      evidence === undefined || !isHealthPremiumExpenseEvidence(evidence)))
+    recurringExpenseInvalid(expenseId, "Durable unpaid recognition requires a qualified health premium original");
   registerAuthoritativeIdentity(state.identities, "generatedOccurrenceKeys", occurrenceId);
   const recognition = createIndexedRecognitionFact({ id: recognitionKey, category: "recurring_expense", amount,
     recognizedAt: at, sourceOccurrenceKey: occurrenceId, provenance, traceRefs }, state.identities.recognitionIds);
@@ -5223,7 +5227,7 @@ function transitionRecurringExpense(state: AuthoritativeState, input: RecurringE
     ? Object.fromEntries(Object.entries(state.accounts).map(([id, account]) => [id, account.cash]))
     : { [bankAccountId]: state.accounts[bankAccountId]!.cash };
   const funding = resolveFunding(proposal, obligation, fundingPolicy, balances, at);
-  const unpaidEvidence = evidence !== undefined && !isAcceptedFundingResolution(funding)
+  const unpaidEvidence = input.recognitionProof !== undefined && evidence !== undefined && !isAcceptedFundingResolution(funding)
     ? unfundedHealthPremiumEvidence(evidence, occurrenceId) : undefined;
   if (healthPremium) state = unpaidEvidence === undefined
     ? stageAccountingTransaction(state, recognitionTransaction, undefined, mixed)

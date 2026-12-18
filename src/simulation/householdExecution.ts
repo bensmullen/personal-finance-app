@@ -1719,7 +1719,7 @@ export const assertHouseholdReplayRegenerates = (
   const mixed = isMixedReplayKernel(kernel);
   const boundDebt = hasBoundConsumerDebt(kernel.executable);
   const selectedHealth = kernel.executable.participants?.some(participant => ownsFsaCashParticipant(participant) &&
-    participant.version === "health-inventory/v3") === true;
+    (participant.version === "health-inventory/v3" || participant.version === "cash-inventory/v2")) === true;
   const expected = collectHouseholdForecastSummary({ kernel, runContext }, undefined, true,
     mixed || selectedHealth ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
   const mismatch = (boundary: string): never => {

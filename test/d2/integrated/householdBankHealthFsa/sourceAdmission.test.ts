@@ -273,6 +273,7 @@ function attachPremium(kernel: ReturnType<typeof compileHouseholdKernel>, day: s
     ]),
   } };
   const result = attachAftertaxPremiums({ kernel, runContext: context, asOf: civilDate(cutoff.slice(0, 10)), request,
+    recognitionProof: "household-domain-posting/v4",
     confirmed: [{ ...confirmation, householdExpenseSource: { version: "household-expense-source/v1", bank: bankRef,
       original, beneficiary: person } }], representations: [] });
   expect(result.diagnostics).toEqual([]);
@@ -577,22 +578,31 @@ describe("S4 authoritative BANK source admission", () => {
     }
   });
 
-  it("binds the selected canonical salary and pretax premium to the signed person BANK paycheck", () => {
+  it.each([false, true])("binds the selected canonical salary and pretax premium to the signed person BANK paycheck (activation=%s)", activation => {
     const draft = createSyntheticPersonalDraft();
+    const eventId = "27900000-0000-4000-8000-000000000090";
     const salary = { ...(draft.objects.Income![0] as Record<string, import("../../../../src/model/modelVersion.js").JsonValue>),
-      amount: "1000.00", source: "employer-A", income_type: "salary", growth_model_id: null };
-    const baseModel = JSON.parse(JSON.stringify({ ...draft, objects: { ...draft.objects, Income: [salary], Expense: [],
+      amount: "1000.00", source: "employer-A", income_type: "salary", growth_model_id: null,
+      start_date: (draft.objects.Income![0] as Record<string, import("../../../../src/model/modelVersion.js").JsonValue>).start_date!,
+      ...(activation ? { related_event_id: eventId } : {}) };
+    const rawModel = JSON.parse(JSON.stringify({ ...draft, objects: { ...draft.objects, Income: [salary], Expense: [],
       Investment: [], Liability: [], Insurance: [] } })
       .replaceAll("90000000-0000-4000-8000-000000000002", household)
       .replaceAll("90000000-0000-4000-8000-000000000003", person)
       .replaceAll("90000000-0000-4000-8000-000000000004", bank)
       .replaceAll("90000000-0000-4000-8000-000000000011", context.scenarioId)
       .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"100.00"')) as PortableModelEnvelope;
+    const baseModel: PortableModelEnvelope = activation ? { ...rawModel, objects: { ...rawModel.objects,
+      Event: [{ event_id: eventId, name: "Job activation", event_type: "job_change", enabled: true, trigger_type: "scheduled",
+        start_date: salary.start_date!, scenario_id: context.scenarioId, effect_ids: [], dependencies: [], precedence: 0 }],
+      Scenario: rawModel.objects.Scenario!.map(value => ({ ...(value as Record<string, import("../../../../src/model/modelVersion.js").JsonValue>), event_ids: [eventId] })),
+    } } : rawModel;
     const compiler = { cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-02-01", months: 1,
       baseCurrency: "USD", sameInstantCashFlowOrder: "income_before_expense" as const } };
     const base = compileHouseholdKernelForRun(baseModel, compiler, context);
     if (base.status !== "compiled") throw new Error(JSON.stringify(base.diagnostics));
-    const stream = wageStreamOriginal(withoutModeledPayroll(base.value.kernel.cash!.input.incomes[0]!));
+    const stream = wageStreamOriginal({ ...withoutModeledPayroll(base.value.kernel.cash!.input.incomes[0]!),
+      ...(activation ? { employmentEvents: base.value.kernel.cash!.input.events } : {}) });
     personPremiumBank = true;
     try {
       const signed = paycheck(false, false, false, true, stream);
@@ -627,6 +637,38 @@ describe("S4 authoritative BANK source admission", () => {
         expect(result.reachedThrough).toBe(context.simulationEnd);
         expect(result.state.accounts[bank]?.cash).toEqual(money("900"));
         expect(result.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
+      }
+      if (activation && wage) {
+        // Same revision, independently amended effective employment boundary.
+        wage = { ...wage, stream: { ...wage.stream, employmentEvents: [] } };
+        expect(compileHouseholdKernelForRun(model, configured, context).status).not.toBe("compiled");
+        const rejected = runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context });
+        expect(rejected.periods).toHaveLength(0);
+        expect(rejected.state.accounts[bank]?.cash).toEqual(money("100"));
+      }
+      if (!activation && wage && health) {
+        const { health: _healthSource, ...withoutHealth } = wage;
+        const noElectionJournal = health.payroll.transaction;
+        wage = { ...withoutHealth, transaction: noElectionJournal };
+        const { health: _healthRef, ...withoutHealthRef } = source;
+        const noElectionSource = { ...withoutHealthRef, original: { ...source.original, digest: householdWageOriginalDigest(wage) } };
+        const inventory: FsaCashInventory = { ...selectedHealthInventory!, scope: {
+          ...selectedHealthInventory!.scope, modelFingerprint: modeledPayrollKey(baseModel) }, healthPremiums: {
+          request: { ...request, coverages: [] }, policies: [], events: [], modeledSalaries: [],
+          wages: [{ incomeId: stream.id, incomeFingerprint: modeledPayrollKey(baseModel.objects.Income![0]!),
+            source: noElectionSource, context: { eventId, eventAt, personId, bankAccountId } }],
+        } };
+        selectedHealthInventory = inventory;
+        const noElection = compileHouseholdKernelForRun(baseModel, { ...configured, fsaCashSource: { ...configured.fsaCashSource,
+          digest: fsaCashInventoryDigest(inventory) } }, context);
+        if (noElection.status !== "compiled") throw new Error(JSON.stringify(noElection.diagnostics));
+        for (const result of [runHouseholdForecastSummary({ kernel: noElection.value.kernel, runContext: context }),
+          runReference({ compiled: noElection.value.kernel.executable, runContext: context })]) {
+          expect(result.reachedThrough).toBe(context.simulationEnd);
+          expect(result.state.accounts[bank]?.cash).toEqual(money("1100"));
+          expect(result.state.d2PostedTransactions?.[noElectionJournal.id]?.transaction).toEqual(noElectionJournal);
+          expect(Object.keys(result.state.fsaRestrictedEvents ?? {})).toHaveLength(0);
+        }
       }
     } finally {
       selectedHealthInventory = undefined;
