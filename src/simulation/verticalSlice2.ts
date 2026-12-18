@@ -72,8 +72,8 @@ import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "./payrollContributions.js";
 import type { PayrollWithholdingElection, PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { qualifyHouseholdExpense, type HouseholdExpenseSourceRef } from "./d2/integration/householdBank/expenses.js";
-import { qualifyHouseholdWage, selectHouseholdWageOccurrence, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
-import { assertModeledIncomeSources, modeledIncomeFingerprintInput, modeledPayrollOccurrence, type ModeledPayrollReference } from "./d2/integration/householdWages/modeledPayroll.js";
+import { assertIncomeSources, qualifyHouseholdWage, selectHouseholdWageOccurrence, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
+import { modeledIncomeFingerprintInput, modeledPayrollOccurrence, type ModeledPayrollReference } from "./d2/integration/householdWages/modeledPayroll.js";
 
 export type HouseholdId = DomainId<"household">;
 export type PersonId = DomainId<"person">;
@@ -555,7 +555,7 @@ export const prepareVerticalSlice2Period = (
 ): PreparedVerticalSlice2Period => {
   const request: VerticalSlice2RunInput = { runContext, openingState: currentState, input, months: 1, primitiveState: currentPrimitiveState };
   validateInput(request, [period], true);
-  assertModeledIncomeSources(input, currentState, runContext);
+  assertIncomeSources(input, currentState, runContext);
   const eventResult = executePeriodWorkCandidate({ period, runContext, openingState: currentState, primitiveState: currentPrimitiveState, work: eventWork(request, period) });
   const eventOutputs = new Map(eventResult.primitiveOutputs.map((output) => [output.workId, output.output]));
   const occurrences: PreparedVerticalSlice2Occurrence[] = [];
@@ -906,7 +906,7 @@ const runVerticalSlice2Internal = (request: VerticalSlice2InternalRunInput): Ver
   const runDiagnostics: ValidationIssue[] = [];
   for (const targetPeriod of periods) {
     try {
-      assertModeledIncomeSources(request.input, committedState, request.runContext);
+      assertIncomeSources(request.input, committedState, request.runContext);
       const events = executePeriodWorkCandidate({ period: targetPeriod, runContext: request.runContext,
         openingState: committedState, primitiveState: committedPrimitiveState, work: eventWork(request, targetPeriod) });
       const candidate = executeCashFlowPeriodCandidate(request, targetPeriod, events);

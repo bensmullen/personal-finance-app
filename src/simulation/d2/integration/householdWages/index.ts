@@ -1,6 +1,6 @@
 import type { AccountingTransaction } from "../../../../accounting/index.js";
 import { failValidation, issueCodes } from "../../../../diagnostics/index.js";
-import { registerHouseholdEconomicOriginalAuthority, type HouseholdBankEventContext, type HouseholdDomainPostingEvidence,
+import { registerHouseholdEconomicOriginalAuthority, type AuthoritativeState, type HouseholdBankEventContext, type HouseholdDomainPostingEvidence,
   type HouseholdEconomicOriginalReference } from "../../../../state/index.js";
 import { instant, utcMonthlyOccurrences, utcMonthlyPeriods, type Instant, type Period } from "../../../../time/index.js";
 import type { Money } from "../../../../values/index.js";
@@ -9,7 +9,8 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { domainId } from "../../../../identity/index.js";
 import { qualifyHouseholdBankRoute } from "../householdBank/index.js";
-import type { RecurringIncomeStream } from "../../../verticalSlice2.js";
+import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
+import { qualifyModeledPayroll } from "./modeledPayroll.js";
 import { qualifyHouseholdPayrollHealth, type HouseholdPayrollHealthSource } from "../../health/premiums/payrollBinding/index.js";
 import { qualifyFsaRestrictedEvent } from "../../../../state/index.js";
 import type { FsaEventReference } from "../healthShared/contracts.js";
@@ -93,6 +94,28 @@ export function assertQualifiedEmploymentEvents(stream: RecurringIncomeStream, h
     personId: domainId("person", stream.ownerId), bankAccountId: stream.depositAccountId, direction: "credit",
     eventAt, eventId: `tx:recognition:income:${stream.id}:${eventAt}`,
   });
+}
+
+/** Validate issued income and event economics before period preparation. */
+export function assertIncomeSources(input: VerticalSlice2Input, state: AuthoritativeState, context: RunContext): void {
+  for (const stream of input.incomes) {
+    if (stream.modeledPayroll === undefined && stream.activationEventId === undefined &&
+        stream.terminationEventId === undefined && stream.employmentEvents === undefined &&
+        !input.events.some(event => event.targetId === stream.id)) continue;
+    const events = input.events.filter(event => event.targetId === stream.id);
+    if (stream.householdWageSource !== undefined) {
+      assertQualifiedEmploymentEvents(stream, input.householdId, context, events);
+      continue;
+    }
+    if (stream.modeledPayroll === undefined && stream.activationEventId === undefined &&
+        !events.some(event => event.kind === "activation")) continue;
+    const activation = events.find(event => event.kind === "activation");
+    const source = qualifyModeledPayroll(stream, input.householdId, state.accounts[stream.depositAccountId], context);
+    if (!same(source.events ?? [], events) ||
+        activation !== undefined && (source.nonSalaryType !== undefined || stream.activationEventId !== activation.id))
+      failValidation({ severity: "error", code: issueCodes.verticalSlice2InputInvalid,
+        entityType: "vertical_slice_2", message: "MODELED_PAYROLL_NOT_ADMITTED" });
+  }
 }
 function sourceRead<T>(fn: () => T): T { try { return fn(); } catch { return invalid(); } }
 /** Stable publication commitment. Distinct installment journals are freshly

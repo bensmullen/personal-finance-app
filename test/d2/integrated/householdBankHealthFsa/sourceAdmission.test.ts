@@ -642,9 +642,12 @@ describe("S4 authoritative BANK source admission", () => {
         // Same revision, independently amended effective employment boundary.
         wage = { ...wage, stream: { ...wage.stream, employmentEvents: [] } };
         expect(compileHouseholdKernelForRun(model, configured, context).status).not.toBe("compiled");
-        const rejected = runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context });
-        expect(rejected.periods).toHaveLength(0);
-        expect(rejected.state.accounts[bank]?.cash).toEqual(money("100"));
+        for (const rejected of [runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
+          runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
+          expect(rejected.periods).toHaveLength(0);
+          expect(rejected.state.accounts[bank]?.cash).toEqual(money("100"));
+          expect(canonicalSerialize(rejected.state)).toBe(canonicalSerialize(actual.value.executable.reconciledOpeningState));
+        }
       }
       if (!activation && wage && health) {
         const { health: _healthSource, ...withoutHealth } = wage;
@@ -748,7 +751,8 @@ describe("S4 authoritative BANK source admission", () => {
         grossOrNet: "gross", start: "2026-01-01", eligibility: [],
         residence: [{ state_jurisdiction: "TEST:RESIDENCE", effective_date: "2026-01-01" }],
         work: [{ state_jurisdiction: "TEST:SERVICE", effective_date: "2026-01-01", allocation: "1" }] }],
-      payrollWithholding: stream.payrollWithholding, eligibility: [], diagnostics: [], payments: [], settlements: [],
+      ...(stream.payrollWithholding === undefined ? {} : { payrollWithholding: stream.payrollWithholding }),
+      eligibility: [], diagnostics: [], payments: [], settlements: [],
       fundingPolicy: createFundingPolicy({ id: fundingPolicyId("s4-tax"), orderedSources: [{ kind: "cash_account", accountId: bank }],
         allowPartial: false, insufficientFundsBehavior: "unfunded" }), refundAccountId: bank,
     });

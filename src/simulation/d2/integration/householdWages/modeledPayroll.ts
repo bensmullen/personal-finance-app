@@ -1,5 +1,5 @@
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
-import type { AccountState, AuthoritativeState } from "../../../../state/index.js";
+import type { AccountState } from "../../../../state/index.js";
 import { assertRunContext, canonicalSerialize, runId, type RunContext } from "../../../run.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { evaluatePrimitive, primitiveEvaluationContext } from "../../../../primitives/index.js";
@@ -7,7 +7,6 @@ import { generatedOccurrenceKey } from "../../../../identity/index.js";
 import { instant, utcCalendarMonthDifference, utcMonthlyOccurrences, type Instant, type Period } from "../../../../time/index.js";
 import { Money, RateBasis, RoundingPolicy } from "../../../../values/index.js";
 import { failValidation, issueCodes } from "../../../../diagnostics/index.js";
-import { assertQualifiedEmploymentEvents } from "./index.js";
 
 /** Portable address; neither source authentication nor a D2 original. */
 export interface ModeledPayrollReference {
@@ -97,27 +96,6 @@ export interface ModeledPayrollOccurrence {
   readonly period: Period;
   readonly occurrenceId: string;
   readonly gross: import("../../../../values/index.js").Money;
-}
-
-/** Validate issued income and event economics before period preparation. */
-export function assertModeledIncomeSources(input: VerticalSlice2Input,
-  state: AuthoritativeState, context: RunContext): void {
-  for (const stream of input.incomes) {
-    if (stream.modeledPayroll === undefined && stream.activationEventId === undefined &&
-        stream.terminationEventId === undefined && stream.employmentEvents === undefined &&
-        !input.events.some(event => event.targetId === stream.id)) continue;
-    const events = input.events.filter(event => event.targetId === stream.id);
-    if (stream.householdWageSource !== undefined) {
-      assertQualifiedEmploymentEvents(stream, input.householdId, context, events);
-      continue;
-    }
-    if (stream.modeledPayroll === undefined && stream.activationEventId === undefined &&
-        !events.some(event => event.kind === "activation")) continue;
-    const activation = events.find(event => event.kind === "activation");
-    const source = qualifyModeledPayroll(stream, input.householdId, state.accounts[stream.depositAccountId], context);
-    if (canonicalSerialize(source.events ?? []) !== canonicalSerialize(events) ||
-        activation !== undefined && (source.nonSalaryType !== undefined || stream.activationEventId !== activation.id)) reject();
-  }
 }
 
 // Tokens are local to one evaluated occurrence. References survive snapshots;
