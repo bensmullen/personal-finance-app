@@ -4162,6 +4162,11 @@ export function authoritativeFsaRestrictedPlan(state: AuthoritativeState, scope:
     unreserved: { current: balance.currentRemaining.minus(reservations.current), prior: balance.priorRemaining.minus(reservations.prior) } };
 }
 
+export function authoritativeFsaRestrictedEvent(state: AuthoritativeState, reference: FsaEventReference): FsaRestrictedProof | undefined {
+  validateFsaRestrictedHistory(state);
+  return state.fsaRestrictedEvents?.[fsaEventKey(reference)];
+}
+
 export function authoritativeFsaOpeningTransfer(state: AuthoritativeState, transferId: string) {
   validateFsaRestrictedHistory(state);
   const index = fsaRestrictedIndexes.get(state);
