@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import { applyAccountingTransactionAtomically, applyD2SettlementAtomically, cloneAuthoritativeState,
-  applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState, materializeExecutionState,
+  applyFsaRestrictedStateEventAtomically, applyRestrictedFsaMedicalOriginalAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState, materializeExecutionState,
   requalifyD2SettlementReceiptHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { domainId } from "../../../../src/identity/index.js";
@@ -81,6 +81,65 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("holds an exact pending lot without a BANK payment and consumes it once after actual funding", () => {
+    const { state, context } = fixture();
+    const raw = source("pending-lot");
+    const claim = raw.request.receipts[0]!;
+    if (claim.reimbursement?.status !== "settled" || !claim.decision) throw new Error("Expected approved original");
+    const approved = civilDate("2026-01-09");
+    const approvedAt = at(approved);
+    const paidClaim: FsaReceipt = { ...claim, incurredAt: approved, submittedAt: approved,
+      decision: { ...claim.decision, decidedAt: approved }, reimbursement: { ...claim.reimbursement, adjudicatedAt: approved } };
+    const pending: FsaReceipt = { ...paidClaim, payment: { status: "unpaid" }, reimbursement: {
+      ...claim.reimbursement, adjudicatedAt: approved, status: "pending", settlementId: null, settledAt: null,
+    } };
+    const opening: FsaRestrictedOriginal = { kind: "open", eventId: "pending-opening", revisionId: "1", status: "active",
+      effectiveAt: approvedAt, publishedAt: approvedAt, knownAt: approvedAt, request: { ...raw.request,
+        evaluatedAt: approved, historyThrough: approved, receipts: [pending] } };
+    const docs = new Map<string, FsaRestrictedOriginal>([[opening.eventId, opening]]);
+    const publisherId = "439-pending-lot";
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
+      const original = docs.get(query.eventId);
+      return original && { original, completeThrough: query.context.dataCutoff };
+    } });
+    const { householdId, personId, employerId, planId, planYearId } = raw.original;
+    const reference = (doc: FsaRestrictedOriginal): FsaEventReference => ({ version: "fsa-restricted-original/v1", publisherId,
+      eventId: doc.eventId, digest: fsaRestrictedOriginalDigest(doc), scope: { householdId, personId, employerId, planId, planYearId } });
+    applyFsaRestrictedStateEventAtomically(state, reference(opening), { ...context, eventAt: approvedAt });
+    expect(authoritativeFsaRestrictedPlan(state, raw.original)).toMatchObject({
+      balance: { currentRemaining: money("2000") }, reservations: { current: money("1000"), prior: money("0") },
+      unreserved: { current: money("1000") },
+    });
+    expect(state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    expect(Object.keys(state.d2PostedTransactions ?? {})).toHaveLength(0);
+    const closeAt = at("2027-04-01");
+    const close: FsaRestrictedOriginal = { kind: "close_no_transfer", eventId: "omitted-pending", revisionId: "1", status: "active",
+      effectiveAt: closeAt, publishedAt: closeAt, knownAt: closeAt, request: { ...raw.request, receipts: [],
+        evaluatedAt: civilDate("2027-04-01"), historyThrough: civilDate("2027-04-01") } };
+    docs.set(close.eventId, close);
+    const reserved = canonicalSerialize(state);
+    expect(() => applyFsaRestrictedStateEventAtomically(state, reference(close), { ...context, eventAt: closeAt })).toThrow();
+    expect(canonicalSerialize(state)).toBe(reserved);
+    const request = { ...raw.request, receipts: [paidClaim] };
+    const event: FsaRestrictedOriginal = { kind: "reimbursement", eventId: "pending-settlement", revisionId: "1", status: "active",
+      effectiveAt: raw.deposit.settledAt, publishedAt: raw.deposit.settledAt, knownAt: raw.deposit.settledAt, request,
+      medicalProofId: raw.original.proofId, medicalReceiptId: raw.original.medicalReceiptId, expensePaymentId: raw.original.expensePaymentId,
+      receiptId: `fsa-cash:${encodeURIComponent(raw.sourceId)}:receipt` };
+    docs.set(event.eventId, event);
+    const s = admit({ ...raw, request, provenance: provenance(request), original: { ...raw.original, incurredAt: approvedAt },
+      restricted: { reference: reference(event), context: { runId: context.runId, eventAt: event.effectiveAt,
+        asOf: context.asOf, dataCutoff: context.dataCutoff } } });
+    applyRestrictedFsaMedicalOriginalAtomically(state, originalTransaction(s), originalRegistration(s), context);
+    expect(state.accounts[ids.bank]?.cash).toEqual(money("500"));
+    const receipt = qualifyFsaCashSource(s, context);
+    expect(applyD2SettlementAtomically(state, receipt, context).status).toBe("committed");
+    expect(applyD2SettlementAtomically(state, receipt, context).status).toBe("already_committed");
+    expect(state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+    expect(authoritativeFsaRestrictedPlan(state, raw.original)).toMatchObject({ balance: { currentRemaining: money("1000") },
+      reservations: { current: money("0"), prior: money("0") } });
+    expect(authoritativeFsaRestrictedPlan(createAuthoritativeState(state), raw.original)?.reservations.current).toEqual(money("0"));
+  });
+
   it("requires the funded original, then uses $200 of $1000 uniform restricted entitlement", () => {
     const { state, context } = fixture();
     const initial = source("restricted", "200", "2026-01-10", "2026-02-15");
@@ -124,6 +183,9 @@ describe("#202 independently source-qualified FSA physical cash", () => {
       expect(authoritativeFsaRestrictedPlan(state, original)?.balance.currentRemaining).toEqual(money("800"));
     const missing = { ...result.state, d2PostedTransactions: {} };
     expect(() => authoritativeFsaRestrictedPlan(missing, original)).toThrow();
+    const changedIndexedRoot = cloneAuthoritativeState(result.state);
+    changedIndexedRoot.d2PostedTransactions = {};
+    expect(() => authoritativeFsaRestrictedPlan(changedIndexedRoot, original)).toThrow();
   });
   it("binds a cash-only canonical forecast and replays the reimbursement month through the application", () => {
     const raw = createSyntheticPersonalDraft();
@@ -149,9 +211,14 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     } };
     const result = runPersonalHouseholdForecast(model, request);
     if (result.status === "unavailable") throw new Error(result.message);
-    expect(result.status, JSON.stringify(result.diagnostics)).toBe("completed");
+    expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
+    expect(result.diagnostics.every(d => d.severity !== "error")).toBe(true);
+    expect(result.reachedThrough).toBe(context.simulationEnd);
     expect(result.requiresHealthSourceObservation).toBe(true);
     expect(result.points.map(point => point.cash.amount)).toEqual(["500", "1500"]);
+    expect(result.points.at(-1)?.outputCapabilities).toMatchObject({
+      fsaCashSettlement: { status: "complete" }, fsaPayrollTax: { status: "incomplete" },
+    });
     const coldPoint = structuredClone(result.points[1]!);
     expect(inspectMonthlyMoney(coldPoint, model)).toMatchObject({ income: "0", cashChange: "1000", unallocated: "1000",
       health: { medicalPaid: "0", medicalReimbursed: "1000", netMedicalCashUse: "-1000" } });
@@ -177,16 +244,26 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const detail = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
     const reference = runReference({ compiled: kernel.executable, runContext: f.context });
     for (const result of [summary, detail, reference]) {
-      expect(result.status, JSON.stringify(result.diagnostics)).toBe("completed");
+      expect(result.status, JSON.stringify(result.diagnostics)).toBe("incomplete");
+      expect(result.diagnostics.every(d => d.severity !== "error")).toBe(true);
+      expect(result.reachedThrough).toBe(f.context.simulationEnd);
       expect(result.periods).toHaveLength(2);
+      expect(result.outputCapabilities).toMatchObject({
+        fsaCashSettlement: { status: "complete" }, fsaPayrollTax: { status: "incomplete" },
+      });
       expect(result.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+      expect(Object.values(result.state.d2PostedTransactions ?? {}).map(p => p.transaction.type).sort()).toEqual([
+        "fsa_expense_reimbursement", "fsa_medical_expense_payment",
+      ]);
+      expect(Object.keys(result.state.d2SettlementReceipts ?? {})).toHaveLength(1);
     }
     expect(reference.periods.map(p => p.transactions.map(tx => tx.type))).toEqual([
       ["fsa_medical_expense_payment"], ["fsa_expense_reimbursement"],
     ]);
     const selected = detail.periods[1]!.period;
     const artifact = createPortableHouseholdReplayArtifact(summary);
-    const restored = restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)));
+    const portable = JSON.parse(JSON.stringify(artifact));
+    const restored = restorePortableHouseholdReplayArtifact(portable);
     for (const forecast of [summary, restored]) {
       const replay = replayHouseholdForecastWindow(forecast, selected);
       expect(replay.periods).toEqual(detail.periods.slice(1));
@@ -195,8 +272,14 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const foreign = { ...f.context, runId: domainId("run", "43910000-0000-4000-8000-000000000099") };
     expect(() => runHouseholdKernel({ kernel, runContext: foreign })).toThrow(/different run boundary/);
     expect(() => runReference({ compiled: kernel.executable, runContext: foreign })).toThrow(/different run boundary/);
+    for (const changed of [{ ...f.context, dataCutoff: at("2029-12-30") },
+      { ...f.context, simulationEnd: instant("2026-04-01T00:00:00.000Z") }]) {
+      expect(() => runHouseholdKernel({ kernel, runContext: changed })).toThrow();
+      expect(() => runReference({ compiled: kernel.executable, runContext: changed })).toThrow();
+    }
     inventory.set(published.sourceId, { ...published, sources: [] });
     expect(() => replayHouseholdForecastWindow(summary, selected)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(portable)).toThrow();
     expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
   });
 

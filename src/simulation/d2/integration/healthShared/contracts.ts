@@ -64,6 +64,16 @@ export interface QualifiedFsaPayroll {
   readonly contributions: FsaOriginalPaycheck["contributions"];
 }
 
+export interface QualifiedFsaPendingClaim {
+  readonly medicalProofId: string;
+  readonly medicalReceiptId: string;
+  readonly expensePaymentId: string | null;
+  readonly claimId: string;
+  readonly adjudicatedAt: string;
+  readonly current: Money;
+  readonly prior: Money;
+}
+
 export interface QualifiedFsaEvent {
   readonly planDigest: string;
   readonly legacyPlanDigest?: string;
@@ -78,6 +88,7 @@ export interface QualifiedFsaEvent {
   readonly paidTimes?: readonly { readonly expensePaymentId: string; readonly occurredAt: Instant }[];
   readonly payroll?: QualifiedFsaPayroll;
   readonly reservations?: { readonly current: Money; readonly prior: Money };
+  readonly pendingClaims: readonly QualifiedFsaPendingClaim[];
   readonly adjudicatedAt?: string;
   readonly successor?: {
     readonly planDigest: string;
@@ -86,6 +97,7 @@ export interface QualifiedFsaEvent {
     readonly paidOriginals: QualifiedFsaEvent["paidOriginals"];
     readonly paidTimes: NonNullable<QualifiedFsaEvent["paidTimes"]>;
     readonly reservations: NonNullable<QualifiedFsaEvent["reservations"]>;
+    readonly pendingClaims: QualifiedFsaEvent["pendingClaims"];
   };
 }
 

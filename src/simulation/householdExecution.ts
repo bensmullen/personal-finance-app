@@ -1675,13 +1675,18 @@ const collectHouseholdForecastSummary = (
   } finally {
     performance.finish();
   }
+  const committedRoot = forecastTerminalRoots.get(forecast.replay)!;
   if (!privateComparison) {
-    observeFsaCashRunSources(kernel.executable.participants, runContext);
-  }
-  if (!privateComparison && (verifyMedicareRelease || verifyConsumerDebtRelease)) {
-    verifyMedicareRelease?.();
-    verifyConsumerDebtRelease?.();
-    observeAuthoritativeSourceHistory(forecastTerminalRoots.get(forecast.replay)!, runContext);
+    if (committedRoot.fsaRestrictedEvents !== undefined && !isMixedReplayKernel(kernel)) {
+      observeForecastSourceRoot(forecast);
+    } else {
+      observeFsaCashRunSources(kernel.executable.participants, runContext);
+      if (verifyMedicareRelease || verifyConsumerDebtRelease || committedRoot.fsaRestrictedEvents !== undefined) {
+        verifyMedicareRelease?.();
+        verifyConsumerDebtRelease?.();
+        observeAuthoritativeSourceHistory(committedRoot, runContext);
+      }
+    }
   }
   return forecast;
 };
@@ -1692,7 +1697,10 @@ export const runHouseholdForecastSummary = (
   observer?: PerformanceObserver,
 ): HouseholdForecastSummaryResult => {
   const forecast = collectHouseholdForecastSummary(request, observer);
-  if (!isMixedReplayKernel(forecast.replay.kernel)) observeHouseholdForecastSources(forecast);
+  // Preserve the legacy source-release path. Restricted history was already
+  // observed by the collector after the last performance callback.
+  if (!isMixedReplayKernel(forecast.replay.kernel) && forecastTerminalRoots.get(forecast.replay)?.fsaRestrictedEvents === undefined)
+    observeHouseholdForecastSources(forecast);
   return forecast;
 };
 

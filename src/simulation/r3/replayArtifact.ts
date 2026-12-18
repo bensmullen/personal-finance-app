@@ -34,6 +34,7 @@ import { validateSsaMedicareReplayHistory } from "../d2/integration/ssaMedicare/
 import type { MedicareRouteMonthDescriptor } from "../d2/integration/medicareRoutes/index.js";
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { ownsFsaCashParticipant, ownsRunBoundFsaCash } from "../d2/integration/fsaCash/index.js";
+import { observeFsaCashRunSources } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
 import "../d2/integration/b1Shared/helocDraw.js";
@@ -798,6 +799,7 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
         qualifyModelBasis(cached.modeledPayroll, kernel.executable, runContext, independentSource);
         recheckSsa();
         cached.recheckFixedLoans?.();
+        observeFsaCashRunSources(kernel.executable.participants, runContext);
         observeAuthoritativeSourceHistory(cached.sourceHistoryState, runContext);
       }
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);

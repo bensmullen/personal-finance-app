@@ -26,7 +26,7 @@ import { sha256 } from "../rules/tax/t1b/contentIdentity.js";
 import type { MedicareRouteMonthDescriptor } from "../simulation/d2/integration/medicareRoutes/monthDescriptor.js";
 import type { MedicareRouteRunScopeReference, MedicareRouteRunSelection } from "../simulation/d2/integration/medicareRoutes/runScope.js";
 import type { RunContext } from "../simulation/run.js";
-import type { FsaEventContext, FsaEventReference, FsaRestrictedBalance, FsaRestrictedProof,
+import type { FsaEventContext, FsaEventReference, FsaRestrictedBalance, FsaRestrictedEffect, FsaRestrictedProof,
   QualifyFsaEvent, QualifiedFsaEvent } from "../simulation/d2/integration/healthShared/contracts.js";
 
 /** Source-owner lookup addresses; neither these values nor their fingerprint
@@ -3137,6 +3137,11 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
   const pendingClaimIds = new Set(existing?.pendingClaimIds);
   const pendingSettlementIds = new Set(existing?.pendingSettlementIds);
   const historyMeter = existing?.historyMeter ?? suppliedHistoryMeter;
+  if (opening.fsaRestrictedEvents !== undefined) {
+    try { historyMeter?.({ executionStateIndexRebuilds: existing === undefined ? 1 : 0,
+      executionStateIndexForks: existing !== undefined ? 1 : 0 }); }
+    catch { /* Engineering observation cannot affect execution. */ }
+  }
   const updateClaim = (key: string, previous: ObligationOrRight | undefined, next: ObligationOrRight | undefined): void => {
     if (expenseOutstanding.amount !== undefined) {
       if (previous?.category === "expense_payable") expenseOutstanding.amount = expenseOutstanding.amount.minus(previous.outstandingAmount);
@@ -3299,11 +3304,11 @@ export const createAuthoritativeState = (draft: AuthoritativeStateDraft = {}): A
   validateSsaMedicarePayments(state, source);
   validateD2PostingHistory(state, source);
   validateD2SettlementReceipts(state);
-  validateFsaRestrictedHistory(state);
+  validateFsaRestrictedHistory(state, true);
   if (source === undefined) {
     reconcileClaimIdentityHistory(state);
     validateAuthoritativeState(state);
-    return retainMedicareBoundaryScope(draft, state);
+    return retainMedicareBoundaryScope(draft, state.fsaRestrictedEvents === undefined ? state : forkIndexedExecutionState(state));
   }
   assertExactMedicareClaimHistory(state);
   const indexed = forkIndexedExecutionState(state, undefined, true, source);
@@ -3319,7 +3324,12 @@ export const createAuthoritativeState = (draft: AuthoritativeStateDraft = {}): A
 /** Materialize a live execution root for a caller that separately observes
  * its sources at release. Cold imports always use createAuthoritativeState. */
 export const materializeExecutionState = (state: AuthoritativeState): AuthoritativeState => {
-  if (!executionStateIndexes.has(state)) return retainMedicareBoundaryScope(state, createAuthoritativeState(state));
+  if (!executionStateIndexes.has(state)) {
+    const validated = createAuthoritativeState(state);
+    if (state.fsaRestrictedEvents === undefined || !executionStateIndexes.has(validated))
+      return retainMedicareBoundaryScope(state, validated);
+    state = validated;
+  }
   validateAuthoritativeState(state);
   const materialized = copyAuthoritativeState(state);
   reconcileClaimIdentityHistory(materialized);
@@ -3429,7 +3439,7 @@ function validateState(state: AuthoritativeState, transactionId?: string, source
   validateD2PostingHistory(state, source);
   validateRetirementDistributions(state);
   validateD2SettlementReceipts(state);
-  validateFsaRestrictedHistory(state);
+  validateFsaRestrictedHistory(state, true);
   const validatedSsa = validateSsaMedicarePayments(state, source);
   const execution = executionStateIndexes.get(state), priorResources = execution?.validatedResources;
   const resourceRoots = Object.fromEntries((["accounts", "positions", "contributions", "contingentPositions"] as const)
@@ -3720,11 +3730,13 @@ interface FsaPlanHistory {
   readonly incomingClose?: FsaRestrictedProof;
   readonly funding: PersistentStringIndex<QualifiedFsaEvent["postedFunding"][number]>;
   readonly claims: PersistentStringIndex<QualifiedFsaEvent["settledClaims"][number]>;
+  readonly pendingClaims: ReadonlyMap<string, QualifiedFsaEvent["pendingClaims"][number]>;
 }
 interface FsaRestrictedIndex {
   readonly records: PersistentStringIndex<object>;
   readonly plans: PersistentStringIndex<FsaPlanHistory>;
   readonly aliases: PersistentStringIndex<string>;
+  readonly pendingAliases: PersistentStringIndex<string>;
   readonly transfers: PersistentStringIndex<FsaRestrictedProof>;
   readonly transferDestinations: PersistentStringIndex<string>;
   readonly bankScopes: PersistentStringIndex<string>;
@@ -3780,6 +3792,48 @@ function matchesFsaPaidPrefix(paid: FsaPaidHistory | undefined, at: Instant,
       return archived !== undefined && (includeAt ? archived.at <= at : archived.at < at) &&
         (instants === undefined || instants.get(row.expensePaymentId) === archived.at) && samePaymentValue(archived.original, row);
     });
+}
+
+function reconcileFsaPendingClaims(index: FsaRestrictedIndex, scope: string, prior: FsaPlanHistory | undefined,
+  qualified: Pick<QualifiedFsaEvent, "pendingClaims" | "reservations" | "adjudicatedAt">,
+  effect?: FsaRestrictedEffect, opening?: FsaRestrictedProof): FsaPlanHistory["pendingClaims"] {
+  const pending = new Map(qualified.pendingClaims.map(row => [row.medicalProofId, row]));
+  const aliases = (row: QualifiedFsaEvent["pendingClaims"][number]) => new Set([
+    row.medicalProofId, row.medicalReceiptId, row.claimId, ...(row.expensePaymentId === null ? [] : [row.expensePaymentId]),
+  ]);
+  if (pending.size !== qualified.pendingClaims.length) fsaInvalid("Duplicate pending FSA approval");
+  for (const [id, before] of prior?.pendingClaims ?? []) {
+    const after = pending.get(id);
+    if (after) {
+      if (!samePaymentValue({ ...before, expensePaymentId: after.expensePaymentId }, after) ||
+          before.expensePaymentId !== null && before.expensePaymentId !== after.expensePaymentId)
+        fsaInvalid("Pending FSA approval or lot allocation changed");
+    } else {
+      if (effect?.kind !== "reimbursement" || effect.medicalProofId !== id || effect.medicalReceiptId !== before.medicalReceiptId ||
+          effect.claimId !== before.claimId || before.expensePaymentId !== null && effect.expensePaymentId !== before.expensePaymentId ||
+          qualified.adjudicatedAt !== before.adjudicatedAt || !effect.current.equals(before.current) || !effect.prior.equals(before.prior))
+        fsaInvalid("Pending FSA approval disappeared without its exact actual reimbursement");
+      for (const alias of aliases(before)) index.pendingAliases.delete(alias);
+    }
+  }
+  let current = restrictedZero, previous = restrictedZero;
+  for (const row of pending.values()) {
+    if (!exactRestricted(row.current) || !exactRestricted(row.prior) || !row.current.plus(row.prior).isPositive() ||
+        row.prior.isPositive() && (!opening || row.adjudicatedAt <= opening.context.eventAt.slice(0, 10)))
+      fsaInvalid("Pending FSA approval requires actual available lots");
+    current = current.plus(row.current);
+    previous = previous.plus(row.prior);
+    const owner = JSON.stringify([scope, row.medicalProofId]);
+    for (const alias of aliases(row)) {
+      const existing = index.pendingAliases.get(alias);
+      if (!householdToken(alias) || index.aliases.has(alias) || existing !== undefined && existing !== owner)
+        fsaInvalid("Pending FSA original or claim reused");
+      index.pendingAliases.set(alias, owner);
+    }
+  }
+  if (!current.equals(qualified.reservations?.current ?? restrictedZero) || !previous.equals(qualified.reservations?.prior ?? restrictedZero))
+    fsaInvalid("Pending FSA approval amounts differ from reservations");
+  return pending;
 }
 
 function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestrictedIndex, proof: FsaRestrictedProof,
@@ -3884,6 +3938,7 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
           fsaInvalid("FSA carryover requires the exact active successor history at actual close");
         index.plans.set(destination, { ...successor, openingTransferId: effect.transfer.transferId, incomingClose: proof,
           reservations: witness!.reservations,
+          pendingClaims: reconcileFsaPendingClaims(index, destination, successor, witness!),
           balance: { ...successor.balance, priorRemaining: effect.transfer.amount } });
         aliases.push(JSON.stringify(["use-transfer", effect.transfer.transferId]));
       } else if (witness?.postedFunding.length || witness?.settledClaims.length || witness?.paidOriginals.length ||
@@ -3901,23 +3956,32 @@ function admitFsaRestrictedEffect(state: AuthoritativeState, index: FsaRestricte
   if (!exactRestricted(reservations.current) || !exactRestricted(reservations.prior) ||
       reservations.current.compare(expected.currentRemaining) > 0 || reservations.prior.compare(expected.priorRemaining) > 0)
     fsaInvalid("FSA pending approvals exceed the actual unconsumed lots");
+  const pendingClaims = reconcileFsaPendingClaims(index, scope, prior, qualified, effect, opening ?? undefined);
   for (const alias of new Set(aliases)) {
-    if (!householdToken(alias) || index.aliases.has(alias)) fsaInvalid("FSA authorization, original or claim reused");
+    if (!householdToken(alias) || index.aliases.has(alias) || index.pendingAliases.has(alias)) fsaInvalid("FSA authorization, original or claim reused");
     index.aliases.set(alias, fsaEventKey(reference));
   }
   index.plans.set(scope, { head: proof, balance: proof.balance, reservations, planDigest: qualified.planDigest,
     openingTransferId: transfer?.transferId ?? null, ...(prior?.incomingClose ? { incomingClose: prior.incomingClose } : {}),
-    funding, claims });
+    funding, claims, pendingClaims });
 }
 
-function validateFsaRestrictedHistory(state: AuthoritativeState): void {
+function validateFsaRestrictedHistory(state: AuthoritativeState, dependenciesValidated = false): void {
   // Public materialization intentionally drops process-local indexes. Rebuild
   // the canonical posting and receipt dependencies before admitting lot history.
-  if (!d2PostingHistories.has(state)) validateD2PostingHistory(state);
-  if (!d2ReceiptHistories.has(state)) validateD2SettlementReceipts(state);
+  if (!dependenciesValidated) {
+    validateD2PostingHistory(state);
+    validateD2SettlementReceipts(state);
+  }
   const prior = fsaRestrictedIndexes.get(state);
   const records = checkpointIndex(state, "fsaRestrictedEvents");
-  const changes = records.changesSince(prior?.records ?? new PersistentStringIndex<object>()).changes;
+  const recordDelta = records.changesSince(prior?.records ?? new PersistentStringIndex<object>());
+  const changes = recordDelta.changes;
+  if (state.fsaRestrictedEvents !== undefined) {
+    try { executionStateIndexes.get(state)?.historyMeter?.({ fsaRestrictedHistoryEntriesChecked: changes.length,
+      fsaRestrictedHistoryNodesVisited: recordDelta.visitedNodes }); }
+    catch { /* Engineering observation cannot affect execution. */ }
+  }
   const identities = (identityIndexes.get(state.identities)?.externalIdempotencyKeys ??
     new PersistentStringIndex(state.identities.externalIdempotencyKeys.map(id => [id, id] as const))).fork();
   const identityChanges = identities.changesSince(prior?.identities ?? new PersistentStringIndex()).changes
@@ -3953,6 +4017,7 @@ function validateFsaRestrictedHistory(state: AuthoritativeState): void {
   }
   const index: FsaRestrictedIndex = { records, plans: prior?.plans.fork() ?? new PersistentStringIndex(),
     aliases: prior?.aliases.fork() ?? new PersistentStringIndex(), transfers: prior?.transfers.fork() ?? new PersistentStringIndex(),
+    pendingAliases: prior?.pendingAliases.fork() ?? new PersistentStringIndex(),
     transferDestinations: prior?.transferDestinations.fork() ?? new PersistentStringIndex(),
     bankScopes: prior?.bankScopes.fork() ?? new PersistentStringIndex(),
     commitments: prior?.commitments.fork() ?? new PersistentStringIndex(), identities, deposits, receipts, paidOriginals };
@@ -4019,7 +4084,11 @@ export function applyFsaRestrictedStateEventAtomically(state: AuthoritativeState
   context: FsaEventContext): FsaRestrictedProof {
   const qualified = qualifyFsaRestrictedEvent(reference, context);
   if (!["open", "employer", "close"].includes(qualified.effect.kind)) return fsaInvalid("Cash-linked FSA event requires its canonical journal writer");
-  const candidate = cloneAuthoritativeState(state);
+  // The first restricted state-only event establishes the indexed execution
+  // root on an isolated, validated candidate. Subsequent nested writers fork
+  // that root; a failed admission never changes the caller's state.
+  const cloned = cloneAuthoritativeState(state);
+  const candidate = executionStateIndexes.has(cloned) ? cloned : forkIndexedExecutionState(cloned);
   const proof = appendFsaRestrictedEvent(candidate, reference, context, qualified);
   validateAuthoritativeState(candidate);
   requalifyFsaRestrictedProof(proof, context);

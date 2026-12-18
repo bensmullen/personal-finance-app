@@ -169,16 +169,20 @@ function financialHistory(request: FsaRequest, evaluation: ReturnType<typeof eva
     paidAt: row.payment.paidAt, amount: row.payment.amount,
   }] : []);
   const pending = new Set(request.receipts.filter(row => row.reimbursement?.status === "pending").map(row => row.proofId));
+  const pendingClaims: QualifiedFsaEvent["pendingClaims"][number][] = [];
   let currentReserved = zero, priorReserved = zero;
   for (const claim of evaluation.claims) {
     if (!pending.has(claim.proofId)) continue;
-    for (const allocation of claim.allocations) {
-      if (allocation.planYearId === request.plan.planYearId) currentReserved = currentReserved.plus(allocation.amount);
-      else priorReserved = priorReserved.plus(allocation.amount);
-    }
+    const current = claim.allocations.find(row => row.planYearId === request.plan.planYearId)?.amount ?? zero;
+    const prior = claim.allocations.find(row => row.planYearId === request.priorCarryover?.from.planYearId)?.amount ?? zero;
+    currentReserved = currentReserved.plus(current);
+    priorReserved = priorReserved.plus(prior);
+    pendingClaims.push({ medicalProofId: claim.proofId, medicalReceiptId: claim.receiptId,
+      expensePaymentId: claim.payment.status === "paid" ? claim.payment.paymentRef : null,
+      claimId: claim.claimId, adjudicatedAt: claim.effectiveAt, current, prior });
   }
   return {
-    paidOriginals, reservations: { current: currentReserved, prior: priorReserved },
+    paidOriginals, pendingClaims, reservations: { current: currentReserved, prior: priorReserved },
     postedFunding: request.payroll.flatMap(row => row.status === "previously_posted" && row.postingRef
       ? [{ contributionId: row.contributionId, postingRef: row.postingRef, amount: row.amount }] : []),
     settledClaims: evaluation.claims.flatMap(claim => claim.settlementId && claim.proofId !== excludeClaim

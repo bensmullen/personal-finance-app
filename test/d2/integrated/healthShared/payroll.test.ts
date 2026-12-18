@@ -2,12 +2,13 @@ import { describe, expect, it } from "vitest";
 import { accountingTransactionId, assertBalanced, createAccountingLeg, createAccountingTransaction } from "../../../../src/accounting/index.js";
 import { stableContributionRuleId } from "../../../../src/application/compiler/contributionAuthoring.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
+import type { PerformanceObserver } from "../../../../src/diagnostics/index.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../src/lineage/index.js";
 import { contributionCharacters } from "../../../../src/rules/contribution2026.js";
 import { applyD2SettlementAtomically, applyFsaRestrictedStateEventAtomically, applyRestrictedFsaMedicalOriginalAtomically, authoritativeCheckpointDelta,
   authoritativeFsaOpeningTransfer, authoritativeFsaRestrictedPlan, cloneAuthoritativeState,
-  createAuthoritativeState, materializeExecutionState, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
+  createAuthoritativeState, createIndexedExecutionState, materializeExecutionState, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
 import { fsaScopeId, type FsaIdentity, type FsaPlan, type FsaReceipt, type FsaRequest } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, type FsaOriginalContribution } from "../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
 import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
@@ -270,12 +271,12 @@ function fixture(key: string, ownBank: boolean, options: {
     }, start);
     return { kernel, runContext };
   };
-  return { opening, post, context, year, at, ref, documents, payrollEvent: event, row,
-    forecast: () => runHouseholdForecastSummary(forecastInput()),
-    detail: () => runHouseholdKernel({ ...forecastInput(), resultTier: "detail" }),
-    reference: () => {
+  return { opening, post, context, runContext, year, at, ref, documents, payrollEvent: event, row,
+    forecast: (observer?: PerformanceObserver) => runHouseholdForecastSummary(forecastInput(), observer),
+    detail: (observer?: PerformanceObserver) => runHouseholdKernel({ ...forecastInput(), resultTier: "detail" }, observer),
+    reference: (observer?: PerformanceObserver) => {
       const { kernel, runContext } = forecastInput();
-      return runReference({ compiled: kernel.executable, runContext });
+      return runReference({ compiled: kernel.executable, runContext }, observer);
     }, qualifiedPremium,
     withdrawAfter: (n: number) => { unavailableAt = reads + n; },
     sourceWork: () => ({ ...work, uniqueOriginals: uniqueOriginals.size,
@@ -408,10 +409,44 @@ describe("actual health FSA payroll", () => {
     expect(canonicalSerialize(f.opening)).toBe(before);
   });
 
+  it.each(["forecast", "detail", "reference"] as const)("reobserves restricted payroll independently after the final %s callback", mode => {
+    const f = fixture(`439:restricted-release:${mode}`, true, { noPremium: true });
+    const before = canonicalSerialize(f.opening);
+    let callbacks = 0;
+    expect(() => f[mode]({ clock: { now: () => 0 },
+      context: { runId: f.context.runId, dataClassification: "synthetic", modelCounts: {},
+        executionLocation: "local_node", cacheState: "not_applicable" },
+      sink: { record: () => { callbacks++; f.documents.delete(f.payrollEvent.eventId); } },
+    })).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+    expect(callbacks).toBeGreaterThan(0);
+    expect(canonicalSerialize(f.opening)).toBe(before);
+  });
+
+  it.each(["summary", "detail", "reference"] as const)("reobserves the restricted opening even without salary or medical work (%s)", mode => {
+    const f = fixture(`439:state-only-release:${mode}`, true, { noPremium: true });
+    const { runContext } = f;
+    const kernel = compileHouseholdKernel({ executionMonths: 1, reconciledOpeningState: f.opening,
+      reconciledPrimitiveState: createPrimitiveRuntimeStateStore(), scenarioIdentity: runContext.scenarioId, scenarioBindings: {} }, start);
+    let callbacks = 0;
+    const observer: PerformanceObserver = { clock: { now: () => 0 }, context: { runId: runContext.runId,
+      dataClassification: "synthetic", modelCounts: {}, executionLocation: "local_node", cacheState: "not_applicable" },
+      sink: { record: () => { callbacks++; f.documents.delete("open"); } } };
+    const execute = () => mode === "reference" ? runReference({ compiled: kernel.executable, runContext }, observer)
+      : mode === "detail" ? runHouseholdKernel({ kernel, runContext, resultTier: "detail" }, observer)
+        : runHouseholdKernel({ kernel, runContext }, observer);
+    expect(execute).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+    expect(callbacks).toBeGreaterThan(0);
+  });
+
   it.each([[1, "990"], [12, "880"], [24, "760"]] as const)("records actual publisher and archive work for %s incremental funding/claim pairs", (count, remaining) => {
     const f = fixture(`439:source-work:${count}`, true, { lifecycle: true, measureSourceWork: true });
     const snapshot = snapshotAuthoritativeCheckpoint(f.opening);
-    const { state } = f.post();
+    const work: Record<string, number> = {};
+    const state = createIndexedExecutionState(f.post().state, counts => {
+      for (const [key, count] of Object.entries(counts)) work[key] = (work[key] ?? 0) + count;
+    });
+    // Opening and payroll must already have established the indexed root.
+    expect(work.executionStateIndexRebuilds ?? 0).toBe(0);
     const postedEmployee = { ...f.row.contribution, status: "previously_posted" as const, postingRef: transactionId };
     const payrollHistory: FsaRequest["payroll"][number][] = [postedEmployee];
     const priorRows: FsaOriginalContribution[] = [{ ...f.row, alreadyAllocated: true, contribution: postedEmployee }];
@@ -458,12 +493,14 @@ describe("actual health FSA payroll", () => {
     expect(authoritativeFsaRestrictedPlan(state, scope)?.balance).toMatchObject({ employeeFunded: money("100"),
       employerFunded: money(String(count)), currentRemaining: money(remaining) });
     expect(Object.keys(state.fsaRestrictedEvents ?? {})).toHaveLength(2 + 2 * count);
+    expect(work.executionStateIndexRebuilds ?? 0).toBe(0);
+    expect(work.fsaRestrictedHistoryEntriesChecked).toBe(2 * count);
     const incremental = f.sourceWork();
     const delta = authoritativeCheckpointDelta(state, snapshot, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
     const restored = restoreAuthoritativeCheckpointDelta(snapshot, delta);
     expect(canonicalSerialize(restored)).toBe(canonicalSerialize(state));
     expect(incremental.uniqueOriginals).toBe(2 + 2 * count);
-    console.info("FSA core source work", { count, incremental, afterRestore: f.sourceWork(),
+    console.info("FSA core source work", { count, incremental, afterRestore: f.sourceWork(), indexedWork: work,
       restrictedArchiveBytes: Buffer.byteLength(canonicalSerialize(state.fsaRestrictedEvents)),
       postingArchiveBytes: Buffer.byteLength(canonicalSerialize(state.d2PostedTransactions)),
       deltaBytes: Buffer.byteLength(canonicalSerialize(delta)) });
