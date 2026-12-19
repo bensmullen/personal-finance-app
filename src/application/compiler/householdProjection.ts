@@ -78,6 +78,32 @@ export interface CompiledHouseholdProjection {
 const invalid = <T>(code: string, message: string): CompileResult<T> => ({ status: "invalid_model", diagnostics: Object.freeze([{ severity: "error", code, message, entityType: "household_projection" }]) });
 const unsupported = <T>(diagnostics: readonly CapabilityDiagnostic[]): CompileResult<T> => ({ status: "unsupported", diagnostics: Object.freeze([...diagnostics]) });
 
+/** Reuse the participating compilers' opening authority before requesting a
+ * health publisher. A selected health inventory cannot certify debt or
+ * positions at a retrospective opening. Cash-only replay remains available. */
+export function selectedHealthOpeningFailure(model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest):
+  Exclude<CompileResult<never>, { status: "compiled" }> | undefined {
+  if (request.fsaCashSource === undefined) return undefined;
+  if (request.openingMode === "b1-historical-opening/v1") return {
+    status: "invalid_model", diagnostics: [{ severity: "error", code: "B1_HISTORICAL_SCOPE_INVALID",
+      entityType: "household_projection", message: "B1 historical mode cannot include a selected health or FSA source." }],
+  };
+  const diagnostics: CapabilityDiagnostic[] = [];
+  const investments = request.investments;
+  if (investments?.asOf !== undefined && investments.asOf !== investments.simulationStart) {
+    const result = compileInvestments(model, investments);
+    if (result.status === "invalid_model") return result;
+    if (result.status === "unsupported") diagnostics.push(...result.diagnostics);
+  }
+  const liabilities = request.liabilities;
+  if (liabilities?.asOf !== undefined && liabilities.asOf !== liabilities.simulationStart) {
+    const result = compileLiabilities(model, liabilities);
+    if (result.status === "invalid_model") return result;
+    diagnostics.push(...(result.status === "unsupported" ? result.diagnostics : result.value.capabilityDiagnostics));
+  }
+  return diagnostics.length ? { status: "unsupported", diagnostics } : undefined;
+}
+
 const domainDiagnostic = (domain: string): CapabilityDiagnostic => capability("HOUSEHOLD_DOMAIN_REQUEST_REQUIRED", `The in-scope ${domain} domain has authored economics but no execution configuration was supplied.`, "household_projection", "Household", undefined, domain);
 // Account is always authoritative, including when legacy owner data is retained.
 const ownerFact = (model: PortableModelEnvelope, object: CanonicalObject, type: string) =>
@@ -172,6 +198,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (policyValidation.status === "invalid_model") return policyValidation;
   const scope = resolveHouseholdScope(model);
   if (scope.status !== "compiled") return scope;
+  const openingFailure = selectedHealthOpeningFailure(model, request);
+  if (openingFailure !== undefined) return openingFailure;
   if (request.fsaCashSource !== undefined && request.fsaCashSource.version !== "fsa-cash-run-reference/v1" && selectedFsaRun === undefined)
     return unsupported([capability("FSA_SELECTED_RUN_REQUIRED", "The selected FSA election inventory requires actual run qualification.",
       "household_projection")]);
@@ -202,7 +230,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
-      request.fsaCashSource !== undefined && request.fsaCashSource.version !== "fsa-cash-run-reference/v1" ||
+      request.fsaCashSource !== undefined ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {

@@ -3,7 +3,7 @@ import { fsaCashInventoryDigest, registerFsaCashRunPublisher, registerFsaCashSou
 import { restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { selectedNoElectionRun, source } from "./scenario.js";
+import { historicalCashRun, selectedNoElectionRun, source } from "./scenario.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
@@ -14,18 +14,23 @@ const mode = process.env.PFM_FSA_CASH_SOURCE;
 // Source is reconstructed independently from the fixed synthetic owner fixture,
 // not decoded from a caller receipt or from portable artifact economic inputs.
 const raw = source();
+let originalChanged = false;
 if (mode !== "unregistered") registerFsaCashSourceProvider({ lookup: id => mode === "missing" || id !== raw.sourceId ? undefined
   : mode === "amended" ? { ...raw, version: "amended" }
-  : mode === "original_changed" ? { ...raw, original: { ...raw.original, approvalId: "changed-original" } }
+  : mode === "original_changed" || originalChanged ? { ...raw, original: { ...raw.original, approvalId: "changed-original" } }
   : mode === "timestamp_changed" ? { ...raw, deposit: { ...raw.deposit, knownAt: raw.original.knownAt } } : raw });
 const payload = JSON.parse(readFileSync(path, "utf8"));
 if (payload.message !== undefined) {
-  const { inventory } = selectedNoElectionRun();
+  const historical = payload.fixture === "historical_cash";
+  const fixture = historical ? historicalCashRun(raw) : selectedNoElectionRun(payload.months ?? 2);
+  const inventory = "published" in fixture ? fixture.published : fixture.inventory;
+  const publisher = historical ? "synthetic-fsa-inventory" : "synthetic-normal-worker-inventory";
   let available = mode !== "missing";
   let changed = false;
-  if (mode !== "unregistered") registerFsaCashRunPublisher("synthetic-normal-worker-inventory", {
-    readInventory: id => available && id === inventory.sourceId ? changed ? { ...inventory,
-      memberSelections: inventory.memberSelections!.slice(0, 1) } : inventory : undefined,
+  if (mode !== "unregistered") registerFsaCashRunPublisher(publisher, {
+    readInventory: id => available && id === inventory.sourceId ? changed ? inventory.memberSelections === undefined
+      ? { ...inventory, sources: [] } : { ...inventory, memberSelections: inventory.memberSelections.slice(0, 1) }
+      : inventory : undefined,
     readFrontier: id => id === inventory.sourceId ? { sourceId: id, revision: inventory.revision,
       scope: inventory.scope, status: inventory.status, digest: fsaCashInventoryDigest(inventory) } : undefined,
   });
@@ -36,15 +41,21 @@ if (payload.message !== undefined) {
     process.stdout.write(JSON.stringify({ rejected: true }));
   } else {
     const result = response.result;
-    const point = result.points[1]!;
+    const startIndex = result.points.length - 1;
+    const point = result.points[startIndex]!;
     const trace = point.traceRefs.find(ref => ref.replayArtifact !== undefined)!;
-    const detail = executeForecastWorkerRequest({ operation: "monthly_evidence", requestId: 2, startIndex: 1,
+    const detail = executeForecastWorkerRequest({ operation: "monthly_evidence", requestId: 2, startIndex,
       liabilityId: "", fingerprint: trace.traceId, points: [point], source: { model: message.model,
-        basis: householdEvidenceProof(result.points)!,
+        basis: structuredClone(householdEvidenceProof(result.points)!),
         ...(result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.diagnosticCatalogs }) } }, clock, event => {
+      if (event.outcome === "progress" && mode === "transient_revocation") {
+        if (event.phase === "received") available = false;
+        if (event.phase === "source_bound") available = true;
+      }
       if (event.outcome === "progress" && event.phase === "projected") {
         if (mode === "late_revoked") available = false;
         if (mode === "late_changed") changed = true;
+        if (mode === "late_original_changed") originalChanged = true;
       }
     });
     process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: detail.outcome,

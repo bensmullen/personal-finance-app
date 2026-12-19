@@ -84,20 +84,43 @@ export function fixture(months = 2, opening?: AuthoritativeState, month = "2026-
   return { kernel, state, context };
 }
 
-/** Fixed independent publisher/model fixture shared by the parent and the
- * fresh application worker. The worker receives only the normal request. */
-export function selectedNoElectionRun() {
+export function cashModel() {
   const raw = createSyntheticPersonalDraft();
-  const single = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
+  return JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
     .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
     .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
     .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
     .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
+}
+
+/** Historical source-only route. No investment or liability compiler is
+ * asked to reconstruct unobserved opening balances. */
+export function historicalCashRun(s = source()) {
+  const model = cashModel();
+  const context = { ...fixture().context, scenarioId: scenarioId("90000000-0000-4000-8000-000000000011"),
+    asOf: instant("2029-12-31T00:00:00.000Z"), dataCutoff: instant("2029-12-31T00:00:00.000Z") };
+  const { runId, scenarioId: selectedScenario, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+  const published: FsaCashInventory = { status: "complete", sourceId: "configured-cash", revision: "1", sources: input(s).sources,
+    scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: modeledPayrollKey(model),
+      run: { runId, scenarioId: selectedScenario, asOf, dataCutoff, simulationStart, simulationEnd } } };
+  const request = { runIdentity: runId, asOf: "2029-12-31", dataCutoff: "2029-12-31", compiler: {
+    cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-03-01", months: 2, baseCurrency: "USD",
+      sameInstantCashFlowOrder: "income_before_expense" as const },
+    fsaCashSource: { version: "fsa-cash-run-reference/v1" as const, publisherId: "synthetic-fsa-inventory",
+      sourceId: published.sourceId, revision: published.revision, digest: fsaCashInventoryDigest(published) },
+  } };
+  return { model, context, published, request };
+}
+
+/** Fixed independently published no-election selections at the actual
+ * opening, covering the requested horizon without any future paid facts. */
+export function selectedNoElectionRun(months = 2) {
+  const single = cashModel();
   const model = { ...single, objects: { ...single.objects,
     Household: [{ ...(single.objects.Household![0] as Record<string, JsonValue>), members: [ids.person, ids.other] }],
     Person: [single.objects.Person![0]!, { ...(single.objects.Person![0] as Record<string, JsonValue>), person_id: ids.other }],
   } } as PortableModelEnvelope;
-  const context = { ...fixture().context, scenarioId: scenarioId("90000000-0000-4000-8000-000000000011"),
+  const context = { ...fixture(months).context, scenarioId: scenarioId("90000000-0000-4000-8000-000000000011"),
     asOf: instant("2026-01-01T00:00:00.000Z"), dataCutoff: instant("2026-01-01T00:00:00.000Z") };
   const { runId, scenarioId: selectedScenario, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   const inventory: FsaCashInventory = { sourceId: "configured-no-election", revision: "1", status: "complete",
@@ -106,7 +129,7 @@ export function selectedNoElectionRun() {
     sources: [], stateEvents: [], memberSelections: [{ personId: ids.person, status: "no_election" }, { personId: ids.other, status: "no_election" }],
   };
   const request = createHouseholdForecastRequest({ baseCurrency: "USD", asOf: "2026-01-01", dataCutoff: "2026-01-01",
-    simulationStart: "2026-01-01", simulationEnd: "2026-03-01", selectedRootScenarioId: selectedScenario,
+    simulationStart: "2026-01-01", simulationEnd: simulationEnd.slice(0, 10), selectedRootScenarioId: selectedScenario,
     sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: ids.bank,
     investmentExecutionOwnerId: ids.person, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
     liabilityExecutionOwnerId: ids.person, liabilityExecutionProfiles: [], retirementBindings: [],

@@ -53,6 +53,7 @@ import { instant } from "../time/index.js";
 import { Currency, Money } from "../values/index.js";
 import {
   compileHouseholdProjection,
+  selectedHealthOpeningFailure,
   type CompiledHouseholdProjection,
   type HouseholdProjectionCompilerRequest,
 } from "./compiler/householdProjection.js";
@@ -316,6 +317,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     return executable;
   }
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
+  if (selectedHealthOpeningFailure(model, payload.request.compiler) !== undefined) return mismatch();
   const selectedFsaRun = qualifySelectedFsaRun(model, payload.request.compiler.fsaCashSource, context);
   const compiled = compileHouseholdProjection(model, payload.request.compiler, undefined, selectedFsaRun);
   if (compiled.status !== "compiled") return mismatch();
@@ -713,8 +715,12 @@ export function compileHouseholdKernelForRun(
 ): CompileResult<{ readonly executable: ExecutableHouseholdProjection; readonly kernel: ReturnType<typeof compileHouseholdKernel> }> {
   try {
     const context = createRunContext({ ...runContext, runId: runId(runContext.runId), scenarioId: scenarioId(runContext.scenarioId) });
-    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
+    if (compiler.fsaCashSource !== undefined) {
       validateForecastBoundary(compiler, context);
+      const openingFailure = selectedHealthOpeningFailure(model, compiler);
+      if (openingFailure !== undefined) return openingFailure;
+    }
+    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
       const selection = boundary(compiler);
       const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
         ...(selection?.scenarioId === undefined ? {} : { scenarioId: selection.scenarioId }),
@@ -1108,6 +1114,14 @@ const executeInternal = (
       baseCurrency: Currency.of(selected.baseCurrency),
     });
     let selectedFsaRun: SelectedFsaRunBinding | undefined;
+    if (compiler.fsaCashSource !== undefined) {
+      validateForecastBoundary(compiler, buildTemplate());
+      const openingFailure = selectedHealthOpeningFailure(model, compiler);
+      if (openingFailure !== undefined) return {
+        read: Object.freeze({ scope: "household", status: "unavailable",
+          message: openingFailure.diagnostics.map(item => item.message).join("; "), diagnostics: openingFailure.diagnostics }),
+      };
+    }
     if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
       const rootScenario = boundary(compiler)?.scenarioId;
       const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
@@ -1118,7 +1132,6 @@ const executeInternal = (
           diagnostics: root.diagnostics }),
       };
       const template = buildTemplate();
-      validateForecastBoundary(compiler, template);
       selectedFsaRun = qualifySelectedFsaRun(model, compiler.fsaCashSource, createRunContext({
         ...template, runId: runId(request.runIdentity), scenarioId: resolved?.scenario.scenarioId ?? scenarioId(root.value.id),
       }));

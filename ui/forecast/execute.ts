@@ -97,11 +97,18 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
         entries: diagnosticCatalogs.entries.map(entry => ({ ...entry })) };
       boundSource = source = { basis, assertProof, model: structuredClone(model), diagnosticCatalogs: catalogs };
     }
-    started = now();
-    if (boundSource && boundSource.basis === generatedSourceBasis) {
+    // A real worker message crosses a structured-clone boundary. Match the
+    // complete immutable wire proof, including its integrity and version,
+    // rather than requiring object identity with this worker's last output.
+    if (boundSource && generatedSourceBasis !== undefined &&
+        boundSource.basis.version === generatedSourceBasis.version && boundSource.basis.encoded === generatedSourceBasis.encoded &&
+        boundSource.basis.integrity === generatedSourceBasis.integrity) {
       const { basis, model, assertProof } = boundSource;
       reobserveProgress = () => { assertProof(); restoreHouseholdForecastEvidence(basis, model); };
     }
+    reobserve();
+    started = now();
+    reobserve();
     report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;

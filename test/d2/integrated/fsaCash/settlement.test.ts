@@ -29,10 +29,12 @@ import { evaluateFsa, fsaScopeId, type FsaPlan, type FsaReceipt, type FsaRequest
 import { bindFsaYearChain, fsaYearChainFingerprint, type FsaYearChainRequest } from "../../../../src/simulation/d2/health/fsa/yearChain/index.js";
 import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYearOriginalRoles, type FsaYearOriginalRole } from
   "../../../../src/simulation/d2/health/fsa/yearChain/originalBinding/index.js";
-import { at, evidence, fixture, ids, input, legacyParticipant, provenance, selectedNoElectionRun, source } from "./scenario.js";
+import { at, evidence, fixture, historicalCashRun, ids, input, legacyParticipant, provenance, selectedNoElectionRun, source } from "./scenario.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
+import { forecastTransportCounters } from "../../../../src/application/performance.js";
 import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
-import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
+import { compactFsaCatalogDigest, compactFsaOriginalDigest, compactFsaPrefix, registerCompactFsaRestrictedPublisher,
+  fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher, type CompactFsaOriginal,
   type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
 import type { FsaEventReference } from "../../../../src/simulation/d2/integration/healthShared/contracts.js";
 
@@ -53,27 +55,9 @@ registerFsaCashRunPublisher("synthetic-fsa-inventory", {
 beforeEach(() => { store.clear(); invoices.clear(); inventory.clear(); });
 const admit = (s: FsaCashSource) => { store.set(s.sourceId, s); return s; };
 function authoredCashRun(s: FsaCashSource) {
-  const raw = createSyntheticPersonalDraft();
-  const model = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
-    .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
-    .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
-    .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
-    .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
-  const context = { ...fixture().context, scenarioId: domainId("scenario", "90000000-0000-4000-8000-000000000011"),
-    asOf: instant("2029-12-31T00:00:00.000Z"), dataCutoff: instant("2029-12-31T00:00:00.000Z") };
-  const published: FsaCashInventory = { status: "complete", sourceId: "configured-cash", revision: "1", sources: input(s).sources,
-    scope: { householdId: ids.household, memberIds: [ids.person], modelFingerprint: modeledPayrollKey(model), run: {
-      runId: context.runId, scenarioId: context.scenarioId, asOf: context.asOf, dataCutoff: context.dataCutoff,
-      simulationStart: context.simulationStart, simulationEnd: context.simulationEnd,
-    } } };
-  inventory.set(published.sourceId, published);
-  const request = { runIdentity: context.runId, asOf: "2029-12-31", dataCutoff: "2029-12-31", compiler: {
-    cashFlow: { simulationStart: "2026-01-01", simulationEnd: "2026-03-01", months: 2, baseCurrency: "USD",
-      sameInstantCashFlowOrder: "income_before_expense" as const },
-    fsaCashSource: { version: "fsa-cash-run-reference/v1" as const, publisherId: "synthetic-fsa-inventory",
-      sourceId: published.sourceId, revision: published.revision, digest: fsaCashInventoryDigest(published) },
-  } };
-  return { model, context, published, request };
+  const run = historicalCashRun(s);
+  inventory.set(run.published.sourceId, run.published);
+  return run;
 }
 const execute = (s = admit(source()), f = fixture()) => runHouseholdKernel({ kernel: attachFsaCash(f.kernel, input(s)), runContext: f.context, resultTier: "detail" });
 const receipt = (s: FsaCashSource, patch: Partial<FsaReceipt>): FsaCashSource => {
@@ -109,8 +93,145 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
-  it("qualifies the normal fresh worker's two-member no-election selection and refuses late inventory withdrawal", () => {
-    const { model, request } = selectedNoElectionRun();
+  it("opens the independently published compact plan through a normal twelve-month forward run", () => {
+    const { model, context, request, inventory: noElection } = selectedNoElectionRun(12);
+    const raw = source();
+    const { plan: originalPlan, ...history } = raw.request;
+    const plan = { ...originalPlan, annualElection: money("1000") };
+    const scope = { householdId: plan.householdId, personId: plan.personId, employerId: plan.employerId,
+      planId: plan.planId, planYearId: plan.planYearId };
+    const openAt = context.simulationStart;
+    const publisherId = "forward-compact-opening";
+    const opening: CompactFsaOriginal = { catalogId: "elected-plan-2026", catalogDigest: compactFsaCatalogDigest(plan),
+      predecessor: null, paidAt: null, original: { kind: "open", eventId: "election-opening", revisionId: "1", status: "active",
+        effectiveAt: openAt, publishedAt: openAt, knownAt: openAt,
+        request: { ...history, receipts: [], evaluatedAt: civilDate("2026-01-01"), historyThrough: civilDate("2026-01-01") } } };
+    let current = opening;
+    registerCompactFsaRestrictedPublisher({ publisherId,
+      readEvent: query => query.eventId === opening.original.eventId ? { completeThrough: context.dataCutoff, event: current } : undefined,
+      readCatalog: query => query.catalogId === opening.catalogId ? { completeThrough: context.dataCutoff, plan } : undefined,
+      readFrontier: query => query.eventId === opening.original.eventId ? { completeThrough: context.dataCutoff,
+        prefix: compactFsaPrefix(publisherId, scope, current, null), predecessor: null, eventDigest: compactFsaOriginalDigest(current) } : undefined,
+    });
+    const reference: FsaEventReference = { version: "fsa-restricted-original/v2", publisherId, scope,
+      eventId: opening.original.eventId, digest: compactFsaPrefix(publisherId, scope, opening, null).digest };
+    const selected: FsaCashInventory = { ...noElection, sourceId: "forward-elected-plan", stateEvents: [{ reference, at: openAt }],
+      memberSelections: [{ personId: ids.person, status: "elected", plans: [scope] }, { personId: ids.other, status: "no_election" }] };
+    inventory.set(selected.sourceId, selected);
+    const configured = { ...request, compiler: { ...request.compiler, fsaCashSource: { ...request.compiler.fsaCashSource!,
+      publisherId: "synthetic-fsa-inventory", sourceId: selected.sourceId, digest: fsaCashInventoryDigest(selected) } } };
+    const compiled = compileHouseholdKernelForRun(model, configured.compiler, context);
+    if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
+    const { kernel } = compiled.value;
+    const detail = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+    const referenceResult = runReference({ compiled: kernel.executable, runContext: context });
+    for (const result of [detail, referenceResult]) {
+      expect(result.reachedThrough).toBe(context.simulationEnd);
+      expect(result.outputCapabilities).toMatchObject({ fsaCashSettlement: { status: "incomplete" } });
+      expect(result.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "FSA_FUTURE_CASH_UNOBSERVED" })]));
+      expect(result.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+      expect(authoritativeFsaRestrictedPlan(result.state, scope)?.balance).toMatchObject({ currentRemaining: money("1000"),
+        employeeFunded: money("0"), employerFunded: money("0") });
+      expect(result.periods.flatMap(period => period.transactions)).toEqual([]);
+    }
+    const application = runPersonalHouseholdForecast(model, configured);
+    if (application.status === "unavailable") throw new Error(application.message);
+    expect(application.points.map(point => point.cash.amount)).toEqual(Array(12).fill("1500"));
+    const address = application.points.at(-1)!.traceRefs.find(row => row.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+    const portable = structuredClone(address.basis);
+    const restored = restoreHouseholdForecastEvidence(portable, model);
+    const last = detail.periods.at(-1)!.period;
+    expect(authoritativeFsaRestrictedPlan(replayHouseholdForecastWindow(restored, last).state, scope)?.balance.currentRemaining).toEqual(money("1000"));
+    current = { ...opening, original: { ...opening.original, status: "withdrawn" } };
+    expect(() => replayHouseholdForecastWindow(restored, last)).toThrow();
+    expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+    const delayedAt = instant("2026-02-01T00:00:00.000Z");
+    current = { ...opening, original: { ...opening.original, effectiveAt: delayedAt,
+      request: { ...history, receipts: [], evaluatedAt: civilDate("2026-02-01"), historyThrough: civilDate("2026-02-01") } } };
+    const delayed = { ...selected, stateEvents: [{ at: delayedAt, reference: { ...reference,
+      digest: compactFsaPrefix(publisherId, scope, current, null).digest } }] };
+    inventory.set(selected.sourceId, delayed);
+    const failed = compileHouseholdKernelForRun(model, { ...configured.compiler, fsaCashSource: { ...configured.compiler.fsaCashSource,
+      digest: fsaCashInventoryDigest(delayed) } }, context);
+    expect(failed).toMatchObject({ status: "invalid_model", diagnostics: expect.arrayContaining([
+      expect.objectContaining({ code: "FSA_RESTRICTED_HISTORY_NOT_ADMITTED" }),
+    ]) });
+  });
+
+  it("preserves the independently selected forward opening at 1, 12 and 24 months with bounded transport", () => {
+    let current: FsaCashInventory | undefined;
+    let reads = 0, frontierReads = 0;
+    registerFsaCashRunPublisher("synthetic-normal-worker-inventory", {
+      readInventory: id => { reads++; return current?.sourceId === id ? current : undefined; },
+      readFrontier: id => {
+        frontierReads++;
+        return current?.sourceId === id ? { sourceId: id, revision: current.revision, status: current.status,
+          scope: current.scope, digest: fsaCashInventoryDigest(current) } : undefined;
+      },
+    });
+    const sizes = [1, 12, 24].map(months => {
+      const { model, context, request, inventory } = selectedNoElectionRun(months);
+      current = inventory;
+      reads = 0; frontierReads = 0;
+      const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
+      if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
+      const { kernel } = compiled.value;
+      const detail = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+      const reference = runReference({ compiled: kernel.executable, runContext: context });
+      for (const result of [detail, reference]) {
+        expect(result.reachedThrough).toBe(context.simulationEnd);
+        expect(result.periods).toHaveLength(months);
+        expect(result.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+        expect(result.periods.flatMap(period => period.transactions)).toEqual([]);
+        expect(result.diagnostics.every(row => row.severity !== "error")).toBe(true);
+      }
+      const application = runPersonalHouseholdForecast(model, request);
+      if (application.status === "unavailable") throw new Error(application.message);
+      expect(application.reachedThrough).toBe(context.simulationEnd);
+      expect(application.points.map(point => point.cash.amount)).toEqual(Array(months).fill("1500"));
+      const address = application.points.at(-1)!.traceRefs.find(row => row.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+      const restored = restoreHouseholdForecastEvidence(structuredClone(address.basis), model);
+      const replay = replayHouseholdForecastWindow(restored, detail.periods.at(-1)!.period);
+      expect(replay.periods).toEqual(detail.periods.slice(-1));
+      expect(replay.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
+      const transport = forecastTransportCounters(application);
+      expect(transport.sharedReplayProofCount).toBe(1);
+      return { reads, frontierReads, requestBytes: JSON.stringify(request).length,
+        transportBytes: transport.portableSectionsBytesAfter!, proofBytes: transport.replayProofBytes! };
+    });
+    const [, twelve, twentyFour] = sizes;
+    expect(twentyFour!.requestBytes).toBeLessThanOrEqual(twelve!.requestBytes * 1.1);
+    for (const field of ["reads", "frontierReads", "transportBytes", "proofBytes"] as const)
+      expect(twentyFour![field], JSON.stringify(sizes)).toBeLessThanOrEqual(twelve![field] * 2.5);
+  });
+
+  it.each(["available", "late_original_changed", "late_changed"])("releases historical cash-only monthly evidence in a fresh worker (%s)", mode => {
+    const { model, request } = historicalCashRun();
+    const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
+      fingerprint: calculationFingerprint("baseline_forecast", model, request),
+      performanceContext: { runId: request.runIdentity, dataClassification: "synthetic", modelCounts: {},
+        executionLocation: "browser_worker", cacheState: "miss" } };
+    const dir = mkdtempSync(join(tmpdir(), "pfm-historical-health-worker-"));
+    try {
+      const payload = join(dir, "payload.json");
+      writeFileSync(payload, JSON.stringify({ message, fixture: "historical_cash" }));
+      const worker = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], {
+        encoding: "utf8", env: { ...process.env, PFM_FSA_CASH_PAYLOAD: payload, PFM_FSA_CASH_SOURCE: mode },
+      });
+      expect(worker.error).toBeUndefined();
+      expect(worker.status, worker.stderr).toBe(0);
+      expect(JSON.parse(worker.stdout)).toEqual(mode === "available"
+        ? { cash: ["500", "1500"], selected: "result", cashChange: "1000", income: "0" }
+        : { cash: ["500", "1500"], selected: "error" });
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it.each([
+    { months: 2, modes: ["available", "missing", "unregistered", "late_revoked", "late_changed", "transient_revocation"] },
+    { months: 1, modes: ["available"] }, { months: 12, modes: ["available"] }, { months: 24, modes: ["available"] },
+  ])("qualifies the fresh worker's $months-month no-election selection and refuses late withdrawal", ({ months, modes }) => {
+    const { model, request } = selectedNoElectionRun(months);
     const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
       fingerprint: calculationFingerprint("baseline_forecast", model, request),
       performanceContext: { runId: request.runIdentity, dataClassification: "synthetic", modelCounts: {},
@@ -118,16 +239,17 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     const dir = mkdtempSync(join(tmpdir(), "pfm-selected-health-worker-"));
     try {
       const payload = join(dir, "payload.json");
-      writeFileSync(payload, JSON.stringify({ message }));
-      for (const mode of ["available", "missing", "unregistered", "late_revoked", "late_changed"]) {
+      writeFileSync(payload, JSON.stringify({ message, months }));
+      for (const mode of modes) {
         const worker = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
           fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], {
           encoding: "utf8", env: { ...process.env, PFM_FSA_CASH_PAYLOAD: payload, PFM_FSA_CASH_SOURCE: mode },
         });
         expect(worker.error).toBeUndefined();
         expect(worker.status, worker.stderr).toBe(0);
-        expect(JSON.parse(worker.stdout)).toEqual(mode === "available" ? { cash: ["1500", "1500"], selected: "result", cashChange: "0", income: "0" }
-          : mode === "late_revoked" || mode === "late_changed" ? { cash: ["1500", "1500"], selected: "error" } : { rejected: true });
+        const cash = Array(months).fill("1500");
+        expect(JSON.parse(worker.stdout)).toEqual(mode === "available" ? { cash, selected: "result", cashChange: "0", income: "0" }
+          : ["late_revoked", "late_changed", "transient_revocation"].includes(mode) ? { cash, selected: "error" } : { rejected: true });
       }
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });

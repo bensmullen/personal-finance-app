@@ -243,7 +243,8 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
       sourceMonths.set(month, selected);
     }
   });
-  const participant = createParticipant({ sources: references, forecastEnd: binding.scope.run.simulationEnd }, "v2", binding, stateEvents, stateMonths);
+  const participant = createParticipant({ sources: references, forecastEnd: binding.scope.run.simulationEnd }, "v2", binding, stateEvents, stateMonths,
+    selectedPlans.size > 0 && binding.scope.run.dataCutoff < binding.scope.run.simulationEnd);
   const premiums = inventory.healthPremiums;
   const premiumMonths = new Map<string, SelectedHealthPremiumInventory["events"][number][]>();
   const wageMonths = new Map<string, SelectedHealthPremiumInventory["wages"][number][]>();
@@ -290,7 +291,7 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
   runSources.set(participant, (context, period, committed) => {
     checkFsaCashRun(binding.scope, context);
     observeFsaCashRunFrontier(binding);
-    if (period === undefined && binding.reference.version !== "fsa-cash-run-reference/v1") readFsaCashRunInventory(binding);
+    if (period === undefined) readFsaCashRunInventory(binding);
     if (period === undefined && premiums !== undefined) {
       // The outward boundary must independently observe the complete selected
       // inventory, even when execution stopped before one of its due events.
@@ -431,7 +432,7 @@ function checkHistory(state: AuthoritativeState, s: FsaCashSource, receipts: Rea
       && c.grossAmount.equals(prior.amount))) incomplete("Full source history omitted or changed a committed reimbursement");
   }
 }
-function coverage(sources: readonly FsaCashSource[], through: string, forecastEnd: string): HouseholdOperationFacts {
+function coverage(sources: readonly FsaCashSource[], through: string, forecastEnd: string, unobservedFuture = false): HouseholdOperationFacts {
   const partial = sources.filter(s => s.deposit.settledAt < through && s.deposit.amount.compare(s.original.amount) < 0);
   // Missing the forecast horizon is incomplete; a well-sourced later
   // event *inside* the horizon is not missing coverage for the whole run.
@@ -440,6 +441,8 @@ function coverage(sources: readonly FsaCashSource[], through: string, forecastEn
   const diagnostics = [
     { severity: "warning" as const, code: "FSA_PAYROLL_TAX_INCOMPLETE", entityType: "fsa_cash",
       message: "S7: No payroll, wage-base or medical-deduction tax effect is inferred from reimbursement." },
+    ...(unobservedFuture && through >= forecastEnd ? [{ severity: "warning" as const, code: "FSA_FUTURE_CASH_UNOBSERVED", entityType: "fsa_cash",
+      message: "The selected election is known, but actual future medical payments and reimbursements are unavailable at the run cutoff." }] : []),
     ...pending.map(s => ({ severity: "warning" as const, code: "FSA_REIMBURSEMENT_PENDING", entityType: "fsa_cash",
       message: `S7: Medical expense ${s.original.medicalReceiptId} is posted; future plan reimbursement is not yet a committed BANK deposit.` })),
     ...partial.map(s => ({ severity: "warning" as const, code: "entitlement_installment_port_required", entityType: "fsa_cash",
@@ -449,7 +452,7 @@ function coverage(sources: readonly FsaCashSource[], through: string, forecastEn
     // Capabilities are monotonic in the household engine. Before the actual forecast
     // boundary, do not label a still-pending reimbursement incomplete forever.
     ...(through >= forecastEnd ? { fsaCashSettlement: { dependency: "tax_independent" as const,
-      status: partial.length || pending.length ? "incomplete" as const : "complete" as const, diagnostics: [] } } : {}),
+      status: partial.length || pending.length || unobservedFuture ? "incomplete" as const : "complete" as const, diagnostics: [] } } : {}),
     fsaPayrollTax: { dependency: "tax_affected", status: "incomplete", diagnostics: [] },
   } };
 }
@@ -478,7 +481,8 @@ export function createFsaCashParticipant(configuration: FsaCashInput): Household
 /** v1 is restoration-only: retain the exact historical participant identity,
  * source version and journal proof after independent full-source agreement. */
 function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFormat, binding?: FsaCashRunConfiguration,
-  stateEvents: readonly FsaStateEventSelection[] = [], stateMonths: ReadonlyMap<string, readonly FsaStateEventSelection[]> = new Map()): HouseholdKernelParticipant {
+  stateEvents: readonly FsaStateEventSelection[] = [], stateMonths: ReadonlyMap<string, readonly FsaStateEventSelection[]> = new Map(),
+  unobservedFuture = false): HouseholdKernelParticipant {
   const input = immutableConfiguration({ sources: [...configuration.sources].sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
     ...(configuration.forecastEnd === undefined ? {} : { forecastEnd: configuration.forecastEnd }) });
   if (binding === undefined && !input.sources.length || input.sources.some(r => typeof r.expectedSource !== "string")
@@ -663,7 +667,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
             const observed = readFsaCashSource(ref.sourceId, ref.expectedSource, format, context);
             if (observed.original.medicalService !== undefined) qualifyFsaMedicalService(observed.original, context);
             if (binding !== undefined) observeFsaCashRunFrontier(binding);
-            const facts = coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd);
+            const facts = coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd, unobservedFuture);
             if (tier === "summary") {
               const sink = new SummaryOperationSink(transaction.legs[0]!.amount.currency); sink.transaction(transaction);
               return { ...candidate, facts: { ...facts, summary: { evidence: sink.snapshot() } } };
@@ -675,7 +679,7 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
         sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
         execute: candidate => {
           if (binding !== undefined) observeFsaCashRunFrontier(binding);
-          return { ...candidate, facts: coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd) };
+          return { ...candidate, facts: coverage(catalog.coverageSources, period.end, input.forecastEnd ?? context.simulationEnd, unobservedFuture) };
         } });
       return { id: participantId, operations };
     },

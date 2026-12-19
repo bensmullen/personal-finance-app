@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addPersonalObject, createEmptyPersonalDraft } from "../../../../src/application/index.js";
-import { compileHouseholdKernelForRun, createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
+import { compileHouseholdKernelForRun, createHouseholdForecastRequest, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
 import { compileLiabilities } from "../../../../src/application/compiler/liabilities.js";
 import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index.js";
 import { applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState } from "../../../../src/state/index.js";
@@ -80,6 +80,7 @@ for (const mode of ["separate", "shared_dependency", "shared_contention", "later
   if (mode === "separate") for (const id of ["b1_card_original", "tax"])
     it(`rejects a forged ${id} participant`, () => setup().assertForged(id));
   if (mode === "separate") it("executes selected health and restricted medical cash alongside actual B1 and C2 originals", () => setup().assertSelectedHealth());
+  if (mode === "separate") it("rejects every selected health reference in historical B1 mode", () => setup().assertHistoricalHealthRefused());
 });
 
 function combinedCase(mode: "separate" | "shared_dependency" | "shared_contention" | "later_draw",
@@ -118,6 +119,18 @@ function combinedCase(mode: "separate" | "shared_dependency" | "shared_contentio
       settlementPriority: 0, openingContractStatus: "current" as const }], retirementBindings: [], selectedRootScenarioId: context.scenarioId,
     consumerDebtSources: [lineRef, studentRef, cardRef] };
   const request = createHouseholdForecastRequest(configuration, identity);
+  function assertHistoricalHealthRefused() {
+    for (const version of ["fsa-cash-run-reference/v1", "fsa-cash-run-reference/v2", "health-cash-run-reference/v3"] as const) {
+      const historical = createHouseholdForecastRequest({ ...configuration, openingMode: "b1-historical-opening/v1",
+        asOf: end, dataCutoff: end, fsaCashSource: { version, publisherId: "missing-health-inventory",
+          sourceId: "selection", revision: "1", digest: `sha256:${"0".repeat(64)}` } }, identity);
+      const boundary = { ...context, asOf: at(end), dataCutoff: at(end) };
+      for (const result of [compileHouseholdKernelForRun(model, historical.compiler, boundary), runPersonalHouseholdForecast(model, historical)]) {
+        expect(result.status).toMatch(/^(invalid_model|unavailable)$/);
+        expect(result.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({ code: "B1_HISTORICAL_SCOPE_INVALID" })]));
+      }
+    }
+  }
   const compiler = { liabilities: request.compiler.liabilities! };
   const preview = compileLiabilities(model, compiler.liabilities);
   if (preview.status !== "compiled") throw new Error(JSON.stringify(preview.diagnostics));
@@ -340,7 +353,7 @@ function combinedCase(mode: "separate" | "shared_dependency" | "shared_contentio
     expect(() => observeHouseholdForecastSources(summary)).toThrow();
   }
   return { detail: runDetail, assertDetail,
-    assertSelectedHealth,
+    assertSelectedHealth, assertHistoricalHealthRefused,
     summary: (reverse: boolean) => runHouseholdKernel({ kernel: kernel(reverse), runContext: context }),
     reference: (reverse: boolean) => runReference({ compiled: kernel(reverse).executable, runContext: context }),
     assertForged(id: string) {
