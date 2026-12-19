@@ -3,7 +3,7 @@ import { createHash, verify as verifySignature } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sha256, verifyHostFile } from '../authorization.mjs';
+import { observeOfflineNodeExecutable, sha256, verifyHostFile } from '../authorization.mjs';
 import { canonicalJson, digest, planAlignedTask, validateRecord, validateScopeCensus } from '../contracts.mjs';
 import { decodeAppServerRecord, runNativeAppServer, runOfflineAppServer } from './codex-app-server.mjs';
 import { runNativeMediator, runOfflineMediator } from './codex-exec.mjs';
@@ -115,8 +115,11 @@ export function readLocalForegroundManifest({ record, signature, reviewerKey }, 
   const { roles, input, credentials } = manifest;
   const uids = [roles.implementation.uid, roles.review.uid];
   require(manifest.node.path === realpathSync(process.execPath) && (fixture || process.versions.node === '22.23.3'), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
-  if (!fixture) protectedPath(manifest.node.path, uids);
-  verifyHostFile(manifest.node.path, manifest.node.digest, { executable: true, maxBytes: 512 * 1024 ** 2 });
+  const fixtureNode = fixture ? observeOfflineNodeExecutable(manifest.node) : null;
+  if (!fixture) {
+    protectedPath(manifest.node.path, uids);
+    verifyHostFile(manifest.node.path, manifest.node.digest, { executable: true, maxBytes: 512 * 1024 ** 2 });
+  }
   require(uids.every(positive) && uids[0] !== uids[1] &&
     digest(roles.activation.reviewerKey) === digest(reviewerKey) &&
     digest(input.runtimes.implementation) === digest(roles.implementation.runtime) &&
@@ -155,7 +158,8 @@ export function readLocalForegroundManifest({ record, signature, reviewerKey }, 
   'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
   const census = validateRecord(manifest.scope.plan.census, 'SCOPE_CENSUS_V1');
   require(census.review !== null && census.unresolved.length === 0 && census.task_issue === input.task.issue &&
-    census.baseline_sha === input.task.base && census.goal_control_digest === input.task.goal.control,
+    census.baseline_sha === input.task.base && census.goal_control_digest === input.task.goal.control &&
+    census.risk === manifest.taskPlan.risk && census.risk === manifest.scope.plan.alignment.task.risk,
   'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
   read(record, 1024 ** 2, uids);
   read(signature, 4096, uids);
@@ -172,6 +176,7 @@ export function readLocalForegroundManifest({ record, signature, reviewerKey }, 
         runtime.profile.runtime === 'codex-exec-0.172.0') && roles.controlRoot.startsWith(fixture.root + '/'),
     'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
     fixture.authority = authority;
+    fixture.node = fixtureNode;
     foregroundFixtures.set(authority, { fixture, session: fixtureSession });
   }
   return authority;
@@ -352,6 +357,7 @@ function foregroundAllocations(manifest) {
       reservation.task_revision === task.revision + ordinal && reservation.goal_issue === task.goal.issue &&
       reservation.goal_revision === task.goal.revision && reservation.goal_control_digest === task.goal.control &&
       reservation.lineage_id === task.lineage && reservation.runtime_profile_ref.digest === digest(runtimes[role].profile) &&
+      reservation.risk === manifest.taskPlan.risk &&
       reservation.max_admitted_model_calls === 1 && reservation.max_admitted_continuations === 0,
     'LOCAL_ALLOCATION_UNVERIFIED');
     return allocation;
@@ -437,7 +443,8 @@ function openOfflineForegroundHost(authority, manifest, signal, driver) {
   const localRoles = { implementation: fixtureRole('implementation'), review: fixtureRole('review'), async close() {
     require(!localRoles.implementation.turn && !localRoles.review.turn, 'LOCAL_ROLE_CLEANUP_UNVERIFIED');
   } };
-  retention.retain('launch', { fixture: true, input: roles.pilot.inputDigest, admission: mediator.admission.digest });
+  require(sameRecord(fixture.node, observeOfflineNodeExecutable(manifest.node)), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  retention.retain('launch', { fixture: true, input: roles.pilot.inputDigest, admission: mediator.admission.digest, node: fixture.node });
   writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
     { flag: 'wx', mode: 0o600, flush: true });
   fixture.opened = true;

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalR
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
 const { decodeSignedForegroundRecord, foregroundHostFiles, verifyForegroundHostFiles, requireForegroundCode } =
   await import(new URL("../local-pilot.mjs", adapters).href);
+const { observeOfflineNodeExecutable, verifyHostFile } = await import(new URL("../authorization.mjs", adapters).href);
 
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 
@@ -52,6 +53,14 @@ describe("foreground code authority", () => {
       expect(() => verifyForegroundHostFiles(root, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
       unlinkSync(path);
       writeFileSync(path, original, { mode: 0o600 });
+      const hardlink = join(root, "hardlink");
+      linkSync(path, hardlink);
+      expect(() => verifyHostFile(path, pins[module])).toThrow("HOST_FILE_IDENTITY");
+      expect(() => verifyForegroundHostFiles(root, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      // The offline observation cannot be applied to an arbitrary hardlinked
+      // file even if its bytes match a signed pin.
+      expect(() => observeOfflineNodeExecutable({ path, digest: pins[module] })).toThrow("LOCAL_HOST_RUNTIME_UNVERIFIED");
+      unlinkSync(hardlink);
       const alternate = join(root, "alias");
       symlinkSync(root, alternate);
       expect(() => verifyForegroundHostFiles(alternate, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");

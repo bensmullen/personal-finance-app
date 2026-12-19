@@ -184,6 +184,7 @@ it.each([
       Object.assign(allocation, { operation: role, attempt: role === "implementation" && repairs > 0 ? "repair" : "initial" });
       Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: revision, goal_issue: goal.issue,
         goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
+      if (foreground) allocation.reservation.risk = "cross-cutting";
       if (mediated) allocation.reservation.estimated_ceiling = scenario.endsWith("budget-denial") ? 12 : 6;
       return allocation;
     };
@@ -605,6 +606,9 @@ it.each([
       for (const [name, altered, reason] of [
         ["same-role", { ...manifest, roles: { ...manifest.roles, review: { ...manifest.roles.review, uid: manifest.roles.implementation.uid } } }, "LOCAL_ACTIVATION_UNVERIFIED"],
         ["expired", { ...manifest, expiresAt: Date.now() - 1 }, "LOCAL_ACTIVATION_UNVERIFIED"],
+        ["substituted-node", { ...manifest, node: worker.cli }, "LOCAL_HOST_RUNTIME_UNVERIFIED"],
+        ["stale-node-digest", { ...manifest, node: { ...manifest.node, digest: "0".repeat(64) } }, "HOST_FILE_PIN"],
+        ["wrong-plan-risk", { ...manifest, taskPlan: { ...manifest.taskPlan, risk: "simple" } }, "LOCAL_SCOPE_AUTHORITY_UNVERIFIED"],
         ["wrong-credential", { ...manifest, credentialAuthorities: { ...credentialAuthorities,
           observer: { ...credentialAuthorities.observer, principal: worker.worker } } }, "LOCAL_CREDENTIAL_AUTHORITY_UNVERIFIED"],
       ] as const) {
@@ -613,6 +617,16 @@ it.each([
         const signed = writePin(name + ".sig", sign("sha256", Buffer.from(bytes), fixtureSigningKey!));
         expect(() => readLocalForegroundManifest({ record: modified, signature: signed, reviewerKey: fixturePublicKey }, deniedSession())).toThrow(reason);
       }
+      const wrongAllocation = structuredClone(manifest);
+      wrongAllocation.allocations[0]!.allocation.reservation.risk = "standard";
+      const wrongAllocationBytes = canonicalJson(wrongAllocation, 1024 ** 2);
+      const wrongAllocationRecord = writePin("wrong-allocation-risk.json", wrongAllocationBytes);
+      const wrongAllocationSignature = writePin("wrong-allocation-risk.sig", sign("sha256", Buffer.from(wrongAllocationBytes), fixtureSigningKey!));
+      const wrongAllocationAuthority = readLocalForegroundManifest({ record: wrongAllocationRecord,
+        signature: wrongAllocationSignature, reviewerKey: fixturePublicKey }, deniedSession());
+      await expect(openLocalForegroundHost(wrongAllocationAuthority, operatorStop.signal, {
+        prepareTurn() { throw new Error("Unexpected fixture turn"); }, publication() { throw new Error("Unexpected fixture publication"); },
+      })).rejects.toThrow("LOCAL_ALLOCATION_UNVERIFIED");
       expect(existsSync(join(target, ".codex/runtime/latest-task.json"))).toBe(false);
       expect(existsSync(join(root, "effects"))).toBe(false);
       const authority = readLocalForegroundManifest({ record, signature, reviewerKey: fixturePublicKey }, host.offlineBilling);
@@ -630,6 +644,18 @@ it.each([
           host.publication({ checkpoint });
         },
       });
+      const launch = readdirSync(controlRoot).find((name) => name.startsWith("foreground-launch-"));
+      expect(launch).toBeDefined();
+      const launchRecord = JSON.parse(readFileSync(join(controlRoot, launch!), "utf8"));
+      expect(launchRecord).toMatchObject({ schema: "GF_OFFLINE_FOREGROUND_EVIDENCE_V1", kind: "launch",
+        value: { fixture: true, node: { ...manifest.node, uid: expect.any(Number), gid: expect.any(Number),
+          mode: expect.any(Number), nlink: expect.any(Number), size: expect.any(Number), dev: expect.any(Number),
+          ino: expect.any(Number), nativeIdentity: expect.any(Boolean) } } });
+      if (scenario === "foreground-red-green" && !launchRecord.value.node.nativeIdentity) {
+        // The earlier CI report had only HOST_FILE_IDENTITY. Record the actual
+        // descriptor metadata on the runner, without logging any secret bytes.
+        console.info("Offline foreground Node identity", { ...launchRecord.value.node, processUid: process.getuid?.() });
+      }
       expect(isLocalRoleSession(foregroundHost.localRoles)).toBe(false);
       expect(() => foregroundHost.nativeMediator({})).toThrow();
       await expect(openLocalForegroundHost(authority, operatorStop.signal, { prepareTurn() {}, publication() {} }))
