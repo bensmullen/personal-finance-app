@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { generateKeyPairSync, sign, verify as verifySignature } from "node:crypto";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { generateKeyPairSync, sign, verify as verifySignature, type KeyObject } from "node:crypto";
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,7 +23,8 @@ const { observeCI, validateObservation } = await import(new URL("events.mjs", to
 const { prepareReviewEvidence } = await import(new URL("review-evidence.mjs", tools).href);
 const { runSupervisedPilot } = await import(new URL("supervised-pilot.mjs", tools).href);
 const { independentReviewerOutputSchema } = await import(new URL("adapters/codex-exec.mjs", tools).href);
-const { openOfflineFixtureBilling, projectLocalRepairClosure, verifyLocalResourceClock } = await import(new URL("adapters/local-pilot-host.mjs", tools).href);
+const { openOfflineFixtureBilling, projectLocalRepairClosure, verifyLocalResourceClock, readLocalForegroundManifest,
+  openLocalForegroundHost, localForegroundInput, isLocalRoleSession } = await import(new URL("adapters/local-pilot-host.mjs", tools).href);
 const { reviewGates } = await import(new URL("scheduler.mjs", tools).href);
 const checkout = fileURLToPath(new URL("../", import.meta.url));
 const policyPath = join(checkout, ".codex/hooks/pfm-policy.py");
@@ -46,6 +47,10 @@ it.each([
   ["green-awaits-review", 1, 1, 0, "CI_GREEN_REVIEW_PENDING"],
   ["two-repairs", 3, 3, 2, "PM_MERGE_HANDOFF"],
   ["mediated-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
+  ["foreground-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
+  ["foreground-lost-ack", 1, 1, 1, "HELD"],
+  ["foreground-budget-denial", 0, 0, 0, "HELD"],
+  ["foreground-scope-denial", 1, 1, 0, "HELD"],
   ["mediated-scope-denial", 1, 1, 0, "HELD"],
   ["mediated-lost-ack", 1, 1, 1, "HELD"],
   ["mediated-budget-denial", 0, 0, 0, "HELD"],
@@ -69,7 +74,8 @@ it.each([
   scenario, workers, reviewers, writes, status,
 ) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
-  const mediated = scenario.startsWith("mediated-");
+  const foreground = scenario.startsWith("foreground-");
+  const mediated = scenario.startsWith("mediated-") || foreground;
   const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
   const publicationFailure = new Error("Fixture publisher rejected during teardown");
   const publications: Promise<PromiseSettledResult<void>>[] = [];
@@ -107,7 +113,7 @@ it.each([
     mkdirSync(join(reviewHome, "codex"), { recursive: true });
     writeFileSync(join(reviewHome, "codex/config.toml"), "fixture_config = true\n");
     writeFileSync(schema, mediated ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema);
-    const worker = { ...f.request.runtime, source, cwd: target, python: pinKickoffProxy(root, dir),
+    const worker = { ...f.request.runtime, source, cwd: target, python: pinKickoffProxy(root, dir, foreground ? realpathSync("/usr/bin/python3") : undefined),
       gh: f.request.runtime.cli, kickoff: pinExecFile(join(source, "tools/codex/goal-framework/manual-kickoff.py")) };
     const reviewer = { ...f.request.runtime, source, cwd: source, home: reviewHome, codexHome: join(reviewHome, "codex"),
       config: pinExecFile(join(reviewHome, "codex/config.toml")), schema: pinExecFile(schema), principal: f.request.runtime.reviewer };
@@ -118,11 +124,14 @@ it.each([
     let fixtureAdmission: ReturnType<typeof pinExecFile> | undefined;
     let fixtureSignature: ReturnType<typeof pinExecFile> | undefined;
     let fixturePublicKey: ReturnType<typeof pinExecFile> | undefined;
+    let fixtureSigningKey: KeyObject | undefined;
+    let foregroundRepair: ReturnType<typeof pinExecFile> | null = null;
     if (mediated) {
       const home = join(dir, "host");
       mkdirSync(home, { mode: 0o700 });
       const admission = join(home, "signed-admission.json"), signature = join(home, "signed-admission.sig"), key = join(home, "fixture-reviewer.pem");
       const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+      fixtureSigningKey = privateKey;
       const bytes = canonicalJson({ schema: "GF_OFFLINE_COMPOSED_ADMISSION_V1", repository, issue, body: task.body.digest,
         branch, base, root: target, paths: [writer], taskKind: "product", dependencyPolicy: "locked", maxRepairs: 1 });
       writeFileSync(admission, bytes, { mode: 0o600 });
@@ -175,7 +184,7 @@ it.each([
       Object.assign(allocation, { operation: role, attempt: role === "implementation" && repairs > 0 ? "repair" : "initial" });
       Object.assign(allocation.reservation, { id, task_issue: issue, task_revision: revision, goal_issue: goal.issue,
         goal_revision: goal.revision, goal_control_digest: goal.control, lineage_id: lineage, max_admitted_model_calls: 1 });
-      if (mediated) allocation.reservation.estimated_ceiling = scenario === "mediated-budget-denial" ? 12 : 6;
+      if (mediated) allocation.reservation.estimated_ceiling = scenario.endsWith("budget-denial") ? 12 : 6;
       return allocation;
     };
     const plannedAllocations = () => [0, 1].flatMap((ordinal) => ["implementation", "review"].map((role) => approvedAllocation(role, task.revision + ordinal, ordinal)));
@@ -189,10 +198,11 @@ it.each([
         body = JSON.parse(String(init.body)).body;
         amendments.push(body);
         syncKickoff();
-        if (scenario === "lost-ack" || scenario === "mediated-lost-ack") throw new Error("Fixture dropped write acknowledgement");
+        if (scenario.endsWith("lost-ack")) throw new Error("Fixture dropped write acknowledgement");
         return issueResponse();
       }
       if (path === "/issues/" + issue) return issueResponse();
+      if (foreground && path === "/issues/" + goal.issue) return Response.json({ number: goal.issue, state: "open", repository_url: api, body: "Fixture goal" });
       if (path.startsWith("/git/ref/heads/")) {
         const branch = path.slice("/git/ref/heads/".length);
         return Response.json({ ref: "refs/heads/" + branch, object: {
@@ -344,7 +354,10 @@ it.each([
           const savedBody = join(root, "composed-saved-issue.md");
           writeFileSync(savedBody, body);
           let fixtureRepair: ReturnType<typeof pinExecFile> | null = null;
-          if (mediated && repairs === 1) {
+          if (foreground && repairs === 1) {
+            expect(foregroundRepair).not.toBeNull();
+            fixtureRepair = foregroundRepair;
+          } else if (mediated && repairs === 1) {
             const pointer = JSON.parse(readFileSync(join(target, ".codex/runtime/latest-task.json"), "utf8"));
             const prior = receipts.at(-1)!;
             expect(pointer.sha256).toBe(prior.digest);
@@ -363,7 +376,7 @@ it.each([
               fixtureAdmission, fixtureSignature, fixturePublicKey, fixtureRepair,
             } }) }));
         } else if (mediated) {
-          writeFileSync(join(root, "composed-review.json"), JSON.stringify({ repair: repairs, path: scenario === "mediated-scope-denial" ? "src/outside.ts" : writer }));
+          writeFileSync(join(root, "composed-review.json"), JSON.stringify({ repair: repairs, path: scenario.endsWith("scope-denial") ? "src/outside.ts" : writer }));
         }
         return { allocation, approval: ref("allocation-" + id) };
       },
@@ -538,8 +551,93 @@ it.each([
     // any upstream refusal visible in the bounded composed-test diagnostics.
     let firstRefusal: string | null = null;
     const verifiedBoundaries = new Set<string>();
-    const verifyBoundary = host.verify.bind(host);
-    if (mediated) host.verify = (boundary, binding) => {
+    let actualHost: any = host;
+    if (foreground) {
+      const controlRoot = join(dir, "host");
+      chmodSync(ledger.directory, 0o700);
+      const writePin = (name: string, bytes: string | Buffer) => {
+        const path = join(controlRoot, name);
+        writeFileSync(path, bytes, { flag: "wx", mode: 0o600 });
+        return pinExecFile(path);
+      };
+      const expiresAt = Date.now() + input.limits.wallMs + input.limits.cleanupMs + 30_000;
+      const credentials = { observer: writePin("observer", "fixture-read"), publication: writePin("publisher", "fixture-credential"),
+        issueWriter: writePin("issue-writer", "fixture-issue-control"), principal: "fixture-controller" };
+      const credentialAuthorities = {
+        observer: { principal: "fixture-observer", repositoryId: 99, credential: credentials.observer.digest, evidence: ref("observer-credential"),
+          permissions: { metadata: "read", contents: "read", issues: "read", pull_requests: "read", actions: "read", checks: "read" } },
+        publication: { principal: "fixture-publisher", repositoryId: 99, credential: credentials.publication.digest, evidence: ref("publication-credential"),
+          permissions: { metadata: "read", contents: "write", pull_requests: "write" } },
+        issueWriter: { principal: credentials.principal, repositoryId: 99, credential: credentials.issueWriter.digest, evidence: ref("issue-credential"),
+          permissions: { metadata: "read", issues: "write" } },
+      };
+      const plan = structuredClone(original.plan);
+      plan.issue.evidence = { id: "github-issue:" + issue, digest: task.body.digest };
+      plan.implementer = worker.worker;
+      plan.alignment.approval.created_at = new Date(Date.now() - 120_000).toISOString();
+      plan.alignment.approval.expires_at = new Date(expiresAt).toISOString();
+      plan.alignment.goal.approval = reference(plan.alignment.approval);
+      plan.baseline.tree = git(source, "rev-parse", base + "^{tree}");
+      plan.census.required_write_paths = [writer];
+      plan.census.read_only_exclusions = [cold, late, reader];
+      for (const row of [...plan.locations, ...plan.census.rows]) if (row.path !== writer) row.ownership = "read_only";
+      const inputFile = writePin("pilot-input.json", canonicalJson(input, 1024 ** 2));
+      const manifest = { schema: "GF_OFFLINE_FOREGROUND_FIXTURE_V1", expiresAt, node: pinExecFile(realpathSync(process.execPath)),
+        roles: { controlRoot, implementation: { uid: 501, runtime: worker, expiresAt }, review: { uid: 502, runtime: reviewer, expiresAt },
+          activation: { reviewerKey: fixturePublicKey }, pilot: { inputDigest: inputFile.digest, observerDigest: credentials.observer.digest,
+            publicationDigest: credentials.publication.digest, issueWriterDigest: credentials.issueWriter.digest } },
+        input, inputFile, mediator: { admission: fixtureAdmission, admissionSignature: fixtureSignature, repositoryId: 99,
+          remote, draftReceipt: join(controlRoot, "draft.json") }, credentials, credentialAuthorities,
+        allocations: [0, 1].flatMap((ordinal) => ["implementation", "review"].map((role) => {
+          const allocation = approvedAllocation(role, task.revision + ordinal, ordinal);
+          return { role, ordinal, allocation, approval: ref("allocation-" + allocation.reservation.id) };
+        })), taskPlan: snapshot(1, base).issues[0]!.plan,
+        scope: { plan, unresolvedCriteria: ["retain-negative-and-replay"], writerFence: 1 },
+        attestations: { human_approval: [sha256(canonicalJson(plan.alignment.approval))] }, goalBodyDigest: sha256("Fixture goal") };
+      const manifestBytes = canonicalJson(manifest, 1024 ** 2);
+      const record = writePin("foreground.json", manifestBytes);
+      const signature = writePin("foreground.sig", sign("sha256", Buffer.from(manifestBytes), fixtureSigningKey!));
+      const deniedSession = () => openOfflineFixtureBilling({ root, cli: worker.cli, ledgerDirectory: ledger.directory });
+      const foreignSignature = writePin("foreign-foreground.sig", sign("sha256", Buffer.from(manifestBytes),
+        generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey));
+      expect(() => readLocalForegroundManifest({ record, signature: foreignSignature, reviewerKey: fixturePublicKey }, deniedSession()))
+        .toThrow("LOCAL_ACTIVATION_SIGNATURE");
+      for (const [name, altered, reason] of [
+        ["same-role", { ...manifest, roles: { ...manifest.roles, review: { ...manifest.roles.review, uid: manifest.roles.implementation.uid } } }, "LOCAL_ACTIVATION_UNVERIFIED"],
+        ["expired", { ...manifest, expiresAt: Date.now() - 1 }, "LOCAL_ACTIVATION_UNVERIFIED"],
+        ["wrong-credential", { ...manifest, credentialAuthorities: { ...credentialAuthorities,
+          observer: { ...credentialAuthorities.observer, principal: worker.worker } } }, "LOCAL_CREDENTIAL_AUTHORITY_UNVERIFIED"],
+      ] as const) {
+        const bytes = canonicalJson(altered, 1024 ** 2);
+        const modified = writePin(name + ".json", bytes);
+        const signed = writePin(name + ".sig", sign("sha256", Buffer.from(bytes), fixtureSigningKey!));
+        expect(() => readLocalForegroundManifest({ record: modified, signature: signed, reviewerKey: fixturePublicKey }, deniedSession())).toThrow(reason);
+      }
+      expect(existsSync(join(target, ".codex/runtime/latest-task.json"))).toBe(false);
+      expect(existsSync(join(root, "effects"))).toBe(false);
+      const authority = readLocalForegroundManifest({ record, signature, reviewerKey: fixturePublicKey }, host.offlineBilling);
+      expect(localForegroundInput(authority)).toEqual(input);
+      const foregroundHost = await openLocalForegroundHost(authority, operatorStop.signal, {
+        prepareTurn({ role, subject, repairs, repair }: any) {
+          foregroundRepair = repair;
+          host.allocation({ role, subject, repairs });
+        },
+        publication({ checkpoint }: any) {
+          const pointer = JSON.parse(readFileSync(join(target, ".codex/runtime/latest-task.json"), "utf8"));
+          const closed = JSON.parse(readFileSync(join(target, ".codex/runtime", pointer.path), "utf8"));
+          mediatedStarts.push(closed.SESSION_ID);
+          host.checkpoint({ observation: { head: checkpoint.head, receipt: { digest: checkpoint.receipt, owner: closed.SESSION_ID } } });
+          host.publication({ checkpoint });
+        },
+      });
+      expect(isLocalRoleSession(foregroundHost.localRoles)).toBe(false);
+      expect(() => foregroundHost.nativeMediator({})).toThrow();
+      await expect(openLocalForegroundHost(authority, operatorStop.signal, { prepareTurn() {}, publication() {} }))
+        .rejects.toThrow("LOCAL_OFFLINE_FIXTURE_UNVERIFIED");
+      actualHost = { ...foregroundHost };
+    }
+    const verifyBoundary = actualHost.verify.bind(actualHost);
+    if (mediated) actualHost.verify = (boundary: string, binding: unknown) => {
       try {
         const verified = verifyBoundary(boundary, binding);
         if (verified) verifiedBoundaries.add(boundary);
@@ -550,7 +648,7 @@ it.each([
         throw error;
       }
     };
-    const outcome = await runSupervisedPilot(input, host, operatorStop.signal, {
+    const outcome = await runSupervisedPilot(input, actualHost, operatorStop.signal, {
       async fetcher(address: string, init: RequestInit) {
         const publication = publications.at(-1);
         if (publication && stopBeforePublicationRead) throw new Error("Fixture received a read after exhausting its budget");
@@ -559,6 +657,23 @@ it.each([
         return fetcher(address, init);
       },
     });
+    if (foreground) {
+      await actualHost.close(AbortSignal.timeout(input.limits.cleanupMs));
+      const result = actualHost.recordResult(outcome, "verified");
+      const bytes = readFileSync(join(dir, "host", result.id + ".json"));
+      expect(sha256(bytes)).toBe(result.digest);
+      expect(JSON.parse(bytes.toString("utf8"))).toMatchObject({ schema: "GF_OFFLINE_FOREGROUND_EVIDENCE_V1",
+        kind: "result", value: { workerStarts: workers, reviewerStarts: reviewers, verifiedTerminals: workers + reviewers, cleanup: "verified" } });
+      const reviewed = readdirSync(join(dir, "host")).filter((name) => name.startsWith("local-independent-review-"));
+      expect(reviewed).toHaveLength(reviewers);
+      for (const file of reviewed) {
+        const record = readFileSync(join(dir, "host", file));
+        expect(file.endsWith(sha256(record) + ".json")).toBe(true);
+        expect(JSON.parse(record.toString("utf8"))).toMatchObject({ schema: "GF_OFFLINE_REVIEW_DISPOSITION_V1",
+          principal: reviewer.principal, processes: { roleRunner: { fixture: true, role: "review" }, roleChild: { fixture: true, role: "review" } },
+          terminal: { outcome: "completed" } });
+      }
+    }
     const protocolResults = mediatedStarts.map((session) => {
       const path = join(dir, "host", "drained-" + session + ".json");
       if (!existsSync(path)) return { session, cleanup: "unverified" };
@@ -569,7 +684,7 @@ it.each([
       firstRefusal, lastBoundary: [...verifiedBoundaries].at(-1), protocolResults });
     expect(outcome.status, diagnostic).toBe(status);
     if (scenario === "exhausted") expect(outcome.reason).toBe("CUMULATIVE_REPAIRS_EXHAUSTED");
-    if (scenario === "lost-ack" || scenario === "mediated-lost-ack") {
+    if (scenario.endsWith("lost-ack")) {
       expect(amendments, diagnostic).toHaveLength(1);
       expect(outcome).toMatchObject({ reason: "ISSUE_WRITE_ACK_UNKNOWN",
         issueSave: { status: "EXACT_SAVED_BODY_OBSERVED", issue, proposedBody: sha256(amendments[0]!),
@@ -577,7 +692,8 @@ it.each([
     }
     if (scenario === "cancelled") expect(outcome.reason).toBe("OPERATOR_STOP");
     if (scenario === "mediated-scope-denial") expect(outcome.reason, diagnostic).toBe("REPAIR_PATH_REVIEW_REQUIRED");
-    if (scenario === "mediated-budget-denial") {
+    if (scenario === "foreground-scope-denial") expect(outcome.reason, diagnostic).toBe("INDEPENDENT_REPAIR_REVIEW_REQUIRED");
+    if (scenario.endsWith("budget-denial")) {
       expect(outcome.reason, diagnostic).toBe("PILOT_LINEAGE_CAPACITY_REQUIRED");
       expect(firstRefusal).toBeNull();
       expect(verifiedBoundaries.has("resource_pilot_lineage_plan")).toBe(true);

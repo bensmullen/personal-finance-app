@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
 import { verifyHostFile, sha256 } from '../authorization.mjs';
@@ -8,6 +9,7 @@ import { identifier, inspectWorkspace, readBoundedFile, sha } from '../workspace
 import { reviewComplete, reviewGates, repository } from '../scheduler.mjs';
 import { appServerNativeHold, decodeAppServerRecord } from './codex-app-server.mjs';
 import { canCarryLocalPendingBills, isLocalRoleSession, localPilotAuthority, localPilotControlHome,
+  isOfflineForegroundSession, retainFixtureReviewerRun,
   pendingLocalBills, preflightLocalAppServer, readLocalNativePublication, retainLocalPendingBill,
   retainLocalIndependentReview, runLocalImplementation, runLocalReviewer, verifyLocalPilotRequest,
   verifyLocalPublishedRefs, verifyOfflineFixtureBilling } from './local-pilot-host.mjs';
@@ -620,7 +622,7 @@ export async function prepareSupervisedCodex(request, host, signal) {
     hash(report.preflight_sha256) && report.task_identity === 'issue:' + repository + '#' + task.issue &&
     (report.restart_key ?? null) === (task.restart?.key ?? null), 'PREPARATION_IDENTITY');
   const preparation = { id: 'gf-prepared-' + report.preflight_sha256.slice(0, 32), digest: digest(report) };
-  if (hasNativePilotSession(r, host)) host.prepared({ task, runtime: r, report, preparation });
+  if (hasNativePilotSession(r, host) || isOfflineForegroundSession(host.offlineBilling)) host.prepared({ task, runtime: r, report, preparation });
   return preparation;
 }
 
@@ -772,6 +774,7 @@ export async function executeSupervisedCodex(request, host, signal) {
       verifyOfflineFixtureBilling(host.offlineBilling, request.runtime, request.ledger.directory);
     }
     const billingSession = host.localRoles ?? host.offlineBilling;
+    const foregroundFixture = isOfflineForegroundSession(host.offlineBilling);
     if (canCarryLocalPendingBills(host.localRoles)) verifyLocalPilotRequest(host.localRoles, request);
     check(request.mode === 'SUPERVISED_PILOT' && ['implementation', 'review'].includes(role) &&
       (role === 'implementation' ? !request.advisory : !request.workerTask) &&
@@ -846,10 +849,17 @@ export async function executeSupervisedCodex(request, host, signal) {
       start = proof;
     };
     events = parseEvents(role === 'review', recordStart);
+    const fixtureReviewerOutput = foregroundFixture && role === 'review' ? createHash('sha256') : null;
     const wallMs = Math.min(request.wallMs, deadline - Date.now() - request.cleanupMs);
     phase = 'PROCESS';
     const processOptions = { cwd: request.runtime.cwd, env, input: subject.prompt + '\n',
-      wallMs, cleanupMs: request.cleanupMs, signal, consume: events.consume, onSpawn: (value) => { pid = value; },
+      wallMs, cleanupMs: request.cleanupMs, signal, consume: (chunk) => {
+        fixtureReviewerOutput?.update(chunk);
+        events.consume(chunk);
+      }, onSpawn: (value) => {
+        pid = value;
+        if (foregroundFixture) host.fixtureProcessStart({ binding, pid });
+      },
       onStop: () => ledger.requestStop(event('stop'), reservationId) };
     if (wallMs <= 0) local = { reason: 'DEADLINE', pid: null, reaped: true };
     else if (mediated) {
@@ -921,8 +931,11 @@ export async function executeSupervisedCodex(request, host, signal) {
     const eligible = !eventIssue && local.code === 0 && local.exitSignal === null &&
       terminal === 'turn.completed' && proof.outcome === 'completed';
     if (eligible && role === 'review') outcome = reviewerResult(message, subject);
-    const independentEvidence = eligible && role === 'review' && subject.independent && canCarryLocalPendingBills(host.localRoles) ?
-      retainLocalIndependentReview(host.localRoles, { input: processOptions.input, item: request.advisory.item,
+    if (eligible && fixtureReviewerOutput) retainFixtureReviewerRun(host.offlineBilling, { input: processOptions.input,
+      output: fixtureReviewerOutput.digest('hex'), pid: local.pid, reaped: local.reaped });
+    const independentEvidence = eligible && role === 'review' && subject.independent &&
+      (canCarryLocalPendingBills(host.localRoles) || foregroundFixture) ?
+      retainLocalIndependentReview(billingSession, { input: processOptions.input, item: request.advisory.item,
         outcome, intent, reservationId, thread, turn: proof.turn, terminal: proof }) : null;
     if (eligible && settlement == null) retainLocalPendingBill(billingSession, reservationId);
     return { status: eligible ? (role === 'review' ? 'RECOMMENDATION' : 'CHECKPOINT') : 'HELD',

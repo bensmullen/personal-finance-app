@@ -123,7 +123,8 @@ sys.exit(runpy.run_path(entry)['main'](Path(policy), Path(root)))`;
   }
 } else {
   if (Object.keys(process.env).some((key) => /TOKEN|SECRET|SSH_AUTH_SOCK/.test(key))) process.exit(92);
-  const context = JSON.parse(input.trimEnd().split('\n').at(-1));
+  const context = input.trimEnd().split('\n').filter((line) => line.startsWith('{')).map((line) => JSON.parse(line))
+    .find((value) => value.key && value.subject && value.evidence && value.gates);
   const composedReview = existsSync(join(root, 'composed-review.json')) ? JSON.parse(readFileSync(join(root, 'composed-review.json'), 'utf8')) : null;
   const independent = mode.startsWith('independent-review') || composedReview !== null;
   const red = composedReview !== null && composedReview.repair === 0;

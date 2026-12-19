@@ -11,6 +11,7 @@ import { ciRepairBody, covers } from '../decision-routing.mjs';
 import { validateObservation } from '../events.mjs';
 import { reviewComplete, repository } from '../scheduler.mjs';
 import { resourceTime } from '../resources.mjs';
+import { requireForegroundCode, verifyForegroundHostFiles } from '../local-pilot.mjs';
 
 const frameLimit = 384 * 1024;
 const stdoutLimit = 2 * 1024 * 1024;
@@ -27,15 +28,10 @@ const retainedReviewerDispositions = new WeakMap();
 const initialNativeAdmissions = new WeakMap();
 const localRepairCapabilities = new WeakMap();
 const foregroundAuthorities = new WeakMap();
+const foregroundFixtures = new WeakMap();
 // Provisioned independently from the operator's task configuration. The
 // reviewer signing key is held outside the foreground operator and both roles.
 const reviewerTrustRoot = '/private/etc/pfm-goal-framework/reviewer.pem';
-const delegatedHostFiles = [
-  'local-pilot.mjs', 'supervised-pilot.mjs', 'adapters/local-pilot-host.mjs', 'adapters/local-role-runner.py',
-  'adapters/codex-app-server.mjs', 'adapters/codex-exec.mjs', 'authorization.mjs', 'contracts.mjs', 'resources.mjs',
-  'review-dispatch.mjs', 'review-intake.mjs', 'review-evidence.mjs', 'scope-coordinator.mjs', 'snapshot-builder.mjs',
-  'scheduler.mjs', 'decision-routing.mjs', 'workspace.mjs', 'manual-kickoff.py', 'mutation-mediator.py',
-];
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const fields = (value, expected) => value && typeof value === 'object' &&
   Object.keys(value).sort().join(' ') === expected.split(' ').sort().join(' ');
@@ -102,21 +98,24 @@ function privatePinned(file, uids, maxBytes) {
 // launch grant. It binds the task input, all credential pins, resource
 // allocations and the pre-reviewed scope materials before any role starts.
 // No inline credential or callback is part of this transport.
-export function readLocalForegroundManifest({ record, signature, reviewerKey }) {
-  require(process.platform === 'darwin' && positive(process.getuid()), 'LOCAL_ROLE_PLATFORM_OR_IDENTITY');
-  const bytes = privatePinned(record, [], 1024 ** 2);
-  const signed = privatePinned(signature, [], 4096);
-  const key = readLocalReviewerKey(reviewerKey, []);
+export function readLocalForegroundManifest({ record, signature, reviewerKey }, fixtureSession) {
+  const fixture = offlineBillingSessions.get(fixtureSession);
+  if (fixtureSession !== undefined) require(fixture, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  else require(process.platform === 'darwin' && positive(process.getuid()), 'LOCAL_ROLE_PLATFORM_OR_IDENTITY');
+  const read = (pin, limit, uids = []) => fixture ? offlinePrivatePinned(fixture, pin, limit) : privatePinned(pin, uids, limit);
+  const bytes = read(record, 1024 ** 2);
+  const signed = read(signature, 4096);
+  const key = fixture ? read(reviewerKey, 4096) : readLocalReviewerKey(reviewerKey, []);
   require(verifySignature('sha256', bytes, key, signed), 'LOCAL_ACTIVATION_SIGNATURE');
   const manifest = decodeAppServerRecord(bytes);
   require(fields(manifest, 'schema expiresAt node roles input inputFile mediator credentials credentialAuthorities allocations taskPlan scope attestations goalBodyDigest') &&
-    manifest.schema === 'GF_LOCAL_FOREGROUND_V1' && positive(manifest.expiresAt) &&
+    manifest.schema === (fixture ? 'GF_OFFLINE_FOREGROUND_FIXTURE_V1' : 'GF_LOCAL_FOREGROUND_V1') && positive(manifest.expiresAt) &&
     manifest.expiresAt > Date.now() && /^[a-f0-9]{64}$/.test(manifest.goalBodyDigest) && canonicalJson(manifest, 1024 ** 2) === bytes.toString('utf8'),
   'LOCAL_ACTIVATION_UNVERIFIED');
   const { roles, input, credentials } = manifest;
   const uids = [roles.implementation.uid, roles.review.uid];
-  require(manifest.node.path === realpathSync(process.execPath) && process.versions.node === '22.23.3', 'LOCAL_HOST_RUNTIME_UNVERIFIED');
-  protectedPath(manifest.node.path, uids);
+  require(manifest.node.path === realpathSync(process.execPath) && (fixture || process.versions.node === '22.23.3'), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  if (!fixture) protectedPath(manifest.node.path, uids);
   verifyHostFile(manifest.node.path, manifest.node.digest, { executable: true, maxBytes: 512 * 1024 ** 2 });
   require(uids.every(positive) && uids[0] !== uids[1] &&
     digest(roles.activation.reviewerKey) === digest(reviewerKey) &&
@@ -158,12 +157,23 @@ export function readLocalForegroundManifest({ record, signature, reviewerKey }) 
   require(census.review !== null && census.unresolved.length === 0 && census.task_issue === input.task.issue &&
     census.baseline_sha === input.task.base && census.goal_control_digest === input.task.goal.control,
   'LOCAL_SCOPE_AUTHORITY_UNVERIFIED');
-  privatePinned(record, uids, 1024 ** 2);
-  privatePinned(signature, uids, 4096);
-  require(privatePinned(manifest.inputFile, uids, 1024 ** 2).toString('utf8') === canonicalJson(input, 1024 ** 2),
+  read(record, 1024 ** 2, uids);
+  read(signature, 4096, uids);
+  require(read(manifest.inputFile, 1024 ** 2, uids).toString('utf8') === canonicalJson(input, 1024 ** 2),
     'LOCAL_ACTIVATION_UNVERIFIED');
-  const authority = Object.freeze({ reference: Object.freeze({ id: 'local-foreground-' + record.digest, digest: record.digest }) });
+  const authority = Object.freeze({ reference: Object.freeze({ id: (fixture ? 'offline-foreground-' : 'local-foreground-') + record.digest,
+    digest: record.digest }) });
   foregroundAuthorities.set(authority, manifest);
+  if (fixture) {
+    require(!fixture.authority && input.ledger.directory === fixture.ledgerDirectory &&
+      [input.runtimes.implementation, input.runtimes.review].every((runtime) =>
+        sameRecord(runtime.cli, fixture.cli) && runtime.cwd.startsWith(fixture.root + '/') &&
+        runtime.source.startsWith(fixture.root + '/') && runtime.home.startsWith(fixture.root + '/') &&
+        runtime.profile.runtime === 'codex-exec-0.172.0') && roles.controlRoot.startsWith(fixture.root + '/'),
+    'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+    fixture.authority = authority;
+    foregroundFixtures.set(authority, { fixture, session: fixtureSession });
+  }
   return authority;
 }
 
@@ -213,6 +223,21 @@ export function openOfflineFixtureBilling({ root, cli, ledgerDirectory }) {
   return session;
 }
 
+function offlinePrivatePinned(fixture, pin, maxBytes) {
+  require(pin?.path?.startsWith(fixture.root + '/') && realpathSync(pin.path) === pin.path,
+    'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  for (let path = pin.path; path !== fixture.root; path = dirname(path)) {
+    const info = lstatSync(path);
+    require(info.uid === process.getuid() && !(info.mode & 0o022) && !info.isSymbolicLink(), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  }
+  const info = lstatSync(pin.path);
+  require(!(info.mode & 0o077), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  verifyHostFile(pin.path, pin.digest, { maxBytes });
+  const bytes = readFileSync(pin.path);
+  require(bytes.length <= maxBytes && sha256(bytes) === pin.digest, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  return bytes;
+}
+
 export function verifyOfflineFixtureBilling(session, runtime, ledgerDirectory) {
   const fixture = offlineBillingSessions.get(session);
   require(fixture && sameRecord(runtime.cli, fixture.cli) && runtime.profile.runtime === 'codex-exec-0.172.0' &&
@@ -234,7 +259,7 @@ export function verifyLocalResourceClock(binding, now) {
 }
 
 function buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subject, retained, review,
-  recommendation, disposition, retain, runtime }) {
+  recommendation, disposition, retain, runtime, fixture }) {
   const scope = manifest.scope;
   require(fields(scope, 'plan unresolvedCriteria writerFence') && positive(scope.writerFence) &&
     Array.isArray(scope.unresolvedCriteria) && scope.unresolvedCriteria.length > 0 &&
@@ -243,13 +268,14 @@ function buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subjec
   const directory = join(runtime.cwd, '.codex/runtime');
   const uids = [manifest.roles.implementation.uid, manifest.roles.review.uid];
   const pointerFile = join(directory, 'latest-task.json');
-  protectedPath(pointerFile, uids);
+  if (fixture) require(pointerFile.startsWith(fixture.root + '/') && realpathSync(pointerFile) === pointerFile, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
+  else protectedPath(pointerFile, uids);
   require(lstatSync(pointerFile).size <= 2048, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
   const pointer = decodeAppServerRecord(readFileSync(pointerFile));
   require(fields(pointer, 'path sha256') && /^[A-Za-z0-9_.-]+\.json$/.test(pointer.path) && pointer.sha256 === candidate.receipt,
     'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
   const receiptPath = join(directory, pointer.path);
-  protectedPath(receiptPath, uids);
+  if (!fixture) protectedPath(receiptPath, uids);
   verifyHostFile(receiptPath, candidate.receipt, { maxBytes: 512 * 1024 });
   const receiptBytes = readFileSync(receiptPath);
   require(sha256(receiptBytes) === candidate.receipt, 'LOCAL_REPAIR_RECEIPT_UNVERIFIED');
@@ -314,23 +340,9 @@ export function projectLocalRepairClosure({ scope, principal, task, currentOutco
       amendmentReview: retained.independent, gateDispositions: [], ciRepair: { ci, criteria: recommendation.outcome.proposal.criteria, additions: [] } } };
 }
 
-export async function openLocalForegroundHost(authority, signal) {
-  const openedAt = Date.now();
-  const manifest = foregroundAuthorities.get(authority);
-  require(manifest && manifest.expiresAt > Date.now() && signal instanceof AbortSignal && !signal.aborted,
-    'LOCAL_ACTIVATION_UNVERIFIED');
-  const { roles, input, mediator, credentials, allocations } = manifest;
-  const { task, runtimes, limits, ledger } = input;
-  const uids = [roles.implementation.uid, roles.review.uid];
-  require([roles.implementation, roles.review].every(({ expiresAt }) => positive(expiresAt) &&
-    expiresAt >= Date.now() + limits.wallMs + limits.cleanupMs), 'LOCAL_ACTIVATION_EXPIRED');
-  require(runtimes.implementation.git.path === realpathSync('/usr/bin/git') &&
-    sameRecord(runtimes.implementation.python, roles.python) && sameRecord(input.pythonPin, roles.python), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
-  for (const pin of [runtimes.implementation.git, runtimes.implementation.gh, roles.python]) {
-    protectedPath(pin.path, uids);
-    verifyHostFile(pin.path, pin.digest, { executable: true, maxBytes: 128 * 1024 ** 2 });
-  }
-  const orderedAllocations = [0, 1].flatMap((ordinal) => ['implementation', 'review'].map((role) => {
+function foregroundAllocations(manifest) {
+  const { allocations, input: { task, runtimes } } = manifest;
+  return [0, 1].flatMap((ordinal) => ['implementation', 'review'].map((role) => {
     const matches = allocations.filter((entry) => entry.ordinal === ordinal && entry.role === role);
     require(matches.length === 1, 'LOCAL_ALLOCATION_UNVERIFIED');
     const { allocation } = matches[0];
@@ -344,6 +356,119 @@ export async function openLocalForegroundHost(authority, signal) {
     'LOCAL_ALLOCATION_UNVERIFIED');
     return allocation;
   }));
+}
+
+function foregroundRetention(authority, controlRoot, read) {
+  const records = new Map();
+  const schema = foregroundFixtures.has(authority) ? 'GF_OFFLINE_FOREGROUND_EVIDENCE_V1' : 'GF_LOCAL_FOREGROUND_EVIDENCE_V1';
+  const retain = (kind, value) => {
+    const bytes = canonicalJson({ schema, activation: authority.reference, kind, value }, 1024 ** 2);
+    const digest = sha256(bytes);
+    const reference = { id: 'foreground-' + kind + '-' + digest.slice(0, 24), digest };
+    const path = join(controlRoot, reference.id + '.json');
+    if (!records.has(reference.id)) {
+      writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
+      records.set(reference.id, { reference, path });
+    }
+    read({ path, digest }, 1024 ** 2);
+    return reference;
+  };
+  const known = (reference) => {
+    const entry = records.get(reference?.id);
+    return Boolean(entry && sameRecord(entry.reference, reference) && read({ path: entry.path, digest: reference.digest }, 1024 ** 2));
+  };
+  const knownValue = (kind, reference, value) => known(reference) && reference.digest === sha256(canonicalJson({
+    schema, activation: authority.reference, kind, value,
+  }, 1024 ** 2));
+  return { retain, known, knownValue };
+}
+
+// Offline authorities use the same signed manifest validation, allocation
+// validation, evidence retention and foreground port factory. Their role
+// observations are explicitly fixture-only and cannot mint a native session.
+function openOfflineForegroundHost(authority, manifest, signal, driver) {
+  const { fixture, session } = foregroundFixtures.get(authority);
+  const { roles, input, mediator, credentials } = manifest;
+  require(fields(driver, 'prepareTurn publication') && Object.values(driver).every((method) => typeof method === 'function') &&
+    !fixture.opened && fields(mediator, 'admission admissionSignature repositoryId remote draftReceipt') && positive(mediator.repositoryId) &&
+    mediator.remote.startsWith(fixture.root + '/') && realpathSync(mediator.remote) === mediator.remote &&
+    lstatSync(mediator.remote).isDirectory() && dirname(mediator.draftReceipt) === roles.controlRoot, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const read = (pin, limit) => offlinePrivatePinned(fixture, pin, limit);
+  const admissionBytes = read(mediator.admission, 64 * 1024);
+  require(verifySignature('sha256', admissionBytes, read(roles.activation.reviewerKey, 4096), read(mediator.admissionSignature, 4096)),
+    'LOCAL_ACTIVATION_SIGNATURE');
+  const admitted = decodeAppServerRecord(admissionBytes);
+  const { task, runtimes } = input;
+  const gitRoot = join(fixture.root, 'pfm-mediator-composed');
+  const python = realpathSync('/usr/bin/python3');
+  const git = realpathSync('/usr/bin/git');
+  const kickoffFixture = fileURLToPath(new URL('../../../../test/fixtures/goalFramework/scheduler/manual-kickoff.py', import.meta.url));
+  const kickoffSource = fileURLToPath(new URL('../manual-kickoff.py', import.meta.url));
+  const quote = (value) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
+  const expectedProxy = '#!/bin/sh\nshift 3\nexec ' + [python, '-B', kickoffFixture, 'exec-read', gitRoot].map(quote).join(' ') + ' "$@"\n';
+  const implementation = runtimes.implementation;
+  require(mediator.remote === join(gitRoot, 'remote.git') && roles.controlRoot === join(gitRoot, 'host') &&
+    implementation.source === join(gitRoot, 'source') && implementation.cwd === join(gitRoot, 'target') &&
+    runtimes.review.source === implementation.source && runtimes.review.cwd === implementation.source &&
+    sameRecord(implementation.gh, fixture.cli) && implementation.git.path === git && runtimes.review.git.path === git &&
+    input.pythonPin.path === python && implementation.python.path === join(fixture.root, 'python') &&
+    implementation.python.digest === sha256(expectedProxy) && implementation.kickoff.path === join(implementation.source, 'tools/codex/goal-framework/manual-kickoff.py') &&
+    implementation.kickoff.digest === sha256(readFileSync(kickoffSource)), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  verifyHostFile(implementation.python.path, implementation.python.digest, { executable: true, maxBytes: 4096 });
+  require(admitted.schema === 'GF_OFFLINE_COMPOSED_ADMISSION_V1' && admitted.repository === repository &&
+    admitted.issue === task.issue && admitted.body === task.body.digest && admitted.branch === task.branch &&
+    admitted.base === task.base && admitted.root === runtimes.implementation.cwd && admitted.maxRepairs === 1 &&
+    sameRecord(admitted.paths, manifest.taskPlan.requiredPaths), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const admission = { delegation: { paths: admitted.paths, taskKind: admitted.taskKind, dependencyPolicy: admitted.dependencyPolicy },
+    expiresAt: manifest.expiresAt };
+  const observer = read(credentials.observer, 1024).toString('utf8');
+  const issueToken = read(credentials.issueWriter, 1024).toString('utf8');
+  require(observer === 'fixture-read' && issueToken === 'fixture-issue-control' &&
+    read(credentials.publication, 1024).toString('utf8') === 'fixture-credential', 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const orderedAllocations = foregroundAllocations(manifest);
+  const retention = foregroundRetention(authority, roles.controlRoot, read);
+  const ensureActive = () => require(!signal.aborted && Date.now() < manifest.expiresAt, 'LOCAL_ACTIVATION_EXPIRED');
+  const fixtureRole = (name) => {
+    const role = { uid: roles[name].uid, identity: { fixture: true, role: name, uid: roles[name].uid }, generation: 0,
+      turn: null, lastExit: null, processBinding: null,
+      observeRunner() { return role.turn ? [role.identity, role.processBinding.roleChild] : [role.identity]; } };
+    return role;
+  };
+  const localRoles = { implementation: fixtureRole('implementation'), review: fixtureRole('review'), async close() {
+    require(!localRoles.implementation.turn && !localRoles.review.turn, 'LOCAL_ROLE_CLEANUP_UNVERIFIED');
+  } };
+  retention.retain('launch', { fixture: true, input: roles.pilot.inputDigest, admission: mediator.admission.digest });
+  writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
+    { flag: 'wx', mode: 0o600, flush: true });
+  fixture.opened = true;
+  fixture.roles = localRoles;
+  fixture.manifest = manifest;
+  fixture.binding = authority.reference;
+  return createForegroundPorts({ authority, manifest, admission, orderedAllocations, localRoles, observer, issueToken,
+    signal, openedAt: Date.now(), ensureActive, retention, fixtureDriver: driver, fixtureSession: session });
+}
+
+export async function openLocalForegroundHost(authority, signal, fixtureDriver) {
+  const openedAt = Date.now();
+  const manifest = foregroundAuthorities.get(authority);
+  require(manifest && manifest.expiresAt > Date.now() && signal instanceof AbortSignal && !signal.aborted,
+    'LOCAL_ACTIVATION_UNVERIFIED');
+  if (foregroundFixtures.has(authority)) return openOfflineForegroundHost(authority, manifest, signal, fixtureDriver);
+  require(fixtureDriver === undefined, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  const { roles, input, mediator, credentials } = manifest;
+  const { task, runtimes, limits } = input;
+  // Only the verified foreground bootstrap may admit credentials or roles.
+  requireForegroundCode(runtimes.implementation.source, mediator.admission.digest);
+  const uids = [roles.implementation.uid, roles.review.uid];
+  require([roles.implementation, roles.review].every(({ expiresAt }) => positive(expiresAt) &&
+    expiresAt >= Date.now() + limits.wallMs + limits.cleanupMs), 'LOCAL_ACTIVATION_EXPIRED');
+  require(runtimes.implementation.git.path === realpathSync('/usr/bin/git') &&
+    sameRecord(runtimes.implementation.python, roles.python) && sameRecord(input.pythonPin, roles.python), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  for (const pin of [runtimes.implementation.git, runtimes.implementation.gh, roles.python]) {
+    protectedPath(pin.path, uids);
+    verifyHostFile(pin.path, pin.digest, { executable: true, maxBytes: 128 * 1024 ** 2 });
+  }
+  const orderedAllocations = foregroundAllocations(manifest);
   const foreground = fixedRead('/bin/ps', ['-p', String(process.pid), '-o', 'pgid=,tpgid=']).split(/\s+/).map(Number);
   require(process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY && foreground.length === 2 &&
     positive(foreground[0]) && foreground[0] === foreground[1], 'LOCAL_FOREGROUND_REQUIRED');
@@ -369,53 +494,30 @@ export async function openLocalForegroundHost(authority, signal) {
   require(verifySignature('sha256', admissionBytes, readLocalReviewerKey(roles.activation.reviewerKey, uids), admissionSignature),
     'LOCAL_ACTIVATION_SIGNATURE');
   const admission = decodeAppServerRecord(admissionBytes);
-  require(admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && admission.mode === 'bounded-qualification' &&
+  require(admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V3' && admission.mode === 'bounded-qualification' &&
     admission.publicationWitness === null && admission.issue === task.issue && admission.body === task.body.digest &&
     admission.branch === task.branch && admission.base === task.base && admission.root === runtimes.implementation.cwd &&
     admission.repositoryId === mediator.repositoryId && admission.enforcement === mediator.enforcement.digest &&
     admission.delegation?.inputDigest === roles.pilot.inputDigest && admission.expiresAt > Date.now() + limits.wallMs + limits.cleanupMs,
   'LOCAL_ACTIVATION_UNVERIFIED');
   require(sameRecord(admission.delegation.paths, manifest.taskPlan.requiredPaths) &&
-    admission.delegation.maxRepairs === 1 && admission.delegation.maxWorkerTurns === 2 &&
-    fields(admission.delegation.hostFiles, delegatedHostFiles.join(' ')), 'LOCAL_DELEGATION_UNVERIFIED');
+    admission.delegation.maxRepairs === 1 && admission.delegation.maxWorkerTurns === 2, 'LOCAL_DELEGATION_UNVERIFIED');
   const hostSource = join(runtimes.implementation.source, 'tools/codex/goal-framework');
   require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs'), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
-  for (const name of delegatedHostFiles) {
-    const path = join(hostSource, name);
-    protectedPath(path, uids);
-    verifyHostFile(path, admission.delegation.hostFiles[name], { maxBytes: 512 * 1024 });
-  }
+  verifyForegroundHostFiles(runtimes.implementation.source, admission.delegation.hostFiles);
   privatePinned(mediator.enforcement, uids, 64 * 1024);
   protectedPath(mediator.entry.path, uids);
   verifyHostFile(mediator.entry.path, mediator.entry.digest, { maxBytes: 128 * 1024 });
-  const records = new Map();
   const ensureActive = () => require(!signal.aborted && Date.now() < Math.min(manifest.expiresAt, admission.expiresAt), 'LOCAL_ACTIVATION_EXPIRED');
-  const retain = (kind, value) => {
-    const bytes = canonicalJson({ schema: 'GF_LOCAL_FOREGROUND_EVIDENCE_V1', activation: authority.reference, kind, value }, 1024 ** 2);
-    const digest = sha256(bytes);
-    const reference = { id: 'foreground-' + kind + '-' + digest.slice(0, 24), digest };
-    const path = join(roles.controlRoot, reference.id + '.json');
-    if (!records.has(reference.id)) {
-      writeFileSync(path, bytes, { flag: 'wx', mode: 0o600, flush: true });
-      records.set(reference.id, { reference, path });
-    }
-    privatePinned({ path, digest }, uids, 1024 ** 2);
-    return reference;
-  };
-  const known = (reference) => {
-    const entry = records.get(reference?.id);
-    return Boolean(entry && sameRecord(entry.reference, reference) && privatePinned({ path: entry.path, digest: reference.digest }, uids, 1024 ** 2));
-  };
-  const knownValue = (kind, reference, value) => known(reference) && reference.digest === sha256(canonicalJson({
-    schema: 'GF_LOCAL_FOREGROUND_EVIDENCE_V1', activation: authority.reference, kind, value,
-  }, 1024 ** 2));
+  const retention = foregroundRetention(authority, roles.controlRoot, (pin, limit) => privatePinned(pin, uids, limit));
+  const { retain } = retention;
   // An activation cannot be relaunched after a crash, uncertain mutation or
   // terminal result. Reusing it would reset the qualification ordinal and
   // in-memory pending-bill window.
   retain('launch', { pid: process.pid, input: roles.pilot.inputDigest, admission: mediator.admission.digest });
   writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
     { flag: 'wx', mode: 0o600, flush: true });
-  const localRoles = await openLocalRoles(roles, signal);
+  const localRoles = await openLocalRoles(roles, signal, mediator.admission.digest);
   let nativeHost;
   try {
     const runtime = runtimes.implementation;
@@ -440,6 +542,47 @@ export async function openLocalForegroundHost(authority, signal) {
     throw error;
   }
 
+  return createForegroundPorts({ authority, manifest, admission, orderedAllocations, localRoles, nativeHost,
+    observer, issueToken, signal, openedAt, ensureActive, retention });
+}
+
+function createForegroundPorts({ authority, manifest, admission, orderedAllocations, localRoles, nativeHost,
+  observer, issueToken, signal, openedAt, ensureActive, retention, fixtureDriver, fixtureSession }) {
+  const { roles, input, mediator, credentials, allocations } = manifest;
+  const { task, runtimes, limits, ledger } = input;
+  const uids = [roles.implementation.uid, roles.review.uid];
+  const { retain, known, knownValue } = retention;
+  const fixture = offlineBillingSessions.get(fixtureSession);
+  let fixtureCheckpoint, fixturePublication, fixtureRepair, readFixtureReceipt;
+  const fixtureWitnesses = new Map();
+  const verifyFixtureTurn = (role, repairs) => {
+    const read = (name) => {
+      const path = join(fixture.root, name);
+      require(realpathSync(path) === path && lstatSync(path).size <= 64 * 1024, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      return decodeAppServerRecord(readFileSync(path));
+    };
+    require(readFileSync(join(fixture.root, 'mode'), 'utf8') === 'supervised-pilot', 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+    if (role === 'review') {
+      const config = read('composed-review.json');
+      require(fields(config, 'repair path') && config.repair === repairs && typeof config.path === 'string', 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      return;
+    }
+    const config = read('composed-worker.json');
+    const selected = config.offline;
+    require(fields(config, 'path remote body repair session policy entry offline') &&
+      admission.delegation.paths.includes(config.path) && config.remote === mediator.remote && config.repair === repairs &&
+      config.session === 'fixture-thread-' + repairs && config.policy === join(runtimes.implementation.cwd, '.codex/hooks/pfm-policy.py') &&
+      config.entry === join(runtimes.implementation.cwd, '.codex/hooks/pfm-hook-entry.py') &&
+      config.body.startsWith(fixture.root + '/') && realpathSync(config.body) === config.body &&
+      lstatSync(config.body).size <= 256 * 1024 && sha256(readFileSync(config.body)) === saved.evidence.digest &&
+      fields(selected, 'fixture adapter entry python fixtureAdmission fixtureSignature fixturePublicKey fixtureRepair') &&
+      selected.fixture === fileURLToPath(new URL('../../../../test/fixtures/goalFramework/exec/mediated.mjs', import.meta.url)) &&
+      selected.adapter === fileURLToPath(import.meta.url) && selected.entry === fileURLToPath(new URL('../mutation-mediator.py', import.meta.url)) &&
+      selected.python === realpathSync('/usr/bin/python3') && sameRecord(selected.fixtureAdmission, mediator.admission) &&
+      sameRecord(selected.fixtureSignature, mediator.admissionSignature) && sameRecord(selected.fixturePublicKey, roles.activation.reviewerKey) &&
+      sameRecord(selected.fixtureRepair, repairs ? fixtureRepair.pin : null), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+  };
+
   const starts = new Map(), terminals = new Map(), permitted = new Map();
   const staticAttestations = manifest.attestations;
   const checkAllocation = (run) => {
@@ -461,14 +604,14 @@ export async function openLocalForegroundHost(authority, signal) {
     [task.revision, task.revision + 1].includes(value.revision);
   const stoppedRoles = () => [localRoles.implementation, localRoles.review].every((role) => !role.turn && role.observeRunner().length === 1);
   const host = {
-    localRoles,
+    ...(fixture ? { offlineBilling: fixtureSession, workerGitHubToken: () => 'fixture-credential' } : { localRoles }),
     foreground: () => authority.reference,
     readCredential: () => observer,
     publicationCredentialDigest: () => credentials.publication.digest,
     lineageAllocations: () => structuredClone(orderedAllocations),
     nativeMediator({ task: selected, runtime, roleRunner }) {
       ensureActive();
-      require(fixedTask(selected) && selected.mode === 'new' && selected.body.digest === task.body.digest &&
+      require(!fixture && fixedTask(selected) && selected.mode === 'new' && selected.body.digest === task.body.digest &&
         sameRecord(runtime, runtimes.implementation) && sameRecord(roleRunner, localRoles.implementation.identity),
       'LOCAL_MEDIATOR_HOST_UNVERIFIED');
       return structuredClone(nativeHost);
@@ -486,6 +629,11 @@ export async function openLocalForegroundHost(authority, signal) {
         selected.allocation.reservation.task_revision === subject.revision && selected.allocation.reservation.task_issue === task.issue,
       'LOCAL_ALLOCATION_UNVERIFIED');
       permitted.set(selected.allocation.reservation.id, selected);
+      if (fixture) {
+        fixtureDriver.prepareTurn({ role, subject: structuredClone(subject), repairs,
+          repair: fixtureRepair?.saved ? structuredClone(fixtureRepair.pin) : null });
+        verifyFixtureTurn(role, repairs);
+      }
       return structuredClone({ allocation: selected.allocation, approval: selected.approval });
     },
     preparationState({ stage, subject, child }) {
@@ -493,19 +641,21 @@ export async function openLocalForegroundHost(authority, signal) {
       if (stage === 'armed') {
         ensureActive();
         require(!preparation && stoppedRoles(), 'LOCAL_PREPARATION_UNVERIFIED');
-        preparation = { subject: digest(subject), baseline: processInventory().filter(({ uid }) => uid === process.getuid()), pid: null };
+        preparation = { subject: digest(subject), baseline: fixture ? [] : processInventory().filter(({ uid }) => uid === process.getuid()), pid: null };
       } else if (stage === 'started') {
         require(preparation?.subject === digest(subject) && preparation.pid === null, 'LOCAL_PREPARATION_UNVERIFIED');
-        const rows = processInventory();
-        const entry = rows.find(({ pid }) => pid === child.pid);
-        require(entry?.parent === process.pid && entry.uid === process.getuid() && entry.group === entry.pid &&
-          entry.executable === subject.runtime.python.path, 'LOCAL_PREPARATION_UNVERIFIED');
+        if (fixture) require(positive(child.pid), 'LOCAL_PREPARATION_UNVERIFIED');
+        else {
+          const entry = processInventory().find(({ pid }) => pid === child.pid);
+          require(entry?.parent === process.pid && entry.uid === process.getuid() && entry.group === entry.pid &&
+            entry.executable === subject.runtime.python.path, 'LOCAL_PREPARATION_UNVERIFIED');
+        }
         preparation.pid = child.pid;
       } else {
         require(stage === 'drained' && preparation?.subject === digest(subject) && preparation.pid === child.pid &&
           child.reaped && stoppedRoles(), 'LOCAL_PREPARATION_UNVERIFIED');
         const baseline = preparation.baseline;
-        require(processInventory().filter(({ uid }) => uid === process.getuid()).every((row) =>
+        require(fixture || processInventory().filter(({ uid }) => uid === process.getuid()).every((row) =>
           baseline.some((prior) => sameRecord(prior, row)) || row.parent === process.pid && ['/bin/ps', 'ps'].includes(row.executable)),
         'LOCAL_PREPARATION_RESIDUAL_PROCESS');
         preparation = null;
@@ -529,19 +679,30 @@ export async function openLocalForegroundHost(authority, signal) {
       const actual = Object.fromEntries(['model', 'reasoning', 'surface', 'runtime'].map((name) => [name, binding.runtime.profile[name]]));
       const proof = { nativeRunId: 'local-' + digest({ processBinding, thread, session: session ?? null, reservation: binding.reservationId }),
         actual, evidence: retain('start', { binding, processBinding, thread, session: session ?? null }) };
-      starts.set(binding.reservationId, { proof, binding: digest(binding), pid, thread, session: session ?? thread, generation: role.generation });
+      starts.set(binding.reservationId, { proof, binding: digest(binding), role: binding.role, pid, thread, session: session ?? thread, generation: role.generation });
       return proof;
     },
     reconcile({ binding, facts, start }) {
       const observed = starts.get(binding.reservationId);
       const role = localRoles[binding.role];
+      if (fixture && role.turn && role.processBinding.roleChild.pid === facts.pid && facts.reaped) {
+        role.turn = null;
+        role.lastExit = { code: facts.code };
+      }
       require(observed && observed.binding === digest(binding) && sameRecord(observed.proof, start) &&
         role.generation === observed.generation && facts.pid === observed.pid && facts.thread === observed.session &&
         facts.reaped && !role.turn && role.observeRunner().length === 1 && role.lastExit?.code === 0 &&
         facts.code === 0 && !facts.eventIssue && facts.terminal === 'turn.completed' &&
-        (binding.role === 'review' || typeof facts.turn === 'string') &&
+        (fixture || binding.role === 'review' || typeof facts.turn === 'string') &&
         !terminals.has(binding.reservationId), 'LOCAL_TERMINAL_UNVERIFIED');
-      const terminal = { nativeRunId: start.nativeRunId, turn: facts.turn ?? 'local-turn-' + digest({ run: start.nativeRunId, thread: facts.thread }), outcome: 'completed',
+      let turn = facts.turn;
+      if (fixture && binding.role === 'implementation') {
+        const { receipt } = readFixtureReceipt();
+        require(receipt.SESSION_ID === facts.thread && receipt.TASK_ISSUE.sha256 === binding.identity.body.digest &&
+          typeof receipt.TURN_ID === 'string' && (!turn || turn === receipt.TURN_ID), 'LOCAL_TERMINAL_UNVERIFIED');
+        turn = receipt.TURN_ID;
+      }
+      const terminal = { nativeRunId: start.nativeRunId, turn: turn ?? 'local-turn-' + digest({ run: start.nativeRunId, thread: facts.thread }), outcome: 'completed',
         evidence: retain('terminal', { binding, facts, start }) };
       terminals.set(binding.reservationId, terminal);
       return { terminal, settlement: null };
@@ -553,13 +714,108 @@ export async function openLocalForegroundHost(authority, signal) {
     recordResult(result, cleanup) {
       return retain('result', { status: result.status, reason: result.reason ?? null, phase: result.phase ?? null,
         elapsedMs: Math.max(0, Date.now() - openedAt), foregroundLaunches: 1, workerStarts: [...starts.values()]
-          .filter(({ proof }) => proof.actual.runtime === 'codex-app-server-0.172.0').length,
-        reviewerStarts: [...starts.values()].filter(({ proof }) => proof.actual.runtime === 'codex-exec-0.172.0').length,
+          .filter(({ role }) => role === 'implementation').length,
+        reviewerStarts: [...starts.values()].filter(({ role }) => role === 'review').length,
         verifiedTerminals: terminals.size, interrupted: signal.aborted, cleanup, costs: result.costs ?? null,
         candidate: result.candidate?.receipt ?? null, ordinary: result.ordinary ?? null,
         disposition: result.disposition ?? null, lastTurn: result.lastTurn ?? null, issueSave: result.issueSave ?? null });
     },
   };
+  if (fixture) {
+    readFixtureReceipt = (expected) => {
+      const directory = join(runtimes.implementation.cwd, '.codex/runtime');
+      const pointerPath = join(directory, 'latest-task.json');
+      require(realpathSync(pointerPath) === pointerPath && lstatSync(pointerPath).size <= 2048, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      const pointer = decodeAppServerRecord(readFileSync(pointerPath));
+      require(fields(pointer, 'path sha256') && /^[A-Za-z0-9_.-]+\.json$/.test(pointer.path) &&
+        /^[a-f0-9]{64}$/.test(pointer.sha256) && (expected === undefined || pointer.sha256 === expected),
+        'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      const path = join(directory, pointer.path);
+      verifyHostFile(path, pointer.sha256, { maxBytes: 512 * 1024 });
+      const raw = readFileSync(path);
+      require(sha256(raw) === pointer.sha256, 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      const receipt = decodeAppServerRecord(raw);
+      require(receipt.ACTIVE === false && receipt.PREPARED === false && receipt.STOP_DISPOSITION === 'published' &&
+        receipt.WORKTREE === runtimes.implementation.cwd && receipt.TARGET_BRANCH === task.branch &&
+        receipt.MEDIATOR?.phase === 'finish' && receipt.MEDIATOR.pending === null &&
+        sameRecord(receipt.MEDIATOR.calls.map(({ tool }) => tool), ['patch', 'stage', 'commit', 'push', 'create_draft_pr', 'finish']),
+      'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      return { receipt, pointer };
+    };
+    const remoteHead = (branch) => {
+      const got = spawnSync(runtimes.implementation.git.path, ['--no-optional-locks', '--git-dir=' + mediator.remote,
+        'rev-parse', 'refs/heads/' + branch], { env: { ...hostEnvironment, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+        GIT_NO_REPLACE_OBJECTS: '1', GIT_ALLOW_PROTOCOL: 'file' }, encoding: 'utf8', timeout: 2000, maxBuffer: 1024 });
+      require(got.status === 0 && /^[a-f0-9]{40}$/.test(got.stdout.trim()), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+      return got.stdout.trim();
+    };
+    Object.assign(host, {
+      fixtureProcessStart({ binding, pid }) {
+        const role = localRoles[binding.role];
+        require(role && !role.turn && permitted.has(binding.reservationId) && positive(pid), 'LOCAL_START_UNVERIFIED');
+        verifyFixtureTurn(binding.role, binding.identity.revision - task.revision);
+        role.generation++;
+        role.turn = { reservation: binding.reservationId };
+        role.processBinding = { roleRunner: role.identity, roleChild: { fixture: true, role: binding.role, pid, generation: role.generation } };
+      },
+      writerAdmission(target) {
+        ensureActive();
+        require(fixedTask(target.task) && sameRecord(target.runtime, runtimes.implementation), 'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+        verifyFixtureTurn('implementation', target.task.revision - task.revision);
+        const binding = digest(target);
+        if (!fixtureWitnesses.has(binding)) {
+          const witness = { binding, effectiveHooks: task.parser.digest, expiresAt: manifest.expiresAt,
+            evidence: retain('fixture-writer', { binding, admission: mediator.admission.digest }), firstWrite: 'tool_event_bound_to_active_receipt',
+            missingHook: 'blocked_before_effect', timeoutOrError: 'blocked_before_effect', rejectedWrite: 'blocked_before_effect',
+            publication: 'pre_effect_no_prompt', publicationEvidence: retain('fixture-publication-policy', { binding, admission: mediator.admission.digest }) };
+          fixtureWitnesses.set(binding, witness);
+        }
+        return structuredClone(fixtureWitnesses.get(binding));
+      },
+      checkpoint({ binding, observation, proof, closure: closed }) {
+        const { receipt } = readFixtureReceipt(closed.receipt);
+        const head = remoteHead(task.branch);
+        require(receipt.CLOSED_HEAD === closed.head && receipt.TASK_ISSUE.sha256 === binding.identity.body.digest &&
+          receipt.TURN_ID === proof.turn && receipt.SESSION_ID === binding.thread && head === closed.head && remoteHead('main') === task.base,
+        'LOCAL_OFFLINE_FIXTURE_UNVERIFIED');
+        fixtureCheckpoint = { disposition: closed.disposition, head, receipt: closed.receipt, firstWrite: closed.firstWrite,
+          remoteHead: head, evidence: retain('fixture-checkpoint', { closed, observation, proof }) };
+        return structuredClone(fixtureCheckpoint);
+      },
+      publication({ task: selected, checkpoint }) {
+        readFixtureReceipt(checkpoint.receipt);
+        require(fixedTask(selected) && fixtureCheckpoint?.head === checkpoint.head && fixtureCheckpoint.receipt === checkpoint.receipt &&
+          sameRecord(fixtureCheckpoint.evidence, checkpoint.evidence) && remoteHead(task.branch) === checkpoint.head,
+        'LOCAL_PUBLICATION_UNVERIFIED');
+        const bytes = readFileSync(mediator.draftReceipt);
+        const draft = decodeAppServerRecord(bytes);
+        require(draft.repository === repository && draft.base === 'main' && draft.head === task.branch && draft.draft === true && positive(draft.number),
+          'LOCAL_PUBLICATION_UNVERIFIED');
+        fixturePublication = { pr: draft.number, evidence: retain('fixture-draft', { draft: sha256(bytes), checkpoint }) };
+        fixtureDriver.publication({ checkpoint: structuredClone(checkpoint), publication: structuredClone(fixturePublication) });
+        return structuredClone(fixturePublication);
+      },
+      prepareFixtureRepair({ candidate, priorTurn, item, recommendation, retained, proposal, desired }) {
+        require(!fixtureRepair && stoppedRoles() && closure?.disposition.status === 'REPAIR_REVIEWED' &&
+          sameRecord(verifyLocalIndependentReview(fixtureSession, { item, recommendation, ref: retained.independent }), retained.independent) &&
+          sameRecord(closure.amendmentInput.ciRepair.criteria, recommendation.outcome.proposal.criteria) &&
+          proposal.expected === task.body.digest && sha256(desired) === proposal.desired && sameRecord(proposal.paths, admission.delegation.paths) &&
+          priorTurn.outcome.receipt === candidate.receipt && candidate.head === currentOutcome.candidate.head, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+        const { pointer } = readFixtureReceipt(candidate.receipt);
+        const path = join(roles.controlRoot, 'one-use-repair.json');
+        const bytes = canonicalJson({ schema: 'GF_OFFLINE_COMPOSED_REPAIR_V1', original: mediator.admission.digest,
+          ordinal: 1, prior: pointer.sha256, receiptPath: pointer.path, head: candidate.head, body: proposal.desired,
+          review: retained.independent.digest });
+        writeFileSync(path, bytes, { flag: 'wx', mode: 0o600 });
+        fixtureRepair = { pin: { path, digest: sha256(bytes) }, proposal: proposal.id, desired: proposal.desired, saved: false };
+      },
+      savedFixtureRepair(issue) {
+        require(fixtureRepair && !fixtureRepair.saved && issue.number === task.issue && issue.evidence.digest === fixtureRepair.desired &&
+          sha256(issue.body) === fixtureRepair.desired, 'LOCAL_REPAIR_ADMISSION_UNVERIFIED');
+        fixtureRepair.saved = true;
+      },
+    });
+  }
   const observedBodies = new Map();
   const outcomes = [];
   let issueWrite = null, observedGoal = null;
@@ -610,8 +866,10 @@ export async function openLocalForegroundHost(authority, signal) {
         validateScopeCensus(plan.census, { v3: parsed, requirements: plan.routes.map(({ entry, alternative }) => ({ entry, alternative })),
           implementer: runtimes.implementation.principal, verify: host.verify });
       } else if (stage === 'publication') {
-        require(candidate.nativeRefs?.repositoryId === mediator.repositoryId && candidate.nativeRefs.main === task.base &&
-          candidate.nativeRefs.feature === candidate.head && pull.head.sha === candidate.head && pull.base.sha === task.base &&
+        require((fixture ? fixtureCheckpoint?.head === candidate.head && fixtureCheckpoint.receipt === candidate.receipt &&
+          sameRecord(fixturePublication?.evidence, candidate.publication) : candidate.nativeRefs?.repositoryId === mediator.repositoryId &&
+          candidate.nativeRefs.main === task.base && candidate.nativeRefs.feature === candidate.head) &&
+          pull.base.repo.id === mediator.repositoryId && pull.head.sha === candidate.head && pull.base.sha === task.base &&
           pull.number === candidate.pr && pull.draft === true && pull.head.ref === task.branch && stoppedRoles(), 'LOCAL_PUBLICATION_UNVERIFIED');
         if (!currentOutcome || currentOutcome.candidate.head !== candidate.head) {
           require(outcomes.length < 2, 'LOCAL_PUBLICATION_UNVERIFIED');
@@ -685,7 +943,7 @@ export async function openLocalForegroundHost(authority, signal) {
       require(stoppedRoles() && reviewEvidence && recommendationEvidence &&
         sameRecord(recommendationEvidence.value.recommendation, recommendation) && sameRecord(reviewEvidence.reference, retained.retention) &&
         sameRecord(recommendationEvidence.reference, retained.recommendation) &&
-        sameRecord(verifyLocalIndependentReview(localRoles, { item, recommendation, ref: retained.independent }), retained.independent),
+        sameRecord(verifyLocalIndependentReview(fixtureSession ?? localRoles, { item, recommendation, ref: retained.independent }), retained.independent),
       'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
       const review = recommendation.outcome.closure;
       if (!['ACCEPTED', 'REPAIR_REVIEWED', 'DECISION_NEEDED'].includes(review.status)) return null;
@@ -715,7 +973,7 @@ export async function openLocalForegroundHost(authority, signal) {
         // the original task grant. Actual head, stopped receipt and reviewed
         // criteria are supplied by the completed worker/reviewer pair below.
         closure = buildLocalRepairClosure({ manifest, task, currentOutcome, saved, subject, retained, review,
-          recommendation, disposition, retain, runtime: runtimes.implementation });
+          recommendation, disposition, retain, runtime: runtimes.implementation, fixture });
       }
       currentOutcome.closure = { item, recommendation, retained, closure };
       return structuredClone(closure);
@@ -725,8 +983,9 @@ export async function openLocalForegroundHost(authority, signal) {
       const repair = localRepairCapabilities.get(localRoles);
       require(!issueWrite && closure?.disposition.status === 'REPAIR_REVIEWED' && fixed.issue === task.issue &&
         subject.head === currentOutcome.candidate.head && subject.run === currentOutcome.observation.run_id && stoppedRoles() &&
-        repair?.prospective === true && repair.record.amendment.id === proposal && repair.record.amendment.body === desired &&
-        repair.record.expiresAt > Date.now(), 'LOCAL_ISSUE_WRITER_UNVERIFIED');
+        (fixture ? fixtureRepair && !fixtureRepair.saved && fixtureRepair.proposal === proposal && fixtureRepair.desired === desired :
+          repair?.prospective === true && repair.record.amendment.id === proposal && repair.record.amendment.body === desired &&
+          repair.record.expiresAt > Date.now()), 'LOCAL_ISSUE_WRITER_UNVERIFIED');
       issueWrite = { proposal, desired };
       return { principal: credentials.principal, token: issueToken, evidence: retain('issue-writer', { fixed, subject, proposal, desired }) };
     },
@@ -782,8 +1041,18 @@ export async function openLocalForegroundHost(authority, signal) {
             sameRecord(value.task, { ...prepared.task, preparation: prepared.reference }) && known(prepared.evidence) && !preparation;
         case 'supervised_exec_restart':
           return fixedTask(value.task) && value.task.mode === 'resume' && value.task.body.digest === issueWrite?.desired && value.task.receipt === currentOutcome?.candidate.receipt;
+        case 'supervised_exec_writer_admission':
+        case 'supervised_exec_publication_enforcement': {
+          if (!fixture) return false;
+          const { witness, publicationEvidence, ...target } = value;
+          const retained = fixtureWitnesses.get(digest(target));
+          if (!retained) return false;
+          const { publicationEvidence: proof, ...expected } = retained;
+          return sameRecord(witness, expected) && known(expected.evidence) &&
+            (boundary === 'supervised_exec_writer_admission' || sameRecord(publicationEvidence, proof) && known(proof));
+        }
         case 'private_resource_ledger':
-          protectedPath(value.directory, uids);
+          if (!fixture) protectedPath(value.directory, uids);
           return lstatSync(value.directory).uid === process.getuid() && !(lstatSync(value.directory).mode & 0o077) &&
             !value.initialize && value.directory === ledger.directory && value.ledgerId === ledger.ledgerId &&
             sameRecord(value.policy, { headroom_percent: 20, ...ledger.policy }) && sameRecord(value.registry, ledger.registry);
@@ -820,8 +1089,9 @@ export async function openLocalForegroundHost(authority, signal) {
         case 'readonly_git_environment':
           return value.directory === runtimes.implementation.cwd && value.git === runtimes.implementation.git.path && value.environment === runtimes.implementation.principal && value.repository === repository;
         case 'supervised_exec_worker_checkpoint':
-          return value.closure.disposition === 'published' && value.nativeRefs?.repositoryId === mediator.repositoryId &&
-            value.nativeRefs.feature === value.closure.head && value.nativeRefs.main === task.base && value.observation.receipt.digest === value.closure.receipt;
+          return value.closure.disposition === 'published' && (fixture ? sameRecord(value.checkpoint, fixtureCheckpoint) &&
+            known(value.checkpoint.evidence) && value.checkpoint.remoteHead === value.closure.head : value.nativeRefs?.repositoryId === mediator.repositoryId &&
+            value.nativeRefs.feature === value.closure.head && value.nativeRefs.main === task.base) && value.observation.receipt.digest === value.closure.receipt;
         case 'merged_v3_parser':
           return value.revision === task.base && value.digest === task.parser.digest;
         case 'live_saved_issue':
@@ -1198,9 +1468,10 @@ class RoleConnection {
 // Called only after the foreground operator's authenticated activation and
 // sudo -v. The fixed executable, interpreter and script are never supplied by
 // a model. This module never invokes a privileged shell or sends a password.
-export async function openLocalRoles({ implementation, review, python, runner, controlRoot, activation, pilot }, signal) {
+export async function openLocalRoles({ implementation, review, python, runner, controlRoot, activation, pilot }, signal, admissionDigest) {
   require(process.platform === 'darwin' && positive(process.getuid()) && implementation.uid !== review.uid,
     'LOCAL_ROLE_PLATFORM_OR_IDENTITY');
+  requireForegroundCode(implementation.runtime?.source, admissionDigest);
   const uids = [account(implementation.account, implementation.uid), account(review.account, review.uid)];
   const approved = verifyLaunchAuthority(activation, { implementation, review, python, runner, controlRoot,
     ...(pilot && { pilot }) }, uids);
@@ -1279,6 +1550,10 @@ export function isNativeAppServerPorts(transport, mediator) {
 
 export function isLocalRoleSession(session) {
   return localRoleSessions.has(session);
+}
+
+export function isOfflineForegroundSession(session) {
+  return offlineBillingSessions.get(session)?.opened === true;
 }
 
 // Only the signed, actual dedicated-role session may carry terminal bills
@@ -1365,12 +1640,10 @@ export function verifyLocalMediatorAdmission(session, { runtime, task, host, pro
   require(signature.length <= 4096 && verifySignature('sha256', admissionBytes, publicKey, signature), 'LOCAL_ACTIVATION_SIGNATURE');
   const admission = decodeAppServerRecord(admissionBytes);
   const admissionFields = 'schema repositoryId issue body branch base root expiresAt mode enforcement qualificationApproval publicationWitness';
-  const delegated = admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2';
   const repair = task.mode === 'resume' ? localRepairCapabilities.get(session) : null;
-  require(fields(admission, admissionFields + (delegated ? ' delegation' : '')) &&
-    (delegated || admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V1') &&
+  require(fields(admission, admissionFields + ' delegation') && admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V3' &&
     admission.repositoryId === config.repositoryId, 'LOCAL_ACTIVATION_UNVERIFIED');
-  if (delegated) {
+  {
     const scope = admission.delegation;
     const input = boundPilotInputs.get(session);
     require(input && fields(scope, 'inputDigest activationBinding controlRoot implementationUid reviewUid revision goal lineage paths dependencyPolicy taskKind maxRepairs maxWorkerTurns hostFiles') &&
@@ -1386,13 +1659,9 @@ export function verifyLocalMediatorAdmission(session, { runtime, task, host, pro
       dirname(config.pilotInput) === scope.controlRoot,
     'LOCAL_DELEGATION_UNVERIFIED');
     const hostSource = join(config.source, 'tools/codex/goal-framework');
-    require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs') &&
-      fields(scope.hostFiles, delegatedHostFiles.join(' ')), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
-    for (const name of delegatedHostFiles) {
-      const path = join(hostSource, name);
-      protectedPath(path, uids);
-      verifyHostFile(path, scope.hostFiles[name], { maxBytes: 512 * 1024 });
-    }
+    require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs'), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
+    requireForegroundCode(config.source, config.admissionDigest);
+    verifyForegroundHostFiles(config.source, scope.hostFiles);
     const signedInput = privatePinned({ path: config.pilotInput, digest: scope.inputDigest }, uids, 1024 ** 2);
     require(signedInput.toString('utf8') === canonicalJson(input, 1024 ** 2), 'LOCAL_DELEGATION_UNVERIFIED');
     if (repair) {
@@ -1408,12 +1677,11 @@ export function verifyLocalMediatorAdmission(session, { runtime, task, host, pro
     } else require(task.mode === 'new' && task.revision === scope.revision && config.prior === null &&
       config.repairCapability === undefined && config.repairReviewer === undefined && config.repairBody === undefined,
     'LOCAL_DELEGATION_UNVERIFIED');
-  } else require(task.mode === 'new' && config.prior === null && !repair && config.pilotInput === undefined && config.repairCapability === undefined &&
-    config.repairReviewer === undefined && config.repairBody === undefined, 'LOCAL_DELEGATION_UNVERIFIED');
+  }
   require(admission.mode === 'bounded-qualification' && admission.publicationWitness === null &&
     admission.qualificationApproval === authority.approved.qualificationApproval && admission.enforcement === authority.approved.enforcement &&
     admission.expiresAt <= authority.approved.expiresAt && admission.expiresAt > Date.now() &&
-    (delegated && repair || admission.body === task.body.digest) && admission.issue === task.issue && admission.base === task.base &&
+    (repair || admission.body === task.body.digest) && admission.issue === task.issue && admission.base === task.base &&
     admission.branch === task.branch && admission.root === runtime.cwd, 'LOCAL_ACTIVATION_UNVERIFIED');
   const enforcementBytes = privatePinned({ path: config.enforcementFile, digest: admission.enforcement }, uids, 64 * 1024);
   const enforcement = decodeAppServerRecord(enforcementBytes);
@@ -1569,15 +1837,17 @@ export async function runLocalReviewer(session, { runtime, input, wallMs, cleanu
 // per actual role turn. A host-supplied closure alone cannot substitute for it.
 export function retainLocalIndependentReview(session, { input, item, outcome, intent, reservationId, thread, turn, terminal }) {
   const run = completedReviewerRuns.get(session);
-  const role = session.review;
+  const fixture = offlineBillingSessions.get(session);
+  const role = fixture?.roles?.review ?? session.review;
   require(canCarryLocalPendingBills(session) && run && run.generation === role.generation && !role.turn &&
     role.lastExit?.code === 0 && role.observeRunner().length === 1 && run.input === sha256(input) &&
     outcome?.closure && terminal?.outcome === 'completed' && terminal.turn === turn,
   'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
   completedReviewerRuns.delete(session);
   const authority = roleAuthorities.get(session);
-  const record = { schema: 'GF_LOCAL_REVIEW_DISPOSITION_V1', activation: authority.approved.binding,
-    principal: boundPilotInputs.get(session).runtimes.review.principal,
+  const record = { schema: fixture ? 'GF_OFFLINE_REVIEW_DISPOSITION_V1' : 'GF_LOCAL_REVIEW_DISPOSITION_V1',
+    activation: fixture ? fixture.binding.digest : authority.approved.binding,
+    principal: fixture ? fixture.manifest.input.runtimes.review.principal : boundPilotInputs.get(session).runtimes.review.principal,
     generation: run.generation, processes: run.processBinding, prompt: run.input, stdout: run.output,
     subject: item.subject, workItem: { id: 'gf-review-item-' + item.key, digest: digest(item) },
     evidence: { companion: item.evidence.files['review-evidence.json'], artifact: item.evidence.artifact,
@@ -1585,22 +1855,33 @@ export function retainLocalIndependentReview(session, { input, item, outcome, in
     reservationId, intent, thread, turn, terminal, outcome: digest(outcome),
     disposition: outcome.closure, proposal: outcome.proposal };
   const ref = { id: 'local-independent-review-' + run.generation, digest: digest(record) };
-  const path = join(authority.controlRoot, ref.id + '-' + ref.digest + '.json');
+  const path = join(fixture ? fixture.manifest.roles.controlRoot : authority.controlRoot, ref.id + '-' + ref.digest + '.json');
   writeFileSync(path, canonicalJson(record), { flag: 'wx', mode: 0o600, flush: true });
-  privatePinned({ path, digest: ref.digest }, [session.implementation.uid, role.uid], 128 * 1024);
+  if (fixture) offlinePrivatePinned(fixture, { path, digest: ref.digest }, 128 * 1024);
+  else privatePinned({ path, digest: ref.digest }, [session.implementation.uid, role.uid], 128 * 1024);
   retainedReviewerDispositions.set(session, { record, path, ref });
   return ref;
 }
 
 export function verifyLocalIndependentReview(session, { item, recommendation, ref }) {
   const retained = retainedReviewerDispositions.get(session);
+  const fixture = offlineBillingSessions.get(session);
+  const role = fixture?.roles?.review ?? session.review;
   require(canCarryLocalPendingBills(session) && retained && digest(retained.ref) === digest(ref) &&
-    retained.record.generation === session.review.generation && !session.review.turn &&
-    session.review.observeRunner().length === 1 &&
+    retained.record.generation === role.generation && !role.turn && role.observeRunner().length === 1 &&
     retained.record.workItem.digest === digest(item) && retained.record.outcome === digest(recommendation.outcome) &&
     digest(retained.record.intent) === digest(recommendation.intent), 'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
-  privatePinned({ path: retained.path, digest: ref.digest }, [session.implementation.uid, session.review.uid], 128 * 1024);
+  if (fixture) offlinePrivatePinned(fixture, { path: retained.path, digest: ref.digest }, 128 * 1024);
+  else privatePinned({ path: retained.path, digest: ref.digest }, [session.implementation.uid, session.review.uid], 128 * 1024);
   return structuredClone(retained.ref);
+}
+
+export function retainFixtureReviewerRun(session, { input, output, pid, reaped }) {
+  const fixture = offlineBillingSessions.get(session);
+  const role = fixture?.roles?.review;
+  require(fixture?.opened && role && !role.turn && role.lastExit?.code === 0 && reaped &&
+    role.processBinding?.roleChild.pid === pid && /^[a-f0-9]{64}$/.test(output), 'LOCAL_REVIEW_PROVENANCE_UNVERIFIED');
+  completedReviewerRuns.set(session, { generation: role.generation, processBinding: role.processBinding, input: sha256(input), output });
 }
 
 // Derive a prospective repair under the original signed delegation. The
@@ -1610,7 +1891,7 @@ export function verifyLocalIndependentReview(session, { item, recommendation, re
 export function prepareLocalRepairCapability(session, { task, candidate, priorTurn, item, recommendation, review, closure, proposal, desired }) {
   const initial = initialNativeAdmissions.get(session);
   const retained = retainedReviewerDispositions.get(session);
-  require(initial?.admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V2' && retained && !localRepairCapabilities.has(session) &&
+  require(initial?.admission.schema === 'GF_LOCAL_NATIVE_ADMISSION_V3' && retained && !localRepairCapabilities.has(session) &&
     initial.admission.expiresAt > Date.now() && task.mode === 'new' &&
     task.revision === initial.admission.delegation.revision && task.body.digest === initial.admission.body &&
     retained.record.disposition.status === 'REPAIR_REVIEWED' &&

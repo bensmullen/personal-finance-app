@@ -1,4 +1,8 @@
 import { spawnSync } from "node:child_process";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
@@ -10,6 +14,105 @@ const { bindLocalPilotInput, isLocalRoleSession, localAppServerPorts, openLocalR
   readLocalNativePublication, retainLocalIndependentReview, verifyLocalIndependentReview, verifyLocalMediatorAdmission, verifyLocalPublishedRefs } =
   await import(new URL("local-pilot-host.mjs", adapters).href);
 const { runSupervisedPilot } = await import(new URL("../supervised-pilot.mjs", adapters).href);
+const { decodeSignedForegroundRecord, foregroundHostFiles, verifyForegroundHostFiles, requireForegroundCode } =
+  await import(new URL("../local-pilot.mjs", adapters).href);
+
+const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+
+describe("foreground code authority", () => {
+  it("checks the full production import closure before loading it and refuses substituted files and imports", () => {
+    const source = fileURLToPath(new URL("../", import.meta.url));
+    const root = mkdtempSync(join(realpathSync(homedir()), "gf-host-trust-"));
+    chmodSync(root, 0o700);
+    try {
+      const pins: Record<string, string> = {};
+      for (const name of foregroundHostFiles as string[]) {
+        const path = join(root, name);
+        mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+        copyFileSync(join(source, name), path);
+        pins[name] = hash(readFileSync(path));
+      }
+      expect(verifyForegroundHostFiles(root, pins).size).toBe(foregroundHostFiles.length);
+      expect(() => requireForegroundCode(root, "a".repeat(64))).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      const module = "tools/ci/goal-framework-evidence.mjs";
+      const missing = { ...pins };
+      delete missing[module];
+      expect(() => verifyForegroundHostFiles(root, missing)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      expect(() => verifyForegroundHostFiles(root, { ...pins, "extra.mjs": pins[module] })).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      const path = join(root, module);
+      const original = readFileSync(path);
+      writeFileSync(path, Buffer.concat([original, Buffer.from("\n// substitution\n")]));
+      expect(() => verifyForegroundHostFiles(root, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      writeFileSync(path, original);
+      chmodSync(path, 0o666);
+      expect(() => verifyForegroundHostFiles(root, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      chmodSync(path, 0o600);
+      unlinkSync(path);
+      symlinkSync(join(source, module), path);
+      expect(() => verifyForegroundHostFiles(root, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+      unlinkSync(path);
+      writeFileSync(path, original, { mode: 0o600 });
+      const alternate = join(root, "alias");
+      symlinkSync(root, alternate);
+      expect(() => verifyForegroundHostFiles(alternate, pins)).toThrow("LOCAL_DELEGATION_HOST_UNVERIFIED");
+
+      // Load the complete real supervisor/host graph in a fresh process. No
+      // manifest or role capability is created and no provider is contacted.
+      const probe = `
+import { registerHooks } from 'node:module';
+import { foregroundImportHooks, verifyForegroundHostFiles } from './tools/codex/goal-framework/local-pilot.mjs';
+const files = verifyForegroundHostFiles(process.cwd(), JSON.parse(process.argv[1]));
+const hooks = registerHooks(foregroundImportHooks(files));
+try {
+  await import('./tools/codex/goal-framework/adapters/local-pilot-host.mjs');
+  await import('./tools/codex/goal-framework/supervised-pilot.mjs');
+  await import('./tools/codex/goal-framework/review-evidence.mjs');
+  for (const specifier of ['./extra.mjs', 'typescript', './tools/codex/goal-framework/events.mjs?different']) {
+    try { await import(specifier); throw new Error('unlisted import admitted'); }
+    catch (error) { if (error.message !== 'LOCAL_DELEGATION_HOST_UNVERIFIED') throw error; }
+  }
+} finally { hooks.deregister(); }
+`;
+      writeFileSync(join(root, "extra.mjs"), "throw new Error('unauthenticated module evaluated');\n");
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", probe, JSON.stringify(pins)], {
+        cwd: root, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8", timeout: 15_000, maxBuffer: 8192,
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(0);
+      const mediator = join(root, "tools/codex/goal-framework/mutation-mediator.py");
+      const python = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location('mediator', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+assert set(json.loads(sys.argv[2])) == module.DELEGATED_HOST_FILES
+`, mediator, JSON.stringify(foregroundHostFiles)], {
+        env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+      });
+      expect(python.error).toBeUndefined();
+      expect(python.stderr).toBe("");
+      expect(python.status).toBe(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 25_000);
+
+  it("rejects old, expired and substituted independently signed code records", () => {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const expected = "GF_LOCAL_NATIVE_ADMISSION_V3";
+    const bytes = (schema: string, expiresAt: number) => Buffer.from(JSON.stringify({ schema, expiresAt }));
+    const current = bytes(expected, Date.now() + 60_000);
+    const signature = sign("sha256", current, privateKey);
+    expect(decodeSignedForegroundRecord(current, signature, publicKey, expected).schema).toBe(expected);
+    for (const older of [bytes("GF_LOCAL_NATIVE_ADMISSION_V2", Date.now() + 60_000), bytes(expected, Date.now() - 1)]) {
+      expect(() => decodeSignedForegroundRecord(older, sign("sha256", older, privateKey), publicKey, expected))
+        .toThrow("LOCAL_ACTIVATION_UNVERIFIED");
+    }
+    expect(() => decodeSignedForegroundRecord(current, signature,
+      generateKeyPairSync("ec", { namedCurve: "prime256v1" }).publicKey, expected)).toThrow("LOCAL_ACTIVATION_SIGNATURE");
+  });
+});
 
 describe("local foreground role boundary", () => {
   it("authenticates only canonical fresh ledger clock evidence above the replay high-water mark", () => {

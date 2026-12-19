@@ -16,7 +16,7 @@ import { fields, hash, key, positive, ref, repository, reviewComplete, sameRef, 
 import { materializeAmendment, proposeAmendment } from './scope-coordinator.mjs';
 import { buildSnapshot } from './snapshot-builder.mjs';
 import { bindLocalPilotInput, bindSavedLocalRepair, isLocalRoleSession, localPilotAuthority, localRepairNativeHost,
-  pendingLocalBills, prepareLocalRepairCapability, readLocalNativePublication,
+  isOfflineForegroundSession, pendingLocalBills, prepareLocalRepairCapability, readLocalNativePublication,
   verifyLocalIndependentReview, verifyOfflineFixtureBilling, verifyProspectiveLocalRepair } from './adapters/local-pilot-host.mjs';
 import { appServerNativeHold } from './adapters/codex-app-server.mjs';
 
@@ -137,12 +137,14 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       recommendation: null, retained: null, lastTurn: null };
     const localRoles = host?.localRoles;
     const independent = localRoles !== undefined;
+    const foregroundFixture = isOfflineForegroundSession(host?.offlineBilling);
+    const controlled = mediated || foregroundFixture;
     check(!independent || isLocalRoleSession(localRoles), 'LOCAL_ROLE_SESSION_UNVERIFIED');
     check(['verify', 'foreground', ...(mediated ? ['nativeMediator', 'publicationCredentialDigest'] : ['workerGitHubToken', 'publication', 'checkpoint']),
       'start', 'reconcile', 'readCredential',
       'allocation', 'reviewContext', 'retainReview', 'disposition', 'issueWriter', 'snapshot', 'preparationState']
       .every((name) => typeof host?.[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
-    check(!mediated || ['observePilot', 'reviewMaterial', 'prepared', 'lineageAllocations'].every((name) => typeof host[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
+    check(!controlled || ['observePilot', 'reviewMaterial', 'prepared', 'lineageAllocations'].every((name) => typeof host[name] === 'function'), 'PILOT_HOST_UNAVAILABLE');
     const verify = (boundary, binding) => host.verify(boundary, binding) === true;
     const attest = (boundary, binding, reason = 'PILOT_AUTHORITY_REQUIRED') => check(verify(boundary, binding), reason);
     const requestLimits = ['wallMs', 'requestMs', 'intervalMs', 'ciPolls', 'callbackPolls', 'requests', 'bytes',
@@ -201,6 +203,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
         binding.task.mode === 'resume' ? localRepairNativeHost(localRoles, binding.task) : host.nativeMediator(binding) } :
         { workerGitHubToken: () => workerToken }),
       ...(host.offlineBilling !== undefined && { offlineBilling: host.offlineBilling }),
+      ...(foregroundFixture && { prepared: (binding) => host.prepared(binding), fixtureProcessStart: (binding) => host.fixtureProcessStart(binding) }),
       writerAdmission: (binding) => host.writerAdmission?.(binding),
       start: (input) => host.start(input), reconcile: (input) => host.reconcile(input),
       checkpoint: (input) => host.checkpoint(input), preparationState: (input) => host.preparationState(input),
@@ -226,7 +229,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
 
     const liveMain = async () => check(currentRef(await provider.json('/git/ref/heads/main'), 'main', fixed.base), 'MAIN_CHANGED');
     const liveGoal = async () => {
-      if (mediated) host.observePilot({ stage: 'goal', issue: await provider.json('/issues/' + initial.goal.issue) });
+      if (controlled) host.observePilot({ stage: 'goal', issue: await provider.json('/issues/' + initial.goal.issue) });
     };
     const liveIssue = async (expected) => {
       const raw = await provider.json('/issues/' + fixed.issue);
@@ -235,7 +238,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       'ISSUE_CHANGED');
       const issue = { repository, number: raw.number, state: raw.state, kind: 'issue', body: raw.body,
         evidence: { id: 'github-issue:' + raw.number, digest: expected } };
-      if (mediated) host.observePilot({ stage: 'saved', issue });
+      if (controlled) host.observePilot({ stage: 'saved', issue });
       return issue;
     };
     await liveMain();
@@ -250,7 +253,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
     };
     const v3 = parseSaved(saved);
     check(v3.branch === fixed.branch && v3.issueBodyDigest === initial.body.digest, 'PILOT_V3_CHANGED');
-    if (mediated) host.observePilot({ stage: 'parsed', parsed: v3 });
+    if (controlled) host.observePilot({ stage: 'parsed', parsed: v3 });
     attest('supervised_pilot_initial_task', { task: initial, saved, v3, foreground });
     const approvalAuthority = { get now() { guard(); return new Date().toISOString(); }, verify, consumedNonces: new Set() };
     const ports = { verify, parser, parseSaved, approvalAuthority };
@@ -295,7 +298,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       if (mediated) check(candidate.nativeRefs?.repositoryId === pull.base.repo.id &&
         candidate.nativeRefs.main === fixed.base && candidate.nativeRefs.feature === candidate.head &&
         hash(candidate.nativeRefs.evidence), 'MEDIATOR_REMOTE_REF_UNVERIFIED');
-      if (mediated) host.observePilot({ stage: 'publication', candidate, pull });
+      if (controlled) host.observePilot({ stage: 'publication', candidate, pull });
       attest('supervised_pilot_publication', { fixed, body: task.body, candidate, pull }, 'DRAFT_PR_ASSOCIATION_REQUIRED');
       return pull.base.repo.id;
     };
@@ -429,7 +432,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       ordinary = { id: event.id, digest: ci.digest, run: event.run_id, attempt: event.attempt, classification: event.classification };
       phase = 'HOSTED_CALLBACK';
       const publisher = await callback(ci);
-      if (mediated) host.observePilot({ stage: 'ci', candidate, observation: event, publisher });
+      if (controlled) host.observePilot({ stage: 'ci', candidate, observation: event, publisher });
       phase = 'REVIEW_DISPATCH';
       const context = copy(host.reviewContext({ fixed, task, candidate, observation: event, publisher, previous: observed }));
       for (const entry of observed) {
@@ -464,13 +467,13 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       const reviewerTurn = await executeSupervisedCodex(turnRequest('review', {
         advisory, diagnosticProposal: { version: diagnosticReviewVersion, taskKind: v3.taskKind },
         ...(explicitDisposition && { independentDisposition: independentDispositionVersion }),
-        ...(mediated && { reviewMaterial: host.reviewMaterial({ item: advisory.item, retention }) }),
+        ...(controlled && { reviewMaterial: host.reviewMaterial({ item: advisory.item, retention }) }),
         partialReviewAuthority: context.partialReviewAuthority,
       }), independent ? { ...execHost, localRoles } : execHost, signal);
       settle(reviewerTurn);
       recommendation = { authority: 'NOT_AUTHORIZATION', outcome: reviewerTurn.outcome, intent: reviewerTurn.intent };
-      if (mediated) {
-        retained = { ...retained, independent: verifyLocalIndependentReview(localRoles, {
+      if (controlled) {
+        retained = { ...retained, independent: verifyLocalIndependentReview(billingSession, {
           item: advisory.item, recommendation, ref: reviewerTurn.independentEvidence,
         }) };
       }
@@ -485,7 +488,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       const binding = { subject: advisory.item.subject,
         workItem: { id: 'gf-review-item-' + advisory.item.key, digest: digest(advisory.item) }, recommendation,
         retention, recommendationRef, closure, candidate, reviewer: review.reviewer,
-        ...(mediated && { independent: retained.independent }) };
+        ...(controlled && { independent: retained.independent }) };
       attest('supervised_pilot_independent_review_closure', binding, pendingReview);
       if (advisory.item.ci.evidenceStatus === 'PARTIAL') {
         check(ref(closure.partialResolution), pendingReview);
@@ -526,7 +529,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       }
 
       phase = 'REPAIR_ADMISSION';
-      check(repairs < (mediated ? 1 : 2), 'CUMULATIVE_REPAIRS_EXHAUSTED');
+      check(repairs < (controlled ? 1 : 2), 'CUMULATIVE_REPAIRS_EXHAUSTED');
       check(disposition.status === 'REPAIR_REVIEWED' && disposition.gates === null && ref(closure.slotRelease) &&
         ref(closure.contractAndSiblings) && ref(closure.gateFacts),
         pendingReview);
@@ -580,6 +583,8 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
           throw new Hold('NATIVE_REPAIR_ADMISSION_UNAVAILABLE');
         }
       }
+      if (foregroundFixture) host.prepareFixtureRepair({ candidate, priorTurn: implementationTurn, item: advisory.item,
+        recommendation, retained, proposal, desired });
       phase = 'ISSUE_SAVE';
       const writer = host.issueWriter({ fixed, subject, proposal: proposal.id, desired: proposal.desired });
       check(key(writer?.principal) && writer.principal !== implementation.worker && writer.principal !== review.reviewer &&
@@ -619,6 +624,7 @@ export async function runSupervisedPilot(input, host, stop, { fetcher = fetch } 
       await recheck(ci, corrected.evidence.digest);
       await recheckPublisher(ci, publisher);
       if (mediated) bindSavedLocalRepair(localRoles, corrected);
+      if (foregroundFixture) host.savedFixtureRepair(corrected);
       const correction = { originalIssue: original, proposal, savedReview: closure.savedReview };
       const restart = { companionBytes: evidence.companionBytes, references: evidence.references,
         preparation: evidence.preparation, receiptBytesDigest: candidate.receipt,

@@ -14,9 +14,9 @@ export const { reviewGates, repository } = await import(new URL("scheduler.mjs",
 export const ref = (id: string) => ({ id, digest: digest(id) });
 export const pin = (path: string) => ({ path, digest: sha256(readFileSync(path)) });
 
-export function pinKickoffProxy(root: string, gitRoot: string) {
+export function pinKickoffProxy(root: string, gitRoot: string, fixedPython?: string) {
   const fixture = fileURLToPath(new URL("../scheduler/manual-kickoff.py", import.meta.url));
-  const python = realpathSync(execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim());
+  const python = fixedPython ?? realpathSync(execFileSync("python3", ["-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).trim());
   const quote = (value: string) => "'" + value.replaceAll("'", "'\"'\"'") + "'";
   const shim = join(root, "python");
   // Only the test host's provider/origin reads are redirected. Kickoff's

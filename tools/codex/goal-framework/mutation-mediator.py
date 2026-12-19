@@ -28,11 +28,16 @@ SHA = re.compile(r"[a-f0-9]{40}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
 CALL_LIMIT = 32
 REVIEWER_TRUST_ROOT = Path('/private/etc/pfm-goal-framework/reviewer.pem')
-DELEGATED_HOST_FILES = {
+DELEGATED_HOST_FILES = {"tools/codex/goal-framework/" + name for name in {
     "local-pilot.mjs", "supervised-pilot.mjs", "adapters/local-pilot-host.mjs", "adapters/local-role-runner.py",
     "adapters/codex-app-server.mjs", "adapters/codex-exec.mjs", "authorization.mjs", "contracts.mjs", "resources.mjs",
     "review-dispatch.mjs", "review-intake.mjs", "review-evidence.mjs", "scope-coordinator.mjs", "snapshot-builder.mjs",
     "scheduler.mjs", "decision-routing.mjs", "workspace.mjs", "manual-kickoff.py", "mutation-mediator.py",
+    "cli-entrypoint.mjs", "context.mjs", "events.mjs", "orchestrator.mjs", "schemas/v1.mjs", "scope-discovery.mjs",
+}} | {
+    "tools/ci/goal-framework-evidence.mjs", "tools/ci/test-shard-config.mjs",
+    "tools/ci/plan-test-shards.mjs", "tools/ci/collect-test-durations.mjs",
+    ".codex/hooks/pfm-policy.py", ".codex/hooks/pfm-hook-entry.py", ".codex/config.toml", "tools/codex/bootstrap-pr.sh",
 }
 OPERATION_KEYS = {
     "patch": {"patch"}, "stage": {"paths"}, "commit": {"message"},
@@ -872,12 +877,17 @@ def native_initial_delegation(admission, config, root):
             scope["dependencyPolicy"] in {"locked", "manifest_edit"} and scope["taskKind"] in {"framework", "product", "repair"},
             "MEDIATOR_DELEGATION_UNVERIFIED")
     require(keys(scope["hostFiles"], DELEGATED_HOST_FILES), "MEDIATOR_DELEGATION_HOST_UNVERIFIED")
-    source = external_path(config["source"], root) / "tools/codex/goal-framework"
+    source = external_path(config["source"], root)
     for name, expected in scope["hostFiles"].items():
         path = external_path(str(source / name), root)
         require(matches(DIGEST, expected) and digest(regular(path, 512 * 1024)) == expected and
                 all(parent.stat().st_uid in {0, os.getuid()} and not parent.stat().st_mode & 0o022 for parent in (path, *path.parents)),
                 "MEDIATOR_DELEGATION_HOST_UNVERIFIED")
+    entry_name = "tools/codex/goal-framework/mutation-mediator.py"
+    require(Path(__file__).resolve() == source / entry_name and
+            config["policy"] == str(source / ".codex/hooks/pfm-policy.py") and
+            config["policyDigest"] == scope["hostFiles"][".codex/hooks/pfm-policy.py"],
+            "MEDIATOR_DELEGATION_HOST_UNVERIFIED")
     control = external_path(scope["controlRoot"], root)
     require(control != Path(config["source"]) and Path(config["source"]) not in control.parents and
             control.is_dir() and control.stat().st_uid == os.getuid() and not control.stat().st_mode & 0o077 and
@@ -1063,17 +1073,16 @@ def native_main(host_file, milliseconds, config_digest):
     admission = read_record(admission_raw)
     admission_fields = {"schema", "repositoryId", "issue", "body", "branch", "base", "root", "expiresAt", "mode",
                         "enforcement", "qualificationApproval", "publicationWitness"}
-    delegated = admission.get("schema") == "GF_LOCAL_NATIVE_ADMISSION_V2"
-    require(keys(admission, admission_fields | ({"delegation"} if delegated else set())) and
-            (delegated or admission["schema"] == "GF_LOCAL_NATIVE_ADMISSION_V1") and admission["repositoryId"] == config["repositoryId"] and
+    require(keys(admission, admission_fields | {"delegation"}) and
+            admission["schema"] == "GF_LOCAL_NATIVE_ADMISSION_V3" and admission["repositoryId"] == config["repositoryId"] and
             admission["issue"] == config["issue"] and (is_repair or admission["body"] == config["issueDigest"]) and
             all(admission[name] == config[name] for name in ("branch", "base", "root")) and
             type(admission["expiresAt"]) is int and time.time() * 1000 + milliseconds < admission["expiresAt"] and
             matches(DIGEST, admission["enforcement"]), "MEDIATOR_ADMISSION_UNVERIFIED")
-    require(delegated == ("pilotInput" in config) and (not is_repair or delegated) and
+    require("pilotInput" in config and
             (is_repair or config["prior"] is None and config["head"] == config["base"]),
             "MEDIATOR_DELEGATION_UNVERIFIED")
-    scope, pilot = native_initial_delegation(admission, config, root) if delegated else (None, None)
+    scope, pilot = native_initial_delegation(admission, config, root)
     repair, prior_receipt, review, repair_body = verify_native_repair(admission, config, root, scope, pilot) if is_repair else (None, None, None, None)
     require(admission["mode"] == "bounded-qualification" and matches(DIGEST, admission["qualificationApproval"]) and
             admission["publicationWitness"] is None,
