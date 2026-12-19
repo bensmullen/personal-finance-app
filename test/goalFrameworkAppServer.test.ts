@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { branch, publication, setupMediator, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 const adapters = new URL("../tools/codex/goal-framework/adapters/", import.meta.url);
-const { runOfflineAppServer } = await import(new URL("codex-app-server.mjs", adapters).href);
+const { runNativeAppServer, runOfflineAppServer } = await import(new URL("codex-app-server.mjs", adapters).href);
 const { executeSupervisedCodex } = await import(new URL("codex-exec.mjs", adapters).href);
 
 type Fixture = ReturnType<typeof setupMediator>;
@@ -185,6 +185,10 @@ function server(f: Fixture, options: {
         }
         packet({ method: "item/completed", params: { ...session, completedAtMs: 2,
           item: completedItem } });
+        const usage = { inputTokens: 3, outputTokens: 2, totalTokens: 5 };
+        packet({ method: "thread/tokenUsage/updated", params: { ...session,
+          tokenUsage: { last: usage, total: options.fault === "invalid-token-telemetry" ? { ...usage, inputTokens: -1 } : usage } } });
+        if (options.fault === "invalid-token-telemetry") return;
         if (options.fault === "duplicate-terminal-item") {
           packet(complete("completed", [completedItem, completedItem]));
           emit(null);
@@ -311,6 +315,7 @@ describe("offline 0.172.0 app-server profile", () => {
     ["foreign-completed-item", "APP_SERVER_CALL_STATE"],
     ["different-completed-item", "APP_SERVER_CALL_IDENTITY"],
     ["invalid-completed-token-count", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
+    ["invalid-token-telemetry", "APP_SERVER_PROTOCOL_UNSUPPORTED"],
     ["duplicate-terminal-item", "APP_SERVER_CALL_IDENTITY"],
     ["duplicate-resolved-rpc", "APP_SERVER_CALL_IDENTITY"],
   ])("holds %s after a single admitted patch", async (fault, reason) => {
@@ -439,6 +444,9 @@ describe("offline 0.172.0 app-server profile", () => {
     const { signal } = new AbortController();
     expect(await executeSupervisedCodex({ runtime: { profile } }, {}, signal)).toMatchObject({
       status: "HELD", reason: "WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE", publication: "NATIVE_PUBLICATION_UNSUPPORTED",
+    });
+    expect(await runNativeAppServer({ transport: {}, mediator: () => ({ status: "published" }) })).toEqual({
+      status: "HELD", reason: "APP_SERVER_NATIVE_HOST_UNVERIFIED",
     });
     const f = setupMediator();
     try {

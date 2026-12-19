@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, expect, it, vi } from "vitest";
-import { digest, executeSupervisedCodex, harness, pin, pinKickoffProxy, ref } from "./fixtures/goalFramework/exec/harness.js";
+import { digest, executeSupervisedCodex, harness, independentDispositionVersion,
+  independentReviewerOutputSchema, pin, pinKickoffProxy, ref } from "./fixtures/goalFramework/exec/harness.js";
 
 const roots: string[] = [];
 const newRoot = () => {
@@ -66,6 +67,26 @@ it("settles one review per exact ordinary outcome across refreshed advisory and 
   expect(f.ledger.lookup("fresh-reservation")).toMatchObject({ status: "terminal", billed: 4 });
   expect(readFileSync(join(root, "effects"), "utf8")).toBe("child\nchild\n");
 });
+
+it.each(["independent-review", "independent-review-missing", "independent-review-conflict"])(
+  "requires complete independent gate evidence and explicit applicability (%s)", async (mode) => {
+    const root = newRoot();
+    const f = harness(root, "review", mode);
+    const schema = f.request.runtime.schema.path;
+    writeFileSync(schema, independentReviewerOutputSchema);
+    f.request.runtime.schema = pin(schema);
+    Object.assign(f.request, { diagnosticProposal: { version: "GF_DIAGNOSTIC_PROPOSAL_V1", taskKind: "framework" },
+      independentDisposition: independentDispositionVersion });
+    const result = await run(f);
+    if (mode === "independent-review") {
+      expect(result).toMatchObject({ status: "RECOMMENDATION", outcome: { closure: {
+        status: "ACCEPTED", gates: { plan: { status: "NOT_APPLICABLE", applicability: {
+          selected: false, independentlyRequired: false, selectionEvidence: ref("plan"),
+        } } }, contractAndSiblings: [ref("artifact")],
+      } } });
+    } else expect(result).toMatchObject({ status: "HELD", reason: "INDEPENDENT_REVIEW_CLOSURE" });
+    expect(f.ledger.lookup("fixture-reservation")).toMatchObject({ status: "terminal", billed: 4 });
+  });
 
 it.each(["trust", "role", "stale", "partial-without-authority", "contradictory-partial", "held", "quiet", "head", "pin", "capacity", "budget"])(
   "refuses %s before any Codex process effect", async (fault) => {

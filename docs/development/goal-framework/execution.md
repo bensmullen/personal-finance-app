@@ -1,6 +1,6 @@
 # Supervised task lifecycle
 
-> **Current delivery decision (2026-12-08):** The PM paused further Darwin/custom VM, Alpine and guest-build qualification. This document preserves historical technical procedures and their evidence; do not execute them or treat old approvals as current dispatch. Full GF-06 certification remains required for native activation, full GF-07 pilot/closure and P3 exit, not for the read-only/manual-V3 supervised MVP. See [delivery reset](README.md#supervised-operational-mvp-delivery-reset). No previous safety gate is waived.
+> **Current delivery decision (2026-12-08):** The PM paused further Darwin/custom VM, Alpine and guest-build qualification. This document preserves historical technical procedures and their evidence. Full GF-06 certification remains required for full GF-07 pilot/closure and P3 exit. The separately approved single-writer foreground qualification canary requires independent exact-head review, merge, effective host enforcement and task-specific live admission. See [delivery reset](README.md#supervised-operational-mvp-delivery-reset).
 
 ## Manual V3 kickoff
 
@@ -72,6 +72,8 @@ The command writes a single `GF_CI_REVIEW_REQUEST_V1` JSON record to stdout and 
 Apply `snapshot.pr` and `snapshot.observations` as matching inputs to the separately authenticated snapshot. Retain the exact V3, pull, run, artifact and file references. Use the semantic `key` for quiet comparisons and retain old failure references in the existing bounded review window. Each failure entry gives the run, attempt, attempt URL and job IDs for use with `jobUrlTemplate`. Older attempts can still retain failure references when legacy shard archives have been overwritten.
 
 `PARTIAL` flags evidence for independent resolution. `HELD` supplies no current pull row. If the archive or its authority is unavailable, use the existing Actions run summary, independently verify the exact ordinary CI attempt and gather the usual manual snapshot inputs. When a callback is missing, the existing observer can reconcile the open PR once via **Run workflow** on `main`. The reviewer still supplies goal and scope authority, current ref and checkpoint ownership attestations, capacity, applicable gate dispositions, sibling-failure and affected-contract closure, and any saved amendment or PM decision. The snapshot and supervised kickoff own restart and launch. Reviewer delivery remains `UNAVAILABLE`.
+
+A failed ordinary attempt can have `PREPARED` evidence when the pinned aggregate gate step failed because a selected non-shard job failed, and the exact integration, planner selection, aggregate log and job inventory corroborate that failure. The companion retains the aggregate job, step, log digest and failed gate/job identity. Other evidence gaps, including unresolved shard receipts or missing related workflows, still produce `PARTIAL`. `PREPARED` for a failed attempt permits independent repair review while all acceptance and merge gates remain subject to their existing dispositions.
 
 A saved parser refusal holds reviewer intake with `SAVED_V3_PARSER`. Restrictive inspection and the pinned merged parser keep their existing refusal codes for callers that use the parser directly. The separate `parserDiagnostic` on the advisory carries a fixed category without interpreter output, saved issue text or local paths.
 
@@ -163,6 +165,89 @@ Finish requests closure after the host observes matching terminal, cleanup and s
 
 The fixture exercises protocol and policy behavior without invoking a provider. Native qualification still requires independent evidence for the installed executable and effective configuration, separate worker and host OS principals, isolation of credentials and control files, actual first-write denial and admission, and prompt-free publication and repair. The separate holds remain `WRITER_ADMISSION_ENFORCEMENT_UNAVAILABLE` and `NATIVE_PUBLICATION_UNSUPPORTED`. Retain the existing manual V3 and independent review routes while these holds are in effect.
 
+For the dedicated-account role runner and native mediator, the reviewer public
+key is independently provisioned at `/private/etc/pfm-goal-framework/reviewer.pem`.
+The file and its canonical ancestors must be root-owned and protected from
+group and other writes. The task activation and mediator configuration pin the
+digest of those public key bytes. Neither configuration can select another
+signer. Provisioning and revocation of that independent trust root belong to
+the operator and reviewer before qualification.
+
+The app-server terminal events and CLI JSONL token counts establish protocol
+observations. GF-05 settlement requires an independently authenticated account,
+epoch, canonical unit, final billed total and binding to the reservation and
+actual native run. In the bounded foreground canary, a positively reconciled
+terminal run with a matching observed profile may retain its pending bill at
+the original conservative liability. The same signed foreground session may
+recognize those exact completed reservations when checking readiness for another
+approved turn. Each subsequent reservation still passes the existing GF-05
+capacity and cumulative liability checks. A new session, changed epoch, unknown
+start, active or ambiguous run, or unrelated unsettled reservation holds.
+Qualification consumption remains 0/2.
+
+Keep credential helpers out of the isolated repository configuration. After
+shared policy admits the exact branch push, the native mediator supplies the
+pinned GitHub helper using Git's per-command configuration, with the publication
+token scoped to that subprocess. The mediator restores its observer token
+before subsequent policy and remote checks. The disposable file-origin fixture
+exercises the same Git command shape without credentials.
+
+The native mediator also uses the separate read-only observer credential to
+read the pinned repository and its exact `main` and task-branch REST refs.
+These observations must agree with the shared policy's bounded Git ref
+observations before and after each effect. A feature-ref 404 is admissible
+only while the unpublished bootstrap branch is independently absent from Git.
+The mediator requires the approved repository ID, exact ref names, commit
+object types and expected SHAs. It refuses redirects, ambiguous responses,
+changed refs and missing authentication. The first preparation binds fresh
+observations to the actual preflight and receipt. The closed receipt retains
+the compact before/after evidence for each call, including the transition to
+the pushed commit. Publication and a derived repair consume this history and
+recheck the current exact remote head. A failed post-effect verification
+keeps the pending operation for reconciliation.
+
+`GF_LOCAL_NATIVE_ADMISSION_V3` is the required native qualification envelope.
+It retains the exact original issue binding and explicit signed
+`delegation` with `inputDigest`, `activationBinding`, `controlRoot`, the two
+dedicated `implementationUid` and `reviewUid`, original `revision`, `goal`,
+`lineage`, exact `paths`, `dependencyPolicy`, `taskKind`, `maxRepairs: 1` and
+`maxWorkerTurns: 2`. Its `hostFiles` map uses repository-relative paths and
+SHA-256 digests for the closed executable dependency set declared in
+`local-pilot.mjs` and mirrored by the mediator. This includes the transitive
+ES modules under `tools/ci`, the schema and event modules, the role runner,
+mediator, kickoff, bootstrap, hook entry and policy, and the protected config.
+The earlier V1 and V2 native envelopes lack this complete code authority and
+are refused. The outer signed admission retains the original issue,
+repository ID, original body digest, branch, base, target, enforcement evidence,
+qualification approval and expiry. The canonical original pilot input is held
+as a private digest-pinned file in `controlRoot`. The input binds the runtime
+profiles, ledger, parser, workflow identities and cumulative limits. The
+original signature is required throughout the lineage.
+
+The independent reviewer invocation retains a bounded `GF_LOCAL_REVIEW_DISPOSITION_V1`
+record of the actual role child, prompt and stdout digests, exact work item,
+terminal resource evidence and explicit disposition. A reviewed repair derives
+`GF_LOCAL_REPAIR_ADMISSION_V1` only after checking that record and the actual
+published, closed first-write receipt. Its exclusive file name includes the
+original signed admission digest. It binds the original scope and lineage,
+prior pointer and receipt, first-write identity, exact failed CI and publisher
+attempt, companion, reviewer principal, repair ordinal and prospective issue
+body digest. Before PATCH, both the supervisor and native mediator check the
+proposed bytes with the pinned V3 parser. After PATCH, the supervisor independently
+fetches and parses the exact saved bytes. The native mediator repeats live-issue,
+archived receipt, signed delegation, role and CI checks at the repaired turn's
+admission and effects. An uncertain PATCH is reconciled through a bounded read
+of the original issue and preserved for recovery without repeating the write.
+No second signature or additional worker turn is authorized by this derivation.
+
+The delegated admission implementation remains subject to the integrated
+foreground host and disposable-policy acceptance gates described in the pilot.
+Provisioning and live qualification remain pending. Preserve private review,
+capability, prospective body and configuration files on holds, including an
+uncertain effect. A missing original signed delegation or independently bound
+record holds before amendment with the prior published receipt and conservative
+liabilities preserved.
+
 ### Native hook and Git evidence
 
 Preparation, closed-checkpoint reconciliation and the first write require a complete bounded index inventory. Hidden flags or an unreadable or conflicted index require operator diagnosis even if `git status` appears clean. The hooks reject configuration redirected through `GIT_CONFIG` and inspect effective settings before status, diff and publication. A locked task checks manifest presence and dependency declarations in the worktree, index and every task commit that touched `package.json`. A later revert still leaves the original commit subject to the lock.
@@ -171,37 +256,43 @@ Codex 0.172.0 delivers `apply_patch` with canonical tool name `apply_patch` and 
 
 ### Run one foreground supervised pilot
 
-Run the operator-owned module with Node 22 in the foreground using `node /absolute/path/to/operator-pilot.mjs`. Keep the module and its credential source outside the source and target worktrees. Import the supervisor from the exact reviewed source checkout. The host module must supply real authenticated evidence from the operator, reviewer and providers and honor the same stop signal. The invocation uses the ordinary GitHub transport.
+The local foreground entrypoint is `tools/codex/goal-framework/local-pilot.mjs` in the reviewed, merged source checkout. It uses the existing supervisor and native mediator. The approved canary has one initial implementation turn and at most one independently reviewed repair. Provisioning and activation are separate operator and reviewer actions after exact-head acceptance and merge.
 
-```js
-import { runSupervisedPilot } from '/absolute/reviewed/source/tools/codex/goal-framework/supervised-pilot.mjs';
-import { approvedPilot, trustedHost } from './approved-pilot-host.mjs';
+#### One-time dedicated-account provisioning
 
-const stop = new AbortController();
-const signals = ['SIGINT', 'SIGTERM', 'SIGHUP'];
-const interrupt = () => stop.abort();
-for (const signal of signals) process.on(signal, interrupt);
-try {
-  const result = await runSupervisedPilot(approvedPilot, trustedHost, stop.signal);
-  process.stdout.write(JSON.stringify(result) + '\n');
-  if (result.status !== 'PM_MERGE_HANDOFF') process.exitCode = 1;
-} finally {
-  for (const signal of signals) process.off(signal, interrupt);
-}
-```
+1. In macOS System Settings, Users & Groups, create two dedicated **Standard** accounts, one for implementation and one for review. Record their exact account names and numeric UIDs using `/usr/bin/id`. Neither account belongs to `admin` or group 0. Keep the existing operator account as the only supervisor and Git owner. Log out of both dedicated GUI sessions before starting the supervisor. Check `/bin/ps` for residual processes with either UID and resolve them with their owner before admission.
+2. Give each dedicated account a private mode-0700 home and CODEX_HOME. Configure the approved file-based provider login and sign in independently as each account. Pin each account's effective Codex configuration, including its provider, model and reasoning, as an operator-owned regular file readable by that account. Give the reviewer a pinned file with the exact `independentReviewerOutputSchema` bytes exported from `adapters/codex-exec.mjs`. Keep each account's `CODEX_HOME/auth.json` private (mode 0600) to that account. The independently reviewed role-session record binds the distinct provider principal and exact auth-file digest; the runner checks it privately at startup and before every model admission. Changed authentication requires independent revalidation.
+3. Install the reviewed executable, interpreter and runner at canonical absolute paths the roles cannot replace. The approved inventory is Node 22.23.3, Git 2.43.0, gh 2.101.0 and pinned Codex 0.172.0 (Intel macOS package). Use a pinned Python 3.9 or newer for kickoff and the runner. Record each installed file's SHA-256. An independent reviewer must establish any changed executable pin, effective permissions, provider role and cleanup witness before activation.
+4. Create an operator-owned isolated source checkout at the reviewed merged SHA and an adjacent target location, with traversable ancestors, readable review/implementation source files and no write permission for either role. The target is initially absent. The reviewer requires read access to the candidate checkout when it exists. Keep source and target Git administration, index, policy, receipts and controls operator-owned. Give both roles zero access to the other role's private directory. Use a separate private mode-0700 operator control directory outside both checkouts with mode-0600 signed records, credentials and retained evidence. The existing GF-05 ledger is operator-private. Confirm effective access as each actual role and verify the existing role-enforcement witness, including denied native writes, missing/refused/timed-out policy and process drainage. File mode alone is insufficient on macOS where ACLs can grant additional access.
+5. Independently provision the public reviewer key at `/private/etc/pfm-goal-framework/reviewer.pem`, with the directory and key root-owned and free of group/other write permission. The signer retains the private key independently. Use separate repository-scoped credentials for the read-only observer, limited contents/pull-request publication and serialized issues-write operation. Store only their exact raw token bytes in separate private files and pin their SHA-256 values. Verify their scopes and independence from the provider role accounts and administrator/merge credentials. The publication credential must produce ordinary `pull_request` CI on actual publication.
+6. Prepare the canonical signed `GF_LOCAL_ROLE_ACTIVATION_V1` and `GF_LOCAL_NATIVE_ADMISSION_V3` records described above, plus the foreground manifest below. Authenticate sudo once in the operator's foreground terminal using `/usr/bin/sudo -v`. The entrypoint starts the two fixed `/usr/bin/sudo -n -u ACCOUNT -- PINNED_PYTHON -I -B PINNED_RUNNER` processes and retains them for the session. Use ordinary macOS sudo policy and the bounded runner protocol.
+
+#### Private foreground manifest
+
+The independent reviewer signs the exact canonical JSON bytes of `GF_LOCAL_FOREGROUND_V1`. Its fields are `schema`, `expiresAt` (epoch milliseconds), `node` (the installed Node 22.23.3 executable pin), `roles`, `input`, `inputFile`, `mediator`, `credentials`, `credentialAuthorities`, `allocations`, `taskPlan`, `scope`, `attestations` and `goalBodyDigest`. The goal-body digest pins the current saved goal issue and is rechecked using the observer credential before admission and review/repair.
+
+- `roles` is the fixed role launch configuration with `implementation`, `review`, `python`, `runner`, `controlRoot`, `activation` and `pilot`. Each role has `account`, `uid`, `runtime`, `expiresAt` and `providerSession` (`principal`, `provider`, `authDigest`, `evidence`). Each executable, activation record, signature and reviewer key pin is `{path, digest}`. `pilot` binds the exact canonical input digest and the three distinct credential digests. Save the same canonical `input` bytes at its private `inputFile` pin. The native admission binds the approved paths, both UIDs, one-use repair delegation and exact host-file pins to this input.
+- `mediator` contains the pinned `entry`, `admission`, `admissionSignature`, `enforcement` files, the numeric `repositoryId`, the standard absolute `gh` installation alias resolving to the pinned runtime executable, and positive `wallMs` and `cleanupMs` bounds within the existing mediator and pilot limits. The entrypoint constructs the per-session mediator config from these files and independently observed runner identity.
+- `credentials` contains `observer`, `publication`, `issueWriter` file pins and the independently approved serialized issues-writer `principal`. `credentialAuthorities` contains an independently reviewed `{principal, repositoryId, credential, permissions, evidence}` record for each credential. `credential` is the token-file digest. Permissions are metadata, contents, issues, pull requests, actions and checks read for the observer, metadata read and contents/pull requests write for publication, and metadata read and issues write for the serialized issue writer. Use GitHub permission keys `metadata`, `contents`, `issues`, `pull_requests`, `actions` and `checks`. Provider authentication stays in the respective dedicated accounts.
+- `allocations` contains four independent `{role, ordinal, approval, allocation}` records for the initial and prospective repair worker/reviewer pairs. Each reservation covers one model admission, zero continuations, the exact task revision, common lineage and conservative liability. The existing GF-05 ledger must already be initialized with independently verified profile, pool and capacity records. The supervisor checks all four planned liabilities using the existing replayed ledger and reserves each actual intent atomically before launch.
+- `taskPlan` is the signed existing scheduler plan for this isolated canary. `scope` contains the independently reviewed existing scope `plan`, `unresolvedCriteria` IDs and `writerFence`. Its exact original census, goal approval and paths remain in force. The host rebinds a prospective repair to the actual closed receipt, actual candidate tree, independently recorded reviewer criteria and exact CI outcome. `attestations` supplies exact binding digests for the static goal, human approval and dependency authorities, with an array of digests per boundary name.
+
+The independently reviewed bootstrap is `tools/codex/goal-framework/local-pilot.mjs` itself. Before invoking it, the operator verifies its SHA-256 and the installed Node executable against the independent reviewer pins, and verifies the reviewed source checkout and its ancestors are owned by the operator or root, without group or other write access, symlink aliases or role write access. Use a clean environment without Node startup options or injected loader code. From the exact reviewed source checkout, invoke `/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C ABSOLUTE_PINNED_NODE ABSOLUTE_SOURCE/tools/codex/goal-framework/local-pilot.mjs ABSOLUTE_MANIFEST MANIFEST_SHA256 ABSOLUTE_SIGNATURE SIGNATURE_SHA256 REVIEWER_KEY_SHA256`. The manifest and signature paths must resolve to the private operator-owned files. The bootstrap checks both signed records, every exact source path and digest, and installs the closed module resolver before importing the supervisor or host adapter. The resolver serves the authenticated module bytes and rejects any unlisted dynamic import. Live scope discovery using a TypeScript package is outside the foreground path, which consumes the signed scope census. This is a single foreground invocation. The operator can stop it with Ctrl-C, SIGTERM, SIGHUP or EOF. Keep the machine active throughout. A used activation marker is durable and prevents an accidental second invocation of the same signed admission.
+
+The composed offline fixture uses a separate signed `GF_OFFLINE_FOREGROUND_FIXTURE_V1` record and disposable file-origin Git operations. Its foreground host has the same allocation, retention, CI association, review, scope and snapshot ports. Fixture process observations and independent review records have explicit offline identities. The fixture can authenticate only the actual running Node executable by its signed digest, canonical path and stable descriptor identity, including on CI tool caches whose file ownership, mode or link count differs from the provisioned host. It retains those observed attributes in the offline launch record. All native executable and source pins continue to require the independently reviewed host ownership, single-link and permission checks. The pinned fixture executable receives dummy credential bindings and cannot create a native role session, native mediator grant or native publication witness. These tests exercise the shared contracts in ordinary CI. The authentic Darwin account, privilege, provider session and publication evidence remain separate requirements for post-merge qualification.
 
 Assemble these inputs from the independently admitted goal, live saved issue and approved activation record.
 
 | Input | Required data |
 | --- | --- |
 | `task` | Issue and revision, approved `goal` with issue, revision and control digest, fixed `lineage` and `branch`, pinned `base` and same initial `head`, `mode: 'new'`, `receipt: 'absent'`, exact body and parser references, kickoff `configDigest`, model and reasoning. Kickoff supplies the preparation reference. |
-| `runtimes` | `implementation` and `review` descriptors from the one-shot bridge. Use separate principals and homes. The worker's target is initially absent. The reviewer reads from the reviewed source and uses a pinned file containing the exact bytes of the bridge's `diagnosticReviewerOutputSchema`. |
+| `runtimes` | `implementation` and `review` descriptors from the one-shot bridge. Use separate principals and homes. The worker's target is initially absent. The reviewer reads from the reviewed source and candidate and uses a pinned file containing the exact bytes of the bridge's `independentReviewerOutputSchema`. |
 | `approval`, `ledger`, `pythonPin`, `workflows` | Independent activation reference, one existing operator-owned GF-05 ledger with policy and profile registry, the reviewed parser interpreter path and digest, and the live numeric `ordinary` and `publisher` workflow IDs. |
-| `limits` | Positive integer milliseconds for `wallMs`, `requestMs`, `intervalMs`, `workerMs`, `reviewMs`, `prepareMs` and `cleanupMs`. Set cumulative numeric limits for `ciPolls`, `callbackPolls`, `requests` and `bytes`. These limits cover one invocation across the initial turn and both repairs. Report a separate GF-05 reservation and independent bill for each admitted turn. |
+| `limits` | Positive integer milliseconds for `wallMs`, `requestMs`, `intervalMs`, `workerMs`, `reviewMs`, `prepareMs` and `cleanupMs`. Set cumulative numeric limits for `ciPolls`, `callbackPolls`, `requests` and `bytes`. These limits cover one invocation across the initial turn and one approved repair. Each admitted turn has its own GF-05 reservation and retains its conservative liability until independent billing is available. |
 
-The trusted host supplies bounded synchronous facts. `verify` authenticates each binding against live evidence and revocation status. `foreground`, `workerGitHubToken`, `start`, `reconcile` and `checkpoint` have the one-shot bridge contracts. `allocation` returns an independently approved `{ approval, allocation }` for the exact role, task revision and same ledger lineage. `preparationState` returns an authenticated reference at `armed`, `started` and `drained`. It must prove that the host owns the kickoff process and its tools even when they create separate process groups, and can account for them through cancellation and cleanup. A zero exit status or an empty leader process group alone does not establish that fact.
+The local host supplies bounded synchronous facts. `verify` authenticates bindings using the signed static authority and independently observed records. `foreground` identifies the signed foreground grant. `start` and `reconcile` bind the actual dedicated-role process and its observed protocol lifecycle. `allocation` returns the independently approved `{ approval, allocation }` for the exact role, task revision and same ledger lineage. `preparationState` records `armed`, `started` and `drained` alongside the operator process census. An inconclusive process census or cleanup leaves the session held, with the preparation and resource records preserved.
 
-`readCredential` supplies a separate read credential. `publication` returns the exact draft PR number and the independently verified association reference for the closed V3 checkpoint. `reviewContext` supplies the current snapshot, association and role references, retained intent window, and diagnostic authority where applicable. `retainReview` records the retrieved observation and companion once in the existing review evidence process and records the later recommendation against that retrieval. Both calls return retained references.
+`readCredential` supplies the host's read credential. The native mediator and supervisor verify the exact draft PR association against the closed V3 receipt and authenticated GitHub refs. `reviewContext` supplies the current snapshot, association and role references and retained window. `retainReview` records the retrieved observation and companion and binds the later recommendation to that retrieval. The dedicated reviewer receives the exact saved task body, bounded companion and scope evidence, and read-only candidate location.
 
 `disposition` supplies the independently authenticated outcome for the actual recommendation and current work item. It may return no record when human review is pending. A partial-companion review is diagnostic. A disposition that resolves missing companion evidence needs independent evidence for each gap, in addition to affected-contract and sibling-failure closure and applicable gate dispositions. A red repair requires `REPAIR_REVIEWED`, slot-release evidence, reviewed scope and acceptance inputs for `proposeAmendment`, and saved-correction and stopped-receipt review references. `snapshot` supplies the current task, plan, checkpoint and capacity facts for acceptance or repair. The supervisor binds the retrieved PR, observation, disposition and saved body into that snapshot and uses its reconciliation result.
 
@@ -209,7 +300,7 @@ The trusted host supplies bounded synchronous facts. `verify` authenticates each
 
 The ordinary observer waits only while the exact source run is pending or absent. The callback title locates the publisher for that run and attempt. Intake separately verifies the current subject, publisher job and checkout, and archive bytes. A completed ordinary success stops repairs. `CI_GREEN_REVIEW_PENDING` retains the observed outcome and reason for a hold. `PM_MERGE_HANDOFF` records the exact independently accepted reconciliation for the PM's merge decision. Merge, issue closure and native activation remain separately controlled.
 
-On any hold, preserve the exact issue, PR, ordinary attempt, ledger intent and closed receipt shown by the available references. Treat an uncertain issue write as potentially applied and independently re-fetch the original issue before doing anything else. Treat unknown start, usage, cleanup or publication as unresolved and reconcile it with the existing GF-05 and V3 procedures. A retained temporary restart descriptor is a pinned recovery witness. Resume via the reviewed [manual restart](#supervised-ci-repair-restart) after the operator verifies the current saved issue, receipt, capacity and exact CI attempt. Re-running the foreground module is a new initial admission and cannot resume the in-memory loop.
+On any hold, preserve the exact issue, PR, ordinary attempt, ledger intent, used activation marker and closed receipt shown by the available references. Treat an uncertain issue write as potentially applied and independently re-fetch the original issue before doing anything else. Treat unknown start, usage, cleanup or publication as unresolved and reconcile it with the existing GF-05 and V3 procedures. A retained temporary restart descriptor is a pinned recovery witness. Resume via the reviewed [manual restart](#supervised-ci-repair-restart) after the operator verifies the current saved issue, receipt, capacity and exact CI attempt. A fresh automated admission requires separate independent authorization. For rollback, stop and independently confirm both dedicated-account process censuses are empty, invalidate the sudo cache in the operator terminal with `/usr/bin/sudo -k`, revoke the repository and role provider credentials as independently approved, and return to the manual V3 route. Preserve records and worktrees until the reviewer has reconciled all receipts and liabilities. Account removal belongs to the operator after reconciliation.
 
 ### Supervised CI repair restart
 

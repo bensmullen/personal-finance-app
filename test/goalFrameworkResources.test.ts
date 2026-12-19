@@ -97,6 +97,22 @@ const stopped = (reservation_id: string) => ({ reservation_id, native_run_id: "n
   outcome: "stopped", evidence: ref("proved-stopped") });
 
 describe("shared resource ledger", () => {
+  it("previews the whole bounded foreground lineage without reserving future turns or resetting liability", () => {
+    const f = ledgerFixture();
+    const plan = (estimated: number) => [0, 1].flatMap((ordinal) => ["implementation", "review"].map((operation) => {
+      const run = reservation(`${operation}-${ordinal}`, 1, estimated);
+      return { ...run, operation, attempt: operation === "implementation" && ordinal === 1 ? "repair" : "initial",
+        pilot: true, fence: "gf-supervised-exec", reservation: { ...run.reservation, task_revision: ordinal + 1 } };
+    }));
+    const before = f.ledger.summary();
+    expect(f.ledger.previewSupervisedLineage(plan(2))).toBe(true);
+    expect(f.ledger.summary()).toEqual(before);
+    expect(() => f.ledger.previewSupervisedLineage(plan(4))).toThrow("PILOT_EXHAUSTED");
+    expect(f.ledger.summary()).toEqual(before);
+    const denied = ledgerFixture({ verify: (boundary) => boundary !== "resource_pilot_lineage_plan" });
+    expect(() => denied.ledger.previewSupervisedLineage(plan(2))).toThrow("resource_pilot_lineage_plan");
+  });
+
   it("serializes concurrent goals and combines Work and Codex in the same headroom calculation", () => {
     let contender: (() => void) | undefined;
     const f = ledgerFixture({ verify: (boundary) => {
@@ -229,6 +245,35 @@ describe("shared resource ledger", () => {
     expect(() => ledger.settle("regression", { ...settlement, billed: 10 })).toThrow("SETTLEMENT_BINDING");
     expect(ledger.lookup("a").liability).toBe(12);
     expect(ledger.summary().pools[0].lifetime_liability).toBe(19);
+  });
+
+  it("carries the exact completed canary's pending bill without releasing budget or admitting other runs", () => {
+    const { ledger, reopen } = ledgerFixture();
+    const run = { ...reservation("implementation"), pilot: true, fence: "gf-supervised-exec" };
+    const subject = { repository, issue: run.reservation.task_issue, lineage: run.reservation.lineage_id,
+      goal: { issue: run.reservation.goal_issue, revision: run.reservation.goal_revision,
+        control: run.reservation.goal_control_digest } };
+    const pending = { subject, pendingTerminalIds: [run.reservation.id] };
+    ledger.snapshot("quota", quota(20));
+    ledger.reserve("reserve-first", run);
+    ledger.begin("begin-first", run.reservation.id);
+    expect(ledger.supervisedReady(pending)).toBe(false);
+    expect(ledger.supervisedReady({ ...pending, currentReservationId: run.reservation.id })).toBe(true);
+    ledger.started("start-first", acknowledge(run.reservation.id));
+    expect(ledger.supervisedReady(pending)).toBe(false);
+    ledger.terminal("finish-first", { ...stopped(run.reservation.id), outcome: "completed" });
+    expect(reopen().supervisedReady(pending)).toBe(true);
+    expect(reopen().supervisedReady()).toBe(false);
+    expect(reopen().supervisedReady({ ...pending, subject: { ...subject, lineage: "other" } })).toBe(false);
+    expect(reopen().supervisedReady({ ...pending, pendingTerminalIds: ["substituted"] })).toBe(false);
+    expect(ledger.lookup(run.reservation.id)).toMatchObject({ status: "terminal", billed: null, liability: 7 });
+    expect(ledger.summary().pools[0]).toMatchObject({ unsettled_terminal: 1, lifetime_liability: 7 });
+    const repair = { ...reservation("repair", 1, 8), pilot: true, attempt: "repair", fence: run.fence };
+    expect(() => ledger.reserve("reserve-repair", repair)).toThrow("BUDGET_EXHAUSTED");
+    ledger.settle("late-bill", { ...stopped(run.reservation.id), billed: 2 });
+    expect(ledger.supervisedReady()).toBe(true);
+    ledger.reserve("reserve-repair", repair);
+    expect(ledger.lookup(repair.reservation.id).reservation.carries.account_liability).toBe(2);
   });
 
   it("reconciles configuration after terminal proof without reopening the fence or settling the bill", () => {
