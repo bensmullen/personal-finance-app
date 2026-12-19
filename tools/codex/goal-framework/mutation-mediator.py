@@ -1,0 +1,530 @@
+#!/usr/bin/env python3
+"""Trusted-host entry for disposable, offline GF-07 fixtures.
+
+There is intentionally no native launcher or provider selection in this entry.
+Its caller owns the policy checkout, fixture credentials, transport and deadline.
+"""
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import stat
+import sys
+import time
+import unicodedata
+from pathlib import Path
+
+
+LIMIT = 256 * 1024
+IDENTITY = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+SHA = re.compile(r"[a-f0-9]{40}")
+DIGEST = re.compile(r"[a-f0-9]{64}")
+CALL_LIMIT = 32
+OPERATION_KEYS = {
+    "patch": {"patch"}, "stage": {"paths"}, "commit": {"message"},
+    "push": set(), "create_draft_pr": {"title", "body"}, "finish": set(),
+}
+
+
+class Hold(ValueError):
+    pass
+
+
+def require(condition, reason="MEDIATOR_REFUSED"):
+    if not condition:
+        raise Hold(reason)
+
+
+def keys(value, fields):
+    return isinstance(value, dict) and value.keys() == fields
+
+
+def matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value)
+
+
+def canonical(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def digest(value):
+    return hashlib.sha256(value).hexdigest()
+
+
+def pairs(entries):
+    result = dict(entries)
+    require(len(result) == len(entries), "MEDIATOR_INVALID_INPUT")
+    return result
+
+
+def read_record(raw):
+    require(len(raw) <= LIMIT, "MEDIATOR_INPUT_LIMIT")
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs)
+
+
+def regular(path, limit=LIMIT):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= limit)
+        data = handle.read(limit + 1)
+        require(len(data) == info.st_size)
+        return data
+
+
+def external_path(raw, root):
+    path = Path(raw)
+    require(path.is_absolute() and path.resolve() == path and path != root and root not in path.parents)
+    return path
+
+
+def verify_git_binary(path, expected):
+    checksum = hashlib.sha256()
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        require(stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 32 * 1024 ** 2 and
+                info.st_mode & stat.S_IXUSR and not info.st_mode & 0o022 and info.st_uid in {0, os.getuid()},
+                "MEDIATOR_GIT_UNVERIFIED")
+        remaining = info.st_size
+        while remaining:
+            chunk = handle.read(min(65536, remaining))
+            require(chunk, "MEDIATOR_GIT_UNVERIFIED")
+            remaining -= len(chunk)
+            checksum.update(chunk)
+        after = path.stat()
+        require((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns) and
+                checksum.hexdigest() == expected, "MEDIATOR_GIT_UNVERIFIED")
+
+
+def load_policy(file, expected):
+    # Execute exactly the checked bytes, without resolving an import or writing
+    # bytecode inside either checkout.
+    source = regular(file)
+    require(digest(source) == expected, "MEDIATOR_POLICY_UNVERIFIED")
+    spec = importlib.util.spec_from_file_location("pfm_trusted_policy", file)
+    policy = importlib.util.module_from_spec(spec)
+    exec(compile(source, str(file), "exec"), policy.__dict__)
+    return policy
+
+
+def wire_text(value, length, multiline=False):
+    return (isinstance(value, str) and 0 < len(value.encode()) <= length and value.strip() and
+            not value.startswith("-") and not re.search(r"[\x00-\x08\x0b-\x1f\x7f]", value) and
+            (multiline or "\n" not in value))
+
+
+def patch_plan(policy, root, state, patch):
+    require(wire_text(patch, 64 * 1024, multiline=True))
+    names = policy.patch_paths(patch)
+    require(0 < len(names) <= 32 and len(set(names)) == len(names))
+    for name in names:
+        require(len(name.encode()) <= 512 and not name.startswith("./") and
+                unicodedata.normalize("NFC", name) == name and
+                policy.scoped_git_paths([name], root, state))
+        # Require exact component spellings even on a case-folding checkout.
+        current = root
+        for part in Path(name).parts:
+            if current.is_dir():
+                folded = [item.name for item in current.iterdir()
+                          if unicodedata.normalize("NFC", item.name).casefold() == part.casefold()]
+                require(folded in ([], [part]))
+            current = current / part
+        ignored = policy.run_git(["check-ignore", "--no-index", "--", name], root)
+        require(ignored.returncode == 1 and not ignored.stdout)
+    require(len({name.casefold() for name in names}) == len(names))
+    require(not any(other.startswith(name + "/") for name in names for other in names))
+
+    rows = patch.strip().split("\n")[1:-1]
+    plan = {}
+    while rows:
+        header = re.fullmatch(r"\*\*\* (Update File|Add File|Delete File): (.+)", rows.pop(0))
+        require(header)
+        kind, name = header.groups()
+        file = root / name
+        body = []
+        while rows and not re.match(r"\*\*\* (?:Update File|Add File|Delete File): ", rows[0]):
+            body.append(rows.pop(0))
+        if kind == "Add File":
+            require(not file.exists() and all(row.startswith("+") for row in body))
+            plan[name] = ("\n".join(row[1:] for row in body) + ("\n" if body else "")).encode(), 0o644
+            continue
+        data = regular(file)
+        mode = stat.S_IMODE(file.stat().st_mode)
+        require(mode in {0o644, 0o755})
+        if kind == "Delete File":
+            require(not body)
+            plan[name] = None, mode
+            continue
+        destination = name
+        if body and body[0].startswith("*** Move to: "):
+            destination = body.pop(0).removeprefix("*** Move to: ")
+            require(not (root / destination).exists())
+            plan[name] = None, mode
+        require(body or destination != name, "MEDIATOR_NO_OP")
+        changed = apply_hunks(data, body) if body else data
+        require(changed != data or destination != name, "MEDIATOR_NO_OP")
+        plan[destination] = changed, mode
+    require(set(plan) == set(names))
+    if state["DEPENDENCY_POLICY"] == "locked" and "package.json" in plan:
+        after, _ = plan["package.json"]
+        before = policy.commit_dependency_declarations(root, state["BASE_HEAD"])
+        require((policy.dependency_declarations(after) if after is not None else None) == before)
+    return plan
+
+
+def apply_hunks(data, body):
+    original = data.decode("utf-8").split("\n")
+    rows = original[:-1] if original[-1] == "" else original
+    output = []
+    cursor = 0
+    while body:
+        header = body.pop(0)
+        require(header == "@@" or header.startswith("@@ "))
+        if header != "@@":
+            require(header[3:] in rows[cursor:])
+            anchor = rows.index(header[3:], cursor) + 1
+            output.extend(rows[cursor:anchor])
+            cursor = anchor
+        before, after = [], []
+        while body and body[0][:1] in {" ", "+", "-"}:
+            row = body.pop(0)
+            if row[0] != "+":
+                before.append(row[1:])
+            if row[0] != "-":
+                after.append(row[1:])
+        require(before or after)
+        at_end = bool(body and body[0] == "*** End of File")
+        if at_end:
+            body.pop(0)
+        matches_at = [pos for pos in range(cursor, len(rows) - len(before) + 1)
+                      if rows[pos:pos + len(before)] == before and
+                      (not at_end or pos + len(before) == len(rows))]
+        if not before and not at_end:
+            matches_at = [cursor]
+        require(len(matches_at) == 1, "MEDIATOR_PATCH_CONTEXT_UNVERIFIED")
+        at = matches_at[0]
+        output.extend(rows[cursor:at])
+        output.extend(after)
+        cursor = at + len(before)
+    output.extend(rows[cursor:])
+    return ("\n".join(output) + ("\n" if output else "")).encode()
+
+
+def apply_plan(policy, root, plan):
+    for name, (data, mode) in plan.items():
+        policy.admission_remaining()
+        require(policy.direct_worktree_path(root, name))
+        file = root / name
+        if data is None:
+            file.unlink()
+        else:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT
+            with os.fdopen(os.open(file, flags, mode), "wb") as handle:
+                info = os.fstat(handle.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+                os.fchmod(handle.fileno(), mode)
+                handle.truncate(0)
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+
+def checked_git(policy, root, args):
+    result = policy.run_git(args, root)
+    require(result.returncode == 0, "MEDIATOR_GIT_UNVERIFIED")
+    return result.stdout
+
+
+def snapshot(policy, root, state):
+    config = checked_git(policy, root, ["config", "--null", "--list", "--no-includes"])
+    _, index = policy.index_inventory(root)
+    status = policy.worktree_status(root)
+    require(status.returncode == 0 and len(status.stdout.encode()) <= LIMIT // 8)
+    paths = policy.changed_paths(root, state["BASE_HEAD"])
+    content = {}
+    for name in sorted(paths):
+        require(policy.scoped_git_paths([name], root, state, observed=True))
+        file = root / name
+        content[name] = [digest(regular(file, policy.GIT_STREAM_MAX_BYTES)),
+                         stat.S_IMODE(file.stat().st_mode)] if file.exists() else None
+    return {"head": policy.git_value(["rev-parse", "HEAD"], root), "index": index,
+            "config": digest(config.encode()), "status": status.stdout,
+            "content": digest(canonical(content))}
+
+
+def write_state(policy, root, identity, state):
+    policy.save_state(root, identity, state, durable=True)
+    require(policy.acknowledge_receipt(root, identity, state), "MEDIATOR_RECEIPT_READBACK_UNVERIFIED")
+
+
+def preparation(policy, root, config, identity, transport):
+    pointer = root / ".codex/runtime/latest-task.json"
+    owner = policy.prior_state(root, include_closed=True)
+    require(not policy.state_path(root, identity).exists() and not policy.state_path(root, identity).is_symlink(),
+            "MEDIATOR_RECEIPT_CONFLICT")
+    if owner is None:
+        require(config["prior"] is None and not pointer.exists() and not pointer.is_symlink() and
+                not list(pointer.parent.glob("*.json")) and not list(pointer.parent.glob("*.tmp")),
+                "MEDIATOR_RECEIPT_CONFLICT")
+    else:
+        require(not owner["ACTIVE"] and not owner.get("PREPARED") and
+                owner.get("TARGET_BRANCH") == config["branch"] and owner.get("CLOSED_HEAD") == config["head"] and
+                owner["SESSION_ID"] != identity["session_id"] and
+                (owner.get("TASK_ISSUE") or {}).get("number") == config["issue"] and
+                owner["TASK_ISSUE"]["sha256"] != config["issueDigest"] and
+                read_record(regular(pointer))["sha256"] == config["prior"], "MEDIATOR_RECEIPT_CONFLICT")
+    body, metadata = policy.read_task_issue(f"PFM_TASK_ISSUE: {config['issue']}")
+    errors, values, paths = policy.validate_task(body)
+    require(body.splitlines()[0] == "PFM_TASK_V3" and not errors and values["TARGET_BRANCH"] == config["branch"] and
+            metadata["sha256"] == config["issueDigest"], "MEDIATOR_ISSUE_UNVERIFIED")
+    state = policy.task_receipt(body, {"issue": metadata}, values, paths, root, config["head"],
+                                identity["session_id"], identity["turn_id"])
+    state["MEDIATOR"] = {"transport": transport, "host": digest(canonical(config)), "calls": [],
+                         "phase": "prepare", "pending": None}
+    if (owner or {}).get("STOP_DISPOSITION") == "published":
+        previous = (owner.get("MEDIATOR") or {}).get("prContent")
+        require(matches(DIGEST, previous), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+        state["MEDIATOR"]["prContent"] = previous
+        check_pr(policy, Path(config["draftReceipt"]), config, state)
+    else:
+        draft = Path(config["draftReceipt"])
+        require(not draft.exists() and not draft.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+    error = policy.prepared_checkpoint_error(root, state, capture_index=True)
+    require(not error, "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    state["MEDIATOR"]["expected"] = snapshot(policy, root, state)
+    require(not policy.prepared_local_error(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    write_state(policy, root, identity, state)
+    return {"status": "prepared", "authorization": state["AUTHORIZATION_ID"]}
+
+
+def check_pr(policy, file, config, state):
+    record = read_record(regular(file))
+    require(keys(record, {"number", "repository", "base", "head", "draft", "content"}) and
+            type(record["number"]) is int and record["draft"] is True and
+            record == {"number": 1, "repository": policy.APPROVED_REPOSITORY, "base": "main",
+                       "head": config["branch"], "draft": True, "content": state["MEDIATOR"]["prContent"]},
+            "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+    return record
+
+
+def operation(policy, root, config, identity, state, request):
+    ledger = state["MEDIATOR"]
+    name, args = request["tool"], request["arguments"]
+    require(name in OPERATION_KEYS and keys(args, OPERATION_KEYS[name]), "MEDIATOR_OPERATION_INVALID")
+    calls = ledger["calls"]
+    call = request["callId"]
+    rpc = request["rpcId"]
+    require(matches(IDENTITY, call) and (matches(IDENTITY, rpc) or type(rpc) is int and abs(rpc) < 2 ** 53) and
+            type(request["order"]) is int and request["order"] == len(calls) + 1 <= CALL_LIMIT and
+            all(row["callId"] != call and row["rpcId"] != rpc for row in calls), "MEDIATOR_CALL_IDENTITY")
+    argument_digest = digest(canonical({"tool": name, "arguments": args}))
+    require(argument_digest == request["argumentDigest"], "MEDIATOR_CALL_IDENTITY")
+    phase = ledger["phase"]
+    permitted = {"prepare": {"patch"}, "patch": {"patch", "stage"}, "stage": {"commit"},
+                 "commit": {"push"}, "push": {"create_draft_pr"}, "create_draft_pr": {"finish"}}
+    require(name in permitted.get(phase, set()), "MEDIATOR_CALL_ORDER")
+    branch = config["branch"]
+    pr_file = Path(config["draftReceipt"])
+    plan = None
+    argv = None
+    if name == "patch":
+        plan = patch_plan(policy, root, state, args["patch"])
+    elif name == "stage":
+        paths = args["paths"]
+        changes = policy.changed_paths(root, state["BASE_HEAD"])
+        require(isinstance(paths, list) and 0 < len(paths) <= 64 and
+                all(isinstance(path, str) and not path.startswith("./") for path in paths) and
+                len(set(paths)) == len(paths) and set(paths) == set(changes) and
+                policy.scoped_git_paths(paths, root, state))
+        argv = ["--literal-pathspecs", "add", "--", *paths]
+    elif name == "commit":
+        message = args["message"]
+        require(wire_text(message, 1024, multiline=True) and not message.lstrip().upper().startswith("WIP:") and
+                "PFM-Checkpoint: true" not in message and
+                bool(policy.git_paths(["diff", "--cached", "--name-only", "-z"], root)))
+        argv = ["commit", "-m", message]
+    elif name == "push":
+        require(not policy.actionable_preflight_failure(root, state))
+        require(policy.safe_push(f"git push -u origin {branch}", root, branch)[0])
+        argv = ["push", "-u", "origin", branch]
+    elif name == "create_draft_pr":
+        require(wire_text(args["title"], 256) and wire_text(args["body"], 8192, multiline=True))
+        require(policy.safe_pr_create_args(["gh", "pr", "create", "--draft", "--repo", policy.APPROVED_REPOSITORY,
+                                          "--base", "main", "--head", branch, "--title", args["title"],
+                                          "--body", args["body"]], root, branch)[0])
+        if "prContent" in ledger:
+            check_pr(policy, pr_file, config, state)
+        else:
+            require(not pr_file.exists() and not pr_file.is_symlink(), "MEDIATOR_PR_ASSOCIATION_UNVERIFIED")
+    else:
+        check_pr(policy, pr_file, config, state)
+
+    # All pre-effect checks and durable readback run inside the shared lock.
+    if state["PREPARED"]:
+        error = (policy.live_task_issue_error(state) or policy.prepared_checkpoint_error(root, state) or
+                 policy.prepared_local_error(root, state))
+    else:
+        error = policy.routine_publication_error(root, identity, state, require_published=name in {"create_draft_pr", "finish"})
+    require(not error and snapshot(policy, root, state) == ledger["expected"] and
+            policy.current_grant(root, identity, state), "MEDIATOR_PRE_EFFECT_UNVERIFIED")
+    record = {"callId": call, "rpcId": rpc, "argumentDigest": argument_digest, "tool": name}
+    ledger["pending"] = record
+    if state["PREPARED"]:
+        state.update(ACTIVE=True, PREPARED=False, ADMISSION_TOOL_USE_ID=call)
+    write_state(policy, root, identity, state)
+    policy.admission_remaining()
+    require(snapshot(policy, root, state) == ledger["expected"] and policy.current_grant(root, identity, state),
+            "MEDIATOR_PRE_EFFECT_UNVERIFIED")
+    if plan is not None:
+        apply_plan(policy, root, plan)
+    elif argv is not None:
+        checked_git(policy, root, argv)
+    elif name == "create_draft_pr" and "prContent" not in ledger:
+        ledger["prContent"] = argument_digest
+        provider_record = {"number": 1, "repository": policy.APPROVED_REPOSITORY, "base": "main", "head": branch,
+                           "draft": True, "content": argument_digest}
+        with pr_file.open("xb") as handle:
+            handle.write(canonical(provider_record))
+            handle.flush()
+            os.fsync(handle.fileno())
+        check_pr(policy, pr_file, config, state)
+
+    require(not policy.local_publication_error(root, state), "MEDIATOR_POST_EFFECT_UNVERIFIED")
+    if name == "push":
+        require(not policy.publication_tracking_error(root, state, exact=True), "MEDIATOR_REMOTE_UNVERIFIED")
+    after = snapshot(policy, root, state)
+    before = ledger["expected"]
+    allowed_changes = {"patch": {"status", "content"}, "stage": {"index", "status"},
+                       "commit": {"head", "status"}, "push": {"config"}}
+    require({key for key in after if after[key] != before[key]} <= allowed_changes.get(name, set()),
+            "MEDIATOR_POST_EFFECT_UNVERIFIED")
+    if name == "commit":
+        require(policy.git_value(["rev-parse", "HEAD^"], root) == before["head"] and not after["status"],
+                "MEDIATOR_COMMIT_UNVERIFIED")
+    ledger.update(expected=after, phase=name, pending=None)
+    calls.append(record)
+    write_state(policy, root, identity, state)
+    return {"status": "applied", "authorization": state["AUTHORIZATION_ID"], "callId": call}
+
+
+def close(policy, root, config, identity, state, terminal):
+    ledger = state["MEDIATOR"]
+    require(snapshot(policy, root, state) == ledger["expected"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    if state["PREPARED"]:
+        require(not policy.live_task_issue_error(state) and not policy.prepared_checkpoint_error(root, state),
+                "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        disposition = "blocked"
+    else:
+        require(terminal == "completed" and ledger["phase"] == "finish" and
+                ledger["calls"][0]["callId"] == state["ADMISSION_TOOL_USE_ID"] and
+                not policy.completion_problems(root, state), "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        check_pr(policy, Path(config["draftReceipt"]), config, state)
+        disposition = "published"
+    require(policy.current_grant(root, identity, state) and
+            snapshot(policy, root, state) == ledger["expected"], "MEDIATOR_CHECKPOINT_UNVERIFIED")
+    state.update(CLOSED_HEAD=ledger["expected"]["head"], STOP_DISPOSITION=disposition, ACTIVE=False, PREPARED=False)
+    write_state(policy, root, identity, state)
+    return {"status": disposition, "authorization": state["AUTHORIZATION_ID"], "head": state["CLOSED_HEAD"]}
+
+
+def dispatch(policy, root, config, request):
+    method = request["method"]
+    fields = {"method", "sessionId", "threadId", "turnId"}
+    additions = {"prepare": set(), "call": {"authorization", "rpcId", "callId", "order", "tool", "arguments", "argumentDigest"},
+                 "close": {"authorization", "terminal"}}
+    require(method in additions and keys(request, fields | additions[method]))
+    transport = {key: request[key] for key in ("sessionId", "threadId", "turnId")}
+    require(all(matches(IDENTITY, value) for value in transport.values()))
+    identity = {"session_id": request["sessionId"], "turn_id": request["turnId"]}
+    require(not policy.git_environment_error() and policy.repo_root(root) == root)
+    with policy.policy_lock(root) as acquired:
+        require(acquired, "MEDIATOR_LOCK_BUSY")
+        if method == "prepare":
+            return preparation(policy, root, config, identity, transport)
+        state = policy.load_state(root, identity)
+        ledger = (state or {}).get("MEDIATOR")
+        require(ledger and ledger["transport"] == transport and ledger["host"] == digest(canonical(config)) and
+                request["authorization"] == state["AUTHORIZATION_ID"] and policy.current_grant(root, identity, state),
+                "MEDIATOR_RECEIPT_CONFLICT")
+        require(ledger["pending"] is None, "MEDIATOR_EFFECT_UNCERTAIN")
+        require(not policy.git_publication_config_error(root) and not policy.git_operation_error(root) and
+                policy.current_branch(root) == config["branch"] and snapshot(policy, root, state) == ledger["expected"],
+                "MEDIATOR_CHECKPOINT_UNVERIFIED")
+        if method == "call":
+            return operation(policy, root, config, identity, state, request)
+        require(request["terminal"] in {"completed", "interrupted", "failed"})
+        return close(policy, root, config, identity, state, request["terminal"])
+
+
+def main(host_file, milliseconds):
+    require(0 < milliseconds <= 14000, "MEDIATOR_DEADLINE")
+    deadline = time.monotonic() + milliseconds / 1000
+    config = read_record(regular(Path(host_file)))
+    require(keys(config, {"profile", "root", "git", "gitDigest", "policy", "policyDigest", "issue", "issueFile", "issueDigest",
+                          "branch", "head", "prior", "remote", "draftReceipt"}) and
+            config["profile"] == "offline-fixture" and type(config["issue"]) is int and config["issue"] > 0 and
+            all(matches(DIGEST, config[key]) for key in ("issueDigest", "policyDigest", "gitDigest")) and
+            matches(SHA, config["head"]) and (config["prior"] is None or matches(DIGEST, config["prior"])))
+    root = Path(config["root"])
+    require(root.is_absolute() and root.resolve() == root and root.is_dir())
+    host_path = external_path(host_file, root)
+    git = external_path(config["git"], root)
+    policy_file = external_path(config["policy"], root)
+    issue_file = external_path(config["issueFile"], root)
+    remote = external_path(config["remote"], root)
+    draft = external_path(config["draftReceipt"], root)
+    # Limit the fixture entry to one disposable directory holding the host,
+    # linked target, source and bare origin. In particular the .git pointers
+    # cannot attach a nominal fixture target to a real checkout.
+    home = host_path.parent
+    sandbox = home.parent
+    source = sandbox / "source"
+    admin = source / ".git"
+    require(home == sandbox / "host" and root == sandbox / "target" and remote == sandbox / "remote.git" and
+            sandbox.name.startswith("pfm-mediator-") and sandbox.stat().st_uid == os.getuid() and
+            stat.S_IMODE(sandbox.stat().st_mode) == 0o700 and
+            home == policy_file.parent == issue_file.parent == draft.parent and
+            admin.resolve() == admin and admin.is_dir() and os.environ.get("HOME") == str(home),
+            "MEDIATOR_OFFLINE_ROOT_UNVERIFIED")
+    # A fixture can use only a local bare origin and no provider credentials.
+    # No worker-controlled environment reaches Git or the policy.
+    require(set(os.environ) <= {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "GIT_ALLOW_PROTOCOL", "GIT_CONFIG_NOSYSTEM",
+                                "GIT_CONFIG_GLOBAL", "GIT_TERMINAL_PROMPT"},
+            "MEDIATOR_HOST_ENVIRONMENT_UNVERIFIED")
+    require(os.environ.get("GIT_ALLOW_PROTOCOL") == "file" and
+            os.environ.get("GIT_CONFIG_NOSYSTEM") == "1" and os.environ.get("GIT_CONFIG_GLOBAL") == "/dev/null" and
+            os.environ.get("GIT_TERMINAL_PROMPT") == "0" and remote.is_dir())
+    verify_git_binary(git, config["gitDigest"])
+    policy = load_policy(policy_file, config["policyDigest"])
+    policy.ADMISSION_DEADLINE = deadline
+    policy.HOST_GIT_EXECUTABLE = str(git)
+    common = policy.git_value(["rev-parse", "--git-common-dir"], root)
+    git_dir = policy.git_value(["rev-parse", "--git-dir"], root)
+    require(common and git_dir and (root / common).resolve() == admin and
+            (root / git_dir).resolve().parent == admin / "worktrees" and
+            not policy.git_publication_config_error(root) and
+            policy.config_values(root, "remote.origin.url") == [str(remote)] and
+            not policy.config_values(root, "remote.origin.pushurl") and
+            policy.git_value(["rev-parse", "--is-bare-repository"], remote) == "true" and
+            not policy.git_publication_config_error(remote, inspection_only=True) and
+            not (remote / "hooks").is_symlink() and
+            all(file.name.endswith(".sample") for file in (remote / "hooks").iterdir()),
+            "MEDIATOR_OFFLINE_ORIGIN_UNVERIFIED")
+    os.environ["PFM_POLICY_TEST_ORIGIN"] = f"https://github.com/{policy.APPROVED_REPOSITORY}.git"
+    os.environ["PFM_POLICY_TEST_ISSUE_BODY_FILE"] = str(issue_file)
+    return dispatch(policy, root, config, read_record(sys.stdin.buffer.read(LIMIT + 1)))
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 4 and sys.argv[1] == "--offline-fixture")
+        print(json.dumps(main(sys.argv[2], int(sys.argv[3])), separators=(",", ":")))
+    except Hold as error:
+        print(json.dumps({"status": "held", "reason": str(error)}, separators=(",", ":")))
+    except (TimeoutError,):
+        print('{"status":"held","reason":"MEDIATOR_DEADLINE"}')
+    except Exception:
+        print('{"status":"held","reason":"MEDIATOR_POLICY_FAILED"}')
