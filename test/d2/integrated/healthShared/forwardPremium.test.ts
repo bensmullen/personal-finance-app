@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createAccountingTransaction } from "../../../../src/accounting/index.js";
 import { compileHouseholdCashFlow } from "../../../../src/application/compiler/cashFlow.js";
 import { compileHouseholdKernelForRun, createHouseholdForecastRequest, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
-import { inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { forecastTransportCounters } from "../../../../src/application/performance.js";
 import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { aftertaxPremiumOriginalDigest, registerAftertaxPremiumSourcePort } from "../../../../src/simulation/d2/integration/aftertaxPremiums/index.js";
@@ -16,6 +17,8 @@ import { money, USD } from "../../../../src/values/index.js";
 import type { JsonValue } from "../../../../src/model/modelVersion.js";
 import { cashModel, ids, uuid } from "../fsaCash/scenario.js";
 import { publishPremiumOriginal, request as premiumRequestFixture } from "../householdBankCardAftertax/scenario.js";
+
+const forwardWork = new Map<number, Record<string, number>>();
 
 describe("Forward canonical health premium selection", () => {
   it.each([{ months: 1, opening: "299.99", closing: "299.99" }, { months: 12, opening: "5000", closing: "1400" },
@@ -116,11 +119,33 @@ describe("Forward canonical health premium selection", () => {
       const application = runPersonalHouseholdForecast(model, request);
       if (application.status === "unavailable") throw new Error(application.message);
       expect(application.points.at(-1)?.cash.amount).toBe(closing);
-      const monthly = inspectMonthlyMoney(application.points.at(-1)!, model);
+      const point = application.points.at(-1)!;
+      const trace = point.traceRefs.find(row => row.replayArtifact !== undefined)!;
+      const workerRequest = { operation: "monthly_evidence" as const, requestId: months, startIndex: months - 1,
+        liabilityId: "", fingerprint: trace.traceId, points: [point], source: { model,
+          basis: structuredClone(householdEvidenceProof(application.points)!),
+          ...(application.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: application.diagnosticCatalogs }) } };
+      const response = executeForecastWorkerRequest(workerRequest, { now: () => 0 });
+      if (response.outcome !== "result" || !("detail" in response)) throw new Error("Selected forward premium evidence failed");
+      const monthly = response.detail;
       expect(monthly).toMatchObject({ income: "0", cashChange: months === 1 ? "0" : "-300", totalUses: months === 1 ? "0" : "300" });
       if (months !== 1) expect(monthly).toMatchObject({ health: { aftertaxPremium: "300" }, additionalFunding: "300" });
-      console.info("Forward health premium source and transport measurements", JSON.stringify({ months, issuerReads, bankReads, selectionReads, frontierReads,
+      const transport = forecastTransportCounters(application);
+      const work = { issuerReads, bankReads, selectionReads, frontierReads,
+        workerRequestBytes: Buffer.byteLength(JSON.stringify(workerRequest)), workerResponseBytes: Buffer.byteLength(JSON.stringify(response)),
+        proofBytes: transport.replayProofBytes!, transportBytes: transport.portableSectionsBytesAfter! };
+      forwardWork.set(months, work);
+      console.info("Forward health premium source and transport measurements", JSON.stringify({ months, ...work,
         uniqueOriginals: originalsById.size, originalBytes: Buffer.byteLength(JSON.stringify(originals)),
-        requestBytes: Buffer.byteLength(JSON.stringify(request)), ...forecastTransportCounters(application) }));
+        requestBytes: Buffer.byteLength(JSON.stringify(request)), ...transport, restore: response.measurements?.restore }));
     });
+
+  it("bounds source and selected monthly transport growth from 12 to 24 months", () => {
+    expect([...forwardWork.keys()]).toEqual([1, 12, 24]);
+    const twelve = forwardWork.get(12)!, twentyFour = forwardWork.get(24)!;
+    for (const [field, baseline] of Object.entries(twelve)) {
+      expect(baseline, field).toBeGreaterThan(0);
+      expect(twentyFour[field]!, `${field}: ${JSON.stringify([...forwardWork])}`).toBeLessThanOrEqual(baseline * 2.5);
+    }
+  });
 });

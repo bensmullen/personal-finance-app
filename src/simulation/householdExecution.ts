@@ -1526,9 +1526,12 @@ export const householdReplayTerminalRoot = (forecast: HouseholdForecastSummaryRe
   if (isMixedReplayKernel(forecast.replay.kernel) && (root === undefined || !forecastCheckpoints.has(forecast)))
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing committed mixed Medicare root");
   const snapshot = snapshotAuthoritativeCheckpoint(root ?? forecast.state, forecastCheckpoints.get(forecast)?.at(-1)?.state);
-  if (root !== undefined && isMixedReplayKernel(forecast.replay.kernel)) {
+  // The snapshot has a new state identity. Operation realization (including
+  // tax recognition) lives outside the authoritative records and must follow
+  // the actual committed root into portable terminal execution evidence.
+  if (root !== undefined) {
     restoreOperationRuntime(snapshot, operationRuntime(root));
-    forecastTerminalRoots.set(forecast.replay, snapshot);
+    if (isMixedReplayKernel(forecast.replay.kernel)) forecastTerminalRoots.set(forecast.replay, snapshot);
   }
   return snapshot;
 };
@@ -1779,9 +1782,11 @@ export const assertHouseholdReplayRegenerates = (
   }
   const expectedTerminal = forecastTerminalRoots.get(expected.replay)!;
   compare(terminal, expectedTerminal, "terminal");
-  if ((terminalExecution !== undefined || mixed || hasCurrentRevolvingDebt(kernel.executable)) &&
-    (terminalExecution === undefined || !equal(terminalExecution.primitiveState, expected.primitiveState) ||
-    !equal(terminalExecution.runtime, operationRuntime(expectedTerminal)))) mismatch("terminal runtime");
+  if (terminalExecution !== undefined || mixed || hasCurrentRevolvingDebt(kernel.executable)) {
+    if (terminalExecution === undefined) return mismatch("terminal runtime missing");
+    if (!equal(terminalExecution.primitiveState, expected.primitiveState)) mismatch("terminal primitive runtime");
+    if (!equal(terminalExecution.runtime, operationRuntime(expectedTerminal))) mismatch("terminal operation runtime");
+  }
   if (mixed && isAuthoritativeCheckpointSnapshot(terminal) && checkpoints.every(checkpoint => isAuthoritativeCheckpointSnapshot(checkpoint.state))) {
     regeneratedMixedReplays.set(forecast.replay, { terminal, checkpoints });
     mixedReplayWageObservers.set(forecast.replay, mixedReplayWageObservers.get(expected.replay)!);

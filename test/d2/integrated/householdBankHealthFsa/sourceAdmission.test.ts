@@ -4,7 +4,8 @@ import { domainId, generatedOccurrenceKey } from "../../../../src/identity/index
 import { calculationTraceId, calculationTraceRef, freezeTraceRefs } from "../../../../src/lineage/index.js";
 import { canonicalSerialize, createInputFingerprint, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
-import { compileHouseholdKernel, replayHouseholdForecastWindow, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
+import { assertHouseholdReplayRegenerates, compileHouseholdKernel, exportHouseholdReplayCheckpoints, householdReplayTerminalRoot, replayHouseholdForecastWindow, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
+import { operationRuntime } from "../../../../src/simulation/r3/operations.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { applyHouseholdExecutionOverlay } from "../../../../src/simulation/r3/compiledHousehold.js";
@@ -26,6 +27,8 @@ import { attachFsaCash, fsaCashInventoryDigest, registerFsaCashRunPublisher, reg
 import { modeledPayrollKey, withoutModeledPayroll } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
 import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { depositOperationId, originalOperationId, originalTransaction, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
 import { admitS4OpeningSources, applyD2SettlementAtomically, createAuthoritativeState, householdPayrollHealthPostingEvidence,
@@ -563,15 +566,27 @@ describe("S4 authoritative BANK source admission", () => {
           request: { ...original.request, coverages: [{ ...coverage, quote: { ...coverage.quote, member: money("0"), employer: money("1000") } }] },
         } };
       selectedHealthInventory = zero;
-      const zeroRun = compileHouseholdKernelForRun(zeroModel, { ...configured, fsaCashSource: { ...configured.fsaCashSource,
-        digest: fsaCashInventoryDigest(zero) } }, context);
+      const zeroCompiler = { ...configured, fsaCashSource: { ...configured.fsaCashSource,
+        digest: fsaCashInventoryDigest(zero) } };
+      const zeroRun = compileHouseholdKernelForRun(zeroModel, zeroCompiler, context);
       if (zeroRun.status !== "compiled") throw new Error(JSON.stringify(zeroRun.diagnostics));
       const zeroResult = runHouseholdForecastSummary({ kernel: zeroRun.value.kernel, runContext: context });
       expect(zeroResult.reachedThrough).toBe(context.simulationEnd);
       expect(zeroResult.state.accounts[bank]?.cash).toEqual(money("300"));
       expect(Object.keys(zeroResult.state.d2PostedTransactions ?? {})).toHaveLength(0);
+      const zeroApplication = runPersonalHouseholdForecast(zeroModel, { compiler: zeroCompiler,
+        runIdentity: context.runId, asOf: cutoff.slice(0, 10), dataCutoff: cutoff.slice(0, 10) });
+      if (zeroApplication.status === "unavailable") throw new Error(zeroApplication.message);
+      const zeroAddress = zeroApplication.points.at(-1)!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+      const zeroPortable = structuredClone(zeroAddress.basis);
+      const zeroRestored = restoreHouseholdForecastEvidence(zeroPortable, zeroModel);
+      const zeroReplay = replayHouseholdForecastWindow(zeroRestored, zeroResult.periods[0]!.period);
+      expect(zeroReplay.state.accounts[bank]?.cash).toEqual(money("300"));
+      expect(Object.keys(zeroReplay.state.d2PostedTransactions ?? {})).toHaveLength(0);
       selectedHealthInventory = undefined;
       expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+      expect(() => restoreHouseholdForecastEvidence(zeroPortable, zeroModel)).toThrow();
+      expect(() => replayHouseholdForecastWindow(zeroRestored, zeroResult.periods[0]!.period)).toThrow();
     } finally {
       selectedHealthInventory = undefined;
       personPremiumBank = false;
@@ -641,21 +656,51 @@ describe("S4 authoritative BANK source admission", () => {
         expect(result.state.accounts[bank]?.cash).toEqual(money("900"));
         expect(result.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
       }
+      // The canonical compiler includes the tax observer even when factual
+      // withholding is absent. Its committed annual realization must survive
+      // the state snapshot used for terminal execution evidence.
+      const terminal = householdReplayTerminalRoot(summary);
+      const runtime = operationRuntime(terminal);
+      expect(runtime.tax).toMatchObject({ years: { "2026": expect.any(Object) } });
+      const checkpoints = exportHouseholdReplayCheckpoints(summary);
+      expect(checkpoints).toHaveLength(0);
+      expect(() => assertHouseholdReplayRegenerates(summary, terminal, checkpoints, false,
+        { primitiveState: summary.primitiveState, runtime: {} })).toThrow("terminal operation runtime");
       const application = runPersonalHouseholdForecast(model, { compiler: configured, runIdentity: context.runId,
         asOf: cutoff.slice(0, 10), dataCutoff: cutoff.slice(0, 10) });
       if (application.status === "unavailable") throw new Error(application.message);
       const address = application.points.at(-1)!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
       const portable = JSON.parse(JSON.stringify(address.basis));
       const restored = restoreHouseholdForecastEvidence(portable, model);
-      const replay = replayHouseholdForecastWindow(restored, summary.periods[0]!.period);
-      expect(replay.state.accounts[bank]?.cash).toEqual(money("900"));
-      expect(replay.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
+      for (const basis of [restored, restoreHouseholdForecastEvidence(address.basis, model)]) {
+        const replay = replayHouseholdForecastWindow(basis, summary.periods[0]!.period);
+        expect(replay.state.accounts[bank]?.cash).toEqual(money("900"));
+        expect(replay.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
+        expect(canonicalSerialize(replay.primitiveState)).toBe(canonicalSerialize(summary.primitiveState));
+      }
+      const point = application.points[0]!;
+      const trace = point.traceRefs.find(ref => ref.replayArtifact !== undefined)!;
+      const selectedRequest = { operation: "monthly_evidence" as const, requestId: 1, startIndex: 0,
+        liabilityId: "", fingerprint: trace.traceId, points: [point], source: { model,
+          basis: structuredClone(householdEvidenceProof(application.points)!),
+          ...(application.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: application.diagnosticCatalogs }) } };
+      const selected = executeForecastWorkerRequest(selectedRequest, { now: () => 0 });
+      expect(selected).toMatchObject({ outcome: "result", detail: { cashChange: "800", income: "1000",
+        health: { payrollPremium: "200" } } });
       if (activation && wage) {
         expect(canonicalSerialize(opening)).toBe(before);
-        // Same revision, independently amended effective employment boundary.
-        wage = { ...wage, stream: { ...wage.stream, employmentEvents: [] } };
+        // Independently amend the effective employment boundary at the last
+        // selected-worker progress callback, after a successful real run.
+        const originalWage = wage;
+        const denied = executeForecastWorkerRequest({ ...selectedRequest, requestId: 2 }, { now: () => 0 }, event => {
+          if (event.outcome === "progress" && event.phase === "projected")
+            wage = { ...originalWage, stream: { ...originalWage.stream, employmentEvents: [] } };
+        });
+        expect(denied.outcome).toBe("error");
+        expect(wage.stream.employmentEvents).toEqual([]);
         expect(compileHouseholdKernelForRun(model, configured, context).status).not.toBe("compiled");
         expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+        expect(() => restoreHouseholdForecastEvidence(address.basis, model)).toThrow();
         expect(() => replayHouseholdForecastWindow(restored, summary.periods[0]!.period)).toThrow();
         for (const run of [() => runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
           () => runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
@@ -677,8 +722,9 @@ describe("S4 authoritative BANK source admission", () => {
             source: noElectionSource, context: { eventId, eventAt, personId, bankAccountId } }],
         } };
         selectedHealthInventory = inventory;
-        const noElection = compileHouseholdKernelForRun(baseModel, { ...configured, fsaCashSource: { ...configured.fsaCashSource,
-          digest: fsaCashInventoryDigest(inventory) } }, context);
+        const noElectionCompiler = { ...configured, fsaCashSource: { ...configured.fsaCashSource,
+          digest: fsaCashInventoryDigest(inventory) } };
+        const noElection = compileHouseholdKernelForRun(baseModel, noElectionCompiler, context);
         if (noElection.status !== "compiled") throw new Error(JSON.stringify(noElection.diagnostics));
         for (const result of [runHouseholdForecastSummary({ kernel: noElection.value.kernel, runContext: context }),
           runReference({ compiled: noElection.value.kernel.executable, runContext: context })]) {
@@ -687,6 +733,17 @@ describe("S4 authoritative BANK source admission", () => {
           expect(result.state.d2PostedTransactions?.[noElectionJournal.id]?.transaction).toEqual(noElectionJournal);
           expect(Object.keys(result.state.fsaRestrictedEvents ?? {})).toHaveLength(0);
         }
+        const noElectionApplication = runPersonalHouseholdForecast(baseModel, { compiler: noElectionCompiler,
+          runIdentity: context.runId, asOf: cutoff.slice(0, 10), dataCutoff: cutoff.slice(0, 10) });
+        if (noElectionApplication.status === "unavailable") throw new Error(noElectionApplication.message);
+        const noElectionAddress = noElectionApplication.points.at(-1)!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+        const noElectionRestored = restoreHouseholdForecastEvidence(structuredClone(noElectionAddress.basis), baseModel);
+        const noElectionReplay = replayHouseholdForecastWindow(noElectionRestored, summary.periods[0]!.period);
+        expect(noElectionReplay.state.accounts[bank]?.cash).toEqual(money("1100"));
+        expect(noElectionReplay.state.d2PostedTransactions?.[noElectionJournal.id]?.transaction).toEqual(noElectionJournal);
+        selectedHealthInventory = undefined;
+        expect(() => restoreHouseholdForecastEvidence(noElectionAddress.basis, baseModel)).toThrow();
+        expect(() => replayHouseholdForecastWindow(noElectionRestored, summary.periods[0]!.period)).toThrow();
       }
     } finally {
       selectedHealthInventory = undefined;
