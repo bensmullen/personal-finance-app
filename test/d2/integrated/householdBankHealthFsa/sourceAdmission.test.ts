@@ -632,21 +632,36 @@ describe("S4 authoritative BANK source admission", () => {
       if (actual.status !== "compiled") throw new Error(JSON.stringify(actual.diagnostics));
       expect(actual.value.kernel.cash!.input.expenses).toEqual([]);
       expect(actual.value.kernel.cash!.input.incomes[0]?.modeledPayroll).toBeUndefined();
-      for (const result of [runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
+      const opening = actual.value.executable.reconciledOpeningState;
+      const before = canonicalSerialize(opening);
+      const summary = runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context });
+      for (const result of [summary,
         runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
         expect(result.reachedThrough).toBe(context.simulationEnd);
         expect(result.state.accounts[bank]?.cash).toEqual(money("900"));
         expect(result.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
       }
+      const application = runPersonalHouseholdForecast(model, { compiler: configured, runIdentity: context.runId,
+        asOf: cutoff.slice(0, 10), dataCutoff: cutoff.slice(0, 10) });
+      if (application.status === "unavailable") throw new Error(application.message);
+      const address = application.points.at(-1)!.traceRefs.find(ref => ref.replayArtifact !== undefined)?.replayArtifact as { basis: unknown };
+      const portable = JSON.parse(JSON.stringify(address.basis));
+      const restored = restoreHouseholdForecastEvidence(portable, model);
+      const replay = replayHouseholdForecastWindow(restored, summary.periods[0]!.period);
+      expect(replay.state.accounts[bank]?.cash).toEqual(money("900"));
+      expect(replay.state.d2PostedTransactions?.[signed.transaction.id]?.transaction).toEqual(signed.transaction);
       if (activation && wage) {
+        expect(canonicalSerialize(opening)).toBe(before);
         // Same revision, independently amended effective employment boundary.
         wage = { ...wage, stream: { ...wage.stream, employmentEvents: [] } };
         expect(compileHouseholdKernelForRun(model, configured, context).status).not.toBe("compiled");
-        for (const rejected of [runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
-          runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
-          expect(rejected.periods).toHaveLength(0);
-          expect(rejected.state.accounts[bank]?.cash).toEqual(money("100"));
-          expect(canonicalSerialize(rejected.state)).toBe(canonicalSerialize(actual.value.executable.reconciledOpeningState));
+        expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
+        expect(() => replayHouseholdForecastWindow(restored, summary.periods[0]!.period)).toThrow();
+        for (const run of [() => runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context }),
+          () => runReference({ compiled: actual.value.kernel.executable, runContext: context })]) {
+          expect(run).toThrow("HOUSEHOLD_WAGE_ORIGINAL_NOT_ADMITTED");
+          expect(opening.accounts[bank]?.cash).toEqual(money("100"));
+          expect(canonicalSerialize(opening)).toBe(before);
         }
       }
       if (!activation && wage && health) {

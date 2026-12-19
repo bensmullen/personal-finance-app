@@ -146,6 +146,7 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     expect(() => replayHouseholdForecastWindow(restored, last)).toThrow();
     expect(() => restoreHouseholdForecastEvidence(portable, model)).toThrow();
     const delayedAt = instant("2026-02-01T00:00:00.000Z");
+    if (opening.original.kind !== "open") throw new Error("Expected independently published opening original");
     current = { ...opening, original: { ...opening.original, effectiveAt: delayedAt,
       request: { ...history, receipts: [], evaluatedAt: civilDate("2026-02-01"), historyThrough: civilDate("2026-02-01") } } };
     const delayed = { ...selected, stateEvents: [{ at: delayedAt, reference: { ...reference,
@@ -228,9 +229,10 @@ describe("#202 independently source-qualified FSA physical cash", () => {
   });
 
   it.each([
-    { months: 2, modes: ["available", "missing", "unregistered", "late_revoked", "late_changed", "transient_revocation"] },
-    { months: 1, modes: ["available"] }, { months: 12, modes: ["available"] }, { months: 24, modes: ["available"] },
-  ])("qualifies the fresh worker's $months-month no-election selection and refuses late withdrawal", ({ months, modes }) => {
+    ...["available", "missing", "unregistered", "late_revoked", "late_changed", "transient_revocation"]
+      .map(mode => ({ months: 2, mode })),
+    ...[1, 12, 24].map(months => ({ months, mode: "available" })),
+  ])("qualifies the fresh worker's $months-month no-election selection ($mode)", ({ months, mode }) => {
     const { model, request } = selectedNoElectionRun(months);
     const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
       fingerprint: calculationFingerprint("baseline_forecast", model, request),
@@ -240,17 +242,15 @@ describe("#202 independently source-qualified FSA physical cash", () => {
     try {
       const payload = join(dir, "payload.json");
       writeFileSync(payload, JSON.stringify({ message, months }));
-      for (const mode of modes) {
-        const worker = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
-          fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], {
-          encoding: "utf8", env: { ...process.env, PFM_FSA_CASH_PAYLOAD: payload, PFM_FSA_CASH_SOURCE: mode },
-        });
-        expect(worker.error).toBeUndefined();
-        expect(worker.status, worker.stderr).toBe(0);
-        const cash = Array(months).fill("1500");
-        expect(JSON.parse(worker.stdout)).toEqual(mode === "available" ? { cash, selected: "result", cashChange: "0", income: "0" }
-          : ["late_revoked", "late_changed", "transient_revocation"].includes(mode) ? { cash, selected: "error" } : { rejected: true });
-      }
+      const worker = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], {
+        encoding: "utf8", env: { ...process.env, PFM_FSA_CASH_PAYLOAD: payload, PFM_FSA_CASH_SOURCE: mode },
+      });
+      expect(worker.error).toBeUndefined();
+      expect(worker.status, worker.stderr).toBe(0);
+      const cash = Array(months).fill("1500");
+      expect(JSON.parse(worker.stdout)).toEqual(mode === "available" ? { cash, selected: "result", cashChange: "0", income: "0" }
+        : ["late_revoked", "late_changed", "transient_revocation"].includes(mode) ? { cash, selected: "error" } : { rejected: true });
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
   it("retains full entitlement for a sourced unpaid denial until actual forfeiture", () => {

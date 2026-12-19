@@ -24,12 +24,12 @@ import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYea
 import { registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider,
   type HouseholdWageOriginal, type HouseholdWageSourceRef } from "../../../../src/simulation/d2/integration/householdWages/index.js";
-import { compileHouseholdKernel, runHouseholdForecastSummary, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { compileHouseholdKernel, replayHouseholdForecastWindow, runHouseholdForecastSummary, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "../../../../src/simulation/payrollContributions.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
-import { createPortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { cashComparison, inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import { createHouseholdTaxParticipant, taxBalanceIds } from "../../../../src/simulation/tax/participant.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
@@ -389,6 +389,28 @@ describe("actual health FSA payroll", () => {
     const delta = authoritativeCheckpointDelta(actual.state, initial, (a, b) => canonicalSerialize(a) === canonicalSerialize(b));
     const restored = restoreAuthoritativeCheckpointDelta(initial, delta);
     expect(canonicalSerialize(restored)).toBe(canonicalSerialize(actual.state));
+    // Exercise the decoded opening lane: proof values are equal, but the
+    // record and its proof objects have no persistent index ancestry.
+    const decodedOpening = { ...initial, fsaRestrictedEvents: Object.fromEntries(
+      Object.entries(initial.fsaRestrictedEvents ?? {}).map(([key, proof]) => [key, { ...proof }])) };
+    const before = canonicalSerialize(decodedOpening);
+    const cold = restoreAuthoritativeCheckpointDelta(decodedOpening, delta);
+    expect(canonicalSerialize(cold)).toBe(canonicalSerialize(actual.state));
+    const openingKeys = Object.keys(decodedOpening.fsaRestrictedEvents);
+    expect(openingKeys).toHaveLength(1);
+    const openingKey = openingKeys[0]!;
+    expect(Object.keys(delta.records.fsaRestrictedEvents!.set)).toHaveLength(1);
+    expect(delta.records.fsaRestrictedEvents!.remove).toEqual([]);
+    const change = delta.records.fsaRestrictedEvents!;
+    for (const invalid of [
+      { ...change, remove: [openingKey] },
+      { ...change, set: { ...change.set, [openingKey]: { ...decodedOpening.fsaRestrictedEvents[openingKey]!, ordinal: 9 } } },
+    ]) {
+      expect(() => restoreAuthoritativeCheckpointDelta(decodedOpening, {
+        ...delta, records: { ...delta.records, fsaRestrictedEvents: invalid },
+      })).toThrow();
+      expect(canonicalSerialize(decodedOpening)).toBe(before);
+    }
     expect(authoritativeFsaRestrictedPlan(createAuthoritativeState(actual.state), scope)?.balance.employeeFunded).toEqual(money("100"));
   });
 
@@ -414,7 +436,20 @@ describe("actual health FSA payroll", () => {
   it("reconciles the actual signed payroll journal in the selected monthly read model", () => {
     const f = fixture("439:monthly-payroll", true, { missingFunding: true });
     const forecast = f.forecast();
+    const reference = f.reference();
+    expect(reference.periods).toHaveLength(1);
+    expect(canonicalSerialize(reference.state)).toBe(canonicalSerialize(forecast.state));
     const basis = createPortableHouseholdReplayArtifact(forecast);
+    const transported = JSON.parse(JSON.stringify(basis));
+    const cold = restorePortableHouseholdReplayArtifact(transported);
+    const warm = restorePortableHouseholdReplayArtifact(transported);
+    for (const restored of [cold, warm]) {
+      const replay = replayHouseholdForecastWindow(restored, period);
+      expect(replay.periods).toHaveLength(1);
+      expect(replay.state.accounts[bank]?.cash).toEqual(money("1350"));
+      expect(replay.state.fsaRestrictedEvents).toEqual(forecast.state.fsaRestrictedEvents);
+      expect(replay.state.d2PostedTransactions).toEqual(forecast.state.d2PostedTransactions);
+    }
     const traceId = calculationTraceId(`household:replay:${forecast.runMetadata.inputFingerprint}:${period.start}:${period.end}`);
     const detail = inspectMonthlyMoney({ periodStart: period.start, periodEnd: period.end,
       cash: { currency: "USD", amount: forecast.state.accounts[bank]!.cash.amount.toString() },
@@ -429,6 +464,12 @@ describe("actual health FSA payroll", () => {
       expect.objectContaining({ label: "Employee FSA funding deducted from pay", amount: "100" }),
     ]));
     expect(cashComparison(detail)).toMatchObject({ coherent: true, scale: "2000", overflow: false });
+    const committed = canonicalSerialize(forecast.state);
+    f.withdrawAfter(1);
+    expect(() => restorePortableHouseholdReplayArtifact(transported)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(basis)))).toThrow();
+    expect(() => replayHouseholdForecastWindow(warm, period)).toThrow();
+    expect(canonicalSerialize(forecast.state)).toBe(committed);
   });
 
   it("keeps the signed BANK result when FSA law is missing", () => {

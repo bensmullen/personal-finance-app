@@ -13,6 +13,7 @@ import { assertD2PostedTransactionHistoryPreserved, assertD2SettlementReceiptHis
   isSsaMedicareAuthorityParticipant,
   qualifyHouseholdMedicareRunScope,
   assertRetirementDistributionHistoryPreserved,
+  assertFsaRestrictedPrefix,
   type AuthoritativeCheckpointDelta, type AuthoritativeState, type MedicareReplayPrefix } from "../../state/index.js";
 import { canonicalSerialize, createInputFingerprint } from "../run.js";
 import { TaxEconomicLedger } from "../tax/economics.js";
@@ -287,6 +288,7 @@ const assertSourceHistoryPreserved = (before: AuthoritativeState, after: Authori
   assertD2PostedTransactionHistoryPreserved(before, after);
   assertD2SettlementReceiptHistoryPreserved(before, after);
   assertRetirementDistributionHistoryPreserved(before, after);
+  assertFsaRestrictedPrefix(before, after);
   assertSsaMedicarePaymentHistoryPreserved(before, after);
   assertMedicareRouteHistoryPreserved(before, after);
 };
@@ -676,9 +678,12 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       return terminal;
     });
   }
-  const verifyFullInventory = mixed || hasDeltas &&
-    (admittedExecutable.participants?.some(participant => ownsFsaCashParticipant(participant) || ownsCardBankParticipant(participant) ||
-      ownsHelocServicingParticipant(participant) || participant.portableCodec === "d2-retirement-cash/v3") ?? false);
+  const verifyFullInventory = mixed || hasDeltas && (
+    admittedExecutable.cashFlowInput?.incomes.some(stream => stream.householdWageSource?.fsa !== undefined ||
+      stream.householdWageSource?.version === "household-wage-source/v2" &&
+        Object.values(stream.householdWageSource.installments).some(occurrence => occurrence.fsa !== undefined)) === true ||
+    admittedExecutable.participants?.some(participant => ownsFsaCashParticipant(participant) || ownsCardBankParticipant(participant) ||
+      ownsHelocServicingParticipant(participant) || participant.portableCodec === "d2-retirement-cash/v3") === true);
   const { recheckSsa, recheckFixedLoans } = measure("sourceRequalificationMs", () => {
     const recheckSsa = validateReplaySsaOccurrences(forecast, sourceHistoryState, checkpoints, prefix);
     const { verifyCommitted } = planPremiumGuardDispatch(kernel.executable.participants ?? [], kernel.cash?.input.expenses ?? [],

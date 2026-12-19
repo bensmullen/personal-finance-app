@@ -3101,6 +3101,9 @@ export const authoritativeStateChangesSince = (
     ...(state.retirementDistributionAllocations === undefined && before.retirementDistributionAllocations === undefined ? {} : {
       retirementDistributionAllocations: { present: state.retirementDistributionAllocations !== undefined,
         changes: changes(retirementIndex(state.retirementDistributionAllocations), retirementIndex(before.retirementDistributionAllocations)) } }),
+    ...(state.fsaRestrictedEvents === undefined && before.fsaRestrictedEvents === undefined ? {} : {
+      fsaRestrictedEvents: { present: state.fsaRestrictedEvents !== undefined,
+        changes: changes(checkpointIndex(state, "fsaRestrictedEvents"), checkpointIndex(before, "fsaRestrictedEvents")) } }),
     ...(state.ssaMedicarePayments === undefined && before.ssaMedicarePayments === undefined ? {} : {
       ssaMedicarePayments: { present: state.ssaMedicarePayments !== undefined,
         changes: changes(indexedRecords.get(state.ssaMedicarePayments ?? {})?.index
@@ -3218,7 +3221,12 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
   if (postingHistory !== undefined) d2PostingHistories.set(state, postingHistory);
   const retirementHistory = retirementHistories.get(opening);
   const fsaHistory = fsaRestrictedIndexes.get(opening);
-  if (fsaHistory !== undefined) fsaRestrictedIndexes.set(state, fsaHistory);
+  // A decoded opening contains plain proof records. makeRecord freezes new
+  // proof objects for that opening, so its validated raw index is not a
+  // persistent ancestor of the fork. Admit the copied baseline before a
+  // checkpoint delta can append to it. Indexed openings share proof objects.
+  const copiedFsaOpening = opening.fsaRestrictedEvents !== undefined && !indexedRecords.has(opening.fsaRestrictedEvents);
+  if (fsaHistory !== undefined && !copiedFsaOpening) fsaRestrictedIndexes.set(state, fsaHistory);
   if (retirementHistory !== undefined) retirementHistories.set(state, retirementHistory);
   if (existing === undefined) for (const [key, claim] of Object.entries(state.obligations)) updateClaim(key, undefined, claim);
   if (existing === undefined) { pendingClaimIds.clear(); pendingSettlementIds.clear(); }
@@ -3227,6 +3235,10 @@ const forkIndexedExecutionState = (opening: AuthoritativeState, suppliedHistoryM
     ...(existing?.validatedSsa === undefined || checkpointSnapshots.has(opening) && !reuseCheckpoint
       ? {} : { validatedSsa: existing.validatedSsa }),
     ...(historyMeter === undefined ? {} : { historyMeter }) });
+  if (copiedFsaOpening) {
+    assertFsaRestrictedPrefix(opening, state);
+    validateFsaRestrictedHistory(state);
+  }
   const checkpointRoots = checkpointRecordAncestry.get(opening);
   if (checkpointRoots !== undefined) checkpointRecordAncestry.set(state, checkpointRoots);
   retainMedicareCandidateRoot(opening, state);
@@ -3753,7 +3765,7 @@ interface FsaRestrictedIndex {
   readonly paidOriginals: PersistentStringIndex<FsaPaidHistory>;
 }
 const fsaRestrictedIndexes = new WeakMap<AuthoritativeState, FsaRestrictedIndex>();
-const assertFsaRestrictedPrefix = (before: AuthoritativeState, after: AuthoritativeState): void => {
+export const assertFsaRestrictedPrefix = (before: AuthoritativeState, after: AuthoritativeState): void => {
   for (const c of checkpointIndex(after, "fsaRestrictedEvents").changesSince(checkpointIndex(before, "fsaRestrictedEvents")).changes)
     if (c.before !== undefined && !samePaymentValue(c.before, c.after)) fsaInvalid("Restricted FSA prefix changed");
 };
