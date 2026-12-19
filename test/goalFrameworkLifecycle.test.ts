@@ -1713,6 +1713,7 @@ describe("GF-06 staged local admission", () => {
     expect(nativeEffects()).toBe(0);
   }, 20_000);
 
+  // These real Git and subprocess cases took 4.8-5.055s in CI. f.time controls expiry.
   it.each([
     { earliest: "context", stageEnds: 3, liveEnds: 3, contextEnds: 2 },
     { earliest: "stage", stageEnds: 2, liveEnds: 3, contextEnds: 20 },
@@ -1756,7 +1757,7 @@ describe("GF-06 staged local admission", () => {
     expect(hookFixture.mutationCalls()).toBe(0);
     expect(nativeEffects()).toBe(0);
     expect(offline.effects()).toBe(1);
-  });
+  }, 12_000);
 
   it("records and reopens a no-envelope tombstone with fresh cleanup authority and retained liability", () => {
     const { git, f, resources, arm, nativeEffects } = stagedAdmissionFixture();
