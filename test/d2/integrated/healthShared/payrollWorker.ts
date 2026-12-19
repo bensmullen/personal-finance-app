@@ -21,7 +21,7 @@ if (mode === "missing") sources?.revokePremium();
 if (mode === "wrong_job") sources?.amendWage({ employmentId: "wrong-job" });
 if (mode === "wrong_member") sources?.amendWage({ personId: domainId("person", "43910000-0000-4000-8000-000000000099") });
 if (mode === "wrong_bank") sources?.amendWage({ bankAccountId: domainId("account", "43910000-0000-4000-8000-000000000099") });
-if (mode === "terminated") sources?.amendWage({ effectiveUntil: instant("2026-01-14T00:00:00.000Z") });
+if (mode === "terminated") sources?.amendWage({ effectiveUntil: instant("2026-01-01T00:00:00.000Z") });
 const message = JSON.parse(readFileSync(path, "utf8")) as ForecastWorkerRequest;
 if (message.operation !== "baseline_forecast") throw new Error("Expected baseline forecast");
 const clock = { now: () => 0 };
@@ -36,8 +36,12 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
   const monthlyRequest = { operation: "monthly_evidence" as const, requestId: 2, startIndex: 0, liabilityId: "", fingerprint: trace.traceId,
     points: [point], source: { model: message.model, basis: structuredClone(basis),
       ...(result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.diagnosticCatalogs }) } };
+  let revokedAtProjection = false;
   const selected = executeForecastWorkerRequest(monthlyRequest, clock, event => {
-    if (event.outcome === "progress" && event.phase === "projected" && mode === "late_revoked") sources?.revokePremium();
+    if (event.outcome === "progress" && event.phase === "projected" && mode === "late_revoked") {
+      sources?.revokePremium();
+      revokedAtProjection = true;
+    }
   });
   let restoredProof: unknown;
   if (mode === "available") {
@@ -59,7 +63,7 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       if (error instanceof Error && error.message === "Revoked original unexpectedly restored") throw error;
     }
   }
-  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected.outcome, restoredProof,
+  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected.outcome, revokedAtProjection, restoredProof,
     monthly: selected.outcome === "result" ? selected.detail : undefined, measurements: { ...sources?.sourceWork(), ...sources?.producerWork(),
       baselineRequestBytes: Buffer.byteLength(JSON.stringify(message)), baselineResponseBytes: Buffer.byteLength(JSON.stringify(response)),
       monthlyRequestBytes: Buffer.byteLength(JSON.stringify(monthlyRequest)), monthlyResponseBytes: Buffer.byteLength(JSON.stringify(selected)),

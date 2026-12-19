@@ -8,6 +8,7 @@ import { calculationTraceId, calculationTraceRef } from "../../../../lineage/ind
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { instant, type Instant, type Period } from "../../../../time/index.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import type { HouseholdWorkDescriptor } from "../../../intraperiodScheduler.js";
 import { applyHouseholdExecutionOverlay, immutableConfiguration, type CompiledHouseholdKernel } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
@@ -33,6 +34,7 @@ const ownedParticipants = new WeakSet<object>();
 const participantOriginals = new WeakMap<object, (context: RunContext) => readonly FsaCashSource[]>();
 const runSources = new WeakMap<object, (context: RunContext, period?: Period, committed?: AuthoritativeState) => void>();
 const premiumInventories = new WeakMap<object, SelectedHealthPremiumInventory>();
+const payrollPredecessors = new WeakMap<HouseholdWorkDescriptor, string>();
 export const selectedHealthPremiumInventory = (participant: HouseholdKernelParticipant): SelectedHealthPremiumInventory | undefined =>
   premiumInventories.get(participant);
 registerHouseholdCallbackOwner("fsa", participant => ownedParticipants.has(participant));
@@ -243,11 +245,12 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
       sourceMonths.set(month, selected);
     }
   });
+  const wageMonths = new Map<string, SelectedHealthPremiumInventory["wages"][number][]>();
   const participant = createParticipant({ sources: references, forecastEnd: binding.scope.run.simulationEnd }, "v2", binding, stateEvents, stateMonths,
+    wageMonths,
     selectedPlans.size > 0 && binding.scope.run.dataCutoff < binding.scope.run.simulationEnd);
   const premiums = inventory.healthPremiums;
   const premiumMonths = new Map<string, SelectedHealthPremiumInventory["events"][number][]>();
-  const wageMonths = new Map<string, SelectedHealthPremiumInventory["wages"][number][]>();
   if (premiums !== undefined) {
     if (!Array.isArray(premiums.events) || !Array.isArray(premiums.policies) || !Array.isArray(premiums.wages) ||
         !Array.isArray(premiums.modeledSalaries) || !premiums.request ||
@@ -482,6 +485,7 @@ export function createFsaCashParticipant(configuration: FsaCashInput): Household
  * source version and journal proof after independent full-source agreement. */
 function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFormat, binding?: FsaCashRunConfiguration,
   stateEvents: readonly FsaStateEventSelection[] = [], stateMonths: ReadonlyMap<string, readonly FsaStateEventSelection[]> = new Map(),
+  wageMonths: ReadonlyMap<string, SelectedHealthPremiumInventory["wages"]> = new Map(),
   unobservedFuture = false): HouseholdKernelParticipant {
   const input = immutableConfiguration({ sources: [...configuration.sources].sort((a, b) => a.sourceId.localeCompare(b.sourceId)),
     ...(configuration.forecastEnd === undefined ? {} : { forecastEnd: configuration.forecastEnd }) });
@@ -588,6 +592,33 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
               return { ...candidate, facts: { traceRefs } };
             },
           });
+        }
+        for (const wage of wageMonths.get(period.start.slice(0, 7)) ?? []) {
+          const reference = wage.source.fsa;
+          const due = wage.context;
+          if (!reference || !selected.some(item => item.event.at === due.eventAt && same(item.event.reference.scope, reference.scope))) continue;
+          const payrollContext = { ...due, runId: binding.scope.run.runId, asOf: binding.scope.run.asOf,
+            dataCutoff: binding.scope.run.dataCutoff, householdId: domainId("household", binding.scope.householdId), direction: "credit" as const };
+          const qualified = qualifyFsaRestrictedEvent(reference, payrollContext, payrollContext);
+          const predecessor = qualified.compactHistory?.predecessor;
+          if (!predecessor) continue;
+          const signed = qualified.payroll;
+          if (!signed || signed.incomeId !== wage.incomeId || signed.final.id !== due.eventId || signed.bankAccountId !== due.bankAccountId)
+            incomplete("Restricted predecessor requires the independently signed payroll occurrence");
+          const prior = selected.find(item => item.event.at === due.eventAt && same(item.event.reference.scope, reference.scope) &&
+            item.event.reference.publisherId === reference.publisherId && item.event.reference.eventId === predecessor.eventId &&
+            item.event.reference.digest === predecessor.digest);
+          if (!prior) continue;
+          const payroll = work.filter(descriptor => descriptor.operationClass === "cash_income_settlement" &&
+            descriptor.occurrenceIdentity === signed.occurrenceId && descriptor.id === `cash-income:${wage.incomeId}:${signed.occurrenceId}` &&
+            descriptor.sequencingInstant === due.eventAt);
+          const state = operations.find(operation => operation.descriptor.id === `fsa-state:${stateEventId(prior.event)}`);
+          if (payroll.length !== 1 || !state)
+            incomplete("Authenticated FSA predecessor requires the exact prepared payroll occurrence");
+          const previous = payrollPredecessors.get(payroll[0]!);
+          if (previous !== undefined && previous !== state.descriptor.id)
+            incomplete("Conflicting authenticated FSA payroll predecessors");
+          payrollPredecessors.set(payroll[0]!, state.descriptor.id);
         }
       }
       const posted = new Set<string>();
@@ -700,7 +731,8 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
 }
 installFsaCashFactoryAuthority({ owns: participant => ownedParticipants.has(participant),
   observe: (participant, context, period, committed) => runSources.get(participant)?.(context, period, committed),
-  verifyIndependence: verifyExpenseIndependence });
+  verifyIndependence: verifyExpenseIndependence,
+  payrollPredecessor: descriptor => payrollPredecessors.get(descriptor) });
 registerHouseholdParticipantCodec({ codec, restore: value => createFsaCashParticipant(value as FsaCashInput), owns: ownsFsaCashParticipant });
 registerHouseholdParticipantCodec({ codec: legacyFsaCashCodec, restore: value => createParticipant(value as FsaCashInput, "v1"), owns: ownsFsaCashParticipant });
 registerHouseholdParticipantCodec({ codec: runCodec, restore: value => createRunBoundFsaCashParticipant(value as FsaCashRunConfiguration), owns: ownsRunBoundFsaCash });

@@ -20,7 +20,8 @@ import { registerFsaCashSourceProvider, type FsaCashSource } from "../../../../s
 import { originalRegistration, originalTransaction, qualifyFsaCashOriginal, qualifyFsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/source.js";
 import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYearOriginalRole,
   type FsaYearOriginalRoles } from "../../../../src/simulation/d2/health/fsa/yearChain/originalBinding/index.js";
-import { registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
+import { registerHouseholdBankOriginalProvider, type HouseholdBankOriginalInventory } from "../../../../src/simulation/d2/integration/householdBank/index.js";
+import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { householdWageOriginalDigest, registerHouseholdWageOriginalProvider,
   type HouseholdWageOriginal, type HouseholdWageSourceRef } from "../../../../src/simulation/d2/integration/householdWages/index.js";
 import { compileHouseholdKernel, replayHouseholdForecastWindow, runHouseholdForecastSummary, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
@@ -88,7 +89,9 @@ export function fixture(key: string, ownBank: boolean, options: {
   readonly forwardMonths?: number;
 } = {}) {
   const forward = options.forwardMonths === undefined ? undefined : forwardModel(options.forwardMonths);
-  const payday = forward ? instant("2026-01-15T00:00:00.000Z") : instant("2026-01-15T17:00:00.000Z");
+  // The forward cohort has an actual paycheck at the observation/opening instant.
+  const payday = forward ? start : instant("2026-01-15T17:00:00.000Z");
+  const payDate = civilDate(payday.slice(0, 10));
   const transactionId = accountingTransactionId(`tx:recognition:income:${incomeId}:${payday}`);
   const cutoff = forward ? start : options.extendedLifecycle ? instant("2028-04-01T23:59:59.999Z") :
     options.lifecycle ? instant("2027-04-01T23:59:59.999Z") : instant("2026-01-31T23:59:59.999Z");
@@ -103,7 +106,7 @@ export function fixture(key: string, ownBank: boolean, options: {
   const context = { runId: runContext.runId, eventId: transactionId, eventAt: payday, asOf: cutoff, dataCutoff: cutoff,
     householdId: household, personId: person, bankAccountId: bank, direction: "credit" as const };
   const employmentId = `job:${employer}`;
-  const plan = coverage("synthetic-premium", "2026-01-01", "2026-02-01", "2026-01-15", employer);
+  const plan = coverage("synthetic-premium", "2026-01-01", "2026-02-01", payDate, employer);
   const premiumPlan = { ...plan, ...(forward ? { memberIds: [person], eligibility: plan.eligibility.filter(row => row.memberId === person) } : {}),
     quote: { ...plan.quote, gross: money("1000"), member: money("300"), employer: money("700") } };
   const raw = payroll(premiumPlan, payday);
@@ -141,8 +144,10 @@ export function fixture(key: string, ownBank: boolean, options: {
   const premium = createAccountingLeg({ type: "expense", posting: "debit", entityId: expenseId, amount: money("300") });
   const deductions = options.noPremium ? assets : [...assets, premium];
   const noFsa = createAccountingTransaction({ ...tx, legs: [...deductions, cash(originalNet), income] });
-  const template = employee();
+  const template = employee("employee-1", payDate);
   if (template.row.funding.kind !== "employee") throw new Error("Expected employee fixture");
+  const journal = forward ? { ...template.row.funding.paycheck.journal, publishedAt: payday, knownAt: payday }
+    : template.row.funding.paycheck.journal;
   const fsaExpense = createAccountingLeg({ type: "expense", posting: "debit",
     entityId: fsaPayrollExpenseId(scope, template.row.claimId), amount: fsaAmount });
   const finalNet = originalNet.minus(fsaAmount);
@@ -159,11 +164,13 @@ export function fixture(key: string, ownBank: boolean, options: {
   const premiumRequest = forward ? { ...scenario([premiumPlan]).request, memberIds: [person],
     period: { start: civilDate("2026-01-01"), endExclusive: civilDate(runContext.simulationEnd.slice(0, 10)) } } : scenario([premiumPlan]).request;
   let revoked = false;
-  const producerReads = { healthReads: 0, bankReads: 0, wageReads: 0, selectionReads: 0, frontierReads: 0, bankOriginalBytes: 0 };
+  const producerReads = { healthReads: 0, bankReads: 0, wageReads: 0, selectionReads: 0, frontierReads: 0,
+    bankOriginalBytes: 0, selectionOriginalBytes: 0, frontierOriginalBytes: 0 };
   const health = { revisionId: "1", status: "active" as const, expenseId, transaction: noFsa, legalBases: bases,
     premiumRequest, event: context,
     payroll: { ...raw.facts, ...inventory, bankOwnerId: receivingOwner, gross,
-      source: { ...raw.facts.source, incomeId, transactionId, occurrenceId },
+      source: { ...raw.facts.source, incomeId, transactionId, occurrenceId,
+        ...(forward ? { publishedAt: payday, knownAt: payday } : {}) },
       election: { ...raw.facts.election, incomeId }, requiredBases: bases,
       transaction: createAccountingTransaction({ ...tx, legs: [...assets, cash(gross.minus(money("100")).minus(withheld)), income] }) },
   };
@@ -182,14 +189,14 @@ export function fixture(key: string, ownBank: boolean, options: {
   registerHouseholdBankOriginalProvider({ publisherId: bankPublisher, readOriginals: query => {
     producerReads.bankReads++;
     if (query.sourceId !== "paycheck") return undefined;
-    const result = { version: "household-bank-original-inventory/v1" as const, publisherId: bankPublisher, query, checkedAt: query.context.asOf,
+    const result: HouseholdBankOriginalInventory = { version: "household-bank-original-inventory/v1", publisherId: bankPublisher, query, checkedAt: query.context.asOf,
       completeThrough: query.context.dataCutoff, completeness: "complete" as const, originals: [
         { ...publication, kind: "account", sourceId: "account", bankAccountId: bank, accountKind: "checking",
           owner: ownBank ? { kind: "person", id: person } : { kind: "household", id: household } },
         { ...publication, kind: "household", sourceId: "household", householdId: household },
         { ...publication, kind: "membership", sourceId: "membership", householdId: household, personId: person },
         { ...publication, kind: "permission", sourceId: "credit", householdId: household, personId: person, bankAccountId: bank, direction: "credit" },
-      ] } as const;
+      ] };
     producerReads.bankOriginalBytes = Buffer.byteLength(canonicalSerialize(result.originals));
     return result;
   } });
@@ -216,7 +223,7 @@ function forwardModel(months: number) {
     Account: [{ ...rows("Account").find(row => row.account_id === golden.bank), account_id: bank, owner_id: person, opening_balance: "0" },
       { ...rows("Account").find(row => row.account_id === golden.retirement), account_id: retirement, owner_id: person, opening_date: "2026-01-01" }],
     Income: [{ ...rows("Income")[0], income_id: incomeId, owner_id: person, source: employer, income_type: "salary", amount: "2000",
-      start_date: "2026-01-15", end_date: "2026-01-31", growth_model_id: null, related_event_id: null }],
+      start_date: "2026-01-01", end_date: "2026-01-31", growth_model_id: null, related_event_id: null }],
     Investment: [{ ...rows("Investment")[0], investment_id: position, owner_id: person, account_id: retirement,
       quantity: "1", price: "100", market_value: "100", return_model_id: null }],
     Expense: [], Asset: [], Liability: [], Assumption: [], PrimitiveInstance: [], Event: [],
@@ -247,6 +254,7 @@ function forwardModel(months: number) {
     funding: { kind: "employee", paycheck: { ...template.row.funding.paycheck, incomeId, transactionId, occurrenceId,
       ownerId: person, householdId: household, employerId: employer, employmentId,
       dueAt: payday, periodStart: start, periodEnd: period.end, gross, netCash: originalNet, signedJournalDigest: fsaPayrollDigest(noFsa),
+      journal,
       bank: { ...template.row.funding.paycheck.bank, ownerId: receivingOwner, householdId: household,
         ...(ownBank ? {} : { householdRoute: { publisherId: bankPublisher, sourceId: "paycheck" } }) },
       contributions: inventory.contributions.map(c => ({ ...c, positionId: position })), withholding: inventory.withholding,
@@ -272,13 +280,26 @@ function forwardModel(months: number) {
     historyEvidence: evidence("health_fsa_complete_history", scopeKey) });
   if (!year.planEvidence || !year.law) throw new Error("Expected independently sourced plan and law");
   const open: FsaRestrictedOriginal = { ...publication, eventId: "open", effectiveAt: start, kind: "open", request: at("2026-01-01") };
-  const event: FsaRestrictedOriginal = { ...publication, eventId: "salary", effectiveAt: payday, kind: "payroll",
+  const event: FsaRestrictedOriginal = { ...publication, ...(forward ? { publishedAt: payday, knownAt: payday } : {}),
+    eventId: "salary", effectiveAt: payday, kind: "payroll",
     contributionId: row.contribution.contributionId, request: { ref: window("payroll-request"), planRef: window(year.planEvidence.ruleSnapshotId),
-      lawRef: window(year.law.evidence.ruleSnapshotId), request: { ...at("2026-01-15"), payroll: [row.contribution] } },
+      lawRef: window(year.law.evidence.ruleSnapshotId), request: { ...at(payDate), payroll: [row.contribution] } },
     contributions: [row], journals: options.invalidSigned === "missing_original" ? [] : [{
-      ref: template.row.funding.paycheck.journal, transaction: options.invalidSigned === "different_original" ? final : noFsa,
+      ref: journal,
+      transaction: options.invalidSigned === "different_original" ? final : noFsa,
     }], final: options.invalidSigned === "missing_final" ? null : options.invalidSigned === "different_final" ? noFsa : final, wageBases: fsaBases };
   const publisherId = `${key}:fsa`;
+  const grantDocument: FsaRestrictedOriginal | undefined = forward ? ((): FsaRestrictedOriginal => {
+    const rawGrant = grant("forward-employer-grant", "25");
+    if (rawGrant.funding.kind !== "employer_grant") throw new Error("Expected employer grant original");
+    const grantRow: FsaOriginalContribution = { ...rawGrant, effectiveAt: start, election: row.election,
+      contribution: { ...rawGrant.contribution, ...scope, effectiveAt: payDate },
+      funding: { ...rawGrant.funding, employerId: employer, fundingOwnerId: employer } };
+    return { kind: "payroll", eventId: "employer-grant", revisionId: "1", status: "active",
+      effectiveAt: start, publishedAt: start, knownAt: start, contributionId: grantRow.contribution.contributionId,
+      request: { ...event.request, request: { ...at(payDate), payroll: [grantRow.contribution] } },
+      contributions: [grantRow], journals: [], final: null, wageBases: [] };
+  })() : undefined;
   const documents = new Map([[open.eventId, open], [event.eventId, event]] as [string, FsaRestrictedOriginal][]);
   let reads = 0;
   let unavailableAt = Number.POSITIVE_INFINITY;
@@ -335,6 +356,7 @@ function forwardModel(months: number) {
   };
   if (options.measureSourceWork) {
     publishCompact(open);
+    if (grantDocument) publishCompact(grantDocument);
     publishCompact(event);
     registerCompactFsaRestrictedPublisher({ publisherId, readFrontier: query => {
       work.reads++;
@@ -383,7 +405,8 @@ function forwardModel(months: number) {
     growthRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()), primitiveIds: { recurrence, growth: domainId("primitive-instance", id(9)) },
     payrollContributions: [allocation], payrollWithholding: withholding, payrollTaxCreditAccountId: bank };
   const premiumSource = healthSource === undefined ? {} : { health: healthSource };
-  const wage: HouseholdWageOriginal = { ...publication, ...premiumSource, fsa, stream, gross, transaction: final, occurrenceId, incomeId,
+  const wage: HouseholdWageOriginal = { ...publication, ...(forward ? { publishedAt: payday, knownAt: payday, effectiveFrom: known } : {}),
+    ...premiumSource, fsa, stream, gross, transaction: final, occurrenceId, incomeId,
     sourceId: "wage", bankAccountId: bank, householdId: household, personId: person, employerId: employer,
     employmentId, period };
   const wagePublisher = `${key}:wage`;
@@ -423,40 +446,36 @@ function forwardModel(months: number) {
     }, start);
     return { kernel, runContext };
   };
-  const configured = forward && qualifiedPremium ? (() => {
-    const rawGrant = grant("forward-employer-grant", "25");
-    if (rawGrant.funding.kind !== "employer_grant") throw new Error("Expected employer grant original");
-    const grantAt = instant("2026-01-16T00:00:00.000Z");
-    const grantRow: FsaOriginalContribution = { ...rawGrant, effectiveAt: grantAt, election: row.election,
-      contribution: { ...rawGrant.contribution, ...scope, effectiveAt: civilDate("2026-01-16") },
-      funding: { ...rawGrant.funding, employerId: employer, fundingOwnerId: employer } };
-    const grantDocument: FsaRestrictedOriginal = { kind: "payroll", eventId: "employer-grant", revisionId: "1", status: "active",
-      effectiveAt: grantAt, publishedAt: known, knownAt: known, contributionId: grantRow.contribution.contributionId,
-      request: { ...event.request, request: { ...at("2026-01-16"), payroll: [grantRow.contribution] } },
-      contributions: [grantRow], journals: [], final: null, wageBases: [] };
-    publishCompact(grantDocument);
+  const configured = forward && qualifiedPremium && grantDocument ? (() => {
     const policy = { insurance_id: id(40), insurance_type: "health", policy_family: "health_insurance", owner_id: person,
       insured_person_id: person, premium: "300", premium_frequency: "monthly", start_date: premiumPlan.start,
       end_date: premiumPlan.endExclusive, provider: premiumPlan.recipientId, policy_number: premiumPlan.planId };
-    const model = { ...forward.model, objects: { ...forward.model.objects, Insurance: [policy] } };
+    const model: PortableModelEnvelope = { ...forward.model, objects: { ...forward.model.objects, Insurance: [policy] } };
+    const canonicalIncome = model.objects.Income?.[0];
+    if (!canonicalIncome || typeof canonicalIncome !== "object" || !("income_id" in canonicalIncome) || canonicalIncome.income_id !== incomeId)
+      throw new Error("Expected the authenticated canonical salary original");
     const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = runContext;
     const selection: FsaCashInventory = { status: "complete", sourceId: `${key}:selection`, revision: "1", sources: [],
       scope: { householdId: household, memberIds: [person], modelFingerprint: modeledPayrollKey(model),
         run: { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } },
-      stateEvents: [{ reference: ref(open), at: start }, { reference: ref(grantDocument), at: grantAt }],
+      // Inventory order carries no precedence. The independent compact prefix does.
+      stateEvents: [{ reference: ref(grantDocument), at: start }, { reference: ref(open), at: start }],
       memberSelections: [{ personId: person, status: "elected", plans: [scope] }],
       healthPremiums: { request: premiumRequest, policies: [{ policyId: policy.insurance_id, policyFingerprint: modeledPayrollKey(policy),
         coverageId: premiumPlan.id, premiumBasis: "member", provider: policy.provider, policyNumber: policy.policy_number }], events: [], modeledSalaries: [],
-        wages: [{ incomeId, incomeFingerprint: modeledPayrollKey(model.objects.Income![0]), source,
+        wages: [{ incomeId, incomeFingerprint: modeledPayrollKey(canonicalIncome), source,
           context: { eventId: transactionId, eventAt: payday, personId: person, bankAccountId: bank },
           premiumOperationId: qualifiedPremium.premiumProposal.operationId, premiumOriginal: qualifiedPremium.witness.original, representations: [] }] } };
     const digest = fsaCashInventoryDigest(selection);
+    const frontier = { sourceId: selection.sourceId, revision: selection.revision, status: selection.status, scope: selection.scope, digest };
     registerFsaCashRunPublisher(key, { readInventory: sourceId => {
       producerReads.selectionReads++;
+      producerReads.selectionOriginalBytes = Buffer.byteLength(canonicalSerialize(selection));
       return sourceId === selection.sourceId ? selection : undefined;
     }, readFrontier: sourceId => {
       producerReads.frontierReads++;
-      return sourceId === selection.sourceId ? { sourceId, revision: selection.revision, status: selection.status, scope: selection.scope, digest } : undefined;
+      producerReads.frontierOriginalBytes = Buffer.byteLength(canonicalSerialize(frontier));
+      return sourceId === selection.sourceId ? frontier : undefined;
     } });
     return { model, request: createHouseholdForecastRequest({ ...forward.configuration, fsaCashSource: { version: "health-cash-run-reference/v3",
       publisherId: key, sourceId: selection.sourceId, revision: selection.revision, digest } }, runId) };

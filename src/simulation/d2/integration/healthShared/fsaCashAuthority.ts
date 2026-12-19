@@ -3,6 +3,7 @@ import type { AuthoritativeState, D2SourceQualification } from "../../../../stat
 import type { Period } from "../../../../time/index.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
 import type { RunContext } from "../../../run.js";
+import type { HouseholdWorkDescriptor } from "../../../intraperiodScheduler.js";
 
 export const fsaCashParticipantId = "d2_fsa_cash";
 export const legacyFsaCashCodec = "d2-fsa-cash/v1";
@@ -22,6 +23,7 @@ type FsaCashFactoryAuthority = {
   readonly owns: (participant: object) => boolean;
   readonly observe: (participant: HouseholdKernelParticipant, context: RunContext, period?: Period, committed?: AuthoritativeState) => void;
   readonly verifyIndependence: (participant: HouseholdKernelParticipant, context: RunContext, lineage: ReadonlySet<string>) => void;
+  readonly payrollPredecessor: (descriptor: HouseholdWorkDescriptor) => string | undefined;
 };
 let factory: FsaCashFactoryAuthority | undefined;
 
@@ -65,3 +67,12 @@ export function installFsaCashPreparationReader(read: PreparationReader): void {
   preparationReader = read;
 }
 export const fsaCashPreparationAttempt: PreparationReader = input => preparationReader?.(input);
+
+// The canonical FSA participant establishes these edges from an independently
+// qualified compact predecessor during period preparation. Both evaluators
+// use the same authenticated edge when constructing their scheduling graph.
+export function withFsaPayrollPredecessor(descriptor: HouseholdWorkDescriptor): HouseholdWorkDescriptor {
+  const predecessor = factory?.payrollPredecessor(descriptor);
+  return predecessor === undefined ? descriptor : Object.freeze({ ...descriptor,
+    dependsOn: Object.freeze([...new Set([...descriptor.dependsOn, predecessor])].sort()) });
+}

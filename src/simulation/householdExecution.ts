@@ -13,7 +13,8 @@ import { hasBoundConsumerDebt, hasCurrentRevolvingDebt } from "./d2/integration/
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "./d2/integration/b1Shared/execution.js";
 import { registerConsumerDebtPreparationReader } from "./d2/integration/b1Shared/preparation.js";
 import { planPremiumGuardDispatch, qualifyPremiumGuardPayrollRows } from "./d2/integration/aftertaxPremiums/index.js";
-import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeFsaCashRunSources, ownsFsaCashParticipant } from "./d2/integration/healthShared/fsaCashAuthority.js";
+import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeFsaCashRunSources, ownsFsaCashParticipant,
+  withFsaPayrollPredecessor } from "./d2/integration/healthShared/fsaCashAuthority.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
@@ -541,6 +542,7 @@ const runCompiledHouseholdProjectionInternal = (
     start: runContext.simulationStart,
     end: runContext.simulationEnd,
   });
+  const hasFsaCash = participants.some(ownsFsaCashParticipant);
   const preparePeriod = (
     period: Period,
     opening: AuthoritativeState,
@@ -674,7 +676,11 @@ const runCompiledHouseholdProjectionInternal = (
         },
       })) });
     }
-    const trusted = [...builtins, ...additional];
+    const orderedBuiltins = hasFsaCash ? builtins.map(participant => participant.id !== "cash_flow" ? participant : ({ ...participant, operations: participant.operations.map(operation => {
+      const descriptor = withFsaPayrollPredecessor(operation.descriptor);
+      return descriptor === operation.descriptor ? operation : { ...operation, descriptor };
+    }) })) : builtins;
+    const trusted = [...orderedBuiltins, ...additional];
     const writable = medicare === undefined ? trusted : trusted.map(participant => ({ ...participant,
       operations: participant.operations.map(operation => ({ ...operation,
         execute: (opening: OperationState, statuses: Map<string, string>) => {

@@ -11,7 +11,7 @@ import { fixedLoanDebitDenial } from "../d2/integration/fixedLoanOriginalBridge/
 import { createDebtPeriodObservations, recheckDebtObservationPhase, withFixedLoanOriginalObservations, withoutDebtObservationCapture } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
-import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant } from "../d2/integration/healthShared/fsaCashAuthority.js";
+import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, withFsaPayrollPredecessor } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
@@ -590,7 +590,8 @@ const runCompiledHouseholdProjectionInternal = (
         observeExternalHistory(investmentOpening);
       }
     }
-    const descriptors = Object.freeze([...builtins, ...[...extensions.values()].map(operation => operation.descriptor)]);
+    const descriptors = Object.freeze([...(hasHealthWork ? builtins.map(withFsaPayrollPredecessor) : builtins),
+      ...[...extensions.values()].map(operation => operation.descriptor)]);
     if (medicare) assertMixedMedicareCashContention(descriptors);
     return Object.freeze({
       cash,
