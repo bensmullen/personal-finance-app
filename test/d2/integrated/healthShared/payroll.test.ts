@@ -29,6 +29,8 @@ import { runCompiledHouseholdProjection as runReference } from "../../../../src/
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "../../../../src/simulation/payrollContributions.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { createPortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
+import { cashComparison, inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import { createHouseholdTaxParticipant, taxBalanceIds } from "../../../../src/simulation/tax/participant.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money, Quantity, Rate, rateConvention, Ratio, SHARE, USD, Unit } from "../../../../src/values/index.js";
@@ -407,6 +409,26 @@ describe("actual health FSA payroll", () => {
       { type: "liability", posting: "debit", amount: money("150"), entityId: credit.liabilityId },
       { type: "asset", posting: "credit", amount: money("150"), entityId: credit.creditPositionId },
     ]);
+  });
+
+  it("reconciles the actual signed payroll journal in the selected monthly read model", () => {
+    const f = fixture("439:monthly-payroll", true, { missingFunding: true });
+    const forecast = f.forecast();
+    const basis = createPortableHouseholdReplayArtifact(forecast);
+    const traceId = calculationTraceId(`household:replay:${forecast.runMetadata.inputFingerprint}:${period.start}:${period.end}`);
+    const detail = inspectMonthlyMoney({ periodStart: period.start, periodEnd: period.end,
+      cash: { currency: "USD", amount: forecast.state.accounts[bank]!.cash.amount.toString() },
+      traceRefs: [{ ...calculationTraceRef(traceId), replayArtifact: { basis, start: period.start, end: period.end } }] });
+    expect(detail).toMatchObject({ income: "2000", payroll: "2000", employee: "100", deposited: "1350", cashChange: "1350",
+      withholdingAmount: "150", totalUses: "650", unallocated: "1350", unreconciled: "1350", additionalFunding: "0",
+      health: { payrollPremium: "300", payrollFsa: "100", medicalPaid: "0", medicalReimbursed: "0" } });
+    expect(detail.categories).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "workplace", amount: "100" }),
+      expect.objectContaining({ kind: "tax", amount: "150" }),
+      expect.objectContaining({ label: "Employee health premiums deducted from pay", amount: "300" }),
+      expect.objectContaining({ label: "Employee FSA funding deducted from pay", amount: "100" }),
+    ]));
+    expect(cashComparison(detail)).toMatchObject({ coherent: true, scale: "2000", overflow: false });
   });
 
   it("keeps the signed BANK result when FSA law is missing", () => {

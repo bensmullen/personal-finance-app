@@ -29,7 +29,9 @@ import { evaluateFsa, fsaScopeId, type FsaPlan, type FsaReceipt, type FsaRequest
 import { bindFsaYearChain, fsaYearChainFingerprint, type FsaYearChainRequest } from "../../../../src/simulation/d2/health/fsa/yearChain/index.js";
 import { registerFsaYearChainOriginalProvider, type FsaYearOriginal, type FsaYearOriginalRoles, type FsaYearOriginalRole } from
   "../../../../src/simulation/d2/health/fsa/yearChain/originalBinding/index.js";
-import { at, evidence, fixture, ids, input, legacyParticipant, provenance, source } from "./scenario.js";
+import { at, evidence, fixture, ids, input, legacyParticipant, provenance, selectedNoElectionRun, source } from "./scenario.js";
+import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
+import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
   type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
 import type { FsaEventReference } from "../../../../src/simulation/d2/integration/healthShared/contracts.js";
@@ -107,6 +109,28 @@ const reject = (s: FsaCashSource, f = fixture()) => {
 };
 
 describe("#202 independently source-qualified FSA physical cash", () => {
+  it("qualifies the normal fresh worker's two-member no-election selection and refuses late inventory withdrawal", () => {
+    const { model, request } = selectedNoElectionRun();
+    const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
+      fingerprint: calculationFingerprint("baseline_forecast", model, request),
+      performanceContext: { runId: request.runIdentity, dataClassification: "synthetic", modelCounts: {},
+        executionLocation: "browser_worker", cacheState: "miss" } };
+    const dir = mkdtempSync(join(tmpdir(), "pfm-selected-health-worker-"));
+    try {
+      const payload = join(dir, "payload.json");
+      writeFileSync(payload, JSON.stringify({ message }));
+      for (const mode of ["available", "missing", "unregistered", "late_revoked", "late_changed"]) {
+        const worker = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+          fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], {
+          encoding: "utf8", env: { ...process.env, PFM_FSA_CASH_PAYLOAD: payload, PFM_FSA_CASH_SOURCE: mode },
+        });
+        expect(worker.error).toBeUndefined();
+        expect(worker.status, worker.stderr).toBe(0);
+        expect(JSON.parse(worker.stdout)).toEqual(mode === "available" ? { cash: ["1500", "1500"], selected: "result", cashChange: "0", income: "0" }
+          : mode === "late_revoked" || mode === "late_changed" ? { cash: ["1500", "1500"], selected: "error" } : { rejected: true });
+      }
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
   it("retains full entitlement for a sourced unpaid denial until actual forfeiture", () => {
     const { state, context } = fixture();
     const raw = source("denied-unpaid"), row = raw.request.receipts[0]!;

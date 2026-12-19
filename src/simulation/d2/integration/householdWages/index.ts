@@ -226,6 +226,14 @@ export function qualifySelectedHouseholdWage(source: HouseholdWageOccurrenceSour
     incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }) };
 }
 
+/** Capture the independently signed occurrence, including the journal fields
+ * excluded from the recurring employer publication digest. */
+export function observeSelectedWageOriginal(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext): string {
+  const { original } = read(source.original, context);
+  const selected = qualifySelectedHouseholdWage(source, original.stream, context);
+  return sha256(canonicalSerialize({ original, evidence: selected.evidence }));
+}
+
 /** Exclusivity admission uses employer publications, never stream labels or
  * trace references. Actual wage execution still checks its entire journal. */
 export function qualifyDistinctWage(source: HouseholdWageSourceRef, stream: WageStreamOriginal, context: HouseholdBankEventContext): void {

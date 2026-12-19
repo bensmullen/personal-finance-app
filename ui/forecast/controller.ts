@@ -374,7 +374,8 @@ export class ForecastController {
             this.#worker = undefined;
           }
           this.#stop();
-          if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true))
+          if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true) &&
+              !("requiresHealthSourceObservation" in result && result.requiresHealthSourceObservation === true))
             this.#cache.put(input.fingerprint, result);
           this.#publish({ ...settledForecastState(this.#state, isCacheableBaseline(result.status) ? result.status : "unsupported", result,
             result.status === "unavailable" ? result.message : undefined),

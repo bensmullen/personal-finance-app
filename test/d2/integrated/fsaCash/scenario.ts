@@ -6,8 +6,12 @@ import { compileHouseholdKernel } from "../../../../src/simulation/householdExec
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { fsaScopeId, type FsaPlan, type FsaReceipt, type FsaSource, type FsaRequest } from "../../../../src/simulation/d2/health/fsa/index.js";
-import { fsaCashSourceFingerprint, type FsaCashSource, type FsaCashInput } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
+import { fsaCashSourceFingerprint, fsaCashInventoryDigest, type FsaCashInventory, type FsaCashSource, type FsaCashInput } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
+import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
+import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
+import type { PortableModelEnvelope, JsonValue } from "../../../../src/model/modelVersion.js";
 
 export const uuid = (n: number) => `202f0000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 export const ids = { household: domainId("household", uuid(1)), person: domainId("person", uuid(2)),
@@ -78,4 +82,36 @@ export function fixture(months = 2, opening?: AuthoritativeState, month = "2026-
   const kernel = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: createPrimitiveRuntimeStateStore(),
     scenarioIdentity: context.scenarioId, executionMonths: months, scenarioBindings: { synthetic: "#202 FSA cash" } }, start);
   return { kernel, state, context };
+}
+
+/** Fixed independent publisher/model fixture shared by the parent and the
+ * fresh application worker. The worker receives only the normal request. */
+export function selectedNoElectionRun() {
+  const raw = createSyntheticPersonalDraft();
+  const single = JSON.parse(JSON.stringify({ ...raw, objects: { ...raw.objects, Income: [], Expense: [], Investment: [], Liability: [] } })
+    .replaceAll("90000000-0000-4000-8000-000000000002", ids.household)
+    .replaceAll("90000000-0000-4000-8000-000000000003", ids.person)
+    .replaceAll("90000000-0000-4000-8000-000000000004", ids.bank)
+    .replaceAll('"opening_balance":"5000.00"', '"opening_balance":"1500.00"')) as PortableModelEnvelope;
+  const model = { ...single, objects: { ...single.objects,
+    Household: [{ ...(single.objects.Household![0] as Record<string, JsonValue>), members: [ids.person, ids.other] }],
+    Person: [single.objects.Person![0]!, { ...(single.objects.Person![0] as Record<string, JsonValue>), person_id: ids.other }],
+  } } as PortableModelEnvelope;
+  const context = { ...fixture().context, scenarioId: scenarioId("90000000-0000-4000-8000-000000000011"),
+    asOf: instant("2026-01-01T00:00:00.000Z"), dataCutoff: instant("2026-01-01T00:00:00.000Z") };
+  const { runId, scenarioId: selectedScenario, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+  const inventory: FsaCashInventory = { sourceId: "configured-no-election", revision: "1", status: "complete",
+    scope: { householdId: ids.household, memberIds: [ids.person, ids.other].sort(), modelFingerprint: modeledPayrollKey(model),
+      run: { runId, scenarioId: selectedScenario, asOf, dataCutoff, simulationStart, simulationEnd } },
+    sources: [], stateEvents: [], memberSelections: [{ personId: ids.person, status: "no_election" }, { personId: ids.other, status: "no_election" }],
+  };
+  const request = createHouseholdForecastRequest({ baseCurrency: "USD", asOf: "2026-01-01", dataCutoff: "2026-01-01",
+    simulationStart: "2026-01-01", simulationEnd: "2026-03-01", selectedRootScenarioId: selectedScenario,
+    sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: ids.bank,
+    investmentExecutionOwnerId: ids.person, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
+    liabilityExecutionOwnerId: ids.person, liabilityExecutionProfiles: [], retirementBindings: [],
+    fsaCashSource: { version: "fsa-cash-run-reference/v2", publisherId: "synthetic-normal-worker-inventory", sourceId: inventory.sourceId,
+      revision: inventory.revision, digest: fsaCashInventoryDigest(inventory) },
+  }, runId);
+  return { model, context, inventory, request };
 }

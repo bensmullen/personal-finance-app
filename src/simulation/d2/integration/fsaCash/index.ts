@@ -17,8 +17,8 @@ import { evaluateFsa } from "../../health/fsa/index.js";
 import type { FsaEventReference } from "../healthShared/contracts.js";
 import type { PremiumRequest } from "../../health/premiums/index.js";
 import type { HouseholdExpenseSourceRef } from "../householdBank/expenses.js";
-import type { PremiumRepresentation } from "../aftertaxPremiums/index.js";
-import type { HouseholdWageOccurrenceSourceRef } from "../householdWages/index.js";
+import { qualifySelectedAftertaxPremium, type PremiumRepresentation } from "../aftertaxPremiums/index.js";
+import { observeSelectedWageOriginal, type HouseholdWageOccurrenceSourceRef } from "../householdWages/index.js";
 import type { HouseholdBankEventContext, HouseholdEconomicOriginalReference } from "../../../../state/index.js";
 import { fsaCashParticipantId as participantId, fsaCashCodec as codec, runFsaCashCodec as runCodec,
   legacyFsaCashCodec, fsaCashPreparationAttempt, installFsaCashFactoryAuthority, ownsFsaCashParticipant } from "../healthShared/fsaCashAuthority.js";
@@ -279,9 +279,30 @@ export function createRunBoundFsaCashParticipant(configuration: FsaCashRunConfig
     premiumInventories.set(participant, premiums);
   }
   participantOriginals.set(participant, context => read(context));
+  // Retain a compact commitment to each actual signed wage, including journal
+  // fields outside the recurring employer publication's stable digest.
+  const wageOriginals = new Map<string, string>();
+  if (premiums !== undefined) for (const { context: due, source } of premiums.wages) {
+    wageOriginals.set(due.eventId, observeSelectedWageOriginal(source, { ...due,
+      runId: binding.scope.run.runId, asOf: binding.scope.run.asOf, dataCutoff: binding.scope.run.dataCutoff,
+      householdId: domainId("household", binding.scope.householdId), direction: "credit" }));
+  }
   runSources.set(participant, (context, period, committed) => {
     checkFsaCashRun(binding.scope, context);
     observeFsaCashRunFrontier(binding);
+    if (period === undefined && binding.reference.version !== "fsa-cash-run-reference/v1") readFsaCashRunInventory(binding);
+    if (period === undefined && premiums !== undefined) {
+      // The outward boundary must independently observe the complete selected
+      // inventory, even when execution stopped before one of its due events.
+      const clock = { runId: context.runId, asOf: context.asOf, dataCutoff: context.dataCutoff,
+        householdId: domainId("household", binding.scope.householdId) };
+      for (const { context: due, source } of premiums.events)
+        qualifySelectedAftertaxPremium(source, { ...due, ...clock, direction: "debit" });
+      for (const { context: due, source } of premiums.wages) {
+        if (observeSelectedWageOriginal(source, { ...due, ...clock, direction: "credit" }) !== wageOriginals.get(due.eventId))
+          incomplete("Selected signed wage original changed during the run");
+      }
+    }
     const verifyDue = committed !== undefined && period !== undefined && binding.reference.version !== "fsa-cash-run-reference/v1";
     if (verifyDue) for (const event of premiumMonths.get(period.start.slice(0, 7)) ?? []) {
       const { context: due, source } = event;

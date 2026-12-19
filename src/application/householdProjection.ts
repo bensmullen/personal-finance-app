@@ -289,6 +289,7 @@ const replayModelSignature = (value: ExecutableHouseholdProjection) => modeledPa
 // Only reconstructed signatures are cached, never a second model or per-month
 // histories. Every read recomputes the independent model fingerprint first.
 const requalifiedModels = new Map<string, string>();
+const requalifiedHealthParticipants = new WeakSet<object>();
 registerModeledPayrollReplayAuthority("application-household/v1", (basis, executable, context, independentSource, taxReference) => {
   const model = independentSource as PortableModelEnvelope;
   const payload = basis.payload as ForecastPayrollPayload;
@@ -306,7 +307,11 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   // Only cold transports require a fresh independent model reconstruction.
   const alreadyIssued = (executable.cashFlowInput?.incomes ?? []).every(stream =>
     stream.modeledPayroll === undefined || issuedForecastSalaries.has(stream.modeledPayroll));
-  if (taxReference === undefined && alreadyIssued && requalifiedModels.get(key) === replayModelSignature(executable)) {
+  const healthParticipants = executable.participants?.filter(ownsRunBoundFsaCash) ?? [];
+  const healthIssued = payload.request.compiler.fsaCashSource === undefined ||
+    healthParticipants.length > 0 && healthParticipants.every(participant => requalifiedHealthParticipants.has(participant));
+  if (taxReference === undefined && alreadyIssued && healthIssued &&
+      requalifiedModels.get(key) === replayModelSignature(executable)) {
     observeFsaCashRunSources(executable.participants, context);
     return executable;
   }
@@ -341,6 +346,8 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     replayModelSignature(reconstructed) !== signature) mismatch();
   if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
   requalifiedModels.set(key, signature);
+  for (const participant of [...healthParticipants, ...(reconstructed.participants?.filter(ownsRunBoundFsaCash) ?? [])])
+    requalifiedHealthParticipants.add(participant);
   if (payload.manifest.length === 0) {
     return reconstructed;
   }

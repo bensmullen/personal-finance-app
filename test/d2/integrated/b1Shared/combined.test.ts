@@ -231,8 +231,9 @@ function combinedCase(mode: "separate" | "shared_dependency" | "shared_contentio
     const premiumOriginal = { ...premiumPublication, original: { ...premiumPublication.original,
       witness: { ...premiumPublication.original.witness, original: premiumRef.original },
       recognition: withPayable(premiumPublication.original.recognition), settlement: withPayable(premiumPublication.original.settlement) } };
+    let premiumAvailable = true;
     registerAftertaxPremiumSourcePort({ publisherId: premiumRef.original.publisherId, readOriginal: ref =>
-      ref.sourceId === premiumRef.original.sourceId ? premiumOriginal : undefined });
+      premiumAvailable && ref.sourceId === premiumRef.original.sourceId ? premiumOriginal : undefined });
     registerHouseholdBankOriginalProvider({ publisherId: premiumBank.publisherId, readOriginals: query => {
       if (query.sourceId !== premiumBank.sourceId || query.context.personId !== payer || query.context.bankAccountId !== lineBank) return undefined;
       return { version: "household-bank-original-inventory/v1", publisherId: premiumBank.publisherId, query,
@@ -332,6 +333,9 @@ function combinedCase(mode: "separate" | "shared_dependency" | "shared_contentio
       expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(detail.state));
     }
     expect(() => observeHouseholdForecastSources(summary)).not.toThrow();
+    premiumAvailable = false;
+    expect(() => observeHouseholdForecastSources(summary)).toThrow();
+    premiumAvailable = true;
     available = false;
     expect(() => observeHouseholdForecastSources(summary)).toThrow();
   }
