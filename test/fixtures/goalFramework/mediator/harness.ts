@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 const source = fileURLToPath(new URL("../../../../", import.meta.url));
 const tools = new URL("../../../../tools/codex/goal-framework/", import.meta.url);
 const { digest } = await import(new URL("contracts.mjs", tools).href);
-const { runOfflineMediator } = await import(new URL("adapters/codex-exec.mjs", tools).href);
+const { runNativeMediator, runOfflineMediator } = await import(new URL("adapters/codex-exec.mjs", tools).href);
 const { disposableGit } = await import(new URL("../supervisor/disposable-git.mjs", import.meta.url).href);
 const hash = (data: Buffer | string) => createHash("sha256").update(data).digest("hex");
 const pin = (path: string) => ({ path, digest: hash(readFileSync(path)) });
@@ -109,6 +109,16 @@ export function setupMediator(options: { fault?: string; wallMs?: number } = {})
       remote: gitRoot("ls-remote", "origin"),
       content: readFileSync(join(root, primary), "utf8"),
     });
+    const invokeNative = (request: Record<string, unknown>, signal = new AbortController().signal) => {
+      const pending = runNativeMediator({ profile: "native-local", root, home: hostDir, python: pin(repo.python),
+        entry: pin(entry), config: pin(config), wallMs: options.wallMs ?? 6000, cleanupMs: 1200 }, request, signal)
+        .then((result: any) => {
+          if (result?.reason === "MEDIATOR_CLEANUP_UNVERIFIED") reaped = false;
+          return result;
+        });
+      running.add(pending);
+      return pending.finally(() => running.delete(pending));
+    };
     const joinWork = async () => {
       await Promise.allSettled([...running]);
       return reaped;
@@ -118,7 +128,7 @@ export function setupMediator(options: { fault?: string; wallMs?: number } = {})
       input: JSON.stringify({ cwd: root, session_id: worker.sessionId, turn_id: worker.turnId, ...event }),
     }).toString("utf8"));
     return { root, runtime, liveIssue, draftReceipt, policy, config, configure, issue, pointer, receipt, gitRoot,
-      observe, invoke, native, joinWork, prepare: (identity = worker) => invoke({ method: "prepare", ...identity }),
+      observe, invoke, invokeNative, native, joinWork, prepare: (identity = worker) => invoke({ method: "prepare", ...identity }),
       close: (authorization: string, identity = worker, terminal = "completed") =>
         invoke({ method: "close", authorization, ...identity, terminal }),
       dispose: async () => {

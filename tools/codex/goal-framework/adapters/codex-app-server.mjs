@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 import { canonicalJson, digest } from '../contracts.mjs';
+import { isNativeAppServerPorts } from './local-pilot-host.mjs';
 
 const version = '0.172.0';
 const profile = 'codex-app-server-0.172.0';
@@ -189,10 +190,25 @@ export function appServerNativeHold(runtime) {
  * joins the transport and observes current process and group drainage,
  * including mediator work started since the previous call.
  */
-export async function runOfflineAppServer({ task, transport, mediator, wallMs, cleanupMs, signal }) {
+export function runOfflineAppServer(input) {
+  return driveAppServer(input, false);
+}
+
+// Native callers are still subject to the separate host-mediated admission
+// and publication gates. This entry only selects the same protocol driver;
+// it grants no mutation or model-start authority by itself.
+export function runNativeAppServer(input) {
+  if (!isNativeAppServerPorts(input?.transport, input?.mediator)) {
+    return Promise.resolve({ status: 'HELD', reason: 'APP_SERVER_NATIVE_HOST_UNVERIFIED' });
+  }
+  return driveAppServer(input, true);
+}
+
+async function driveAppServer({ task, transport, mediator, wallMs, cleanupMs, signal, onThread }, native) {
   let identity, turnId, authorization, pendingReply, effect, terminal, closed, failure;
+  let observedTokenUsage = null;
   let effectSignal = signal;
-  let threadStarted, turnStarted, eof = false;
+  let threadStarted, turnStarted, eof = false, inputEnded = false;
   let order = 0, stdout = 0, stderr = 0, outbound = 0, messages = 0;
   let line = Buffer.alloc(0);
   const early = [];
@@ -299,6 +315,23 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       threadStatus(params.status);
       return;
     }
+    if (method === 'thread/tokenUsage/updated') {
+      check(fields(params, 'threadId turnId tokenUsage') && turnStarted && !terminal);
+      useThread(params.threadId);
+      useTurn(params.turnId);
+      const usage = params.tokenUsage;
+      check(fields(usage, 'last total', 'modelContextWindow') &&
+        (usage.modelContextWindow == null || count(usage.modelContextWindow)));
+      for (const breakdown of [usage.last, usage.total]) {
+        check(fields(breakdown, 'inputTokens outputTokens totalTokens', 'cachedInputTokens reasoningOutputTokens') &&
+          Object.values(breakdown).every(count) && (breakdown.cachedInputTokens ?? 0) <= breakdown.inputTokens &&
+          (breakdown.reasoningOutputTokens ?? 0) <= breakdown.outputTokens);
+      }
+      // Token telemetry is approximate and does not establish a canonical
+      // billed amount, account epoch or provider settlement.
+      observedTokenUsage = structuredClone(usage);
+      return;
+    }
     if (method === 'turn/started' || method === 'turn/completed') {
       const started = method === 'turn/started';
       check(fields(params, 'threadId turn') && !terminal);
@@ -365,11 +398,18 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
       pendingReply = undefined;
       if (reply === 1) {
         initialResult(message.result);
+        if (native) check(message.result.codexHome === task.codexHome && message.result.platformOs === 'macos',
+          'APP_SERVER_EFFECTIVE_POLICY_CHANGED');
         enqueue({ method: 'initialized' });
         request(2, 'thread/start', { model: task.model, cwd: task.cwd, sandbox: 'read-only',
           approvalPolicy: 'never', approvalsReviewer: 'user', ephemeral: true, dynamicTools: [toolNamespace()] });
       } else if (reply === 2) {
         identity = threadResult(message.result, task);
+        if (native) {
+          check(message.result.reasoningEffort === task.reasoning || message.result.thread.reasoningEffort === task.reasoning,
+            'APP_SERVER_EFFECTIVE_POLICY_CHANGED');
+          onThread(identity);
+        }
         if (threadStarted) check(canonicalJson(identity) === canonicalJson(threadStarted), 'APP_SERVER_THREAD_IDENTITY');
         for (const value of early.splice(0)) consume(value);
         request(3, 'turn/start', { threadId: identity.threadId,
@@ -523,11 +563,14 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
   }
 
   try {
-    check(fields(task, 'profile cwd model provider prompt workerEnvironment') && task.profile === 'offline-fixture' &&
+    const taskFields = 'profile cwd model provider prompt workerEnvironment' + (native ? ' codexHome reasoning' : '');
+    check(fields(task, taskFields) && task.profile === (native ? 'native-local' : 'offline-fixture') &&
       absolute(task.cwd) && id(task.model) && id(task.provider) && typeof task.prompt === 'string' &&
       task.prompt.length > 0 && Buffer.byteLength(task.prompt) <= 256 * 1024 && fields(task.workerEnvironment, ''),
     'APP_SERVER_FIXTURE_UNVERIFIED');
-    check(Number.isSafeInteger(wallMs) && wallMs > 0 && wallMs <= 120_000 &&
+    if (native) check(absolute(task.codexHome) && ['low', 'medium', 'high', 'xhigh'].includes(task.reasoning) &&
+      typeof onThread === 'function' && typeof transport?.end === 'function', 'APP_SERVER_NATIVE_HOST_UNVERIFIED');
+    check(Number.isSafeInteger(wallMs) && wallMs > 0 && wallMs <= (native ? 3_600_000 : 120_000) &&
       Number.isSafeInteger(cleanupMs) && cleanupMs > 0 && cleanupMs <= 10_000 &&
       signal instanceof AbortSignal && typeof mediator === 'function' &&
       ['receive', 'send', 'shutdown'].every((port) => typeof transport?.[port] === 'function'), 'APP_SERVER_FIXTURE_UNVERIFIED');
@@ -535,6 +578,10 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
     request(1, 'initialize', { clientInfo: { name: 'pfm-gf07', version: '1' }, capabilities: { experimentalApi: true } });
     while (!eof) {
       await flush(effectSignal);
+      if (native && terminal && !inputEnded) {
+        inputEnded = true;
+        await runPort(() => transport.end(effectSignal), effectSignal);
+      }
       nextRead ??= runPort(() => transport.receive(effectSignal), effectSignal)
         .then((chunk) => ({ kind: 'read', chunk }), portError);
       nextEffect();
@@ -592,7 +639,8 @@ export async function runOfflineAppServer({ task, transport, mediator, wallMs, c
   if (fields(result, 'status authorization head') && result.authorization === authorization &&
       typeof result.head === 'string' && hexSha.test(result.head) &&
       ((terminal === 'completed' && result.status === 'published') || result.status === 'blocked')) {
-    return { status: result.status === 'published' ? 'OFFLINE_CHECKPOINT' : 'HELD', terminal, head: result.head };
+    return { status: result.status === 'published' ? (native ? 'NATIVE_CHECKPOINT' : 'OFFLINE_CHECKPOINT') : 'HELD',
+      terminal, head: result.head, ...(native && { ...identity, turnId, authorization, observedTokenUsage }) };
   }
   return { status: 'HELD', reason: closeReason, terminal, cleanup: 'verified' };
 }

@@ -83,6 +83,29 @@ function selectionFromAggregate(bytes, job) {
   return { job: job.id, step: parsed.step, log_digest: sha256(bytes), source: 'PROVIDER_REPORTED_AGGREGATE_ENV', flags };
 }
 
+// A failed aggregate can be fully explained by an observed selected gate.
+// Require the pinned workflow's failing gate step and its own log, in addition
+// to the independently collected planner, integration and job evidence. Shard
+// failures still require their separate receipts; other gaps remain partial.
+function explainedAggregateFailure(state, data, aggregate, bytes) {
+  if (!bytes || data.run.conclusion !== 'failure' || aggregate?.conclusion !== 'failure' ||
+    !exactJobProvenance(aggregate, data.run) || !state.integration || !state.selection) return null;
+  const parsed = commandLines(bytes, aggregate, 'Require every selected gate', '##[group]Run test "$PLAN" = success');
+  const selection = selectionFromAggregate(bytes, aggregate);
+  if (!parsed || !selection || gateNames.some((name) => selection.flags[name] !== state.selection.flags[name]) ||
+    aggregate.steps.find(({ number }) => number === parsed.step)?.conclusion !== 'failure') return null;
+  const failures = gateNames.filter((name) => state.selection.flags[name] && name !== 'unit' && name !== 'e2e' &&
+    parsed.lines.includes(`Selected gate ${name} did not succeed (failure). Browser shards require selected typecheck/build/feasibility success.`));
+  if (failures.length !== 1) return null;
+  const [gate] = failures;
+  const [row] = state.gates[gate];
+  const job = row?.jobs[0];
+  const key = gate === 'architecture' ? 'ARCH' : gate.toUpperCase();
+  if (row?.issue || row?.jobs.length !== 1 || job?.conclusion !== 'failure' ||
+    !parsed.lines.includes(`    ${key}: failure`)) return null;
+  return { job: aggregate.id, step: parsed.step, log_digest: selection.log_digest, gate, failed_job: job.id };
+}
+
 function exactJobProvenance(job, run) {
   return job.head_sha === run.head_sha && Array.isArray(job.steps) && job.steps.length <= 64 &&
     job.steps.every((step) => positive(step?.number)) && unique(job.steps.map(({ number }) => number));
@@ -260,15 +283,19 @@ async function collect(provider, state, data) {
   };
   const readAggregate = (id) => aggregateLog ??= provider.jobLog(id);
   const details = { ...data, checkout, planLog: () => planLog, aggregateLog: readAggregate };
-  if (!pass(exactJob(jobs, 'test'))) state.issues.push('AGGREGATE_NOT_SUCCESSFUL');
   await inspectIntegration(provider, state, details);
   planLog = undefined;
   const aggregate = exactJob(jobs, 'test');
   if (pass(aggregate) && (!state.integration || (await checkout(aggregate))?.sha !== state.integration.sha)) {
     state.issues.push('AGGREGATE_CHECKOUT_UNVERIFIED');
   }
-  aggregateLog = undefined;
   await inspectShards(provider, state, details);
+  if (!pass(aggregate)) {
+    const explanation = explainedAggregateFailure(state, data, aggregate, await aggregateLog?.catch(() => null));
+    if (explanation) state.aggregate_failure = explanation;
+    else state.issues.push('AGGREGATE_NOT_SUCCESSFUL');
+  }
+  aggregateLog = undefined;
   await priorAttempts(provider, state, data);
   for (const file of related) state.related[file] = await relatedWorkflow(provider, file, pr);
   try {

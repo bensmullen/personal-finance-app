@@ -73,6 +73,20 @@ Owners: #363–#371. `delivery_waves` is the recommended dispatch PRIORITY, not 
 
 Use the same original issue for these acceptance checkpoints; no micro-issue or scope PR per step. Read-only discovery may run in parallel. Runtime adoption requires merged independently accepted prerequisites, real workspace readiness and finite budgets. Baseline/metric/household tools must remain useful with Dot unavailable; do not wait until P4 to learn whether bookkeeping and scope discovery improved. Keep mandatory tests independent from LLM cost, and record before/after evidence at each adopted increment. No activation just because a feature flag or issue is marked complete.
 
+The approved #369 exception within wave 5 permits one foreground, isolated
+nonfinancial qualification lineage after independent exact-head review and
+merge, independently observed native enforcement, and task-specific live
+admission. It covers at most two worker turns, including one independently
+reviewed same-issue repair under the original signed delegation. Use the
+operator-owned foreground entrypoint with two dedicated standard accounts,
+private host credentials, independently checked native enforcement and a
+durable used-admission marker. Unknown process drainage, publication, saved
+issue acknowledgement or provider liability requires a hold and independent
+reconciliation. The original
+GF-06 dependencies for full P3 exit and P4 remain in wave 6. Measure operator
+launches, routine PM interventions, review latency, usage and settlement on
+the comparable canary evidence before widening activation.
+
 ### Size and economic-value guardrail (GF-A07)
 
 Right-size once at goal/task planning or material rescope: **reuse** tiny internal work in the original issue, **batch** related low-risk changes with one authority and review surface, **split** independent decisions/owners or unbounded acceptance. A coherent cross-cutting issue may legitimately need many exact paths after one bounded census. No extra agent, issue, PR or PM signoff for this ordinary choice; don't fragment tasks to reset cumulative budgets. Refine from GF-05 simple/complex clean/blocked overhead, not arbitrary size limits.

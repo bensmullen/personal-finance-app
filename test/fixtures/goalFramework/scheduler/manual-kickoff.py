@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -598,6 +599,22 @@ with TemporaryDirectory(prefix='pfm-manual-') as directory:
         result = inline_round_trip(root, mode)
     elif mode == 'arguments':
         result = argument_refusals(root)
+    elif mode == 'process-drainage':
+        env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'}
+        signals = {}
+        for name, code, seconds in (('nonzero', 'raise SystemExit(7)', 2),
+                                    ('timeout', 'import time; time.sleep(30)', 0.1)):
+            with patch.object(module.os, 'killpg', wraps=os.killpg) as observed:
+                try:
+                    module.run_bounded([sys.executable, '-c', code], root, env, 'FIXTURE_PROCESS', seconds=seconds)
+                except (module.Refused, subprocess.TimeoutExpired):
+                    pass
+                else:
+                    raise AssertionError('Failed process was accepted')
+                signals[name] = [entry.args[1] for entry in observed.call_args_list]
+            assert signals[name][-1] == 0
+            assert signals[name].count(signal.SIGKILL) == (name == 'timeout')
+        result = signals
     elif mode.startswith('diagnostic-'):
         result = diagnostic_refusal(root, mode.removeprefix('diagnostic-'))
     else:

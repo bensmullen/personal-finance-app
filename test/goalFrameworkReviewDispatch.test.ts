@@ -42,7 +42,9 @@ async function produced(options?: Parameters<typeof dispatchProvider>[0]) {
 
 const green = await produced();
 const red = await produced({ red: true });
+const explainedRed = await produced({ red: true, explainedRed: true });
 const partial = await produced({ partial: true });
+const explainedPartial = await produced({ red: true, explainedRed: true, partial: true });
 const retried = await produced({ attempt: 2 });
 const conflicting = await produced({ conflict: true });
 
@@ -95,6 +97,8 @@ function publisher(publication = green, source: Parameters<typeof dispatchProvid
 it.each([
   ["prepared", green, {}, "PREPARED", "CI_REVIEW_CANDIDATE", "COMPLETED"],
   ["red partial", red, { red: true }, "PARTIAL", "REVIEW_FAILURE", "COMPLETED"],
+  ["explained red", explainedRed, { red: true, explainedRed: true }, "PREPARED", "REVIEW_FAILURE", "COMPLETED"],
+  ["explained red with missing related gates", explainedPartial, { red: true, explainedRed: true, partial: true }, "PARTIAL", "REVIEW_FAILURE", "MISSING"],
   ["missing related gates", partial, { partial: true }, "PARTIAL", "CI_REVIEW_CANDIDATE", "MISSING"],
 ] as const)("composes %s evidence through pinned intake, dispatch and an inert supervised exec", async (
   _name, publication, providerOptions, evidenceStatus, disposition, related,
@@ -167,6 +171,7 @@ it.each([
 it.each([
   ["green", green, {}, "PREPARED", "CI_REVIEW_CANDIDATE"],
   ["red", red, { red: true }, "PARTIAL", "REVIEW_FAILURE"],
+  ["explained red", explainedRed, { red: true, explainedRed: true }, "PREPARED", "REVIEW_FAILURE"],
   ["partial", partial, { partial: true }, "PARTIAL", "CI_REVIEW_CANDIDATE"],
 ] as const)("composes %s provider evidence into one bounded independent advisory", async (name, publication, source, disposition, ci) => {
   const input = pinned(publication);
@@ -191,6 +196,14 @@ it.each([
   expect(read.paths.filter((path) => /^\/actions\/artifacts\//.test(path))).toEqual(["/actions/artifacts/600/zip"]);
   expect(read.methods.every((method) => method === "GET")).toBe(true);
   expect(canonicalJson(result)).not.toMatch(/fixture-token|Exact evidence fixture|companionBytes|GF_MANUAL_CI_RESTART_V1/);
+});
+
+it("holds a failed aggregate relabelled complete without the producer's matched failure proof", async () => {
+  const { aggregate_failure: _explanation, ...companion } = explainedRed.companion;
+  const altered = { ...explainedRed, companionBytes: canonicalJson(companion) };
+  const input = pinned(explainedRed);
+  const result = await prepareReviewDispatch(input, authority(input), publisher(altered, { red: true, explainedRed: true }));
+  expect(result).toMatchObject({ status: "HELD", intakeIssues: ["COMPANION_AGGREGATE_FAILURE"] });
 });
 
 it("uses one semantic intent across artifacts and carries prior failed attempts into a newer review", async () => {
