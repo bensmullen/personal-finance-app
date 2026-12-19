@@ -38,6 +38,7 @@ export interface PayrollWithholdingElection {
 /** Produced only by a committed balanced paycheck candidate, including explicit zero. */
 export interface PayrollWithholdingEvidence {
   readonly healthDeduction?: PayrollHealthDeductionEvidence;
+  readonly fsa?: import("../d2/integration/healthShared/contracts.js").FsaEventReference;
   readonly incomeId: string;
   readonly ownerId: string;
   readonly employerId: string;

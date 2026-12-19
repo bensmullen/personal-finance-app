@@ -24,6 +24,8 @@ import { validateMedicareRouteRunScopeReference, type MedicareRouteRunScopeRefer
 import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth } from "../medicareBank/routeInventory.js";
 import type { SsaMedicareInput } from "../ssaMedicare/index.js";
 import { recheckDistinctWages } from "../ssaMedicare/wageExclusivity.js";
+import { ownsAftertaxPremiumGuard } from "../aftertaxPremiums/index.js";
+import { ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../healthShared/fsaCashAuthority.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";
@@ -124,11 +126,29 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
     const { householdId, recipientId, paymentAt } = receipt.payable;
     assertSeparate(householdId, recipientId, paymentAt);
   }
+  const medicareExpenseKeys = new Set([...expenseLineage, ...expenseIds, ...recurrences]);
+  for (const { due } of frontier.configuredEvents) {
+    if ("record" in due) continue;
+    if (due.kind === "bank") {
+      for (const key of [due.expense.claimId, due.expense.occurrenceId, due.expense.witness.original.sourceId]) medicareExpenseKeys.add(key);
+    } else for (const request of due.payment.requests) {
+      for (const key of [request.terms.receiptId, request.terms.authorizationId, request.terms.premium.evidenceId]) medicareExpenseKeys.add(key);
+    }
+  }
+  const fsaParticipants: HouseholdKernelParticipant[] = [];
+  const verifyMedicalExpenses = () => {
+    for (const participant of fsaParticipants) verifyFsaCashExpenseIndependence(participant, context, medicareExpenseKeys);
+  };
   for (const participant of participants) {
     if (isMixedMedicareAuthorityParticipant(participant)) continue;
     // These factories own debt and tax work only. Their actual BANK work
     // still participates in the same cash contention checks as Medicare.
     if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant)) continue;
+    if (ownsAftertaxPremiumGuard(participant)) continue;
+    if (ownsFsaCashParticipant(participant)) {
+      fsaParticipants.push(participant);
+      continue;
+    }
     if (isDomainMechanicsParticipant(participant)) {
       const input = participant.economicInputs as DomainMechanicsInput;
       if (input.operations.every(operation => operation.kind === "sale" &&
@@ -150,6 +170,7 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
       legacyExpenses.set(stream.id, stream);
     }
   }
+  verifyMedicalExpenses();
   const flows = executable.cashFlowInput;
   const wageSources = new Set<string>(), wageStreams = new Set<string>();
   for (const wage of flows?.incomes ?? []) {
@@ -171,8 +192,10 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   };
   const expenses = new Map(flows?.expenses.map(stream => [String(stream.id), stream] as const));
   return Object.freeze({
-    verifyWages: flows?.incomes.length ? (period?: Period) => verifyWages(period === undefined ? frontier.configuredEvents : frontier.events(period))
-      : () => {},
+    verifyWages(period?: Period) {
+      if (flows?.incomes.length) verifyWages(period === undefined ? frontier.configuredEvents : frontier.events(period));
+      if (period === undefined) verifyMedicalExpenses();
+    },
     checkExpenses(work: readonly { readonly streamId: string; readonly descriptor: HouseholdWorkDescriptor }[]) {
       if (flows === undefined) return;
       for (const { streamId, descriptor } of work) {

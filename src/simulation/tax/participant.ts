@@ -10,7 +10,7 @@ import { recognizeTaxLegalBases } from "../../rules/tax/recognition.js";
 import type { TaxCoreRule, TaxIncomeFacts, TaxJurisdictionFacts } from "../../rules/tax/contracts.js";
 import { applySettlement, claimId, createObligation, createSettlement, createSettlementProposal, recognitionId, settlementId, settlementProposalId } from "../../semantics/index.js";
 import { applyAccountingTransactionAtomically, authoritativeClaimHistory, createIndexedRecognitionFact, registerAuthoritativeIdentity,
-  householdPayrollHealthPostingEvidence, payrollHealthPostingEvidence, registerHouseholdCallbackOwner, type AuthoritativeState,
+  fsaPayrollPostingEvidence, householdPayrollHealthPostingEvidence, payrollHealthPostingEvidence, registerHouseholdCallbackOwner, type AuthoritativeState,
   type D2SettlementSourceContext, type PayrollHealthDeductionEvidence } from "../../state/index.js";
 import { instant, subtractMilliseconds, utcDateOnlyInstant, type Instant } from "../../time/index.js";
 import { decimal, money, Money, Quantity, RoundingPolicy, Unit, USD } from "../../values/index.js";
@@ -101,43 +101,61 @@ const payrollCovered = (input: HouseholdTaxInput, source: CompiledTaxIncome | un
   const elections = (input.payrollWithholding ?? []).filter(item => item.incomeId === source.id && item.start <= economic.at && (item.end === undefined || economic.at < item.end));
   if (receipt.credits.length !== elections.length || new Set(receipt.credits.map(item => item.jurisdiction)).size !== receipt.credits.length) return false;
   for (const jurisdiction of required) if (!receipt.credits.some(credit => credit.jurisdiction === jurisdiction)) return false;
+  const health = qualifiedPaycheckHealth(state, source, economic, receipts, context);
+  if (health.required && !health.valid) return false;
   for (const credit of receipt.credits) {
     const election = elections.find(item => item.id === credit.electionId);
     if (!election || election.ownerId !== source.ownerId || election.employerId !== source.employerId || election.depositAccountId !== receipt.depositAccountId || election.userConfirmed !== true || !election.provenance || credit.taxYear !== year || credit.jurisdiction !== election.jurisdiction || !credit.traceRefs.length) return false;
-    const expected = election.calculation.kind === "fixed" ? election.calculation.amount : receipt.gross.times(decimal(election.calculation.rate)).round(RoundingPolicy.currency(2, "half_even"));
+    const expected = health.fsa ? health.fsa.withholding.find(row => row.election.id === election.id)?.amount
+      : election.calculation.kind === "fixed" ? election.calculation.amount : receipt.gross.times(decimal(election.calculation.rate)).round(RoundingPolicy.currency(2, "half_even"));
+    if (!expected) return false;
     if (!credit.amount.equals(expected)) return false;
   }
-  const health = qualifiedPaycheckHealth(state, source, economic, receipts, context);
-  if (health.required && health.deduction === undefined) return false;
   return receipt.takeHomeCash.plus(receipt.employeeContributions).plus(health.deduction?.employeeAmount ?? zero())
+    .plus(health.fsa?.amount ?? zero())
     .plus(receipt.credits.reduce((sum, credit) => sum.plus(credit.amount), zero())).equals(receipt.gross);
 };
 /** Tax evidence must cross-match the immutable original canonical wage journal,
  * then independently resolve its original plan/source again at this cutoff. */
 const qualifiedPaycheckHealth = (state: AuthoritativeState, source: CompiledTaxIncome | undefined,
   economic: RecognizedTaxEconomics, receipts: readonly PayrollWithholdingEvidence[], context: D2SettlementSourceContext):
-  { readonly required: boolean; readonly deduction?: PayrollHealthDeductionEvidence; readonly composite?: true } => {
+  { readonly required: boolean; readonly valid?: true; readonly deduction?: PayrollHealthDeductionEvidence; readonly composite?: true;
+    readonly fsa?: NonNullable<ReturnType<typeof fsaPayrollPostingEvidence>>["payroll"] } => {
   const id = accountingTransactionId(`tx:recognition:income:${economic.sourceId}:${economic.at}`);
   const proof = state.d2PostedTransactions?.[id];
   const matching = receipts.filter(r => r.incomeId === economic.sourceId && r.at === economic.at);
   const composite = proof?.registration.kind === "household_domain" &&
     proof.registration.evidence.originals.some(witness => witness.original.family === "payroll_health");
-  const required = composite || proof?.registration.kind === "payroll_health_deduction" || matching.some(r => r.healthDeduction !== undefined);
+  const fsaRequired = proof?.registration.kind === "household_domain" && proof.registration.evidence.version === "household-domain-posting/v3" ||
+    matching.some(r => r.fsa !== undefined);
+  const premiumRequired = composite || proof?.registration.kind === "payroll_health_deduction" ||
+    matching.some(r => r.healthDeduction !== undefined);
+  const required = fsaRequired || premiumRequired;
   if (!required) return { required: false };
   if (!source || matching.length !== 1 || !proof) return { required };
   try {
     const d = composite ? householdPayrollHealthPostingEvidence(proof, context)?.deduction
       : payrollHealthPostingEvidence(state, id, context);
     const r = matching[0]!;
-    if (d === undefined || canonicalSerialize(d) !== canonicalSerialize(r.healthDeduction) || d.source.ownerId !== source.ownerId ||
+    const fsa = fsaRequired ? fsaPayrollPostingEvidence(state, id, context) : undefined;
+    if (fsaRequired && (!fsa || !r.fsa || canonicalSerialize(fsa.reference) !== canonicalSerialize(r.fsa) ||
+        fsa.reference.scope.personId !== source.ownerId || fsa.payroll.employerId !== source.employerId ||
+        fsa.payroll.incomeId !== source.id || fsa.payroll.occurrenceId !== r.occurrenceId || r.transactionId !== id ||
+        fsa.payroll.bankAccountId !== r.depositAccountId || !r.gross.equals(economic.income.wages) ||
+        !r.takeHomeCash.equals(proof.transaction.legs.find(leg => leg.type === "cash")?.amount ?? zero()) ||
+        !fsa.payroll.contributions.reduce((sum, c) => sum.plus(c.amount), zero()).equals(r.employeeContributions) ||
+        canonicalSerialize(fsa.payroll.withholding.map(({ election, amount }) => ({ electionId: election.id, jurisdiction: election.jurisdiction, amount }))) !==
+          canonicalSerialize(r.credits.map(({ electionId, jurisdiction, amount }) => ({ electionId, jurisdiction, amount })))))
+      return { required };
+    if (premiumRequired && (d === undefined || canonicalSerialize(d) !== canonicalSerialize(r.healthDeduction) || d.source.ownerId !== source.ownerId ||
         d.source.employerId !== source.employerId || d.source.incomeId !== source.id || d.source.occurrenceId !== r.occurrenceId ||
         r.transactionId !== id || r.depositAccountId !== d.source.bankAccountId || !d.gross.equals(economic.income.wages) ||
         !d.contributions.reduce((sum, c) => sum.plus(c.amount), zero()).equals(r.employeeContributions) ||
-        canonicalSerialize(d.withholding) !== canonicalSerialize(r.credits.map(({ electionId, jurisdiction, amount }) => ({ electionId, jurisdiction, amount })))) return { required };
-    if (composite) {
+        canonicalSerialize(d.withholding) !== canonicalSerialize(r.credits.map(({ electionId, jurisdiction, amount }) => ({ electionId, jurisdiction, amount }))))) return { required };
+    if (composite && d) {
       const cash = proof.transaction.legs.find(leg => leg.type === "cash");
       if (r.ownerId !== d.source.ownerId || r.employerId !== d.source.employerId || !r.gross.equals(d.gross) ||
-          state.accounts[d.source.bankAccountId]?.ownerId !== d.source.householdId ||
+          state.accounts[d.source.bankAccountId]?.ownerId !== (fsa?.payroll.bankOwnerId ?? d.source.householdId) ||
           !r.takeHomeCash.equals(cash?.amount ?? zero()) || r.credits.some(credit => {
             if (credit.taxYear !== d.at.slice(0, 4)) return true;
             const { creditPositionId } = taxBalanceIds(credit.jurisdiction, credit.taxYear);
@@ -145,7 +163,8 @@ const qualifiedPaycheckHealth = (state: AuthoritativeState, source: CompiledTaxI
             return credit.amount.isZero() ? legs.length !== 0 : legs.length !== 1 || !legs[0]!.amount.equals(credit.amount);
           })) return { required };
     }
-    return { required, deduction: d, ...(composite ? { composite: true } : {}) };
+    return { required, valid: true, ...(d === undefined ? {} : { deduction: d }), ...(composite ? { composite: true } : {}),
+      ...(fsa === undefined ? {} : { fsa: fsa.payroll }) };
   } catch { return { required }; }
 };
 /** Stable per-regime balance identities, independent of rule version/catalog ordering. */
@@ -370,18 +389,45 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               const healthBase = (index: number, regime: "income" | "payroll" | "periodic"): Money | undefined => {
                 const admitted = health[index]!;
                 if (!admitted.required) return undefined;
-                const d = admitted.deduction, entry = group.entries[index]!;
-                const rows = d?.appliedJurisdictionWageBases.filter(b => b.jurisdiction === group.jurisdiction && b.regime === regime) ?? [];
-                const b = rows[0];
-                if (!d || rows.length !== 1 || !b || b.ruleId !== String(resolved.rule.id) || b.ruleVersion !== resolved.rule.version ||
+                const entry = group.entries[index]!;
+                const validate = (bases: NonNullable<typeof admitted.deduction>["appliedJurisdictionWageBases"], amount: Money) => {
+                  const rows = bases.filter(b => b.jurisdiction === group.jurisdiction && b.regime === regime);
+                  const b = rows[0];
+                  if (rows.length !== 1 || !b || b.ruleId !== String(resolved.rule.id) || b.ruleVersion !== resolved.rule.version ||
                     !b.legalPlanSourceId.trim() || !b.legalPlanSourceVersion.trim() || b.publishedAt > b.knownAt ||
                     b.publishedAt > context.asOf || b.knownAt > context.dataCutoff || b.knownAt > entry.at ||
                     b.effectiveFrom > entry.at || entry.at >= b.effectiveUntil || b.effectiveFrom >= b.effectiveUntil ||
-                    [b.before, b.exclusion, b.after].some(m => !(m instanceof Money) || m.isNegative() || !m.currency.equals(d.gross.currency) || !m.amount.fitsScale(2)) ||
-                    b.before.compare(d.gross) > 0 || b.exclusion.compare(d.employeeAmount) > 0 || !b.before.minus(b.exclusion).equals(b.after))
-                  throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE", message: `Original source-qualified ${regime} health wage base is missing or mismatched.`, entityType: "tax_execution" });
-                for (const value of [b.publishedAt, b.knownAt, b.effectiveFrom, b.effectiveUntil]) instant(value);
-                return b.after;
+                    [b.before, b.exclusion, b.after].some(m => !(m instanceof Money) || m.isNegative() || !m.currency.equals(entry.income.wages.currency) || !m.amount.fitsScale(2)) ||
+                    b.before.compare(entry.income.wages) > 0 || b.exclusion.compare(amount) > 0 || !b.before.minus(b.exclusion).equals(b.after))
+                    throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE", message: `Original source-qualified ${regime} health wage base is missing or mismatched.`, entityType: "tax_execution" });
+                  for (const value of [b.publishedAt, b.knownAt, b.effectiveFrom, b.effectiveUntil]) instant(value);
+                  return b;
+                };
+                const premium = admitted.deduction && validate(admitted.deduction.appliedJurisdictionWageBases, admitted.deduction.employeeAmount);
+                const fsa = admitted.fsa && validate(admitted.fsa.wageBases, admitted.fsa.amount);
+                if (!admitted.valid || premium && fsa && !premium.after.equals(fsa.before))
+                  throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE", message: "Incomplete or inconsistent ordered premium and FSA exclusions.", entityType: "tax_execution" });
+                if (fsa && admitted.fsa) {
+                  const paycheck = admitted.fsa;
+                  const first = premium ?? fsa;
+                  const fact = paycheck.wageBaseFacts.find(row => row.jurisdiction === first.jurisdiction && row.regime === regime);
+                  const treatment = fact?.existingContributionTreatment;
+                  const rows = treatment?.rows ?? [];
+                  const byId = new Map(rows.map(row => [row.contributionId, row]));
+                  const reconciles = (treatment === undefined || treatment.ruleVersion === resolved.rule.version) &&
+                    rows.length === paycheck.contributions.length && byId.size === rows.length &&
+                    paycheck.contributions.every(contribution => {
+                      const row = byId.get(contribution.id);
+                      return row !== undefined && contribution.amount.equals(row.amount) &&
+                        row.exclusion instanceof Money && row.exclusion.currency.equals(contribution.amount.currency) &&
+                        row.exclusion.amount.fitsScale(2) && !row.exclusion.isNegative() && row.exclusion.compare(row.amount) <= 0;
+                    });
+                  if (!reconciles || !entry.income.wages.minus(rows.reduce((sum, row) => sum.plus(row.exclusion), zero())).equals(first.before))
+                    throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_LEGAL_BASE_INCOMPLETE",
+                      message: `Original source-qualified ${regime} health wage base is missing exact existing contribution treatment.`,
+                      entityType: "tax_execution" });
+                }
+                return fsa?.after ?? premium?.after;
               };
               const incomes = group.entries.map((entry, index) => {
                 const wageBase = resolved.rule.income === undefined ? undefined : healthBase(index, "income");
@@ -389,10 +435,10 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                   (key === "wages" ? wageBase ?? value : key === "taxableInterest" && group.jurisdiction !== "US:FEDERAL" ? value.minus(entry.exemptStateLocalInterest ?? zero()) : value).times(decimal(entry.allocation))]))) as unknown as TaxIncomeFacts;
               });
               // A missing income component still cannot waive health source admission.
-              if (health.some(h => h.required && h.deduction === undefined)) throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_SOURCE_INCOMPLETE", message: "Original payroll health source or posted evidence is unavailable.", entityType: "tax_execution" });
-              const healthContributionIds = new Set(health.flatMap(h => h.deduction?.contributions.map(c => c.id) ?? []));
+              if (health.some(h => h.required && !h.valid)) throw new ValidationError({ severity: "error", code: "PAYROLL_HEALTH_SOURCE_INCOMPLETE", message: "Original payroll health source or posted evidence is unavailable.", entityType: "tax_execution" });
+              const healthContributionIds = new Set(health.flatMap(h => (h.fsa?.contributions ?? h.deduction?.contributions ?? []).map(c => c.id)));
               const compositeContributionIds = new Set(health.flatMap(h =>
-                h.composite ? h.deduction?.contributions.map(c => c.id) ?? [] : []));
+                (h.fsa?.contributions ?? (h.composite ? h.deduction?.contributions : undefined) ?? []).map(c => c.id)));
               let income = sumIncome(incomes);
               if (group.jurisdiction === "US:FEDERAL") {
                 const people = new Set(group.entries.map(entry => sources.get(entry.sourceId)?.ownerId));

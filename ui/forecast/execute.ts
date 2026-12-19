@@ -12,7 +12,7 @@ type TransportedSource = NonNullable<EvidenceWorkerRequest["source"]>;
 let source: { readonly basis: HouseholdEvidenceProof; readonly model: TransportedSource["model"];
   readonly diagnosticCatalogs: TransportedSource["diagnosticCatalogs"]; readonly assertProof: () => void } | undefined;
 let generatedBasis: HouseholdEvidenceProof | undefined;
-let generatedDebtBasis: HouseholdEvidenceProof | undefined;
+let generatedSourceBasis: HouseholdEvidenceProof | undefined;
 
 /** Restore/checkpoint validation and financial replay stay off the UI thread.
  * The worker owns only one source and returns small exact read models. */
@@ -26,11 +26,11 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   if (message.operation === "baseline_forecast" || message.operation === "scenario_comparison" || message.operation === "major_asset_debt_comparison") {
     source = undefined;
     generatedBasis = undefined;
-    generatedDebtBasis = undefined;
+    generatedSourceBasis = undefined;
     const response = calculate(message, clock);
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
-      if (response.result.requiresConsumerDebtObservation) generatedDebtBasis = generatedBasis;
+      if (response.result.requiresConsumerDebtObservation || response.result.requiresHealthSourceObservation) generatedSourceBasis = generatedBasis;
     }
     return response;
   }
@@ -53,16 +53,22 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   let verification: EvidenceWorkerResponse["verification"];
   let boundSource: typeof source;
   let reobserveProgress: (() => void) | undefined;
+  let sourceObservationFailed = false;
+  const reobserve = () => {
+    if (sourceObservationFailed) throw new Error("Selected source qualification failed during progress");
+    try { reobserveProgress?.(); }
+    catch (error) { sourceObservationFailed = true; throw error; }
+  };
   const report = (phase: Extract<EvidenceWorkerResponse, { outcome: "progress" }>["phase"], measurements?: EvidenceWorkerResponse["measurements"]) => {
     const heap = sampledJsHeapBytes();
     if (!progress) return;
     const event = { ...boundary, outcome: "progress" as const, phase, ownership, sourceIdentityMatched,
       ...(verification ? { verification } : {}), ...(heap === undefined ? {} : { workerHeapBytes: heap }),
       ...(measurements ? { measurements } : {}), ...timing() };
-    reobserveProgress?.();
+    reobserve();
     try { progress(event); }
     catch { /* Telemetry cannot change evidence execution. */ }
-    reobserveProgress?.();
+    reobserve();
   };
   try {
     // Bind the bounded request and the actual retained or transported source
@@ -91,11 +97,18 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
         entries: diagnosticCatalogs.entries.map(entry => ({ ...entry })) };
       boundSource = source = { basis, assertProof, model: structuredClone(model), diagnosticCatalogs: catalogs };
     }
-    started = now();
-    if (boundSource && boundSource.basis === generatedDebtBasis) {
+    // A real worker message crosses a structured-clone boundary. Match the
+    // complete immutable wire proof, including its integrity and version,
+    // rather than requiring object identity with this worker's last output.
+    if (boundSource && generatedSourceBasis !== undefined &&
+        boundSource.basis.version === generatedSourceBasis.version && boundSource.basis.encoded === generatedSourceBasis.encoded &&
+        boundSource.basis.integrity === generatedSourceBasis.integrity) {
       const { basis, model, assertProof } = boundSource;
       reobserveProgress = () => { assertProof(); restoreHouseholdForecastEvidence(basis, model); };
     }
+    reobserve();
+    started = now();
+    reobserve();
     report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;
@@ -130,7 +143,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
     assertProof();
     if (reobserveProgress === undefined) restoreHouseholdForecastEvidence(basis, model);
-    else reobserveProgress();
+    else reobserve();
     assertProof();
     return response;
   } catch {

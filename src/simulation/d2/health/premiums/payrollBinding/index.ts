@@ -51,7 +51,8 @@ const incompleteHouseholdHealth = (): never => failValidation({
 /** The independent publisher selects its active revision at the queried cutoff.
  * The archived digest binds that revision's exact occurrence data, including
  * legal bases, without storing the quote or legal inputs on each posting. */
-export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSource, context: HouseholdBankEventContext) {
+export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSource, context: HouseholdBankEventContext,
+  composition?: "fsa_payroll") {
   try {
     const provider = householdProviders.get(source.publisherId);
     const response = provider?.readActiveOriginal(immutableConfiguration({ sourceId: source.sourceId, context }));
@@ -68,12 +69,14 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
         binding.bankAccountId !== context.bankAccountId || binding.dueAt !== context.eventAt ||
         binding.transactionId !== context.eventId || context.direction !== "credit")
       return incompleteHouseholdHealth();
+    const proposals = proposePremiums(premiumRequest).proposals;
     const { intents } = inspectPayrollPremiumBindings({
-      context, proposals: proposePremiums(premiumRequest).proposals, bindings: [binding],
+      context, proposals, bindings: [binding],
       originals: { premiumRequest: () => premiumRequest, payroll: () => payroll, legalBases: () => legalBases },
-    }, true);
+    }, payroll.bankOwnerId === context.householdId);
     const intent = intents[0];
-    if (intents.length !== 1 || !intent || intent.legalBaseCandidate.status !== "documented_conditional")
+    if (intents.length !== 1 || !intent ||
+        intent.legalBaseCandidate.status !== "documented_conditional" && composition !== "fsa_payroll")
       return incompleteHouseholdHealth();
     const employeeAmount = intent.proposedCashPayDeduction.amount;
     const expenseId = domainId("expense", original.expenseId);
@@ -98,9 +101,13 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
       version: "payroll-health-deduction/v1", source: binding, at: binding.dueAt, gross: payroll.gross,
       employeeAmount, employerAmount: intent.employerSubsidy, expenseId, contributions: payroll.contributions,
       withholding: payroll.withholding.map(({ election, amount }) => ({ electionId: election.id, jurisdiction: election.jurisdiction, amount })),
-      deductionInventory: payroll.deductionInventory, appliedJurisdictionWageBases: intent.legalBaseCandidate.appliedBases,
+      deductionInventory: payroll.deductionInventory, appliedJurisdictionWageBases: intent.legalBaseCandidate.status === "documented_conditional"
+        ? intent.legalBaseCandidate.appliedBases : [],
     } };
-    return immutableConfiguration({ witness, transaction, payrollHealth, context, payrollHealthCommitCutoff: {
+    return immutableConfiguration({ witness, transaction, payrollHealth, employmentId: payroll.employmentId,
+      premiumProposal: proposals.find(proposal => proposal.operationId === intent.premiumOperationId)!,
+      withholdingOriginals: payroll.withholding,
+      bankOwnerId: payroll.bankOwnerId, context, payrollHealthCommitCutoff: {
       asOf: original.event.asOf, dataCutoff: original.event.dataCutoff,
     }, requiredFamilies: ["wage", "payroll_health"] as const });
   } catch {
@@ -110,10 +117,10 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
 
 export function registerHouseholdPayrollHealthProvider(provider: HouseholdPayrollHealthProvider): void {
   const { publisherId } = provider;
-  registerHouseholdEconomicOriginalAuthority("payroll_health", publisherId, { qualify: (reference, context) => {
+  registerHouseholdEconomicOriginalAuthority("payroll_health", publisherId, { qualify: (reference, context, composition) => {
     try {
       const result = qualifyHouseholdPayrollHealth({ version: "household-payroll-health-source/v1",
-        publisherId, sourceId: reference.sourceId }, context);
+        publisherId, sourceId: reference.sourceId }, context, composition);
       return same(reference, result.witness.original) ? result : undefined;
     } catch { return undefined; }
   } });

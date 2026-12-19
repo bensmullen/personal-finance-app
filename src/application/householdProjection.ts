@@ -42,6 +42,10 @@ import {
 import type { CalculationTraceRef } from "../lineage/index.js";
 import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } from "../lineage/index.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
+import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
+import { selectScenario } from "./compiler/scenarioSelection.js";
+import { observeFsaCashRunSources, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../simulation/d2/integration/fsaCash/index.js";
+import { objects } from "./compiler/shared.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { restoreHouseholdParticipant } from "../simulation/r3/participantCodec.js";
@@ -49,6 +53,7 @@ import { instant } from "../time/index.js";
 import { Currency, Money } from "../values/index.js";
 import {
   compileHouseholdProjection,
+  selectedHealthOpeningFailure,
   type CompiledHouseholdProjection,
   type HouseholdProjectionCompilerRequest,
 } from "./compiler/householdProjection.js";
@@ -81,6 +86,7 @@ type HouseholdOutputCapabilities = ForecastOutputCapabilities | import("../simul
 type HouseholdDiagnostic = ForecastDiagnostic<ValidationIssue | CapabilityDiagnostic | import("../simulation/tax/contracts.js").TaxCapabilityDiagnostic>;
 
 export interface PersonalHouseholdSessionExecutionConfiguration {
+  readonly fsaCashSource?: FsaCashRunReference;
   readonly openingMode?: HouseholdProjectionCompilerRequest["openingMode"];
   readonly forecastLawPolicy?: "projected_current_law";
   readonly taxSettlementSetup?: TaxForecastSettlementSetup;
@@ -127,6 +133,7 @@ export const createHouseholdForecastRequest = (
     dataCutoff: configuration.dataCutoff,
     runIdentity,
     compiler: Object.freeze({
+      ...(configuration.fsaCashSource === undefined ? {} : { fsaCashSource: immutableConfiguration(configuration.fsaCashSource) }),
       ...(configuration.openingMode === undefined ? {} : { openingMode: configuration.openingMode }),
       ...(configuration.forecastLawPolicy === undefined ? {} : { forecastLawPolicy: configuration.forecastLawPolicy }),
       ...(configuration.taxSettlementSetup === undefined ? {} : { tax: compileForecastTaxSettlements(configuration.taxSettlementSetup, configuration.simulationStart, configuration.simulationEnd) }),
@@ -204,7 +211,8 @@ function validateForecastBoundary(compiler: HouseholdProjectionCompilerRequest, 
 }
 
 function forecastExecutable(compiled: CompiledHouseholdProjection, model: PortableModelEnvelope,
-  compiler: HouseholdProjectionCompilerRequest, template: ForecastTemplate, runIdentity: string, resolved?: ResolvedScenario): ExecutableHouseholdProjection {
+  compiler: HouseholdProjectionCompilerRequest, template: ForecastTemplate, runIdentity: string, resolved?: ResolvedScenario,
+  selectedFsaRun?: SelectedFsaRunBinding): ExecutableHouseholdProjection {
   const selectedScenario = resolved?.scenario.scenarioId ?? scenarioId(compiled.scenarioIdentity);
   const sources = compiled.consumerDebtSources ?? [];
   if (compiler.openingMode === "b1-historical-opening/v1") {
@@ -233,7 +241,7 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     rejectConsumerDebtSource("Selected scenario lacks matching revolving debt original references");
   const helocs = selectedRevolving.filter(row => row.family === "heloc");
   const cards = selectedRevolving.filter(row => row.family === "credit_card");
-  const executable = { ...selected,
+  const withDebt = { ...selected,
     ...(selected.liabilityInput === undefined || sources.length === 0 ? {} : {
       liabilityInput: bindConsumerFixedLoans(selected.liabilityInput, sources, run),
     }),
@@ -242,6 +250,8 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
       ...(cards.length === 0 ? [] : [createConsumerCardOriginalParticipant({ bindings: cards, run })]),
     ] }),
   };
+  const executable = compiler.fsaCashSource === undefined ? withDebt
+    : bindFsaCashForRun(model, compiler.fsaCashSource, withDebt, createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }), selectedFsaRun);
   if (!executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined)) return executable;
   const sourceFingerprint = modeledPayrollKey({ model, compiler, resolved, runIdentity, template: {
     asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
@@ -280,13 +290,14 @@ const replayModelSignature = (value: ExecutableHouseholdProjection) => modeledPa
 // Only reconstructed signatures are cached, never a second model or per-month
 // histories. Every read recomputes the independent model fingerprint first.
 const requalifiedModels = new Map<string, string>();
+const requalifiedHealthParticipants = new WeakSet<object>();
 registerModeledPayrollReplayAuthority("application-household/v1", (basis, executable, context, independentSource, taxReference) => {
   const model = independentSource as PortableModelEnvelope;
   const payload = basis.payload as ForecastPayrollPayload;
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
   if (!model?.objects || !payload || !payload.request?.compiler ||
     payload.modelFingerprint !== modeledPayrollKey(model) || payload.contextFingerprint !== modeledPayrollKey(context) ||
-    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable)) || payload.manifest.length > 1200 ||
+    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined) || payload.manifest.length > 1200 ||
     canonicalSerialize(payload.manifest) !== canonicalSerialize(payrollManifest(executable)) ||
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
@@ -297,11 +308,20 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   // Only cold transports require a fresh independent model reconstruction.
   const alreadyIssued = (executable.cashFlowInput?.incomes ?? []).every(stream =>
     stream.modeledPayroll === undefined || issuedForecastSalaries.has(stream.modeledPayroll));
-  if (taxReference === undefined && alreadyIssued && requalifiedModels.get(key) === replayModelSignature(executable)) return executable;
+  const healthParticipants = executable.participants?.filter(ownsRunBoundFsaCash) ?? [];
+  const healthIssued = payload.request.compiler.fsaCashSource === undefined ||
+    healthParticipants.length > 0 && healthParticipants.every(participant => requalifiedHealthParticipants.has(participant));
+  if (taxReference === undefined && alreadyIssued && healthIssued &&
+      requalifiedModels.get(key) === replayModelSignature(executable)) {
+    observeFsaCashRunSources(executable.participants, context);
+    return executable;
+  }
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
-  const compiled = compileHouseholdProjection(model, payload.request.compiler);
+  if (selectedHealthOpeningFailure(model, payload.request.compiler) !== undefined) return mismatch();
+  const selectedFsaRun = qualifySelectedFsaRun(model, payload.request.compiler.fsaCashSource, context);
+  const compiled = compileHouseholdProjection(model, payload.request.compiler, undefined, selectedFsaRun);
   if (compiled.status !== "compiled") return mismatch();
-  const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved);
+  const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved, selectedFsaRun);
   if (taxReference !== undefined) {
     const { index, id, version, codec, inputFingerprint } = taxReference;
     const tax = current.participants?.[index];
@@ -328,6 +348,8 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     replayModelSignature(reconstructed) !== signature) mismatch();
   if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
   requalifiedModels.set(key, signature);
+  for (const participant of [...healthParticipants, ...(reconstructed.participants?.filter(ownsRunBoundFsaCash) ?? [])])
+    requalifiedHealthParticipants.add(participant);
   if (payload.manifest.length === 0) {
     return reconstructed;
   }
@@ -351,8 +373,13 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
 /** Application-owned restore entry: the model is supplied independently of the
  * portable proposal. Legacy artifacts do not require it. */
 export const restoreHouseholdForecastEvidence = (artifact: unknown, model?: PortableModelEnvelope,
-  observer?: import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver) =>
-  restorePortableHouseholdReplayArtifact(artifact, observer, model);
+  observer?: import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver) => {
+  const restored = restorePortableHouseholdReplayArtifact(artifact, observer, model);
+  if (model && objects(model, "Insurance").some(row => row.insurance_type === "health") &&
+      !restored.replay.kernel.executable.participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: canonical health policy selection is absent");
+  return restored;
+};
 export interface HouseholdMoneyReadModel {
   readonly amount: string;
   readonly currency: string;
@@ -463,6 +490,7 @@ export type PersonalHouseholdForecastReadModel =
       readonly scope: "household";
       readonly status: "completed" | "incomplete";
       readonly requiresConsumerDebtObservation?: true;
+      readonly requiresHealthSourceObservation?: true;
       readonly projectedLaw?: CompiledHouseholdProjection["projectedLaw"];
       readonly diagnosticCatalogs?: ForecastCatalogTable;
       readonly points: readonly HouseholdForecastPoint[];
@@ -685,10 +713,28 @@ export function compileHouseholdKernelForRun(
   compiler: HouseholdProjectionCompilerRequest,
   runContext: RunContext,
 ): CompileResult<{ readonly executable: ExecutableHouseholdProjection; readonly kernel: ReturnType<typeof compileHouseholdKernel> }> {
-  const result = compileHouseholdProjection(model, compiler);
-  if (result.status !== "compiled") return result;
   try {
     const context = createRunContext({ ...runContext, runId: runId(runContext.runId), scenarioId: scenarioId(runContext.scenarioId) });
+    if (compiler.fsaCashSource !== undefined) {
+      validateForecastBoundary(compiler, context);
+      const openingFailure = selectedHealthOpeningFailure(model, compiler);
+      if (openingFailure !== undefined) return openingFailure;
+    }
+    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
+      const selection = boundary(compiler);
+      const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
+        ...(selection?.scenarioId === undefined ? {} : { scenarioId: selection.scenarioId }),
+        ...(selection === undefined ? {} : { simulationStart: selection.simulationStart, simulationEnd: selection.simulationEnd }),
+      });
+      if (root.status !== "compiled") return root;
+      if (root.value.id !== context.scenarioId) return { status: "invalid_model", diagnostics: [{
+        severity: "error", code: "HOUSEHOLD_RUN_CONTEXT_MISMATCH", entityType: "household_projection",
+        message: "Run context must match the compiled scenario.",
+      }] };
+    }
+    const selectedFsaRun = qualifySelectedFsaRun(model, compiler.fsaCashSource, context);
+    const result = compileHouseholdProjection(model, compiler, undefined, selectedFsaRun);
+    if (result.status !== "compiled") return result;
     validateForecastBoundary(compiler, context);
     if (result.value.scenarioIdentity !== context.scenarioId) {
       throw new ValidationError({
@@ -696,7 +742,7 @@ export function compileHouseholdKernelForRun(
         message: "Run context must match the compiled scenario.",
       });
     }
-    const executable = forecastExecutable(result.value, model, compiler, context, context.runId);
+    const executable = forecastExecutable(result.value, model, compiler, context, context.runId, undefined, selectedFsaRun);
     const kernel = result.value.executionKernel === undefined
       ? compileHouseholdKernel(executable, context.simulationStart)
       : applyHouseholdExecutionOverlay(result.value.executionKernel, executable);
@@ -937,6 +983,7 @@ const toReadModel = (
     scope: "household",
     status: result.status,
     ...(modeledPayroll?.version === "b1-household-model-replay/v1" ? { requiresConsumerDebtObservation: true as const } : {}),
+    ...(result.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash) ? { requiresHealthSourceObservation: true as const } : {}),
     diagnosticCatalogs: transport.table(),
     requestedHorizon: result.requestedHorizon,
     ...(result.reachedThrough === undefined
@@ -1059,7 +1106,37 @@ const executeInternal = (
                   },
                 }),
           });
-    const compiledResult = compileHouseholdProjection(model, compiler, observer);
+    const buildTemplate = () => ({
+      asOf: instant(`${request.asOf}T00:00:00.000Z`),
+      dataCutoff: instant(`${request.dataCutoff}T00:00:00.000Z`),
+      simulationStart: instant(`${selected.simulationStart}T00:00:00.000Z`),
+      simulationEnd: instant(`${selected.simulationEnd}T00:00:00.000Z`),
+      baseCurrency: Currency.of(selected.baseCurrency),
+    });
+    let selectedFsaRun: SelectedFsaRunBinding | undefined;
+    if (compiler.fsaCashSource !== undefined) {
+      validateForecastBoundary(compiler, buildTemplate());
+      const openingFailure = selectedHealthOpeningFailure(model, compiler);
+      if (openingFailure !== undefined) return {
+        read: Object.freeze({ scope: "household", status: "unavailable",
+          message: openingFailure.diagnostics.map(item => item.message).join("; "), diagnostics: openingFailure.diagnostics }),
+      };
+    }
+    if (compiler.fsaCashSource !== undefined && compiler.fsaCashSource.version !== "fsa-cash-run-reference/v1") {
+      const rootScenario = boundary(compiler)?.scenarioId;
+      const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
+        ...(rootScenario === undefined ? {} : { scenarioId: rootScenario }),
+        simulationStart: selected.simulationStart, simulationEnd: selected.simulationEnd });
+      if (root.status !== "compiled") return {
+        read: Object.freeze({ scope: "household", status: "unavailable", message: root.diagnostics.map(item => item.message).join("; "),
+          diagnostics: root.diagnostics }),
+      };
+      const template = buildTemplate();
+      selectedFsaRun = qualifySelectedFsaRun(model, compiler.fsaCashSource, createRunContext({
+        ...template, runId: runId(request.runIdentity), scenarioId: resolved?.scenario.scenarioId ?? scenarioId(root.value.id),
+      }));
+    }
+    const compiledResult = compileHouseholdProjection(model, compiler, observer, selectedFsaRun);
     if (compiledResult.status !== "compiled")
       return {
         read: Object.freeze({
@@ -1072,28 +1149,23 @@ const executeInternal = (
         }),
       };
     const compiled = compiledResult.value;
-    const template = {
-      asOf: instant(`${request.asOf}T00:00:00.000Z`),
-      dataCutoff: instant(`${request.dataCutoff}T00:00:00.000Z`),
-      simulationStart: instant(`${selected.simulationStart}T00:00:00.000Z`),
-      simulationEnd: instant(`${selected.simulationEnd}T00:00:00.000Z`),
-      baseCurrency: Currency.of(selected.baseCurrency),
-    };
+    const template = buildTemplate();
     validateForecastBoundary(compiler, template);
     const context = createRunContext({
       runId: runId(request.runIdentity),
       scenarioId: resolved?.scenario.scenarioId ?? scenarioId(compiled.scenarioIdentity),
       ...template,
     });
-    const executable = forecastExecutable(compiled, model, compiler, context, context.runId, resolved);
+    const executable = forecastExecutable(compiled, model, compiler, context, context.runId, resolved, selectedFsaRun);
     const kernel = executable.executionKernel === undefined
       ? compileHouseholdKernel(executable, context.simulationStart)
       : executable.executionKernel;
     const result = runHouseholdForecastSummary({ kernel, overlay: executable, runContext: context }, observer);
     const manifest = payrollManifest(executable);
     const boundDebt = hasBoundConsumerDebt(executable);
-    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt ? undefined : immutableConfiguration({
-      version: boundDebt ? "b1-household-model-replay/v1" : "modeled-payroll-replay/v1", issuer: "application-household/v1", payload: {
+    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt && compiler.fsaCashSource === undefined ? undefined : immutableConfiguration({
+      version: boundDebt ? "b1-household-model-replay/v1" : compiler.fsaCashSource === undefined ? "modeled-payroll-replay/v1" : "health-household-model-replay/v1",
+      issuer: "application-household/v1", payload: {
         modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler },
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,
       },
