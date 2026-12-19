@@ -1,15 +1,132 @@
 import { existsSync, linkSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { call, primary, publication, repair, setupMediator, update, worker } from "./fixtures/goalFramework/mediator/harness.js";
 
 describe("offline V3 mutation mediator", () => {
+  it("cross-checks authenticated ref responses with the original Git policy before and after publication", async () => {
+    const f = setupMediator();
+    const entry = fileURLToPath(new URL("../tools/codex/goal-framework/mutation-mediator.py", import.meta.url));
+    const probe = fileURLToPath(new URL("./fixtures/goalFramework/mediator/ref-evidence.py", import.meta.url));
+    const checkRefs = () => {
+      const child = spawnSync("/usr/bin/python3", ["-I", "-B", probe, entry, f.policy, f.config], {
+        env: { PATH: "/usr/bin:/bin", LC_ALL: "C", GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0" }, encoding: "utf8", timeout: 20_000, maxBuffer: 4096,
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.stderr).toBe("");
+      expect(child.status).toBe(0);
+    };
+    try {
+      const before = f.observe();
+      checkRefs();
+      expect(f.observe()).toEqual(before);
+      const prepared = await f.prepare();
+      expect(prepared.status).toBe("prepared");
+      for (const [index, operation] of publication.entries()) {
+        expect(await f.invoke(call(operation, index + 1, prepared.authorization))).toMatchObject({ status: "applied" });
+      }
+      expect(await f.close(prepared.authorization)).toMatchObject({ status: "published" });
+      f.configure("amended", f.pointer().sha256);
+      const published = f.observe();
+      const receipt = f.pointer();
+      checkRefs();
+      expect(f.observe()).toEqual(published);
+      expect(f.pointer()).toEqual(receipt);
+    } finally {
+      await f.dispose();
+    }
+  }, 60_000);
+
+  it("checks delegated scope against the actual V3 parser before admitting any changed paths or policy", () => {
+    const entry = fileURLToPath(new URL("../tools/codex/goal-framework/mutation-mediator.py", import.meta.url));
+    const policy = fileURLToPath(new URL("../.codex/hooks/pfm-policy.py", import.meta.url));
+    const source = `
+import importlib.util
+import os
+from pathlib import Path
+import sys
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+mediator = load('mediator', sys.argv[1])
+policy = load('policy', sys.argv[2])
+body = '''PFM_TASK_V3
+TASK_KIND: product
+TARGET_BRANCH: codex/mediator-fixture
+DEPENDENCY_POLICY: locked
+
+ALLOWED_PATHS:
+- src/primary.ts
+
+OBJECTIVE:
+Fixture change.
+
+ACCEPTANCE:
+Fixture acceptance.
+'''
+scope = {'dependencyPolicy': 'locked', 'taskKind': 'product', 'paths': ['src/primary.ts']}
+errors, values, paths = policy.validate_task(body)
+assert not errors, errors
+mediator.verify_delegated_scope(scope, values, paths)
+for changed in [body.replace('src/primary.ts', 'src/**'), body.replace('locked', 'manifest_edit'),
+                body.replace('TASK_KIND: product', 'TASK_KIND: repair')]:
+    errors, values, paths = policy.validate_task(changed)
+    assert not errors, errors
+    try:
+        mediator.verify_delegated_scope(scope, values, paths)
+    except mediator.Hold as error:
+        assert str(error) == 'MEDIATOR_DELEGATION_SCOPE_CHANGED'
+    else:
+        raise AssertionError('Changed scope accepted')
+delegation = dict(scope, inputDigest='a' * 64, activationBinding='b' * 64, controlRoot='/private-control',
+                  implementationUid=os.getuid() + 1001, reviewUid=os.getuid() + 1002, revision=1,
+                  goal={'issue': 10, 'revision': 1, 'control': 'c' * 64}, lineage='fixture-lineage',
+                  maxRepairs=1, maxWorkerTurns=2, hostFiles={})
+for altered, expected in [(dict(delegation, maxRepairs=2), 'MEDIATOR_DELEGATION_UNVERIFIED'),
+                          (dict(delegation, reviewUid=delegation['implementationUid']), 'MEDIATOR_DELEGATION_UNVERIFIED'),
+                          (delegation, 'MEDIATOR_DELEGATION_HOST_UNVERIFIED')]:
+    try:
+        mediator.native_initial_delegation({'delegation': altered}, {}, Path('/fixture-target'))
+    except mediator.Hold as error:
+        assert str(error) == expected
+    else:
+        raise AssertionError('Unverified delegation accepted')
+`;
+    const child = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", source, entry, policy], {
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.stderr).toBe("");
+    expect(child.status).toBe(0);
+  });
+  it("refuses to promote a disposable fixture to native authority", async () => {
+    const f = setupMediator();
+    try {
+      const before = f.observe();
+      expect(await f.invokeNative({ method: "prepare", ...worker })).toMatchObject({ status: "held" });
+      const config = JSON.parse(readFileSync(f.config, "utf8"));
+      writeFileSync(f.config, JSON.stringify({ ...config, profile: "native-local" }));
+      expect(await f.invokeNative({ method: "prepare", ...worker })).toMatchObject({ status: "held" });
+      expect(await f.prepare()).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(before);
+      expect(existsSync(f.draftReceipt)).toBe(false);
+    } finally {
+      await f.dispose();
+    }
+  }, 20_000);
+
   it("reads back the actual first call, publishes one draft, and binds a fresh repair to the closed receipt", async () => {
     const f = setupMediator();
     try {
       const prepared = await f.prepare();
       expect(prepared.status).toBe("prepared");
       const first = prepared.authorization;
+      const baseConfig = f.gitRoot("config", "--local", "--list").split("\n");
       expect(f.receipt()).toMatchObject({ ACTIVE: false, PREPARED: true });
       for (const [index, operation] of publication.entries()) {
         expect(await f.invoke(call(operation, index + 1, first))).toEqual({
@@ -25,6 +142,10 @@ describe("offline V3 mutation mediator", () => {
         STOP_DISPOSITION: "published", ADMISSION_TOOL_USE_ID: "call-1" });
       const draft = readFileSync(f.draftReceipt, "utf8");
       expect(JSON.parse(draft)).toMatchObject({ number: 1, base: "main", head: "codex/mediator-fixture", draft: true });
+      const pushedConfig = f.gitRoot("config", "--local", "--list").split("\n");
+      const nonTracking = (line: string) => !line.startsWith("branch.codex/mediator-fixture.");
+      expect(pushedConfig.filter(nonTracking)).toEqual(baseConfig.filter(nonTracking));
+      expect(pushedConfig.some((line: string) => line.startsWith("credential."))).toBe(false);
 
       f.configure("amended", f.pointer().sha256);
       const second = await f.prepare(repair);
@@ -42,10 +163,24 @@ describe("offline V3 mutation mediator", () => {
       expect(f.receipt()).toMatchObject({ MEDIATOR: { transport: repair }, STOP_DISPOSITION: "published" });
       expect(f.observe()).toMatchObject({ worktree: "", content: "repaired\n" });
       expect(readFileSync(f.draftReceipt, "utf8")).toBe(draft);
+      expect(f.gitRoot("config", "--local", "--list").split("\n")).toEqual(pushedConfig);
     } finally {
       await f.dispose();
     }
   }, 40_000);
+
+  it("refuses persisted even allowlisted Git credential helpers before preparation", async () => {
+    const f = setupMediator();
+    try {
+      f.gitRoot("config", "credential.https://github.com.helper", "!/usr/local/bin/gh auth git-credential");
+      const before = f.observe();
+      expect(await f.prepare()).toMatchObject({ status: "held" });
+      expect(f.observe()).toEqual(before);
+      expect(existsSync(f.draftReceipt)).toBe(false);
+    } finally {
+      await f.dispose();
+    }
+  });
 
   it("cannot treat an unwritten or active partial task as published", async () => {
     const f = setupMediator();

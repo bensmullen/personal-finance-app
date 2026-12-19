@@ -596,6 +596,72 @@ export function openResourceLedger({ directory, ledgerId, initialize = false, po
           actual: run.actual ?? null, actual_profile_status, billed: run.final, liability: liability(run) };
       });
     },
+    // The foreground supervisor may recognize terminal, conservatively
+    // charged runs from its own current canary. This read never settles a
+    // bill, changes a fence, or grants admission to the next reservation.
+    supervisedReady({ pendingTerminalIds = [], currentReservationId = null, subject = null } = {}) {
+      return transaction((state, now) => {
+        const pending = new Set(pendingTerminalIds);
+        return [...state.runs.values()].every((run) => {
+          const reservation = run.reservation;
+          if (reservation.id === currentReservationId) {
+            return run.status === 'ambiguous' && now < resourceTime(reservation.expires_at);
+          }
+          if (run.status !== 'terminal') return false;
+          if (run.final !== null) return true;
+          const limits = reservation.limits;
+          const pool = policy.pools.find(({ pool_id }) => pool_id === limits.pool_id);
+          const epoch = state.pools.get(limits.pool_id)?.account_epoch ?? pool?.initial_epoch;
+          return pending.has(reservation.id) && run.pilot === true && run.parent === null &&
+            run.fence === 'gf-supervised-exec' && run.outcome === 'completed' && run.start_acknowledged === true &&
+            run.matches_profile === true && run.native !== null && limits.account_epoch === epoch &&
+            subject !== null && reservation.repository === subject.repository &&
+            reservation.task_issue === subject.issue && reservation.goal_issue === subject.goal.issue &&
+            reservation.goal_revision === subject.goal.revision && reservation.goal_control_digest === subject.goal.control &&
+            reservation.lineage_id === subject.lineage;
+        });
+      });
+    },
+    // Check the complete bounded foreground allowance against the same
+    // replayed pool, goal, task and host limits used by actual reservations.
+    // Future turns remain conditional. Their conservative terminal liabilities
+    // are included in the preview without creating native intents or ledger
+    // events. Each admitted turn still reserves atomically before its start.
+    previewSupervisedLineage(allocations) {
+      requireResource(Array.isArray(allocations) && allocations.length >= 2 && allocations.length <= 4,
+        'PILOT_LINEAGE_PLAN');
+      const approved = copy(allocations);
+      resourceAttest(verify, 'resource_pilot_lineage_plan', { allocations: approved, ledgerId });
+      return transaction((state, now) => {
+        const ids = new Set();
+        const first = approved[0];
+        for (const allocation of approved) {
+          const reservation = validateRecord(allocation.reservation, 'BUDGET_RESERVATION_V1');
+          const { operation, attempt, pilot, host, parent, fence, goal_key } = allocation;
+          requireResource(!ids.has(reservation.id) && !state.runs.has(reservation.id) && reservation.state === 'reserved' &&
+            pilot === true && parent === null && fence === 'gf-supervised-exec' &&
+            ['implementation', 'review'].includes(operation) && ['initial', 'repair'].includes(attempt) &&
+            goal_key === first.goal_key && fieldsMatch(reservation, first.reservation, ['repository', 'goal_issue', 'goal_revision',
+              'goal_control_digest', 'task_issue', 'lineage_id']) &&
+            reservation.max_admitted_model_calls === 1 && reservation.max_admitted_continuations === 0 &&
+            reservation.estimated_ceiling > 0 && reservation.limits.cleanup_reserve > 0 &&
+            resourceTime(reservation.created_at) <= now && now < resourceTime(reservation.expires_at) &&
+            resourceTime(reservation.limits.execution_deadline) > now, 'PILOT_LINEAGE_PLAN');
+          vector(host);
+          requireResource(host.cpu_millicores > 0 && host.memory_mib > 0 && host.processes > 0 && host.disk_mib > 0, 'HOST_ESTIMATE');
+          const run = { reservation, operation, attempt, pilot, host, parent, fence, goal_key, final: null, observed: 0 };
+          selectProfile(registry, reservation.runtime_profile_ref, reservation, operation, verify);
+          checkBudgetRevision(state, run, null, verify);
+          checkCapacity(state, run, policy, now);
+          ids.add(reservation.id);
+          state.runs.set(reservation.id, { ...run, status: 'terminal' });
+          for (const { budgets, key } of budgetScopes(state, run)) {
+            if (!budgets.has(key)) budgets.set(key, reservation);
+          }
+        }
+        return true;
+      });
+    },
     summary() {
       return transaction((state, now) => ({
         records: state.sequence,

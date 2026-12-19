@@ -164,34 +164,56 @@ def run_bounded(argv, cwd, env, reason, *, data=None, limit=128 * 1024, seconds=
         if data is not None:
             source.write(data)
             source.seek(0)
-        with subprocess.Popen(argv, cwd=cwd, env=env, stdin=source if data is not None else subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as child:
-            try:
-                with selectors.DefaultSelector() as streams:
-                    streams.register(child.stdout, selectors.EVENT_READ)
-                    streams.register(child.stderr, selectors.EVENT_READ)
-                    output = bytearray()
-                    used = 0
-                    deadline = time.monotonic() + seconds
-                    while streams.get_map():
-                        remaining = deadline - time.monotonic()
-                        require(remaining > 0, reason)
-                        for item, _ in streams.select(remaining):
-                            chunk = os.read(item.fd, 8192)
-                            used += len(chunk)
-                            require(used <= limit, reason)
-                            if not chunk:
-                                streams.unregister(item.fileobj)
-                            elif item.fileobj is child.stdout:
-                                output.extend(chunk)
-                require(child.wait(timeout=max(0.01, deadline - time.monotonic())) == 0, reason)
-                return bytes(output)
-            except BaseException:
+        child = subprocess.Popen(argv, cwd=cwd, env=env, stdin=source if data is not None else subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        try:
+            with selectors.DefaultSelector() as streams:
+                streams.register(child.stdout, selectors.EVENT_READ)
+                streams.register(child.stderr, selectors.EVENT_READ)
+                output = bytearray()
+                used = 0
+                deadline = time.monotonic() + seconds
+                while streams.get_map():
+                    remaining = deadline - time.monotonic()
+                    require(remaining > 0, reason)
+                    for item, _ in streams.select(remaining):
+                        chunk = os.read(item.fd, 8192)
+                        used += len(chunk)
+                        require(used <= limit, reason)
+                        if not chunk:
+                            streams.unregister(item.fileobj)
+                        elif item.fileobj is child.stdout:
+                            output.extend(chunk)
+            require(child.wait(timeout=max(0.01, deadline - time.monotonic())) == 0, reason)
+            require(group_drained(child.pid), 'PREPARATION_CLEANUP_UNKNOWN')
+            return bytes(output)
+        except BaseException:
+            # An unreaped child anchors the process group. Once it has been
+            # reaped, do not signal a PGID that might belong to another process.
+            if child.poll() is None:
                 try:
                     os.killpg(child.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                raise
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    raise Refused('PREPARATION_CLEANUP_UNKNOWN')
+            require(group_drained(child.pid), 'PREPARATION_CLEANUP_UNKNOWN')
+            raise
+        finally:
+            child.stdout.close()
+            child.stderr.close()
+
+
+def group_drained(group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
 
 
 def launch_arguments(request, body=None):
@@ -757,4 +779,8 @@ def main(argv=None, host=None):
 
 
 if __name__ == '__main__':
+    def interrupted(_number, _frame):
+        raise Refused('KICKOFF_INTERRUPTED')
+
+    signal.signal(signal.SIGTERM, interrupted)
     sys.exit(main())

@@ -175,7 +175,7 @@ function companionHistory(archive, publisher, subject, observationRef) {
   }));
 }
 
-function companionProof(companion, { pr }) {
+function companionProof(companion, { pr }, observation) {
   check(fields(companion.gates, gateNames) && fields(companion.related, relatedNames) &&
     gateNames.every((name) => Array.isArray(companion.gates[name]) &&
       (companion.status === 'HELD' ? companion.gates[name].length <= (shardCounts[name] ?? 1) :
@@ -187,6 +187,22 @@ function companionProof(companion, { pr }) {
     (companion.integration === null || (sha(companion.integration?.sha) && positive(companion.integration.job) &&
       same(companion.integration.parents ?? null, [pr.base, pr.head]))), 'COMPANION_PROOF_SHAPE');
   const unresolvedGates = gateNames.filter((name) => companion.gates[name].some((row) => row.issue || row.receipt_issue));
+  const aggregate = observation.evidence?.aggregate;
+  const explanation = companion.aggregate_failure;
+  if (explanation !== undefined) {
+    const { job, step, log_digest, gate, failed_job } = explanation;
+    const rows = companion.gates[gate];
+    check(fields(explanation, ['job', 'step', 'log_digest', 'gate', 'failed_job']) &&
+      gateNames.includes(gate) && !['unit', 'e2e'].includes(gate) && positive(step) && hash(log_digest) &&
+      observation.classification === 'REVIEW_FAILURE' && observation.source.conclusion === 'failure' &&
+      aggregate?.id === job && aggregate.conclusion === 'failure' && positive(failed_job) &&
+      companion.selection?.flags[gate] === true && rows?.length === 1 && rows[0].jobs?.length === 1 &&
+      rows[0].jobs[0].id === failed_job && rows[0].jobs[0].conclusion === 'failure' &&
+      !unresolvedGates.includes(gate) && observation.evidence.non_success.some((entry) =>
+        entry.id === failed_job && entry.name === rows[0].name && entry.conclusion === 'failure'), 'COMPANION_AGGREGATE_FAILURE');
+  }
+  check(companion.status !== 'PREPARED' || aggregate?.conclusion === 'success' || explanation !== undefined,
+    'COMPANION_AGGREGATE_FAILURE');
   const partial = companion.issues.length > 0 || unresolvedGates.length > 0 ||
     relatedNames.some((name) => companion.related[name].status !== 'COMPLETED');
   check(companion.status === 'HELD' || companion.status === (partial ? 'PARTIAL' : 'PREPARED'), 'COMPANION_STATUS');
@@ -248,7 +264,7 @@ export async function reviewIntake(approved, { token, fetcher = fetch, python = 
     observationRef = currentObservation(archive.observation, subject);
     if (archive.companionBytes !== undefined) {
       historical = companionHistory(archive, publisher, subject, observationRef);
-      proof = companionProof(archive.companion, subject);
+      proof = companionProof(archive.companion, subject, archive.observation);
     }
     saved = await savedIssue(provider, approved, subject.pr, { python, pythonPin }, checkTime);
     let final;

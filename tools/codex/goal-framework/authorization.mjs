@@ -26,15 +26,31 @@ const inspectionCode = /^(?:ISSUE_BOUND|ISSUE_LINE_ENDINGS|V3_MARKER|V3_SCALARS|
 export function verifyHostFile(path, expected, {
   executable = false, maxBytes = 128 * 1024 ** 2, deadline = performance.now() + 5000,
 } = {}) {
+  verifyPinnedFile(path, expected, { executable, maxBytes, deadline, hostIdentity: true });
+}
+
+// CI's already-running Node may be installed by a tool cache with ownership,
+// permissions or link counts that do not meet native host provisioning rules.
+// This observation is only for the credential-free foreground fixture. It
+// cannot select a different interpreter or confer native file authority.
+export function observeOfflineNodeExecutable(pin) {
+  requireResource(pin?.path === realpathSync(process.execPath), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
+  return verifyPinnedFile(pin.path, pin.digest, { executable: true, maxBytes: 512 * 1024 ** 2,
+    deadline: performance.now() + 5000, hostIdentity: false });
+}
+
+function verifyPinnedFile(path, expected, { executable, maxBytes, deadline, hostIdentity }) {
   requireResource(typeof path === 'string' && isAbsolute(path) && resolve(path) === path &&
     realpathSync(path) === path && /^[a-f0-9]{64}$/.test(expected), 'HOST_FILE_PIN');
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd);
-    const same = (file) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].every((name) => before[name] === file[name]);
-    requireResource(before.isFile() && before.nlink === 1 && before.size > 0 && before.size <= maxBytes &&
-      !(before.mode & 0o022) && (!executable || (before.mode & 0o100) !== 0) &&
-      (before.uid === 0 || before.uid === process.getuid()), 'HOST_FILE_IDENTITY');
+    const same = (file) => ['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs', 'uid', 'gid', 'mode', 'nlink']
+      .every((name) => before[name] === file[name]);
+    const nativeIdentity = before.nlink === 1 && !(before.mode & 0o022) &&
+      (!executable || (before.mode & 0o100) !== 0) && (before.uid === 0 || before.uid === process.getuid());
+    requireResource(before.isFile() && before.size > 0 && before.size <= maxBytes &&
+      (hostIdentity ? nativeIdentity : before.nlink > 0 && (before.mode & 0o111) !== 0), 'HOST_FILE_IDENTITY');
     const buffer = Buffer.allocUnsafe(64 * 1024);
     const hash = createHash('sha256');
     let remaining = before.size;
@@ -45,6 +61,8 @@ export function verifyHostFile(path, expected, {
       remaining -= read;
     }
     requireResource(same(fstatSync(fd)) && same(lstatSync(path)) && hash.digest('hex') === expected, 'HOST_FILE_PIN');
+    return { path, digest: expected, uid: before.uid, gid: before.gid, mode: before.mode, nlink: before.nlink,
+      size: before.size, dev: before.dev, ino: before.ino, nativeIdentity };
   } finally { closeSync(fd); }
 }
 
