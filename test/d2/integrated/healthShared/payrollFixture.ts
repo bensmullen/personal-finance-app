@@ -11,7 +11,8 @@ import { applyD2SettlementAtomically, applyFsaRestrictedStateEventAtomically, ap
   qualifyFsaRestrictedEvent, restoreAuthoritativeCheckpointDelta, snapshotAuthoritativeCheckpoint } from "../../../../src/state/index.js";
 import { fsaScopeId, type FsaIdentity, type FsaPlan, type FsaReceipt, type FsaRequest } from "../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, type FsaOriginalContribution } from "../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
-import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
+import { qualifyHouseholdPayrollHealth, registerHouseholdPayrollHealthProvider,
+  type HouseholdPayrollHealthOriginal } from "../../../../src/simulation/d2/health/premiums/payrollBinding/index.js";
 import { compactFsaCatalogDigest, compactFsaOriginalDigest, compactFsaPrefix, fsaPayrollExpenseId, fsaRestrictedOriginalDigest,
   registerCompactFsaRestrictedPublisher, registerFsaRestrictedOriginalPublisher,
   type CompactFsaOriginal, type CompactFsaPrefix, type CompactFsaRestrictedPublisher, type FsaRestrictedOriginal } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
@@ -87,6 +88,7 @@ export function fixture(key: string, ownBank: boolean, options: {
   readonly zeroNet?: boolean;
   readonly invalidSigned?: "missing_original" | "different_original" | "missing_final" | "different_final";
   readonly measureSourceWork?: boolean;
+  readonly captureCompact?: boolean;
   readonly forwardMonths?: number;
   readonly omitForwardGrantFromSelection?: boolean;
 } = {}) {
@@ -166,6 +168,8 @@ export function fixture(key: string, ownBank: boolean, options: {
   const premiumRequest = forward ? { ...scenario([premiumPlan]).request, memberIds: [person],
     period: { start: civilDate("2026-01-01"), endExclusive: civilDate(runContext.simulationEnd.slice(0, 10)) } } : scenario([premiumPlan]).request;
   let revoked = false;
+  let premiumAmendment: Partial<HouseholdPayrollHealthOriginal> | undefined;
+  let bankChange: "revoked" | "wrong_direction" | "wrong_owner" | undefined;
   const producerReads = { healthReads: 0, bankReads: 0, wageReads: 0, selectionReads: 0, frontierReads: 0,
     bankOriginalBytes: 0, selectionOriginalBytes: 0, frontierOriginalBytes: 0 };
   const health = { revisionId: "1", status: "active" as const, expenseId, transaction: noFsa, legalBases: bases,
@@ -182,7 +186,8 @@ export function fixture(key: string, ownBank: boolean, options: {
   const qualifiedPremium = healthSource === undefined ? undefined : (() => {
     registerHouseholdPayrollHealthProvider({ publisherId: healthSource.publisherId, readActiveOriginal: query => {
       producerReads.healthReads++;
-      return !revoked && query.sourceId === healthSource.sourceId ? { context: query.context, completeThrough: query.context.dataCutoff, original: health } : undefined;
+      return !revoked && query.sourceId === healthSource.sourceId ? { context: query.context, completeThrough: query.context.dataCutoff,
+        original: premiumAmendment === undefined ? health : { ...health, ...premiumAmendment } } : undefined;
     } });
     return qualifyHouseholdPayrollHealth(healthSource, context);
   })();
@@ -194,10 +199,12 @@ export function fixture(key: string, ownBank: boolean, options: {
     const result: HouseholdBankOriginalInventory = { version: "household-bank-original-inventory/v1", publisherId: bankPublisher, query, checkedAt: query.context.asOf,
       completeThrough: query.context.dataCutoff, completeness: "complete" as const, originals: [
         { ...publication, kind: "account", sourceId: "account", bankAccountId: bank, accountKind: "checking",
-          owner: ownBank ? { kind: "person", id: person } : { kind: "household", id: household } },
+          owner: bankChange === "wrong_owner" ? { kind: "person", id: domainId("person", id(99)) }
+            : ownBank ? { kind: "person", id: person } : { kind: "household", id: household } },
         { ...publication, kind: "household", sourceId: "household", householdId: household },
         { ...publication, kind: "membership", sourceId: "membership", householdId: household, personId: person },
-        { ...publication, kind: "permission", sourceId: "credit", householdId: household, personId: person, bankAccountId: bank, direction: "credit" },
+        { ...publication, status: bankChange === "revoked" ? "revoked" : "active", kind: "permission", sourceId: "credit",
+          householdId: household, personId: person, bankAccountId: bank, direction: bankChange === "wrong_direction" ? "debit" : "credit" },
       ] };
     producerReads.bankOriginalBytes = Buffer.byteLength(canonicalSerialize(result.originals));
     return result;
@@ -325,7 +332,7 @@ function forwardModel(months: number) {
   const measuredEvents = new WeakMap<CompactFsaOriginal, { bytes: number; digest: string }>();
   const measuredFrontiers = new WeakMap<object, number>();
   const preparePublication = (event: CompactFsaOriginal): CompactFsaOriginal => {
-    if (!forward) return event;
+    if (!forward && !options.captureCompact) return event;
     const published = captureSourceData(event);
     measuredEvents.set(published, { bytes: Buffer.byteLength(canonicalSerialize(published)), digest: compactFsaOriginalDigest(published) });
     return published;
@@ -505,8 +512,10 @@ function forwardModel(months: number) {
     return { model, request: createHouseholdForecastRequest({ ...forward.configuration, fsaCashSource: { version: "health-cash-run-reference/v3",
       publisherId: key, sourceId: selection.sourceId, revision: selection.revision, digest } }, runId) };
   })() : undefined;
-  return { opening, post, context, runContext, year, at, ref, documents, publishCompact, compactDocuments, withdrawCompact, reviseCompact, payrollEvent: event, row, configured,
+  return { opening, post, context, runContext, year, at, ref, documents, publishCompact, compactDocuments, withdrawCompact, reviseCompact, payrollEvent: event, grantDocument, row, configured,
     revokePremium: () => { revoked = true; },
+    amendPremium: (amendment: Partial<HouseholdPayrollHealthOriginal>) => { premiumAmendment = amendment; },
+    changeBank: (change: typeof bankChange) => { bankChange = change; },
     amendWage: (amendment: Partial<HouseholdWageOriginal>) => { wageAmendment = amendment; },
     producerWork: () => ({ ...producerReads, wageBytes: Buffer.byteLength(canonicalSerialize(wage)), healthBytes: Buffer.byteLength(canonicalSerialize(health)) }),
     forecast: (observer?: PerformanceObserver) => runHouseholdForecastSummary(forecastInput(), observer),

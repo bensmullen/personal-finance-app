@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { fixture, scope, position, credit } from "./payrollFixture.js";
+import { fixture, scope, position, credit, id } from "./payrollFixture.js";
 import { bank } from "../../health/premiums/payrollBinding/fixtures.js";
 import { compileHouseholdKernelForRun } from "../../../../src/application/householdProjection.js";
 import { runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
@@ -13,6 +13,7 @@ import { authoritativeFsaRestrictedPlan, qualifyFsaRestrictedEvent } from "../..
 import { instant } from "../../../../src/time/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { money } from "../../../../src/values/index.js";
+import { domainId } from "../../../../src/identity/index.js";
 import { calculationFingerprint, executeForecastWorkerRequest as calculate } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
@@ -110,6 +111,17 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       sourceIdentityMatched: true, newSelectionRejected: true, monthly: { income: "2000", cashChange: "1350" } });
   });
 
+  it("rejects cold and warm portable history and a genuinely new selection after BANK permission changes", () => {
+    const key = "forward-signed-bank-portable";
+    const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    const result = worker(model, request, 1, "bank_portable", key);
+    expect(result.cash).toEqual(["1350"]);
+    expectRestoredPayroll(result.restoredProof, f.runContext.asOf);
+    expect(result.newSelectionRejected).toBe(true);
+    expect(result.sourcePhases).toHaveProperty("revokedWarmAndCold");
+  });
+
   it("observes a transient receipt amendment in a worker with only a transported model and proof", () => {
     const key = "forward-signed-cold-selection";
     const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
@@ -182,16 +194,74 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       .toThrow("Invalid FSA original reference or observation boundary");
   });
 
-  it.each(["unregistered", "missing", "wrong_job", "wrong_member", "wrong_bank", "terminated", "early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"])("fails closed on fresh worker source loss or amendment (%s)", mode => {
+  it.each(["premium_withdrawal", "premium_amendment", "bank_revocation", "bank_direction", "bank_owner"] as const)(
+    "reobserves %s on the identical captured compact employee event", change => {
+      const f = fixture(`forward-compact-memo-${change}`, false, { forwardMonths: 1, measureSourceWork: true });
+      const reference = f.ref(f.payrollEvent);
+      const captured = f.compactDocuments.get(reference.eventId);
+      const qualify = () => qualifyFsaRestrictedEvent(reference, f.context, f.context);
+      const first = qualify();
+      expect(first.effect).toMatchObject({ kind: "employee", amount: money("100") });
+      const initialReads = f.producerWork();
+      expect(qualify()).toEqual(first);
+      const repeatedReads = f.producerWork();
+      if (change === "premium_withdrawal") f.revokePremium();
+      if (change === "premium_amendment") f.amendPremium({ expenseId: domainId("expense", id(98)) });
+      if (change === "bank_revocation") f.changeBank("revoked");
+      if (change === "bank_direction") f.changeBank("wrong_direction");
+      if (change === "bank_owner") f.changeBank("wrong_owner");
+      const before = f.producerWork();
+      expect(f.compactDocuments.get(reference.eventId)).toBe(captured);
+      expect(f.ref(f.payrollEvent)).toEqual(reference);
+      expect(qualify).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+      expect(repeatedReads.healthReads).toBeGreaterThan(initialReads.healthReads);
+      expect(repeatedReads.bankReads).toBeGreaterThan(initialReads.bankReads);
+      const after = f.producerWork();
+      expect(after.bankReads).toBeGreaterThan(before.bankReads);
+      if (change.startsWith("premium")) expect(after.healthReads).toBeGreaterThan(before.healthReads);
+      // The same-instant independent employer grant has no household BANK or
+      // premium dependency. Its original still qualifies in its own right.
+      expect(qualifyFsaRestrictedEvent(f.ref(f.grantDocument!), f.context).effect)
+        .toMatchObject({ kind: "employer", amount: money("25") });
+    });
+
+  it.each([true, false])("keeps the exact zero FSA employee occurrence qualified only while its sources support it (person BANK=%s)", ownBank => {
+    const f = fixture(`forward-zero-memo-${ownBank}`, ownBank, { forwardMonths: 1, measureSourceWork: true, zeroFsa: true });
+    const qualify = () => qualifyFsaRestrictedEvent(f.ref(f.payrollEvent), f.context, f.context);
+    expect(qualify().effect).toMatchObject({ kind: "employee", amount: money("0") });
+    if (ownBank) f.revokePremium();
+    else f.changeBank("revoked");
+    expect(qualify).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+  });
+
+  it.each([true, false])("reobserves only applicable external dependencies for FSA-only payroll (person BANK=%s)", ownBank => {
+    const f = fixture(`forward-fsa-only-memo-${ownBank}`, ownBank, { forwardMonths: 1, measureSourceWork: true, noPremium: true });
+    const qualify = () => qualifyFsaRestrictedEvent(f.ref(f.payrollEvent), f.context, f.context);
+    expect(qualify().effect).toMatchObject({ kind: "employee", amount: money("100") });
+    const before = f.producerWork();
+    expect(qualify().effect.kind).toBe("employee");
+    const after = f.producerWork();
+    expect(after.healthReads).toBe(before.healthReads);
+    expect(after.bankReads - before.bankReads).toBe(ownBank ? 0 : 1);
+    // Person-owned direct FSA evidence uses its signed owned-account original.
+    // The actual wage writer separately observes its registered BANK route.
+    if (!ownBank) {
+      f.changeBank("revoked");
+      expect(qualify).toThrow(/FSA_RESTRICTED_ORIGINAL_NOT_ADMITTED/);
+    }
+  });
+
+  it.each(["unregistered", "missing", "wrong_job", "wrong_member", "wrong_bank", "terminated", "early_changed", "bound_changed", "restored_changed", "late_revoked",
+    "bank_late_revoked", "premium_same_revision", "final_changed"])("fails closed on fresh worker source loss or amendment (%s)", mode => {
     const key = `forward-signed-negative-${mode}`;
     const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
     const { model, request } = f.configured!;
     const result = worker(model, request, 1, mode, key);
-    if (["early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"].includes(mode)) {
+    if (["early_changed", "bound_changed", "restored_changed", "late_revoked", "bank_late_revoked", "premium_same_revision", "final_changed"].includes(mode)) {
       expect(result).toMatchObject({ cash: ["1350"], selected: "error", sourceIdentityMatched: false,
-        changedAtReceipt: mode === "early_changed", changedAtBinding: mode === "bound_changed", changedAtRestore: mode === "restored_changed",
-        projected: mode === "late_revoked" || mode === "final_changed",
-        revokedAtProjection: mode === "late_revoked", changedAtDelivery: mode === "final_changed",
+        changedAtReceipt: mode === "early_changed", changedAtBinding: mode === "bound_changed" || mode === "premium_same_revision", changedAtRestore: mode === "restored_changed",
+        projected: mode === "late_revoked" || mode === "bank_late_revoked" || mode === "final_changed",
+        revokedAtProjection: mode === "late_revoked" || mode === "bank_late_revoked", changedAtDelivery: mode === "final_changed",
         selectedError: "Monthly evidence has missing or mismatched period/source data. Update the forecast and retry." });
       expect(result.monthly).toBeUndefined();
     } else expect(result).toMatchObject({ rejected: true });

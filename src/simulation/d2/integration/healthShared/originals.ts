@@ -8,7 +8,7 @@ import { Money, USD } from "../../../../values/index.js";
 import { immutableConfiguration, isImmutableSourceCapture } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, fsaScopeId, type FsaReceipt, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
-import { proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
+import { observeFsaPaycheckSources, proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
 import type { FsaYearChainBundle } from "../../health/fsa/yearChain/index.js";
 import { qualifiedFsaCloseoutPaidTimes, qualifiedFsaCloseoutPin, requalifyFsaCloseout } from "../../health/fsa/yearChain/originalBinding/index.js";
 import type { FsaEventContext, FsaEventReference, FsaRestrictedEffect, QualifiedFsaEvent } from "./contracts.js";
@@ -198,7 +198,25 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
     const memoizable = raw.kind !== "close" && raw.kind !== "close_no_transfer";
     const evaluationContext = memoizable ? canonicalSerialize({ reference, context: query.context, paycheck }) : "";
     const previous = memoizable ? evaluations.get(event) : undefined;
-    if (previous && previous.context === evaluationContext && previous.digest === sourceDigest) return previous.result;
+    if (previous && previous.context === evaluationContext && previous.digest === sourceDigest) {
+      // The compact append has exactly one independently sourced pending
+      // contribution. Employee payroll additionally depends on the live BANK
+      // route and/or premium original; grants and the other append events
+      // have no such external reads during this evaluation.
+      if (raw.kind === "payroll" && previous.result.effect.kind === "employee") {
+        const funding = raw.contributions[0]?.funding;
+        const payroll = previous.result.payroll;
+        if (funding?.kind !== "employee" || !payroll) return invalid("FSA_ORIGINAL_PAYCHECK_INVALID");
+        let current: boolean;
+        try {
+          current = observeFsaPaycheckSources(funding.paycheck, payroll.original, query.context);
+        } catch {
+          return invalid("FSA_ORIGINAL_PAYCHECK_INVALID");
+        }
+        if (!current) return invalid("FSA_ORIGINAL_PAYCHECK_INVALID");
+      }
+      return previous.result;
+    }
     const local = raw.kind === "close" ? raw.closeout.inputs.prior : raw.kind === "payroll" ? raw.request.request : raw.request;
     const request: FsaRequest = { ...local, plan: catalog.plan };
     // Append qualification uses only independently sourced new rows. Historical

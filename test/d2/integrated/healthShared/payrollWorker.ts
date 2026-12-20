@@ -55,8 +55,10 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
   let changedAtDelivery = false;
   const progressWork: { phase: string; elapsedMs: number; source: Record<string, number> }[] = [];
   const startSelected = performance.now();
-  const observesProgress = ["progress", "early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"].includes(mode ?? "");
-  const selected = mode === "portable" ? undefined : executeForecastWorkerRequest(monthlyRequest, { now: () => {
+  const portable = mode === "portable" || mode === "bank_portable";
+  const observesProgress = ["progress", "early_changed", "bound_changed", "restored_changed", "late_revoked",
+    "bank_late_revoked", "premium_same_revision", "final_changed"].includes(mode ?? "");
+  const selected = portable ? undefined : executeForecastWorkerRequest(monthlyRequest, { now: () => {
     if (projected && mode === "final_changed" && !changedAtDelivery) {
       sources?.amendWage({ employmentId: "different-job-at-delivery" });
       changedAtDelivery = true;
@@ -87,6 +89,15 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       sources?.revokePremium();
       revokedAtProjection = true;
     }
+    if (projected && mode === "bank_late_revoked") {
+      sources?.changeBank("revoked");
+      revokedAtProjection = true;
+    }
+    if (mode === "premium_same_revision" && event.phase === "source_bound") {
+      sources?.amendPremium({ expenseId: domainId("expense", "43910000-0000-4000-8000-000000000098") });
+      changedAtBinding = true;
+    }
+    if (mode === "premium_same_revision" && event.phase === "restore_started") sources?.amendPremium({});
   } : undefined);
   timingMs.selected = performance.now() - startSelected;
   sourcePhases.progress = progressWork;
@@ -108,7 +119,7 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
   // The one-month ordinary selection also exercises a complete cold replay in
   // the same process. Longer horizons have their own independent portable
   // cases, including warm and withdrawn-source negatives.
-  if (mode === "portable" || mode === "available" && months === 1) {
+  if (portable || mode === "available" && months === 1) {
     const startRestore = performance.now();
     const transported = structuredClone(basis);
     const restored = restoreHouseholdForecastEvidence(transported, message.model);
@@ -127,13 +138,14 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       medicalSettlementCount: Object.keys(replay.state.d2SettlementReceipts ?? {}).length };
     timingMs.coldRestoreAndReplay = performance.now() - startRestore;
     sourcePhases.coldRestoreAndReplay = { ...sources?.sourceWork(), ...sources?.producerWork() };
-    if (mode === "portable") {
+    if (portable) {
       const startWarm = performance.now();
       if (restoreHouseholdForecastEvidence(transported, message.model) !== restored) throw new Error("Warm proof was not retained");
       timingMs.warmRestore = performance.now() - startWarm;
       sourcePhases.warmRestore = { ...sources?.sourceWork(), ...sources?.producerWork() };
       const startRevoked = performance.now();
-      sources?.revokePremium();
+      if (mode === "bank_portable") sources?.changeBank("wrong_direction");
+      else sources?.revokePremium();
       let warmRejected = false;
       try { replayHouseholdForecastWindow(restored, { start: instant(point.periodStart), end: instant(point.periodEnd) }); }
       catch { warmRejected = true; }

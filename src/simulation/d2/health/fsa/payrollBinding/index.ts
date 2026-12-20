@@ -345,6 +345,33 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
   if (w.premiumInventory !== undefined && (w.premiumInventory.version !== "fsa-paycheck-premium-inventory/v1" ||
       (premium !== null && (!premium || !text(premium.expenseId) || !exact(premium.amount) ||
         !windowAt(premium.evidence, w.dueAt, context))))) return false;
+  if (!observeFsaPaycheckSources(w, tx, context)) return false;
+  let cash = zero(), gross = zero();
+  let incomeCount = 0, cashCount = 0, premiumCount = 0;
+  for (const l of tx.legs) {
+    if (l.type === "income" && l.posting === "credit") { gross = gross.plus(l.amount); incomeCount++; }
+    else if (l.type === "cash" && l.posting === "debit" && l.accountId === w.bank.id && l.cashFlowClass === "operating") { cash = cash.plus(l.amount); cashCount++; }
+    else if (l.type === "asset" && l.posting === "debit" && "entityId" in l) {
+      const amount = assets.get(l.entityId);
+      if (!amount || !amount.equals(l.amount)) return false;
+      assets.delete(l.entityId);
+    } else if (l.type === "expense" && l.posting === "debit" && premium &&
+      l.entityId === premium.expenseId && l.amount.equals(premium.amount) && premium.amount.isPositive()) premiumCount++;
+    else return false;
+  }
+  const deductions = [...w.contributions, ...w.withholding].reduce((s, r) => s.plus(r.amount), premium?.amount ?? zero());
+  return incomeCount === 1 && cashCount <= 1 && premiumCount === (premium?.amount.isPositive() ? 1 : 0)
+    && [...assets.values()].every(m => m.isZero())
+    && gross.equals(w.gross) && cash.equals(w.netCash) && cash.plus(deductions).equals(gross)
+    && deductions.plus(c.amount).compare(gross) <= 0;
+}
+
+/** Observe the independently mutable publishers used by a paycheck. The
+ * compact original evaluator also calls this on an exact calculation memo
+ * hit. Matching the FSA publication alone cannot establish their currentness. */
+export function observeFsaPaycheckSources(w: FsaOriginalPaycheck, tx: AccountingTransaction,
+  context: FsaPayrollContext): boolean {
+  const premium = w.premiumInventory?.deduction;
   if (w.bank.householdRoute || premium) {
     if (!context.runId) return false;
     const event: HouseholdBankEventContext = { asOf: context.asOf, dataCutoff: context.dataCutoff,
@@ -370,22 +397,5 @@ function validPaycheck(w: FsaOriginalPaycheck, c: FsaPayrollContribution, scope:
         || !deduction.employeeAmount.equals(premium.amount)) return false;
     }
   }
-  let cash = zero(), gross = zero();
-  let incomeCount = 0, cashCount = 0, premiumCount = 0;
-  for (const l of tx.legs) {
-    if (l.type === "income" && l.posting === "credit") { gross = gross.plus(l.amount); incomeCount++; }
-    else if (l.type === "cash" && l.posting === "debit" && l.accountId === w.bank.id && l.cashFlowClass === "operating") { cash = cash.plus(l.amount); cashCount++; }
-    else if (l.type === "asset" && l.posting === "debit" && "entityId" in l) {
-      const amount = assets.get(l.entityId);
-      if (!amount || !amount.equals(l.amount)) return false;
-      assets.delete(l.entityId);
-    } else if (l.type === "expense" && l.posting === "debit" && premium &&
-      l.entityId === premium.expenseId && l.amount.equals(premium.amount) && premium.amount.isPositive()) premiumCount++;
-    else return false;
-  }
-  const deductions = [...w.contributions, ...w.withholding].reduce((s, r) => s.plus(r.amount), premium?.amount ?? zero());
-  return incomeCount === 1 && cashCount <= 1 && premiumCount === (premium?.amount.isPositive() ? 1 : 0)
-    && [...assets.values()].every(m => m.isZero())
-    && gross.equals(w.gross) && cash.equals(w.netCash) && cash.plus(deductions).equals(gross)
-    && deductions.plus(c.amount).compare(gross) <= 0;
+  return true;
 }

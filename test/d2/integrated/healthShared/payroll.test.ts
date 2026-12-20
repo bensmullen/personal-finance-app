@@ -230,6 +230,51 @@ describe("actual health FSA payroll", () => {
     expect(canonicalSerialize(f.opening)).toBe(before);
   });
 
+  it.each(["premium", "bank"] as const)("rejects archived compact payroll and preserves all state after independent %s loss", dependency => {
+    const f = fixture(`439:compact-dependency-history:${dependency}`, false,
+      { measureSourceWork: true, captureCompact: true, missingFunding: true });
+    const reference = f.ref(f.payrollEvent);
+    const captured = f.compactDocuments.get(reference.eventId);
+    expect(qualifyFsaRestrictedEvent(reference, f.context, f.context).effect.kind).toBe("employee");
+    const forecast = f.forecast();
+    const detail = f.detail();
+    const independent = f.reference();
+    expect(canonicalSerialize(detail.state)).toBe(canonicalSerialize(independent.state));
+    expect(forecast.state.accounts[bank]?.cash).toEqual(money("1350"));
+    const basis = createPortableHouseholdReplayArtifact(forecast);
+    const warmTransport = JSON.parse(JSON.stringify(basis));
+    const warm = restorePortableHouseholdReplayArtifact(warmTransport);
+    const before = canonicalSerialize(f.opening);
+    const committed = canonicalSerialize(forecast.state);
+    if (dependency === "premium") f.revokePremium();
+    else f.changeBank("revoked");
+    expect(f.compactDocuments.get(reference.eventId)).toBe(captured);
+    expect(() => qualifyFsaRestrictedEvent(reference, f.context, f.context)).toThrow();
+    expect(() => f.post()).toThrow();
+    for (const result of [forecast, detail, independent])
+      expect(() => observeAuthoritativeSourceHistory(result.state, f.runContext)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(warmTransport)).toThrow();
+    expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(basis)))).toThrow();
+    expect(() => replayHouseholdForecastWindow(warm, period)).toThrow();
+    expect(canonicalSerialize(f.opening)).toBe(before);
+    expect(canonicalSerialize(forecast.state)).toBe(committed);
+  });
+
+  it.each(["detail", "reference"] as const)("rejects compact payroll when independent BANK permission is withdrawn at the actual %s callback", mode => {
+    const f = fixture(`439:compact-bank-callback:${mode}`, false, { measureSourceWork: true, captureCompact: true });
+    const before = canonicalSerialize(f.opening);
+    const initial = qualifyFsaRestrictedEvent(f.ref(f.payrollEvent), f.context, f.context);
+    expect(initial.effect.kind).toBe("employee");
+    let callbacks = 0;
+    expect(() => f[mode]({ clock: { now: () => 0 },
+      context: { runId: f.context.runId, dataClassification: "synthetic", modelCounts: {},
+        executionLocation: "local_node", cacheState: "not_applicable" },
+      sink: { record: () => { callbacks++; f.changeBank("revoked"); } },
+    })).toThrow();
+    expect(callbacks).toBeGreaterThan(0);
+    expect(canonicalSerialize(f.opening)).toBe(before);
+  });
+
   it.each(["forecast", "detail", "reference"] as const)("reobserves restricted payroll independently after the final %s callback", mode => {
     const f = fixture(`439:restricted-release:${mode}`, true, { noPremium: true });
     const before = canonicalSerialize(f.opening);
