@@ -249,6 +249,8 @@ PM acceptance is a separate authenticated record binding exact candidate and acc
 
 The evidence candidate binds PR, exact head, base, optional merge-candidate SHA and ordered verification-plan digest. The selected check inventory supplies unique check keys, obligation and artifact requirements. The verifier requires real candidate/check provenance from the provider and authenticated independence for the review. Each check names its reported run and attempt; the provenance boundary must account for reruns and material prior outcomes. The pure validator cannot discover a job or shard that the trusted plan or provider withheld. GF-04 supplies provider collection and household pre-UAT evidence.
 
+For the one nonfinancial GF-07 foreground qualification, the signed `GF_SHARED_PROVIDER_USER_ASSERTION_V1` variant binds the PM's shared OpenAI account declaration and two independently witnessed role login sessions to the existing role activation and native admission. Runtime worker/reviewer principals identify the independent OS execution roles. The provider account scope is a user-asserted shared resource identity. The existing independently authenticated review disposition remains required for each exact outcome.
+
 ## USAGE_OBSERVATION_V1 / reservation
 
 Fields: `pool_id`, `account_scope`, `source`, `unit`, `value` (nullable), `quality` (observed/estimated/unknown), `coverage`, `observed_at`, `reset_at` (nullable), `model`, `reasoning`, `role`, `run_id`. Different units/pools are not naively summed. Shared allowance is counted once; coordinator cost remains visible or unknown. Missing/reset/external consumption is not zero.
