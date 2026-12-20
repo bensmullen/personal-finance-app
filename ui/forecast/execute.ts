@@ -64,8 +64,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     catch (error) { sourceObservationFailed = true; throw error; }
   };
   const report = (phase: Extract<EvidenceWorkerResponse, { outcome: "progress" }>["phase"], measurements?: EvidenceWorkerResponse["measurements"]) => {
-    const heap = sampledJsHeapBytes();
     if (!progress) return;
+    const heap = sampledJsHeapBytes();
     const event = { ...boundary, outcome: "progress" as const, phase, ownership, sourceIdentityMatched,
       ...(verification ? { verification } : {}), ...(heap === undefined ? {} : { workerHeapBytes: heap }),
       ...(measurements ? { measurements } : {}), ...timing() };
@@ -107,8 +107,12 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     const guardReceipt = boundSource !== undefined && generatedSourceBasis !== undefined &&
         boundSource.basis.version === generatedSourceBasis.version && boundSource.basis.encoded === generatedSourceBasis.encoded &&
         boundSource.basis.integrity === generatedSourceBasis.integrity;
+    // A fresh worker has no generated basis to identify a model-owned source.
+    // Hold its initial progress notifications until independently restoring the
+    // transported model and discovering whether an active source guard exists.
+    const deferReceipt = guardReceipt || boundSource?.model !== undefined;
     started = now();
-    if (!guardReceipt) report("received");
+    if (!deferReceipt) report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;
     const boundOwnership = (offeredSource ? transportedBasis === undefined : basis === retainedBasis) ? "retained_source" : "transported_source";
@@ -116,29 +120,39 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       ownership = boundOwnership;
       report("source_bound");
     };
-    if (!guardReceipt) reportBound();
+    if (!deferReceipt) reportBound();
     assertProof();
     let restore: ReplayRestoreMeasurement | undefined;
     type Phase = import("../../src/application/mortgageChartData.js").HouseholdEvidencePhase;
-    const pendingPhases: Phase[] = [];
-    let awaitingAdmission = guardReceipt;
+    // Only the fixed restore phase vocabulary can be queued here. Selection
+    // and replay phases begin after sourceAdmitted and are delivered live.
+    const pendingPhases: { phase: Phase; counts?: EvidenceWorkerResponse["verification"] }[] = [];
+    let awaitingAdmission = deferReceipt;
     const observation = { now: () => clock.now(), phase: (phase: Phase,
       counts?: EvidenceWorkerResponse["verification"]) => {
-        if (counts) verification = counts;
-        if (awaitingAdmission) pendingPhases.push(phase);
-        else report(phase);
+        if (awaitingAdmission) {
+          if (progress) pendingPhases.push({ phase, ...(counts === undefined ? {} : { counts }) });
+          else if (counts) verification = counts;
+        } else {
+          if (counts) verification = counts;
+          report(phase);
+        }
       },
       sourceAdmitted: (observe: (() => void) | undefined) => {
         if (observe !== undefined) reobserveProgress = observe;
         if (!awaitingAdmission) return;
-        if (!observe) throw new Error("Selected source observation unavailable");
-        // Receipt and restore phases must still detect transient revocation.
-        // Deliver them in order using the freshly admitted source observer,
-        // without recursively restoring the immutable portable proof.
+        if (guardReceipt && !observe) throw new Error("Selected source observation unavailable");
+        // These notifications describe completed milestones. The clock/heap
+        // samples belong to delivery, and each externally invoked callback is
+        // surrounded by independent observations of the admitted source.
         awaitingAdmission = false;
         report("received");
         reportBound();
-        for (const phase of pendingPhases) report(phase);
+        for (const { phase, counts } of pendingPhases) {
+          if (counts) verification = counts;
+          report(phase);
+        }
+        pendingPhases.length = 0;
       },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
     const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };

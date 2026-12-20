@@ -191,7 +191,11 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
   expected: { readonly stream: WageStreamOriginal; readonly incomeId: string; readonly occurrenceId: string; readonly period: Period; readonly gross: Money; readonly transaction: AccountingTransaction },
 ): HouseholdDomainPostingEvidence {
   source = selectHouseholdWageOccurrence(source, context.eventAt);
-  const { original, witness } = read(source.original, context);
+  return qualifyObservedWage(source, context, expected, read(source.original, context));
+}
+function qualifyObservedWage(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext,
+  expected: { readonly stream: WageStreamOriginal; readonly incomeId: string; readonly occurrenceId: string; readonly period: Period; readonly gross: Money; readonly transaction: AccountingTransaction },
+  { original, witness }: ReturnType<typeof read>): HouseholdDomainPostingEvidence {
   need(same(original.health, source.health) && same(original.fsa, source.fsa) &&
     (source.journalKind === undefined || source.journalKind === original.transaction.type) &&
     same({ stream: original.stream, incomeId: original.incomeId, occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }, expected));
@@ -229,9 +233,16 @@ export function qualifySelectedHouseholdWage(source: HouseholdWageOccurrenceSour
 /** Capture the independently signed occurrence, including the journal fields
  * excluded from the recurring employer publication digest. */
 export function observeSelectedWageOriginal(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext): string {
-  const { original } = read(source.original, context);
-  const selected = qualifySelectedHouseholdWage(source, original.stream, context);
-  return sha256(canonicalSerialize({ original, evidence: selected.evidence }));
+  const observed = read(source.original, context);
+  const { original } = observed;
+  need(original.employmentId !== undefined && original.employmentId.trim().length > 0);
+  need(original.transaction.type === "income" || original.transaction.type === "payroll_income");
+  // Qualify the very occurrence whose signed digest is retained. BANK,
+  // premium and FSA sources still perform their independent reads here.
+  // The caller repeats this complete observation at each outward boundary.
+  const evidence = qualifyObservedWage(source, context, { stream: original.stream, incomeId: original.incomeId,
+    occurrenceId: original.occurrenceId, period: original.period, gross: original.gross, transaction: original.transaction }, observed);
+  return sha256(canonicalSerialize({ original, evidence }));
 }
 
 /** Exclusivity admission uses employer publications, never stream labels or

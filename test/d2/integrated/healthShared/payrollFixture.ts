@@ -29,7 +29,7 @@ import { runCompiledHouseholdProjection as runReference } from "../../../../src/
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "../../../../src/simulation/payrollContributions.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
-import { immutableConfiguration } from "../../../../src/simulation/r3/compiledHousehold.js";
+import { captureSourceData, immutableConfiguration } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { cashComparison, inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import { createHouseholdTaxParticipant, taxBalanceIds } from "../../../../src/simulation/tax/participant.js";
@@ -320,13 +320,13 @@ function forwardModel(months: number) {
   // Forward publishers return immutable publications. Count their exact
   // canonical bytes for every read without reserializing the same source just
   // to collect metrics. Actual evaluator reads and digest checks are unchanged.
-  const catalogPlan = forward ? immutableConfiguration(year) : year;
+  const catalogPlan = forward ? captureSourceData(year) : year;
   const catalogBytes = Buffer.byteLength(canonicalSerialize(catalogPlan));
   const measuredEvents = new WeakMap<CompactFsaOriginal, { bytes: number; digest: string }>();
   const measuredFrontiers = new WeakMap<object, number>();
   const preparePublication = (event: CompactFsaOriginal): CompactFsaOriginal => {
     if (!forward) return event;
-    const published = immutableConfiguration(event);
+    const published = captureSourceData(event);
     measuredEvents.set(published, { bytes: Buffer.byteLength(canonicalSerialize(published)), digest: compactFsaOriginalDigest(published) });
     return published;
   };

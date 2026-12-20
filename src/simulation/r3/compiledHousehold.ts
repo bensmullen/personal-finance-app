@@ -4,12 +4,13 @@ import { assertMedicareRouteHistoryPreserved, assertMedicareRouteHistoryRuntimeI
   snapshotAuthoritativeCheckpoint } from "../../state/index.js";
 import { createPrimitiveRuntimeStateStore } from "../period.js";
 import { utcMonthlyPeriods, type Instant, type Period } from "../../time/index.js";
-import { Currency, DecimalAmount, Money, Rate, Ratio, RoundingPolicy, USD } from "../../values/index.js";
+import { Currency, DecimalAmount, Money, Quantity, Rate, Ratio, RoundingPolicy, Unit, USD } from "../../values/index.js";
 import { modeledIncomeFingerprintInput } from "../d2/integration/householdWages/modeledPayroll.js";
 
 const configurationSnapshots = new WeakSet<object>();
 const capturedSourceRecords = new WeakSet<object>();
-const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Rate.prototype, Ratio.prototype, RoundingPolicy.prototype, DecimalAmount.prototype]);
+const sourceScalarPrototypes = new Set<object>([Money.prototype, Currency.prototype, Rate.prototype, Ratio.prototype, RoundingPolicy.prototype,
+  DecimalAmount.prototype, Quantity.prototype, Unit.prototype]);
 export const isImmutableSourceCapture = (value: object): boolean => capturedSourceRecords.has(value);
 
 /** Copy caller configuration; structurally share only snapshots produced by this boundary. */
@@ -72,6 +73,7 @@ export function matchesCapturedSourceData(captured: unknown, fresh: unknown, uno
   // An object can imitate Money's public fields without its private brand.
   // Compare after checking the descriptors without constructing another value.
   if (prototype === Money.prototype) Money.prototype.compare.call(fresh as Money, fresh as Money);
+  if (prototype === Quantity.prototype) Quantity.prototype.compare.call(fresh as Quantity, fresh as Quantity);
   return true;
 }
 
@@ -103,6 +105,28 @@ export function captureSourceData<T>(input: T): T {
     if (prior !== undefined) return prior;
     const prototype = Object.getPrototypeOf(value);
     const array = prototype === Array.prototype;
+    // Signed payroll journals contain owned contribution and credit quantities.
+    // Capture their exact amount and unit rather than treating an arbitrary
+    // frozen class wrapper as recursively immutable source data.
+    if (prototype === Unit.prototype) {
+      const code = Object.getOwnPropertyDescriptor(value, "code");
+      if (!Object.isFrozen(value) || Reflect.ownKeys(value).length !== 1 || !code?.enumerable ||
+          !("value" in code) || typeof code.value !== "string") return invalid();
+      const result = Unit.of(code.value);
+      snapshots.set(value, result);
+      capturedSourceRecords.add(result);
+      return result;
+    }
+    if (prototype === Quantity.prototype) {
+      const amount = Object.getOwnPropertyDescriptor(value, "amount"), unit = Object.getOwnPropertyDescriptor(value, "unit");
+      if (!Object.isFrozen(value) || Reflect.ownKeys(value).length !== 2 || !amount?.enumerable || !unit?.enumerable ||
+          !("value" in amount) || !("value" in unit) || !(amount.value instanceof DecimalAmount) || !(unit.value instanceof Unit)) return invalid();
+      Quantity.prototype.compare.call(value as Quantity, value as Quantity);
+      const result = new Quantity(capture(amount.value) as DecimalAmount, capture(unit.value) as Unit);
+      snapshots.set(value, result);
+      capturedSourceRecords.add(result);
+      return result;
+    }
     if (prototype === Rate.prototype) {
       // Rate freezes its wrapper but accepts the convention by reference.
       // Snapshot the convention before retaining a publisher's fixed terms.

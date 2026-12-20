@@ -13,8 +13,9 @@ import { authoritativeFsaRestrictedPlan, qualifyFsaRestrictedEvent } from "../..
 import { instant } from "../../../../src/time/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { money } from "../../../../src/values/index.js";
-import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
-import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
+import { calculationFingerprint, executeForecastWorkerRequest as calculate } from "../../../../src/application/interactiveForecast.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 describe("Forward independently signed payroll and restricted FSA cohort", () => {
   const engineGrowth = new Map<number, Record<string, number>>();
@@ -77,15 +78,54 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
     const f = fixture(key, true, { forwardMonths: months, measureSourceWork: true });
     const { model, request } = f.configured!;
     const result = worker(model, request, months, "available", key);
-    expect(result).toMatchObject({ cash: Array(months).fill("1350"), selected: "result", sourceIdentityMatched: true, restoredProof: {
-      cash: "1350", remaining: "1000", employeeFunded: "100", employerFunded: "25", transactions: expect.arrayContaining(["payroll_income"]),
-      payroll: [{ date: f.runContext.asOf, gross: "2000", expenses: ["100", "300"], contribution: "100", withholding: "150" }],
-      history: [["open", f.runContext.asOf, null], ["employer", f.runContext.asOf, "open"], ["employee", f.runContext.asOf, "employer-grant"]],
-      medicalSettlementCount: 0 } });
+    expect(result).toMatchObject({ cash: Array(months).fill("1350"), selected: "result", sourceIdentityMatched: true });
+    if (months === 1) expectRestoredPayroll(result.restoredProof, f.runContext.asOf);
     expect(result.monthly).toMatchObject({ income: "2000", payroll: "2000", employee: "100", deposited: "1350", cashChange: "1350",
       withholdingAmount: "150", totalUses: "650", health: { payrollPremium: "300", payrollFsa: "100", medicalPaid: "0", medicalReimbursed: "0" } });
     workerGrowth.set(months, result.measurements);
     expect(result.measurements.sharedReplayProofCount).toBe(1);
+    expect(result.sourcePhases.progress).toEqual([]);
+    console.info("Forward signed payroll worker measurements", JSON.stringify({ months, ...result.measurements,
+      timingMs: result.timingMs, sourcePhases: result.sourcePhases }));
+  });
+
+  it.each([1, 12, 24])("independently qualifies cold and warm portable payroll and rejects withdrawn originals across %s months", months => {
+    const key = `forward-signed-portable-${months}`;
+    const f = fixture(key, true, { forwardMonths: months, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    const result = worker(model, request, months, "portable", key);
+    expect(result.cash).toEqual(Array(months).fill("1350"));
+    expectRestoredPayroll(result.restoredProof, f.runContext.asOf);
+    expect(result.sourcePhases).toHaveProperty("warmRestore");
+    expect(result.sourcePhases).toHaveProperty("revokedWarmAndCold");
+    expect(result.newSelectionRejected).toBe(true);
+    console.info("Forward signed payroll portable measurements", JSON.stringify({ months, timingMs: result.timingMs, sourcePhases: result.sourcePhases }));
+  });
+
+  it("independently rejects a new selection after a successful selected original is withdrawn", () => {
+    const key = "forward-signed-reselection";
+    const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    expect(worker(model, request, 1, "reselect", key)).toMatchObject({ cash: ["1350"], selected: "result",
+      sourceIdentityMatched: true, newSelectionRejected: true, monthly: { income: "2000", cashChange: "1350" } });
+  });
+
+  it("observes a transient receipt amendment in a worker with only a transported model and proof", () => {
+    const key = "forward-signed-cold-selection";
+    const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    const result = worker(model, request, 1, "cold_received", key);
+    expect(result).toMatchObject({ received: true, bound: false, outcome: "error", sourceIdentityMatched: false });
+    expect(result).not.toHaveProperty("detail");
+  });
+
+  it("independently observes every requested progress notification and the final delivery", () => {
+    const key = "forward-signed-worker-progress";
+    const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    const result = worker(model, request, 1, "progress", key);
+    expect(result).toMatchObject({ cash: ["1350"], selected: "result", sourceIdentityMatched: true,
+      monthly: { income: "2000", cashChange: "1350", health: { payrollPremium: "300", payrollFsa: "100" } } });
     const progress = result.sourcePhases.progress as { phase: string; elapsedMs: number; source: Record<string, number> }[];
     const phases = progress.map(sample => sample.phase);
     expect(phases.slice(0, 2)).toEqual(["received", "source_bound"]);
@@ -109,7 +149,7 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       for (let index = 1; index <= lastRestore; index++)
         expect(progress[index]!.source[field]! - progress[index - 1]!.source[field]!, `${phases[index]}: ${field}`).toBe(deliveryReads);
     }
-    console.info("Forward signed payroll worker measurements", JSON.stringify({ months, ...result.measurements,
+    console.info("Forward signed payroll progress observations", JSON.stringify({ ...result.measurements,
       timingMs: result.timingMs, sourcePhases: result.sourcePhases }));
   });
 
@@ -142,14 +182,15 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       .toThrow("Invalid FSA original reference or observation boundary");
   });
 
-  it.each(["unregistered", "missing", "wrong_job", "wrong_member", "wrong_bank", "terminated", "early_changed", "late_revoked", "final_changed"])("fails closed on fresh worker source loss or amendment (%s)", mode => {
+  it.each(["unregistered", "missing", "wrong_job", "wrong_member", "wrong_bank", "terminated", "early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"])("fails closed on fresh worker source loss or amendment (%s)", mode => {
     const key = `forward-signed-negative-${mode}`;
     const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
     const { model, request } = f.configured!;
     const result = worker(model, request, 1, mode, key);
-    if (["early_changed", "late_revoked", "final_changed"].includes(mode)) {
+    if (["early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"].includes(mode)) {
       expect(result).toMatchObject({ cash: ["1350"], selected: "error", sourceIdentityMatched: false,
-        changedAtReceipt: mode === "early_changed", projected: mode !== "early_changed",
+        changedAtReceipt: mode === "early_changed", changedAtBinding: mode === "bound_changed", changedAtRestore: mode === "restored_changed",
+        projected: mode === "late_revoked" || mode === "final_changed",
         revokedAtProjection: mode === "late_revoked", changedAtDelivery: mode === "final_changed",
         selectedError: "Monthly evidence has missing or mismatched period/source data. Update the forecast and retry." });
       expect(result.monthly).toBeUndefined();
@@ -182,18 +223,40 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
   });
 });
 
+function expectRestoredPayroll(proof: unknown, asOf: string): void {
+  expect(proof).toMatchObject({ cash: "1350", remaining: "1000", employeeFunded: "100", employerFunded: "25",
+    transactions: expect.arrayContaining(["payroll_income"]),
+    payroll: [{ date: asOf, gross: "2000", expenses: ["100", "300"], contribution: "100", withholding: "150" }],
+    history: [["open", asOf, null], ["employer", asOf, "open"], ["employee", asOf, "employer-grant"]], medicalSettlementCount: 0 });
+}
+
 function worker(model: NonNullable<ReturnType<typeof fixture>["configured"]>["model"],
   request: NonNullable<ReturnType<typeof fixture>["configured"]>["request"], months: number, mode: string, publisher: string) {
   const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
     fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: { runId: request.runIdentity,
       dataClassification: "synthetic", modelCounts: {}, executionLocation: "browser_worker", cacheState: "miss" } };
+  let payloadMessage: ForecastWorkerRequest | EvidenceWorkerRequest = message;
+  if (mode === "cold_received") {
+    // Produce the original baseline with its own publisher registration. The
+    // selected worker installs the same independently constructed sources and
+    // has no retained baseline or prior source observation handle.
+    const response = calculate(message, { now: () => 0 });
+    if (response.outcome !== "result" || response.result.status === "unavailable" || !("points" in response.result))
+      throw new Error("Expected independently admitted original baseline");
+    const point = response.result.points[0]!;
+    expect(point.cash.amount).toBe("1350");
+    payloadMessage = { operation: "monthly_evidence", requestId: 2, startIndex: 0, liabilityId: "",
+      fingerprint: point.traceRefs.find(row => row.replayArtifact !== undefined)!.traceId, points: [point],
+      source: { model, basis: householdEvidenceProof(response.result.points)!,
+        ...(response.result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: response.result.diagnosticCatalogs }) } };
+  }
   const dir = mkdtempSync(join(tmpdir(), "pfm-forward-payroll-worker-"));
   try {
     const payload = join(dir, "payload.json");
-    writeFileSync(payload, JSON.stringify(message));
+    writeFileSync(payload, JSON.stringify(payloadMessage));
     const started = performance.now();
     const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
-      fileURLToPath(new URL("./payrollWorker.ts", import.meta.url))], { encoding: "utf8", env: { ...process.env,
+      fileURLToPath(new URL(mode === "cold_received" ? "./payrollColdWorker.ts" : "./payrollWorker.ts", import.meta.url))], { encoding: "utf8", env: { ...process.env,
         PFM_HEALTH_PAYROLL_PAYLOAD: payload, PFM_HEALTH_PAYROLL_MONTHS: String(months), PFM_HEALTH_PAYROLL_MODE: mode, PFM_HEALTH_PAYROLL_PUBLISHER: publisher } });
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).toBe(0);

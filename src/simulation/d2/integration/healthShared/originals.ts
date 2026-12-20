@@ -5,7 +5,7 @@ import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { registerFsaRestrictedAuthority, type AppliedPayrollHealthWageBase, type HouseholdBankEventContext } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import { immutableConfiguration, isImmutableSourceCapture } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, fsaScopeId, type FsaReceipt, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaPayrollOriginals } from "../../health/fsa/payrollBinding/index.js";
@@ -67,7 +67,9 @@ export interface CompactFsaPrefix {
 
 /** A publisher owns both the immutable plan catalog and the complete active
  * event prefix. Each read must resolve the prefix at the actual cutoff,
- * including withdrawals and changed historical revisions. */
+ * including withdrawals and changed historical revisions. A publisher can
+ * capture its exact published content with captureSourceData when installing
+ * a revision so repeated reads share only that content's pure digest work. */
 export interface CompactFsaRestrictedPublisher {
   readonly publisherId: string;
   readonly readEvent: (query: Parameters<FsaRestrictedOriginalPublisher["readActive"]>[0]) => {
@@ -109,9 +111,20 @@ const stablePlanDigest = (plan: FsaRequest["plan"]) => digest({
     ? { ...plan.yearEnd, nextEnrollment: { ...plan.yearEnd.nextEnrollment, evidence: stableEvidence(plan.yearEnd.nextEnrollment.evidence) } }
     : plan.yearEnd,
 });
-export const compactFsaCatalogDigest = (plan: FsaRequest["plan"]): string => digest(plan);
+// Only independently captured, recursively immutable data can share pure
+// digest work. Every publisher read is still performed at the actual cutoff.
+const immutableDigests = new WeakMap<object, string>();
+function immutableDigest(value: object): string {
+  if (!isImmutableSourceCapture(value)) return digest(value);
+  const existing = immutableDigests.get(value);
+  if (existing !== undefined) return existing;
+  const result = digest(value);
+  immutableDigests.set(value, result);
+  return result;
+}
+export const compactFsaCatalogDigest = (plan: FsaRequest["plan"]): string => immutableDigest(plan);
 export function compactFsaOriginalDigest(event: CompactFsaOriginal): string {
-  if (event.original.kind !== "close") return digest(event);
+  if (event.original.kind !== "close") return immutableDigest(event);
   const { closeout, ...original } = event.original;
   const pin = qualifiedFsaCloseoutPin(closeout);
   return pin === undefined ? digest(event) : digest({ ...event, original: { ...original, closeout: pin } });
@@ -144,6 +157,12 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
   const publisherId = publisher.publisherId;
   const readEvent = publisher.readEvent.bind(publisher), readCatalog = publisher.readCatalog.bind(publisher);
   const readFrontier = publisher.readFrontier.bind(publisher);
+  // The weak keys belong to source snapshots, and only the latest exact
+  // qualification of each event is retained. Recheck the content digest even
+  // when a provider returns the same snapshot. This memo retains only pure
+  // calculations, never publisher availability or currentness.
+  const evaluations = new WeakMap<CompactFsaOriginal, { readonly digest: string;
+    readonly context: string; readonly result: QualifiedFsaEvent }>();
   registerFsaRestrictedAuthority(publisher.publisherId, (reference, context, paycheck) => {
     if (reference.version !== "fsa-restricted-original/v2") return invalid("compact publisher requires its versioned reference");
     const query = immutableConfiguration({ scope: reference.scope, eventId: reference.eventId, context: {
@@ -154,11 +173,13 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
         !requalifyFsaCloseout(published.event.original.closeout, query.context, civilDate(context.eventAt.slice(0, 10))))
       return invalid("compact closeout requires independently checked adjacent-year originals");
     const paidTimes = published?.event.original.kind === "close" ? qualifiedFsaCloseoutPaidTimes(published.event.original.closeout) : undefined;
-    const sourceDigest = published && compactFsaOriginalDigest(published.event);
     const result = immutableConfiguration(published);
-    if (!result || sourceDigest === undefined || result.completeThrough !== context.dataCutoff)
+    if (!result || result.completeThrough !== context.dataCutoff)
       return invalid("changed, unavailable or incomplete compact source prefix");
     const { event } = result;
+    // The adjacent-year pin is tied to the original bundle's identity. For
+    // ordinary events, compute the commitment of the actual captured content.
+    const sourceDigest = event.original.kind === "close" ? compactFsaOriginalDigest(published!.event) : compactFsaOriginalDigest(event);
     const catalog = immutableConfiguration(readCatalog({ scope: reference.scope, catalogId: event.catalogId, context: query.context }));
     if (!event.catalogId.trim() || !catalog || catalog.completeThrough !== context.dataCutoff || compactFsaCatalogDigest(catalog.plan) !== event.catalogDigest)
       return invalid("changed or unavailable independent plan catalog");
@@ -172,6 +193,12 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
         instant(raw.effectiveAt) !== context.eventAt || instant(raw.publishedAt) > instant(raw.knownAt) ||
         raw.publishedAt > context.asOf || raw.knownAt > context.dataCutoff)
       return invalid("withdrawn, changed or unavailable compact original");
+    // The adjacent-year closeout additionally depends on live independent
+    // year-chain publishers and must always complete its full qualification.
+    const memoizable = raw.kind !== "close" && raw.kind !== "close_no_transfer";
+    const evaluationContext = memoizable ? canonicalSerialize({ reference, context: query.context, paycheck }) : "";
+    const previous = memoizable ? evaluations.get(event) : undefined;
+    if (previous && previous.context === evaluationContext && previous.digest === sourceDigest) return previous.result;
     const local = raw.kind === "close" ? raw.closeout.inputs.prior : raw.kind === "payroll" ? raw.request.request : raw.request;
     const request: FsaRequest = { ...local, plan: catalog.plan };
     // Append qualification uses only independently sourced new rows. Historical
@@ -200,12 +227,16 @@ export function registerCompactFsaRestrictedPublisher(publisher: CompactFsaRestr
     const effect = qualified.effect.kind === "employee" && row?.funding.kind === "employee" ? { ...qualified.effect,
       aliases: [...qualified.effect.aliases, digest(["payroll-occurrence", row.funding.paycheck.incomeId, row.funding.paycheck.occurrenceId])] }
       : qualified.effect;
-    return { ...qualified, effect,
+    const evaluation: QualifiedFsaEvent = { ...qualified, effect,
       ...(event.paidAt === null ? {} : { paidTimes: [{ expensePaymentId: qualified.paidOriginals[0]!.expensePaymentId, occurredAt: event.paidAt }] }),
       compactHistory: { catalogId: event.catalogId, catalogDigest: event.catalogDigest,
       predecessor: event.predecessor, mode: terminal ? "terminal" : "append", rows: compactRows(request, effect),
       ...(raw.kind === "close" ? { successorRows: compactRows(raw.closeout.inputs.successor) } : {}),
       ...(election ? { election } : {}) } };
+    if (!memoizable) return evaluation;
+    const snapshot = immutableConfiguration(evaluation);
+    evaluations.set(event, { digest: sourceDigest, context: evaluationContext, result: snapshot });
+    return snapshot;
   });
 }
 export const fsaRestrictedOriginalDigest = (original: FsaRestrictedOriginal): string => {

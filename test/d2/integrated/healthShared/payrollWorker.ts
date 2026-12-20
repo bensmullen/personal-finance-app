@@ -9,7 +9,7 @@ import { authoritativeFsaRestrictedPlan } from "../../../../src/state/index.js";
 import { instant } from "../../../../src/time/index.js";
 import { forecastTransportCounters } from "../../../../src/application/performance.js";
 import { domainId } from "../../../../src/identity/index.js";
-import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
+import type { EvidenceWorkerResponse, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 const path = process.env.PFM_HEALTH_PAYROLL_PAYLOAD;
 if (!path) throw new Error("Missing synthetic payroll worker payload");
@@ -50,16 +50,19 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
   let revokedAtProjection = false;
   let projected = false;
   let changedAtReceipt = false;
+  let changedAtBinding = false;
+  let changedAtRestore = false;
   let changedAtDelivery = false;
   const progressWork: { phase: string; elapsedMs: number; source: Record<string, number> }[] = [];
   const startSelected = performance.now();
-  const selected = executeForecastWorkerRequest(monthlyRequest, { now: () => {
+  const observesProgress = ["progress", "early_changed", "bound_changed", "restored_changed", "late_revoked", "final_changed"].includes(mode ?? "");
+  const selected = mode === "portable" ? undefined : executeForecastWorkerRequest(monthlyRequest, { now: () => {
     if (projected && mode === "final_changed" && !changedAtDelivery) {
       sources?.amendWage({ employmentId: "different-job-at-delivery" });
       changedAtDelivery = true;
     }
     return 0;
-  } }, event => {
+  } }, observesProgress ? (event: EvidenceWorkerResponse) => {
     if (event.outcome !== "progress") return;
     progressWork.push({ phase: event.phase, elapsedMs: performance.now() - startSelected,
       source: sources?.sourceCounters() ?? {} });
@@ -69,17 +72,43 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
     }
     // A transient change must fail even if a later callback would undo it.
     if (mode === "early_changed" && event.phase === "source_bound") sources?.amendWage({});
+    if (mode === "bound_changed" && event.phase === "source_bound") {
+      sources?.amendWage({ employmentId: "different-job-at-binding" });
+      changedAtBinding = true;
+    }
+    if (mode === "restored_changed" && event.phase === "restored") {
+      const opening = sources!.compactDocuments.get("open")!;
+      sources!.reviseCompact("open", { ...opening, original: { ...opening.original,
+        publishedAt: instant("2025-11-30T00:00:00.000Z") } });
+      changedAtRestore = true;
+    }
     if (event.phase === "projected") projected = true;
     if (projected && mode === "late_revoked") {
       sources?.revokePremium();
       revokedAtProjection = true;
     }
-  });
+  } : undefined);
   timingMs.selected = performance.now() - startSelected;
   sourcePhases.progress = progressWork;
   sourcePhases.selected = { ...sources?.sourceWork(), ...sources?.producerWork() };
   let restoredProof: unknown;
-  if (mode === "available") {
+  let newSelectionRejected = false;
+  const assertRevokedSelection = () => {
+    const newSelection = executeForecastWorkerRequest({ ...monthlyRequest, requestId: 3,
+      source: { ...monthlyRequest.source, basis: structuredClone(basis) } }, clock);
+    if (newSelection.outcome !== "error" || newSelection.sourceIdentityMatched !== false)
+      throw new Error("A new selection reused authority after the publisher revoked its original");
+    newSelectionRejected = true;
+  };
+  if (mode === "reselect") {
+    if (selected?.outcome !== "result" || !selected.sourceIdentityMatched) throw new Error("Expected valid original selection");
+    sources?.revokePremium();
+    assertRevokedSelection();
+  }
+  // The one-month ordinary selection also exercises a complete cold replay in
+  // the same process. Longer horizons have their own independent portable
+  // cases, including warm and withdrawn-source negatives.
+  if (mode === "portable" || mode === "available" && months === 1) {
     const startRestore = performance.now();
     const transported = structuredClone(basis);
     const restored = restoreHouseholdForecastEvidence(transported, message.model);
@@ -98,37 +127,37 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       medicalSettlementCount: Object.keys(replay.state.d2SettlementReceipts ?? {}).length };
     timingMs.coldRestoreAndReplay = performance.now() - startRestore;
     sourcePhases.coldRestoreAndReplay = { ...sources?.sourceWork(), ...sources?.producerWork() };
-    const startWarm = performance.now();
-    if (restoreHouseholdForecastEvidence(transported, message.model) !== restored) throw new Error("Warm proof was not retained");
-    timingMs.warmRestore = performance.now() - startWarm;
-    sourcePhases.warmRestore = { ...sources?.sourceWork(), ...sources?.producerWork() };
-    const startRevoked = performance.now();
-    sources?.revokePremium();
-    let warmRejected = false;
-    try { replayHouseholdForecastWindow(restored, { start: instant(point.periodStart), end: instant(point.periodEnd) }); }
-    catch { warmRejected = true; }
-    if (!warmRejected) throw new Error("Revoked original unexpectedly replayed");
-    try {
-      restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
-      throw new Error("Revoked original unexpectedly restored");
-    } catch (error) {
-      if (error instanceof Error && error.message === "Revoked original unexpectedly restored") throw error;
+    if (mode === "portable") {
+      const startWarm = performance.now();
+      if (restoreHouseholdForecastEvidence(transported, message.model) !== restored) throw new Error("Warm proof was not retained");
+      timingMs.warmRestore = performance.now() - startWarm;
+      sourcePhases.warmRestore = { ...sources?.sourceWork(), ...sources?.producerWork() };
+      const startRevoked = performance.now();
+      sources?.revokePremium();
+      let warmRejected = false;
+      try { replayHouseholdForecastWindow(restored, { start: instant(point.periodStart), end: instant(point.periodEnd) }); }
+      catch { warmRejected = true; }
+      if (!warmRejected) throw new Error("Revoked original unexpectedly replayed");
+      try {
+        restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
+        throw new Error("Revoked original unexpectedly restored");
+      } catch (error) {
+        if (error instanceof Error && error.message === "Revoked original unexpectedly restored") throw error;
+      }
+      assertRevokedSelection();
+      timingMs.revokedWarmAndCold = performance.now() - startRevoked;
+      sourcePhases.revokedWarmAndCold = { ...sources?.sourceWork(), ...sources?.producerWork() };
     }
-    const newSelection = executeForecastWorkerRequest({ ...monthlyRequest, requestId: 3,
-      source: { ...monthlyRequest.source, basis: structuredClone(basis) } }, clock);
-    if (newSelection.outcome !== "error" || newSelection.sourceIdentityMatched !== false)
-      throw new Error("A new selection reused authority after the publisher revoked its original");
-    timingMs.revokedWarmAndCold = performance.now() - startRevoked;
-    sourcePhases.revokedWarmAndCold = { ...sources?.sourceWork(), ...sources?.producerWork() };
   }
   const startMeasurements = performance.now();
   const measurements = { ...sources?.sourceWork(), ...sources?.producerWork(),
       baselineRequestBytes: Buffer.byteLength(JSON.stringify(message)), baselineResponseBytes: Buffer.byteLength(JSON.stringify(response)),
-      monthlyRequestBytes: Buffer.byteLength(JSON.stringify(monthlyRequest)), monthlyResponseBytes: Buffer.byteLength(JSON.stringify(selected)),
+      monthlyRequestBytes: Buffer.byteLength(JSON.stringify(monthlyRequest)), monthlyResponseBytes: selected === undefined ? 0 : Buffer.byteLength(JSON.stringify(selected)),
       ...forecastTransportCounters(result) };
   timingMs.serialization = performance.now() - startMeasurements;
-  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected.outcome,
-    sourceIdentityMatched: selected.sourceIdentityMatched, revokedAtProjection, changedAtReceipt, changedAtDelivery, projected, restoredProof,
-    selectedError: selected.outcome === "error" ? selected.error : undefined,
-    monthly: selected.outcome === "result" ? selected.detail : undefined, measurements, timingMs, sourcePhases }));
+  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected?.outcome,
+    sourceIdentityMatched: selected?.sourceIdentityMatched, revokedAtProjection, changedAtReceipt, changedAtBinding, changedAtRestore,
+    changedAtDelivery, projected, restoredProof, newSelectionRejected,
+    selectedError: selected?.outcome === "error" ? selected.error : undefined,
+    monthly: selected?.outcome === "result" ? selected.detail : undefined, measurements, timingMs, sourcePhases }));
 }
