@@ -601,6 +601,8 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
             dataCutoff: binding.scope.run.dataCutoff, householdId: domainId("household", binding.scope.householdId), direction: "credit" as const };
           const qualified = qualifyFsaRestrictedEvent(reference, payrollContext, payrollContext);
           const predecessor = qualified.compactHistory?.predecessor;
+          if (reference.version === "fsa-restricted-original/v2" && !predecessor)
+            incomplete("Same-instant FSA payroll requires its authenticated restricted predecessor");
           if (!predecessor) continue;
           const signed = qualified.payroll;
           if (!signed || signed.incomeId !== wage.incomeId || signed.final.id !== due.eventId || signed.bankAccountId !== due.bankAccountId)
@@ -608,7 +610,8 @@ function createParticipant(configuration: FsaCashInput, format: FsaCashSourceFor
           const prior = selected.find(item => item.event.at === due.eventAt && same(item.event.reference.scope, reference.scope) &&
             item.event.reference.publisherId === reference.publisherId && item.event.reference.eventId === predecessor.eventId &&
             item.event.reference.digest === predecessor.digest);
-          if (!prior) continue;
+          if (!prior)
+            incomplete("Same-instant FSA payroll predecessor is absent from the selected restricted work");
           const payroll = work.filter(descriptor => descriptor.operationClass === "cash_income_settlement" &&
             descriptor.occurrenceIdentity === signed.occurrenceId && descriptor.id === `cash-income:${wage.incomeId}:${signed.occurrenceId}` &&
             descriptor.sequencingInstant === due.eventAt);

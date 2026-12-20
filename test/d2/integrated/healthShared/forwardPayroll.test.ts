@@ -17,9 +17,11 @@ import { calculationFingerprint } from "../../../../src/application/interactiveF
 import type { ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 describe("Forward independently signed payroll and restricted FSA cohort", () => {
-  const growth = new Map<number, Record<string, number>>();
-  it.each([1, 12, 24])("executes and independently restores one signed paycheck across %s months", months => {
-    const f = fixture(`forward-signed-${months}`, true, { forwardMonths: months, measureSourceWork: true });
+  const engineGrowth = new Map<number, Record<string, number>>();
+  const workerGrowth = new Map<number, Record<string, number>>();
+  it.each([1, 12, 24])("posts one signed paycheck in both engines across %s months", months => {
+    const started = performance.now();
+    const f = fixture(`forward-signed-engine-${months}`, true, { forwardMonths: months, measureSourceWork: true });
     const { model, request } = f.configured!;
     const context = f.runContext;
     expect(context.asOf).toBe(context.simulationStart);
@@ -27,13 +29,16 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
     const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
     if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
     const kernel = compiled.value.kernel;
+    const compiledAt = performance.now();
     const engineWork: Record<string, number> = {};
     const detail = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" }, {
       clock: { now: () => 0 }, context: { runId: context.runId, dataClassification: "synthetic", modelCounts: {},
         executionLocation: "local_node", cacheState: "not_applicable" },
       sink: { record: measurement => Object.assign(engineWork, measurement.resources?.structuralCounters ?? {}) },
     });
+    const detailAt = performance.now();
     const reference = runReference({ compiled: kernel.executable, runContext: context });
+    const referenceAt = performance.now();
     for (const result of [detail, reference]) {
       expect(result.reachedThrough, JSON.stringify(result.diagnostics)).toBe(context.simulationEnd);
       expect(result.state.accounts[bank]?.cash).toEqual(money("1350"));
@@ -54,12 +59,7 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       expect(Object.keys(result.state.d2SettlementReceipts ?? {})).toHaveLength(0);
     }
     expect(canonicalSerialize(detail.state)).toBe(canonicalSerialize(reference.state));
-    const result = worker(model, request, months, "available", `forward-signed-${months}`);
-    expect(result).toMatchObject({ cash: Array(months).fill("1350"), selected: "result", restoredProof: {
-      cash: "1350", remaining: "1000", employeeFunded: "100", employerFunded: "25", transactions: expect.arrayContaining(["payroll_income"]) } });
-    expect(result.monthly).toMatchObject({ income: "2000", payroll: "2000", employee: "100", deposited: "1350", cashChange: "1350",
-      withholdingAmount: "150", totalUses: "650", health: { payrollPremium: "300", payrollFsa: "100", medicalPaid: "0", medicalReimbursed: "0" } });
-    const measurements = { ...result.measurements, ...engineWork,
+    const measurements = { ...engineWork,
       compilerRequestBytes: Buffer.byteLength(JSON.stringify(request.compiler)),
       compilerCanonicalBytes: Buffer.byteLength(canonicalSerialize(kernel.canonicalInputs)),
       restrictedStateBytes: Buffer.byteLength(canonicalSerialize(detail.state.fsaRestrictedEvents ?? {})),
@@ -67,8 +67,49 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       stateClaims: Object.keys(detail.state.obligations ?? {}).length,
       claimBytes: Buffer.byteLength(canonicalSerialize(detail.state.obligations ?? {})),
     };
-    growth.set(months, measurements);
-    console.info("Forward signed payroll worker measurements", JSON.stringify({ months, ...measurements, parentSource: f.sourceWork() }));
+    engineGrowth.set(months, measurements);
+    console.info("Forward signed payroll engine measurements", JSON.stringify({ months, ...measurements, parentSource: f.sourceWork(),
+      timingMs: { setupAndCompile: compiledAt - started, detail: detailAt - compiledAt, reference: referenceAt - detailAt } }));
+  });
+
+  it.each([1, 12, 24])("restores and reobserves the signed paycheck in a fresh worker across %s months", months => {
+    const key = `forward-signed-worker-${months}`;
+    const f = fixture(key, true, { forwardMonths: months, measureSourceWork: true });
+    const { model, request } = f.configured!;
+    const result = worker(model, request, months, "available", key);
+    expect(result).toMatchObject({ cash: Array(months).fill("1350"), selected: "result", restoredProof: {
+      cash: "1350", remaining: "1000", employeeFunded: "100", employerFunded: "25", transactions: expect.arrayContaining(["payroll_income"]),
+      payroll: [{ date: f.runContext.asOf, gross: "2000", expenses: ["100", "300"], contribution: "100", withholding: "150" }],
+      history: [["open", f.runContext.asOf, null], ["employer", f.runContext.asOf, "open"], ["employee", f.runContext.asOf, "employer-grant"]],
+      medicalSettlementCount: 0 } });
+    expect(result.monthly).toMatchObject({ income: "2000", payroll: "2000", employee: "100", deposited: "1350", cashChange: "1350",
+      withholdingAmount: "150", totalUses: "650", health: { payrollPremium: "300", payrollFsa: "100", medicalPaid: "0", medicalReimbursed: "0" } });
+    workerGrowth.set(months, result.measurements);
+    expect(result.measurements.sharedReplayProofCount).toBe(1);
+    console.info("Forward signed payroll worker measurements", JSON.stringify({ months, ...result.measurements,
+      timingMs: result.timingMs, sourcePhases: result.sourcePhases }));
+  });
+
+  it("refuses a signed payroll whose actual same-instant predecessor was omitted from selected work", () => {
+    const f = fixture("forward-missing-grant", true, { forwardMonths: 1, measureSourceWork: true, omitForwardGrantFromSelection: true });
+    const { model, request } = f.configured!;
+    const context = f.runContext;
+    const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
+    if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
+    const { kernel } = compiled.value;
+    const opening = kernel.executable.reconciledOpeningState;
+    for (const result of [runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" }),
+      runReference({ compiled: kernel.executable, runContext: context })]) {
+      expect(result.status).toBe("incomplete");
+      expect(result.stoppedAt).toBe(context.simulationStart);
+      expect(result.periods).toHaveLength(0);
+      expect(result.state.accounts[bank]?.cash).toEqual(money("0"));
+      for (const field of ["accounts", "positions", "liabilities", "obligations", "identities", "d2PostedTransactions", "d2SettlementReceipts"] as const)
+        expect(canonicalSerialize(result.state[field] ?? {}), field).toBe(canonicalSerialize(opening[field] ?? {}));
+      expect(authoritativeFsaRestrictedPlan(result.state, scope)).toBeUndefined();
+      expect(Object.keys(result.state.fsaRestrictedEvents ?? {})).toHaveLength(0);
+      expect(result.diagnostics.some(diagnostic => diagnostic.message.includes("predecessor is absent from the selected restricted work"))).toBe(true);
+    }
   });
 
   it("rejects the actual opening paycheck before its observation cutoff", () => {
@@ -82,24 +123,35 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
     const key = `forward-signed-negative-${mode}`;
     const f = fixture(key, true, { forwardMonths: 1, measureSourceWork: true });
     const { model, request } = f.configured!;
-    expect(worker(model, request, 1, mode, key)).toMatchObject(mode === "late_revoked" ?
-      { cash: ["1350"], selected: "error", revokedAtProjection: true } : { rejected: true });
+    const result = worker(model, request, 1, mode, key);
+    expect(result).toMatchObject(mode === "late_revoked" ?
+      { cash: ["1350"], selected: "error", revokedAtProjection: true,
+        selectedError: "Monthly evidence has missing or mismatched period/source data. Update the forecast and retry." } : { rejected: true });
+    console.info("Forward signed payroll worker source refusal", JSON.stringify({ mode, timingMs: result.timingMs }));
   });
 
   it("bounds avoidable worker payload growth", () => {
-    expect([...growth.keys()]).toEqual([1, 12, 24]);
+    expect([...engineGrowth.keys()]).toEqual([1, 12, 24]);
+    expect([...workerGrowth.keys()]).toEqual([1, 12, 24]);
     for (const field of ["baselineRequestBytes", "baselineResponseBytes", "monthlyRequestBytes", "monthlyResponseBytes", "replayProofBytes",
-      "compilerRequestBytes", "compilerCanonicalBytes", "restrictedStateBytes", "claimBytes", "reads", "rawBytes", "uniqueRawBytes",
+      "reads", "rawBytes", "uniqueRawBytes",
       "wageReads", "healthReads", "bankReads", "selectionReads", "frontierReads", "wageBytes", "healthBytes", "bankOriginalBytes",
-      "selectionOriginalBytes", "frontierOriginalBytes", "fsaRestrictedHistoryEntriesChecked", "fsaRestrictedHistoryNodesVisited"]) {
-      expect(growth.get(12)![field]!, field).toBeGreaterThan(0);
-      expect(growth.get(24)![field]!, field).toBeLessThanOrEqual(growth.get(12)![field]! * 2.5);
+      "selectionOriginalBytes", "frontierOriginalBytes"]) {
+      expect(workerGrowth.get(12)![field]!, field).toBeGreaterThan(0);
+      expect(workerGrowth.get(24)![field]!, field).toBeLessThanOrEqual(workerGrowth.get(12)![field]! * 2.5);
     }
-    for (const sample of growth.values()) {
+    for (const field of ["compilerRequestBytes", "compilerCanonicalBytes", "restrictedStateBytes", "claimBytes",
+      "fsaRestrictedHistoryEntriesChecked", "fsaRestrictedHistoryNodesVisited"]) {
+      expect(engineGrowth.get(12)![field]!, field).toBeGreaterThan(0);
+      expect(engineGrowth.get(24)![field]!, field).toBeLessThanOrEqual(engineGrowth.get(12)![field]! * 2.5);
+    }
+    for (const sample of engineGrowth.values()) {
       expect(sample.restrictedEvents).toBe(3);
+    }
+    for (const sample of workerGrowth.values()) {
       expect(sample.uniqueOriginals).toBe(3);
     }
-    expect(growth.get(24)!.stateClaims).toBeLessThanOrEqual(growth.get(12)!.stateClaims! * 2.5);
+    expect(engineGrowth.get(24)!.stateClaims).toBeLessThanOrEqual(engineGrowth.get(12)!.stateClaims! * 2.5);
   });
 });
 
@@ -112,11 +164,13 @@ function worker(model: NonNullable<ReturnType<typeof fixture>["configured"]>["mo
   try {
     const payload = join(dir, "payload.json");
     writeFileSync(payload, JSON.stringify(message));
+    const started = performance.now();
     const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
       fileURLToPath(new URL("./payrollWorker.ts", import.meta.url))], { encoding: "utf8", env: { ...process.env,
         PFM_HEALTH_PAYROLL_PAYLOAD: payload, PFM_HEALTH_PAYROLL_MONTHS: String(months), PFM_HEALTH_PAYROLL_MODE: mode, PFM_HEALTH_PAYROLL_PUBLISHER: publisher } });
     expect(child.error).toBeUndefined();
     expect(child.status, child.stderr).toBe(0);
-    return JSON.parse(child.stdout);
+    const result = JSON.parse(child.stdout);
+    return { ...result, timingMs: { ...result.timingMs, childProcess: performance.now() - started } };
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }

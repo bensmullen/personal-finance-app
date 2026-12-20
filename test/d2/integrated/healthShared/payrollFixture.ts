@@ -29,6 +29,7 @@ import { runCompiledHouseholdProjection as runReference } from "../../../../src/
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "../../../../src/simulation/payrollContributions.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { immutableConfiguration } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { cashComparison, inspectMonthlyMoney } from "../../../../src/application/monthlyMoney.js";
 import { createHouseholdTaxParticipant, taxBalanceIds } from "../../../../src/simulation/tax/participant.js";
@@ -87,6 +88,7 @@ export function fixture(key: string, ownBank: boolean, options: {
   readonly invalidSigned?: "missing_original" | "different_original" | "missing_final" | "different_final";
   readonly measureSourceWork?: boolean;
   readonly forwardMonths?: number;
+  readonly omitForwardGrantFromSelection?: boolean;
 } = {}) {
   const forward = options.forwardMonths === undefined ? undefined : forwardModel(options.forwardMonths);
   // The forward cohort has an actual paycheck at the observation/opening instant.
@@ -315,18 +317,36 @@ function forwardModel(months: number) {
   let compactHead: CompactFsaOriginal["predecessor"] = null;
   let activeHead: CompactFsaPrefix | null = null;
   const catalogId = "plan-year", catalogDigest = compactFsaCatalogDigest(year);
+  // Forward publishers return immutable publications. Count their exact
+  // canonical bytes for every read without reserializing the same source just
+  // to collect metrics. Actual evaluator reads and digest checks are unchanged.
+  const catalogPlan = forward ? immutableConfiguration(year) : year;
+  const catalogBytes = Buffer.byteLength(canonicalSerialize(catalogPlan));
+  const measuredEvents = new WeakMap<CompactFsaOriginal, { bytes: number; digest: string }>();
+  const measuredFrontiers = new WeakMap<object, number>();
+  const preparePublication = (event: CompactFsaOriginal): CompactFsaOriginal => {
+    if (!forward) return event;
+    const published = immutableConfiguration(event);
+    measuredEvents.set(published, { bytes: Buffer.byteLength(canonicalSerialize(published)), digest: compactFsaOriginalDigest(published) });
+    return published;
+  };
+  const putFrontier = (id: string, frontier: NonNullable<ReturnType<CompactFsaRestrictedPublisher["readFrontier"]>>) => {
+    const published = forward ? immutableConfiguration(frontier) : frontier;
+    if (forward) measuredFrontiers.set(published, Buffer.byteLength(canonicalSerialize(published)));
+    activeFrontiers.set(id, published);
+  };
   const publishCompact = (doc: FsaRestrictedOriginal, paidAt: typeof payday | null = null) => {
     if (doc.kind === "close") throw new Error("Adjacent-year compact closeout is unavailable");
     const { plan: _plan, ...local } = doc.kind === "payroll" ? doc.request.request : doc.request;
     const original: CompactFsaOriginal["original"] = doc.kind === "payroll"
       ? { ...doc, request: { ...doc.request, request: local } } : { ...doc, request: local };
-    const published: CompactFsaOriginal = { catalogId, catalogDigest, predecessor: compactHead, original, paidAt };
+    const published = preparePublication({ catalogId, catalogDigest, predecessor: compactHead, original, paidAt });
     const complete = activeFrontiers.size === compactDocuments.size;
     compactDocuments.set(doc.eventId, published);
     const prefix = compactFsaPrefix(publisherId, scope, published, compactHead);
     if (complete && doc.status === "active") {
       const activePrefix = compactFsaPrefix(publisherId, scope, published, activeHead);
-      activeFrontiers.set(doc.eventId, { completeThrough: cutoff, prefix: activePrefix, predecessor: activeHead,
+      putFrontier(doc.eventId, { completeThrough: cutoff, prefix: activePrefix, predecessor: activeHead,
         eventDigest: compactFsaOriginalDigest(published) });
       activeHead = activePrefix;
     }
@@ -338,13 +358,13 @@ function forwardModel(months: number) {
   // original declared predecessor or previously issued reference. Reads stay
   // bounded; production append publication above builds one link per event.
   const reviseCompact = (eventId: string, event: CompactFsaOriginal) => {
-    compactDocuments.set(eventId, event);
+    compactDocuments.set(eventId, preparePublication(event));
     activeFrontiers.clear();
     let predecessor: CompactFsaPrefix | null = null;
     for (const [id, active] of compactDocuments) {
       if (active.original.status !== "active") break;
       const prefix = compactFsaPrefix(publisherId, scope, active, predecessor);
-      activeFrontiers.set(id, { completeThrough: cutoff, prefix, predecessor,
+      putFrontier(id, { completeThrough: cutoff, prefix, predecessor,
         eventDigest: compactFsaOriginalDigest(active) });
       predecessor = prefix;
     }
@@ -362,24 +382,25 @@ function forwardModel(months: number) {
       work.reads++;
       const frontier = activeFrontiers.get(query.eventId);
       if (!frontier || query.context.dataCutoff !== cutoff || fsaScopeId(query.scope) !== scopeKey) return undefined;
-      work.rawBytes += Buffer.byteLength(canonicalSerialize(frontier));
+      work.rawBytes += measuredFrontiers.get(frontier) ?? Buffer.byteLength(canonicalSerialize(frontier));
       return frontier;
     }, readCatalog: query => {
       work.reads++;
-      work.rawBytes += Buffer.byteLength(canonicalSerialize(year));
+      work.rawBytes += forward ? catalogBytes : Buffer.byteLength(canonicalSerialize(year));
       return query.catalogId === catalogId && query.context.dataCutoff === cutoff && fsaScopeId(query.scope) === scopeKey
-        ? { completeThrough: cutoff, plan: year } : undefined;
+        ? { completeThrough: cutoff, plan: catalogPlan } : undefined;
     }, readEvent: query => {
       const event = compactDocuments.get(query.eventId);
       if (!event || query.context.dataCutoff !== cutoff || fsaScopeId(query.scope) !== scopeKey) return undefined;
       const raw = event.original.kind === "close" ? event.original.closeout.inputs.prior
         : event.original.kind === "payroll" ? event.original.request.request : event.original.request;
-      const bytes = Buffer.byteLength(canonicalSerialize(event));
+      const measurement = measuredEvents.get(event);
+      const bytes = measurement?.bytes ?? Buffer.byteLength(canonicalSerialize(event));
       work.reads++;
       work.payrollRows += raw.payroll.length;
       work.receiptRows += raw.receipts.length;
       work.rawBytes += bytes;
-      uniqueOriginals.set(compactFsaOriginalDigest(event), bytes);
+      uniqueOriginals.set(measurement?.digest ?? compactFsaOriginalDigest(event), bytes);
       return { completeThrough: cutoff, event };
     } });
   } else registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
@@ -459,7 +480,8 @@ function forwardModel(months: number) {
       scope: { householdId: household, memberIds: [person], modelFingerprint: modeledPayrollKey(model),
         run: { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } },
       // Inventory order carries no precedence. The independent compact prefix does.
-      stateEvents: [{ reference: ref(grantDocument), at: start }, { reference: ref(open), at: start }],
+      stateEvents: [...(options.omitForwardGrantFromSelection ? [] : [{ reference: ref(grantDocument), at: start }]),
+        { reference: ref(open), at: start }],
       memberSelections: [{ personId: person, status: "elected", plans: [scope] }],
       healthPremiums: { request: premiumRequest, policies: [{ policyId: policy.insurance_id, policyFingerprint: modeledPayrollKey(policy),
         coverageId: premiumPlan.id, premiumBasis: "member", provider: policy.provider, policyNumber: policy.policy_number }], events: [], modeledSalaries: [],
@@ -468,14 +490,17 @@ function forwardModel(months: number) {
           premiumOperationId: qualifiedPremium.premiumProposal.operationId, premiumOriginal: qualifiedPremium.witness.original, representations: [] }] } };
     const digest = fsaCashInventoryDigest(selection);
     const frontier = { sourceId: selection.sourceId, revision: selection.revision, status: selection.status, scope: selection.scope, digest };
+    const publishedSelection = immutableConfiguration(selection), publishedFrontier = immutableConfiguration(frontier);
+    const selectionBytes = Buffer.byteLength(canonicalSerialize(publishedSelection));
+    const frontierBytes = Buffer.byteLength(canonicalSerialize(publishedFrontier));
     registerFsaCashRunPublisher(key, { readInventory: sourceId => {
       producerReads.selectionReads++;
-      producerReads.selectionOriginalBytes = Buffer.byteLength(canonicalSerialize(selection));
-      return sourceId === selection.sourceId ? selection : undefined;
+      producerReads.selectionOriginalBytes = selectionBytes;
+      return sourceId === selection.sourceId ? publishedSelection : undefined;
     }, readFrontier: sourceId => {
       producerReads.frontierReads++;
-      producerReads.frontierOriginalBytes = Buffer.byteLength(canonicalSerialize(frontier));
-      return sourceId === selection.sourceId ? frontier : undefined;
+      producerReads.frontierOriginalBytes = frontierBytes;
+      return sourceId === selection.sourceId ? publishedFrontier : undefined;
     } });
     return { model, request: createHouseholdForecastRequest({ ...forward.configuration, fsaCashSource: { version: "health-cash-run-reference/v3",
       publisherId: key, sourceId: selection.sourceId, revision: selection.revision, digest } }, runId) };
