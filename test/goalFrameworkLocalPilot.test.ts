@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -201,6 +201,41 @@ describe("local foreground role boundary", () => {
   it("refuses same-account or unsupported-platform role startup before invoking sudo", async () => {
     await expect(openLocalRoles({ implementation: { uid: 501 }, review: { uid: 501 } },
       new AbortController().signal)).rejects.toThrow("LOCAL_ROLE_PLATFORM_OR_IDENTITY");
+  });
+
+  it("checks each private auth pin against the actual file and refuses a swapped login pin", () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), "gf-auth-pin-"));
+    try {
+      const homes = [join(root, "implementation"), join(root, "review")];
+      const pins = homes.map((home, index) => {
+        mkdirSync(home, { mode: 0o700 });
+        const bytes = Buffer.from(JSON.stringify({ fixture: index }));
+        writeFileSync(join(home, "auth.json"), bytes, { mode: 0o600 });
+        return { codexHome: home, authDigest: hash(bytes) };
+      });
+      const script = `import json, os, runpy, sys
+runner = runpy.run_path(sys.argv[1])
+verify = runner['verify_provider_session']
+roles = json.loads(sys.stdin.read())
+for role in roles:
+    role['uid'] = os.getuid()
+    verify(role)
+for role, other in zip(roles, reversed(roles)):
+    try:
+        verify(dict(role, authDigest=other['authDigest']))
+    except runner['Refused']:
+        continue
+    raise RuntimeError('swapped auth pin accepted')`;
+      const child = spawnSync("/usr/bin/python3", ["-I", "-B", "-c", script, fileURLToPath(new URL("local-role-runner.py", adapters))], {
+        input: JSON.stringify(pins), env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, encoding: "utf8", timeout: 5000, maxBuffer: 4096,
+      });
+      expect(child.error).toBeUndefined();
+      expect(child.status).toBe(0);
+      expect(child.stdout).toBe("");
+      expect(child.stderr).toBe("");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("rejects an arbitrary command record on the role-runner startup pipe", () => {

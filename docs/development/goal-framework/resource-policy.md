@@ -14,6 +14,8 @@ Reserve CPU millicores, memory MiB, process slots, disk MiB, CI runner-minutes a
 
 For the bounded GF-07 foreground canary, the existing ledger checks the full initial worker/reviewer and prospective repair worker/reviewer allowance before the first model admission. This read-only capacity calculation uses the existing account, goal, task, call, repair and host limits and includes each proposed turn's conservative liability. Each actual turn then reserves its own intent under the existing ledger lock. A completed, independently drained turn with unavailable provider billing retains its estimated ceiling plus cleanup reserve (`billed: null`). Continuation within the same independently activated lineage is bounded by that retained liability and the signed allowance. Reopening an activation or starting a new lineage requires independent reconciliation of outstanding bills.
 
+For the signed single-provider qualification, all four reservations must use the declared account scope, same pool ID, unit and account epoch. Separate role IDs and login sessions consume that one shared allowance, including unknown charges and cleanup liability.
+
 ## Admission and recovery
 
 The host supplies bounded, redacted records and an independently implemented verifier that returns literal true for authenticated facts. Keep credentials, provider payloads, raw conversations and household data outside the ledger.

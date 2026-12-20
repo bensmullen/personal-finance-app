@@ -94,6 +94,46 @@ function privatePinned(file, uids, maxBytes) {
   return bytes;
 }
 
+const providerIdentity = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(value);
+const providerEvidence = (value) => typeof value?.id === 'string' && /^[a-f0-9]{64}$/.test(value.digest);
+
+// The shared variant is a signer-approved user assertion of account scope.
+// Login witnesses and file pins bind the separately provisioned local roles;
+// they do not authenticate the provider-side account identifier.
+function verifyProviderSessions({ implementation, review, sharedProvider, pilot }) {
+  const roles = [implementation, review];
+  const sessions = roles.map(({ providerSession }) => providerSession);
+  const common = 'principal provider authDigest evidence';
+  const shared = sharedProvider !== undefined;
+  require(sessions.every((session, index) => fields(session, shared ?
+    common + ' role uid sessionId configDigest loginMode' : common) &&
+    providerIdentity(session.principal) && session.provider === roles[index].runtime.provider &&
+    /^[a-f0-9]{64}$/.test(session.authDigest) && providerEvidence(session.evidence)) &&
+    sessions[0].authDigest !== sessions[1].authDigest, 'LOCAL_PROVIDER_SESSION_UNVERIFIED');
+  if (!shared) {
+    require(sessions[0].principal !== sessions[1].principal, 'LOCAL_PROVIDER_SESSION_UNVERIFIED');
+    return;
+  }
+  require(pilot && fields(sharedProvider, 'schema purpose accountScope declaration') &&
+    sharedProvider.schema === 'GF_SHARED_PROVIDER_USER_ASSERTION_V1' && providerIdentity(sharedProvider.accountScope) &&
+    sharedProvider.purpose === 'nonfinancial-foreground-qualification' &&
+    fields(sharedProvider.declaration, 'id digest') && providerIdentity(sharedProvider.declaration.id) && providerEvidence(sharedProvider.declaration) &&
+    positive(implementation.uid) && positive(review.uid) && implementation.uid !== review.uid &&
+    implementation.account !== review.account &&
+    implementation.runtime.home !== review.runtime.home && implementation.runtime.codexHome !== review.runtime.codexHome &&
+    implementation.runtime.worker === review.runtime.worker && implementation.runtime.reviewer === review.runtime.reviewer &&
+    implementation.runtime.principal === implementation.runtime.worker && review.runtime.principal === review.runtime.reviewer &&
+    providerIdentity(implementation.runtime.principal) && providerIdentity(review.runtime.principal) &&
+    implementation.runtime.principal !== review.runtime.principal &&
+    sessions.every((session, index) => session.provider === 'openai' && session.principal === sharedProvider.accountScope &&
+      session.role === roles[index].runtime.principal && session.uid === roles[index].uid &&
+      providerIdentity(session.sessionId) && session.configDigest === roles[index].runtime.config.digest &&
+      session.loginMode === 'chatgpt-file' && fields(session.evidence, 'id digest') && providerIdentity(session.evidence.id)) &&
+    sessions[0].sessionId !== sessions[1].sessionId && sessions[0].evidence.id !== sessions[1].evidence.id &&
+    sessions[0].evidence.digest !== sessions[1].evidence.digest,
+  'LOCAL_SHARED_PROVIDER_UNVERIFIED');
+}
+
 // The foreground manifest is independently signed in addition to the role
 // launch grant. It binds the task input, all credential pins, resource
 // allocations and the pre-reviewed scope materials before any role starts.
@@ -134,6 +174,7 @@ export function readLocalForegroundManifest({ record, signature, reviewerKey }, 
     credentials.issueWriter.digest === roles.pilot.issueWriterDigest &&
     Array.isArray(manifest.allocations) && manifest.allocations.length === 4,
   'LOCAL_ACTIVATION_UNVERIFIED');
+  verifyProviderSessions(roles);
   const permissions = {
     observer: { metadata: 'read', contents: 'read', issues: 'read', pull_requests: 'read', actions: 'read', checks: 'read' },
     publication: { metadata: 'read', contents: 'write', pull_requests: 'write' },
@@ -347,7 +388,7 @@ export function projectLocalRepairClosure({ scope, principal, task, currentOutco
 
 function foregroundAllocations(manifest) {
   const { allocations, input: { task, runtimes } } = manifest;
-  return [0, 1].flatMap((ordinal) => ['implementation', 'review'].map((role) => {
+  const ordered = [0, 1].flatMap((ordinal) => ['implementation', 'review'].map((role) => {
     const matches = allocations.filter((entry) => entry.ordinal === ordinal && entry.role === role);
     require(matches.length === 1, 'LOCAL_ALLOCATION_UNVERIFIED');
     const { allocation } = matches[0];
@@ -362,6 +403,14 @@ function foregroundAllocations(manifest) {
     'LOCAL_ALLOCATION_UNVERIFIED');
     return allocation;
   }));
+  if (manifest.roles.sharedProvider !== undefined) {
+    const account = manifest.roles.sharedProvider.accountScope;
+    const first = ordered[0].reservation.limits;
+    require(ordered.every(({ reservation: { limits } }) => limits.account_scope === account &&
+      limits.pool_id === first.pool_id && limits.unit === first.unit && limits.account_epoch === first.account_epoch),
+    'LOCAL_SHARED_PROVIDER_POOL_UNVERIFIED');
+  }
+  return ordered;
 }
 
 function foregroundRetention(authority, controlRoot, read) {
@@ -444,7 +493,8 @@ function openOfflineForegroundHost(authority, manifest, signal, driver) {
     require(!localRoles.implementation.turn && !localRoles.review.turn, 'LOCAL_ROLE_CLEANUP_UNVERIFIED');
   } };
   require(sameRecord(fixture.node, observeOfflineNodeExecutable(manifest.node)), 'LOCAL_HOST_RUNTIME_UNVERIFIED');
-  retention.retain('launch', { fixture: true, input: roles.pilot.inputDigest, admission: mediator.admission.digest, node: fixture.node });
+  retention.retain('launch', { fixture: true, input: roles.pilot.inputDigest, admission: mediator.admission.digest, node: fixture.node,
+    ...(roles.sharedProvider !== undefined && { sharedProvider: roles.sharedProvider }) });
   writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
     { flag: 'wx', mode: 0o600, flush: true });
   fixture.opened = true;
@@ -509,6 +559,12 @@ export async function openLocalForegroundHost(authority, signal, fixtureDriver) 
   'LOCAL_ACTIVATION_UNVERIFIED');
   require(sameRecord(admission.delegation.paths, manifest.taskPlan.requiredPaths) &&
     admission.delegation.maxRepairs === 1 && admission.delegation.maxWorkerTurns === 2, 'LOCAL_DELEGATION_UNVERIFIED');
+  if (roles.sharedProvider !== undefined) {
+    const { activation, ...binding } = roles;
+    require(admission.delegation.activationBinding === digest(binding) &&
+      admission.delegation.implementationUid === uids[0] && admission.delegation.reviewUid === uids[1],
+    'LOCAL_SHARED_PROVIDER_UNVERIFIED');
+  }
   const hostSource = join(runtimes.implementation.source, 'tools/codex/goal-framework');
   require(fileURLToPath(import.meta.url) === join(hostSource, 'adapters/local-pilot-host.mjs'), 'LOCAL_DELEGATION_HOST_UNVERIFIED');
   verifyForegroundHostFiles(runtimes.implementation.source, admission.delegation.hostFiles);
@@ -521,7 +577,8 @@ export async function openLocalForegroundHost(authority, signal, fixtureDriver) 
   // An activation cannot be relaunched after a crash, uncertain mutation or
   // terminal result. Reusing it would reset the qualification ordinal and
   // in-memory pending-bill window.
-  retain('launch', { pid: process.pid, input: roles.pilot.inputDigest, admission: mediator.admission.digest });
+  retain('launch', { pid: process.pid, input: roles.pilot.inputDigest, admission: mediator.admission.digest,
+    ...(roles.sharedProvider !== undefined && { sharedProvider: roles.sharedProvider }) });
   writeFileSync(join(roles.controlRoot, 'used-' + mediator.admission.digest), authority.reference.digest,
     { flag: 'wx', mode: 0o600, flush: true });
   const localRoles = await openLocalRoles(roles, signal, mediator.admission.digest);
@@ -1475,26 +1532,20 @@ class RoleConnection {
 // Called only after the foreground operator's authenticated activation and
 // sudo -v. The fixed executable, interpreter and script are never supplied by
 // a model. This module never invokes a privileged shell or sends a password.
-export async function openLocalRoles({ implementation, review, python, runner, controlRoot, activation, pilot }, signal, admissionDigest) {
+export async function openLocalRoles({ implementation, review, python, runner, controlRoot, activation, pilot, sharedProvider }, signal, admissionDigest) {
   require(process.platform === 'darwin' && positive(process.getuid()) && implementation.uid !== review.uid,
     'LOCAL_ROLE_PLATFORM_OR_IDENTITY');
   requireForegroundCode(implementation.runtime?.source, admissionDigest);
   const uids = [account(implementation.account, implementation.uid), account(review.account, review.uid)];
   const approved = verifyLaunchAuthority(activation, { implementation, review, python, runner, controlRoot,
-    ...(pilot && { pilot }) }, uids);
+    ...(pilot && { pilot }), ...(sharedProvider !== undefined && { sharedProvider }) }, uids);
   if (pilot !== undefined) require(fields(pilot, 'inputDigest observerDigest publicationDigest issueWriterDigest') &&
     Object.values(pilot).every((value) => /^[a-f0-9]{64}$/.test(value)) &&
     new Set([pilot.observerDigest, pilot.publicationDigest, pilot.issueWriterDigest]).size === 3,
     'LOCAL_ACTIVATION_UNVERIFIED');
   require([implementation, review].every(({ expiresAt }) => positive(expiresAt) && expiresAt <= approved.expiresAt),
     'LOCAL_ACTIVATION_EXPIRED');
-  const providerSessions = [implementation.providerSession, review.providerSession];
-  require(providerSessions.every((session, index) => fields(session, 'principal provider authDigest evidence') &&
-    typeof session.principal === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$/.test(session.principal) &&
-    session.provider === [implementation, review][index].runtime.provider && /^[a-f0-9]{64}$/.test(session.authDigest) &&
-    typeof session.evidence?.id === 'string' && /^[a-f0-9]{64}$/.test(session.evidence.digest)) &&
-    providerSessions[0].principal !== providerSessions[1].principal && providerSessions[0].authDigest !== providerSessions[1].authDigest,
-  'LOCAL_PROVIDER_SESSION_UNVERIFIED');
+  verifyProviderSessions({ implementation, review, pilot, sharedProvider });
   require(!processInventory().some(({ uid }) => uids.includes(uid)), 'LOCAL_ROLE_ACCOUNT_BUSY');
   for (const pin of [python, runner, implementation.runtime.cli, review.runtime.cli]) {
     protectedPath(pin.path, uids);
