@@ -98,7 +98,7 @@ export interface FsaYearChainBundle {
 }
 
 /** Compose the owner, never calculate claims or mint a finalized FsaPriorCarryover. */
-export function bindFsaYearChain(input: FsaYearChainRequest): FsaYearChainBundle {
+export function bindFsaYearChain(input: FsaYearChainRequest, options?: { readonly inspectPriorOpening: true }): FsaYearChainBundle {
   const sourceInputs = snapshot(input);
   const prior = evaluateFsa(sourceInputs.prior), successor = evaluateFsa(sourceInputs.successor);
   const p = input.prior.plan, n = input.successor.plan;
@@ -128,7 +128,7 @@ export function bindFsaYearChain(input: FsaYearChainRequest): FsaYearChainBundle
     diagnose("OWNER_EVALUATION_INCOMPLETE", "Both unchanged owner evaluations and prior year-end evidence must be admitted");
   }
   // The owner accepts a domain-local finalized flag. This binder cannot authenticate it.
-  if (input.prior.priorCarryover || input.successor.priorCarryover) {
+  if (input.prior.priorCarryover && !options?.inspectPriorOpening || input.successor.priorCarryover) {
     diagnose("UNAUTHENTICATED_PRIOR_TRANSFER", "#149 must authenticate every opening transfer and original settlement history");
   }
   if (!text(input.transferId)) diagnose("TRANSFER_ID_REQUIRED", "Stable external one-time transfer identity");

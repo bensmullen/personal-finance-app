@@ -12,6 +12,9 @@ import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../.
 import { proposePremiums, type PremiumCoverage, type PremiumRequest, type PremiumSource } from "../../../../src/simulation/d2/health/premiums/index.js";
 import { attachAftertaxPremiums, type AftertaxPremiumInput, type ConfirmedPremium, type PremiumRepresentation } from "../../../../src/simulation/d2/integration/aftertaxPremiums/index.js";
 import { catalogSchema } from "../../../fixtures/d2/schema.js";
+import { cardDocument, control as issuerControl, fixture as issuerFixture, ids as issuerIds, install as installIssuer,
+  payable as issuerPremiumPayable, premiumOriginal as issuerPremiumOriginal, reset as resetIssuer } from "../householdBankCardAftertax/scenario.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 
 const catalog = catalogSchema.parse(JSON.parse(readFileSync(new URL("../../../fixtures/d2/catalog.json", import.meta.url), "utf8")));
 const fixture = (id: string) => catalog.cases.find(c => c.id === id)!;
@@ -65,6 +68,44 @@ const withExpense = (k: ReturnType<typeof kernel>, expense: NonNullable<typeof k
   applyHouseholdExecutionOverlay(k, { cashFlowInput: { ...k.cash!.input, expenses: [expense] } });
 
 describe("#149 bounded physical C1 after-tax premium integration", () => {
+  it("preserves the issuer charge and a single unpaid legacy premium claim with independent source identities", () => {
+    installIssuer();
+    try {
+      for (const openingCash of ["10", "300.36"]) {
+        resetIssuer();
+        const card = openingCash === "10";
+        const { kernel, context, admissions } = issuerFixture({ cash: openingCash, card });
+        expect(admissions[0]!.diagnostics).toEqual([]);
+        const result = runHouseholdKernel({ kernel, runContext: context, resultTier: "detail" });
+        const premium = issuerPremiumOriginal().original;
+        expect(result.reachedThrough).toBe(context.simulationEnd);
+        expect(result.state.accounts[issuerIds.bank]!.cash).toEqual(money(openingCash));
+        expect(result.state.liabilities[issuerIds.card]!.balance).toEqual(money(card ? "1020" : "1000"));
+        expect(result.state.liabilities[issuerPremiumPayable]!.balance).toEqual(money("300.37"));
+        expect(Object.values(result.state.obligations).filter(claim => claim.balanceEntityId === issuerPremiumPayable))
+          .toEqual([expect.objectContaining({ id: premium.claimId, originatingRecognitionId: premium.recognition.id.slice("tx:recognition:".length),
+            originalAmount: money("300.37"), outstandingAmount: money("300.37"), settlementIds: [] })]);
+        expect(Object.keys(result.state.d2PostedTransactions ?? {})).toEqual(card ? [cardDocument().charge.operationId] : []);
+        expect(result.periods.flatMap(period => period.transactions).map(tx => tx.id)).toEqual([
+          ...(card ? [cardDocument().charge.operationId] : []), premium.recognition.id,
+        ]);
+        expect(result.periods.reduce((total, period) => total.plus(period.statements.expenses), money("0"))).toEqual(money(card ? "320.37" : "300.37"));
+      }
+      resetIssuer();
+      const funded = issuerFixture({ card: false, cash: "300.37" });
+      const paid = runHouseholdKernel({ kernel: funded.kernel, runContext: funded.context });
+      const original = issuerPremiumOriginal().original;
+      expect(paid.state.accounts[issuerIds.bank]!.cash).toEqual(money("0"));
+      expect(paid.state.liabilities[issuerPremiumPayable]!.balance).toEqual(money("0"));
+      expect(Object.keys(paid.state.d2PostedTransactions ?? {})).toEqual([original.settlement.id]);
+      expect(paid.state.obligations[original.claimId]?.outstandingAmount).toEqual(money("0"));
+      const artifact = createPortableHouseholdReplayArtifact(paid);
+      expect(() => restorePortableHouseholdReplayArtifact(JSON.parse(JSON.stringify(artifact)))).not.toThrow();
+      issuerControl.premium = () => undefined;
+      expect(() => restorePortableHouseholdReplayArtifact(artifact)).toThrow();
+    } finally { resetIssuer(); }
+  });
+
   it("health_after_tax executes real recognition, claim and conditional settlement exactly once", () => {
     const f = fixture("health_after_tax");
     const c = coverage();

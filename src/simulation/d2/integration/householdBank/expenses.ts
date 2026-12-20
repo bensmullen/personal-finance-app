@@ -4,7 +4,7 @@ import { householdPaidExpenseBinding, registerHouseholdEconomicOriginalAuthority
   type HouseholdEconomicWitness, type HouseholdPaidExpenseOriginal } from "../../../../state/index.js";
 import type { Instant } from "../../../../time/index.js";
 import { canonicalSerialize } from "../../../run.js";
-import { qualifyHouseholdBankRoute } from "./index.js";
+import { qualifyHealthPremiumBankRoute, qualifyHouseholdBankRoute } from "./index.js";
 
 /** Serializable address only; archives and registration belong to composition. */
 export interface HouseholdExpenseSourceRef {
@@ -106,7 +106,8 @@ export function qualifyHouseholdExpense(source: HouseholdExpenseSourceRef, conte
       recognition: original.recognition, settlement: original.settlement }, expected));
     return Object.freeze({ version: "household-domain-posting/v2", paidExpenseBinding: householdPaidExpenseBinding(expected),
       context: Object.freeze({ ...context }),
-      route: qualifyHouseholdBankRoute(source.bank.publisherId, source.bank.sourceId, context),
+      route: (source.original.family === "health_premium" ? qualifyHealthPremiumBankRoute : qualifyHouseholdBankRoute)(
+        source.bank.publisherId, source.bank.sourceId, context),
       originals: Object.freeze([original.witness]) });
   } catch {
     // Source outages and BANK rejection are honest incomplete projections too.

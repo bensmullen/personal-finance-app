@@ -48,6 +48,7 @@ it.each([
   ["two-repairs", 3, 3, 2, "PM_MERGE_HANDOFF"],
   ["mediated-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
   ["foreground-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
+  ["foreground-shared-red-green", 2, 2, 1, "PM_MERGE_HANDOFF"],
   ["foreground-lost-ack", 1, 1, 1, "HELD"],
   ["foreground-budget-denial", 0, 0, 0, "HELD"],
   ["foreground-scope-denial", 1, 1, 0, "HELD"],
@@ -75,6 +76,7 @@ it.each([
 ) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
   const foreground = scenario.startsWith("foreground-");
+  const sharedProvider = foreground && scenario !== "foreground-red-green";
   const mediated = scenario.startsWith("mediated-") || foreground;
   const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
   const publicationFailure = new Error("Fixture publisher rejected during teardown");
@@ -113,9 +115,9 @@ it.each([
     mkdirSync(join(reviewHome, "codex"), { recursive: true });
     writeFileSync(join(reviewHome, "codex/config.toml"), "fixture_config = true\n");
     writeFileSync(schema, mediated ? independentReviewerOutputSchema : diagnosticReviewerOutputSchema);
-    const worker = { ...f.request.runtime, source, cwd: target, python: pinKickoffProxy(root, dir, foreground ? realpathSync("/usr/bin/python3") : undefined),
+    const worker = { ...f.request.runtime, ...(foreground && { provider: "openai" }), source, cwd: target, python: pinKickoffProxy(root, dir, foreground ? realpathSync("/usr/bin/python3") : undefined),
       gh: f.request.runtime.cli, kickoff: pinExecFile(join(source, "tools/codex/goal-framework/manual-kickoff.py")) };
-    const reviewer = { ...f.request.runtime, source, cwd: source, home: reviewHome, codexHome: join(reviewHome, "codex"),
+    const reviewer = { ...f.request.runtime, ...(foreground && { provider: "openai" }), source, cwd: source, home: reviewHome, codexHome: join(reviewHome, "codex"),
       config: pinExecFile(join(reviewHome, "codex/config.toml")), schema: pinExecFile(schema), principal: f.request.runtime.reviewer };
     const { fault: _fault, ...ledger } = f.request.ledger;
     const task = { issue, revision: 1, goal, branch, head: base, base, lineage, mode: "new", receipt: "absent",
@@ -583,8 +585,17 @@ it.each([
       plan.census.read_only_exclusions = [cold, late, reader];
       for (const row of [...plan.locations, ...plan.census.rows]) if (row.path !== writer) row.ownership = "read_only";
       const inputFile = writePin("pilot-input.json", canonicalJson(input, 1024 ** 2));
+      const providerRole = (runtime: typeof worker | typeof reviewer, role: string, uid: number) => ({
+        account: "fixture-" + role, uid, runtime, expiresAt,
+        providerSession: { principal: sharedProvider ? "fixture-account" : "fixture-provider-" + role,
+          provider: runtime.provider, authDigest: sha256("fixture-auth-" + role), evidence: ref("fixture-login-" + role),
+          ...(sharedProvider && { role: runtime.principal, uid, sessionId: "fixture-session-" + role,
+            configDigest: runtime.config.digest, loginMode: "chatgpt-file" }) },
+      });
       const manifest = { schema: "GF_OFFLINE_FOREGROUND_FIXTURE_V1", expiresAt, node: pinExecFile(realpathSync(process.execPath)),
-        roles: { controlRoot, implementation: { uid: 501, runtime: worker, expiresAt }, review: { uid: 502, runtime: reviewer, expiresAt },
+        roles: { controlRoot, implementation: providerRole(worker, "implementation", 501), review: providerRole(reviewer, "review", 502),
+          ...(sharedProvider && { sharedProvider: { schema: "GF_SHARED_PROVIDER_USER_ASSERTION_V1", accountScope: "fixture-account",
+            purpose: "nonfinancial-foreground-qualification", declaration: ref("fixture-pm-one-account-assertion") } }),
           activation: { reviewerKey: fixturePublicKey }, pilot: { inputDigest: inputFile.digest, observerDigest: credentials.observer.digest,
             publicationDigest: credentials.publication.digest, issueWriterDigest: credentials.issueWriter.digest } },
         input, inputFile, mediator: { admission: fixtureAdmission, admissionSignature: fixtureSignature, repositoryId: 99,
@@ -603,6 +614,44 @@ it.each([
         generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey));
       expect(() => readLocalForegroundManifest({ record, signature: foreignSignature, reviewerKey: fixturePublicKey }, deniedSession()))
         .toThrow("LOCAL_ACTIVATION_SIGNATURE");
+      if (sharedProvider) {
+        const { roles } = manifest;
+        const changedReview = (providerSession: object) => ({ ...manifest, roles: { ...roles,
+          review: { ...roles.review, providerSession: { ...roles.review.providerSession, ...providerSession } } } });
+        const changedRuntime = (name: string, change: object) => {
+          const runtime = { ...reviewer, ...change };
+          const alteredInput = { ...input, runtimes: { ...input.runtimes, review: runtime } };
+          const pin = writePin(name + "-input.json", canonicalJson(alteredInput, 1024 ** 2));
+          return { ...manifest, input: alteredInput, inputFile: pin, roles: { ...roles,
+            pilot: { ...roles.pilot, inputDigest: pin.digest }, review: { ...roles.review, runtime } } };
+        };
+        for (const [name, altered, reason] of [
+          ["unasserted-sharing", { ...manifest, roles: Object.fromEntries(Object.entries(roles).filter(([key]) => key !== "sharedProvider")) }, "LOCAL_PROVIDER_SESSION_UNVERIFIED"],
+          ["other-provider-account", changedReview({ principal: "different-account" }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["same-auth-pin", changedReview({ authDigest: roles.implementation.providerSession.authDigest }), "LOCAL_PROVIDER_SESSION_UNVERIFIED"],
+          ["same-login-session", changedReview({ sessionId: roles.implementation.providerSession.sessionId }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["same-login-witness", changedReview({ evidence: roles.implementation.providerSession.evidence }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["same-home", changedRuntime("same-home", { home: worker.home }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["same-codex-home", changedRuntime("same-codex-home", { codexHome: worker.codexHome }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["self-review", changedRuntime("self-review", { principal: worker.principal }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["swapped-login-role", changedReview({ role: worker.principal, uid: roles.implementation.uid }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["wrong-login-config", changedReview({ configDigest: "0".repeat(64) }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+          ["wrong-login-mode", changedReview({ loginMode: "api-key" }), "LOCAL_SHARED_PROVIDER_UNVERIFIED"],
+        ] as const) {
+          const bytes = canonicalJson(altered, 1024 ** 2);
+          const modified = writePin(name + ".json", bytes);
+          const signed = writePin(name + ".sig", sign("sha256", Buffer.from(bytes), fixtureSigningKey!));
+          expect(() => readLocalForegroundManifest({ record: modified, signature: signed, reviewerKey: fixturePublicKey }, deniedSession())).toThrow(reason);
+        }
+        const mismatchedPool = structuredClone(manifest);
+        mismatchedPool.allocations[1]!.allocation.reservation.limits.account_scope = "other-account";
+        const bytes = canonicalJson(mismatchedPool, 1024 ** 2);
+        const modified = writePin("split-pool.json", bytes);
+        const signed = writePin("split-pool.sig", sign("sha256", Buffer.from(bytes), fixtureSigningKey!));
+        const splitPool = readLocalForegroundManifest({ record: modified, signature: signed, reviewerKey: fixturePublicKey }, deniedSession());
+        await expect(openLocalForegroundHost(splitPool, operatorStop.signal, { prepareTurn() {}, publication() {} }))
+          .rejects.toThrow("LOCAL_SHARED_PROVIDER_POOL_UNVERIFIED");
+      }
       for (const [name, altered, reason] of [
         ["same-role", { ...manifest, roles: { ...manifest.roles, review: { ...manifest.roles.review, uid: manifest.roles.implementation.uid } } }, "LOCAL_ACTIVATION_UNVERIFIED"],
         ["expired", { ...manifest, expiresAt: Date.now() - 1 }, "LOCAL_ACTIVATION_UNVERIFIED"],
@@ -651,6 +700,7 @@ it.each([
         value: { fixture: true, node: { ...manifest.node, uid: expect.any(Number), gid: expect.any(Number),
           mode: expect.any(Number), nlink: expect.any(Number), size: expect.any(Number), dev: expect.any(Number),
           ino: expect.any(Number), nativeIdentity: expect.any(Boolean) } } });
+      if (sharedProvider) expect(launchRecord.value.sharedProvider).toEqual(manifest.roles.sharedProvider);
       if (scenario === "foreground-red-green" && !launchRecord.value.node.nativeIdentity) {
         // The earlier CI report had only HOST_FILE_IDENTITY. Record the actual
         // descriptor metadata on the runner, without logging any secret bytes.

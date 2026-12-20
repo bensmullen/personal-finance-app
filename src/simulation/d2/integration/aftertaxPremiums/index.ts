@@ -1,9 +1,10 @@
 import { accountingTransactionId } from "../../../../accounting/index.js";
 import { registerHouseholdCallbackOwner } from "../../../../state/index.js";
-import { domainId } from "../../../../identity/index.js";
+import { domainId, type GeneratedOccurrenceKey } from "../../../../identity/index.js";
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { householdPayrollHealthPostingEvidence, qualifyPayrollHealthSource, requalifyPayrollHealthPosting, visitOverlappingPayrollHealthPostings,
+  unfundedHealthPremiumEvidence,
   type AuthoritativeState, type HouseholdBankEventContext,
   type HouseholdEconomicOriginalReference, type PayrollHealthSourceBinding } from "../../../../state/index.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../funding/index.js";
@@ -57,6 +58,7 @@ export interface PremiumRepresentation {
 export interface AftertaxPremiumInput {
   /** Required for source-qualified Household BANK admission. */
   readonly runContext?: RunContext;
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly kernel: CompiledHouseholdKernel;
   readonly request: PremiumRequest;
   readonly asOf: CivilDate;
@@ -119,7 +121,7 @@ function readPremiumOriginal(ref: HouseholdEconomicOriginalReference, context: H
     || instant(d.publishedAt) > instant(d.knownAt) || d.knownAt > context.dataCutoff || d.publishedAt > context.asOf
     || d.knownAt > context.eventAt || context.dataCutoff > context.asOf
     || !coverage || coverage.planFamily !== "health_insurance" || coverage.medicare || coverage.route.kind !== "aftertax_bank"
-    || coverage.quote.schedule.frequency !== "monthly" || coverage.quote.schedule.interval !== 1
+    || !["monthly", "annual"].includes(coverage.quote.schedule.frequency)
     || [coverage.start, coverage.endExclusive, d.request.period.start, d.request.period.endExclusive].some(date => !date.endsWith("-01"))
     || regenerated.proposals.filter(q => q.operationId === p.operationId && same(q, p)).length !== 1
     || regenerated.diagnostics.some(q => q.affectedOutput === "quoted_premium")
@@ -141,6 +143,19 @@ function readPremiumOriginal(ref: HouseholdEconomicOriginalReference, context: H
   return d;
 }
 
+/** Selected compiler runs resolve the event from its independently published
+ * address before constructing any recurring cash stream. */
+export function qualifySelectedAftertaxPremium(source: HouseholdExpenseSourceRef, context: HouseholdBankEventContext): AftertaxPremiumOriginal {
+  try {
+    const original = readPremiumOriginal(source.original, context);
+    const { expenseId, occurrenceId, claimId, period, recognition, settlement } = original.original;
+    qualifyHouseholdExpense(source, context, { expenseId, occurrenceId, claimId, period, recognition, settlement });
+    return original;
+  } catch (error) {
+    return reject(error instanceof Error ? error.message : "PREMIUM_ORIGINAL_NOT_QUALIFIED");
+  }
+}
+
 export function registerAftertaxPremiumSourcePort(port: AftertaxPremiumSourcePort): void {
   if (!nonempty(port.publisherId) || premiumPublishers.has(port.publisherId)) throw new Error("PREMIUM_PUBLISHER_DUPLICATE");
   premiumPublishers.set(port.publisherId, Object.freeze({ publisherId: port.publisherId, readOriginal: port.readOriginal.bind(port) }));
@@ -148,12 +163,18 @@ export function registerAftertaxPremiumSourcePort(port: AftertaxPremiumSourcePor
     readOriginal: (ref, context) => { try { return readPremiumOriginal(ref, context).original; } catch { return undefined; } } });
 }
 
-interface PremiumGuardBinding { readonly source: HouseholdExpenseSourceRef; readonly context: HouseholdBankEventContext; }
+interface PremiumGuardBinding {
+  readonly source: HouseholdExpenseSourceRef;
+  readonly context: HouseholdBankEventContext;
+  /** Older guard artifacts predate durable unpaid recognitions. */
+  readonly recognitionProof?: "household-domain-posting/v4";
+}
 /** Observe the real payroll proof, regardless of which route executes first.
  * A conflict rolls back the period; this guard never posts money. */
 type PremiumOriginalReader = () => AftertaxPremiumOriginal;
 const ownedParticipants = new WeakMap<object, { readonly binding: PremiumGuardBinding; readonly original: PremiumOriginalReader }>();
-registerHouseholdCallbackOwner("aftertax_premiums", participant => ownedParticipants.has(participant));
+export const ownsAftertaxPremiumGuard = (participant: object): boolean => ownedParticipants.has(participant);
+registerHouseholdCallbackOwner("aftertax_premiums", ownsAftertaxPremiumGuard);
 const reject = (message: string): never => {
   throw new ValidationError({ severity: "error", code: "AFTERTAX_PREMIUM_NOT_ADMITTED",
     entityType: "aftertax_premium", message });
@@ -190,6 +211,8 @@ const qualifyPostedRow = (row: ReturnType<typeof payrollRows>[number], observati
   return { source: deduction.source, members: composite?.memberIds };
 };
 function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
+  if (input.recognitionProof !== undefined && input.recognitionProof !== "household-domain-posting/v4")
+    return reject("PREMIUM_RECOGNITION_PROOF_VERSION_INVALID");
   const binding = immutableConfiguration(input), id = `aftertax-source:${canonicalSerialize(binding.source.original)}`;
   const original = () => {
     try { return readPremiumOriginal(binding.source.original, binding.context); }
@@ -232,7 +255,8 @@ function premiumGuard(input: PremiumGuardBinding): HouseholdKernelParticipant {
   ownedParticipants.set(participant, { binding, original });
   return participant;
 }
-registerHouseholdParticipantCodec({ codec: "d2-aftertax-source/v1", restore: value => premiumGuard(value as PremiumGuardBinding) });
+registerHouseholdParticipantCodec({ codec: "d2-aftertax-source/v1", restore: value => premiumGuard(value as PremiumGuardBinding),
+  owns: ownsAftertaxPremiumGuard });
 
 type CountWork = (counts: Readonly<Record<string, number>>) => void;
 interface IndexedPremiumGuard {
@@ -260,6 +284,7 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
     readonly dispatch: PremiumGuardDispatch;
     readonly validateDueBinding: (participant: HouseholdKernelParticipant, period: Period) => void;
     readonly hasInvalidBinding: (participant: HouseholdKernelParticipant) => boolean;
+    readonly verifyCommitted: (state: AuthoritativeState, period: Period, durableOnly?: boolean) => void;
   } {
   const streams = new Map<string, RecurringExpenseStream | undefined>();
   for (const expense of expenses) if (expense.householdExpenseSource?.original.family === "health_premium") {
@@ -267,14 +292,20 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
     streams.set(key, streams.has(key) ? undefined : expense);
   }
   const mismatches = new Map<HouseholdKernelParticipant, Instant>();
+  const dueMonths = new Map<string, IndexedPremiumGuard[]>();
   const indexGuard = (participant: HouseholdKernelParticipant, order: number): IndexedPremiumGuard | undefined => {
     const entry = ownedParticipants.get(participant);
     if (!entry) return undefined;
     const { binding } = entry, c = binding.context;
     const stream = streams.get(canonicalSerialize(binding.source.original));
-    if (stream?.recurrence?.kind !== "utc_monthly") return undefined;
+    if (stream?.recurrence?.kind !== "utc_monthly") {
+      if (!c || typeof c !== "object") return reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+      mismatches.set(participant, c.eventAt);
+      return undefined;
+    }
     const eventAt = stream.recurrence.anchor;
     if (!c || typeof c !== "object" || !same(stream.householdExpenseSource, binding.source) || c.direction !== "debit"
+      || stream.recognitionProof !== binding.recognitionProof
       || c.householdId !== householdId
       || c.personId !== stream.ownerId || c.bankAccountId !== stream.paymentAccountId
       || c.eventId !== `settlement:obligation:recognition:expense:${stream.id}:${c.eventAt}`
@@ -285,9 +316,13 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
     try {
       const date = civilDate(instant(c.eventAt).slice(0, 10));
       const period = { start: at(`${date.slice(0, 7)}-01`), end: at(monthEnd(date)) };
-      if (c.eventAt !== at(date) || stream.start !== period.start || stream.end !== period.end) return undefined;
+      if (c.eventAt !== at(date) || stream.start !== period.start || stream.end !== period.end) {
+        mismatches.set(participant, eventAt);
+        return undefined;
+      }
       return { id: participant.id, order, ...entry, period };
     } catch {
+      mismatches.set(participant, eventAt);
       return undefined;
     }
   };
@@ -353,6 +388,12 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
   let pending: IndexedPremiumGuard[] = [];
   for (const [order, participant] of participants.entries()) {
     const guard = indexGuard(participant, order);
+    if (guard) {
+      const month = guard.binding.context.eventAt.slice(0, 7);
+      const due = dueMonths.get(month) ?? [];
+      due.push(guard);
+      dueMonths.set(month, due);
+    }
     if (guard && useGroups) pending.push(guard);
     else {
       if (pending.length) plan.push(group(pending));
@@ -364,6 +405,36 @@ export function planPremiumGuardDispatch(participants: readonly HouseholdKernelP
   return { dispatch: plan, hasInvalidBinding: participant => mismatches.has(participant), validateDueBinding(participant, period) {
     const due = mismatches.get(participant);
     if (due !== undefined && due >= period.start && due < period.end) reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+  }, verifyCommitted(state, period, durableOnly = false) {
+    for (const [participant, due] of mismatches) if ((!durableOnly || ownedParticipants.get(participant)?.binding.recognitionProof !== undefined) &&
+      due >= period.start && due < period.end) reject("PREMIUM_ORIGINAL_NOT_QUALIFIED");
+    for (const guard of dueMonths.get(period.start.slice(0, 7)) ?? []) {
+      if (durableOnly && guard.binding.recognitionProof === undefined) continue;
+      const { source, context } = guard.binding;
+      if (context.eventAt < period.start || context.eventAt >= period.end) continue;
+      const { original } = guard.original();
+      const { expenseId, occurrenceId, claimId, period: originalPeriod, recognition, settlement } = original;
+      const evidence = qualifyHouseholdExpense(source, context, { expenseId, occurrenceId, claimId, period: originalPeriod, recognition, settlement });
+      const claim = state.obligations[claimId];
+      const paid = state.d2PostedTransactions?.[settlement.id];
+      const recognized = state.d2PostedTransactions?.[recognition.id];
+      const expected = paid ? evidence : unfundedHealthPremiumEvidence(evidence, occurrenceId as GeneratedOccurrenceKey);
+      const archive = paid ?? recognized;
+      const requiresArchive = paid !== undefined || guard.binding.recognitionProof !== undefined;
+      const amount = recognition.legs[0]!.amount;
+      const payable = recognition.legs[1];
+      if (!claim || claim.kind !== "obligation" || claim.category !== "expense_payable" ||
+          claim.economicOwnerId !== context.personId || claim.recognizedAt !== context.eventAt || !claim.originalAmount.equals(amount) ||
+          payable?.type !== "liability" || claim.balanceEntityId !== payable.entityId ||
+          !claim.outstandingAmount.equals(paid ? Money.zero(amount.currency) : amount) || claim.settlementIds.length !== (paid ? 1 : 0) ||
+          (paid !== undefined && claim.settlementIds[0] !== context.eventId) ||
+          !state.identities.postedTransactionIds.includes(recognition.id) ||
+          !state.identities.generatedOccurrenceKeys.includes(occurrenceId as GeneratedOccurrenceKey) ||
+          (requiresArchive && (!archive || archive.registration.kind !== "household_domain" || !same(archive.registration.evidence, expected) ||
+            !same(archive.transaction, paid ? settlement : recognition))) || (!requiresArchive && archive !== undefined) ||
+          (paid !== undefined && recognized !== undefined))
+        reject("PREMIUM_COMMITTED_DUE_MISMATCH");
+    }
   } };
 }
 
@@ -413,8 +484,9 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
     try {
       if (coverage.planFamily !== "health_insurance" || coverage.medicare || coverage.route.kind !== "aftertax_bank")
         throw new Error("UNSUPPORTED_PREMIUM_ROUTE: non-Medicare aftertax_bank only; payroll, SSA and IRMAA need their integration owners");
-      if (coverage.quote.schedule.frequency !== "monthly" || coverage.quote.schedule.interval !== 1
-        || [coverage.start, coverage.endExclusive, request.period.start, request.period.endExclusive].some(d => !d.endsWith("-01")))
+      if ([coverage.start, coverage.endExclusive, request.period.start, request.period.endExclusive].some(d => !d.endsWith("-01")) ||
+          (coverage.quote.schedule.frequency !== "monthly" || coverage.quote.schedule.interval !== 1) &&
+          !input.confirmed.some(row => row.proposal.coverageId === coverage.id && row.householdExpenseSource !== undefined))
         throw new Error("UNSUPPORTED_PREMIUM_SCHEDULE: full calendar month coverage and monthly recurrence required");
       for (const p of proposals) {
         const start = civilDate(`${p.effectiveAt.slice(0, 7)}-01`);
@@ -422,6 +494,8 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
         const confirmations = input.confirmed.filter(b => b.proposal.operationId === p.operationId);
         const b = confirmations[0];
         if (confirmations.length !== 1 || !b || !same(b.proposal, p)) throw new Error("CONFIRMED_QUOTE_REQUIRED: exact regenerated C1 proposal confirmation");
+        if (!b.householdExpenseSource && (coverage.quote.schedule.frequency !== "monthly" || coverage.quote.schedule.interval !== 1))
+          throw new Error("UNSUPPORTED_PREMIUM_SCHEDULE: non-monthly premiums require the independently sourced occurrence");
         const sources = [p.source, coverage.route.evidence, ...coverage.eligibility.map(e => e.evidence),
           ...p.coordinationEvidence.map(e => e.evidence), b.bank.evidence, b.payable.evidence];
         if (!sources.every(s => qualified(s, input.asOf, start, end))) throw new Error("SOURCE_ASOF_REQUIRED: verified effective sources known at run asOf");
@@ -430,7 +504,8 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
         Currency.of(cash.baseCurrency.code);
         if (b.bank.classification !== "BANK" || b.bank.householdId !== p.householdId || b.bank.payerId !== p.payerId
           || b.bank.accountId !== coverage.route.sourceAccountId || !account || account.id !== b.bank.accountId
-          || !["checking", "savings"].includes(account.kind) || account.ownerId !== (b.householdExpenseSource ? p.householdId : p.payerId)
+          || !["checking", "savings"].includes(account.kind) ||
+          (account.ownerId !== p.payerId && (!b.householdExpenseSource || account.ownerId !== p.householdId))
           || !payable || payable.id !== b.payable.liabilityId || b.payable.householdId !== p.householdId
           || b.payable.payerId !== p.payerId || b.payable.coverageId !== p.coverageId)
           throw new Error("SOURCED_BANK_PAYABLE_REQUIRED: existing explicitly owned BANK and coverage-qualified payable liability");
@@ -444,11 +519,18 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
           const { householdExpenseSource: _source, ...confirmation } = b;
           if (!same(d.request, request) || !same(d.confirmation, confirmation)) throw new Error("PREMIUM_ORIGINAL_BINDING_CHANGED");
           const { expenseId, occurrenceId, claimId, period, recognition, settlement } = d.original;
-          qualifyHouseholdExpense(b.householdExpenseSource, context,
+          const evidence = qualifyHouseholdExpense(b.householdExpenseSource, context,
             { expenseId, occurrenceId, claimId, period, recognition, settlement });
-          const guard = premiumGuard({ source: b.householdExpenseSource, context });
+          if (account.ownerId !== (evidence.route.personOwnerId ?? context.householdId) || account.kind !== evidence.route.accountKind)
+            throw new Error("PREMIUM_BANK_OWNER_CHANGED");
+          const guard = premiumGuard({ source: b.householdExpenseSource, context,
+            ...(input.recognitionProof === undefined ? {} : { recognitionProof: input.recognitionProof }) });
           const prior = participants.find(p => p.id === guard.id);
-          if (prior && !same(prior.economicInputs, guard.economicInputs)) throw new Error("PREMIUM_SOURCE_BINDING_CHANGED");
+          if (prior) {
+            const originalGuard = ownedParticipants.get(prior);
+            if (!originalGuard || !same(originalGuard.binding, ownedParticipants.get(guard)!.binding))
+              throw new Error("PREMIUM_SOURCE_BINDING_CHANGED");
+          }
           if (!prior) guards.push(guard);
         }
         if (cash.baseCurrency.minorUnitScale !== 2 || ![p.memberAmount, p.grossAmount, p.employerAmount, account.cash, payable.balance]
@@ -466,6 +548,7 @@ export function attachAftertaxPremiums(input: AftertaxPremiumInput) {
         const stream: RecurringExpenseStream = {
           id: b.expenseId, ownerId: b.householdExpenseSource ? domainId("person", p.payerId) : cash.householdId,
           ...(b.householdExpenseSource === undefined ? {} : { householdExpenseSource: b.householdExpenseSource }), paymentAccountId: b.bank.accountId,
+          ...(b.householdExpenseSource === undefined || input.recognitionProof === undefined ? {} : { recognitionProof: input.recognitionProof }),
           payableLiabilityId: b.payable.liabilityId, baseMonthlyAmount: p.memberAmount, start: at(start), end: at(end),
           recurrence: { kind: "utc_monthly", anchor: at(p.effectiveAt), invalidDayPolicy: "skip" },
           inflationRate: Rate.fromDecimal("0", rateConvention.effectiveAnnual()), inflationBaseAt: at(p.effectiveAt),

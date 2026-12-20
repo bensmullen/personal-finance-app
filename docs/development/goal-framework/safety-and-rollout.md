@@ -87,6 +87,13 @@ GF-06 dependencies for full P3 exit and P4 remain in wave 6. Measure operator
 launches, routine PM interventions, review latency, usage and settlement on
 the comparable canary evidence before widening activation.
 
+The signed single-account exception retains distinct effective UIDs, private
+role homes and provider login witnesses, independent signing and review, host
+credential separation, and the same two-worker-turn ceiling. The shared provider
+account is a signed user assertion with common account compromise, availability
+and provider-side context risks. Treat both roles as one account for quota and
+liability. Provider identity verification and native qualification remain open.
+
 ### Size and economic-value guardrail (GF-A07)
 
 Right-size once at goal/task planning or material rescope: **reuse** tiny internal work in the original issue, **batch** related low-risk changes with one authority and review surface, **split** independent decisions/owners or unbounded acceptance. A coherent cross-cutting issue may legitimately need many exact paths after one bounded census. No extra agent, issue, PR or PM signoff for this ordinary choice; don't fragment tasks to reset cumulative budgets. Refine from GF-05 simple/complex clean/blocked overhead, not arbitrary size limits.

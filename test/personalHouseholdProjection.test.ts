@@ -49,6 +49,28 @@ const liabilityModel = (): ReturnType<typeof createSyntheticPersonalDraft> => {
 };
 
 describe("Personal household projection application seam", () => {
+  it("reports historical investment and fixed-debt opening failures before consulting a health publisher", () => {
+    const base = request("94000000-0000-4000-8000-000000000093");
+    const asOf = "2026-04-01";
+    const fsaCashSource = { version: "fsa-cash-run-reference/v2" as const, publisherId: "unavailable-health",
+      sourceId: "selection", revision: "1", digest: `sha256:${"0".repeat(64)}` };
+    const historical = { ...base, asOf, dataCutoff: asOf };
+    const cases = [
+      { model: investmentModel(), compiler: { cashFlow: base.compiler.cashFlow!, investments: { ...base.compiler.investments!, asOf }, fsaCashSource },
+        code: "INVESTMENT_OPENING_BOUNDARY_UNSUPPORTED" },
+      { model: liabilityModel(), compiler: { cashFlow: base.compiler.cashFlow!, liabilities: { ...base.compiler.liabilities!, asOf,
+        executionProfiles: [{ liabilityId: "90000000-0000-4000-8000-000000000008", kind: "vs4_fixed_monthly_fully_amortizing" as const,
+          paymentAnchor: "2022-02-01", totalPayments: 360, fundingAccountId: "90000000-0000-4000-8000-000000000004",
+          settlementPriority: 1, openingContractStatus: "current" as const }] }, fsaCashSource }, code: "LIABILITY_OPENING_BOUNDARY_UNSUPPORTED" },
+    ];
+    for (const item of cases) {
+      const configured = { ...historical, compiler: item.compiler };
+      const result = runPersonalHouseholdForecast(item.model, configured);
+      expect(result).toMatchObject({ status: "unavailable", diagnostics: expect.arrayContaining([expect.objectContaining({ code: item.code })]) });
+      expect(result).not.toHaveProperty("points");
+    }
+  });
+
   it("preserves card debt and a live zero-opening HELOC when the worker lacks independent publishers", () => {
     const value = liabilityModel();
     const rawLiability = (value.objects.Liability as readonly Record<string, unknown>[])[0]!;

@@ -10,8 +10,8 @@ import { decideContribution, recordContribution, employerContributionCandidate, 
 import { contributionPolicyAt, projectedContributionDiagnostics } from "./contributionProjection.js";
 import { taxBalanceIds, type TaxCapabilityDiagnostic, type PayrollWithholdingElection, type PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { canonicalSerialize } from "./run.js";
-import { applyHouseholdDomainTransactionAtomically, type HouseholdBankEventContext } from "../state/index.js";
-import { qualifyHouseholdWage, type HouseholdWageSourceRef, type WageStreamOriginal } from "./d2/integration/householdWages/index.js";
+import { applyHouseholdDomainTransactionAtomically, qualifyFsaRestrictedEvent, type HouseholdBankEventContext } from "../state/index.js";
+import { qualifyHouseholdWage, selectHouseholdWageOccurrence, type HouseholdWageSourceRef, type WageStreamOriginal } from "./d2/integration/householdWages/index.js";
 import type { Period } from "../time/index.js";
 import { assertModeledPayrollOccurrence, type ModeledPayrollOccurrence } from "./d2/integration/householdWages/modeledPayroll.js";
 import { qualifyHouseholdPayrollHealth } from "./d2/health/premiums/payrollBinding/index.js";
@@ -46,6 +46,9 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   readonly runContext?: import("./run.js").RunContext;
   readonly householdWage?: { readonly source: HouseholdWageSourceRef; readonly stream: WageStreamOriginal; readonly context: HouseholdBankEventContext; readonly period: Period };
 }) => {
+  if (input.householdWage?.source.version === "household-wage-source/v2") input = { ...input, householdWage: {
+    ...input.householdWage, source: selectHouseholdWageOccurrence(input.householdWage.source, input.at),
+  } };
   // Contribution-only paychecks obey the same recipient boundary as withholding.
   if (input.modeledPayroll !== undefined) {
     assertModeledPayrollOccurrence(input.modeledPayroll, opening.accounts[input.depositAccountId], input);
@@ -70,9 +73,14 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   if (healthQualification?.status === "incomplete") return invalid(`Payroll health source incomplete: ${healthQualification.reason}`);
   const compositeSource = input.householdWage?.source.health;
   const composite = compositeSource === undefined ? undefined
-    : qualifyHouseholdPayrollHealth(compositeSource, input.householdWage!.context);
+    : qualifyHouseholdPayrollHealth(compositeSource, input.householdWage!.context,
+      input.householdWage!.source.fsa === undefined ? undefined : "fsa_payroll");
   const health = composite?.payrollHealth.deduction ?? healthQualification?.deduction;
-  if (composite && input.allocations.some(allocation => allocation.policy.personId !== input.ownerId))
+  const fsaRef = input.householdWage?.source.fsa;
+  const fsaContext = input.householdWage?.context;
+  const fsa = fsaRef && fsaContext ? qualifyFsaRestrictedEvent(fsaRef, fsaContext, fsaContext).payroll : undefined;
+  if (fsaRef && !fsa) return invalid("Selected FSA payroll event requires an employee paycheck");
+  if ((composite || fsa) && input.allocations.some(allocation => allocation.policy.personId !== input.ownerId))
     return invalid("Composite payroll contributions must belong to the authenticated Person");
   if (health !== undefined && (input.healthPremium !== undefined && canonicalSerialize(health.source) !== canonicalSerialize(input.healthPremium.source) ||
       health.source.transactionId !== input.id || health.source.incomeId !== input.incomeId || health.source.ownerId !== input.ownerId ||
@@ -90,7 +98,7 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   const matchedContributions = new Map<string, Money>();
   const matchKey = (allocation: PayrollContributionAllocation): string => allocation.policy.character.endsWith("_hsa") ? `hsa:${allocation.policy.personId}` : `${allocation.policy.personId}:${allocation.policy.limits.find(binding => binding.kind === "401k_additions")?.bucketKey}`;
   const employeeLegs: AccountingLegDraft[] = [];
-  const executedEmployeeContributions: { id: string; character: string; amount: Money }[] = [];
+  const executedEmployeeContributions: { id: string; character: string; amount: Money; positionId: PositionId }[] = [];
   const employers: PayrollContributionAllocation[] = [];
   for (const allocation of [...input.allocations].sort((a, b) => a.priority - b.priority)) {
     if (allocation.policy.character === "employer_401k" || allocation.policy.character === "employer_hsa") { employers.push(allocation); continue; }
@@ -109,7 +117,8 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     if (!position.price.times(quantity.amount).round(rounding).equals(decision.accepted)) return invalid("Payroll units do not reconcile to principal");
     employeeLegs.push({ type: "asset", posting: "debit", entityId: allocation.positionId, amount: decision.accepted, quantity });
     candidate = recordContribution(candidate, allocation.policy, allocation.accountId, `${input.id}:${allocation.id}`, input.at, decision, input.incomeId);
-    if (health !== undefined) executedEmployeeContributions.push({ id: `${input.id}:${allocation.id}`, character: allocation.policy.character, amount: decision.accepted });
+    if (health !== undefined || fsa !== undefined) executedEmployeeContributions.push({ id: `${input.id}:${allocation.id}`,
+      character: allocation.policy.character, amount: decision.accepted, positionId: allocation.positionId });
     if (allocation.policy.character === "traditional_401k" || allocation.policy.character === "roth_401k" || allocation.policy.character === "employee_hsa") matchedContributions.set(matchKey(allocation), (matchedContributions.get(matchKey(allocation)) ?? Money.zero(input.gross.currency)).plus(decision.accepted));
   }
   const elections = (input.withholding ?? []).filter(item => item.start <= input.at && (item.end === undefined || input.at < item.end));
@@ -124,7 +133,12 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   if (elections.length && (!candidate.accounts[creditAccountId] || input.taxCreditAccountId === undefined && Object.values(candidate.accounts).filter(account => ["cash", "checking", "savings"].includes(account.kind)).length > 1)) return invalid("Multiple receiving banks require the shared tax credit account binding");
   const credits = elections.map(election => {
     if (election.version !== "payroll-withholding/v1" || election.userConfirmed !== true || !election.provenance.trim() || !election.employerId.trim() || election.incomeId !== input.incomeId || election.ownerId !== input.ownerId || election.depositAccountId !== input.depositAccountId || election.end !== undefined && election.end <= election.start) return invalid("Withholding must bind the exact salary source, owner, bank and effective interval");
-    const amount = election.calculation.kind === "fixed" ? election.calculation.amount : input.gross.times(percent(election.calculation.rate)).round(rounding);
+    const original = fsa ? fsa.withholding.find(row => row.election.id === election.id) :
+      composite?.withholdingOriginals.find(row => row.election.id === election.id);
+    if ((fsa || composite) && (!original || canonicalSerialize(original.election) !== canonicalSerialize(election)))
+      return invalid("Withholding election differs from the independent paycheck original");
+    const amount = original?.amount ?? (election.calculation.kind === "fixed" ? election.calculation.amount
+      : input.gross.times(percent(election.calculation.rate)).round(rounding));
     if (amount.isNegative() || amount.currency.code !== "USD" || !amount.amount.fitsScale(2)) return invalid("Withholding requires posted nonnegative USD cents");
     const year = input.at.slice(0, 4);
     const traceRefs = [calculationTraceRef(calculationTraceId(`payroll:withholding:${election.id}:income:${input.incomeId}:owner:${election.ownerId}:employer:${election.employerId}:occurrence:${input.occurrenceId}:year:${year}:jurisdiction:${election.jurisdiction}:provenance:${election.provenance}`))];
@@ -133,15 +147,20 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   if (new Set(elections.map(item => item.employerId)).size > 1) return invalid("A paycheck cannot mix employer identities");
   const withheld = credits.reduce((sum, credit) => sum.plus(credit.amount), Money.zero(input.gross.currency));
   const healthExpense = health?.employeeAmount ?? Money.zero(input.gross.currency);
-  const net = input.gross.minus(employee).minus(withheld).minus(healthExpense);
+  const originalNet = input.gross.minus(employee).minus(withheld).minus(healthExpense);
+  const net = originalNet.minus(fsa?.amount ?? Money.zero(input.gross.currency));
   if (net.isNegative()) return invalid("Withholding and employee deductions exceed available gross payroll cash compensation");
   if (health !== undefined) {
     const sort = <T extends { readonly id: string }>(items: readonly T[]) => [...items].sort((a, b) => a.id.localeCompare(b.id));
     if (elections.some(e => e.employerId !== health.source.employerId) ||
-        canonicalSerialize(sort(executedEmployeeContributions)) !== canonicalSerialize(sort(health.contributions)) ||
+        canonicalSerialize(sort(executedEmployeeContributions.map(({ positionId: _position, ...row }) => row))) !== canonicalSerialize(sort(health.contributions)) ||
         canonicalSerialize(credits.map(({ electionId, jurisdiction, amount }) => ({ electionId, jurisdiction, amount }))) !== canonicalSerialize(health.withholding))
       return invalid("Payroll health complete contribution/withholding inventory differs from executed paycheck");
   }
+  if (fsa && (fsa.withholding.length !== elections.length || elections.some(election => election.employerId !== fsa.employerId) ||
+      canonicalSerialize([...executedEmployeeContributions].sort((a, b) => a.id.localeCompare(b.id))) !==
+      canonicalSerialize([...fsa.contributions].filter(row => row.amount.isPositive()).sort((a, b) => a.id.localeCompare(b.id)))))
+    return invalid("Executed contribution and withholding inventory differs from the signed no-FSA paycheck");
   const withholdingLegs: AccountingLegDraft[] = [];
   for (const credit of credits) {
     const { creditPositionId } = taxBalanceIds(credit.jurisdiction, credit.taxYear);
@@ -151,13 +170,16 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     if (credit.amount.isPositive()) withholdingLegs.push({ type: "asset", posting: "debit", entityId: creditPositionId, amount: credit.amount, quantity: Quantity.parse(credit.amount.amount.toString(), creditUnit) });
   }
   const payrollRuleIds = input.allocations.some(allocation => contributionPolicyAt(allocation.policy, input.at).facts.lawProjection === "projected_current_law") ? appliedRuleIds : input.allocations.flatMap(allocation => allocation.policy.limits.map(binding => domainId("tax-rule", binding.ruleId)));
-  const transaction = createAccountingTransaction({ id: accountingTransactionId(input.id), date: input.at, type: "payroll_income", traceRefs: [calculationTraceRef(calculationTraceId(`payroll:${input.id}:gross:${input.incomeId}`), payrollRuleIds), ...credits.flatMap(credit => credit.traceRefs)], legs: [
+  const noFsaTransaction = createAccountingTransaction({ id: accountingTransactionId(input.id), date: input.at, type: "payroll_income", traceRefs: [calculationTraceRef(calculationTraceId(`payroll:${input.id}:gross:${input.incomeId}`), payrollRuleIds), ...credits.flatMap(credit => credit.traceRefs)], legs: [
     ...employeeLegs,
     ...withholdingLegs,
     ...(healthExpense.isPositive() ? [{ type: "expense" as const, posting: "debit" as const, entityId: health!.expenseId, amount: healthExpense }] : []),
-    ...(net.isPositive() ? [{ type: "cash" as const, posting: "debit" as const, amount: net, accountId: input.depositAccountId, cashFlowClass: "operating" as const }] : []),
+    ...(originalNet.isPositive() ? [{ type: "cash" as const, posting: "debit" as const, amount: originalNet, accountId: input.depositAccountId, cashFlowClass: "operating" as const }] : []),
     { type: "income" as const, posting: "credit" as const, amount: input.gross },
   ].map(createAccountingLeg) });
+  if (fsa && canonicalSerialize(noFsaTransaction) !== canonicalSerialize(fsa.original))
+    return invalid("Executed no-FSA payroll differs from its independent signed original");
+  const transaction = fsa?.final ?? noFsaTransaction;
   if (input.householdWage !== undefined) {
     const { source, context, period } = input.householdWage;
     const stream = input.householdWage.stream;
@@ -192,10 +214,11 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     const posted = employerContributionCandidate(candidate, { id: `${input.id}:${allocation.id}`, at: input.at, accountId: allocation.accountId, positionId: allocation.positionId, requested, vestedFraction: allocation.vestedFraction, policy: allocation.policy, quantityRounding });
     candidate = posted.state; transactions.push(posted.transaction);
   }
-  const withholdingEvidence: PayrollWithholdingEvidence | undefined = elections.length === 0 && health === undefined ? undefined : {
+  const withholdingEvidence: PayrollWithholdingEvidence | undefined = elections.length === 0 && health === undefined && fsa === undefined ? undefined : {
+    ...(fsaRef === undefined ? {} : { fsa: fsaRef }),
     ...(health === undefined ? {} : { healthDeduction: composite?.payrollHealth.deduction ??
       payrollHealthPostingEvidence(candidate, transaction.id, input.healthPremium!.context)! }),
-    incomeId: input.incomeId, ownerId: input.ownerId!, employerId: health?.source.employerId ?? elections[0]!.employerId, at: input.at, occurrenceId: input.occurrenceId!, transactionId: transaction.id,
+    incomeId: input.incomeId, ownerId: input.ownerId!, employerId: health?.source.employerId ?? fsa?.employerId ?? elections[0]!.employerId, at: input.at, occurrenceId: input.occurrenceId!, transactionId: transaction.id,
     gross: input.gross, employeeContributions: employee, takeHomeCash: net, depositAccountId: input.depositAccountId, credits: Object.freeze(credits),
   };
   return { state: candidate, transactions: Object.freeze(transactions), gross: input.gross, employeeContributions: employee, takeHomeCash: net, diagnostics: Object.freeze(diagnostics), withholdingEvidence };

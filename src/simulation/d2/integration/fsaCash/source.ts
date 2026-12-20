@@ -1,10 +1,10 @@
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction, type AccountId } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
-import { ValidationError } from "../../../../diagnostics/index.js";
+import { FsaCashIncomplete } from "../healthShared/fsaCashAuthority.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { claimId, recognitionId, settlementId } from "../../../../semantics/identity.js";
-import { d2SettlementSourceFingerprint, registerD2SettlementSourceAuthority, registerHouseholdEconomicOriginalAuthority,
+import { d2SettlementSourceFingerprint, qualifyFsaRestrictedEvent, registerD2SettlementSourceAuthority, registerHouseholdEconomicOriginalAuthority,
   type D2FsaSettlementReceipt, type D2FsaSourceBinding, type D2SettlementSourceContext,
   type D2SourceQualification, type D2PostingRegistration, type HouseholdBankEventContext,
   type HouseholdEconomicWitness, type NativeHouseholdPostingAttachment } from "../../../../state/index.js";
@@ -15,9 +15,28 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize } from "../../../run.js";
 import { evaluateFsa, type FsaIdentity, type FsaRequest, type FsaSource } from "../../health/fsa/index.js";
 import { bindFsaYearChain, type FsaYearChainRequest } from "../../health/fsa/yearChain/index.js";
+import type { FsaEventContext, FsaEventReference } from "../healthShared/contracts.js";
 
 export interface FsaCashStamp { readonly publishedAt: Instant; readonly knownAt: Instant }
 export interface FsaCashOrder { readonly sequenceId: string; readonly position: number }
+export interface FsaMedicalServiceReference {
+  readonly issuerId: string;
+  readonly invoiceId: string;
+  readonly revision: string;
+  readonly digest: string;
+}
+export interface FsaMedicalServiceOriginal extends FsaCashStamp {
+  readonly kind: "rendered_medical_service";
+  readonly issuerId: string;
+  readonly invoiceId: string;
+  readonly revision: string;
+  readonly memberId: string;
+  readonly payeeId: string;
+  readonly receiptId: string;
+  readonly paymentId: string;
+  readonly incurredAt: Instant;
+  readonly amount: Money;
+}
 /** Independently confirmed actual medical payment, available before any plan deposit. */
 export interface FsaCashOriginal extends FsaIdentity, FsaCashStamp {
   readonly proofId: string;
@@ -31,6 +50,7 @@ export interface FsaCashOriginal extends FsaIdentity, FsaCashStamp {
   readonly paidAt: Instant;
   readonly amount: Money;
   readonly bankCashBefore: Money;
+  readonly medicalService?: FsaMedicalServiceReference;
   readonly executionOrder?: FsaCashOrder;
 }
 /** A real confirmed BANK deposit; documentary reimbursement.status is insufficient. */
@@ -58,6 +78,7 @@ export interface FsaCashSource {
   /** Exact source-owner publication/availability for EVERY raw evidence record. */
   readonly provenance: readonly (FsaCashStamp & { readonly evidence: FsaSource })[];
   readonly yearChain?: FsaYearChainRequest;
+  readonly restricted?: { readonly reference: FsaEventReference; readonly context: FsaEventContext };
   readonly householdBank?: {
     readonly bankPublisherId: string;
     readonly bankSourceId: string;
@@ -76,14 +97,7 @@ export interface FsaCashSourceProvider {
   /** Native publishers can select the active revision at the exact query cutoff. */
   readonly lookupAt?: (sourceId: string, context: D2SettlementSourceContext) => FsaCashSource | undefined;
 }
-export type FsaCashIncompleteReason = Extract<D2SourceQualification, { status: "incomplete" }>["reason"];
-export class FsaCashIncomplete extends ValidationError {
-  readonly seam = "S7";
-  readonly coverage = "incomplete";
-  constructor(readonly reason: FsaCashIncompleteReason, detail: string) {
-    super({ severity: "error", code: reason, entityType: "fsa_cash", message: `S7 FSA_CASH_INCOMPLETE: ${reason}: ${detail}` });
-  }
-}
+export { FsaCashIncomplete, type FsaCashIncompleteReason } from "../healthShared/fsaCashAuthority.js";
 export const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
 export const fsaCashSourceFingerprint = (source: FsaCashSource): string =>
   `fsa-cash-source/v2:sha256:${sha256(canonicalSerialize(source))}`;
@@ -95,6 +109,13 @@ const reject = (detail: string): never => { throw new FsaCashIncomplete("source_
 const text = (s: string): boolean => typeof s === "string" && s.trim().length > 0;
 const exact = (m: Money): boolean => m instanceof Money && m.currency.equals(USD) && !m.isNegative() && m.amount.fitsScale(2);
 let provider: FsaCashSourceProvider | undefined;
+type FsaMedicalServiceReader = (invoiceId: string, context: D2SettlementSourceContext) => FsaMedicalServiceOriginal | undefined;
+const medicalServiceIssuers = new Map<string, FsaMedicalServiceReader>();
+export function registerFsaMedicalServiceIssuer(issuerId: string, read: FsaMedicalServiceReader): void {
+  if (!text(issuerId) || medicalServiceIssuers.has(issuerId)) throw new Error("FSA_MEDICAL_SERVICE_ISSUER_INVALID");
+  medicalServiceIssuers.set(issuerId, read);
+}
+export const fsaMedicalServiceDigest = (invoice: FsaMedicalServiceOriginal): string => `sha256:${sha256(canonicalSerialize(invoice))}`;
 
 /** Composition-root registration once per process, including independent restore. */
 export function registerFsaCashSourceProvider(owner: FsaCashSourceProvider, nativePublisherId?: string): void {
@@ -152,9 +173,11 @@ export function readFsaCashSource(sourceId: string, expectedSource?: string, for
     || format === "v2" && !fingerprintPattern.test(expectedSource))))
     reject("Invalid source reference fingerprint version or format");
   let value = provider?.lookup(sourceId);
-  if (context && value?.householdBank && provider?.lookupAt) {
+  if (context && value && (value.householdBank || value.restricted) && provider?.lookupAt) {
+    const native = value.householdBank !== undefined, restricted = value.restricted !== undefined;
     value = provider.lookupAt(sourceId, Object.freeze({ asOf: context.asOf, dataCutoff: context.dataCutoff }));
-    if (value && !value.householdBank) reject("The native FSA source cannot switch to a Person BANK route");
+    if (value && (native !== (value.householdBank !== undefined) || restricted !== (value.restricted !== undefined)))
+      reject("An FSA source cannot switch its BANK or restricted-history contract");
   }
   if (!value) throw new FsaCashIncomplete("source_unavailable", sourceId);
   const source = immutableConfiguration(value);
@@ -171,6 +194,20 @@ function stamp(s: FsaCashStamp, at: Instant, context: D2SettlementSourceContext)
 }
 function order(o: FsaCashOrder | undefined): void {
   if (o && (!text(o.sequenceId) || !Number.isSafeInteger(o.position) || o.position < 0)) reject("Invalid authenticated sequence");
+}
+export function qualifyFsaMedicalService(original: FsaCashOriginal, context: D2SettlementSourceContext): FsaMedicalServiceOriginal {
+  const pin = original.medicalService ?? reject("An independent rendered medical service invoice is required");
+  const invoice = immutableConfiguration(medicalServiceIssuers.get(pin.issuerId)?.(pin.invoiceId,
+    Object.freeze({ asOf: context.asOf, dataCutoff: context.dataCutoff }))) ?? reject("Medical service invoice unavailable");
+  stamp(invoice, original.paidAt, context);
+  if (invoice.kind !== "rendered_medical_service" || ![pin.issuerId, pin.invoiceId, pin.revision].every(text)
+    || invoice.issuerId !== pin.issuerId || invoice.invoiceId !== pin.invoiceId || invoice.revision !== pin.revision
+    || invoice.issuerId !== original.payeeId || invoice.payeeId !== original.payeeId || invoice.memberId !== original.memberId
+    || invoice.receiptId !== original.medicalReceiptId || invoice.paymentId !== original.expensePaymentId
+    || invoice.incurredAt !== original.incurredAt || invoice.publishedAt < invoice.incurredAt
+    || !exact(invoice.amount) || !invoice.amount.equals(original.amount) || fsaMedicalServiceDigest(invoice) !== pin.digest)
+    reject("Medical service invoice differs from the selected original payment");
+  return invoice;
 }
 const key = (s: FsaCashSource) => `fsa-cash:${encodeURIComponent(s.sourceId)}`;
 export const originalOperationId = (s: FsaCashSource) => `${key(s)}:original`;
@@ -227,12 +264,16 @@ export function originalTransaction(s: FsaCashSource) {
 }
 export function qualifyFsaCashOriginal(s: FsaCashSource, context: D2SettlementSourceContext): void {
   const o = s.original;
+  if (s.restricted?.reference.version === "fsa-restricted-original/v2" &&
+      (s.yearChain || s.request.priorCarryover || s.request.payroll.length || s.request.receipts.length !== 1))
+    reject("Compact FSA cash requires the independent current claim original without an unsupported adjacent-year transfer");
   stamp(o, o.paidAt, context); instant(o.incurredAt); order(o.executionOrder);
   // A purported actually-paid bank confirmation cannot be published before
   // the cash event itself. Earlier plan/medical eligibility facts may exist,
   // but they are not independent evidence that BANK has already paid.
   if (o.publishedAt < o.paidAt || o.knownAt < o.paidAt)
     reject("Independent actual medical BANK payment confirmation predates its event");
+  if (o.medicalService !== undefined) qualifyFsaMedicalService(o, context);
   if (![o.householdId, o.personId, o.employerId, o.planId, o.planYearId, o.memberId, o.payeeId,
     o.medicalReceiptId, o.proofId, o.expensePaymentId, o.approvalId, o.bankAccountId].every(text)
     || o.incurredAt > o.paidAt || !exact(o.amount) || !o.amount.isPositive() || !exact(o.bankCashBefore))
@@ -281,7 +322,8 @@ export function qualifyFsaCashOriginal(s: FsaCashSource, context: D2SettlementSo
   }
   originalRegistration(s);
 }
-/** Re-evaluate the entire immutable raw history. Never accept a copied receipt callback. */
+/** Re-evaluate the independently published raw history or the bounded compact
+ * current claim, whose committed predecessor is checked by the state writer. */
 export function qualifyFsaCashSource(s: FsaCashSource, context: D2SettlementSourceContext, format: FsaCashSourceFormat = "v2"): D2FsaSettlementReceipt {
   try { return deriveReceipt(s, context, format); }
   catch (error) {
@@ -304,13 +346,33 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     else Object.values(v).forEach(visit);
   };
   visit(raw); if (s.yearChain) visit(s.yearChain);
+  const publications = new Map<string, FsaCashSource["provenance"][number][]>();
+  for (const publication of s.provenance) {
+    const key = canonicalSerialize(publication.evidence);
+    const rows = publications.get(key) ?? [];
+    rows.push(publication);
+    publications.set(key, rows);
+  }
   for (const e of evidence) {
-    const matches = s.provenance.filter(p => same(p.evidence, e));
+    const matches = publications.get(canonicalSerialize(e)) ?? [];
     if (matches.length !== 1) reject("Every raw source needs one exact independent publication/availability record");
     stamp(matches[0]!, d.settledAt, context);
     if (matches[0]!.knownAt.slice(0, 10) < e.asOf) reject("Evidence predates its source as-of");
   }
-  if (raw.priorCarryover) reject("No authenticated applied carryover port");
+  const restricted = s.restricted;
+  if (restricted && (format !== "v2" || restricted.context.eventAt !== d.settledAt ||
+      restricted.reference.scope.employerId !== o.employerId)) reject("Restricted FSA attachment differs from the actual deposit");
+  const requestDigest = restricted === undefined ? undefined : sha256(canonicalSerialize(raw));
+  if (restricted?.reference.version === "fsa-restricted-original/v2") {
+    const event = qualifyFsaRestrictedEvent(restricted.reference, { ...restricted.context,
+      asOf: context.asOf, dataCutoff: context.dataCutoff });
+    if (event.compactHistory?.mode !== "append" || event.effect.kind !== "reimbursement" ||
+        event.effect.requestDigest !== requestDigest || event.effect.medicalProofId !== o.proofId ||
+        event.effect.medicalReceiptId !== o.medicalReceiptId || event.effect.expensePaymentId !== o.expensePaymentId ||
+        event.paidTimes?.[0]?.occurredAt !== o.paidAt)
+      reject("Compact FSA cash original differs from its independently published event");
+  }
+  if (raw.priorCarryover && !restricted) reject("No authenticated applied carryover port");
   if (s.yearChain) {
     const chain = bindFsaYearChain(s.yearChain);
     if (!chain.appliedCarryover.isZero() || (!same(raw, s.yearChain.prior) && !same(raw, s.yearChain.successor)))
@@ -332,7 +394,8 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     || !r.incurredAmount.equals(o.amount) || !r.decision.eligibleAmount.equals(o.amount)
     || !c.grossAmount.equals(d.amount) || !h.approvedAmount.equals(d.amount)
     || !c.restrictedEntitlementDelta.equals(d.amount.negated()) || !exact(d.amount) || !d.amount.isPositive()
-    || !exact(d.bankCashBefore) || c.allocations.some(a => a.planYearId !== o.planYearId)
+    || !exact(d.bankCashBefore) || c.allocations.some(a => a.planYearId !== o.planYearId &&
+      (!restricted || a.planYearId !== raw.priorCarryover?.from.planYearId))
     || [raw.plan, r].some(p => ["householdId", "personId", "employerId", "planId", "planYearId"].some(k =>
       p[k as keyof FsaIdentity] !== o[k as keyof FsaIdentity]))
     || r.memberId !== o.memberId || r.payeeId !== o.payeeId || c.destinationAccountId !== o.bankAccountId
@@ -353,7 +416,10 @@ function deriveReceipt(s: FsaCashSource, context: D2SettlementSourceContext, for
     entitlementConsumptionId: d.entitlementConsumptionId, ...(d.executionOrder ? { executionOrder: d.executionOrder } : {}) };
   const traceIds = [...new Set([...c.traceRefs, o.approvalId, d.sourceApprovalId, d.paymentApprovalId])].map(calculationTraceId);
   return immutableConfiguration<D2FsaSettlementReceipt>({
-    schemaVersion: s.householdBank === undefined ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2",
+    schemaVersion: restricted ? "d2-shared/settlement-receipt/v3" : s.householdBank === undefined
+      ? "d2-shared/settlement-receipt/v1" : "d2-shared/settlement-receipt/v2",
+    ...(restricted === undefined ? {} : { restrictedEvent: restricted.reference, restrictedContext: restricted.context,
+      restrictedRequestDigest: requestDigest! }),
     ...(s.householdBank === undefined ? {} : { nativeHousehold: {
       original: nativeAttachment(s, "original"), settlement: nativeAttachment(s, "settlement"),
     } }),

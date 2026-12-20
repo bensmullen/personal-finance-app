@@ -17,6 +17,7 @@ export interface FsaYearChainOriginalContext {
 export interface FsaYearOriginalQuery extends FsaYearChainOriginalContext {
   readonly ref: FsaYearChainOriginalRef;
   readonly year: "prior" | "successor";
+  readonly evaluatedAt?: CivilDate;
 }
 
 interface BankFact {
