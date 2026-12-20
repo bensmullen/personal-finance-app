@@ -3,7 +3,7 @@ import { issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./househ
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { hasBoundConsumerDebt, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
-import { observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
+import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
 import type { ConsumerDebtPostingEvidence, D2PostingRegistration } from "../state/index.js";
 import { instant } from "../time/index.js";
@@ -21,6 +21,8 @@ export type HouseholdEvidencePhase = Parameters<NonNullable<import("../simulatio
   | import("../simulation/householdExecution.js").HouseholdReplayPhase | "replay_cached";
 export interface HouseholdEvidenceObserver extends ReplayRestoreObserver {
   readonly phase?: (phase: HouseholdEvidencePhase, counts?: import("../simulation/householdExecution.js").HouseholdReplayVerificationCounts) => void;
+  /** For the worker's private model snapshot, after independent restore admission. */
+  readonly sourceAdmitted?: (reobserve: (() => void) | undefined) => void;
 }
 function evidencePhase(observer: HouseholdEvidenceObserver | undefined, phase: HouseholdEvidencePhase): void {
   try { observer?.phase?.(phase); } catch { /* Observation never changes source validation. */ }
@@ -209,6 +211,20 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
     points.length > (operation === "monthly_evidence" ? 1 : 12)) throw new Error("Unavailable evidence window");
   points = points.slice();
   const original = restoreHouseholdForecastEvidence(basis, model, observation);
+  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) ||
+    original.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash)) ? () => {
+    assertProof();
+    observeHouseholdForecastSources(original);
+    assertProof();
+  } : undefined;
+  if (observation?.sourceAdmitted) {
+    const observeSources = reobserveConsumerDebt === undefined ? undefined : captureRestoredHouseholdSourceObservation(original);
+    observation.sourceAdmitted(observeSources === undefined ? undefined : () => {
+      assertProof();
+      observeSources();
+      assertProof();
+    });
+  }
   const source = { runId: String(original.runMetadata.runId), inputFingerprint: String(original.runMetadata.inputFingerprint) };
   if (catalogs) {
     evidencePhase(observation, "catalog_validation_started");
@@ -260,12 +276,6 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   const measurements = evidenceSelectionMeasurements(original, startIndex, restored.length);
   observeHouseholdForecastSources(original);
   assertProof();
-  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) ||
-    original.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash)) ? () => {
-    assertProof();
-    observeHouseholdForecastSources(original);
-    assertProof();
-  } : undefined;
   return { points: restored, measurements, original, version, assertProof, reobserveConsumerDebt };
 }
 
@@ -345,7 +355,7 @@ export function inspectSelectedMortgageWindow(proof: HouseholdEvidenceProof, req
   reobserveConsumerDebt?.();
   assertProof();
   const mortgageWindow = projectMortgageWindow(points, liabilityId, { ...observation, record() {} }, model,
-    version === "household-replay/v4" ? original : undefined);
+    version === "household-replay/v4" || reobserveConsumerDebt !== undefined ? original : undefined);
   assertProof();
   reobserveConsumerDebt?.();
   return mortgageWindow;

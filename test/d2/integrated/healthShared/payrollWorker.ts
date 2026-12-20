@@ -48,19 +48,41 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
     points: [point], source: { model: message.model, basis: structuredClone(basis),
       ...(result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.diagnosticCatalogs }) } };
   let revokedAtProjection = false;
+  let projected = false;
+  let changedAtReceipt = false;
+  let changedAtDelivery = false;
+  const progressWork: { phase: string; elapsedMs: number; source: Record<string, number> }[] = [];
   const startSelected = performance.now();
-  const selected = executeForecastWorkerRequest(monthlyRequest, clock, event => {
-    if (event.outcome === "progress" && event.phase === "projected" && mode === "late_revoked") {
+  const selected = executeForecastWorkerRequest(monthlyRequest, { now: () => {
+    if (projected && mode === "final_changed" && !changedAtDelivery) {
+      sources?.amendWage({ employmentId: "different-job-at-delivery" });
+      changedAtDelivery = true;
+    }
+    return 0;
+  } }, event => {
+    if (event.outcome !== "progress") return;
+    progressWork.push({ phase: event.phase, elapsedMs: performance.now() - startSelected,
+      source: sources?.sourceCounters() ?? {} });
+    if (mode === "early_changed" && event.phase === "received") {
+      sources?.amendWage({ employmentId: "different-job-at-receipt" });
+      changedAtReceipt = true;
+    }
+    // A transient change must fail even if a later callback would undo it.
+    if (mode === "early_changed" && event.phase === "source_bound") sources?.amendWage({});
+    if (event.phase === "projected") projected = true;
+    if (projected && mode === "late_revoked") {
       sources?.revokePremium();
       revokedAtProjection = true;
     }
   });
   timingMs.selected = performance.now() - startSelected;
+  sourcePhases.progress = progressWork;
   sourcePhases.selected = { ...sources?.sourceWork(), ...sources?.producerWork() };
   let restoredProof: unknown;
   if (mode === "available") {
     const startRestore = performance.now();
-    const restored = restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
+    const transported = structuredClone(basis);
+    const restored = restoreHouseholdForecastEvidence(transported, message.model);
     const replay = replayHouseholdForecastWindow(restored, { start: instant(point.periodStart), end: instant(point.periodEnd) });
     const restricted = authoritativeFsaRestrictedPlan(replay.state, scope)?.balance;
     const payroll = replay.periods.flatMap(period => period.transactions).filter(tx => tx.type === "payroll_income");
@@ -76,6 +98,10 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       medicalSettlementCount: Object.keys(replay.state.d2SettlementReceipts ?? {}).length };
     timingMs.coldRestoreAndReplay = performance.now() - startRestore;
     sourcePhases.coldRestoreAndReplay = { ...sources?.sourceWork(), ...sources?.producerWork() };
+    const startWarm = performance.now();
+    if (restoreHouseholdForecastEvidence(transported, message.model) !== restored) throw new Error("Warm proof was not retained");
+    timingMs.warmRestore = performance.now() - startWarm;
+    sourcePhases.warmRestore = { ...sources?.sourceWork(), ...sources?.producerWork() };
     const startRevoked = performance.now();
     sources?.revokePremium();
     let warmRejected = false;
@@ -88,6 +114,10 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
     } catch (error) {
       if (error instanceof Error && error.message === "Revoked original unexpectedly restored") throw error;
     }
+    const newSelection = executeForecastWorkerRequest({ ...monthlyRequest, requestId: 3,
+      source: { ...monthlyRequest.source, basis: structuredClone(basis) } }, clock);
+    if (newSelection.outcome !== "error" || newSelection.sourceIdentityMatched !== false)
+      throw new Error("A new selection reused authority after the publisher revoked its original");
     timingMs.revokedWarmAndCold = performance.now() - startRevoked;
     sourcePhases.revokedWarmAndCold = { ...sources?.sourceWork(), ...sources?.producerWork() };
   }
@@ -97,7 +127,8 @@ if (response.outcome !== "result" || response.result.status === "unavailable" ||
       monthlyRequestBytes: Buffer.byteLength(JSON.stringify(monthlyRequest)), monthlyResponseBytes: Buffer.byteLength(JSON.stringify(selected)),
       ...forecastTransportCounters(result) };
   timingMs.serialization = performance.now() - startMeasurements;
-  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected.outcome, revokedAtProjection, restoredProof,
+  process.stdout.write(JSON.stringify({ cash: result.points.map(point => point.cash.amount), selected: selected.outcome,
+    sourceIdentityMatched: selected.sourceIdentityMatched, revokedAtProjection, changedAtReceipt, changedAtDelivery, projected, restoredProof,
     selectedError: selected.outcome === "error" ? selected.error : undefined,
     monthly: selected.outcome === "result" ? selected.detail : undefined, measurements, timingMs, sourcePhases }));
 }

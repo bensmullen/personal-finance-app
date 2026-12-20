@@ -56,7 +56,11 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
   let sourceObservationFailed = false;
   const reobserve = () => {
     if (sourceObservationFailed) throw new Error("Selected source qualification failed during progress");
-    try { reobserveProgress?.(); }
+    try {
+      boundSource?.assertProof();
+      reobserveProgress?.();
+      boundSource?.assertProof();
+    }
     catch (error) { sourceObservationFailed = true; throw error; }
   };
   const report = (phase: Extract<EvidenceWorkerResponse, { outcome: "progress" }>["phase"], measurements?: EvidenceWorkerResponse["measurements"]) => {
@@ -100,28 +104,46 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     // A real worker message crosses a structured-clone boundary. Match the
     // complete immutable wire proof, including its integrity and version,
     // rather than requiring object identity with this worker's last output.
-    if (boundSource && generatedSourceBasis !== undefined &&
+    const guardReceipt = boundSource !== undefined && generatedSourceBasis !== undefined &&
         boundSource.basis.version === generatedSourceBasis.version && boundSource.basis.encoded === generatedSourceBasis.encoded &&
-        boundSource.basis.integrity === generatedSourceBasis.integrity) {
-      const { basis, model, assertProof } = boundSource;
-      reobserveProgress = () => { assertProof(); restoreHouseholdForecastEvidence(basis, model); };
-    }
-    reobserve();
+        boundSource.basis.integrity === generatedSourceBasis.integrity;
     started = now();
-    reobserve();
-    report("received");
+    if (!guardReceipt) report("received");
     if (!boundSource) throw new Error("Selected forecast evidence is unavailable.");
     const { basis, model, diagnosticCatalogs, assertProof } = boundSource;
-    ownership = (offeredSource ? transportedBasis === undefined : basis === retainedBasis) ? "retained_source" : "transported_source";
-    report("source_bound");
+    const boundOwnership = (offeredSource ? transportedBasis === undefined : basis === retainedBasis) ? "retained_source" : "transported_source";
+    const reportBound = () => {
+      ownership = boundOwnership;
+      report("source_bound");
+    };
+    if (!guardReceipt) reportBound();
     assertProof();
     let restore: ReplayRestoreMeasurement | undefined;
-    const observation = { now: () => clock.now(), phase: (phase: import("../../src/application/mortgageChartData.js").HouseholdEvidencePhase,
-      counts?: EvidenceWorkerResponse["verification"]) => { if (counts) verification = counts; report(phase); },
+    type Phase = import("../../src/application/mortgageChartData.js").HouseholdEvidencePhase;
+    const pendingPhases: Phase[] = [];
+    let awaitingAdmission = guardReceipt;
+    const observation = { now: () => clock.now(), phase: (phase: Phase,
+      counts?: EvidenceWorkerResponse["verification"]) => {
+        if (counts) verification = counts;
+        if (awaitingAdmission) pendingPhases.push(phase);
+        else report(phase);
+      },
+      sourceAdmitted: (observe: (() => void) | undefined) => {
+        if (observe !== undefined) reobserveProgress = observe;
+        if (!awaitingAdmission) return;
+        if (!observe) throw new Error("Selected source observation unavailable");
+        // Receipt and restore phases must still detect transient revocation.
+        // Deliver them in order using the freshly admitted source observer,
+        // without recursively restoring the immutable portable proof.
+        awaitingAdmission = false;
+        report("received");
+        reportBound();
+        for (const phase of pendingPhases) report(phase);
+      },
       record: (measurement: ReplayRestoreMeasurement) => { restore = measurement; } };
     const admitted: { selection?: HouseholdEvidenceMeasurements; restoredAt: number | undefined } = { restoredAt: undefined };
     const onRestored = (measurements: HouseholdEvidenceMeasurements, observeConsumerDebt?: () => void) => {
-      if (observeConsumerDebt !== undefined) reobserveProgress = observeConsumerDebt;
+      if (reobserveProgress === undefined && observeConsumerDebt !== undefined) reobserveProgress = observeConsumerDebt;
       admitted.selection = measurements;
       sourceIdentityMatched = true;
       admitted.restoredAt = now();
@@ -141,9 +163,8 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
       ...(heap === undefined ? {} : { workerHeapAfterBytes: heap }) };
     report("projected");
     const response = { ...boundary, outcome: "result" as const, ...result, measurements, ownership, sourceIdentityMatched, ...(verification ? { verification } : {}), ...timing() };
-    assertProof();
+    reobserve();
     if (reobserveProgress === undefined) restoreHouseholdForecastEvidence(basis, model);
-    else reobserve();
     assertProof();
     return response;
   } catch {

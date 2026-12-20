@@ -516,6 +516,7 @@ function forwardModel(months: number) {
       return runReference({ compiled: kernel.executable, runContext }, observer);
     }, qualifiedPremium,
     withdrawAfter: (n: number) => { unavailableAt = reads + n; },
-    indexWork, meter, sourceWork: () => ({ ...work, uniqueOriginals: uniqueOriginals.size,
+    indexWork, meter, sourceCounters: () => ({ ...work, ...producerReads }),
+    sourceWork: () => ({ ...work, uniqueOriginals: uniqueOriginals.size,
       uniqueRawBytes: [...uniqueOriginals.values()].reduce((sum, size) => sum + size, options.measureSourceWork ? Buffer.byteLength(canonicalSerialize(year)) : 0) }) };
 }

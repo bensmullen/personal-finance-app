@@ -61,7 +61,7 @@ function inspectSelectedMonthlyMoney({ proof, request, catalogs, observation, mo
   reobserveConsumerDebt?.();
   assertProof();
   const detail = projectMonthlyMoney(points[0]!, model, { ...observation, record() {} },
-    version === "household-replay/v4" ? original : undefined);
+    version === "household-replay/v4" || reobserveConsumerDebt !== undefined ? original : undefined);
   assertProof();
   reobserveConsumerDebt?.();
   return detail;

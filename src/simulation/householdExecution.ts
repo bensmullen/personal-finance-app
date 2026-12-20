@@ -1490,7 +1490,8 @@ export const registerRestoredReplayAdmission = (replay: HouseholdForecastSummary
 
 /** Reobserve the exact admitted history without executing another forecast.
  * Restored bases retain their independently reconstructed terminal inventory. */
-const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult, "replay">): AuthoritativeState | undefined => {
+const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult, "replay">,
+  admit = restoredReplayAdmission.get(forecast.replay), requalifyModel = true): AuthoritativeState | undefined => {
   const { kernel, runContext } = forecast.replay;
   const participants = kernel.executable.participants ?? [];
   observeFsaCashRunSources(participants, runContext);
@@ -1505,10 +1506,9 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
     observeAuthoritativeSourceHistory(state, runContext);
     scope?.verify();
   };
-  const admit = restoredReplayAdmission.get(forecast.replay);
   if (admit !== undefined) {
     const history = admit.history;
-    history?.admitModel?.();
+    if (requalifyModel) history?.admitModel?.();
     admit.observe();
     consumerDebtReplayObservers.get(forecast.replay)?.();
     if (history !== undefined) observeSources(history.state);
@@ -1524,6 +1524,16 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
 
 export const observeHouseholdForecastSources = (forecast: Pick<HouseholdForecastSummaryResult, "replay">): void => {
   observeForecastSourceRoot(forecast);
+};
+
+/** For outward callbacks within one independently restored selection whose
+ * model snapshot is privately owned by the request. Retain that exact admitted
+ * history and reread its publishers on every call. Ordinary replay and restore
+ * entry points still independently qualify the model supplied to them. */
+export const captureRestoredHouseholdSourceObservation = (forecast: Pick<HouseholdForecastSummaryResult, "replay">): (() => void) => {
+  const admission = restoredReplayAdmission.get(forecast.replay);
+  if (admission?.history === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing restored source history");
+  return () => { observeForecastSourceRoot(forecast, admission, false); };
 };
 
 /** Private committed root for encoding a delta against the last checkpoint. */
