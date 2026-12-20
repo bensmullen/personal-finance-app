@@ -72,8 +72,8 @@ import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "./payrollContributions.js";
 import type { PayrollWithholdingElection, PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { qualifyHouseholdExpense, type HouseholdExpenseSourceRef } from "./d2/integration/householdBank/expenses.js";
-import { qualifyHouseholdWage, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
-import { assertModeledIncomeSources, modeledIncomeFingerprintInput, modeledPayrollOccurrence, type ModeledPayrollReference } from "./d2/integration/householdWages/modeledPayroll.js";
+import { assertIncomeSources, qualifyHouseholdWage, selectHouseholdWageOccurrence, wageStreamOriginal, type HouseholdWageSourceRef } from "./d2/integration/householdWages/index.js";
+import { modeledIncomeFingerprintInput, modeledPayrollOccurrence, type ModeledPayrollReference } from "./d2/integration/householdWages/modeledPayroll.js";
 
 export type HouseholdId = DomainId<"household">;
 export type PersonId = DomainId<"person">;
@@ -110,6 +110,8 @@ interface MonthlyStreamBase<Id extends IncomeId | ExpenseId> {
 
 export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId> {
   readonly householdWageSource?: HouseholdWageSourceRef;
+  /** Exact employer-published transitions for a source-qualified salary. */
+  readonly employmentEvents?: readonly ScheduledCashFlowEvent[];
   readonly modeledPayroll?: ModeledPayrollReference;
   readonly payrollTaxCreditAccountId?: AccountId;
   readonly payrollWithholding?: readonly PayrollWithholdingElection[];
@@ -128,6 +130,8 @@ export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId> {
 export interface RecurringExpenseStream extends MonthlyStreamBase<ExpenseId> {
   /** Opt-in independent economic original and household BANK route addresses. */
   readonly householdExpenseSource?: HouseholdExpenseSourceRef;
+  /** Selected health runs archive unpaid originals as well as paid settlements. */
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly paymentAccountId: AccountId;
   readonly payableLiabilityId: LiabilityId;
   readonly fundingPolicy: FundingPolicy;
@@ -551,7 +555,7 @@ export const prepareVerticalSlice2Period = (
 ): PreparedVerticalSlice2Period => {
   const request: VerticalSlice2RunInput = { runContext, openingState: currentState, input, months: 1, primitiveState: currentPrimitiveState };
   validateInput(request, [period], true);
-  assertModeledIncomeSources(input, currentState, runContext);
+  assertIncomeSources(input, currentState, runContext);
   const eventResult = executePeriodWorkCandidate({ period, runContext, openingState: currentState, primitiveState: currentPrimitiveState, work: eventWork(request, period) });
   const eventOutputs = new Map(eventResult.primitiveOutputs.map((output) => [output.workId, output.output]));
   const occurrences: PreparedVerticalSlice2Occurrence[] = [];
@@ -718,7 +722,7 @@ function executeCashFlowPeriodCandidate(
           const traceRefs = freezeTraceRefs([...recurrenceTraces, ...(request.preparedEventTraceRefs ?? eventEligibility.traceRefs)])!;
           const provenance = generatedProvenance(stream.primitiveIds.recurrence, occurrence.scheduledAt, occurrence.occurrenceId);
           actions.push({ scheduledAt: occurrence.scheduledAt, kind: "income", priority: payrollPriority(stream) ?? Number.MAX_SAFE_INTEGER, id: `${stream.id}:${occurrence.occurrenceId}`, execute: () => {
-            const wageSource = stream.householdWageSource;
+            const wageSource = stream.householdWageSource === undefined ? undefined : selectHouseholdWageOccurrence(stream.householdWageSource, occurrence.scheduledAt);
             const modeledPayroll = stream.modeledPayroll === undefined ? undefined : modeledPayrollOccurrence({
               householdId: request.input.householdId, stream: request.modeledSourceIncome ?? stream, context: request.runContext,
               at: occurrence.scheduledAt, period: targetPeriod, occurrenceId: occurrence.occurrenceId, gross: amount,
@@ -732,7 +736,7 @@ function executeCashFlowPeriodCandidate(
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId), bankAccountId: stream.depositAccountId,
               direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`,
             } };
-            const hasElections = Boolean(wageSource?.health || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const hasElections = Boolean(wageSource?.journalKind === "payroll_income" || wageSource?.health || wageSource?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             const transactionId = `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`;
             const directPosting = hasElections ? undefined : transaction(transactionId, occurrence.scheduledAt, "income", [
               { posting: "debit", type: "cash", amount, accountId: stream.depositAccountId, cashFlowClass: "operating" },
@@ -798,7 +802,8 @@ function executeCashFlowPeriodCandidate(
             // Qualified expenses support a single, fully funded BANK debit.
             // Reject unsupported partial/multi-account policies before claims.
             if (source !== undefined && (stream.ownerId === request.input.householdId ||
-                state.accounts[stream.paymentAccountId]?.ownerId !== request.input.householdId ||
+                (state.accounts[stream.paymentAccountId]?.ownerId !== request.input.householdId &&
+                  (source.original.family !== "health_premium" || state.accounts[stream.paymentAccountId]?.ownerId !== stream.ownerId)) ||
                 !["checking", "savings"].includes(state.accounts[stream.paymentAccountId]?.kind ?? "") ||
                 stream.fundingPolicy.allowPartial || stream.fundingPolicy.orderedSources.length !== 1 ||
                 stream.fundingPolicy.orderedSources[0]!.accountId !== stream.paymentAccountId))
@@ -807,6 +812,7 @@ function executeCashFlowPeriodCandidate(
               expenseId: stream.id, payerId: stream.ownerId, bankAccountId: stream.paymentAccountId,
               payableId: stream.payableLiabilityId, occurrenceId: occurrence.occurrenceId, at: occurrence.scheduledAt,
               period: targetPeriod, amount, traceRefs, provenance, fundingPolicy: stream.fundingPolicy,
+              ...(stream.recognitionProof === undefined ? {} : { recognitionProof: stream.recognitionProof }),
             }, source === undefined ? undefined : expected => qualifyHouseholdExpense(source, {
               runId: request.runContext.runId, asOf: request.runContext.asOf, dataCutoff: request.runContext.dataCutoff,
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
@@ -900,7 +906,7 @@ const runVerticalSlice2Internal = (request: VerticalSlice2InternalRunInput): Ver
   const runDiagnostics: ValidationIssue[] = [];
   for (const targetPeriod of periods) {
     try {
-      assertModeledIncomeSources(request.input, committedState, request.runContext);
+      assertIncomeSources(request.input, committedState, request.runContext);
       const events = executePeriodWorkCandidate({ period: targetPeriod, runContext: request.runContext,
         openingState: committedState, primitiveState: committedPrimitiveState, work: eventWork(request, targetPeriod) });
       const candidate = executeCashFlowPeriodCandidate(request, targetPeriod, events);

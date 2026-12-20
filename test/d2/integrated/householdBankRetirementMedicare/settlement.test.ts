@@ -511,14 +511,30 @@ describe("two members sharing BANK, replay and references", () => {
     requalifyD2SettlementReceiptHistory(result.state, f.context);
     const directory = mkdtempSync(join(tmpdir(), "pfm-stage-c-")), path = join(directory, "synthetic.json");
     try {
-      for (const sources of [true, false]) {
-        writeFileSync(path, JSON.stringify({ artifact, selected: result.periods[0]!.period, sources }));
-        const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
-          fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 10_000,
-          env: { ...process.env, PFM_STAGE_C_PAYLOAD: path } });
-        expect(child.status, child.stderr).toBe(0);
-        expect(JSON.parse(child.stdout)).toEqual(sources ? { bank: "700", ira: "500" } : { rejected: true });
-      }
+      writeFileSync(path, JSON.stringify({ artifact, selected: result.periods[0]!.period, sources: true }));
+      const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 10_000,
+        env: { ...process.env, PFM_STAGE_C_PAYLOAD: path } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout)).toEqual({ bank: "700", ira: "500" });
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+  it.each([false, true])("rejects the combined retirement and Medicare replay in a fresh worker without its publishers (%s)", rmd => {
+    const f = attached({ rmd });
+    const summary = runHouseholdKernel({ kernel: f.kernel, runContext: f.context });
+    expect(summary.status).toBe("incomplete");
+    expect(summary.periods).toHaveLength(1);
+    expect(summary.state.accounts[ids.bank]!.cash.equals(money("700"))).toBe(true);
+    expect(summary.state.accounts[ids.ira]!.cash.equals(money("500"))).toBe(true);
+    const artifact = createPortableHouseholdReplayArtifact(summary);
+    const directory = mkdtempSync(join(tmpdir(), "pfm-stage-c-missing-")), path = join(directory, "synthetic.json");
+    try {
+      writeFileSync(path, JSON.stringify({ artifact, selected: summary.periods[0]!.period, sources: false }));
+      const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 10_000,
+        env: { ...process.env, PFM_STAGE_C_PAYLOAD: path } });
+      expect(child.status, child.stderr).toBe(0);
+      expect(JSON.parse(child.stdout)).toEqual({ rejected: true });
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
   it.each(["revoked", "unrelated", "late", "amended", "race"])("rechecks %s BANK facts for both products", mode => {

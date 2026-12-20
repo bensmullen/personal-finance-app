@@ -15,9 +15,11 @@ export type EvidenceWorkerRequest = EvidenceSelection & {
   readonly source?: { readonly basis?: HouseholdEvidenceProof; readonly model: PersonalDraft; readonly diagnosticCatalogs?: import("../../src/application/forecastDiagnosticTransport.js").ForecastCatalogTable };
 };
 export type EvidenceWorkerResponse = Pick<EvidenceWorkerRequest, "operation" | "requestId" | "fingerprint" | "startIndex" | "liabilityId"> & {
+  /** Elapsed time at notification delivery. Model-backed receipt and restore
+   * milestones may be released in order after independent source admission. */
   readonly durationMs?: number;
   readonly verification?: import("../../src/application/mortgageChartData.js").HouseholdReplayVerificationCounts;
-  /** A sample at this phase, never a physical/peak heap claim. */
+  /** A sample at notification delivery, never a physical/peak heap claim. */
   readonly workerHeapBytes?: number;
   readonly measurements?: import("../../src/application/mortgageChartData.js").HouseholdEvidenceMeasurements;
   readonly ownership?: "retained_source" | "transported_source" | "missing_source";

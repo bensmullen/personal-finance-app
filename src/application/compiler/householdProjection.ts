@@ -16,6 +16,7 @@ import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrol
 import { compileInvestments, type InvestmentCompilerRequest, type CompiledInvestments } from "./investments.js";
 import { compileLiabilities, type LiabilityCompilerRequest, type CompiledLiabilities } from "./liabilities.js";
 import type { ConsumerDebtSourceBinding } from "./b1Sources.js";
+import { selectedFsaRunMembers, selectedFsaRunParticipant, type FsaCashRunReference, type SelectedFsaRunBinding } from "./healthSources.js";
 import type { CapabilityDiagnostic, CompileResult } from "./types.js";
 import { compileHouseholdTax, type HouseholdTaxCompilerRequest } from "./tax.js";
 import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simulation/tax.js";
@@ -25,6 +26,7 @@ import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canoni
 
 /** Application boundary for the one reconciled PR20 execution input. */
 export interface HouseholdProjectionCompilerRequest {
+  readonly fsaCashSource?: FsaCashRunReference;
   /** Opening balances are authored at simulationStart. Publisher evidence is observed by the run. */
   readonly openingMode?: "b1-historical-opening/v1";
   readonly forecastLawPolicy?: "projected_current_law";
@@ -75,6 +77,32 @@ export interface CompiledHouseholdProjection {
 
 const invalid = <T>(code: string, message: string): CompileResult<T> => ({ status: "invalid_model", diagnostics: Object.freeze([{ severity: "error", code, message, entityType: "household_projection" }]) });
 const unsupported = <T>(diagnostics: readonly CapabilityDiagnostic[]): CompileResult<T> => ({ status: "unsupported", diagnostics: Object.freeze([...diagnostics]) });
+
+/** Reuse the participating compilers' opening authority before requesting a
+ * health publisher. A selected health inventory cannot certify debt or
+ * positions at a retrospective opening. Cash-only replay remains available. */
+export function selectedHealthOpeningFailure(model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest):
+  Exclude<CompileResult<never>, { status: "compiled" }> | undefined {
+  if (request.fsaCashSource === undefined) return undefined;
+  if (request.openingMode === "b1-historical-opening/v1") return {
+    status: "invalid_model", diagnostics: [{ severity: "error", code: "B1_HISTORICAL_SCOPE_INVALID",
+      entityType: "household_projection", message: "B1 historical mode cannot include a selected health or FSA source." }],
+  };
+  const diagnostics: CapabilityDiagnostic[] = [];
+  const investments = request.investments;
+  if (investments?.asOf !== undefined && investments.asOf !== investments.simulationStart) {
+    const result = compileInvestments(model, investments);
+    if (result.status === "invalid_model") return result;
+    if (result.status === "unsupported") diagnostics.push(...result.diagnostics);
+  }
+  const liabilities = request.liabilities;
+  if (liabilities?.asOf !== undefined && liabilities.asOf !== liabilities.simulationStart) {
+    const result = compileLiabilities(model, liabilities);
+    if (result.status === "invalid_model") return result;
+    diagnostics.push(...(result.status === "unsupported" ? result.diagnostics : result.value.capabilityDiagnostics));
+  }
+  return diagnostics.length ? { status: "unsupported", diagnostics } : undefined;
+}
 
 const domainDiagnostic = (domain: string): CapabilityDiagnostic => capability("HOUSEHOLD_DOMAIN_REQUEST_REQUIRED", `The in-scope ${domain} domain has authored economics but no execution configuration was supplied.`, "household_projection", "Household", undefined, domain);
 // Account is always authoritative, including when legacy owner data is retained.
@@ -163,12 +191,20 @@ const compileStandaloneAssets = (model: PortableModelEnvelope, baseCurrency: str
  * inputs, then reconciles their partial state. It deliberately does not run or
  * aggregate a vertical slice.
  */
-const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest, performance: PerformanceSession): CompileResult<CompiledHouseholdProjection> => {
+const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest, performance: PerformanceSession,
+  selectedFsaRun?: SelectedFsaRunBinding): CompileResult<CompiledHouseholdProjection> => {
   const stage = performance.measure("compile.model_and_slices", (): CompileResult<CompiledHouseholdProjection> | (() => CompileResult<CompiledHouseholdProjection>) => {
   const policyValidation = buildHouseholdScheduledPlan([], request.contentionPolicy);
   if (policyValidation.status === "invalid_model") return policyValidation;
   const scope = resolveHouseholdScope(model);
   if (scope.status !== "compiled") return scope;
+  const openingFailure = selectedHealthOpeningFailure(model, request);
+  if (openingFailure !== undefined) return openingFailure;
+  if (request.fsaCashSource !== undefined && request.fsaCashSource.version !== "fsa-cash-run-reference/v1" && selectedFsaRun === undefined)
+    return unsupported([capability("FSA_SELECTED_RUN_REQUIRED", "The selected FSA election inventory requires actual run qualification.",
+      "household_projection")]);
+  const healthMembers = selectedFsaRunMembers(model, request.fsaCashSource, selectedFsaRun);
+  const healthParticipant = selectedFsaRunParticipant(selectedFsaRun);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
     if (id === undefined) continue;
@@ -181,8 +217,9 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   }
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
-  if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0)
-    return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported explicit spouse-family HSA allocation contract.", "household_projection", "Household", scope.value.householdId, "members")]);
+  if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&
+      !scope.value.memberIds.every(member => healthMembers.includes(member)))
+    return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported spouse-family HSA contract or independently selected member source scope.", "household_projection", "Household", scope.value.householdId, "members")]);
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
   const inScope = (type: "Income" | "Expense" | "Investment" | "Liability") => objects(model, type).some((item) => { const id = canonicalId(item, `${type.toLowerCase()}_id`); return id !== undefined && activeOwner(model, item, scope.value, type, id); });
@@ -193,6 +230,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
+      request.fsaCashSource !== undefined ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {
@@ -222,11 +260,11 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const owners = new Set(compiled.map((value) => String(value.input.ownerId)));
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope) {
     const scenario = compiled[0]!.scenarioIdentity;
-    const participants = new Set((liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
-      .map(binding => binding.personId));
+    const participants = new Set([...healthMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
+      .map(binding => binding.personId)]);
     const owner = String(compiled[0]!.input.ownerId);
     if (scope.value.memberIds.some(member => member !== owner && !participants.has(member)))
-      return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Additional household members need a selected consumer debt source binding or the supported spouse-family HSA contract.",
+      return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Additional household members need an independently selected source binding or the supported spouse-family HSA contract.",
         "household_projection", "Household", scope.value.householdId, "members")]);
   }
   const requests = [request.cashFlow, request.investments, request.liabilities].filter((value): value is CashFlowCompilerRequest | InvestmentCompilerRequest | LiabilityCompilerRequest => value !== undefined);
@@ -251,11 +289,11 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const taxLocations = [...tax.value.incomes.flatMap(income => [...income.residence, ...income.work]),
     ...objects(model, "Person").filter(person => scope.value.memberIds.includes(canonicalId(person, "person_id") ?? "")).flatMap(person => (person.residence_jurisdiction_periods ?? []) as readonly CanonicalObject[])];
   const taxJurisdictions = new Set(taxLocations.flatMap(taxLocation => [String(taxLocation.state_jurisdiction).replace(/^US-/, "US:"), String(taxLocation.local_jurisdiction ?? "")]));
-  const domains = hasDomainMechanics(model) ? compileDomainMechanics(model, {
+  const domains = hasDomainMechanics(model, selectedFsaRun) ? compileDomainMechanics(model, {
     baseCurrency: firstBoundary.baseCurrency, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     executionOwnerId: String(compiled[0]!.input.ownerId), ...(firstBoundary.scenarioId === undefined ? {} : { scenarioId: firstBoundary.scenarioId }),
-  }) : undefined;
+  }, selectedFsaRun) : undefined;
   if (domains !== undefined && domains.status !== "compiled") return domains;
   const mortgages = compileMortgageLifecycle(model, liabilities?.value.input, compiled[0]!.scenarioIdentity, firstBoundary.simulationStart, firstBoundary.simulationEnd);
   if (mortgages.status !== "compiled") return mortgages;
@@ -278,6 +316,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       domainOperations: domains?.status === "compiled" ? domains.value.input.operations.map(item => ({ id: item.id, at: instant(item.at) })).sort((a, b) => a.id.localeCompare(b.id)) : [] }),
       ...(domains?.status === "compiled" ? [domains.value.participant] : []),
       ...(mortgages.value ? [mortgages.value] : []),
+      ...(healthParticipant === undefined ? [] : [healthParticipant]),
       ...(durablePayrollAllocations(model).some(item => item.events.length > 0) ? [createWorkplaceEventParticipant(durablePayrollAllocations(model).flatMap(item => item.events))] : [])]),
     ...(cash === undefined ? {} : { cashFlowInput: { ...cash.value.input, incomes: cash.value.input.incomes.map(income => {
       const reconstructed = { ...income,
@@ -320,10 +359,11 @@ export const compileHouseholdProjection = (
   model: PortableModelEnvelope,
   request: HouseholdProjectionCompilerRequest,
   observer?: PerformanceObserver,
+  selectedFsaRun?: SelectedFsaRunBinding,
 ): CompileResult<CompiledHouseholdProjection> => {
   const performance = createPerformanceSession(observer);
   try {
-    return compileHouseholdProjectionInternal(model, request, performance);
+    return compileHouseholdProjectionInternal(model, request, performance, selectedFsaRun);
   } finally {
     performance.finish();
   }
