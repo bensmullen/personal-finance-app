@@ -39,6 +39,8 @@ import {
   admitS4OpeningSources,
   cloneAuthoritativeState,
   registerAuthoritativeIdentity,
+  unfundedHealthPremiumEvidence,
+  validateHealthPremiumExpenseAdmission,
   type AuthoritativeState,
 } from "../../state/index.js";
 import {
@@ -76,8 +78,9 @@ import {
   type PrimitiveRuntimeStateStore,
 } from "./referencePeriod.js";
 import type { HouseholdWorkDescriptor } from "../intraperiodScheduler.js";
-import { qualifyHouseholdWage, wageStreamOriginal } from "../d2/integration/householdWages/index.js";
-import { assertModeledIncomeSources, modeledIncomeFingerprintInput, modeledPayrollOccurrence } from "../d2/integration/householdWages/modeledPayroll.js";
+import { qualifyHouseholdExpense, type HouseholdExpenseSourceRef } from "../d2/integration/householdBank/expenses.js";
+import { assertIncomeSources, qualifyHouseholdWage, selectHouseholdWageOccurrence, wageStreamOriginal } from "../d2/integration/householdWages/index.js";
+import { modeledIncomeFingerprintInput, modeledPayrollOccurrence } from "../d2/integration/householdWages/modeledPayroll.js";
 import { payrollContributionCandidate } from "../payrollContributions.js";
 import { taxBalanceIds } from "../tax/participant.js";
 import type { PayrollWithholdingEvidence } from "../tax/contracts.js";
@@ -117,7 +120,7 @@ interface MonthlyStreamBase<Id extends IncomeId | ExpenseId> {
 }
 
 export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId>,
-  Pick<CurrentIncomeStream, "modeledPayroll" | "householdWageSource" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
+  Pick<CurrentIncomeStream, "modeledPayroll" | "householdWageSource" | "employmentEvents" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
   readonly depositAccountId: AccountId;
   readonly growthRate: Rate;
   readonly growthBaseAt: Instant;
@@ -130,6 +133,8 @@ export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId>,
 }
 
 export interface RecurringExpenseStream extends MonthlyStreamBase<ExpenseId> {
+  readonly householdExpenseSource?: HouseholdExpenseSourceRef;
+  readonly recognitionProof?: "household-domain-posting/v4";
   readonly paymentAccountId: AccountId;
   readonly payableLiabilityId: LiabilityId;
   readonly fundingPolicy: FundingPolicy;
@@ -545,7 +550,7 @@ export const prepareVerticalSlice2Period = (
 ): PreparedVerticalSlice2Period => {
   const request: VerticalSlice2RunInput = { runContext, openingState: currentState, input, months: 1, primitiveState: currentPrimitiveState };
   validateInput(request, [period], true);
-  assertModeledIncomeSources(input, currentState, runContext);
+  assertIncomeSources(input, currentState, runContext);
   const eventResult = runPeriod({ period, runContext, openingState: currentState, primitiveState: currentPrimitiveState, work: eventWork(request, period) });
   const eventOutputs = new Map(eventResult.primitiveOutputs.map((output) => [output.workId, output.output]));
   const occurrences: PreparedVerticalSlice2Occurrence[] = [];
@@ -657,7 +662,7 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
   for (const targetPeriod of periods) {
     try {
       if (request.modeledSourceIncome === undefined)
-        assertModeledIncomeSources(request.input, committedState, request.runContext);
+        assertIncomeSources(request.input, committedState, request.runContext);
       const eventResult = runPeriod({
         period: targetPeriod,
         runContext: request.runContext,
@@ -717,7 +722,7 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
           const provenance = generatedProvenance(stream.primitiveIds.recurrence, occurrence.scheduledAt, occurrence.occurrenceId);
           actions.push({ scheduledAt: occurrence.scheduledAt, kind: "income", priority: payrollPriority(stream), id: `${stream.id}:${occurrence.occurrenceId}`, execute: () => {
             const bank = state.accounts[stream.depositAccountId];
-            const wage = stream.householdWageSource;
+            const wage = stream.householdWageSource === undefined ? undefined : selectHouseholdWageOccurrence(stream.householdWageSource, occurrence.scheduledAt);
             const original = request.modeledSourceIncome ?? stream;
             const transactionId = `tx:recognition:income:${stream.id}:${occurrence.scheduledAt}`;
             const posted = transaction(transactionId, occurrence.scheduledAt, "income", [
@@ -737,7 +742,7 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
               householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
               bankAccountId: stream.depositAccountId, direction: "credit" as const, eventAt: occurrence.scheduledAt, eventId: transactionId,
             } };
-            const elected = Boolean(wage?.health || stream.payrollContributions?.length || stream.payrollWithholding?.length);
+            const elected = Boolean(wage?.journalKind === "payroll_income" || wage?.health || wage?.fsa || stream.payrollContributions?.length || stream.payrollWithholding?.length);
             if (elected && modeledPayroll === undefined && householdWage === undefined)
               invalidInput("Elected payroll requires an authenticated salary source", `incomes.${stream.id}`);
             // Reference scheduling and gross recognition feed the common payroll domain operation.
@@ -824,18 +829,66 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
           const traceRefs = freezeTraceRefs([...recurrenceTraces, ...(request.preparedEventTraceRefs ?? eventEligibility.traceRefs)])!;
           const provenance = generatedProvenance(stream.primitiveIds.recurrence, occurrence.scheduledAt, occurrence.occurrenceId);
           actions.push({ scheduledAt: occurrence.scheduledAt, kind: "expense", priority: stream.settlementPriority ?? Number.MAX_SAFE_INTEGER, id: `${stream.id}:${occurrence.occurrenceId}`, execute: () => {
+            const source = stream.householdExpenseSource;
+            const at = occurrence.scheduledAt;
+            const recognitionKey = recognitionId(`recognition:expense:${stream.id}:${at}`);
+            const obligationKey = claimId(`obligation:${recognitionKey}`);
+            const recognitionJournal = transaction(`tx:recognition:${recognitionKey}`, at, "expense_recognition", [
+              { posting: "debit", type: "expense", amount },
+              { posting: "credit", type: "liability", amount, entityId: stream.payableLiabilityId },
+            ], traceRefs);
+            const settlementJournal = (settled: Money, accountLegs: readonly AccountingLegDraft[]) =>
+              transaction(`tx:settlement:${obligationKey}`, at, "expense_settlement", [
+                { posting: "debit", type: "liability", amount: settled, entityId: stream.payableLiabilityId },
+                ...accountLegs,
+              ], traceRefs);
+            const qualify = source === undefined ? undefined : () => {
+              const bank = state.accounts[stream.paymentAccountId];
+              if (stream.ownerId === request.input.householdId || bank === undefined ||
+                  (bank.ownerId !== request.input.householdId && (source.original.family !== "health_premium" || bank.ownerId !== stream.ownerId)) ||
+                  (bank.kind !== "checking" && bank.kind !== "savings") || stream.fundingPolicy.allowPartial ||
+                  stream.fundingPolicy.orderedSources.length !== 1 ||
+                  stream.fundingPolicy.orderedSources[0]?.accountId !== stream.paymentAccountId)
+                invalidInput("Source-qualified expenses require a Person payer and one non-partial BANK source", `expenses.${stream.id}.householdExpenseSource`);
+              const expected = {
+                expenseId: stream.id, occurrenceId: occurrence.occurrenceId, claimId: obligationKey,
+                period: targetPeriod, recognition: recognitionJournal,
+                settlement: settlementJournal(amount, [{ posting: "credit", type: "cash", amount,
+                  accountId: stream.paymentAccountId, cashFlowClass: "operating" }]),
+              };
+              const evidence = qualifyHouseholdExpense(source, {
+                runId: request.runContext.runId, asOf: request.runContext.asOf, dataCutoff: request.runContext.dataCutoff,
+                householdId: request.input.householdId, personId: domainId("person", stream.ownerId),
+                bankAccountId: stream.paymentAccountId, direction: "debit", eventAt: at,
+                eventId: `settlement:${obligationKey}`,
+              }, expected);
+              validateHealthPremiumExpenseAdmission(state, evidence, expected, stream.ownerId, stream.fundingPolicy);
+              return evidence;
+            };
+            const original = qualify?.();
+            const premiumRecognition = original === undefined || stream.recognitionProof === undefined
+              ? undefined : unfundedHealthPremiumEvidence(original, occurrence.occurrenceId);
+            if (stream.recognitionProof !== undefined && (stream.recognitionProof !== "household-domain-posting/v4" || premiumRecognition === undefined))
+              invalidInput("Durable unpaid recognition requires a qualified health premium original", `expenses.${stream.id}.recognitionProof`);
             registerAuthoritativeIdentity(state.identities, "generatedOccurrenceKeys", occurrence.occurrenceId);
-            const recognition = createRecognitionFact({ id: recognitionId(`recognition:expense:${stream.id}:${occurrence.scheduledAt}`), category: "recurring_expense", amount, recognizedAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, provenance, traceRefs }, state.identities.recognitionIds);
+            const recognition = createRecognitionFact({ id: recognitionKey, category: "recurring_expense", amount, recognizedAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, provenance, traceRefs }, state.identities.recognitionIds);
             registerAuthoritativeIdentity(state.identities, "recognitionIds", recognition.id);
             recognitions.push(recognition);
-            const obligation = createObligation({ id: claimId(`obligation:${recognition.id}`), category: "expense_payable", originatingRecognitionId: recognition.id, economicOwnerId: stream.ownerId, balanceEntityId: stream.payableLiabilityId, originalAmount: amount, recognizedAt: occurrence.scheduledAt, traceRefs }, Object.values(state.obligations));
+            const obligation = createObligation({ id: obligationKey, category: "expense_payable", originatingRecognitionId: recognition.id, economicOwnerId: stream.ownerId, balanceEntityId: stream.payableLiabilityId, originalAmount: amount, recognizedAt: occurrence.scheduledAt, traceRefs }, Object.values(state.obligations));
             state.obligations[obligation.id] = obligation;
             effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${recognition.id}`), kind: "recognition", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, provenance, traceRefs }));
             effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${obligation.id}`), kind: "claim", category: "recurring_expense", amount, occurredAt: occurrence.scheduledAt, sourceOccurrenceKey: occurrence.occurrenceId, recognitionId: recognition.id, claimId: obligation.id, provenance, traceRefs }));
-            applyTransaction(transaction(`tx:recognition:${recognition.id}`, occurrence.scheduledAt, "expense_recognition", [{ posting: "debit", type: "expense", amount }, { posting: "credit", type: "liability", amount, entityId: stream.payableLiabilityId }], traceRefs));
+            if (premiumRecognition === undefined) applyTransaction(recognitionJournal);
             const proposal = createSettlementProposal({ id: settlementProposalId(`proposal:${obligation.id}`), claimId: obligation.id, requestedAmount: amount, requestedAt: occurrence.scheduledAt, fundingPolicyId: stream.fundingPolicy.id, provenance, traceRefs }, obligation);
             proposals.push(proposal);
             const funding = resolveFunding(proposal, obligation, stream.fundingPolicy, Object.fromEntries(Object.entries(state.accounts).map(([id, account]) => [id, account.cash])), occurrence.scheduledAt);
+            if (premiumRecognition !== undefined) {
+              if (isAcceptedFundingResolution(funding)) applyTransaction(recognitionJournal);
+              else {
+                applyHouseholdDomainTransactionAtomically(state, recognitionJournal, premiumRecognition);
+                transactions.push(recognitionJournal);
+              }
+            }
             outcomes.push(funding.outcome); diagnostics.push(...funding.issues);
             if (funding.liquidityShortfall !== undefined) shortfalls.push(funding.liquidityShortfall);
             if (isAcceptedFundingResolution(funding)) {
@@ -843,9 +896,16 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
               registerAuthoritativeIdentity(state.identities, "settlementIds", accepted.id); settlements.push(accepted);
               state.obligations[obligation.id] = applySettlement(obligation, accepted) as Obligation;
               effects.push(createSemanticEffect({ id: semanticEffectId(`effect:${accepted.id}`), kind: "settlement", category: "recurring_expense", amount: accepted.amount, occurredAt: accepted.settledAt, claimId: accepted.claimId, settlementId: accepted.id, provenance, traceRefs }));
-              applyTransaction(transaction(`tx:${accepted.id}`, accepted.settledAt, "expense_settlement", [{ posting: "debit", type: "liability", amount: accepted.amount, entityId: stream.payableLiabilityId }, ...accepted.fundingAllocations.map((allocation): AccountingLegDraft => ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: "operating" }))], traceRefs));
+              const posted = settlementJournal(accepted.amount, accepted.fundingAllocations.map((allocation): AccountingLegDraft =>
+                ({ posting: "credit", type: "cash", amount: allocation.amount, accountId: allocation.accountId, cashFlowClass: "operating" })));
+              if (original === undefined) applyTransaction(posted);
+              else {
+                applyHouseholdDomainTransactionAtomically(state, posted, original);
+                transactions.push(posted);
+              }
               expenseSettlement = expenseSettlement.plus(accepted.amount);
-            }
+            } else if (original !== undefined && canonicalSerialize(qualify!()) !== canonicalSerialize(original))
+              invalidInput("Unfunded expense source changed before recognition commit", `expenses.${stream.id}.householdExpenseSource`);
             recognizedExpense = recognizedExpense.plus(amount);
             expenseOccurrences.push(Object.freeze({ streamId: stream.id, occurrenceId: occurrence.occurrenceId, scheduledAt: occurrence.scheduledAt, amount, provenance, traceRefs }));
             periodTraces.push(...traceRefs);

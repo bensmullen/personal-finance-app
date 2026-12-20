@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../../src/accounting/index.js";
+import { domainId } from "../../../../../src/identity/index.js";
 import { civilDate, instant } from "../../../../../src/time/index.js";
 import { money } from "../../../../../src/values/index.js";
 import { evaluateFsa } from "../../../../../src/simulation/d2/health/fsa/index.js";
 import { fsaPayrollDigest, proposeFsaPayrollBindings, type FsaOriginalContribution, type FsaOriginalPaycheck } from "../../../../../src/simulation/d2/health/fsa/payrollBinding/index.js";
-import { bank, employee, grant, paidReceipt, scenario } from "./fixtures.js";
+import { bank, employee, grant, paidReceipt, scenario, window } from "./fixtures.js";
+import { applyFsaRestrictedStateEventAtomically, authoritativeFsaRestrictedPlan, createAuthoritativeState } from "../../../../../src/state/index.js";
+import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
+  type FsaRestrictedOriginal } from "../../../../../src/simulation/d2/integration/healthShared/originals.js";
 
 const run = (s: ReturnType<typeof scenario>) => proposeFsaPayrollBindings(s.input);
 const codes = (s: ReturnType<typeof scenario>) => run(s).diagnostics.map(d => d.diagnosticCode);
@@ -18,6 +22,37 @@ const paycheck = (s: ReturnType<typeof scenario>, fn: (w: FsaOriginalPaycheck) =
 const rejects = (s: ReturnType<typeof scenario>) => { expect(run(s).coverage).toBe("incomplete"); expect(run(s).bindings).toEqual([]); };
 
 describe("#148 conditional original-source FSA payroll binder", () => {
+  it("admits an independently published employer grant as restricted state without any household journal", () => {
+    const row = grant();
+    const s = scenario([], [row]);
+    const openAt = instant("2026-01-01T00:00:00.000Z");
+    const stamp = { status: "active" as const, revisionId: "1", publishedAt: openAt, knownAt: openAt };
+    const date = civilDate(row.effectiveAt.slice(0, 10));
+    s.setRequest({ ...s.request, evaluatedAt: date, historyThrough: date });
+    const open: FsaRestrictedOriginal = { ...stamp, eventId: "open", effectiveAt: openAt, kind: "open",
+      request: { ...s.request, evaluatedAt: civilDate("2026-01-01"), historyThrough: civilDate("2026-01-01"), payroll: [] } };
+    const event: FsaRestrictedOriginal = { ...stamp, eventId: "grant", effectiveAt: row.effectiveAt, kind: "payroll",
+      contributionId: row.contribution.contributionId, request: s.input.originals.request(s.input.scope)!,
+      contributions: [row], journals: [], final: null, wageBases: [] };
+    const publisherId = "439-employer-grant";
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => ({
+      original: query.eventId === "open" ? open : event, completeThrough: query.context.dataCutoff,
+    }) });
+    const state = createAuthoritativeState();
+    const commit = (record: FsaRestrictedOriginal) =>
+      applyFsaRestrictedStateEventAtomically(state, { version: "fsa-restricted-original/v1", publisherId, scope: s.input.scope,
+        eventId: record.eventId, digest: fsaRestrictedOriginalDigest(record) },
+      { ...s.input.context, runId: "439-grant-run", eventAt: record.effectiveAt });
+    commit(open);
+    commit(event);
+    expect(authoritativeFsaRestrictedPlan(state, s.input.scope)?.balance).toMatchObject({
+      employeeFunded: money("0"), employerFunded: money("25"), currentRemaining: money("1500"),
+    });
+    expect(state.identities.postedTransactionIds).toEqual([]);
+    expect(state.accounts).toEqual({});
+    expect(state.positions).toEqual({});
+    expect(() => commit(event)).toThrow();
+  });
   it("keeps two independent $100 paychecks and a separate $25 grant conditional and immutable", () => {
     const s = scenario(), before = fsaPayrollDigest(s.request), r = run(s);
     expect(r.coverage).toBe("conditional"); expect(r.diagnostics).toEqual([]); expect(r.bindings).toHaveLength(3);
@@ -67,6 +102,26 @@ describe("#148 conditional original-source FSA payroll binder", () => {
     expect(run(s).bindings).toHaveLength(2);
     expect(run(s).bindings.some(b => b.contributionId === "employee-1")).toBe(false);
     s.rows.delete("employee-1"); rejects(s);
+  });
+
+  it("rejects a signed no-FSA journal expense without independent C1 payroll qualification", () => {
+    const original = employee();
+    const s = scenario([original], []);
+    const premium = { expenseId: domainId("expense", "14800000-0000-4000-8000-000000000006"),
+      amount: money("300"), evidence: window("premium") };
+    const journal = createAccountingTransaction({ ...original.transaction, legs: [
+      ...original.transaction.legs.map(leg => leg.type === "cash" ? createAccountingLeg({ ...leg, amount: money("515") }) : leg),
+      createAccountingLeg({ type: "expense", posting: "debit", entityId: premium.expenseId, amount: premium.amount }),
+    ] });
+    paycheck(s, w => {
+      s.journals.set(w.journal.sourceId, journal);
+      return { ...w, signedJournalDigest: fsaPayrollDigest(journal), netCash: money("515"),
+        premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: premium } };
+    });
+    rejects(s);
+    expect(codes(s)).toContain("FSA_ORIGINAL_PAYCHECK_INVALID");
+    paycheck(s, w => ({ ...w, premiumInventory: { version: "fsa-paycheck-premium-inventory/v1", deduction: null } }));
+    rejects(s);
   });
 
   it("includes posted and pending amounts in the same annual limit", () => {
