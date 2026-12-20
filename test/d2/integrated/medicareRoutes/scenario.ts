@@ -46,6 +46,7 @@ const original = <T>(issuer: Original<T>["issuer"], s: PremiumSource, claimId: s
     publication: s.sourcePublication, supersedes: [], value });
 
 interface MemberOptions {
+  readonly taxWithholding?: string;
   readonly elected?: readonly MedicareElection[];
   readonly ssaParts?: readonly MedicareElection[];
   readonly gross?: string;

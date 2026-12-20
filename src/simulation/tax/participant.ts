@@ -8,6 +8,7 @@ import { resolveTaxCoreRule, taxCatalogFingerprint } from "../../rules/tax/catal
 import { applyTaxCoreRule } from "../../rules/tax/calculator.js";
 import { recognizeTaxLegalBases } from "../../rules/tax/recognition.js";
 import type { TaxCoreRule, TaxIncomeFacts, TaxJurisdictionFacts } from "../../rules/tax/contracts.js";
+import { completeProvisionalIncomeAdjustmentsKey } from "../../rules/tax/contracts.js";
 import { applySettlement, claimId, createObligation, createSettlement, createSettlementProposal, recognitionId, settlementId, settlementProposalId } from "../../semantics/index.js";
 import { applyAccountingTransactionAtomically, authoritativeClaimHistory, createIndexedRecognitionFact, registerAuthoritativeIdentity,
   fsaPayrollPostingEvidence, householdPayrollHealthPostingEvidence, payrollHealthPostingEvidence, registerHouseholdCallbackOwner, type AuthoritativeState,
@@ -221,8 +222,32 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
     }
   };
   const participant = Object.freeze({
-    id: "tax", version: input.filingStatuses === undefined ? "t1a-household-v1" : "t1a-household-v2", portableCodec: input.filingStatuses === undefined ? "household-tax/v1" : "household-tax/v2", economicInputs: Object.freeze({ ...input, catalogFingerprint: fingerprint }),
-    observe: (descriptor, facts, runtime) => {
+    id: "tax", version: input.benefitPeople !== undefined ? "t1a-household-v3" : input.filingStatuses === undefined ? "t1a-household-v1" : "t1a-household-v2",
+    portableCodec: input.benefitPeople !== undefined ? "household-tax/v3" : input.filingStatuses === undefined ? "household-tax/v1" : "household-tax/v2", economicInputs: Object.freeze({ ...input, catalogFingerprint: fingerprint }),
+    observe: (descriptor, facts, runtime, observation) => {
+      if (input.benefitPeople !== undefined && observation && ["pension:payment", "cash_flow:ssa_medicare", "medicare_routes:ssa"].includes(descriptor.operationClass ?? "")) {
+        const proof = observation.postingProofs?.[accountingTransactionId(descriptor.id)];
+        const r = proof?.registration;
+        const pension = r?.kind === "household_domain" ? r.evidence.pension : undefined;
+        const ssa = r?.kind === "ssa_medicare_payment";
+        if (proof && (pension !== undefined || ssa)) {
+          const personId = r!.personId, at = descriptor.sequencingInstant, date = at.slice(0, 10), year = at.slice(0, 4);
+          const person = input.benefitPeople.find(row => row.personId === personId);
+          const residence = person?.residence.find(row => activeTaxFact(row, date));
+          const gross = proof.transaction.legs.filter(leg => leg.type === "income" && leg.posting === "credit").reduce((sum, leg) => sum.plus(leg.amount), zero());
+          const withholdingJurisdictions = pension?.withholding.map(row => row.jurisdiction) ?? (proof.transaction.legs.some(leg =>
+            leg.type === "asset" && leg.entityId === taxBalanceIds("US:FEDERAL", year).creditPositionId) ? ["US:FEDERAL"] : []);
+          const economic: RecognizedTaxEconomics = { sourceId: descriptor.id, at, income: emptyTaxIncome(), allocation: "1",
+            retirementBenefit: { kind: pension === undefined ? "ssa" : "pension", personId, gross,
+              ...(pension?.basisRecovered === undefined ? {} : { basisRecovered: pension.basisRecovered }),
+              ...(pension?.basisLaw === undefined ? {} : { basisLaw: pension.basisLaw }), withholdingJurisdictions },
+            facts: { residenceJurisdictions: residence === undefined ? [] : [jurisdictionKey(residence.state_jurisdiction), ...(residence.local_jurisdiction === undefined ? [] : [residence.local_jurisdiction])], workJurisdictions: [],
+              eligibility: resolveTaxEligibility([...input.eligibility, ...(person?.eligibility ?? [])], date) }, traceRefs: proof.transaction.traceRefs ?? [] };
+          const prior = yearRuntime(taxRuntime(runtime), year);
+          return withYear(runtime, year, { ...prior, economics: prior.economics.with([economic]), diagnostics: residence === undefined
+            ? prior.diagnostics.with([taxDiagnostic("residence_jurisdiction_periods", "Effective residence tax facts are required for benefit income.", undefined, descriptor.id)]) : prior.diagnostics });
+        }
+      }
       if (facts.taxEconomics !== undefined || facts.taxDiagnostics !== undefined) {
         const year = descriptor.sequencingInstant.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
         const diagnostics = [...(facts.taxDiagnostics ?? [])];
@@ -240,7 +265,8 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
       const diagnostics: TaxCapabilityDiagnostic[] = [];
       const income = source === undefined ? undefined : incomeFacts(source, amount);
       if (source === undefined || income === undefined) return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([taxDiagnostic("income_character", `Unsupported recognized Income ${id}; business, rental, equity compensation and uncharacterized distributions require separate semantics.`, undefined, id)]) });
-      if (Object.values(income).every(value => value.isZero())) return runtime;
+      const exemptInterest = input.benefitPeople !== undefined && source.incomeType === "interest" && source.taxCharacter === "tax_free" ? amount : undefined;
+      if (exemptInterest === undefined && Object.values(income).every(value => value.isZero())) return runtime;
       const residence = source.residence.find(period => activeTaxFact(period, date));
       if (residence === undefined) diagnostics.push(taxDiagnostic("residence_jurisdiction_periods", "Effective residence tax facts are missing; coarse jurisdiction is not substituted.", undefined, id));
       const work = source.work.filter(period => activeTaxFact(period, date));
@@ -253,7 +279,8 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
       const traces = mergeTraceRefs(sourceEvidence.snapshot().sources,
         [calculationTraceRef(calculationTraceId(`compiler:canonical:Income:${id}:tax`)), calculationTraceRef(calculationTraceId(`tax:recognized:${descriptor.id}`))]) ?? [];
       // Federal/state residence economics are recorded once; work allocations remain separate facts.
-      const base: RecognizedTaxEconomics = { sourceId: id, at, income, allocation: "1", facts: {
+      const base: RecognizedTaxEconomics = { sourceId: id, at, income, allocation: "1",
+        ...(exemptInterest === undefined ? {} : { exemptInterestForProvisionalIncome: exemptInterest }), facts: {
         residenceJurisdictions: residence === undefined ? [] : [jurisdictionKey(residence.state_jurisdiction), ...(residence.local_jurisdiction === undefined ? [] : [residence.local_jurisdiction])], workJurisdictions: [],
         ...(residence?.municipality === undefined ? {} : { residenceMunicipality: residence.municipality }), ...(residence?.psd_code === undefined ? {} : { residencePsdCode: residence.psd_code }), eligibility,
       }, traceRefs: traces };
@@ -281,7 +308,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
         finalSettlement !== undefined && other.settlement !== undefined && (other.settlement.priority ?? 0) < (finalSettlement.priority ?? 0)
       )).map(other => other.id);
       return { descriptor: { id, domain: "tax", operationClass: instruction === undefined ? "tax:close" : "tax:payment", sequencingInstant: at,
-        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase")).map(item => item.id),
+        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa")).map(item => item.id),
           ...(input.domainOperations ?? []).filter(item => period.start <= item.at && item.at <= at).map(item => "domain:" + item.id), ...sameInstantBefore],
         resourceAccesses: instruction === undefined && finalSettlement === undefined ? [] : [
           ...(input.fundingPolicy?.orderedSources ?? []).map(source => ({ kind: "account_cash" as const, accountId: source.accountId, mode: "consume" as const })),
@@ -304,7 +331,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
             return start < yearEnd && (end === undefined || end >= yearStart) &&
               (finalSettlement !== undefined || start <= at.slice(0, 10));
           });
-          const material = authoredDiagnostics.length > 0 || contributions.length > 0 || prior.economics.some(economic => Object.values(economic.income).some(amount => !amount.isZero())) || prior.diagnostics.size > 0 || instruction !== undefined || finalSettlement !== undefined;
+          const material = authoredDiagnostics.length > 0 || contributions.length > 0 || prior.economics.some(economic => economic.retirementBenefit?.gross.isPositive() || Object.values(economic.income).some(amount => !amount.isZero())) || prior.diagnostics.size > 0 || instruction !== undefined || finalSettlement !== undefined;
           if (!material) return { ...opening, facts: { outputCapabilities: taxOutputCapabilities([]) } };
           const diagnostics: TaxCapabilityDiagnostic[] = [...authoredDiagnostics, ...prior.diagnostics];
           const filing = input.filingStatuses?.[year];
@@ -468,7 +495,24 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                 if (hsa.compare(wagesBefore) > 0) throw new ValidationError({ severity: "error", code: "PAYROLL_HSA_EMPLOYEE_BASE_INVALID", message: "Employee HSA exclusions exceed this employee's wages.", entityType: "tax_execution" });
                 wages.set(employee, wagesBefore.minus(hsa));
               }
-              const application = applyTaxCoreRule(resolved, { income, ...legalBases, withholding: zero(), estimatedPayments: zero(), priorPaymentCredit: zero(),
+              const benefits = group.entries.flatMap(entry => entry.retirementBenefit === undefined ? [] : [entry.retirementBenefit]);
+              const ssa = benefits.filter(row => row.kind === "ssa"), pension = benefits.filter(row => row.kind === "pension");
+              const socialSecurityGross = ssa.reduce((sum, row) => sum.plus(row.gross), zero());
+              const pensionGross = pension.reduce((sum, row) => sum.plus(row.gross), zero());
+              const annualKey = completeProvisionalIncomeAdjustmentsKey(year);
+              const annualStart = `${year}-01-01`, annualEnd = `${Number(year) + 1}-01-01`;
+              const adjustmentFacts = input.eligibility.filter(row => row.key === annualKey && row.effective_date < annualEnd && (row.expiration_date === undefined || row.expiration_date > annualStart));
+              const completeAdjustments = adjustmentFacts.length > 0 && adjustmentFacts.every(row => row.value === true) &&
+                adjustmentFacts.some(row => row.effective_date <= annualStart && (row.expiration_date === undefined || row.expiration_date >= annualEnd));
+              const retirementBenefits = benefits.length === 0 ? undefined : { socialSecurityGross, pensionGross,
+                ...(completeAdjustments ? { provisionalIncomeAdjustments: group.entries.reduce((sum, entry) =>
+                  sum.plus((entry.exemptInterestForProvisionalIncome ?? zero()).times(decimal(entry.allocation))), zero()) } : {}),
+                ...(pension.every(row => row.basisRecovered !== undefined && (row.basisLaw === undefined ? row.basisRecovered.isZero() :
+                  row.basisLaw.ruleSnapshotId === String(resolved.rule.id) && row.basisLaw.ruleVersion === resolved.rule.version))
+                  ? { pensionBasisRecovered: pension.reduce((sum, row) => sum.plus(row.basisRecovered!), zero()) } : {}) };
+              if (retirementBenefits !== undefined && resolved.rule.niit !== undefined && (socialSecurityGross.isPositive() || pensionGross.isPositive()) && niitBases(resolved.rule, income).netInvestmentIncome.isPositive())
+                throw new ValidationError({ severity: "error", code: "RETIREMENT_MAGI_INCOMPLETE", message: "Complete benefit-adjusted NIIT MAGI requires supported annual legal characterization.", entityType: "tax_execution" });
+              const application = applyTaxCoreRule(resolved, { income, ...legalBases, ...(retirementBenefits === undefined ? {} : { retirementBenefits }), withholding: zero(), estimatedPayments: zero(), priorPaymentCredit: zero(),
                 ...(resolved.rule.payroll === undefined ? {} : { employeeWages: [...wages].map(([employeeKey, amount]) => ({ employeeKey, wages: amount })) }),
                 ...(resolved.rule.niit === undefined ? {} : niitBases(resolved.rule, income)),
                 ...(resolved.rule.periodicEmployeeTax === undefined ? {} : { periodicWages: { unit: resolved.rule.periodicEmployeeTax.unit,
@@ -487,6 +531,10 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
           }
           for (const receipt of prior.payrollEvidence ?? []) for (const credit of receipt.credits) {
             if (!totals.has(credit.jurisdiction)) diagnostics.push(taxDiagnostic("withholding_jurisdiction", "Paid payroll credit has no applicable computed jurisdiction liability; its legal coverage cannot be inferred from an election.", credit.jurisdiction, receipt.incomeId));
+          }
+          const benefitCredits = [...prior.economics].filter(entry => (entry.retirementBenefit?.withholdingJurisdictions.length ?? 0) > 0);
+          for (const entry of benefitCredits) for (const jurisdiction of entry.retirementBenefit!.withholdingJurisdictions) {
+            if (!totals.has(jurisdiction)) diagnostics.push(taxDiagnostic("withholding_jurisdiction", "Paid retirement benefit credit has no applicable computed jurisdiction liability.", jurisdiction, entry.sourceId));
           }
           const account = input.refundAccountId ?? input.fundingPolicy?.orderedSources[0]?.accountId;
           if (!account || !input.fundingPolicy) diagnostics.push(taxDiagnostic("payment_funding", "Explicit tax funding and refund account are required."));
@@ -507,10 +555,10 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
           if (!state.accounts[account!]) throw new ValidationError({ severity: "error", code: "TAX_ACCOUNT_MISSING", message: "Tax account does not resolve in the current realization.", entityType: "tax_execution" });
           const nextLiabilities = { ...prior.liabilities };
           const nextPaymentRefs = { ...prior.paymentTraceRefs };
-          const jurisdictions = [...new Set([...totals.keys(), ...Object.keys(prior.liabilities), ...(prior.payrollEvidence ?? []).flatMap(item => item.credits.map(credit => credit.jurisdiction)), ...(instruction === undefined ? [] : [instruction.jurisdiction]), ...(finalSettlement === undefined ? [] : [finalSettlement.jurisdiction])])].sort();
+          const jurisdictions = [...new Set([...totals.keys(), ...Object.keys(prior.liabilities), ...(prior.payrollEvidence ?? []).flatMap(item => item.credits.map(credit => credit.jurisdiction)), ...benefitCredits.flatMap(entry => entry.retirementBenefit!.withholdingJurisdictions), ...(instruction === undefined ? [] : [instruction.jurisdiction]), ...(finalSettlement === undefined ? [] : [finalSettlement.jurisdiction])])].sort();
           for (const jurisdiction of jurisdictions) {
           const { liabilityId, creditPositionId } = balanceIds(jurisdiction, year);
-          const refs = mergeTraceRefs(appliedTraces.get(jurisdiction), ...(prior.payrollEvidence ?? []).flatMap(receipt => receipt.credits.filter(credit => credit.jurisdiction === jurisdiction && credit.taxYear === year).map(credit => credit.traceRefs))) ?? [];
+          const refs = mergeTraceRefs(appliedTraces.get(jurisdiction), ...(prior.payrollEvidence ?? []).flatMap(receipt => receipt.credits.filter(credit => credit.jurisdiction === jurisdiction && credit.taxYear === year).map(credit => credit.traceRefs)), ...benefitCredits.filter(entry => entry.retirementBenefit!.withholdingJurisdictions.includes(jurisdiction)).map(entry => entry.traceRefs)) ?? [];
           const total = totals.get(jurisdiction) ?? prior.liabilities[jurisdiction] ?? zero();
           const priorLiability = prior.liabilities[jurisdiction] ?? zero();
           state.liabilities[liabilityId] ??= { id: liabilityId, balance: zero() };

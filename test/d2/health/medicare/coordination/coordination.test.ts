@@ -292,6 +292,26 @@ describe("D2-C Medicare total and uncommitted intended route composition", () =>
       route: { kind: "ssa_benefit_deduction_pending", payerId: "bob", benefitId: "ssa-alice", evidence: source("route") } })) } });
   });
 
+  it("admits an independently supported zero award only with zero Medicare deduction", () => {
+    const r = ssa(request(["part_b"], ["bob"]), "bob");
+    const zero = { ...r, awards: [award("bob", "0")], deductionTerms: [terms("bob", "0")],
+      premiums: { ...r.premiums, coverages: r.premiums.coverages.map(c => ({ ...c,
+        quote: { ...c.quote, gross: money("0"), member: money("0"), employer: money("0") } })) } };
+    const result = composeMedicareObligations(zero);
+    expect(result.medicareTotalCoverage).toBe("complete");
+    expect(result.householdTotal!.equals(money("0"))).toBe(true);
+    expect(result.obligations[0]!.memberObligation.isZero()).toBe(true);
+    expect(result.obligations[0]!.committed).toBe(false);
+    expect(result.netCashCoverage).toBe("incomplete");
+    blocked({ ...r, awards: zero.awards }, "SSA_TERMS_REQUIRED");
+    blocked({ ...zero, awards: [award("alice", "0")] }, "SSA_TERMS_REQUIRED");
+    blocked({ ...zero, awards: [] }, "SSA_TERMS_REQUIRED");
+    blocked({ ...zero, deductionTerms: [] }, "SSA_TERMS_REQUIRED");
+    blocked({ ...zero, deductionTerms: zero.deductionTerms.map(t => ({ ...t,
+      source: { ...t.source, asOf: civilDate("2026-01-02") } })) }, "SSA_TERMS_REQUIRED");
+    expect(composeMedicareObligations(request(["part_b"], ["bob"])).householdTotal!.equals(money("300"))).toBe(true);
+  });
+
   it("covers January and December half-open months and gates partial months", () => {
     const r = request();
     const december = { ...r, premiums: { ...r.premiums, period: span("2026-12-01", "2027-01-01") },

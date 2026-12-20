@@ -46,6 +46,15 @@ describe("original SSA qualification — conditional synthetic evidence only", (
     expect(r.installments[0]!.grossAmount.equals(money("1700.49"))).toBe(true);
     expect(r.originals[0]!.traceRefs).toContain("alice:excess-attestation");
   });
+  it("retains independently sourced no-election coverage without inventing a zero award", () => {
+    const original = recipientChange(publication(), { enabled: false, quotes: [], determinations: [] });
+    const result = run(original);
+    expect(result.installments).toEqual([]);
+    expect(result.originals).toHaveLength(1);
+    expect(result.coverage).toMatchObject([{ recipientPersonId: "alice", coverage: "not_applicable", diagnosticCodes: [] }]);
+    expect(codes(run(original, provider([])))).toContain("ORIGINAL_UNAVAILABLE");
+    expect(codes(run(original, provider([{ ...original, status: "withdrawn" }])))).toContain("ORIGINAL_CHANGED");
+  });
   it("replaces own with exactly 210089 survivor cents at the sourced post-death election boundary", () => {
     const own = { ...publication(), eventPeriod: period("2026-01-01", "2026-03-01") };
     const prior = legalChange(own, { evidence: evidence("own-before-death", period("2026-01-01", "2026-02-01")) });

@@ -77,13 +77,16 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
   let medicalPaid = Money.zero(currency), medicalReimbursed = Money.zero(currency), payrollPremium = Money.zero(currency);
   let payrollFsa = Money.zero(currency);
   let aftertaxPremium = Money.zero(currency);
+  let benefitWithholding = Money.zero(currency), medicareDeduction = Money.zero(currency);
+  const benefits: { readonly id: string; readonly family: "ssa" | "pension"; readonly personId: string; readonly gross: string;
+    readonly net: string; readonly withholding: string; readonly medicare: string }[] = [];
   const executable = basis.replay.kernel.executable;
   const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
   if (mixed && currency.code !== basis.runMetadata.baseCurrency) throw new Error("Monthly evidence has a mismatched currency");
@@ -116,8 +119,20 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     const fsaRole = fsaRoleFor(tx);
     const fsaPayrollExpense = fsaPayrollFor(tx);
     const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
-    const ssaPayment = tx.type === "ssa_medicare_same_event" && mixedPayments.has(tx.id);
-    const incomeJournal = ssaPayment || tx.type === "income" || tx.type === "payroll_income";
+    const benefit = benefitFor(tx);
+    const ssaPayment = tx.type === "ssa_medicare_same_event" && (benefit?.family === "ssa" || mixedPayments.has(tx.id));
+    const incomeJournal = benefit !== undefined || ssaPayment || tx.type === "income" || tx.type === "payroll_income";
+    if (benefit !== undefined) {
+      const gross = tx.legs.filter(leg => leg.type === "income" && leg.posting === "credit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency));
+      const net = tx.legs.filter(leg => leg.type === "cash" && leg.posting === "debit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency));
+      const medicare = ssaPayment ? tx.legs.filter(leg => leg.type === "expense" && leg.posting === "debit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency)) : Money.zero(currency);
+      if (!gross.equals(net.plus(benefit.withholding).plus(medicare))) throw new Error("Benefit journal cannot be reconciled to net deposit and withholding");
+      benefitWithholding = benefitWithholding.plus(benefit.withholding);
+      medicareDeduction = medicareDeduction.plus(medicare);
+      addUse("tax", benefit.family === "ssa" ? "Social Security withholding" : "Pension withholding", tx.id, benefit.withholding);
+      benefits.push({ id: tx.id, family: benefit.family, personId: benefit.personId, gross: gross.amount.toString(), net: net.amount.toString(),
+        withholding: benefit.withholding.amount.toString(), medicare: medicare.amount.toString() });
+    }
     const payrollStream = executable.cashFlowInput?.incomes.find(stream => tx.type === "payroll_income"
       ? tx.traceRefs?.some(ref => ref.traceId === `payroll:${tx.id}:gross:${stream.id}`)
       : tx.id.includes(String(stream.id)) || tx.traceRefs?.some(ref => ref.traceId.includes(String(stream.id))));
@@ -266,12 +281,13 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     } }),
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
-    unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
+    unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).minus(benefitWithholding).minus(medicareDeduction).amount.toString(), lines, mortgages, cashUses,
+    ...(benefits.length ? { benefits, benefitWithholding: benefitWithholding.amount.toString(), medicareDeduction: medicareDeduction.amount.toString() } : {}),
     ...(issuerCardMinimums.length === 0 ? {} : { issuerCardMinimums: Object.freeze(issuerCardMinimums) }),
     // Posted-election coverage never proves all legal taxes or disposable pay.
-    withholding: coveredPayroll > 0 || withheld.isPositive() ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
+    withholding: coveredPayroll > 0 || withheld.isPositive() || benefits.length > 0 ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,
-    withholdingAmount: coveredPayroll > 0 || withheld.isPositive() ? withheld.amount.toString() : undefined,
+    withholdingAmount: coveredPayroll > 0 || withheld.isPositive() || benefits.length > 0 ? withheld.plus(benefitWithholding).amount.toString() : undefined,
     status: "incomplete" as const };
   // Selected v4 worker input has already been captured. Its replay (including
   // the cached path) reobserved the source after its last callback, and the

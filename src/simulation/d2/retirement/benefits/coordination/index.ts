@@ -206,7 +206,12 @@ export function coordinateSocialSecurity(request: {
           }
           need(q.role !== "own" || (a.benefitKind === "ss_retirement" && a.workerRecordPersonId === r.recipientPersonId), "INVALID_IDENTITY");
           need(q.role !== "excess" || a.benefitKind === d.benefitKind, "INVALID_IDENTITY");
-          need(a.quote!.basis === "at_claim", "INVALID_QUOTE");
+          need(a.quote!.basis === "at_claim" || q.role !== "excess" && a.quote!.basis === "full_retirement_age" && a.claimingAdjustment !== undefined,
+            "INVALID_QUOTE");
+          if (a.claimingAdjustment) {
+            const s = a.claimingAdjustment.source;
+            need(s.projectionStatus === "verified" && s.asOf <= request.knownAt && s.asOf <= at, "UNAVAILABLE_EVIDENCE");
+          }
           if (q.role === "excess") {
             // An excess is not itself a total payable award. Do not relabel its
             // VerifiedAward to trick A1 into treating it as an independent award.
@@ -261,7 +266,7 @@ export function coordinateSocialSecurity(request: {
           recipientPersonId: r.recipientPersonId, workerRecordPersonId: d.paymentWorkerRecordPersonId,
           benefitKind: d.benefitKind, claimingMonth: d.claimingMonth, commencement: at, endExclusive,
           frequency: "monthly", invalidDayPolicy: "skip", calendarSource: p.calendarSource,
-          quote: { ...p.quote!, grossAmount: amount, dollarBasisAt: at, coveredHorizon: installment,
+          quote: { ...p.quote!, basis: "at_claim", grossAmount: amount, dollarBasisAt: at, coveredHorizon: installment,
             // A derived total is authorized by the legal determination, not by
             // pretending the excess source independently quoted a full award.
             source: total ? p.quote!.source : d.evidence.source,
@@ -275,7 +280,8 @@ export function coordinateSocialSecurity(request: {
         need(final.proposals.length === 1 && final.diagnostics.length === 0, "INVALID_QUOTE");
         for (const q of selected) refs.push(q.quoteId, q.award.entitlementId, q.award.quote!.source.ruleSnapshotId,
           q.award.calendarSource.ruleSnapshotId, q.award.verifiedAward!.source.ruleSnapshotId,
-          q.award.cola!.source.ruleSnapshotId, ...q.award.cola!.changes.map(c => c.source.ruleSnapshotId));
+          q.award.cola!.source.ruleSnapshotId, ...q.award.cola!.changes.map(c => c.source.ruleSnapshotId),
+          ...(q.award.claimingAdjustment ? [q.award.claimingAdjustment.source.ruleSnapshotId] : []));
         proposals.push({ kind: "coordinated_payable_award", committed: false, recipientPersonId: r.recipientPersonId,
           effectiveAt: at, claimId: final.proposals[0]!.claimId, grossAmount: final.proposals[0]!.grossAmount, quotedAward,
           workerRecordPersonIds: sorted(r.quotes.map(q => q.award.workerRecordPersonId)),

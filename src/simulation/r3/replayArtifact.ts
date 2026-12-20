@@ -36,6 +36,7 @@ import type { MedicareRouteMonthDescriptor } from "../d2/integration/medicareRou
 import { captureFixedLoanReplayObservations } from "../d2/integration/fixedLoanOriginalBridge/observation.js";
 import { ownsFsaCashParticipant, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../d2/integration/fsaCash/index.js";
 import { observeFsaCashRunSources } from "../d2/integration/healthShared/fsaCashAuthority.js";
+import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
@@ -46,7 +47,7 @@ export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
-  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1" | "health-household-model-replay/v1";
+  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1" | "health-household-model-replay/v1" | "benefit-household-model-replay/v1";
   readonly issuer: string;
   readonly payload: unknown;
 }
@@ -64,15 +65,19 @@ export function registerModeledPayrollReplayAuthority(issuer: "application-house
   if (issuer !== "application-household/v1" || modelRequalifiers.has(issuer)) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: duplicate or unsupported model issuer");
   modelRequalifiers.set(issuer, requalify);
 }
+export const hasBoundRetirementBenefits = (executable: ExecutableHouseholdProjection): boolean => executable.participants?.some(participant =>
+  ownsHouseholdPension(participant) || (isSsaMedicareAuthorityParticipant(participant) || isMixedMedicareAuthorityParticipant(participant)) &&
+  (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true) === true;
 function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executable: ExecutableHouseholdProjection,
   context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
   const boundDebt = hasBoundConsumerDebt(executable);
   const boundHealth = executable.participants?.some(ownsRunBoundFsaCash) === true;
-  if (!basis && !modeled && !boundDebt && !boundHealth && taxReference === undefined) return executable;
-  const expected = boundDebt ? "b1-household-model-replay/v1" : boundHealth ? "health-household-model-replay/v1" : "modeled-payroll-replay/v1";
+  const boundBenefits = hasBoundRetirementBenefits(executable);
+  if (!basis && !modeled && !boundDebt && !boundHealth && !boundBenefits && taxReference === undefined) return executable;
+  const expected = boundDebt ? "b1-household-model-replay/v1" : boundHealth ? "health-household-model-replay/v1" : boundBenefits ? "benefit-household-model-replay/v1" : "modeled-payroll-replay/v1";
   const authority = basis?.version === expected ? modelRequalifiers.get(basis.issuer) : undefined;
-  if (!basis || (!modeled && !boundDebt && !boundHealth) || !authority || independentSource === undefined)
+  if (!basis || (!modeled && !boundDebt && !boundHealth && !boundBenefits) || !authority || independentSource === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent authored model is required");
   if (canonicalSerialize(basis).length > 262144)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: model proposal exceeds bounded replay extension");
@@ -810,6 +815,7 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
         recheckSsa();
         cached.recheckFixedLoans?.();
         observeFsaCashRunSources(kernel.executable.participants, runContext);
+        observeHouseholdPensionSources(kernel.executable.participants, runContext);
         observeAuthoritativeSourceHistory(cached.sourceHistoryState, runContext);
       }
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);

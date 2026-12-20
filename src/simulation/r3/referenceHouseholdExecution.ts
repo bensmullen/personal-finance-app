@@ -12,10 +12,12 @@ import { createDebtPeriodObservations, recheckDebtObservationPhase, withFixedLoa
 import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, withFsaPayrollPredecessor } from "../d2/integration/healthShared/fsaCashAuthority.js";
+import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { observeSsaNonpaymentSources } from "../d2/integration/ssaMedicare/index.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
-import { registerReferenceParticipantInputs, type HouseholdKernelParticipant } from "../householdExecution.js";
+import { assertBenefitTaxOwner, registerReferenceParticipantInputs, type HouseholdKernelParticipant } from "../householdExecution.js";
 import { operationRuntime, restoreOperationRuntime, type OperationState } from "./operations.js";
 import { createOutputCapabilityMerger } from "./capabilities.js";
 import { householdExecutionMetrics } from "./metrics.js";
@@ -411,14 +413,23 @@ const runCompiledHouseholdProjectionInternal = (
   const { runContext, compiled } = request;
   const observeBoundDebt = hasBoundConsumerDebt({ ...compiled,
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
+  const requestedParticipants = [...(compiled.participants ?? []), ...(request.participants ?? [])];
+  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdPension(participant) ||
+    (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
-  const observeExternalHistory = (state: AuthoritativeState) =>
+  const observeExternalHistory = (state: AuthoritativeState) => {
+    if (observeBenefits) {
+      observeHouseholdPensionSources(requestedParticipants, runContext);
+      observeSsaNonpaymentSources(requestedParticipants, runContext);
+    }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
+  };
   let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
   assertRunContext(runContext);
   const participants = [...(compiled.participants ?? []), ...(request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  assertBenefitTaxOwner(participants);
   if (String(runContext.scenarioId) !== compiled.scenarioIdentity)
     throw new ValidationError({
       severity: "error",
@@ -545,7 +556,8 @@ const runCompiledHouseholdProjectionInternal = (
     const builtins = [...(cash?.descriptors ?? []), ...(investments?.descriptors ?? []), ...(liabilities?.descriptors ?? [])];
     overlap?.checkExpenses(cash?.occurrences ?? []);
     overlap?.verifyWages(period);
-    const mixed = medicare && prepareMixedMedicareOperations(medicare, runContext, period, "detail");
+    const mixed = medicare && prepareMixedMedicareOperations(medicare, runContext, period, "detail",
+      participants.some(participant => isMixedMedicareAuthorityParticipant(participant) && (participant.economicInputs as { requiresModelSource?: true }).requiresModelSource === true));
     const work = [...builtins, ...(mixed?.operations.map(operation => operation.descriptor) ?? [])];
     const expenses = new Map(cash?.occurrences.map(occurrence => [occurrence.descriptor, occurrence.streamId]));
     const expenseFor = (descriptor: HouseholdWorkDescriptor) => {
@@ -579,12 +591,13 @@ const runCompiledHouseholdProjectionInternal = (
             const execute = () => withWriter(opening.state, period, state => operation.execute({ ...opening, state }, statuses));
             const result = external ? withoutDebtObservationCapture(execute) : execute();
             if (external) observeActiveDebt?.();
+            if (external && observeBenefits) observeExternalHistory(result.state);
             assertIssuerCardMinimumOwner(participant, result.facts);
             return result;
           } });
         }
       } finally { release?.(); }
-      if (external && observeBoundDebt) {
+      if (external && (observeBoundDebt || observeBenefits)) {
         observeActiveDebt?.();
         observeCommittedDebt();
         observeExternalHistory(investmentOpening);
@@ -799,6 +812,7 @@ const runCompiledHouseholdProjectionInternal = (
             }
             finally { release?.(); }
             if (external) observeActiveDebt?.();
+            if (external && observeBenefits) observeExternalHistory(nextState);
           }
           if (hasIntegratedWork) restoreOperationRuntime(nextState, runtime);
         };
@@ -1490,6 +1504,8 @@ export const runCompiledHouseholdProjection = (
   verifyMedicareRelease?.();
   verifyConsumerDebtRelease?.();
   observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeHouseholdPensionSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeSsaNonpaymentSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   // After telemetry, release the actual indexed journal that produced the
   // public copy. Rebuilding its structural proof indexes would cold-import
   // the same transactions before making the independent outward reads.

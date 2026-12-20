@@ -43,6 +43,16 @@ const validateInput = (input: TaxCalculationInput): void => {
   }
   for (const amount of [input.basicDeductionElection, input.explicitTaxableBase, input.adjustedGrossIncome, input.modifiedAdjustedGrossIncome, input.netInvestmentIncome]) if (amount !== undefined) assertTaxMoney(amount);
   for (const amount of Object.values(input.additionalTaxBases ?? {})) assertTaxMoney(amount);
+  const benefits = input.retirementBenefits;
+  if (benefits !== undefined) {
+    assertTaxMoney(benefits.socialSecurityGross);
+    assertTaxMoney(benefits.pensionGross);
+    if (benefits.pensionBasisRecovered !== undefined) {
+      assertTaxMoney(benefits.pensionBasisRecovered);
+      if (benefits.pensionBasisRecovered.compare(benefits.pensionGross) > 0) throw new Error("Pension basis recovery exceeds gross payment");
+    }
+    if (benefits.provisionalIncomeAdjustments !== undefined) assertTaxMoney(benefits.provisionalIncomeAdjustments, true);
+  }
   if (input.income.eligibleTraditionalDeduction.compare(input.income.traditionalContributions) > 0
     || input.income.traditionalDistributionBasisRecovered.compare(input.income.traditionalDistributions) > 0
     || input.income.taxableRothDistributions.compare(input.income.rothDistributions) > 0) throw new Error("Retirement deductions/basis/taxable portions cannot exceed the underlying amounts");
@@ -84,6 +94,12 @@ export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxC
   let basicDeductionApplied = zero();
   let ordinaryTax = zero();
   let preferentialTax = zero();
+  let taxableSocialSecurity: Money | undefined;
+  let taxablePension: Money | undefined;
+  const benefits = input.retirementBenefits;
+  if (benefits && (benefits.socialSecurityGross.isPositive() || benefits.pensionGross.isPositive()) &&
+      (rule.income?.basis !== "recognized_income" || rule.jurisdiction !== "US:FEDERAL" || rule.provenance.type === "projected_current_law"))
+    unsupported("effective-dated retirement benefit legal base missing");
   if (rule.income !== undefined) {
     const income = rule.income;
     if (income.basis === "explicit_taxable_base") {
@@ -104,7 +120,26 @@ export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxC
       capitalLossDeduction = min(loss, income.capitalLossDeductionLimit);
       unusedCapitalLoss = loss.minus(capitalLossDeduction);
       traditionalDeductionApplied = income.traditionalContributionDeduction ? facts.eligibleTraditionalDeduction : zero();
-      const ordinaryGross = sumMoney([facts.wages, facts.taxableInterest, facts.ordinaryDividends, positive(short), taxableTraditionalDistributions, facts.taxableRothDistributions]);
+      let ordinaryGross = sumMoney([facts.wages, facts.taxableInterest, facts.ordinaryDividends, positive(short), taxableTraditionalDistributions, facts.taxableRothDistributions]);
+      if (benefits?.pensionGross.isPositive()) {
+        if (income.retirementBenefits?.pension !== "gross_less_qualified_basis" || benefits.pensionBasisRecovered === undefined)
+          unsupported("independently qualified pension contract basis and applicable tax law required");
+        taxablePension = benefits.pensionGross.minus(benefits.pensionBasisRecovered);
+        ordinaryGross = ordinaryGross.plus(taxablePension);
+      }
+      if (benefits?.socialSecurityGross.isPositive()) {
+        const ssa = income.retirementBenefits?.socialSecurity;
+        if (ssa === undefined || benefits.provisionalIncomeAdjustments === undefined)
+          unsupported("complete annual provisional-income facts and effective Social Security tax law required");
+        const provisional = ordinaryGross.plus(facts.qualifiedDividends).plus(positive(long))
+          .minus(traditionalDeductionApplied).minus(capitalLossDeduction)
+          .plus(benefits.provisionalIncomeAdjustments).plus(benefits.socialSecurityGross.times(ssa.provisionalBenefitFraction.value));
+        const firstTier = min(min(benefits.socialSecurityGross.times(ssa.lowerInclusionFraction.value), ssa.lowerTierCap),
+          positive(min(provisional, ssa.higherThreshold).minus(ssa.lowerThreshold)).times(ssa.lowerInclusionFraction.value));
+        taxableSocialSecurity = min(benefits.socialSecurityGross.times(ssa.higherInclusionFraction.value),
+          firstTier.plus(positive(provisional.minus(ssa.higherThreshold)).times(ssa.higherInclusionFraction.value))).round(rule.rounding);
+        ordinaryGross = ordinaryGross.plus(taxableSocialSecurity);
+      }
       let ordinary = ordinaryGross.minus(traditionalDeductionApplied).minus(capitalLossDeduction);
       let preferred = facts.qualifiedDividends.plus(positive(long));
       if (income.capitalTreatment === "ordinary") { ordinary = ordinary.plus(preferred); preferred = zero(); }
@@ -175,6 +210,8 @@ export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxC
       ...(rule.periodicEmployeeTax === undefined ? [] : ["periodic_employee_tax"]), ...(rule.rmd === undefined ? [] : ["rmd_amount"]),
     ],
     grossBases: { ...facts }, taxableTraditionalDistributions, taxableRothDistributions: facts.taxableRothDistributions,
+    ...(taxableSocialSecurity === undefined ? {} : { taxableSocialSecurity }),
+    ...(taxablePension === undefined ? {} : { taxablePension }),
     capitalLossDeduction, unusedCapitalLoss, traditionalDeductionApplied, basicDeductionApplied,
     ordinaryTaxableBase, preferentialTaxableBase, ordinaryTax, preferentialTax, additionalIncomeTaxes, payrollTaxes, niit, periodicEmployeeTax,
     ...(requiredMinimumDistribution === undefined ? {} : { requiredMinimumDistribution }),
