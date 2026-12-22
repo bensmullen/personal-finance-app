@@ -24,11 +24,18 @@ function fresh(install: boolean, coldBasis?: unknown, includeSsa = false, select
   const directory = mkdtempSync(join(tmpdir(), "a1-fresh-worker-"));
   const input = join(directory, "request.json");
   try {
-    writeFileSync(input, JSON.stringify({ request: selected ?? pensionForecastRequest(includeSsa ? 1 : 2, includeSsa), install, coldBasis }), { mode: 0o600 });
+    const fixtureMonths = includeSsa ? 1 : 2;
+    const payload = JSON.stringify({ request: selected ?? pensionForecastRequest(fixtureMonths, includeSsa), install, fixtureMonths, coldBasis });
+    writeFileSync(input, payload, { mode: 0o600 });
+    const started = performance.now();
     const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
       fileURLToPath(new URL("./pensionWorker.ts", import.meta.url))], { env: { ...process.env, PFM_A1_TEST_REQUEST_PATH: input, PFM_MIXED_MEDICARE_PAYLOAD: "1" },
       encoding: "utf8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 });
-    expect(child.status, child.error?.message ?? child.stderr).toBe(0);
+    const phases = (child.stderr ?? "").split(/\r?\n/).filter(line => line.startsWith("A1_WORKER_PHASE ")).slice(-32);
+    const diagnostics = { operation: selected?.operation ?? (coldBasis === undefined ? "baseline_forecast" : "cold_restore"),
+      childMs: Math.round(performance.now() - started), requestBytes: Buffer.byteLength(payload), phases };
+    console.info("A1 cold worker phases", diagnostics);
+    expect(child.status, `${child.error?.message ?? ""}\n${JSON.stringify(diagnostics)}\n${(child.stderr ?? "").slice(-2048)}`).toBe(0);
     return JSON.parse(child.stdout);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 }
@@ -42,6 +49,7 @@ it("posts the elected participant and survivor deposits through the ordinary pro
 });
 
 it("restores the combined month from a transported proof in an independently registered worker", () => {
+  const started = performance.now();
   const request = pensionForecastRequest(1, true);
   const response = executeForecastWorkerRequest(request, { now: () => 0 });
   if (response.outcome !== "result" || !("points" in response.result)) throw new Error("Expected combined forecast points");
@@ -50,7 +58,9 @@ it("restores the combined month from a transported proof in an independently reg
   const selected: EvidenceWorkerRequest = { ...selection, requestId: 2, points,
     fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
     source: { basis, model: request.model, ...(response.result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: response.result.diagnosticCatalogs }) } };
+  console.info("A1 cold worker parent proof", { elapsedMs: Math.round(performance.now() - started), proofBytes: Buffer.byteLength(basis.encoded) });
   expect(fresh(true, undefined, true, selected)).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    ownership: "transported_source", measurements: { restore: { cache: "cold" } },
     detail: { income: "2734.56", deposited: "2384.56", benefitWithholding: "150", medicareDeduction: "200",
       benefits: expect.arrayContaining([expect.objectContaining({ family: "pension", gross: "1234.56", net: "1184.56", withholding: "50" }),
         expect.objectContaining({ family: "ssa", gross: "1500", net: "1200", withholding: "100", medicare: "200" })]) } });

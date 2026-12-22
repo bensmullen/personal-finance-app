@@ -29,7 +29,10 @@ function canonicalize<T>(value: T, suffix: string): T {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, canonicalize(item, suffix)])) as T;
   return value;
 }
-const originals = new Map([1, 2, 12, 24].map(months => {
+const originals = new Map<number, ReturnType<typeof book>>();
+function pensionOriginal(months: number) {
+  const cached = originals.get(months);
+  if (cached !== undefined) return cached;
   const sourceBook = book(months, months > 1, `-${months}`);
   // The independent plan inventory records the death after it occurred.
   // Its original quote/election retain their earlier effective dates.
@@ -39,13 +42,17 @@ const originals = new Map([1, 2, 12, 24].map(months => {
   const withCredit = months !== 1 ? original : { ...original, bank: { ...original.bank, payload: { ...original.bank.payload,
     confirmations: original.bank.payload.confirmations.map(row => ({ ...row, net: money("1184.56"),
       withholding: [{ jurisdiction: "US:FEDERAL", taxYear: "2026", payeeId: "synthetic-tax-authority", amount: money("50") }] })) } } };
-  return [months, captureSourceData(withCredit)] as const;
-}));
-export const pensionOriginalBookBytes = (months: number) => Buffer.byteLength(JSON.stringify(originals.get(months)));
-export function installPensionPublishers() {
+  const captured = captureSourceData(withCredit);
+  originals.set(months, captured);
+  return captured;
+}
+export const pensionOriginalBookBytes = (months: number) => Buffer.byteLength(JSON.stringify(pensionOriginal(months)));
+export function installPensionPublishers(options: { readonly months?: readonly number[]; readonly measurePayloadBytes?: boolean } = {}) {
   const controls = { revoked: false };
-  const source = ports([...originals.values()], inventory => controls.revoked && inventory.query.role === "bank"
-    ? { ...inventory, completeness: "unknown" } : inventory);
+  // A cold one-run witness needs only its independently authored source book.
+  // The parent keeps all four books for the separate growth checks.
+  const source = ports((options.months ?? [1, 2, 12, 24]).map(pensionOriginal), inventory => controls.revoked && inventory.query.role === "bank"
+    ? { ...inventory, completeness: "unknown" } : inventory, options.measurePayloadBytes);
   registerHouseholdPensionOriginals(source.providers);
   ssaBook.install();
   registerHouseholdBankOriginalProvider({ publisherId: "a1-test-household-bank", readOriginals: query => {
@@ -59,11 +66,14 @@ export function installPensionPublishers() {
         { ...base, sourceId: `member:${c.personId}`, kind: "membership", householdId: household, personId: c.personId },
         { ...base, sourceId: `credit:${c.personId}`, kind: "permission", householdId: household, personId: c.personId, bankAccountId: account, direction: "credit" }] };
   } });
-  return { ...source, controls };
+  const readCounts = () => ({ pension: [...source.calls.values()].reduce((sum, count) => sum + count, 0),
+    nativeSsa: ssaMonth.meter.ssa.reads, nativeMedicare: ssaMonth.meter.medicare.reads, nativeBank: ssaMonth.meter.bank.reads,
+    ssaAward: ssaMonth.publishers.meter.a1.reads });
+  return { ...source, controls, readCounts };
 }
 export function pensionForecastRequest(months = 2, includeSsa = false) {
   const runIdentity = runIdentityFor(months);
-  const original = originals.get(months)!;
+  const original = pensionOriginal(months);
   const end = original.plan.eventPeriod.endExclusive;
   let model = createEmptyPersonalDraft(uuid(999));
   model = addPersonalObject(model, "Household", household, { name: "Synthetic household", members: [participant, survivor], household_type: "couple", filing_status: "married_joint", formation_date: "2020-01-01", primary_jurisdiction: "US-NY" });

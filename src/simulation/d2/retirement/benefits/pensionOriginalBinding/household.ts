@@ -30,6 +30,9 @@ interface Book {
   readonly claim: PensionOriginalClaim;
   readonly inventories: readonly PensionOriginalInventory[];
   readonly result: PensionBindingResult;
+  readonly revisionId: string;
+  readonly intentDigests: ReadonlyMap<Intent, string>;
+  readonly creditPositions: readonly string[];
   readonly byMonth: ReadonlyMap<string, readonly Intent[]>;
   readonly byEventId: ReadonlyMap<string, Intent>;
   readonly incompleteMonths: ReadonlySet<string>;
@@ -70,14 +73,19 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
   requireOriginal(group !== undefined);
   const knownAt = civilDate(run.asOf.slice(0, 10)), dataCutoff = civilDate(run.dataCutoff.slice(0, 10));
   const query = (role: PensionOriginalRole): PensionOriginalQuery => ({ role, householdId, entitlementId, knownAt, dataCutoff, run });
-  const captures = group.providers.map(provider => {
-    const original = provider.readOriginals(query(provider.role));
-    requireOriginal(original !== undefined);
-    return captureSourceData(original);
-  });
   const key = canonicalSerialize({ householdId, entitlementId, run });
   const cached = group.books.get(key);
-  if (cached && cached.inventories.every((row, i) => matchesCapturedSourceData(row, captures[i]))) return cached;
+  const captures = group.providers.map((provider, index) => {
+    const original = provider.readOriginals(query(provider.role));
+    requireOriginal(original !== undefined);
+    // Compare the actual fresh reply before copying it. Each role must still
+    // respond, and its data must match the previously admitted immutable book.
+    // Check now, before another publisher callback could mutate this reply.
+    const admitted = cached?.inventories[index];
+    if (admitted !== undefined && matchesCapturedSourceData(admitted, original)) return admitted;
+    return captureSourceData(original);
+  });
+  if (cached && cached.inventories.every((row, i) => row === captures[i])) return cached;
   const originals = captures.map(row => {
     requireOriginal(row.originals.length === 1);
     return row.originals[0]!;
@@ -106,7 +114,16 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
     rows.push(intent); byMonth.set(key, rows);
   }
   const incompleteMonths = new Set(result.coverage.flatMap(row => row.coverage === "incomplete" && row.effectiveAt !== undefined ? [row.effectiveAt.slice(0, 7)] : []));
-  const book = Object.freeze({ claim, inventories: captures, result, byMonth, byEventId: new Map(result.intents.map(row => [`pension:${row.claimId}`, row])), incompleteMonths,
+  const creditPositions = new Set<string>();
+  for (const intent of result.intents) for (const credit of intent.withholding ?? [])
+    creditPositions.add(taxBalanceIds(credit.jurisdiction, credit.taxYear!).creditPositionId);
+  // The binder returns immutable intents. Their compact identities and credit
+  // positions are properties of this admitted book, not of an observation.
+  // A changed original creates a new book and necessarily recomputes them.
+  const book = Object.freeze({ claim, inventories: captures, result, revisionId: fingerprint(claim.pins),
+    intentDigests: new Map(result.intents.filter(intent => intent.grossAmount.isPositive()).map(intent => [intent, fingerprint(intent)])),
+    creditPositions: Object.freeze([...creditPositions]), byMonth,
+    byEventId: new Map(result.intents.map(row => [`pension:${row.claimId}`, row])), incompleteMonths,
     incompleteBook: result.coverage.some(row => row.coverage === "incomplete" && row.effectiveAt === undefined) });
   if (group.books.size >= 128 && !group.books.has(key)) group.books.delete(group.books.keys().next().value!);
   group.books.set(key, book);
@@ -116,17 +133,18 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
 type Intent = PensionBindingResult["intents"][number];
 function payment(book: Book, intent: Intent, context: HouseholdBankEventContext) {
   const { identity, pins } = book.claim;
+  const digest = book.intentDigests.get(intent);
   requireOriginal(intent.actorId === context.personId && intent.householdId === context.householdId &&
     intent.destinationAccountId === context.bankAccountId && context.direction === "credit" && context.eventAt === instant(`${intent.effectiveAt}T00:00:00.000Z`) &&
     context.eventId === `pension:${intent.claimId}` && context.eventAt <= context.dataCutoff && intent.grossAmount.isPositive() &&
-    intent.grossAmount.currency.equals(USD));
+    intent.grossAmount.currency.equals(USD) && digest !== undefined);
   const pension: PensionPostingIdentity = { claimId: intent.claimId, paymentId: intent.paymentId, receiptId: intent.receiptId,
     ...(intent.basisRecovered === undefined ? {} : { basisRecovered: intent.basisRecovered }),
     ...(intent.basisLaw === undefined ? {} : { basisLaw: intent.basisLaw }),
     withholding: (intent.withholding ?? []).map(row => ({ jurisdiction: row.jurisdiction, taxYear: row.taxYear!, amount: row.amount })) };
   const witness: HouseholdEconomicWitness = { original: { version: "household-economic-original/v1", family: "pension",
     publisherId: pins.find(pin => pin.role === "plan")!.publisherId, sourceId: identity.entitlementId,
-    revisionId: fingerprint(pins), digest: fingerprint(intent) }, source: { kind: "organization", id: identity.sponsorId },
+    revisionId: book.revisionId, digest }, source: { kind: "organization", id: identity.sponsorId },
     payer: { kind: "organization", id: identity.sponsorId }, beneficiary: context.personId };
   const traceRefs = intent.traceRefs.map(id => calculationTraceRef(calculationTraceId(id)));
   const transaction = createAccountingTransaction({ id: accountingTransactionId(context.eventId), type: "pension_income", date: context.eventAt,
@@ -147,15 +165,17 @@ const owned = new WeakSet<object>();
 export const ownsHouseholdPension = (candidate: object): boolean => owned.has(candidate);
 const admittedBooks = new WeakMap<HouseholdPensionSelection, readonly Book[]>();
 function readSelection(input: HouseholdPensionSelection): readonly Book[] {
-  const books = input.claims.map(selected => {
+  const prior = admittedBooks.get(input);
+  const books = input.claims.map((selected, index) => {
     const plan = selected.claim.pins.find(pin => pin.role === "plan");
     requireOriginal(plan !== undefined && selected.claim.identity.householdId === input.householdId);
     const book = observeBook(plan.publisherId, input.householdId, selected.claim.identity.entitlementId, input.run);
-    requireOriginal(same(book.claim.identity, selected.claim.identity) && same([...book.claim.pins].sort((a, b) => a.role.localeCompare(b.role)),
-      [...selected.claim.pins].sort((a, b) => a.role.localeCompare(b.role))));
+    // Re-read every role above. Only the comparison against this same frozen
+    // selection can be reused when the independently observed book is unchanged.
+    if (prior?.[index] !== book) requireOriginal(same(book.claim.identity, selected.claim.identity) &&
+      same([...book.claim.pins].sort((a, b) => a.role.localeCompare(b.role)), [...selected.claim.pins].sort((a, b) => a.role.localeCompare(b.role))));
     return book;
   });
-  const prior = admittedBooks.get(input);
   if (prior && prior.length === books.length && prior.every((book, index) => book === books[index])) return prior;
   const identities = new Map<string, string>();
   for (const book of books) {
@@ -186,7 +206,7 @@ export function observeHouseholdPensionSources(participants: readonly HouseholdK
       `${input.run.horizon.start}T00:00:00.000Z` === context.simulationStart &&
       `${input.run.horizon.endExclusive}T00:00:00.000Z` === context.simulationEnd);
     for (const book of readSelection(input)) {
-      for (const intent of book.result.intents) for (const credit of intent.withholding ?? []) taxPositions.add(taxBalanceIds(credit.jurisdiction, credit.taxYear!).creditPositionId);
+      for (const position of book.creditPositions) taxPositions.add(position);
     }
   }
   return Object.freeze([...taxPositions].sort());
