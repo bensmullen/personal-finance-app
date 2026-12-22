@@ -252,7 +252,8 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     return { ...observed, candidate: { context: c, confirmation: observed.confirmation }, descriptor };
   });
   const plan: MedicareRouteEventPlan = bindMedicareRouteEvents({ reference, runId, request: source.document.request,
-    ssa: ssa.map(entry => entry.candidate), bank: bank.map(entry => entry.candidate) }, source);
+    ssa: ssa.map(entry => entry.candidate), bank: bank.map(entry => entry.candidate) }, source,
+    new Map(ssa.map(entry => [entry.descriptor.eventId, entry.expectedPayment.payable.taxWithholding])));
   const preparedCredits = new Map(ssa.map(entry => [entry.descriptor.eventId, entry.conditional]));
   for (const event of plan.ssa) {
     const prepared = preparedCredits.get(event.eventId);
@@ -278,13 +279,17 @@ export function observeNativeMonth(input: MedicareRouteNativeMonthInput, source:
     exclusions.set(row.personId, member);
   }
   const expected: MedicareRouteDueExpectation[] = [
-    ...source.document.request.inventories.map((inventory): MedicareRouteDueExpectation => ({
+    ...source.document.request.inventories.map((inventory): MedicareRouteDueExpectation => {
+      const nonpayment = source.inventory.ssaNonpayments?.find(row => row.personId === inventory.personId);
+      return ({
       key: medicareRouteInventoryKey(householdId, inventory.personId, period.start),
       record: { ...due, kind: "inventory", eventAt: midnight(inventory.eventAt),
         personId: domainId("person", inventory.personId),
         inventoryDigest: irmaaOriginalDigest({ domain: "medicare-route-member-inventory/v1", inventory }),
+        ...(nonpayment === undefined ? {} : { ssaNonpayment: { coverage: nonpayment.coverage, evidenceDigest: nonpayment.evidenceDigest,
+          ...(nonpayment.paymentClaimId === undefined ? {} : { paymentClaimId: nonpayment.paymentClaimId }) } }),
         excluded: (exclusions.get(inventory.personId) ?? []).map(({ part, reason, sourceId }) => ({ part, reason, sourceId })) },
-    })),
+    }); }),
     ...plan.zero.map((row): MedicareRouteDueExpectation => ({
       key: row.claimId, record: { ...due, kind: "zero", eventAt: midnight(row.collectionAt),
         claimId: claimId(row.claimId), evidenceDigest: irmaaOriginalDigest({ domain: "medicare-route-zero/v1", row }) },

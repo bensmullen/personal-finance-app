@@ -30,7 +30,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     const response = calculate(message, clock);
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
-      if (response.result.requiresConsumerDebtObservation || response.result.requiresHealthSourceObservation) generatedSourceBasis = generatedBasis;
+      if (response.result.requiresConsumerDebtObservation || response.result.requiresHealthSourceObservation || response.result.requiresBenefitSourceObservation) generatedSourceBasis = generatedBasis;
     }
     return response;
   }

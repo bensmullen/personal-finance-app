@@ -23,6 +23,7 @@ import { durablePayrollWithholding } from "./payrollWithholding.js";
 export { activeTaxFact, resolveTaxEligibility } from "../../simulation/tax/facts.js";
 
 export interface HouseholdTaxCompilerRequest {
+  readonly benefitSources?: true;
   readonly asOf?: string;
   readonly simulationStart?: string;
   readonly simulationEnd?: string;
@@ -183,6 +184,8 @@ export const compileHouseholdTax = (model: PortableModelEnvelope, request: House
     const canonicalOrder = <T>(values: readonly T[]): readonly T[] => [...values].sort((a, b) => canonicalSerialize(a).localeCompare(canonicalSerialize(b)));
     const payrollWithholding = durablePayrollWithholding(model);
     return { status: "compiled", diagnostics: Object.freeze([]), value: immutableConfiguration({ catalog, accountTaxTreatments, taxRuleReferences: canonicalOrder(taxRuleReferences),
+      ...(request.benefitSources === true ? { benefitPeople: people.map(person => { const personId = canonicalId(person, "person_id")!;
+        return { personId, residence: canonicalOrder(residences.get(personId) ?? []), eligibility: canonicalOrder(personEligibility.get(personId) ?? []) }; }) } : {}),
       ...(payrollWithholding.length ? { payrollWithholding } : {}),
       ...(request.projectedCurrentLawThrough === undefined ? {} : { projectedCurrentLawAssumption: {
         version: "projected-current-law/v1" as const, selection: "projectedCurrentLawThrough" as const,

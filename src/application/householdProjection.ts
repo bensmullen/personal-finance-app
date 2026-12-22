@@ -28,6 +28,7 @@ import {
   compileHouseholdKernel,
   applyHouseholdExecutionOverlay,
   observeHouseholdForecastSources,
+  householdReplayTerminalRoot,
   type HouseholdForecastSummaryResult,
   type ExecutableHouseholdProjection,
 } from "../simulation/householdExecution.js";
@@ -41,15 +42,19 @@ import {
 } from "../simulation/run.js";
 import type { CalculationTraceRef } from "../lineage/index.js";
 import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } from "../lineage/index.js";
-import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, hasBoundRetirementBenefits, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
 import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
 import { selectScenario } from "./compiler/scenarioSelection.js";
 import { observeFsaCashRunSources, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../simulation/d2/integration/fsaCash/index.js";
-import { objects } from "./compiler/shared.js";
+import { objects, resolveHouseholdScope } from "./compiler/shared.js";
+import { createHouseholdPensionParticipant, observeHouseholdPensionSources } from "../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { createSsaMedicareParticipant } from "../simulation/d2/integration/ssaMedicare/index.js";
+import { createMixedMedicareRouteParticipant } from "../simulation/d2/integration/medicareRoutes/index.js";
+import { taxBalanceIds } from "../simulation/tax/contracts.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import { restoreHouseholdParticipant } from "../simulation/r3/participantCodec.js";
-import { instant } from "../time/index.js";
+import { civilDate, instant } from "../time/index.js";
 import { Currency, Money } from "../values/index.js";
 import {
   compileHouseholdProjection,
@@ -87,6 +92,7 @@ type HouseholdDiagnostic = ForecastDiagnostic<ValidationIssue | CapabilityDiagno
 
 export interface PersonalHouseholdSessionExecutionConfiguration {
   readonly fsaCashSource?: FsaCashRunReference;
+  readonly benefitSources?: HouseholdProjectionCompilerRequest["benefitSources"];
   readonly openingMode?: HouseholdProjectionCompilerRequest["openingMode"];
   readonly forecastLawPolicy?: "projected_current_law";
   readonly taxSettlementSetup?: TaxForecastSettlementSetup;
@@ -134,6 +140,7 @@ export const createHouseholdForecastRequest = (
     runIdentity,
     compiler: Object.freeze({
       ...(configuration.fsaCashSource === undefined ? {} : { fsaCashSource: immutableConfiguration(configuration.fsaCashSource) }),
+      ...(configuration.benefitSources === undefined ? {} : { benefitSources: immutableConfiguration(configuration.benefitSources) }),
       ...(configuration.openingMode === undefined ? {} : { openingMode: configuration.openingMode }),
       ...(configuration.forecastLawPolicy === undefined ? {} : { forecastLawPolicy: configuration.forecastLawPolicy }),
       ...(configuration.taxSettlementSetup === undefined ? {} : { tax: compileForecastTaxSettlements(configuration.taxSettlementSetup, configuration.simulationStart, configuration.simulationEnd) }),
@@ -250,8 +257,34 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
       ...(cards.length === 0 ? [] : [createConsumerCardOriginalParticipant({ bindings: cards, run })]),
     ] }),
   };
-  const executable = compiler.fsaCashSource === undefined ? withDebt
+  let executable = compiler.fsaCashSource === undefined ? withDebt
     : bindFsaCashForRun(model, compiler.fsaCashSource, withDebt, createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }), selectedFsaRun);
+  if (compiler.benefitSources !== undefined) {
+    const scope = resolveHouseholdScope(model);
+    if (scope.status !== "compiled") throw new ValidationError({ severity: "error", code: "BENEFIT_MEMBER_MISMATCH", entityType: "household_projection", message: "Benefit sources need the canonical household roster." });
+    const benefits = compiler.benefitSources;
+    const pensionMembers = new Set((benefits.pension ?? []).flatMap(({ claim }) => [claim.identity.participantPersonId, claim.identity.beneficiaryId]));
+    if ((executable.cashFlowInput?.incomes ?? []).some(stream => readModeledIncomeBinding(stream.modeledPayroll)?.nonSalaryType === "pension" &&
+        (pensionMembers.has(stream.ownerId) || pensionMembers.size > 0 && stream.ownerId === scope.value.householdId)))
+      throw new ValidationError({ severity: "error", code: "PENSION_EXCLUSIVE_REPRESENTATION_REQUIRED", entityType: "household_projection", message: "A modeled pension stream overlaps a selected independently sourced pension recipient." });
+    if ((benefits.ssa ?? []).some(event => event.eventAt < run.simulationStart || event.eventAt >= run.simulationEnd) ||
+        (benefits.ssaNonpayments ?? []).some(pin => `${pin.eventPeriod.start}T00:00:00.000Z` < run.simulationStart ||
+          `${pin.eventPeriod.endExclusive}T00:00:00.000Z` > run.simulationEnd || pin.eventPeriod.start.slice(8) !== "01" ||
+          utcMonthDifference(instant(`${pin.eventPeriod.start}T00:00:00.000Z`), instant(`${pin.eventPeriod.endExclusive}T00:00:00.000Z`)) !== 1))
+      throw new ValidationError({ severity: "error", code: "BENEFIT_SCOPE_MISMATCH", entityType: "household_projection", message: "Selected SSA occurrences and covered months must belong to the actual run horizon." });
+    const participants = [...(executable.participants ?? [])];
+    if (benefits.pension?.length) participants.push(createHouseholdPensionParticipant({ canonicalTax: true, householdId: scope.value.householdId,
+      claims: benefits.pension, run: { runId: run.runId, scenarioId: run.scenarioId, asOf: run.asOf, dataCutoff: run.dataCutoff,
+        horizon: { start: civilDate(run.simulationStart.slice(0, 10)), endExclusive: civilDate(run.simulationEnd.slice(0, 10)) } } }));
+    if (benefits.ssa?.length || benefits.ssaNonpayments?.length) participants.push(createSsaMedicareParticipant({ requiresModelSource: true, householdId: scope.value.householdId,
+      personId: scope.value.memberIds[0]!, memberIds: scope.value.memberIds, payments: [], nativePayments: benefits.ssa ?? [], nonpaymentPins: benefits.ssaNonpayments ?? [],
+      exclusiveWages: executable.cashFlowInput?.incomes ?? [] }));
+    if (benefits.mixedMedicare !== undefined) participants.push(createMixedMedicareRouteParticipant({ ...benefits.mixedMedicare, requiresModelSource: true, canonicalMemberIds: scope.value.memberIds }));
+    const creditPositions = observeHouseholdPensionSources(participants, createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }));
+    const ssaCredits = [...(benefits.ssa ?? []).map(event => event.eventAt), ...(benefits.mixedMedicare?.descriptors ?? []).flatMap(month => month.ssa.map(event => event.eventAt))]
+      .map(at => taxBalanceIds("US:FEDERAL", at.slice(0, 4)).creditPositionId);
+    executable = { ...executable, participants, nonInvestmentPositionIds: [...new Set([...(executable.nonInvestmentPositionIds ?? []), ...creditPositions, ...ssaCredits])].sort() };
+  }
   if (!executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined)) return executable;
   const sourceFingerprint = modeledPayrollKey({ model, compiler, resolved, runIdentity, template: {
     asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
@@ -297,7 +330,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
   if (!model?.objects || !payload || !payload.request?.compiler ||
     payload.modelFingerprint !== modeledPayrollKey(model) || payload.contextFingerprint !== modeledPayrollKey(context) ||
-    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined) || payload.manifest.length > 1200 ||
+    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined && payload.request.compiler.benefitSources === undefined) || payload.manifest.length > 1200 ||
     canonicalSerialize(payload.manifest) !== canonicalSerialize(payrollManifest(executable)) ||
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
@@ -314,6 +347,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   if (taxReference === undefined && alreadyIssued && healthIssued &&
       requalifiedModels.get(key) === replayModelSignature(executable)) {
     observeFsaCashRunSources(executable.participants, context);
+    observeHouseholdPensionSources(executable.participants, context);
     return executable;
   }
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
@@ -417,6 +451,9 @@ export type HouseholdLiquidityShortfallReadModel = { readonly mortgageFunding?: 
       readonly evaluatedAt: string;
     });
 export interface HouseholdForecastPoint {
+  readonly benefitIncome?: readonly { readonly transactionId: string; readonly family: "ssa" | "pension"; readonly personId: string;
+    readonly gross: HouseholdMoneyReadModel; readonly deposited: HouseholdMoneyReadModel; readonly withheld: HouseholdMoneyReadModel;
+    readonly medicareDeduction: HouseholdMoneyReadModel }[];
   readonly outputCapabilities?: HouseholdOutputCapabilities;
   readonly periodStart: string;
   readonly periodEnd: string;
@@ -491,6 +528,7 @@ export type PersonalHouseholdForecastReadModel =
       readonly status: "completed" | "incomplete";
       readonly requiresConsumerDebtObservation?: true;
       readonly requiresHealthSourceObservation?: true;
+      readonly requiresBenefitSourceObservation?: true;
       readonly projectedLaw?: CompiledHouseholdProjection["projectedLaw"];
       readonly diagnosticCatalogs?: ForecastCatalogTable;
       readonly points: readonly HouseholdForecastPoint[];
@@ -517,6 +555,28 @@ const moneyDto = (value: Money): HouseholdMoneyReadModel =>
     amount: value.amount.toString(),
     currency: value.currency.code,
   });
+
+export function householdBenefitRows(result: Pick<HouseholdForecastSummaryResult, "replay"> & Partial<Pick<HouseholdForecastSummaryResult, "state">>) {
+  const rowsByMonth = new Map<string, NonNullable<HouseholdForecastPoint["benefitIncome"]>[number][]>();
+  if (!hasBoundRetirementBenefits(result.replay.kernel.executable)) return rowsByMonth;
+  const terminal = householdReplayTerminalRoot(result), currency = result.replay.runContext.baseCurrency;
+  for (const { registration, transaction } of Object.values(terminal.d2PostedTransactions ?? {})) {
+    const pension = registration.kind === "household_domain" ? registration.evidence.pension : undefined;
+    const ssa = registration.kind === "ssa_medicare_payment" ? terminal.ssaMedicarePayments?.[registration.paymentKey] : undefined;
+    if (pension === undefined && ssa === undefined) continue;
+    const amount = (type: "income" | "cash" | "expense", posting: "debit" | "credit") => transaction.legs.filter(leg =>
+      leg.type === type && leg.posting === posting).reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency));
+    const withheld = ssa?.payable.taxWithholding.amount ?? pension?.withholding.reduce((sum, row) => sum.plus(row.amount), Money.zero(currency)) ?? Money.zero(currency);
+    const gross = amount("income", "credit"), deposited = amount("cash", "debit"), medicare = ssa === undefined ? Money.zero(currency) : amount("expense", "debit");
+    if (!gross.equals(deposited.plus(withheld).plus(medicare))) throw new Error("Benefit journal cannot be reconciled to deposit and withholding");
+    const month = transaction.date.slice(0, 7), rows = rowsByMonth.get(month) ?? [];
+    rows.push({ transactionId: transaction.id, family: ssa === undefined ? "pension" : "ssa", personId: registration.personId,
+      gross: moneyDto(gross), deposited: moneyDto(deposited), withheld: moneyDto(withheld), medicareDeduction: moneyDto(medicare) });
+    rowsByMonth.set(month, rows);
+  }
+  for (const rows of rowsByMonth.values()) rows.sort((a, b) => a.transactionId.localeCompare(b.transactionId));
+  return rowsByMonth;
+}
 
 export function issuerCardMinimumDto({ required, credited, unpaid, ...evidence }: import("../simulation/r3/domainOperations.js").IssuerCardMinimumEvidence) {
   return Object.freeze({ ...evidence, required: moneyDto(required), credited: moneyDto(credited), unpaid: moneyDto(unpaid) });
@@ -903,6 +963,7 @@ const toReadModel = (
   const replayBasis = performance === undefined ? createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model)
     : performance.measure("application.replay_artifact", () => createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model));
   readModelSourceAdmissions.set(replayBasis, () => observeHouseholdForecastSources(result));
+  const benefitRows = householdBenefitRows(result);
   const transport = createForecastDiagnosticTransport({ runId: String(result.runMetadata.runId), inputFingerprint: String(result.runMetadata.inputFingerprint) });
   const points = result.periods.map((period) => {
     const balances = period.debtBalances ?? [];
@@ -932,6 +993,7 @@ const toReadModel = (
     );
     return Object.freeze({
       periodStart: period.period.start,
+      ...(benefitRows.has(period.period.start.slice(0, 7)) ? { benefitIncome: immutableConfiguration(benefitRows.get(period.period.start.slice(0, 7))!) } : {}),
       ...(period.outputCapabilities === undefined ? {} : { outputCapabilities: transport.capabilities(period.outputCapabilities) }),
       periodEnd: period.period.end,
       cash: moneyDto(period.cash),
@@ -984,6 +1046,7 @@ const toReadModel = (
     status: result.status,
     ...(modeledPayroll?.version === "b1-household-model-replay/v1" ? { requiresConsumerDebtObservation: true as const } : {}),
     ...(result.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash) ? { requiresHealthSourceObservation: true as const } : {}),
+    ...(hasBoundRetirementBenefits(result.replay.kernel.executable) ? { requiresBenefitSourceObservation: true as const } : {}),
     diagnosticCatalogs: transport.table(),
     requestedHorizon: result.requestedHorizon,
     ...(result.reachedThrough === undefined
@@ -1163,8 +1226,9 @@ const executeInternal = (
     const result = runHouseholdForecastSummary({ kernel, overlay: executable, runContext: context }, observer);
     const manifest = payrollManifest(executable);
     const boundDebt = hasBoundConsumerDebt(executable);
-    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt && compiler.fsaCashSource === undefined ? undefined : immutableConfiguration({
-      version: boundDebt ? "b1-household-model-replay/v1" : compiler.fsaCashSource === undefined ? "modeled-payroll-replay/v1" : "health-household-model-replay/v1",
+    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt && compiler.fsaCashSource === undefined && compiler.benefitSources === undefined ? undefined : immutableConfiguration({
+      version: boundDebt ? "b1-household-model-replay/v1" : compiler.fsaCashSource !== undefined ? "health-household-model-replay/v1"
+        : compiler.benefitSources !== undefined ? "benefit-household-model-replay/v1" : "modeled-payroll-replay/v1",
       issuer: "application-household/v1", payload: {
         modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler },
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,

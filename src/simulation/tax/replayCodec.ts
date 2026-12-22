@@ -16,6 +16,8 @@ function taxInputs(value: unknown): value is HouseholdTaxInput & { readonly cata
     Array.isArray(value.incomes) && value.incomes.every(income => record(income) &&
       ["id", "ownerId", "incomeType", "taxCharacter", "start"].every(key => typeof income[key] === "string") &&
       Array.isArray(income.residence) && income.residence.every(location) && Array.isArray(income.work) && income.work.every(work => location(work) && record(work) && typeof work.allocation === "string") && eligibility(income.eligibility)) &&
+    (value.benefitPeople === undefined || Array.isArray(value.benefitPeople) && value.benefitPeople.every(person => record(person) &&
+      typeof person.personId === "string" && Array.isArray(person.residence) && person.residence.every(location) && eligibility(person.eligibility))) &&
     eligibility(value.eligibility) && Array.isArray(value.payments) && value.payments.every(payment => record(payment) && typeof payment.id === "string" && typeof payment.jurisdiction === "string" && typeof payment.at === "string" && payment.amount instanceof Money && ["withholding", "estimated"].includes(String(payment.kind))) &&
     (value.settlements === undefined || Array.isArray(value.settlements) && value.settlements.every(item => record(item) && ["id", "jurisdiction", "at", "taxYear"].every(key => typeof item[key] === "string"))) &&
     Array.isArray(value.diagnostics) && value.diagnostics.every(item => record(item) && item.entityType === "tax_capability" && Array.isArray(item.affectedOutputs)) &&
@@ -32,9 +34,10 @@ const annualStatuses = (value: unknown, ownerId: string): boolean => record(valu
   (fact.status === "known" ? statuses.includes(String(fact.value)) : fact.value === undefined) &&
   (fact.repairPersonId === undefined || typeof fact.repairPersonId === "string") &&
   Array.isArray(fact.sources) && fact.sources.every(source => record(source) && ["id", "label", "value", "provenance", "ruleVersion"].every(key => typeof source[key] === "string")));
-function restore(value: unknown, version: 1 | 2) {
+function restore(value: unknown, version: 1 | 2 | 3) {
   if (!taxInputs(value)) throw new Error("HOUSEHOLD_TAX_REPLAY_INVALID: portable facts are malformed");
   if (version === 1 ? value.filingStatuses !== undefined : !annualStatuses(value.filingStatuses, String(value.ownerId)) || value.filingStatus !== undefined) throw new Error("HOUSEHOLD_TAX_REPLAY_INVALID: filing contract does not match codec version");
+  if ((version === 3) !== (value.benefitPeople !== undefined)) throw new Error("HOUSEHOLD_TAX_REPLAY_INVALID: retirement benefit facts differ from codec version");
   const catalog = createTaxCatalog(value.catalog);
   if (taxCatalogFingerprint(catalog) !== value.catalogFingerprint) throw new Error("HOUSEHOLD_TAX_REPLAY_INVALID: catalog identity changed");
   const { catalogFingerprint: _fingerprint, ...input } = value;
@@ -43,3 +46,4 @@ function restore(value: unknown, version: 1 | 2) {
 // V1 deliberately retains the original fixed-status arithmetic and fingerprint.
 registerHouseholdParticipantCodec({ codec: "household-tax/v1", restore: value => restore(value, 1) });
 registerHouseholdParticipantCodec({ codec: "household-tax/v2", restore: value => restore(value, 2) });
+registerHouseholdParticipantCodec({ codec: "household-tax/v3", restore: value => restore(value, 3) });

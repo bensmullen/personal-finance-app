@@ -115,6 +115,8 @@ export interface MedicareRoutePartition {
   readonly householdTotal: Money;
   readonly obligations: readonly MedicareRouteObligation[];
   readonly ssaInstallments: readonly MedicareRouteSsaInstallment[];
+  readonly ssaNonpayments?: readonly { readonly personId: string; readonly coverage: "zero" | "not_applicable";
+    readonly evidenceDigest: string; readonly paymentClaimId?: string }[];
   readonly excluded: readonly { readonly personId: string; readonly part: MedicareElection;
     readonly reason: string; readonly sourceId: string }[];
 }
@@ -342,19 +344,18 @@ function knownBy(value: unknown, cutoff: Instant): boolean {
 
 function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: readonly SsaOriginalPin[],
   query: MedicareRouteQuery, observation: Observation, providers: readonly SsaOriginalProvider[],
-  roster: readonly string[], checks: (() => void)[]): ReadonlyMap<string, {
-    readonly payment: CoordinatedPayableAward; readonly originalDigest: string; readonly pin: SsaOriginalPin;
-  }> {
+  roster: readonly string[], checks: (() => void)[]) {
   const historicalDay = day(query.dataCutoff);
-  need(awards.length === pins.length && unique(awards.map(a => a.awardId)) &&
+  need(awards.length <= pins.length && awards.every(award => pins.some(pin => pin.recipientPersonId === award.recipientPersonId)) && unique(awards.map(a => a.awardId)) &&
     unique(pins.map(p => p.recipientPersonId)) && unique(pins.flatMap(p => p.awardIds)) &&
     unique(pins.flatMap(p => p.entitlementIds)) && unique(pins.flatMap(p => p.electionIds)),
   "Missing, duplicate or competing A1 award pins");
   const payments = new Map<string, { payment: CoordinatedPayableAward; originalDigest: string; pin: SsaOriginalPin }>();
+  const nonpayments: NonNullable<MedicareRoutePartition["ssaNonpayments"]>[number][] = [];
   for (const pin of pins) {
     const award = awards.find(a => a.recipientPersonId === pin.recipientPersonId);
     const provider = providers.find(p => p.publisherId === pin.publisherId);
-    need(award !== undefined && provider !== undefined && pin.householdId === query.householdId &&
+    need(provider !== undefined && pin.householdId === query.householdId &&
       roster.includes(pin.recipientPersonId) && pin.dataCutoff === historicalDay && same(pin.eventPeriod, query.period),
     "Missing or foreign independent A1 original");
 
@@ -384,8 +385,7 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
       const installment = bound.installments[0];
       const admittedOriginal = bound.originals[0];
       need(history !== undefined && bound.originals.length === 1 && admittedOriginal !== undefined && bound.coverage.length === 1 &&
-        bound.coverage[0]?.coverage === "conditional" && !bound.coverage[0].diagnosticCodes.length &&
-        bound.installments.length === 1 && installment !== undefined, "Independent A1 installment was not admitted");
+        !bound.coverage[0]?.diagnosticCodes.length, "Independent A1 installment was not admitted");
       const relevant = scopedOriginals(history);
       // The binder verified the pin digest against the only overlapping
       // publication from this exact capture, on both of its owner reads.
@@ -395,29 +395,38 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
       const coordinated = coordinateSocialSecurity({ householdId: query.householdId, knownAt, horizon: query.period,
         recipients: [selected.recipient] });
       const payment = coordinated.proposals[0];
+      if (award === undefined) {
+        need(bound.coverage[0]?.coverage === "not_applicable" && bound.installments.length === 0 && coordinated.proposals.length === 0 &&
+          coordinated.diagnostics.length === 0, "Missing award requires independently sourced nonpayment");
+        return { payment: undefined, selected, relevant, originalDigest: admittedOriginal.digest };
+      }
+      need(bound.coverage[0]?.coverage === "conditional" && bound.installments.length === 1 && installment !== undefined,
+        "Independent A1 installment was not admitted");
       need(coordinated.diagnostics.length === 0 && coordinated.proposals.length === 1 && payment !== undefined &&
         selected.recipient.quotes.every(({ award: quote }) =>
           quote.benefitKind !== "pension" && quote.medicareDeduction === undefined) &&
-        (selected.recipient.recipientDeathDate === undefined ||
-          selected.recipient.recipientDeathDate >= query.period.endExclusive) &&
         payment.claimId === installment.claimId && payment.effectiveAt === installment.effectiveAt &&
         payment.grossAmount.equals(installment.grossAmount) && same(payment.quotedAward, award),
       "Route award differs from the exact independently coordinated A1 installment");
       return { payment, selected, relevant, originalDigest: admittedOriginal.digest };
     };
 
-    const historical = bind(historicalDay, later(civilDate(award.commencement), historicalDay));
+    const historical = bind(historicalDay, later(award === undefined ? query.period.start : civilDate(award.commencement), historicalDay));
     if (observation.asOf !== query.asOf || observation.dataCutoff !== query.dataCutoff) {
-      const current = bind(day(observation.dataCutoff), later(day(observation.asOf), historical.payment.effectiveAt));
+      const current = bind(day(observation.dataCutoff), later(day(observation.asOf), historical.payment?.effectiveAt ?? query.period.start));
       // The owner binder still admits the full history and refuses any known revision.
-      need(same(current.payment, historical.payment) &&
+      need((current.payment === undefined || historical.payment === undefined ? current.payment === historical.payment : same(current.payment, historical.payment)) &&
         matchesCapturedSourceData(historical.selected, current.selected, true) &&
         matchesCapturedSourceData(historical.relevant, current.relevant, true),
       "A1 original history changed at the current observation");
     }
-    payments.set(award.awardId, { payment: historical.payment, originalDigest: historical.originalDigest, pin });
+    if (historical.payment !== undefined && award !== undefined) {
+      payments.set(award.awardId, { payment: historical.payment, originalDigest: historical.originalDigest, pin });
+      if (historical.payment.grossAmount.isZero()) nonpayments.push({ personId: pin.recipientPersonId, coverage: "zero",
+        evidenceDigest: irmaaOriginalDigest({ pin, payment: historical.payment }), paymentClaimId: historical.payment.claimId });
+    } else nonpayments.push({ personId: pin.recipientPersonId, coverage: "not_applicable", evidenceDigest: irmaaOriginalDigest(pin) });
   }
-  return payments;
+  return { payments, nonpayments };
 }
 
 const factUnion = <T>(facts: readonly T[]): T[] =>
@@ -576,7 +585,7 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
     requireRouteEvidence(request, query);
     if (isImmutableSourceCapture(request)) checkedRouteEvidenceCutoffs.set(request, query.dataCutoff);
   }
-  const payments = qualifyAwards(request.awards, ssaPins, query, observation, providers, request.premiums.memberIds, checks);
+  const { payments, nonpayments } = qualifyAwards(request.awards, ssaPins, query, observation, providers, request.premiums.memberIds, checks);
   const composition = composeMedicareObligations({ ...request,
     awards: [...payments.values()].map(({ payment }) => payment.quotedAward) });
   const { obligations, householdTotal, premiumEvaluation, irmaaEvaluation } = composition;
@@ -636,7 +645,7 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
   const excluded = request.inventories.flatMap(inv => inv.parts.flatMap(entry => entry.status === "excluded"
     ? [{ personId: inv.personId, part: entry.part, reason: entry.reason, sourceId: entry.source.ruleSnapshotId }] : []))
     .sort((a, b) => compare(a.personId, b.personId) || compare(a.part, b.part));
-  const ssaInstallments = [...payments.values()].map(({ payment, originalDigest }): MedicareRouteSsaInstallment => {
+  const ssaInstallments = [...payments.values()].filter(({ payment }) => payment.grossAmount.isPositive()).map(({ payment, originalDigest }): MedicareRouteSsaInstallment => {
     const { recipientPersonId, claimId, effectiveAt, grossAmount, quotedAward } = payment;
     const { awardId, entitlementId, workerRecordPersonId } = quotedAward;
     return { recipientPersonId, awardId, entitlementId, workerRecordPersonId, paymentClaimId: claimId,
@@ -646,7 +655,7 @@ function compilePartition(reference: MedicareRouteOriginalReference, publication
     compare(a.paymentClaimId, b.paymentClaimId));
   const inventory: MedicareRoutePartition = immutableConfiguration({ original: reference, evidenceTier: "conditional",
     committed: false, postable: false, netCashCoverage: "incomplete", taxEffectsCoverage: "incomplete", householdTotal,
-    obligations: rows, ssaInstallments, excluded });
+    obligations: rows, ssaInstallments, excluded, ...(nonpayments.length ? { ssaNonpayments: nonpayments.sort((a, b) => compare(a.personId, b.personId)) } : {}) });
   return { inventory, obligations, payments, legal, document: publication.document };
 }
 

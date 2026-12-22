@@ -14,13 +14,13 @@ import { domainId, generatedOccurrenceKey, idempotencyKey, type DomainId, type G
 import { assertClaimInvariant, normalizeExecutionClaim, materializeClaimLifecycle, settlementIdentityAppendsSince, type SettlementHistoryMeter, type ObligationOrRight } from "../semantics/claim.js";
 import { prepareSsaMedicareDeductionProposals, prepareSourcedSsaWithoutMedicare,
   type SsaPayableEvidence, type SsaDeductionRequest } from "../semantics/settlement.js";
-import { applySettlement, createObligation, createSemanticEffect, createSettlement, createSettlementProposal,
+import { applySettlement, createObligation, createRight, createSemanticEffect, createSettlement, createSettlementProposal,
   semanticEffectId, settlementProposalId, type Obligation } from "../semantics/index.js";
 import { claimId, recognitionId, settlementId, type ClaimId, type RecognitionId, type SettlementId } from "../semantics/identity.js";
 import type { CalculationTraceId, CalculationTraceRef } from "../lineage/index.js";
 import { createFactProvenance, type ModelGeneratedFactProvenance } from "../model/provenance.js";
 import { createRecognitionFact as createRecognitionFactWithHistory, type RecognitionFactDraft, type RecognitionFact } from "../semantics/recognition.js";
-import { Currency, DecimalAmount, Money, Quantity, USD, decimal, type Rate } from "../values/index.js";
+import { Currency, DecimalAmount, Money, Quantity, Unit, USD, decimal, money, type Rate } from "../values/index.js";
 import { civilDate, instant, type Instant, type Period } from "../time/index.js";
 import { sha256 } from "../rules/tax/t1b/contentIdentity.js";
 import type { MedicareRouteMonthDescriptor } from "../simulation/d2/integration/medicareRoutes/monthDescriptor.js";
@@ -184,6 +184,7 @@ export interface HouseholdBankEventContext extends D2SettlementSourceContext {
   readonly personId: DomainId<"person">;
   readonly bankAccountId: AccountId;
   readonly direction: "credit" | "debit";
+  readonly pensionRun?: { readonly scenarioId: string; readonly start: Instant; readonly end: Instant };
 }
 export interface HouseholdBankRoutePin {
   readonly version: "household-bank-route/v1";
@@ -419,6 +420,15 @@ interface HouseholdDomainPostingContext {
   /** One combined proof/journal, including wage + payroll-health where needed.
    * Each publisher independently confirms the complete family set. */
   readonly originals: readonly HouseholdEconomicWitness[];
+  readonly pension?: PensionPostingIdentity;
+}
+export interface PensionPostingIdentity {
+  readonly claimId: string;
+  readonly paymentId: string;
+  readonly receiptId: string;
+  readonly basisRecovered?: Money;
+  readonly basisLaw?: { readonly method: "simplified_method"; readonly ruleSnapshotId: string; readonly ruleVersion: string };
+  readonly withholding: readonly { readonly jurisdiction: string; readonly taxYear: string; readonly amount: Money }[];
 }
 export type HouseholdDomainPostingEvidence = HouseholdDomainPostingContext & (
   | { readonly version: "household-domain-posting/v1"; readonly paidExpenseBinding?: never }
@@ -468,6 +478,7 @@ export interface HouseholdEconomicOriginalAuthority {
     /** Native FSA/issuer originals also authenticate their compact legal source
      * identity before a later settlement receipt exists. Generic S1 ignores it. */
     readonly nativeSource?: NativeHouseholdOriginalSource;
+    readonly pension?: PensionPostingIdentity;
   } | undefined;
 }
 export type NativeHouseholdOriginalSource =
@@ -714,6 +725,7 @@ interface MedicareRouteDueBase {
 type MedicareRoutePart = "part_a" | "part_b" | "part_d" | "advantage" | "medigap" | "supplement";
 type MedicareRouteNonmonetaryDue = MedicareRouteDueBase & (
   { readonly kind: "inventory"; readonly personId: DomainId<"person">; readonly inventoryDigest: string;
+    readonly ssaNonpayment?: { readonly coverage: "zero" | "not_applicable"; readonly evidenceDigest: string; readonly paymentClaimId?: string };
     readonly excluded: readonly { readonly part: MedicareRoutePart; readonly reason: string; readonly sourceId: string }[] }
   | { readonly kind: "zero"; readonly claimId: ClaimId; readonly evidenceDigest: string });
 type MedicareRouteBankDue = MedicareRouteDueBase & {
@@ -806,10 +818,10 @@ export const registerSsaMedicareSourceAuthority = (qualify: NonNullable<typeof s
 export const isSsaMedicareAuthorityParticipant = (participant: object): boolean => ownsSsaMedicareParticipant?.(participant) === true;
 /** Bounded composition-root ports. Factories install private identity
  * predicates once, never a participant ID or codec declaration. */
-type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "b1_heloc_original" | "b1_card_original" | "tax";
+type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "b1_heloc_original" | "b1_card_original" | "tax" | "pension";
 const householdCallbackOwners = new Map<HouseholdCallbackOwner, (participant: object) => boolean>();
 const callbackOwnerNames: readonly HouseholdCallbackOwner[] = Object.freeze([
-  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "b1_heloc_original", "b1_card_original", "tax",
+  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "b1_heloc_original", "b1_card_original", "tax", "pension",
 ]);
 export const registerHouseholdCallbackOwner = (owner: HouseholdCallbackOwner, owns: (participant: object) => boolean): void => {
   if (!callbackOwnerNames.includes(owner) || householdCallbackOwners.has(owner))
@@ -956,6 +968,30 @@ export const ssaMedicarePaymentJournal = (input: SsaMedicarePaymentInput): Accou
   return ssaMedicareJournal(input, conditionalNetPayable, deductionAmount);
 };
 
+/** Tax balances share a stable jurisdiction/year identity across payers. */
+export const taxBalanceIds = (jurisdiction: string, year: string) => {
+  let hash = 14695981039346656037n;
+  for (const character of `${jurisdiction}:${year}`) hash = BigInt.asUintN(64, (hash ^ BigInt(character.codePointAt(0)!)) * 1099511628211n);
+  const suffix = (hash & 0xffffffffffffn).toString(16).padStart(12, "0");
+  return { liabilityId: domainId("liability", `f15c0000-0000-4000-8a01-${suffix}`), creditPositionId: domainId("position", `f15c0000-0000-4000-8a02-${suffix}`) };
+};
+const taxCreditUnit = Unit.of("usd_tax_credit");
+export function benefitWithholdingLeg(jurisdiction: string, year: string, amount: Money) {
+  return createAccountingLeg({ type: "asset", posting: "debit", entityId: taxBalanceIds(jurisdiction, year).creditPositionId,
+    amount, quantity: Quantity.parse(amount.amount.toString(), taxCreditUnit) });
+}
+function ensureBenefitWithholdingPosition(state: AuthoritativeState, bankAccountId: AccountId, jurisdiction: string, year: string) {
+  const id = taxBalanceIds(jurisdiction, year).creditPositionId;
+  state.positions[id] ??= { id, accountId: bankAccountId, quantity: Quantity.parse("0", taxCreditUnit), price: money("1"), carryingValue: money("0") };
+  const position = state.positions[id]!;
+  if (position.quantity.unit.code !== taxCreditUnit.code || !position.price.equals(money("1")) ||
+      !position.carryingValue.equals(money(position.quantity.amount.toString()))) paymentInvalid("Invalid shared withholding credit position");
+  // The position is a household jurisdiction/year receivable. Its BANK
+  // container is metadata; two separately funded credits must converge on
+  // the same container regardless of their same-instant dispatch order.
+  if (bankAccountId < position.accountId) state.positions[id] = { ...position, accountId: bankAccountId };
+}
+
 function ssaMedicareJournal(input: Pick<SsaMedicarePaymentInput, "payable" | "bankAccountId">,
   net: Money, deduction: Money): AccountingTransaction {
   return createAccountingTransaction({ id: accountingTransactionId(`ssa-medicare:${input.payable.paymentId}`),
@@ -963,6 +999,8 @@ function ssaMedicareJournal(input: Pick<SsaMedicarePaymentInput, "payable" | "ba
       ...(net.isZero() ? [] : [createAccountingLeg({ type: "cash", posting: "debit",
         accountId: input.bankAccountId, amount: net, cashFlowClass: "operating" })]),
       ...(deduction.isZero() ? [] : [createAccountingLeg({ type: "expense", posting: "debit", amount: deduction })]),
+      ...(input.payable.taxWithholding.status === "verified_positive" ? [benefitWithholdingLeg(
+        input.payable.taxWithholding.jurisdiction, input.payable.taxWithholding.taxYear, input.payable.taxWithholding.amount)] : []),
       createAccountingLeg({ type: "income", posting: "credit", amount: input.payable.grossPayable }),
     ] });
 }
@@ -1820,7 +1858,7 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
   for (const { key, after: row } of rowChanges) {
     requireMedicareHistory(row && row.version === medicareDueNamespace && Object.hasOwn(medicareDueFields, row.kind),
       "Invalid Medicare due record version or discriminant");
-    validateMedicareFields(row, `version monthKey eventAt kind ${medicareDueFields[row.kind]}`);
+    validateMedicareFields(row, `version monthKey eventAt kind ${medicareDueFields[row.kind]}${row.kind === "inventory" && row.ssaNonpayment !== undefined ? " ssaNonpayment" : ""}`);
     const month = months.get(row.monthKey);
     requireMedicareHistory(month && typeof row.eventAt === "string" && instant(row.eventAt), "Missing Medicare due month or invalid instant");
     if (row.kind === "inventory") {
@@ -1834,6 +1872,16 @@ function medicareHistoryStructure(state: AuthoritativeState): MedicareHistoryStr
         const part = medicarePartKey(month, row.personId, entry.part);
         claimExclusive("part", part);
         claimExclusive("nonmonetary", part);
+      }
+      if (row.ssaNonpayment !== undefined) {
+        const nonpayment = row.ssaNonpayment;
+        validateMedicareFields(nonpayment, nonpayment.coverage === "zero" ? "coverage evidenceDigest paymentClaimId" : "coverage evidenceDigest");
+        requireMedicareHistory(["zero", "not_applicable"].includes(nonpayment.coverage) && medicareDigest(nonpayment.evidenceDigest) &&
+          (nonpayment.coverage !== "zero" || medicareToken(nonpayment.paymentClaimId!)) &&
+          !month.ssa.some(event => event.personId === row.personId), "Invalid independently sourced SSA nonpayment");
+        requireMedicareHistory(!Object.values(state.ssaMedicarePayments ?? {}).some(payment =>
+          payment.payable.householdId === month.reference.query.householdId && payment.payable.recipientId === row.personId &&
+          payment.payable.paymentAt.slice(0, 7) === month.reference.query.period.start.slice(0, 7)), "SSA nonpayment overlaps an actual payment");
       }
     } else if (row.kind === "ssa") {
       requireMedicareHistory(key === row.paymentClaimId && medicareToken(key) && medicareToken(row.paymentKey) &&
@@ -2054,7 +2102,8 @@ function expectedMixedSsaReceipt(month: MedicareRouteMonthDescriptor, expected: 
   const id = paymentKey(input.payable);
   const receipt: SsaMedicarePaymentRecord = {
     ...input, version: "ssa-medicare-payment/v4", id, netBank: expected.net,
-    transaction: ssaMedicareJournal(input, expected.net, input.payable.grossPayable.minus(expected.net)),
+    transaction: ssaMedicareJournal(input, expected.net,
+      input.payable.grossPayable.minus(expected.net).minus(input.payable.taxWithholding.amount)),
     recognitions: paymentRecognitions(input),
   };
   return {
@@ -4482,6 +4531,7 @@ interface D2PostingHistory {
   readonly helocJournalIdentities: PersistentStringIndex<{ readonly owner: string; readonly ordered: boolean }>;
   readonly consumerClaimTotals: PersistentStringIndex<{ readonly recognized: boolean; readonly settled: Money; readonly settlements: number }>;
   readonly consumerClaimRoot?: PersistentStringIndex<object>;
+  readonly pensionClaimRoot?: PersistentStringIndex<object>;
   readonly cardRefundTotals: PersistentStringIndex<Money>;
   readonly s4Proofs: PersistentStringIndex<D2PostedTransactionProof>;
   readonly unfundedPremiumTotals: PersistentStringIndex<Money>;
@@ -4743,7 +4793,9 @@ const compactHouseholdEvidence = (e: HouseholdDomainPostingEvidence): HouseholdD
       occurrenceId: e.occurrenceId } : { version: e.version }),
   context: { runId: e.context.runId, eventId: e.context.eventId, eventAt: e.context.eventAt, asOf: e.context.asOf,
     dataCutoff: e.context.dataCutoff, householdId: e.context.householdId, personId: e.context.personId,
-    bankAccountId: e.context.bankAccountId, direction: e.context.direction },
+    bankAccountId: e.context.bankAccountId, direction: e.context.direction,
+    ...(e.context.pensionRun === undefined ? {} : { pensionRun: { scenarioId: e.context.pensionRun.scenarioId,
+      start: e.context.pensionRun.start, end: e.context.pensionRun.end } }) },
   route: { version: e.route.version, accountKind: e.route.accountKind, publisherId: e.route.publisherId,
     sourceId: e.route.sourceId, revisionId: e.route.revisionId, digest: e.route.digest,
     ...(e.route.personOwnerId === undefined ? {} : { personOwnerId: e.route.personOwnerId }) },
@@ -4751,6 +4803,12 @@ const compactHouseholdEvidence = (e: HouseholdDomainPostingEvidence): HouseholdD
     publisherId: w.original.publisherId, sourceId: w.original.sourceId, revisionId: w.original.revisionId, digest: w.original.digest },
     source: { kind: w.source.kind, id: w.source.id } as HouseholdEconomicParty,
     payer: { kind: w.payer.kind, id: w.payer.id } as HouseholdEconomicParty, beneficiary: w.beneficiary })),
+  ...(e.pension === undefined ? {} : { pension: { claimId: e.pension.claimId, paymentId: e.pension.paymentId,
+    receiptId: e.pension.receiptId, ...(e.pension.basisRecovered === undefined ? {} : { basisRecovered: e.pension.basisRecovered }),
+    ...(e.pension.basisLaw === undefined ? {} : { basisLaw: { method: e.pension.basisLaw.method, ruleSnapshotId: e.pension.basisLaw.ruleSnapshotId,
+      ruleVersion: e.pension.basisLaw.ruleVersion } }),
+    withholding: e.pension.withholding.map(w => ({ jurisdiction: w.jurisdiction,
+      taxYear: w.taxYear, amount: w.amount })) } }),
 });
 // VS2 puts the very same traces on both transactions and every leg, and
 // recognizes one expense against one payable before the single BANK debit.
@@ -4783,6 +4841,14 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
   const { context: c, route, originals } = freezePayment(evidence);
   if (originals.length > 8 || !samePaymentValue(evidence, compactHouseholdEvidence(evidence)))
     d2Invalid("Household evidence permits only bounded typed references and event context");
+  if (c.pensionRun !== undefined) {
+    const run = c.pensionRun;
+    instant(run.start); instant(run.end);
+    if (originals.length !== 1 || originals[0]?.original.family !== "pension" || !evidence.pension || !householdToken(run.scenarioId) ||
+        c.eventAt < run.start || c.eventAt >= run.end || c.direction !== "credit") d2Invalid("Invalid original pension run scope");
+  }
+  if (evidence.pension !== undefined && (c.pensionRun === undefined || evidence.version !== "household-domain-posting/v1"))
+    d2Invalid("Pension proof requires its original scoped run");
   instant(c.asOf); instant(c.dataCutoff); instant(c.eventAt);
   const expense = transaction.type === "expense_settlement";
   if (evidence.version === "household-domain-posting/v2"
@@ -4798,7 +4864,7 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
       ![c.runId, c.eventId, c.householdId, c.personId, c.bankAccountId, route.publisherId, route.sourceId, route.revisionId, route.digest].every(householdToken) ||
       c.dataCutoff > c.asOf || transaction.date !== c.eventAt || !["credit", "debit"].includes(c.direction) ||
       route.personOwnerId !== undefined && (route.personOwnerId !== c.personId || !healthPremiumDebit &&
-        (c.direction !== "credit" || !originals.some(w => w.original.family === "wage")))) d2Invalid("Household BANK route original unavailable or changed");
+        (c.direction !== "credit" || !originals.some(w => w.original.family === "wage" || w.original.family === "pension")))) d2Invalid("Household BANK route original unavailable or changed");
   let captured: HouseholdPaidExpenseOriginal | undefined;
   const checkExpense = sealedMedicareExpense ? (fresh: HouseholdPaidExpenseOriginal) => {
     // This closure belongs to one expected or posted observation at one
@@ -4826,7 +4892,7 @@ const householdPostingObservation = (transaction: AccountingTransaction, evidenc
       d2Invalid("Composed payroll requires an independently signed original and final paycheck");
     return qualifyHouseholdOriginals(transaction, c, originals, undefined, currentCutoffCheck, evidence.paidExpenseBinding, checkExpense,
       payroll === undefined || fsa === undefined ? undefined : { reference: fsa, original: payroll.original },
-      route.personOwnerId ?? c.householdId);
+      route.personOwnerId ?? c.householdId, evidence.pension);
   };
 };
 function validateQualifiedPaidExpense(expense: HouseholdPaidExpenseOriginal, transaction: AccountingTransaction,
@@ -4876,7 +4942,7 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
   currentCutoffCheck = false, paidExpenseBinding?: string,
   checkExpense?: (expense: HouseholdPaidExpenseOriginal) => void,
   fsa?: { readonly reference: FsaEventReference; readonly original: AccountingTransaction },
-  expectedPayrollBankOwnerId?: string): HouseholdPayrollHealthEvidence | undefined => {
+  expectedPayrollBankOwnerId?: string, pension?: PensionPostingIdentity): HouseholdPayrollHealthEvidence | undefined => {
   if (originals.length < 1 || originals.length > 8 || new Set(originals.map(o => o.original.family)).size !== originals.length)
     d2Invalid("Household posting requires distinct economic ORIGINAL families");
   const families = originals.map(o => o.original.family).sort();
@@ -4898,6 +4964,8 @@ const qualifyHouseholdOriginals = (transaction: AccountingTransaction, c: Househ
         ref.family === "wage" && !samePaymentValue(qualified.fsa, fsa?.reference) ||
         !samePaymentValue([...qualified.requiredFamilies].sort(), families))
       d2Invalid("Independent economic ORIGINAL missing, amended, withdrawn or journal changed");
+    if (c.pensionRun !== undefined && (ref.family !== "pension" || !samePaymentValue(qualified!.pension, pension)))
+      d2Invalid("Independent pension claim, payment, receipt or withholding changed");
     if (transaction.type === "expense_settlement") {
       const expense = freezePayment(qualified!.paidExpense);
       if (!expense) return d2Invalid("Independent paid VS2 expense ORIGINAL occurrence, period or recognition changed");
@@ -5137,11 +5205,27 @@ function stageHouseholdDomainTransaction(state: AuthoritativeState, transaction:
       d2Invalid("Unfunded health premium requires an insufficient BANK balance at recognition");
   }
   qualifyMedicareBankPosting(tx, e, mixed?.source);
+  const postingOpening = e.pension === undefined ? state : cloneAuthoritativeState(state);
+  if (e.pension !== undefined) {
+    for (const [kind, value] of [["claim", e.pension.claimId], ["payment", e.pension.paymentId], ["receipt", e.pension.receiptId]] as const)
+      registerAuthoritativeIdentity(postingOpening.identities, "externalIdempotencyKeys", idempotencyKey(`pension:${kind}`, value));
+    for (const credit of e.pension.withholding) ensureBenefitWithholdingPosition(postingOpening, c.bankAccountId, credit.jurisdiction, credit.taxYear);
+    const gross = tx.legs.filter(leg => leg.type === "income" && leg.posting === "credit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(USD));
+    const pensionClaimId = claimId(e.pension.claimId);
+    const recognized = recognitionId(`pension-recognition:${e.pension.claimId}`);
+    const settled = settlementId(`pension-settlement:${e.pension.receiptId}`);
+    if (!gross.isPositive() || postingOpening.obligations[pensionClaimId] !== undefined) d2Invalid("Pension requires a unique positive gross claim");
+    registerAuthoritativeIdentity(postingOpening.identities, "recognitionIds", recognized);
+    registerAuthoritativeIdentity(postingOpening.identities, "settlementIds", settled);
+    const right = createRight({ id: pensionClaimId, category: "pension_benefit_payable", originatingRecognitionId: recognized,
+      economicOwnerId: c.personId, originalAmount: gross, recognizedAt: c.eventAt, dueAt: c.eventAt });
+    postingOpening.obligations[pensionClaimId] = materializeClaimLifecycle({ ...right, outstandingAmount: Money.zero(gross.currency), settlementIds: [settled] });
+  }
   const registration: D2PostingRegistration = { kind: "household_domain", role: "original",
     operationId: e.version === "household-domain-posting/v4" ? tx.id : c.eventId,
     householdId: c.householdId, personId: c.personId, bankAccountId: c.bankAccountId, evidence: e };
   approvedHouseholdRegistrations.add(registration);
-  const candidate = stageAccountingTransaction(state, tx, registration, mixed);
+  const candidate = stageAccountingTransaction(postingOpening, tx, registration, mixed);
   if (mixed === undefined) qualifyHouseholdPosting(tx, e);
   if (e.version === "household-domain-posting/v3") {
     const proof = candidate.fsaRestrictedEvents?.[fsaEventKey(e.fsa)] ?? fsaInvalid("Missing composed payroll proof");
@@ -5431,6 +5515,14 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
     if (r.role !== "original" || r.operationId !== (r.evidence.version === "household-domain-posting/v4" ? tx.id : c.eventId) || r.personId !== c.personId ||
         r.householdId !== c.householdId || r.bankAccountId !== c.bankAccountId) d2Invalid("Household route context differs");
     qualifyMedicareBankPosting(tx, r.evidence, source);
+    if (r.evidence.pension !== undefined) {
+      const pension = r.evidence.pension, claim = state.obligations[pension.claimId];
+      const gross = tx.legs.filter(leg => leg.type === "income" && leg.posting === "credit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(USD));
+      if (!(claim && claim.kind === "right" && claim.category === "pension_benefit_payable" && claim.economicOwnerId === c.personId &&
+        claim.originatingRecognitionId === `pension-recognition:${pension.claimId}` && claim.recognizedAt === c.eventAt &&
+        claim.originalAmount.equals(gross) && claim.outstandingAmount.isZero() && claim.settlementIds.length === 1 &&
+        claim.settlementIds[0] === `pension-settlement:${pension.receiptId}`)) d2Invalid("Pension posting does not match its settled income right");
+    }
     if (r.evidence.version === "household-domain-posting/v4") {
       validateUnfundedPremiumClaim(state, tx, r.evidence);
       return false;
@@ -5443,7 +5535,8 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
     const families = r.evidence.originals.map(witness => witness.original.family).sort();
     const fullyAllocatedWage = cashLegs.length === 0 && tx.type === "payroll_income" &&
       c.direction === "credit" && (families.join(",") === "wage" || families.join(",") === "payroll_health,wage");
-    if (!fullyAllocatedWage && (cashLegs.length !== 1 || cashLegs[0]!.accountId !== r.bankAccountId ||
+    const fullyAllocatedPension = cashLegs.length === 0 && tx.type === "pension_income" && r.evidence.pension !== undefined;
+    if (!fullyAllocatedWage && !fullyAllocatedPension && (cashLegs.length !== 1 || cashLegs[0]!.accountId !== r.bankAccountId ||
         cashLegs[0]!.posting !== (c.direction === "credit" ? "debit" : "credit") || !cashLegs[0]!.amount.isPositive()))
       d2Invalid("Household route does not match actual BANK direction");
     // Mixed paid BANK already matched the entire independently owned journal.
@@ -5497,6 +5590,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   const bindings = previous?.bindings.fork() ?? new PersistentStringIndex<D2PostingRegistration & { readonly currency: Currency }>();
   const sources = previous?.sources.fork() ?? new PersistentStringIndex<D2PostingRegistration>();
   const sourceProofs = previous?.sourceProofs.fork() ?? new PersistentStringIndex<D2PostedTransactionProof>();
+  let hasPensionClaims = previous?.pensionClaimRoot !== undefined;
   const consumerBankEvents = previous?.consumerBankEvents.fork() ?? new PersistentStringIndex<string>();
   const consumerIssuerAuthorizations = previous?.consumerIssuerAuthorizations.fork() ?? new PersistentStringIndex<string>();
   const helocPrincipalCounts = previous?.helocPrincipalCounts.fork() ?? new PersistentStringIndex<number>();
@@ -5590,6 +5684,15 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     if (isS4Posting(proof)) s4Proofs.set(proof.transaction.id, proof);
     inventory.set(commitment, proof.transaction.id);
     const r = proof.registration;
+    if (r.kind === "household_domain" && r.evidence.pension !== undefined) {
+      hasPensionClaims = true;
+      const pension = r.evidence.pension;
+      for (const [kind, value] of [["claim", pension.claimId], ["payment", pension.paymentId], ["receipt", pension.receiptId]] as const) {
+        const key = idempotencyKey(`pension:${kind}`, value);
+        if (sources.has(key) || !state.identities.externalIdempotencyKeys.includes(key)) d2Invalid("Duplicate or missing pension posting identity");
+        sources.set(key, r);
+      }
+    }
     if (r.kind === "household_domain" && r.evidence.version === "household-domain-posting/v4") {
       const payable = proof.transaction.legs[1];
       if (payable?.type !== "liability") return d2Invalid("Unfunded premium proof requires its original payable");
@@ -5747,7 +5850,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
     for (const change of nextIds.postedTransactionIds.changesSince(priorIds.postedTransactionIds).changes)
       if (change.before !== undefined && change.after === undefined && index.has(change.key)) d2Invalid("Archived posting identity removed");
     for (const change of nextIds.externalIdempotencyKeys.changesSince(priorIds.externalIdempotencyKeys).changes)
-      if (change.before !== undefined && change.after === undefined && inventory.has(change.key)) d2Invalid("Posting commitment identity removed");
+      if (change.before !== undefined && change.after === undefined && (inventory.has(change.key) || sources.has(change.key))) d2Invalid("Posting commitment identity removed");
   } else if (previous !== undefined && previous.identities !== state.identities)
     for (const proof of Object.values(state.d2PostedTransactions ?? {})) checkIds(proof);
   const prefix = idempotencyKey("d2-shared:posted-proof", "sentinel").slice(0, -"8:sentinel".length);
@@ -5782,6 +5885,13 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
       d2Invalid("Archived resource removed");
   }
   const consumerClaimRoot = consumerClaimTotals.size > 0 ? checkpointIndex(state, "obligations") : undefined;
+  const pensionClaimRoot = hasPensionClaims ? checkpointIndex(state, "obligations") : undefined;
+  if (pensionClaimRoot !== undefined) for (const change of pensionClaimRoot.changesSince(previous?.pensionClaimRoot ?? new PersistentStringIndex<object>()).changes) {
+    const r = sources.get(idempotencyKey("pension:claim", change.key));
+    if (r?.kind !== "household_domain" || r.evidence.pension === undefined) continue;
+    const proof = state.d2PostedTransactions?.[accountingTransactionId(r.operationId)] ?? d2Invalid("Pension right has no committed journal");
+    validateD2Posting(state, proof.transaction.id, proof, source);
+  }
   if (consumerClaimRoot !== undefined) {
     for (const change of consumerClaimRoot.changesSince(previous?.consumerClaimRoot ?? new PersistentStringIndex<object>()).changes)
       if (consumerClaimTotals.has(change.key)) changedConsumerClaims.add(change.key);
@@ -5886,7 +5996,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   }
   d2PostingHistories.set(state, { index, inventory, bindings, sources, sourceProofs, consumerBankEvents, consumerIssuerAuthorizations,
     helocPrincipalCounts, helocPrincipalPrefixes, helocJournalFrontiers, helocJournalIdentities,
-    consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), cardRefundTotals,
+    consumerClaimTotals, ...(consumerClaimRoot === undefined ? {} : { consumerClaimRoot }), ...(pensionClaimRoot === undefined ? {} : { pensionClaimRoot }), cardRefundTotals,
     s4Proofs, unfundedPremiumTotals, payrollIntervals, fixedLoanTotals, fsaPaidOriginals, fsaDeposits, identities: indexedIdentityRegistry(state.identities) });
 };
 const d2ReceiptWrite = (_key: string, previous: D2SettlementReceipt | undefined, next: D2SettlementReceipt | undefined): void => {
@@ -6870,6 +6980,12 @@ function stageSsaMedicarePayment(state: AuthoritativeState, input: SsaMedicarePa
   const claims = paymentClaims(input), ids = [input.rightSettlementId, ...input.requests.map(r => r.draft.id)];
   const bank = candidate.accounts[input.bankAccountId];
   if (!bank || !bank.cash.equals(input.bankCashBefore)) paymentInvalid("BANK balance does not match source-bound event opening");
+  const withholding = input.payable.taxWithholding;
+  if (withholding.status === "verified_positive") {
+    if (!input.nativeHousehold || (!isNativeSsaMedicareOriginalInput(input.sourceInputs) && !isMixedSsaSource(input.sourceInputs)))
+      paymentInvalid("Positive SSA withholding requires independent native originals");
+    ensureBenefitWithholdingPosition(candidate, input.bankAccountId, withholding.jurisdiction, withholding.taxYear);
+  }
   for (const [index, original] of claims.entries()) {
     if (candidate.obligations[original.id] || candidate.identities.recognitionIds.includes(original.originatingRecognitionId))
       paymentInvalid("Previously recognized or partially settled claims are unsupported");
@@ -6883,7 +6999,7 @@ function stageSsaMedicarePayment(state: AuthoritativeState, input: SsaMedicarePa
   const version = newPaymentVersion(input);
   for (const id of paymentConsumptionKeys(input, version)) registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", id);
   const record = freezePayment({ ...input, version, id: key,
-    netBank: input.payable.grossPayable.minus(input.requests.reduce((sum, r) => sum.plus(r.terms.amount), Money.zero(input.payable.grossPayable.currency))),
+    netBank: input.payable.grossPayable.minus(input.requests.reduce((sum, r) => sum.plus(r.terms.amount), Money.zero(input.payable.grossPayable.currency))).minus(withholding.amount),
     transaction, recognitions: paymentRecognitions(input) });
   if (input.nativeHousehold) {
     const a = input.nativeHousehold;

@@ -146,11 +146,15 @@ export interface SsaPayableEvidence extends SsaPayableIdentity {
   readonly source: SsaDeductionSource;
   /** Explicit instruction for this installment; absence never implies zero. */
   readonly taxWithholding: {
-    readonly status: "verified_zero";
     readonly payable: SsaPayableIdentity;
     readonly amount: Money;
     readonly source: SsaDeductionSource;
-  };
+  } & ({ readonly status: "verified_zero" } | {
+    readonly status: "verified_positive";
+    readonly jurisdiction: "US:FEDERAL";
+    readonly taxYear: string;
+    readonly payeeId: string;
+  });
 }
 
 export interface MedicarePremiumEvidence {
@@ -303,11 +307,15 @@ const prepareSsaMedicareBatch = (
     && right.recognizedAt <= payable.paymentAt && right.dueAt === payable.paymentAt,
   "Payable must bind the actual coordinated positive SSA right");
   const withholding = payable.taxWithholding;
-  requireDeduction(withholding !== undefined && withholding !== null
-    && withholding.status === "verified_zero" && cents(withholding.amount) && withholding.amount.isZero()
+  requireDeduction(withholding !== undefined && withholding !== null && cents(withholding.amount)
+    && (withholding.status === "verified_zero" && withholding.amount.isZero()
+      || withholding.status === "verified_positive" && withholding.amount.isPositive()
+        && withholding.jurisdiction === "US:FEDERAL" && withholding.taxYear === paymentDate.slice(0, 4)
+        && nonempty(withholding.payeeId))
+    && withholding.amount.compare(payable.grossPayable) <= 0
     && withholding.payable !== undefined && withholding.payable !== null
     && samePayable(withholding.payable, payable),
-  "Explicit verified-zero tax withholding instruction for this SSA installment required");
+  "Explicit verified tax withholding instruction for this SSA installment required");
   qualifyDeductionSource(withholding.source, payable.paymentId, "ssa_withholding", payable.paymentAt,
     paymentDate, paymentEnd);
   const settlements = new Set(existingSettlementIds);
@@ -324,7 +332,7 @@ const prepareSsaMedicareBatch = (
     claims.add(t.obligationId); parts.add(partPeriodKey(t.premium));
     recognitions.add(t.obligationRecognitionId);
     deductionTotal = deductionTotal.plus(t.amount);
-    requireDeduction(deductionTotal.compare(payable.grossPayable) <= 0, "Conditional batch deduction exceeds gross SSA payable");
+    requireDeduction(deductionTotal.plus(withholding.amount).compare(payable.grossPayable) <= 0, "Conditional batch deduction and withholding exceed gross SSA payable");
   };
   const key = (r: SsaDeductionRequest): string => JSON.stringify([r.terms.premium.part, r.terms.obligationId]);
   const ordered = [...requests].sort((a, b) => key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0);
@@ -362,7 +370,7 @@ const prepareSsaMedicareBatch = (
   });
   return Object.freeze({ kind: "conditional_ssa_medicare_deduction" as const, committed: false as const,
     payable: immutableDeduction(payable), proposals: Object.freeze(prepared), deductionAmount: deductionTotal,
-    conditionalNetPayable: payable.grossPayable.minus(deductionTotal) });
+    conditionalNetPayable: payable.grossPayable.minus(deductionTotal).minus(withholding.amount) });
 };
 
 /** Arithmetic for source owners that have independently established the

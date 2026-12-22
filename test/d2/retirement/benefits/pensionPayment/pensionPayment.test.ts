@@ -74,6 +74,36 @@ describe("#146 pension original-source payment proof; PFA-DET-016 / PFA-TAX-015"
     const f = fixture(true);
     expect(codes({ ...f, confirmations: [f.confirmations[0]!, { ...f.confirmations[1]!, recipientPersonId: "participant" }] })).toContain("WRONG_RECIPIENT");
   });
+  it("preserves independently documented participant and survivor cents and exact withholding", () => {
+    const f = fixture(true), a = f.awards[0]!;
+    const award = { ...a, quote: { ...a.quote!, grossAmount: money("1234.56") } };
+    const first = { ...f.confirmations[0]!, gross: money("1234.56"), net: money("1134.56"),
+      withholding: [{ jurisdiction: "US:FEDERAL", taxYear: "2026", payeeId: "synthetic-tax-authority", amount: money("100") }] };
+    const second = { ...f.confirmations[1]!, gross: money("617.28"), net: money("617.28") };
+    const input = { ...f, awards: [award], originals: [{ ...f.originals[0]!, award }], confirmations: [first, second] };
+    const result = provePensionPayments(input);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.intents.map(row => [row.actorId, row.grossAmount.amount.toString(), row.netAmount.amount.toString()])).toEqual([
+      ["participant", "1234.56", "1134.56"], ["survivor", "617.28", "617.28"],
+    ]);
+    expect(codes(changeJanuary(input, { net: money("1134.55") }))).toContain("WRONG_AMOUNT");
+    expect(codes(changeJanuary(input, { withholding: [{ ...first.withholding[0]!, taxYear: "2025" }] }))).toContain("UNSUPPORTED_WITHHOLDING");
+  });
+  it("keeps funded pension cash separate from independently qualified employee investment recovery", () => {
+    const f = fixture(), base = f.confirmations[0]!, rule = { method: "simplified_method" as const, taxYear: "2026", amount: money("50"),
+      ruleSnapshotId: "synthetic-basis-law", ruleVersion: "2026-v1" };
+    const input: PensionPaymentRequest = { ...f, allowIncompleteTaxBasis: true,
+      originals: [{ ...f.originals[0]!, employeeBasis: { kind: "employee_investment_in_contract", investment: money("100") } }],
+      confirmations: f.confirmations.map(row => ({ ...row, basisRecovered: money("50") })),
+      instructions: f.instructions.map(row => ({ ...row, basisRecoveries: f.confirmations.map(confirmation => ({ ...rule, paymentId: confirmation.paymentId })) })) };
+    const result = provePensionPayments(input);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.intents.map(row => row.basisRecovered?.amount.toString())).toEqual(["50", "50"]);
+    expect(result.intents.map(row => row.netAmount.amount.toString())).toEqual(["1200", "1200"]);
+    const missing = provePensionPayments({ ...input, confirmations: [{ ...base }, input.confirmations[1]!] });
+    expect(missing.intents.map(row => row.basisRecovered)).toEqual([undefined, undefined]);
+    expect(missing.intents.map(row => row.grossAmount.amount.toString())).toEqual(["1200", "1200"]);
+  });
   it("keeps original payment and operation identities on quote-record revision", () => {
     const f = fixture(), before = provePensionPayments(f);
     const revised = provePensionPayments({ ...f, awards: [{ ...f.awards[0]!, awardId: "quote/v2" }] });

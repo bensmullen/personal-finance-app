@@ -18,7 +18,7 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import type { DomainMechanicsInput } from "../../../domainMechanics.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
-import { taxDiagnostic, taxOutputCapabilities } from "../../../tax/contracts.js";
+import { taxDiagnostic, taxOutputCapabilities, type TaxOutputCapabilities } from "../../../tax/contracts.js";
 import { nativeMonthInput, type MedicareRouteMonthDescriptor } from "./monthDescriptor.js";
 import { validateMedicareRouteRunScopeReference, type MedicareRouteRunScopeReference } from "./runScope.js";
 import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth } from "../medicareBank/routeInventory.js";
@@ -26,11 +26,14 @@ import type { SsaMedicareInput } from "../ssaMedicare/index.js";
 import { recheckDistinctWages } from "../ssaMedicare/wageExclusivity.js";
 import { ownsAftertaxPremiumGuard } from "../aftertaxPremiums/index.js";
 import { ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../healthShared/fsaCashAuthority.js";
+import { ownsHouseholdPension } from "../../retirement/benefits/pensionOriginalBinding/household.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";
 
 export interface MixedMedicareRouteConfiguration {
+  readonly requiresModelSource?: true;
+  readonly canonicalMemberIds?: readonly string[];
   readonly scope: MedicareRouteRunScopeReference;
   readonly descriptors: readonly MedicareRouteMonthDescriptor[];
 }
@@ -64,14 +67,17 @@ function dense<T>(array: readonly T[]): readonly T[] {
 
 /** Fixes the portable shape and factory identity without granting posting authority. */
 export function createMixedMedicareRouteParticipant(input: MixedMedicareRouteConfiguration): HouseholdKernelParticipant {
-  exactFields(input, ["scope", "descriptors"]);
+  exactFields(input, input.requiresModelSource === true ? ["scope", "descriptors", "requiresModelSource", "canonicalMemberIds"] : ["scope", "descriptors"]);
+  if (input.requiresModelSource === true && (!input.canonicalMemberIds?.length ||
+      new Set(input.canonicalMemberIds).size !== input.canonicalMemberIds.length)) fail("Expected the canonical household member inventory");
   validateMedicareRouteRunScopeReference(input.scope);
   const descriptors = [...dense(input.descriptors)];
   for (const descriptor of descriptors) nativeMonthInput(descriptor, undefined, true);
   descriptors.sort((a, b) => a.monthKey < b.monthKey ? -1 : a.monthKey > b.monthKey ? 1 : 0);
   if (!descriptors.length || new Set(descriptors.map(descriptor => descriptor.monthKey)).size !== descriptors.length)
     fail("Expected one descriptor per configured household month");
-  const configuration = immutableConfiguration({ scope: input.scope, descriptors });
+  const configuration = immutableConfiguration({ scope: input.scope, descriptors,
+    ...(input.requiresModelSource === true ? { requiresModelSource: true as const, canonicalMemberIds: [...input.canonicalMemberIds!].sort() } : {}) });
   const participant: HouseholdKernelParticipant = Object.freeze({
     id: participantId,
     version: participantVersion,
@@ -88,14 +94,14 @@ const ssaDiagnostics = Object.freeze([taxDiagnostic("ssa_provisional_income",
 const bankDiagnostics = Object.freeze([taxDiagnostic("medicare_bank_tax_characterization",
   "Medicare BANK payments are recorded; medical deductibility and projected tax remain unsupported.")]);
 const ssaCapabilities = immutableConfiguration({ ...taxOutputCapabilities(ssaDiagnostics),
-  ssaMedicareExecution: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] },
-  verifiedZeroSsaWithholding: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
+  ssaMedicareExecution: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
 const bankCapabilities = immutableConfiguration(taxOutputCapabilities(bankDiagnostics));
 
 export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeof indexHouseholdMedicareFrontier>>,
   context: RunContext, executable: ExecutableHouseholdProjection, participants: readonly HouseholdKernelParticipant[],
   opening: AuthoritativeState) {
   const memberMonths = new Set<string>();
+  const inventoryMembers = new Map<string, Set<string>>();
   const expenseLineage = new Set<string>();
   const expenseIds = new Set<string>(), recurrences = new Set<string>(), originalIds = new Set<string>();
   const legacyExpenses = new Map<string, RecurringExpenseStream>();
@@ -109,7 +115,12 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   for (const descriptor of frontier.descriptors) for (const id of frontier.expenseLineage(descriptor.monthKey)) expenseLineage.add(id);
   for (const { descriptor, due } of frontier.configuredEvents) {
     if ("record" in due) {
-      if (due.record.kind === "inventory") include(descriptor, due.record.personId);
+      if (due.record.kind === "inventory") {
+        include(descriptor, due.record.personId);
+        const members = inventoryMembers.get(descriptor.monthKey) ?? new Set<string>();
+        members.add(due.record.personId);
+        inventoryMembers.set(descriptor.monthKey, members);
+      }
     } else if (due.kind === "ssa") include(descriptor, due.payment.payable.recipientId);
     else {
       include(descriptor, due.expense.witness.beneficiary);
@@ -117,6 +128,14 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
       recurrences.add(due.recurrenceId);
       originalIds.add(originalKey(due.expense.witness.original));
     }
+  }
+  for (const participant of participants) if (isMixedMedicareAuthorityParticipant(participant)) {
+    const configuration = participant.economicInputs as MixedMedicareRouteConfiguration;
+    if (configuration.requiresModelSource === true && frontier.descriptors.some(descriptor => {
+      const members = inventoryMembers.get(descriptor.monthKey);
+      return members === undefined || members.size !== configuration.canonicalMemberIds!.length ||
+        configuration.canonicalMemberIds!.some(member => !members.has(member));
+    })) fail("Selected Medicare month inventory differs from the canonical household members");
   }
   const assertSeparate = (household: string, person: string, date: string) => {
     if (memberMonths.has(medicareRouteMonth(household, person, date)))
@@ -143,7 +162,7 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
     if (isMixedMedicareAuthorityParticipant(participant)) continue;
     // These factories own debt and tax work only. Their actual BANK work
     // still participates in the same cash contention checks as Medicare.
-    if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant)) continue;
+    if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant) || ownsHouseholdPension(participant)) continue;
     if (ownsAftertaxPremiumGuard(participant)) continue;
     if (ownsFsaCashParticipant(participant)) {
       fsaParticipants.push(participant);
@@ -159,6 +178,7 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
       const input = participant.economicInputs as SsaMedicareInput;
       for (const { payable } of input.payments) assertSeparate(payable.householdId, payable.recipientId, payable.paymentAt);
       for (const event of input.nativePayments ?? []) assertSeparate(input.householdId, event.personId, event.eventAt);
+      for (const pin of input.nonpaymentPins ?? []) assertSeparate(input.householdId, pin.recipientPersonId, pin.eventPeriod.start);
       continue;
     }
     const inventory = medicareBankInventory(participant);
@@ -233,13 +253,15 @@ export function assertMixedMedicareCashContention(work: readonly HouseholdWorkDe
  * callbacks invoke the existing actual transitions on each candidate. */
 export function prepareMixedMedicareOperations(
   frontier: NonNullable<ReturnType<typeof indexHouseholdMedicareFrontier>>,
-  context: RunContext, period: Period, tier: "summary" | "detail",
+  context: RunContext, period: Period, tier: "summary" | "detail", modelBoundTax = false,
 ): PreparedOperationParticipant<HouseholdOperationFacts> {
   if (!isQualifiedHouseholdMedicareFrontier(frontier, context))
     fail("Mixed Medicare scheduling requires the state-owned frontier and exact original run");
   const { runId, scenarioId, asOf, dataCutoff, baseCurrency } = context;
   const zero = Money.zero(baseCurrency);
-  return { id: participantId, operations: frontier.events(period).map(({ descriptor: month, due }) => {
+  const events = frontier.events(period);
+  const ssaMembers = new Set(events.flatMap(({ due }) => !("record" in due) && due.kind === "ssa" ? [due.payment.payable.recipientId] : []));
+  return { id: participantId, operations: events.map(({ descriptor: month, due }) => {
     const kind = "record" in due ? due.record.kind : due.kind;
     const eventAt = "record" in due ? due.record.eventAt : due.eventAt;
     const qualification = { runId, scenarioId, asOf, dataCutoff, eventAt };
@@ -262,8 +284,14 @@ export function prepareMixedMedicareOperations(
     });
     return { descriptor, execute: (opening: OperationState): OperationResult<HouseholdOperationFacts> => {
       frontier.assertCandidate(opening.state, period.start);
-      if ("record" in due) return { ...opening,
-        state: stageMixedMedicareNonmonetaryDue(opening.state, month, { ...qualification, key: due.key }), facts: {} };
+      if ("record" in due) {
+        const inventory = due.record.kind === "inventory" ? due.record : undefined;
+        const missing = modelBoundTax && inventory !== undefined && inventory.ssaNonpayment === undefined && !ssaMembers.has(inventory.personId);
+        const diagnostics = missing ? [taxDiagnostic("ssa_source_coverage", "The selected member month lacks independently sourced SSA payment or nonpayment coverage.", undefined, inventory!.personId)] : [];
+        return { ...opening, state: stageMixedMedicareNonmonetaryDue(opening.state, month, { ...qualification, key: due.key }),
+          facts: missing ? { taxDiagnostics: diagnostics, outputCapabilities: { ...taxOutputCapabilities(diagnostics),
+            ssaGrossSchedule: { dependency: "tax_independent", status: "incomplete", diagnostics } } } : {} };
+      }
       const ssa = due.kind === "ssa" ? executeMixedSsaMedicarePayment(opening.state, month,
         { ...qualification, eventId, paymentClaimId: due.key }) : undefined;
       const bank = due.kind === "bank" ? executeMixedBankMedicarePayment(opening.state, month,
@@ -281,8 +309,11 @@ export function prepareMixedMedicareOperations(
         diagnostics: bank?.funding.issues ?? [], constraintOutcomes: bank ? [bank.funding.outcome] : [],
         liquidityShortfalls: bank?.funding.liquidityShortfall ? [bank.funding.liquidityShortfall] : [],
       };
-      const facts = { outputCapabilities: ssa ? ssaCapabilities : bankCapabilities,
-        taxDiagnostics: ssa ? ssaDiagnostics : bankDiagnostics, traceRefs };
+      const complete = { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] };
+      const ssaWithholding: TaxOutputCapabilities = ssa?.record.payable.taxWithholding.status === "verified_positive" ? {
+        ssaWithholdingCredit: complete } : { verifiedZeroSsaWithholding: complete };
+      const facts = { outputCapabilities: ssa ? { ...(modelBoundTax ? { ssaMedicareExecution: complete } : ssaCapabilities), ...ssaWithholding } : bankCapabilities,
+        taxDiagnostics: ssa ? modelBoundTax ? [] : ssaDiagnostics : bankDiagnostics, traceRefs };
       if (tier === "summary") {
         const sink = new SummaryOperationSink(baseCurrency);
         for (const transaction of transactions) sink.transaction(transaction);

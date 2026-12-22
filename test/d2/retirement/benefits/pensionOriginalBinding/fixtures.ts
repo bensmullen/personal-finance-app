@@ -76,7 +76,8 @@ export const requestFor = (books: readonly Book[], months = 2): PensionBindingRe
       sourceId: o.sourceId, sourceVersion: o.version, originalId: o.originalId, digest: pensionOriginalDigest(o) })),
   })),
 });
-export function ports(books: readonly Book[], change?: (inventory: PensionOriginalInventory, call: number) => PensionOriginalInventory) {
+export function ports(books: readonly Book[], change?: (inventory: PensionOriginalInventory, call: number) => PensionOriginalInventory,
+  measurePayloadBytes = true) {
   const calls = new Map<string, number>();
   const payloadBytes = new Map<string, number>();
   const providers: PensionOriginalProvider[] = (["plan", "bank", "legal", "history"] as const).map(role => ({
@@ -88,7 +89,7 @@ export function ports(books: readonly Book[], change?: (inventory: PensionOrigin
         authentication: "authenticated_publisher", completeness: "complete_since_commencement",
         completeThrough: query.dataCutoff, checkedAt: query.knownAt, originals, revisions: [] };
       const result = change ? change(inventory, count) : inventory;
-      payloadBytes.set(key, (payloadBytes.get(key) ?? 0) + JSON.stringify(result).length);
+      if (measurePayloadBytes) payloadBytes.set(key, (payloadBytes.get(key) ?? 0) + JSON.stringify(result).length);
       return result;
     },
   }));

@@ -1,7 +1,7 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
-import { issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { householdBenefitRows, issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
-import { hasBoundConsumerDebt, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
+import { hasBoundConsumerDebt, hasBoundRetirementBenefits, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
 import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
@@ -53,12 +53,14 @@ export interface HouseholdEvidenceRequest extends HouseholdEvidenceSelection {
 type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
 type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
 type EvidenceTransaction = EvidenceReplay["periods"][number]["transactions"][number];
+type BenefitJournalEvidence = { readonly family: "ssa" | "pension"; readonly personId: string; readonly withholding: Money };
 type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
   readonly consumerDebtFor: (transaction: EvidenceTransaction) => ConsumerDebtPostingEvidence | undefined;
   readonly fsaRoleFor: (transaction: EvidenceTransaction) => D2PostingRegistration["role"] | undefined;
   readonly fsaPayrollFor: (transaction: EvidenceTransaction) => string | undefined;
-  readonly aftertaxPremiumFor: (transaction: EvidenceTransaction) => boolean };
-type JournalWindow = Pick<EvidenceWindow, "periods" | "consumerDebtFor" | "fsaRoleFor" | "fsaPayrollFor" | "aftertaxPremiumFor">;
+  readonly aftertaxPremiumFor: (transaction: EvidenceTransaction) => boolean;
+  readonly benefitFor: (transaction: EvidenceTransaction) => BenefitJournalEvidence | undefined };
+type JournalWindow = Pick<EvidenceWindow, "periods" | "consumerDebtFor" | "fsaRoleFor" | "fsaPayrollFor" | "aftertaxPremiumFor" | "benefitFor">;
 // At most 24 detailed periods per verified source. Keep only the closing loan
 // balances, not the replay's full closing state or identity/posting archives.
 // Readers restore/check the exact portable wire before looking up this cache.
@@ -78,10 +80,19 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
   const fsa = new WeakMap<EvidenceTransaction, D2PostingRegistration["role"]>();
   const fsaPayroll = new WeakMap<EvidenceTransaction, string>();
   const aftertaxPremiums = new WeakSet<EvidenceTransaction>();
+  const benefits = new WeakMap<EvidenceTransaction, BenefitJournalEvidence>();
   for (const period of replay.periods) for (const transaction of period.transactions) {
     const proof = replay.state.d2PostedTransactions?.[transaction.id];
     if (!proof) continue;
     const registration = proof.registration;
+    if (registration.kind === "ssa_medicare_payment" || registration.kind === "household_domain" && registration.evidence.pension !== undefined) {
+      if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction)) throw new Error("Selected benefit differs from its admitted journal");
+      const withholding = registration.kind === "ssa_medicare_payment"
+        ? replay.state.ssaMedicarePayments?.[registration.paymentKey]?.payable.taxWithholding.amount
+        : registration.evidence.pension!.withholding.reduce((sum, row) => sum.plus(row.amount), Money.zero(transaction.legs[0]!.amount.currency));
+      if (withholding === undefined) throw new Error("Missing admitted benefit withholding");
+      benefits.set(transaction, { family: registration.kind === "ssa_medicare_payment" ? "ssa" : "pension", personId: registration.personId, withholding });
+    }
     if (registration.kind === "household_domain" && registration.evidence.originals.some(witness => witness.original.family === "health_premium")) {
       if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction))
         throw new Error("Selected premium does not match its admitted journal");
@@ -108,7 +119,8 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     consumerDebtFor: (transaction: EvidenceTransaction) => debt.get(transaction),
     fsaRoleFor: (transaction: EvidenceTransaction) => fsa.get(transaction),
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),
-    aftertaxPremiumFor: (transaction: EvidenceTransaction) => aftertaxPremiums.has(transaction) });
+    aftertaxPremiumFor: (transaction: EvidenceTransaction) => aftertaxPremiums.has(transaction),
+    benefitFor: (transaction: EvidenceTransaction) => benefits.get(transaction) });
   if (cache.size === 2) cache.delete(cache.keys().next().value!);
   cache.set(key, boundedReplay);
   evidenceWindows.set(basis, cache);
@@ -134,11 +146,11 @@ function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, 
       evidencePhase(observation, "replay_cached");
       observeHouseholdForecastSources(basis);
       return { periods: Object.freeze([period]), consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
-        fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor };
+        fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor, benefitFor: boundedReplay.benefitFor };
     }
   }
-  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor } = evidenceWindow(basis, start, end, observation);
-  return { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor };
+  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor } = evidenceWindow(basis, start, end, observation);
+  return { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor };
 }
 
 export function householdEvidenceProof(points: readonly HouseholdForecastPoint[]): HouseholdEvidenceProof | undefined {
@@ -211,7 +223,7 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
     points.length > (operation === "monthly_evidence" ? 1 : 12)) throw new Error("Unavailable evidence window");
   points = points.slice();
   const original = restoreHouseholdForecastEvidence(basis, model, observation);
-  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) ||
+  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) || hasBoundRetirementBenefits(original.replay.kernel.executable) ||
     original.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash)) ? () => {
     assertProof();
     observeHouseholdForecastSources(original);
@@ -254,11 +266,14 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   };
   points.forEach(selectedPeriod);
   evidencePhase(observation, "qualification_started");
+  const benefits = householdBenefitRows(original);
   points.forEach((point, index) => {
     const period = selectedPeriod(point, index);
     const canonical = period.outputCapabilities;
     if (canonicalSerialize(period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? null) !== canonicalSerialize(point.issuerCardMinimums ?? null))
       throw new Error("Selected issuer minimum evidence differs from authenticated replay");
+    if (canonicalSerialize(benefits.get(point.periodStart.slice(0, 7)) ?? null) !== canonicalSerialize(point.benefitIncome ?? null))
+      throw new Error("Selected benefit evidence differs from authenticated replay");
     if (catalogs && !equalCapabilities(canonical === undefined ? null : transport.capabilities(canonical), point.outputCapabilities ?? null))
       throw new Error("Mismatched output capability qualification");
     if (!catalogs && Object.values(point.outputCapabilities ?? {}).some(output => output.diagnostics.some((item: import("./forecastDiagnosticTransport.js").ForecastTaxDiagnostic) => item.projectedLaw !== undefined)))

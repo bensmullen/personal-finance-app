@@ -99,7 +99,8 @@ function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdEx
     ]) };
 }
 
-export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean } = {}) {
+export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean;
+  readonly sourceObservation?: Pick<HouseholdBankEventContext, "asOf" | "dataCutoff"> } = {}) {
   const routePublishers: FixturePublishers[] = [];
   const scopes = new Map<string, { readonly originals: readonly MedicareRouteRunScopeOriginal[];
     readonly content: readonly ReturnType<typeof medicareRouteRunScopeContent>[] }>();
@@ -285,7 +286,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     const eventReads = new Map<string, Record<MeterKey, number>>();
     const makeContext = (personId: HouseholdBankEventContext["personId"], bankAccountId: HouseholdBankEventContext["bankAccountId"],
       direction: HouseholdBankEventContext["direction"], eventId: string, eventAt: HouseholdBankEventContext["eventAt"]): HouseholdBankEventContext => ({
-      runId: r, householdId: household, personId, bankAccountId, direction, eventId, eventAt, asOf: cutoff, dataCutoff: cutoff,
+      runId: r, householdId: household, personId, bankAccountId, direction, eventId, eventAt, ...(options.sourceObservation ?? { asOf: cutoff, dataCutoff: cutoff }),
     });
     const authorBank = (c: HouseholdBankEventContext) => {
       const id = key(c), sourceId = `permission:${id}`;
@@ -324,14 +325,17 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       const evidence = quotedAward.quote!.source;
       const payableEvidence: PremiumSource = { ...evidence, ...request.premiums.period, jurisdiction: "US",
         projectionStatus: "verified" };
-      const ssaOriginal: SsaInstallmentOriginal = { recipient: ssa.recipient, award: ssaPins.find(pin => pin.recipientPersonId === personId)!,
+      const taxWithholding = money(settings?.[n]?.taxWithholding ?? "0");
+      const ssaOriginal: SsaInstallmentOriginal = { recipient: ssa.recipient, award: { ...ssaPins.find(pin => pin.recipientPersonId === personId)!,
+        dataCutoff: civilDate(c.dataCutoff.slice(0, 10)) },
         payableSource: deductionSource(payableEvidence, "ssa_coordinated_payable", paymentClaimId),
         withholding: { awardId: quotedAward.awardId, workerRecordId: quotedAward.workerRecordPersonId,
-          entitlementId: quotedAward.entitlementId, amount: money("0"), source: deductionSource(payableEvidence, "ssa_withholding", paymentClaimId) },
+          entitlementId: quotedAward.entitlementId, amount: taxWithholding, source: deductionSource(payableEvidence, "ssa_withholding", paymentClaimId),
+          ...(taxWithholding.isPositive() ? { jurisdiction: "US:FEDERAL" as const, taxYear: c.eventAt.slice(0, 4), payeeId: "synthetic-tax-authority" } : {}) },
         bank: authorBank(c) };
       const originalPins = irmaaPins.filter(pin => pin.query.personId === personId);
       const surchargeOriginals = originalPins.map(pin => {
-        const query = { ...pin.query, eventAt: c.eventAt };
+        const query = { ...pin.query, eventAt: c.eventAt, knownAt: c.dataCutoff };
         const candidate = proposeOriginalIrmaa({ events: [query], originals: p.legal, deaths: [] }).candidates[0];
         if (!candidate) throw new Error("Missing independently authored collection-date IRMAA");
         return { query, candidateDigest: irmaaOriginalDigest(candidate) };
