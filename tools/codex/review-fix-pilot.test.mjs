@@ -44,6 +44,9 @@ describe('native review-to-fix MVP', () => {
       x => x.pr.state='closed',
       x => x.pr.labels=[],
       x => x.changedFiles.push({filename:'src/state/index.ts',status:'modified'}),
+      x => x.changedFiles.push({filename:'docs/development/native-autofix-pilot/AGENTS.md',status:'added'}),
+      x => x.changedFiles.push({filename:'docs/development/native-autofix-pilot/unsafe.mjs',status:'added'}),
+      x => x.changedFiles.push({filename:'docs/development/native-autofix-pilot/subdir/readme.md',status:'added'}),
       x => x.changedFiles[0].previous_filename='src/state/index.ts',
       x => x.event.comment.id=222,
       x => x.reviewComment.body='<!-- codex-pull-request-review-summary -->\n<!-- codex-review-state:v1 {} -->'
