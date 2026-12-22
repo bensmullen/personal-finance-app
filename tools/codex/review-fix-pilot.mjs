@@ -48,8 +48,8 @@ export function qualify({ event, reviewComment, pr, changedFiles, comments }) {
       review.has_any_findings !== true || review.has_unresolved_findings !== true ||
       review.commit_sha !== pr.head.sha)
     return { eligible: false, reason: 'REVIEW_NOT_ACTIONABLE_AT_HEAD' };
-  if (comments.some(c => typeof c.body === 'string' &&
-      c.body.includes(MARKER + ' head=' + pr.head.sha + ' -->')))
+  if (comments.some(c => c.user?.login === 'github-actions[bot]' && c.user?.type === 'Bot' &&
+      c.body === commentBody(pr.head.sha)))
     return { eligible: false, reason: 'ALREADY_REQUESTED' };
   return { eligible: true, reason: 'READY', pr: pr.number, head: pr.head.sha };
 }
