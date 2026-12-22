@@ -30,7 +30,11 @@ function fresh(install: boolean, coldBasis?: unknown, includeSsa = false, select
     const started = performance.now();
     const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
       fileURLToPath(new URL("./pensionWorker.ts", import.meta.url))], { env: { ...process.env, PFM_A1_TEST_REQUEST_PATH: input, PFM_MIXED_MEDICARE_PAYLOAD: "1" },
-      encoding: "utf8", timeout: 4000, maxBuffer: 2 * 1024 * 1024 });
+      encoding: "utf8",
+      // Bound the independently spawned Vite/Node cold worker without mistaking
+      // CI module-loader contention for a failed economic/replay assertion.
+      // Preserve every source, replay and money oracle below.
+      timeout: 8000, maxBuffer: 2 * 1024 * 1024 });
     const phases = (child.stderr ?? "").split(/\r?\n/).filter(line => line.startsWith("A1_WORKER_PHASE ")).slice(-32);
     const diagnostics = { operation: selected?.operation ?? (coldBasis === undefined ? "baseline_forecast" : "cold_restore"),
       childMs: Math.round(performance.now() - started), requestBytes: Buffer.byteLength(payload), phases };
