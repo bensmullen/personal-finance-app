@@ -153,9 +153,11 @@ CI. If `gh` is unavailable after push, report
 
 ## ChatGPT operator terminal instructions
 
-Every user-facing shell block starts with `cd` to a verified absolute owning
-checkout/worktree. Supply complete same-response bootstrap/resume/recovery
-commands, exact worktree and issue selection when needed, not a helper name.
+Every user-facing shell block starts with `cd` to a verified absolute worktree path
+(or the verified owning source to discover that path). Bootstrap/recovery commands
+must be complete copy-and-paste commands for every affected branch in the SAME response.
+Include exact branch, preflight, worktree and issue selection; start/restart Codex with
+the exact task prompt automatically submitted. Never infer readiness or omit commands.
 
 Independent review binds exact head and complete relevant CI, including all
 failures/shards. Green CI and Codex COMPLETE are not merge readiness or PM UAT.
