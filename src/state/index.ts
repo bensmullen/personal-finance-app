@@ -185,6 +185,7 @@ export interface HouseholdBankEventContext extends D2SettlementSourceContext {
   readonly bankAccountId: AccountId;
   readonly direction: "credit" | "debit";
   readonly pensionRun?: { readonly scenarioId: string; readonly start: Instant; readonly end: Instant };
+  readonly fixedIncomeRun?: { readonly scenarioId: string; readonly start: Instant; readonly end: Instant };
 }
 export interface HouseholdBankRoutePin {
   readonly version: "household-bank-route/v1";
