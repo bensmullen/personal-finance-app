@@ -2003,6 +2003,33 @@ def pre_tool(payload, root):
         else:
             emit({})
         return
+    # Native Goals update thread-local objective state, not repository content.
+    # Exact built-in tool names are stable across Codex's goals namespace;
+    # these calls grant neither V3 writer ownership nor CI/repair authority.
+    if tool in ("get_goal", "create_goal", "update_goal"):
+        if not isinstance(tool_input, dict):
+            deny("GOAL_INPUT_INVALID: expected native Goal arguments.")
+            return
+        if tool == "get_goal":
+            valid = not tool_input
+        elif tool == "create_goal":
+            objective = tool_input.get("objective")
+            budget = tool_input.get("token_budget")
+            valid = (
+                set(tool_input) <= {"objective", "token_budget"} and
+                isinstance(objective, str) and
+                0 < len(objective.strip()) <= 8192 and
+                "\\0" not in objective and
+                (budget is None or (type(budget) is int and 0 < budget <= 250000))
+            )
+        else:
+            valid = (set(tool_input) == {"status"} and
+                     tool_input["status"] in ("complete", "blocked", "paused"))
+        if not valid:
+            deny("GOAL_INPUT_INVALID: unsupported Goal operation or arguments.")
+        else:
+            emit({})
+        return
     if tool not in ("Bash", "apply_patch"):
         deny("TOOL_UNSUPPORTED: PFM has no admission rule for this tool identity.")
         return
