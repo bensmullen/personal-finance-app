@@ -740,6 +740,48 @@ for (const published of [true, false]) {
   assert(remoteCalls(f).length === 1, "blocked Stop uses one exact remote validation for its closure phase");
 }
 
+// Native Goals control only persisted thread objective state. They must not
+// claim V3 writer ownership, mutate a protected receipt, or admit other tools.
+for (const initial of ["none", "prepared"]) {
+  const f = recoveryFixture({ initial });
+  const pointer = path.join(f.repository, ".codex/runtime/latest-task.json");
+  const receiptBefore = fs.existsSync(pointer) ? fs.readFileSync(pointer, "utf8") : null;
+  const before = f.snapshot();
+  const create = { tool_name: "create_goal",
+    tool_input: { objective: "Inspect checked-out PFM guidance with read-only evidence", token_budget: 8000 } };
+  const entry = f.entry({ extra: create });
+  assert(entry.status === 0 && JSON.stringify(JSON.parse(entry.stdout)) === "{}",
+    "native create_goal passes through actual bounded PreToolUse entry without writer admission");
+  for (const tool of [
+    { tool_name: "get_goal", tool_input: {} },
+    { tool_name: "update_goal", tool_input: { status: "complete" } },
+    { tool_name: "update_goal", tool_input: { status: "blocked" } },
+    { tool_name: "update_goal", tool_input: { status: "paused" } },
+  ]) {
+    assert(JSON.stringify(f.invoke("PreToolUse", tool)) === "{}",
+      "only exact native Goal lifecycle input is admitted: " + tool.tool_name);
+  }
+  const invalid = [
+    { tool_name: "create_goal", tool_input: { objective: "" } },
+    { tool_name: "create_goal", tool_input: { objective: "x", token_budget: 0 } },
+    { tool_name: "create_goal", tool_input: { objective: "x", token_budget: true } },
+    { tool_name: "create_goal", tool_input: { objective: "x", token_budget: 250001 } },
+    { tool_name: "create_goal", tool_input: { objective: "x", workspace_write: true } },
+    { tool_name: "get_goal", tool_input: { mutate: true } },
+    { tool_name: "update_goal", tool_input: { status: "active" } },
+    { tool_name: "update_goal", tool_input: { status: "complete", path: "src/allowed.ts" } },
+    { tool_name: "mcp__goals__create_goal", tool_input: create.tool_input },
+  ];
+  for (const tool of invalid) {
+    const result = f.invoke("PreToolUse", tool);
+    assert(result.hookSpecificOutput?.permissionDecision === "deny",
+      "unknown/unsafe native Goal envelope remains denied: " + tool.tool_name);
+  }
+  assert(JSON.stringify(f.snapshot()) === JSON.stringify(before) &&
+      (fs.existsSync(pointer) ? fs.readFileSync(pointer, "utf8") : null) === receiptBefore,
+    "Goal tools must not change Git or prepare/activate/replace V3 receipts");
+}
+
 // Issue #309 reported BLOCKED at 5467100e1a6fdce932fc0a040f8877d34b9cce6e
 // with no edits and no successful Stop. Replay the hook sequence on a
 // synthetic clean checkpoint, then compare it to a sealed legacy ACTIVE grant.
