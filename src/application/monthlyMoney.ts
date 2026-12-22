@@ -281,13 +281,13 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     } }),
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
-    unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).minus(benefitWithholding).minus(medicareDeduction).amount.toString(), lines, mortgages, cashUses,
+    unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
     ...(benefits.length ? { benefits, benefitWithholding: benefitWithholding.amount.toString(), medicareDeduction: medicareDeduction.amount.toString() } : {}),
     ...(issuerCardMinimums.length === 0 ? {} : { issuerCardMinimums: Object.freeze(issuerCardMinimums) }),
     // Posted-election coverage never proves all legal taxes or disposable pay.
-    withholding: coveredPayroll > 0 || withheld.isPositive() || benefits.length > 0 ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
+    withholding: coveredPayroll > 0 || withheld.isPositive() || benefitWithholding.isPositive() ? (!model || uncoveredPayroll > 0 || objects(model, "Income").some(item => item.income_type === "salary"
       && !executable.cashFlowInput?.incomes.some(stream => stream.id === item.income_id)) ? "partial" as const : "posted" as const) : "not_modeled" as const,
-    withholdingAmount: coveredPayroll > 0 || withheld.isPositive() || benefits.length > 0 ? withheld.plus(benefitWithholding).amount.toString() : undefined,
+    withholdingAmount: coveredPayroll > 0 || withheld.isPositive() || benefitWithholding.isPositive() ? withheld.plus(benefitWithholding).amount.toString() : undefined,
     status: "incomplete" as const };
   // Selected v4 worker input has already been captured. Its replay (including
   // the cached path) reobserved the source after its last callback, and the

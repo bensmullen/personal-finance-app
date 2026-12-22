@@ -118,7 +118,9 @@ describe("conditional SSA Medicare deduction proposals", () => {
     expect(result.conditionalNetPayable.equals(money("1200"))).toBe(true);
     expect(result.committed).toBe(false);
     expect(() => group([request("part_b", "1400.01", positive)], positive)).toThrow();
-    expect(() => group([request("part_b", "200", positive)], { ...positive, taxWithholding: { ...positive.taxWithholding, taxYear: "2025" } })).toThrow();
+    if (positive.taxWithholding.status !== "verified_positive") throw new Error("Expected positive withholding");
+    const wrongYear = { ...positive.taxWithholding, taxYear: "2025" };
+    expect(() => group([request("part_b", "200", positive)], { ...positive, taxWithholding: wrongYear })).toThrow();
   });
 
   it("matches full base plus IRMAA without consuming source capacity", () => {

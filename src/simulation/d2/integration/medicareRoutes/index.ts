@@ -385,7 +385,7 @@ function qualifyAwards(awards: MedicareCoordinationRequest["awards"], pins: read
       const installment = bound.installments[0];
       const admittedOriginal = bound.originals[0];
       need(history !== undefined && bound.originals.length === 1 && admittedOriginal !== undefined && bound.coverage.length === 1 &&
-        !bound.coverage[0]?.diagnosticCodes.length, "Independent A1 installment or nonpayment was not admitted");
+        !bound.coverage[0]?.diagnosticCodes.length, "Independent A1 installment was not admitted");
       const relevant = scopedOriginals(history);
       // The binder verified the pin digest against the only overlapping
       // publication from this exact capture, on both of its owner reads.

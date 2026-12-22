@@ -18,7 +18,7 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { mixedMedicareRouteCodec, registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import type { DomainMechanicsInput } from "../../../domainMechanics.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
-import { taxDiagnostic, taxOutputCapabilities } from "../../../tax/contracts.js";
+import { taxDiagnostic, taxOutputCapabilities, type TaxOutputCapabilities } from "../../../tax/contracts.js";
 import { nativeMonthInput, type MedicareRouteMonthDescriptor } from "./monthDescriptor.js";
 import { validateMedicareRouteRunScopeReference, type MedicareRouteRunScopeReference } from "./runScope.js";
 import { medicareBankExpenseInventory, medicareBankInventory, medicareRouteMonth } from "../medicareBank/routeInventory.js";
@@ -94,8 +94,7 @@ const ssaDiagnostics = Object.freeze([taxDiagnostic("ssa_provisional_income",
 const bankDiagnostics = Object.freeze([taxDiagnostic("medicare_bank_tax_characterization",
   "Medicare BANK payments are recorded; medical deductibility and projected tax remain unsupported.")]);
 const ssaCapabilities = immutableConfiguration({ ...taxOutputCapabilities(ssaDiagnostics),
-  ssaMedicareExecution: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] },
-  verifiedZeroSsaWithholding: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
+  ssaMedicareExecution: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
 const bankCapabilities = immutableConfiguration(taxOutputCapabilities(bankDiagnostics));
 
 export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeof indexHouseholdMedicareFrontier>>,
@@ -311,8 +310,8 @@ export function prepareMixedMedicareOperations(
         liquidityShortfalls: bank?.funding.liquidityShortfall ? [bank.funding.liquidityShortfall] : [],
       };
       const complete = { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] };
-      const ssaWithholding = ssa?.record.payable.taxWithholding.status === "verified_positive" ? {
-        ssaWithholdingCredit: complete, verifiedZeroSsaWithholding: { ...complete, status: "incomplete" as const } } : { verifiedZeroSsaWithholding: complete };
+      const ssaWithholding: TaxOutputCapabilities = ssa?.record.payable.taxWithholding.status === "verified_positive" ? {
+        ssaWithholdingCredit: complete } : { verifiedZeroSsaWithholding: complete };
       const facts = { outputCapabilities: ssa ? { ...(modelBoundTax ? { ssaMedicareExecution: complete } : ssaCapabilities), ...ssaWithholding } : bankCapabilities,
         taxDiagnostics: ssa ? modelBoundTax ? [] : ssaDiagnostics : bankDiagnostics, traceRefs };
       if (tier === "summary") {

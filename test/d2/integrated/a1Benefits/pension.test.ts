@@ -67,8 +67,12 @@ it("agrees with the independent household evaluator on the combined actual journ
   const detail = runCompiledHouseholdProjection(input), oracle = reference(input);
   const summary = runHouseholdForecastSummary({ kernel: compiled.value.kernel, overlay: compiled.value.executable, runContext });
   expect(detail.periods).toHaveLength(1);
+  expect(oracle.periods).toHaveLength(1);
   expect(canonicalSerialize(detail.periods[0]!.transactions)).toEqual(canonicalSerialize(oracle.periods[0]!.transactions));
   expect(canonicalSerialize(detail.state)).toEqual(canonicalSerialize(oracle.state));
+  expect(canonicalSerialize(detail.outputCapabilities)).toEqual(canonicalSerialize(oracle.outputCapabilities));
+  expect(detail.status).toBe("incomplete");
+  expect(oracle.status).toBe(detail.status);
   expect(summary.periods[0]!.cash.amount.toString()).toBe("7384.56");
   expect(summary.periods[0]!.investmentValue.amount.toString()).toBe("0");
   expect(summary.periods[0]!.assets.amount.toString()).toBe("7534.56");
@@ -96,14 +100,43 @@ it("reobserves the original pension publisher after the final monthly evidence p
   } finally { publisher.controls.revoked = false; }
 });
 
+it("rejects altered deposited benefit cents in selected evidence even with the authentic source proof", () => {
+  const request = pensionForecastRequest(1, true);
+  const response = executeForecastWorkerRequest(request, { now: () => 0 });
+  if (response.outcome !== "result" || !("points" in response.result)) throw new Error("Expected combined forecast points");
+  const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
+  const { basis, points } = boundedEvidencePoints(response.result, selection);
+  const point = points[0]!;
+  const fingerprint = point.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId;
+  const selected: EvidenceWorkerRequest = { ...selection, requestId: 2, points: [{ ...point,
+    benefitIncome: point.benefitIncome!.map(row => row.family === "ssa" ? { ...row,
+      deposited: { amount: "1200.01", currency: "USD" } } : row) }], fingerprint,
+    source: { basis, model: request.model, ...(response.result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: response.result.diagnosticCatalogs }) } };
+  expect(point.benefitIncome!.find(row => row.family === "ssa")?.deposited.amount).toBe("1200");
+  expect(executeForecastWorkerRequest(selected, { now: () => 0 })).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+});
+
 it("posts both independent benefit families through the same ordinary worker and reports the actual deduction and credit", () => {
   const response = fresh(true, undefined, true);
-  expect(response).toMatchObject({ outcome: "result", result: { status: "incomplete", requiresBenefitSourceObservation: true, points: [
-    expect.objectContaining({ cash: { amount: "7384.56", currency: "USD" }, statementIncome: { amount: "2734.56", currency: "USD" },
-      benefitIncome: expect.arrayContaining([
-        expect.objectContaining({ family: "pension", gross: { amount: "1234.56" }, deposited: { amount: "1184.56" }, withheld: { amount: "50" } }),
-        expect.objectContaining({ family: "ssa", gross: { amount: "1500" }, deposited: { amount: "1200" }, withheld: { amount: "100" }, medicareDeduction: { amount: "200" } }),
-      ]) })] } });
+  // Keep failed-case evidence bounded to the actual read model fields. The
+  // full response also carries a large portable archive and telemetry.
+  expect(response.outcome).toBe("result");
+  expect(response.result.status).toBe("incomplete");
+  expect(response.result.requiresBenefitSourceObservation).toBe(true);
+  expect(response.result.points).toHaveLength(1);
+  const { cash, statementIncome, benefitIncome, outputCapabilities } = response.result.points[0];
+  expect({ cash, statementIncome }).toEqual({ cash: { amount: "7384.56", currency: "USD" }, statementIncome: { amount: "2734.56", currency: "USD" } });
+  expect(benefitIncome).toHaveLength(2);
+  expect(benefitIncome).toEqual(expect.arrayContaining([
+    expect.objectContaining({ family: "pension", gross: { amount: "1234.56", currency: "USD" }, deposited: { amount: "1184.56", currency: "USD" },
+      withheld: { amount: "50", currency: "USD" }, medicareDeduction: { amount: "0", currency: "USD" } }),
+    expect.objectContaining({ family: "ssa", gross: { amount: "1500", currency: "USD" }, deposited: { amount: "1200", currency: "USD" },
+      withheld: { amount: "100", currency: "USD" }, medicareDeduction: { amount: "200", currency: "USD" } }),
+  ]));
+  expect(outputCapabilities.statementIncome.status).toBe("complete");
+  expect(outputCapabilities.ssaWithholdingCredit.status).toBe("complete");
+  expect(outputCapabilities.netWorth).toMatchObject({ status: "incomplete", dependency: "tax_affected", diagnostics: expect.any(Array) });
+  expect(outputCapabilities.netWorth.diagnostics.length).toBeGreaterThan(0);
 });
 
 it("requires publisher registration after a cold restore of the pension forecast", () => {

@@ -556,7 +556,7 @@ const moneyDto = (value: Money): HouseholdMoneyReadModel =>
     currency: value.currency.code,
   });
 
-export function householdBenefitRows(result: HouseholdForecastSummaryResult) {
+export function householdBenefitRows(result: Pick<HouseholdForecastSummaryResult, "replay"> & Partial<Pick<HouseholdForecastSummaryResult, "state">>) {
   const rowsByMonth = new Map<string, NonNullable<HouseholdForecastPoint["benefitIncome"]>[number][]>();
   if (!hasBoundRetirementBenefits(result.replay.kernel.executable)) return rowsByMonth;
   const terminal = householdReplayTerminalRoot(result), currency = result.replay.runContext.baseCurrency;

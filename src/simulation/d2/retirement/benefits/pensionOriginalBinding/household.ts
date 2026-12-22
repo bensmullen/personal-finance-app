@@ -182,7 +182,9 @@ export function observeHouseholdPensionSources(participants: readonly HouseholdK
     if (!ownsHouseholdPension(participant)) continue;
     const input = participant.economicInputs as HouseholdPensionSelection;
     requireOriginal(input.run.runId === context.runId && input.run.scenarioId === context.scenarioId &&
-      input.run.asOf === context.asOf && input.run.dataCutoff === context.dataCutoff);
+      input.run.asOf === context.asOf && input.run.dataCutoff === context.dataCutoff &&
+      `${input.run.horizon.start}T00:00:00.000Z` === context.simulationStart &&
+      `${input.run.horizon.endExclusive}T00:00:00.000Z` === context.simulationEnd);
     for (const book of readSelection(input)) {
       for (const intent of book.result.intents) for (const credit of intent.withholding ?? []) taxPositions.add(taxBalanceIds(credit.jurisdiction, credit.taxYear!).creditPositionId);
     }
@@ -196,7 +198,8 @@ export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection
   const participant = Object.freeze({ id, version: "pension-household/v1", portableCodec: "d2-pension/v1", economicInputs: input,
     prepare: (context: RunContext, period, _opening, _work, tier) => {
       requireOriginal(context.runId === input.run.runId && context.scenarioId === input.run.scenarioId &&
-        context.asOf === input.run.asOf && context.dataCutoff === input.run.dataCutoff);
+        context.asOf === input.run.asOf && context.dataCutoff === input.run.dataCutoff &&
+        period.start >= `${input.run.horizon.start}T00:00:00.000Z` && period.end <= `${input.run.horizon.endExclusive}T00:00:00.000Z`);
       const operations: ReturnType<HouseholdKernelParticipant["prepare"]>["operations"][number][] = [];
       const books = readSelection(input);
       for (const [index, book] of books.entries()) {

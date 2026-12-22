@@ -323,6 +323,9 @@ const assertSourceFrontier = (records: AuthoritativeCheckpointDelta["records"], 
       const event = proof.registration.evidence.context;
       if (event.runId !== context.runId || event.asOf !== context.asOf || event.dataCutoff !== context.dataCutoff ||
           event.eventAt < context.simulationStart) mismatch();
+      const pensionRun = event.pensionRun;
+      if (proof.registration.evidence.pension !== undefined && (pensionRun === undefined || pensionRun.scenarioId !== context.scenarioId ||
+          pensionRun.start !== context.simulationStart || pensionRun.end !== context.simulationEnd)) mismatch();
     }
   }
   for (const receipt of rows("d2SettlementReceipts"))
@@ -464,7 +467,8 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
   const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
-  const retainTerminalExecution = b1Graph || mixed || currentRevolving || participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
+  const retainTerminalExecution = b1Graph || mixed || currentRevolving || hasBoundRetirementBenefits(kernel.executable) ||
+    participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
     runMetadata: forecast.runMetadata, periods: forecast.periods,
@@ -627,7 +631,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     replay: Object.freeze({ kernel, runContext: restored.runContext }) });
   const terminalAt = restored.periods.at(-1)?.period.end ?? restored.runContext.simulationStart;
   const currentRevolving = hasCurrentRevolvingDebt(executable);
-  const verifyTerminalExecution = b1Graph || mixed || currentRevolving ||
+  const boundBenefits = hasBoundRetirementBenefits(admittedExecutable);
+  const verifyTerminalExecution = b1Graph || mixed || currentRevolving || boundBenefits ||
     admittedExecutable.participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   if (verifyTerminalExecution && (restored.committedThrough !== terminalAt || restored.terminalExecution === undefined))
     throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${mixed ? "mixed Medicare " : "consumer debt "}committed boundary differs from the period prefix`);
@@ -683,7 +688,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       return terminal;
     });
   }
-  const verifyFullInventory = mixed || hasDeltas && (
+  const verifyFullInventory = mixed || boundBenefits || hasDeltas && (
     admittedExecutable.cashFlowInput?.incomes.some(stream => stream.householdWageSource?.fsa !== undefined ||
       stream.householdWageSource?.version === "household-wage-source/v2" &&
         Object.values(stream.householdWageSource.installments).some(occurrence => occurrence.fsa !== undefined)) === true ||

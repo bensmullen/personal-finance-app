@@ -14,7 +14,7 @@ import { applyHouseholdExecutionOverlay, householdPreparationAttempt, runHouseho
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
-import { taxDiagnostic, taxOutputCapabilities } from "../../../tax/contracts.js";
+import { taxDiagnostic, taxOutputCapabilities, type TaxOutputCapabilities } from "../../../tax/contracts.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import type { MedicareCoordinationRequest } from "../../health/medicare/coordination/index.js";
 import type { coordinateSocialSecurity, CoordinatedPayableAward } from "../../retirement/benefits/coordination/index.js";
@@ -26,6 +26,7 @@ import { medicareBankCodecV2, medicareBankInventory, medicareBankV2, medicareRou
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
 import { observeNativeSsaZeroCoverage, qualifyNativeSsaMedicareInput, type NativeSsaMedicareOriginalInput } from "./nativeHouseholdOriginalBridge/index.js";
 import { at, exact, fail, knownBy, orderedPayment, qualifyRawPayment, same } from "./nativeHouseholdOriginalBridge/qualification.js";
+import { bindSsaNonpaymentObservation } from "./nonpaymentObservation.js";
 export { registerSsaMedicareOriginalSources, type SsaMedicareOriginalAdapter, type SsaMedicareOriginalSources } from "./originalSources.js";
 export { registerNativeSsaMedicareOriginalProviders } from "./nativeHouseholdOriginalBridge/index.js";
 
@@ -66,14 +67,6 @@ export interface SsaMedicareInput {
 }
 const id = "d2_ssa_medicare";
 const ownedParticipants = new WeakSet<object>();
-export function observeSsaNonpaymentSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext): void {
-  for (const participant of participants ?? []) if (ownedParticipants.has(participant)) {
-    const input = participant.economicInputs as SsaMedicareInput;
-    for (const pin of input.nonpaymentPins ?? []) observeSsaNonpayment(pin, context);
-    for (const event of input.nativePayments ?? []) if (event.zeroCoverageDigest !== undefined)
-      verifyZeroOccurrence(event, input.householdId, context);
-  }
-}
 const boundToRun = (source: NativeSsaMedicareOriginalInput["context"], context: RunContext): boolean =>
   source.runId === context.runId && source.asOf === context.asOf && source.dataCutoff === context.dataCutoff;
 function verifyDistinctWages(wages: readonly RecurringIncomeStream[], q: SsaMedicarePaymentFacts, context: RunContext): void {
@@ -115,14 +108,12 @@ function verifyExclusiveMedicareRoute(participants: readonly HouseholdKernelPart
 }
 const taxDiagnostics = [taxDiagnostic("ssa_provisional_income",
   "Gross SSA and Medicare cash execution is recorded. Social Security provisional income, deductibility and projected tax remain unsupported.")];
-const capabilities = immutableConfiguration({ ...taxOutputCapabilities(taxDiagnostics),
-  ssaMedicareExecution: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] },
-  verifiedZeroSsaWithholding: { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] } });
-function paymentCapabilities(payable: SsaPayableEvidence, modelBound: boolean) {
+const capabilities = immutableConfiguration(taxOutputCapabilities(taxDiagnostics));
+function paymentCapabilities(payable: SsaPayableEvidence, modelBound: boolean): TaxOutputCapabilities {
   const complete = { dependency: "tax_independent" as const, status: "complete" as const, diagnostics: [] };
-  return { ...(modelBound ? {} : taxOutputCapabilities(taxDiagnostics)), ssaMedicareExecution: complete,
-    ...(payable.taxWithholding.status === "verified_zero" ? { verifiedZeroSsaWithholding: complete } : { ssaWithholdingCredit: complete,
-      verifiedZeroSsaWithholding: { ...complete, status: "incomplete" as const } }) };
+  const withholding: TaxOutputCapabilities = payable.taxWithholding.status === "verified_zero"
+    ? { verifiedZeroSsaWithholding: complete } : { ssaWithholdingCredit: complete };
+  return { ...(modelBound ? {} : capabilities), ssaMedicareExecution: complete, ...withholding };
 }
 
 export function qualifySsaMedicarePayment(q: ConfirmedSsaMedicarePayment, householdId: string, personId: string, cutoff?: string): SsaMedicarePaymentInput {
@@ -334,6 +325,10 @@ export function createSsaMedicareParticipant(configuration: SsaMedicareInput): H
     },
   } satisfies HouseholdKernelParticipant);
   ownedParticipants.add(participant);
+  bindSsaNonpaymentObservation(participant, context => {
+    for (const pin of input.nonpaymentPins ?? []) observeSsaNonpayment(pin, context);
+    for (const event of events) if (event.zeroCoverageDigest !== undefined) verifyZeroOccurrence(event, input.householdId, context);
+  });
   return participant;
 }
 registerHouseholdParticipantCodec({ codec: "d2-ssa-medicare/v1", restore: value => {
@@ -492,6 +487,13 @@ export function validateSsaMedicareReplayHistory(
           source.context.bankAccountId !== event.bankAccountId || source.ssaPublisherId !== event.ssaPublisherId ||
           source.medicarePublisherId !== event.medicarePublisherId || !same(prior, receipt))
           fail("SSA_CHANGED_PAYMENT", "Declared pre-run SSA installment is missing from opening history");
+        continue;
+      }
+      if (event.zeroCoverageDigest !== undefined) {
+        verifyZeroOccurrence(event, input!.householdId, context);
+        exclusiveRoute(input!.householdId, event.personId, event.eventAt, true);
+        if (receipt !== undefined || frontier.state.d2PostedTransactions?.[accountingTransactionId(event.eventId)] !== undefined)
+          fail("SSA_CHANGED_PAYMENT", "Explicit zero coverage cannot have a committed receipt or journal");
         continue;
       }
       // Requalify the source even when the entire receipt/proof was omitted.

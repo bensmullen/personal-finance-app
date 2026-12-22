@@ -5889,7 +5889,7 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
   if (pensionClaimRoot !== undefined) for (const change of pensionClaimRoot.changesSince(previous?.pensionClaimRoot ?? new PersistentStringIndex<object>()).changes) {
     const r = sources.get(idempotencyKey("pension:claim", change.key));
     if (r?.kind !== "household_domain" || r.evidence.pension === undefined) continue;
-    const proof = state.d2PostedTransactions?.[r.operationId] ?? d2Invalid("Pension right has no committed journal");
+    const proof = state.d2PostedTransactions?.[accountingTransactionId(r.operationId)] ?? d2Invalid("Pension right has no committed journal");
     validateD2Posting(state, proof.transaction.id, proof, source);
   }
   if (consumerClaimRoot !== undefined) {
