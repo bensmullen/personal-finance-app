@@ -58,8 +58,10 @@ export function commentBody(head) {
   if (!sha(head)) throw new Error('Invalid pinned review HEAD');
   return '@codex address that feedback\n\n' + MARKER + ' head=' + head + ' -->\n\n' +
     'Opt-in native MVP: address only the Codex findings at the reviewed HEAD, ' +
-    'edit only docs/development/native-autofix-pilot/**, never application, financial ' +
-    'or framework files, do not create branches/issues, and never merge. ' +
+    'edit only the existing reviewed flat Markdown files under ' +
+    'docs/development/native-autofix-pilot/; never edit AGENTS.md, add, rename, ' +
+    'move or delete files, modify application/financial/framework code, ' +
+    'create branches/issues, or merge. ' +
     'If these constraints cannot be met, stop without modification. ' +
     'This comment is NOT PFM V3 writer authorization.';
 }
