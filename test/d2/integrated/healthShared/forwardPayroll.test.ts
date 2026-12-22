@@ -19,9 +19,15 @@ import { householdEvidenceProof } from "../../../../src/application/mortgageChar
 import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 describe("Forward independently signed payroll and restricted FSA cohort", () => {
-  const engineGrowth = new Map<number, Record<string, number>>();
-  const workerGrowth = new Map<number, Record<string, number>>();
-  it.each([1, 12, 24])("posts one signed paycheck in both engines across %s months", months => {
+  const horizons = [1, 12, 24];
+  // Only checked numeric observations are shared; live publishers and worker
+  // state belong to the individual measurement and are never reused by a test.
+  const engineSamples = new Map<number, Readonly<Record<string, number>>>();
+  const workerSamples = new Map<number, Readonly<Record<string, number>>>();
+
+  function measureEngines(months: number): Readonly<Record<string, number>> {
+    const cached = engineSamples.get(months);
+    if (cached !== undefined) return cached;
     const started = performance.now();
     const f = fixture(`forward-signed-engine-${months}`, true, { forwardMonths: months, measureSourceWork: true });
     const { model, request } = f.configured!;
@@ -69,12 +75,16 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
       stateClaims: Object.keys(detail.state.obligations ?? {}).length,
       claimBytes: Buffer.byteLength(canonicalSerialize(detail.state.obligations ?? {})),
     };
-    engineGrowth.set(months, measurements);
     console.info("Forward signed payroll engine measurements", JSON.stringify({ months, ...measurements, parentSource: f.sourceWork(),
       timingMs: { setupAndCompile: compiledAt - started, detail: detailAt - compiledAt, reference: referenceAt - detailAt } }));
-  });
+    const sample = Object.freeze(measurements);
+    engineSamples.set(months, sample);
+    return sample;
+  }
 
-  it.each([1, 12, 24])("restores and reobserves the signed paycheck in a fresh worker across %s months", months => {
+  function measureWorker(months: number): Readonly<Record<string, number>> {
+    const cached = workerSamples.get(months);
+    if (cached !== undefined) return cached;
     const key = `forward-signed-worker-${months}`;
     const f = fixture(key, true, { forwardMonths: months, measureSourceWork: true });
     const { model, request } = f.configured!;
@@ -83,11 +93,21 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
     if (months === 1) expectRestoredPayroll(result.restoredProof, f.runContext.asOf);
     expect(result.monthly).toMatchObject({ income: "2000", payroll: "2000", employee: "100", deposited: "1350", cashChange: "1350",
       withholdingAmount: "150", totalUses: "650", health: { payrollPremium: "300", payrollFsa: "100", medicalPaid: "0", medicalReimbursed: "0" } });
-    workerGrowth.set(months, result.measurements);
     expect(result.measurements.sharedReplayProofCount).toBe(1);
     expect(result.sourcePhases.progress).toEqual([]);
     console.info("Forward signed payroll worker measurements", JSON.stringify({ months, ...result.measurements,
       timingMs: result.timingMs, sourcePhases: result.sourcePhases }));
+    const sample: Readonly<Record<string, number>> = Object.freeze({ ...result.measurements });
+    workerSamples.set(months, sample);
+    return sample;
+  }
+
+  it.each(horizons)("posts one signed paycheck in both engines across %s months", months => {
+    measureEngines(months);
+  });
+
+  it.each(horizons)("restores and reobserves the signed paycheck in a fresh worker across %s months", months => {
+    measureWorker(months);
   });
 
   it.each([1, 12, 24])("independently qualifies cold and warm portable payroll and rejects withdrawn originals across %s months", months => {
@@ -269,22 +289,31 @@ describe("Forward independently signed payroll and restricted FSA cohort", () =>
   });
 
   it("bounds avoidable worker payload growth", () => {
+    const engineGrowth = new Map(horizons.map(months => [months, measureEngines(months)]));
+    const workerGrowth = new Map(horizons.map(months => [months, measureWorker(months)]));
+    for (const months of horizons) {
+      expect(measureEngines(months)).toBe(engineGrowth.get(months));
+      expect(measureWorker(months)).toBe(workerGrowth.get(months));
+    }
     expect([...engineGrowth.keys()]).toEqual([1, 12, 24]);
     expect([...workerGrowth.keys()]).toEqual([1, 12, 24]);
     for (const field of ["baselineRequestBytes", "baselineResponseBytes", "monthlyRequestBytes", "monthlyResponseBytes", "replayProofBytes",
       "reads", "rawBytes", "uniqueRawBytes",
       "wageReads", "healthReads", "bankReads", "selectionReads", "frontierReads", "wageBytes", "healthBytes", "bankOriginalBytes",
       "selectionOriginalBytes", "frontierOriginalBytes"]) {
+      for (const [months, sample] of workerGrowth) expect(sample[field], `${months} months: ${field}`).toBeGreaterThanOrEqual(0);
       expect(workerGrowth.get(12)![field]!, field).toBeGreaterThan(0);
       expect(workerGrowth.get(24)![field]!, field).toBeLessThanOrEqual(workerGrowth.get(12)![field]! * 2.5);
     }
     for (const field of ["compilerRequestBytes", "compilerCanonicalBytes", "restrictedStateBytes", "claimBytes",
       "fsaRestrictedHistoryEntriesChecked", "fsaRestrictedHistoryNodesVisited"]) {
+      for (const [months, sample] of engineGrowth) expect(sample[field], `${months} months: ${field}`).toBeGreaterThanOrEqual(0);
       expect(engineGrowth.get(12)![field]!, field).toBeGreaterThan(0);
       expect(engineGrowth.get(24)![field]!, field).toBeLessThanOrEqual(engineGrowth.get(12)![field]! * 2.5);
     }
     for (const sample of engineGrowth.values()) {
       expect(sample.restrictedEvents).toBe(3);
+      expect(sample.stateClaims).toBeGreaterThanOrEqual(0);
     }
     for (const sample of workerGrowth.values()) {
       expect(sample.uniqueOriginals).toBe(3);
