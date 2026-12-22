@@ -33,7 +33,9 @@ export function qualify({ event, reviewComment, pr, changedFiles, comments }) {
     return { eligible: false, reason: 'PR_NOT_OPTED_IN' };
   if (changedFiles.length === 0 || changedFiles.length > 12 ||
       changedFiles.some(f => typeof f.filename !== 'string' ||
-        !f.filename.startsWith(PILOT_PREFIX) || f.status === 'removed' ||
+        !f.filename.startsWith(PILOT_PREFIX) ||
+        !/^docs\/development\/native-autofix-pilot\/[a-z0-9_-]+\.md$/i.test(f.filename) ||
+        /\/AGENTS\.md$/i.test(f.filename) || f.status === 'removed' ||
         f.previous_filename !== undefined))
     return { eligible: false, reason: 'UNSAFE_CHANGED_PATH' };
   const found = [...reviewComment.body.matchAll(/<!-- codex-review-state:v1 (\{[^\n]*\}) -->/g)];
