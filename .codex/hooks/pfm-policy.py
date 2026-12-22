@@ -2019,7 +2019,7 @@ def pre_tool(payload, root):
                 set(tool_input) <= {"objective", "token_budget"} and
                 isinstance(objective, str) and
                 0 < len(objective.strip()) <= 8192 and
-                "\\0" not in objective and
+                "\0" not in objective and
                 (budget is None or (type(budget) is int and 0 < budget <= 250000))
             )
         else:
