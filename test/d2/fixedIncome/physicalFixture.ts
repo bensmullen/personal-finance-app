@@ -10,7 +10,7 @@ import { createRunContext } from "../../../src/simulation/run.js";
 import { instant, type CivilDate } from "../../../src/time/index.js";
 import { money, Quantity, Unit, USD } from "../../../src/values/index.js";
 import { createSyntheticPersonalDraft } from "../../../src/application/index.js";
-import type { JsonObject } from "../../../src/application/personalMvp.js";
+import type { JsonObject, PersonalDraft } from "../../../src/application/personalMvp.js";
 import { createHouseholdForecastRequest, runPersonalHouseholdForecast } from "../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../src/application/interactiveForecast.js";
 import { executeForecastWorkerRequest } from "../../../ui/forecast/execute.js";
@@ -116,7 +116,7 @@ export function workerRun(selection: FixedIncomeSelection, openingValue: string,
   const account = original.objects.Account![0] as JsonObject;
   const investment = original.objects.Investment![0] as JsonObject;
   const scenario = original.objects.Scenario![0] as JsonObject;
-  const model = { ...original, objects: { ...original.objects,
+  const model: PersonalDraft = { ...original, objects: { ...original.objects,
     Income: [], Expense: [], Asset: [], Liability: [], Event: [], PrimitiveInstance: [], Assumption: [],
     Account: [{ ...account, opening_balance: "25", opening_date: start, transaction_ids: [], return_model_id: null },
       { ...account, account_id: workerOwner.wrapperId, name: "Synthetic Treasury holdings", account_type: "taxable_brokerage",

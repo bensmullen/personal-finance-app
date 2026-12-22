@@ -377,11 +377,8 @@ export const firstReferenceDependencyOrder = (
   return Object.freeze(ordered);
 };
 
-const outcomeSignature = (execution: InstantExecution): string =>
-  canonicalSerialize({
-    state: execution.state,
-    primitiveState: execution.primitiveState,
-    transactions: [
+const outcomeSignature = (execution: InstantExecution, includesFixedIncome = false): string => {
+  const transactions = [
       ...execution.cashPeriods,
       ...execution.investmentPeriods,
       ...execution.liabilityPeriods,
@@ -392,7 +389,11 @@ const outcomeSignature = (execution: InstantExecution): string =>
         type: transaction.type,
         date: transaction.date,
         legs: transaction.legs,
-      })),
+      }));
+  return canonicalSerialize({
+    state: execution.state,
+    primitiveState: execution.primitiveState,
+    transactions: includesFixedIncome ? transactions.map(canonicalSerialize).sort() : transactions,
     constraints: [...execution.cashPeriods, ...execution.liabilityPeriods]
       .flatMap((period) => period.constraintOutcomes)
       .map((outcome) => outcome),
@@ -403,6 +404,18 @@ const outcomeSignature = (execution: InstantExecution): string =>
       ),
     ] as readonly unknown[],
   });
+};
+
+// The period reports the closing BANK state, not the cash balance sampled
+// immediately after an individual pension receipt. Independent same-instant
+// Treasury receipts may change that sample without changing any posting.
+// Keep every other extension fact, including all funding and tax evidence.
+const fixedIncomeExtensionSignature = (facts: readonly HouseholdOperationFacts[]): readonly string[] =>
+  facts.map(fact => {
+    if (fact.cash === undefined) return canonicalSerialize(fact);
+    const { endingCash: _endingCash, ...cash } = fact.cash;
+    return canonicalSerialize({ ...fact, cash });
+  }).sort();
 
 /** The authoritative PR20 execution path: one state/runtime stream and one commit per month. */
 const runCompiledHouseholdProjectionInternal = (
@@ -1049,11 +1062,13 @@ const runCompiledHouseholdProjectionInternal = (
               group.some((item) => item.id === edge.after),
           );
           const candidates = performance.measure("engine.schedule_contention", () => linearizations(group, groupEdges));
+          const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation => operation.loan.originalSource !== undefined &&
             group.some(item => item.id === operation.descriptor.id)).map(operation => operation.descriptor.id));
           const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork ? outcomeSignature(preview) :
-            canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview),
-              ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: preview.extensionFacts } : {}) });
+            canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview, includesFixedIncome),
+              ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: includesFixedIncome
+                ? fixedIncomeExtensionSignature(preview.extensionFacts) : preview.extensionFacts } : {}) });
           performance.counters({ referenceContentionPreviews: candidates.length });
           const previews = performance.measure("engine.schedule_contention", () => candidates.map((candidate) =>
             executeAt(

@@ -16,7 +16,11 @@ const physicalCoupon = fixture("physical-coupon", false, physicalOwner), physica
 const missingCpi = fixture("physical-no-cpi", false, physicalOwner);
 missingCpi.cpi = { ...missingCpi.cpi, payload: { ...missingCpi.cpi.payload, observations: [] } };
 const workerOriginal = fixture("worker-coupon", false, workerOwner);
-registerFixedIncomeTipsPublishers(publishers([physicalCoupon, physicalMaturity, missingCpi, workerOriginal]));
+let workerCpiWithdrawn = false;
+const physicalPublishers = publishers([physicalCoupon, physicalMaturity, missingCpi, workerOriginal]);
+const cpiPublisher = physicalPublishers.cpi!;
+registerFixedIncomeTipsPublishers({ ...physicalPublishers, cpi: { ...cpiPublisher, read: query =>
+  workerCpiWithdrawn && query.sourceId === workerOriginal.cpi.sourceId ? undefined : cpiPublisher.read(query) } });
 const physicalBank = bankPublisher("tips-physical-bank", physicalOwner.householdId, physicalOwner.personId);
 const workerBank = bankPublisher("tips-worker-bank", workerOwner.householdId, workerOwner.personId, workerOwner.bankAccountId);
 const physical = (original: Originals, value: string) => {
@@ -133,10 +137,28 @@ describe("canonical TIPS physical posting", () => {
     for (const original of [physicalCoupon, missingCpi]) {
       const { state, selection, run } = physical(original, "1000");
       const before = canonicalSerialize(state);
-      const result = applyFixedIncomeEventAtomically(state, { ...selection, bank: { publisherId: "unavailable", sourceId: "absent" } }, run);
+      const selected = original === missingCpi ? selection : { ...selection, bank: { publisherId: "unavailable", sourceId: "absent" } };
+      const result = applyFixedIncomeEventAtomically(state, selected, run);
       expect(result.status).toBe("incomplete");
       expect(canonicalSerialize(state)).toBe(before);
     }
+  });
+
+  it("reobserves the TIPS CPI publisher after the selected-evidence callback and on warm and cold archive restore", () => {
+    const run = workerRun({ family: "tips", binding: pin(workerOriginal), bank: workerBank.address },
+      "1000", "1000", "2025-08-01", "2026-01-01", "2026-03-01", "2026-02-01");
+    if (run.response.outcome !== "result" || !("points" in run.response.result)) throw new Error("TIPS worker forecast unavailable");
+    const replay = run.response.result.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.replayArtifact as { basis: unknown };
+    const transported = structuredClone(replay.basis);
+    const restored = restoreHouseholdForecastEvidence(transported, run.model);
+    expect(restored.periods.at(-1)!.cash).toEqual(money("35.40"));
+    expect(restoreHouseholdForecastEvidence(transported, run.model)).toBe(restored);
+    try {
+      expect(workerMonthly(run, () => { workerCpiWithdrawn = true; })).toMatchObject({ outcome: "error" });
+      expect(workerCpiWithdrawn).toBe(true);
+      expect(() => restoreHouseholdForecastEvidence(transported, run.model)).toThrow();
+      expect(() => restoreHouseholdForecastEvidence(structuredClone(transported), run.model)).toThrow();
+    } finally { workerCpiWithdrawn = false; }
   });
 
   it("rejects a previously released incomplete worker result when its BANK source becomes available", () => {

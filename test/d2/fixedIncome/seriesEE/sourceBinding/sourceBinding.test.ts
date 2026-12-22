@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { bindSeriesEESources, eeOriginalIdentity, eeRequestDigest, type EEBinding, type EEOriginal } from "../../../../../src/simulation/d2/fixedIncome/seriesEE/sourceBinding/index.js";
 import type { EERequest, EESource } from "../../../../../src/simulation/d2/fixedIncome/seriesEE/index.js";
 import { canonicalSerialize } from "../../../../../src/simulation/run.js";
@@ -12,7 +12,7 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { recognizeFixedIncomeTaxEconomics, taxBalanceIds } from "../../../../../src/simulation/tax/participant.js";
 import { householdEvidenceProof } from "../../../../../src/application/mortgageChartData.js";
 import { forecastTransportCounters } from "../../../../../src/application/performance.js";
-import { addPersonalObject, type JsonObject } from "../../../../../src/application/personalMvp.js";
+import { addPersonalObject, type JsonObject, type PersonalDraft } from "../../../../../src/application/personalMvp.js";
 import { calculationFingerprint } from "../../../../../src/application/interactiveForecast.js";
 import { executeForecastWorkerRequest } from "../../../../../ui/forecast/execute.js";
 import { registerRestoredReplayAdmission, runCompiledHouseholdProjection, runHouseholdForecastSummary, type HouseholdKernelParticipant } from "../../../../../src/simulation/householdExecution.js";
@@ -337,11 +337,14 @@ describe("Series EE retained original history through the ordinary worker", () =
       expect(restoreHouseholdForecastEvidence(transported, model, observer)).toBe(cold);
       const warmReads = reads - baselineReads - coldReads;
       expect(measurements.map(measurement => measurement.cache)).toEqual(["cold", "warm"]);
-      const { checkpointRecordChanges } = measurements[0]!;
+      const { checkpointRecordChanges, checkpointIndexNodesVisited } = measurements[0]!;
       expect(checkpointRecordChanges).toBeGreaterThan(0);
+      expect(checkpointIndexNodesVisited).toBeDefined();
+      expect(measurements[0]!.checkpointFullStateMaterializations ?? 0).toBe(0);
       const transport = forecastTransportCounters(result);
       expect(transport.sharedReplayProofCount).toBe(1);
       const sample = { reads, baselineReads, coldReads, warmReads, checkpointRecordChanges: checkpointRecordChanges!,
+        checkpointIndexNodesVisited: checkpointIndexNodesVisited!,
         consumedOriginalBytes, distinctOriginalBytes: [...sizes.values()].reduce((sum, size) => sum + size, 0),
         archiveBytes: new TextEncoder().encode(artifact.encoded).length, transportBytes: transport.portableSectionsBytesAfter! };
       console.info("Synthetic EE source history", JSON.stringify({ count, ...sample }));
@@ -349,14 +352,14 @@ describe("Series EE retained original history through the ordinary worker", () =
       expect(sample.consumedOriginalBytes).toBeGreaterThanOrEqual(sample.distinctOriginalBytes);
       return sample;
     });
-    for (const metric of ["reads", "baselineReads", "coldReads", "warmReads", "checkpointRecordChanges", "archiveBytes", "transportBytes"] as const) {
+    for (const metric of ["reads", "baselineReads", "coldReads", "warmReads", "checkpointRecordChanges", "checkpointIndexNodesVisited", "archiveBytes", "transportBytes"] as const) {
       expect(samples[2]![metric], metric).toBeLessThanOrEqual(samples[1]![metric] * 2.5);
     }
   });
 });
 
 describe("source-qualified combined Treasury and retirement BANK contention", () => {
-  it("uses the same-instant coupon, redemption and pension to fund an ordinary expense with SSA in the same household", () => {
+  function jointScenario() {
     installPensionPublishers({ months: [1] });
     const base = pensionForecastRequest(1, true);
     const treasury = { householdId: household, personId: person(), bankAccountId: bank(), wrapperId: uuid(710), holdingId: uuid(711) };
@@ -387,7 +390,7 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     const events: FixedIncomeSelection[] = [{ family: "tips", binding: pinTips(tips), bank: jointBank.address },
       { family: "series_ee", publisherId: "joint-ee-original", bank: jointBank.address, binding: { ...pin(ee),
         identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } } }];
-    let model = addPersonalObject(base.model, "Account", treasury.wrapperId, { name: "Treasury holdings", owner_id: person(),
+    let model: PersonalDraft = addPersonalObject(base.model, "Account", treasury.wrapperId, { name: "Treasury holdings", owner_id: person(),
       account_type: "taxable_brokerage", tax_treatment: "taxable", opening_date: openingAt, opening_balance: "0" });
     for (const [selection, value, basis, acquired] of [[events[0]!, "1000", "1000", "2025-07-15"], [events[1]!, "103.03", "100", issueMonth]] as const) {
       const identity = selection.binding.identity;
@@ -407,24 +410,46 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
       cashFlow: { ...originalCompiler.cashFlow!, asOf: openingAt }, investments: { ...originalCompiler.investments!, asOf: openingAt },
       liabilities: { ...originalCompiler.liabilities!, asOf: openingAt }, contentionPolicy: { id: "joint-treasury-funding", version: "1" as const,
         rules: [{ before: "fixed_income:occurrence", after: "cash_expense_settlement" }, { before: "pension:payment", after: "cash_expense_settlement" }] } };
+    const expenseFirstCompiler = { ...compiler, contentionPolicy: { id: "joint-treasury-expense-first", version: "1" as const,
+      rules: compiler.contentionPolicy.rules.map(({ before, after }) => ({ before: after, after: before })) } };
     const request = { ...base.request, compiler };
     const runContext = createRunContext({ runId: runId(request.runIdentity), scenarioId: domainId("scenario", uuid(6)),
       asOf: instant("2026-02-01T00:00:00.000Z"), dataCutoff: instant("2026-02-01T00:00:00.000Z"),
       simulationStart: instant("2026-01-01T00:00:00.000Z"), simulationEnd: instant("2026-02-01T00:00:00.000Z"), baseCurrency: USD });
+    return { base, model, compiler, expenseFirstCompiler, request, runContext, treasury, eeOwner, jointBank, ee, tips };
+  }
+  let joint: ReturnType<typeof jointScenario>;
+  beforeAll(() => { joint = jointScenario(); });
+
+  it("uses the same-instant coupon, redemption and pension to fund an ordinary expense with SSA in the same household", () => {
+    const { model, compiler, runContext, treasury, eeOwner, ee, tips } = joint;
     const compiled = compileHouseholdKernelForRun(model, compiler, runContext);
     if (compiled.status !== "compiled") throw new Error(compiled.diagnostics.map(row => `${row.code}: ${row.message}`).join(", "));
     const tipsIdentity = tips.security.identity;
-    expect(lotId).not.toBe(tipsIdentity.lotId);
-    expect(basisId).not.toBe(tipsIdentity.basisId);
+    expect(ee.request.lot.lotId).not.toBe(tipsIdentity.lotId);
+    expect(ee.request.lot.basisId).not.toBe(tipsIdentity.basisId);
+    expect(compiled.value.executable.reconciledOpeningState.accounts[bank()]!.cash).toEqual(money("5000"));
+    expect(compiled.value.executable.reconciledOpeningState.accounts[bank(4)]!.cash).toEqual(money("0"));
+    const expenseAt = instant("2026-01-15T00:00:00.000Z");
+    const expenseClaimId = `obligation:recognition:expense:${uuid(713)}:${expenseAt}`;
     const input = { compiled: compiled.value.executable, runContext };
     const detail = runCompiledHouseholdProjection(input), independent = reference(input);
     const summary = runHouseholdForecastSummary({ kernel: compiled.value.kernel, overlay: compiled.value.executable, runContext });
-    expect(detail.periods).toHaveLength(1);
+    expect(detail.periods, canonicalSerialize(detail.diagnostics)).toHaveLength(1);
     expect(canonicalSerialize(detail.periods[0]!.transactions)).toBe(canonicalSerialize(independent.periods[0]!.transactions));
     expect(canonicalSerialize(detail.state)).toBe(canonicalSerialize(independent.state));
     expect(canonicalSerialize(detail.state)).toBe(canonicalSerialize(summary.state));
     expect(detail.state.accounts[bank()]!.cash).toEqual(money("47.99"));
     expect(detail.state.accounts[bank(4)]!.cash).toEqual(money("1200"));
+    expect(detail.state.obligations[expenseClaimId]).toMatchObject({ originalAmount: money("6250"), outstandingAmount: money("0"),
+      settlementIds: [`settlement:${expenseClaimId}`] });
+    expect(detail.periods[0]!.cashFlow!.expenseCashSettlement).toEqual(money("6250"));
+    expect(detail.periods[0]!.liquidityShortfalls).toEqual([]);
+    const credits = detail.periods[0]!.transactions.flatMap(tx => tx.legs.filter(leg => leg.type === "cash" && leg.accountId === bank() && leg.posting === "debit")
+      .map(leg => ({ at: tx.date, amount: leg.amount.amount.toString() })));
+    expect(credits).toHaveLength(3);
+    expect(credits.every(credit => credit.at === expenseAt)).toBe(true);
+    expect(credits.map(credit => credit.amount).sort()).toEqual(["10.4", "103.03", "1184.56"].sort());
     expect(detail.state.positions[treasury.holdingId]!.carryingValue).toEqual(money("1040"));
     expect(detail.state.positions[treasury.holdingId]!.fixedIncome!.basis).toEqual(money("1040"));
     expect(detail.state.positions[eeOwner.holdingId]!.quantity.amount.isZero()).toBe(true);
@@ -436,12 +461,57 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
       expect(result.outputCapabilities?.netWorth?.status).toBe("incomplete");
       expect(result.outputCapabilities?.netWorth?.diagnostics.some(row => row.category === "fixed_income_residence_mismatch")).toBe(true);
     }
-    const expenseFirst = compileHouseholdKernelForRun(model, { ...compiler, contentionPolicy: { ...compiler.contentionPolicy,
-      rules: compiler.contentionPolicy.rules.map(({ before, after }) => ({ before: after, after: before })) } }, runContext);
+  });
+
+  it.each(["same-instant expense first", "expense one day before funding"] as const)("retains the unpaid expense and exact funding evidence for %s", order => {
+    const { model, compiler, expenseFirstCompiler, runContext } = joint;
+    const earlier = order === "expense one day before funding";
+    const expenseAt = instant(earlier ? "2026-01-14T00:00:00.000Z" : "2026-01-15T00:00:00.000Z");
+    const expenseClaimId = `obligation:recognition:expense:${uuid(713)}:${expenseAt}`;
+    const expenseModel: PersonalDraft = earlier ? { ...model, objects: { ...model.objects,
+      Expense: model.objects.Expense!.map(item => ({ ...(item as JsonObject), start_date: expenseAt.slice(0, 10) })) } } : model;
+    const expenseFirst = compileHouseholdKernelForRun(expenseModel, earlier ? compiler : expenseFirstCompiler, runContext);
     if (expenseFirst.status !== "compiled") throw new Error("Combined expense-first compiler unavailable");
-    const late = runCompiledHouseholdProjection({ compiled: expenseFirst.value.executable, runContext });
-    expect(late.state.accounts[bank()]!.cash).toEqual(money("6297.99"));
-    expect(late.periods[0]!.liquidityShortfalls).toHaveLength(1);
+    const input = { compiled: expenseFirst.value.executable, runContext };
+    const late = runCompiledHouseholdProjection(input), independent = reference(input);
+    const summary = runHouseholdForecastSummary({ kernel: expenseFirst.value.kernel, overlay: input.compiled, runContext });
+    for (const result of [late, independent, summary]) {
+      expect(result.periods, canonicalSerialize(result.diagnostics)).toHaveLength(1);
+      expect(result.state.accounts[bank()]!.cash).toEqual(money("6297.99"));
+      expect(result.state.accounts[bank(4)]!.cash).toEqual(money("1200"));
+      expect(result.state.obligations[expenseClaimId]).toMatchObject({ originalAmount: money("6250"), outstandingAmount: money("6250"), settlementIds: [] });
+      expect(result.periods[0]!.liquidityShortfalls).toEqual([expect.objectContaining({ claimId: expenseClaimId,
+        evaluatedAt: expenseAt, requestedAmount: money("6250"), fundedAmount: money("5000"), shortfallAmount: money("1250") })]);
+      expect(result.periods[0]!.constraintOutcomes).toContainEqual(expect.objectContaining({ claimId: expenseClaimId,
+        evaluatedAt: expenseAt, status: "unfunded", acceptedAmount: money("0") }));
+    }
+    for (const result of [late, independent]) {
+      expect(result.periods[0]!.cashFlow!.expenseCashSettlement).toEqual(money("0"));
+      expect(result.periods[0]!.transactions.filter(tx => tx.id === `tx:recognition:recognition:expense:${uuid(713)}:${expenseAt}`)).toHaveLength(1);
+      expect(result.periods[0]!.transactions.some(tx => tx.id === `tx:settlement:${expenseClaimId}`)).toBe(false);
+    }
+    expect(summary.periods[0]!.expenseCashSettlement).toEqual(money("0"));
+    expect(canonicalSerialize(late.periods[0]!.transactions)).toBe(canonicalSerialize(independent.periods[0]!.transactions));
+    expect(canonicalSerialize(late.state)).toBe(canonicalSerialize(independent.state));
+    expect(canonicalSerialize(late.state)).toBe(canonicalSerialize(summary.state));
+  });
+
+  it("rolls back the joint period when no policy resolves materially different funding outcomes", () => {
+    const { model, compiler, runContext } = joint;
+    const compiled = compileHouseholdKernelForRun(model, { ...compiler, contentionPolicy: { id: "joint-treasury-unordered", version: "1", rules: [] } }, runContext);
+    if (compiled.status !== "compiled") throw new Error("Unordered joint Treasury compiler unavailable");
+    const input = { compiled: compiled.value.executable, runContext };
+    for (const result of [runCompiledHouseholdProjection(input), reference(input),
+      runHouseholdForecastSummary({ kernel: compiled.value.kernel, overlay: input.compiled, runContext })]) {
+      expect(result.status).toBe("incomplete");
+      expect(result.diagnostics.some(row => row.code === "HOUSEHOLD_CONTENTION_UNRESOLVED")).toBe(true);
+      expect(result.periods).toHaveLength(0);
+      expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(input.compiled.reconciledOpeningState));
+    }
+  });
+
+  it("publishes the joint worker forecast, restores its archive and rejects a revoked BANK original", () => {
+    const { base, model, request, jointBank } = joint;
     const response = executeForecastWorkerRequest({ ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, { now: () => 0 });
     expect(response).toMatchObject({ outcome: "result", result: { requiresBenefitSourceObservation: true, requiresFixedIncomeSourceObservation: true } });
     if (response.outcome !== "result" || !("points" in response.result)) throw new Error("Combined Treasury worker forecast unavailable");
@@ -454,6 +524,25 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     jointBank.withdraw();
     try { expect(() => restoreHouseholdForecastEvidence(structuredClone(proof), model)).toThrow(); }
     finally { jointBank.restore(); }
+  });
+
+  it("preserves the expense-first shortfall across the worker and cold archive boundary", () => {
+    const { base, model, expenseFirstCompiler } = joint;
+    const request = { ...base.request, compiler: expenseFirstCompiler };
+    const response = executeForecastWorkerRequest({ ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, { now: () => 0 });
+    if (response.outcome !== "result" || !("points" in response.result)) throw new Error("Expense-first Treasury worker forecast unavailable");
+    const expenseAt = instant("2026-01-15T00:00:00.000Z");
+    const claimId = `obligation:recognition:expense:${uuid(713)}:${expenseAt}`;
+    const point = response.result.points[0]!;
+    expect(point.cash).toEqual({ amount: "7497.99", currency: "USD" });
+    expect(point.liquidityShortfalls).toEqual([expect.objectContaining({ claimId, evaluatedAt: expenseAt,
+      requestedAmount: { amount: "6250", currency: "USD" }, fundedAmount: { amount: "5000", currency: "USD" },
+      shortfallAmount: { amount: "1250", currency: "USD" } })]);
+    const proof = householdEvidenceProof(response.result.points);
+    const restored = restoreHouseholdForecastEvidence(structuredClone(proof), model);
+    expect(restored.periods[0]!.liquidityShortfalls).toEqual([expect.objectContaining({ claimId, evaluatedAt: expenseAt,
+      requestedAmount: money("6250"), fundedAmount: money("5000"), shortfallAmount: money("1250") })]);
+    expect(restored.periods[0]!.expenseCashSettlement).toEqual(money("0"));
   });
 });
 

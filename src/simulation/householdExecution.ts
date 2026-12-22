@@ -429,29 +429,35 @@ const policyPrecedes = (
     after.operationClass,
   );
 
-const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeState, visited?: (nodes: number) => void): string =>
-  canonicalSerialize({
+const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeState, visited?: (nodes: number) => void,
+  includesFixedIncome = false): string => {
+  const detailedWitnesses = [
+    ...execution.additionalFacts,
+    ...execution.cashPeriods,
+    ...execution.investmentPeriods,
+    ...execution.liabilityPeriods,
+  ].flatMap(period => period.transactions ?? []).map(transaction => canonicalSerialize({
+    id: transaction.id,
+    type: transaction.type,
+    date: transaction.date,
+    legs: transaction.legs,
+  }));
+  const summaryFacts = includesFixedIncome ? execution.additionalFacts.filter(fact => fact.summary !== undefined) : [
+    ...execution.additionalFacts.filter(fact => fact.summary?.cash !== undefined),
+    ...execution.additionalFacts.filter(fact => fact.summary?.investment !== undefined),
+    ...execution.additionalFacts.filter(fact => fact.summary?.debt !== undefined),
+  ];
+  const transactions = detailedWitnesses.concat(summaryFacts.flatMap(fact => fact.summary!.evidence.witnesses));
+  // Independent Treasury and retirement receipts can commute at one instant.
+  // The committed journal is ordered by transaction identity; compare every
+  // exact witness while keeping actual funding outcomes and state in the key.
+  if (includesFixedIncome) transactions.sort();
+  return canonicalSerialize({
     runtime: operationRuntime(execution.state),
     state: opening === undefined ? execution.state : authoritativeStateChangesSince(execution.state, opening,
       (left, right) => left === right || canonicalSerialize(left) === canonicalSerialize(right), visited),
     primitiveState: execution.primitiveState,
-    transactions: [
-      ...execution.additionalFacts,
-      ...execution.cashPeriods,
-      ...execution.investmentPeriods,
-      ...execution.liabilityPeriods,
-    ]
-      .flatMap((period) => period.transactions ?? [])
-      .map((transaction) => canonicalSerialize({
-        id: transaction.id,
-        type: transaction.type,
-        date: transaction.date,
-        legs: transaction.legs,
-      })).concat([
-        ...execution.additionalFacts.filter(fact => fact.summary?.cash !== undefined),
-        ...execution.additionalFacts.filter(fact => fact.summary?.investment !== undefined),
-        ...execution.additionalFacts.filter(fact => fact.summary?.debt !== undefined),
-      ].flatMap(fact => fact.summary!.evidence.witnesses)),
+    transactions,
     constraints: [...execution.cashPeriods, ...execution.liabilityPeriods, ...execution.additionalFacts]
       .flatMap((period) => period.constraintOutcomes ?? [])
       .map((outcome) => outcome).concat(execution.additionalFacts.flatMap(fact =>
@@ -465,6 +471,7 @@ const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeSt
       ...execution.additionalFacts.flatMap<LiquidityShortfall | VerticalSlice4LiquidityShortfall>(fact => fact.summary?.cash?.liquidityShortfalls ?? fact.summary?.debt?.liquidityShortfalls ?? []),
     ] as readonly unknown[],
   });
+};
 
 /** The authoritative PR20 execution path: one state/runtime stream and one commit per month. */
 const runCompiledHouseholdProjectionInternal = (
@@ -1022,6 +1029,7 @@ const runCompiledHouseholdProjectionInternal = (
               group.some((item) => item.id === edge.after),
           );
           const groupIds = new Set(group.map(item => item.id));
+          const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation =>
             operation.loan.originalSource !== undefined && groupIds.has(operation.descriptor.id)).map(operation => operation.descriptor.id));
           const contracts = group.map(item => prepared.operations.commutativity(item,
@@ -1042,7 +1050,7 @@ const runCompiledHouseholdProjectionInternal = (
             // Keep one complete comparison encoding for all their branches.
             const signature = (execution: InstantExecution) => {
               const outcome = outcomeSignature(execution, participants.length === 0 ? candidateState : undefined,
-                nodes => performance.counters({ contentionStateIndexNodesVisited: nodes }));
+                nodes => performance.counters({ contentionStateIndexNodesVisited: nodes }), includesFixedIncome);
               return execution.debitDenials.size === 0 ? outcome : canonicalSerialize({ denials: [...execution.debitDenials].sort(), outcome });
             };
             try {
