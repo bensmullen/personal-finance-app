@@ -1,0 +1,42 @@
+name: Native Codex review-to-fix pilot
+
+on:
+  issue_comment:
+    types: [created, edited]
+
+# The workflow can only post a canned PR comment on a deliberately opted-in,
+# nonfinancial docs pilot. It cannot write code or modify branch refs.
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+concurrency:
+  group: native-autofix-pilot-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  attempt-native-fix:
+    if: >-
+      github.repository == 'bensmullen/personal-finance-app' &&
+      github.event.issue.pull_request != null &&
+      github.event.comment.user.login == 'chatgpt-codex-connector[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify pilot gate offline
+        run: node --test tools/codex/review-fix-pilot.test.mjs
+      - name: Examine authenticated native review and request one pilot fix
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Testing only: this native comment may not activate from a GitHub
+          # Actions bot account. Success is not assumed until proven.
+          PFM_AUTOFIX_PILOT_POST: 'true'
+        run: node tools/codex/review-fix-pilot.mjs
