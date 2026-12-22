@@ -7,7 +7,7 @@ on:
     paths:
       - .github/workflows/native-review-autofix-pilot.yml
       - tools/codex/review-fix-pilot.mjs
-      - tools/codex/review-fix-pilot.test.mjs
+      - tools/codex/review-fix-pilot.checks.mjs
 
 # This pilot has no permission to modify branch refs or merge anything.
 concurrency:
@@ -29,7 +29,7 @@ jobs:
         with:
           node-version: 22
       - name: Test native review-to-fix admission and negative cases
-        run: node --test tools/codex/review-fix-pilot.test.mjs
+        run: node --test tools/codex/review-fix-pilot.checks.mjs
 
   attempt-native-fix:
     if: >-
@@ -52,7 +52,7 @@ jobs:
         with:
           node-version: 22
       - name: Verify pilot gate offline
-        run: node --test tools/codex/review-fix-pilot.test.mjs
+        run: node --test tools/codex/review-fix-pilot.checks.mjs
       - name: Examine authenticated native review and request one pilot fix
         env:
           GH_TOKEN: ${{ github.token }}
