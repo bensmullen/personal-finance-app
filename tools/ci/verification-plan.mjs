@@ -68,6 +68,17 @@ const full = (why) => {
 };
 
 for (const file of files) {
+  // Instruction delivery checks share the existing architecture job. Keep
+  // tooling selected as before; never let an AGENTS-only edit skip its budget.
+  if (/(^|\/)AGENTS(?:\.override)?\.md$/.test(file) ||
+      file === ".codex/config.toml" ||
+      file === "docs/development/agent-operating-policy.md" ||
+      file === "docs/development/repository-navigation.md" ||
+      file === "tools/validate-agent-navigation.mjs") {
+    gates.architecture = gates.tooling = true;
+    reason.add("agent instruction/navigation surface changed");
+    continue;
+  }
   if (/^src\/(simulation|primitives|rules|funding|accounting|statements|values|time|application\/compiler)\//.test(file) ||
       /^src\/(kernel|run|state|values|time|funding|accounting)\.ts$/.test(file) ||
       /^src\/application\/(householdProjection|performance)\.ts$/.test(file) ||
@@ -166,7 +177,7 @@ for (const file of files) {
     continue;
   }
   if (file.startsWith("ui/") || file.startsWith("app/")) {
-    gates.typecheck = gates.unit = gates.build = gates.e2e = true;
+    gates.architecture = gates.typecheck = gates.unit = gates.build = gates.e2e = true;
     reason.add("UI source changed");
     continue;
   }
