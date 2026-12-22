@@ -3,24 +3,44 @@ name: Native Codex review-to-fix pilot
 on:
   issue_comment:
     types: [created, edited]
+  pull_request:
+    paths:
+      - .github/workflows/native-review-autofix-pilot.yml
+      - tools/codex/review-fix-pilot.mjs
+      - tools/codex/review-fix-pilot.test.mjs
 
-# The workflow can only post a canned PR comment on a deliberately opted-in,
-# nonfinancial docs pilot. It cannot write code or modify branch refs.
-permissions:
-  contents: read
-  pull-requests: read
-  issues: write
-
+# This pilot has no permission to modify branch refs or merge anything.
 concurrency:
-  group: native-autofix-pilot-${{ github.event.issue.number }}
+  group: native-autofix-pilot-${{ github.event_name }}-${{ github.event.issue.number || github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
+  verify-offline:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Test native review-to-fix admission and negative cases
+        run: node --test tools/codex/review-fix-pilot.test.mjs
+
   attempt-native-fix:
     if: >-
+      github.event_name == 'issue_comment' &&
       github.repository == 'bensmullen/personal-finance-app' &&
       github.event.issue.pull_request != null &&
       github.event.comment.user.login == 'chatgpt-codex-connector[bot]'
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
     runs-on: ubuntu-latest
     timeout-minutes: 4
     steps:
@@ -36,7 +56,7 @@ jobs:
       - name: Examine authenticated native review and request one pilot fix
         env:
           GH_TOKEN: ${{ github.token }}
-          # Testing only: this native comment may not activate from a GitHub
-          # Actions bot account. Success is not assumed until proven.
+          # This native comment may not activate from a GitHub Actions bot.
+          # Treat posting and actual native repair as separate proof gates.
           PFM_AUTOFIX_PILOT_POST: 'true'
         run: node tools/codex/review-fix-pilot.mjs
