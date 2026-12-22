@@ -20,11 +20,16 @@ import { publishPremiumOriginal, request as premiumRequestFixture } from "../hou
 
 const cases = [{ months: 1, opening: "299.99", closing: "299.99" }, { months: 12, opening: "5000", closing: "1400" },
   { months: 24, opening: "10000", closing: "2800" }];
-const engineWork = new Map<number, Record<string, number>>();
-const applicationWork = new Map<number, Record<string, number>>();
 
 describe("Forward canonical health premium selection", () => {
-  it.each(cases)("posts $months months of independently quoted due amounts in both engines", ({ months, opening, closing }) => {
+  // Cache only completed, checked measurements. Each producer owns its source
+  // registration, and either the horizon case or the bounds case can request it first.
+  const engineSamples = new Map<number, Readonly<Record<string, number>>>();
+  const applicationSamples = new Map<number, Readonly<Record<string, number>>>();
+
+  function measureEngines({ months, opening, closing }: typeof cases[number]): Readonly<Record<string, number>> {
+    const cached = engineSamples.get(months);
+    if (cached !== undefined) return cached;
     const started = performance.now();
     const { model, request, context, payable, originalWork, sourceWork } = forwardFixture(months, opening, "engine");
     const end = context.simulationEnd;
@@ -48,12 +53,16 @@ describe("Forward canonical health premium selection", () => {
       expect(result.periods.flatMap(period => period.transactions).filter(tx => tx.type === "expense_settlement")).toHaveLength(months === 1 ? 0 : months);
     }
     const work = sourceWork();
-    engineWork.set(months, work);
     console.info("Forward health premium engine measurements", JSON.stringify({ months, ...work, ...originalWork,
       timingMs: { setupAndCompile: compiledAt - started, detail: detailAt - compiledAt, reference: referenceAt - detailAt } }));
-  });
+    const sample = Object.freeze(work);
+    engineSamples.set(months, sample);
+    return sample;
+  }
 
-  it.each(cases)("observes $months months of quoted premiums through application and selected evidence", ({ months, opening, closing }) => {
+  function measureApplication({ months, opening, closing }: typeof cases[number]): Readonly<Record<string, number>> {
+    const cached = applicationSamples.get(months);
+    if (cached !== undefined) return cached;
     const started = performance.now();
     const { model, request, originalWork, sourceWork } = forwardFixture(months, opening, "application");
     const setupAt = performance.now();
@@ -77,15 +86,37 @@ describe("Forward canonical health premium selection", () => {
     const work = { ...sourceWork(),
       workerRequestBytes: Buffer.byteLength(JSON.stringify(workerRequest)), workerResponseBytes: Buffer.byteLength(JSON.stringify(response)),
       proofBytes: transport.replayProofBytes!, transportBytes: transport.portableSectionsBytesAfter! };
-    applicationWork.set(months, work);
     console.info("Forward health premium source and transport measurements", JSON.stringify({ months, ...work,
       ...originalWork, requestBytes: Buffer.byteLength(JSON.stringify(request)), ...transport, restore: response.measurements?.restore,
       timingMs: { setup: setupAt - started, forecast: forecastAt - setupAt, evidence: evidenceAt - forecastAt } }));
+    const sample = Object.freeze(work);
+    applicationSamples.set(months, sample);
+    return sample;
+  }
+
+  it.each(cases)("posts $months months of independently quoted due amounts in both engines", testCase => {
+    measureEngines(testCase);
+  });
+
+  it.each(cases)("observes $months months of quoted premiums through application and selected evidence", testCase => {
+    measureApplication(testCase);
   });
 
   it("bounds source and selected monthly transport growth from 12 to 24 months", () => {
-    for (const work of [engineWork, applicationWork]) {
+    const engineWork = new Map(cases.map(testCase => [testCase.months, measureEngines(testCase)]));
+    const applicationWork = new Map(cases.map(testCase => [testCase.months, measureApplication(testCase)]));
+    for (const testCase of cases) {
+      expect(measureEngines(testCase)).toBe(engineWork.get(testCase.months));
+      expect(measureApplication(testCase)).toBe(applicationWork.get(testCase.months));
+    }
+    const sourceFields = ["issuerReads", "bankReads", "selectionReads", "frontierReads"];
+    const transportFields = [...sourceFields, "workerRequestBytes", "workerResponseBytes", "proofBytes", "transportBytes"];
+    for (const { work, fields } of [{ work: engineWork, fields: sourceFields }, { work: applicationWork, fields: transportFields }]) {
       expect([...work.keys()]).toEqual([1, 12, 24]);
+      for (const [months, sample] of work) {
+        expect(Object.keys(sample)).toEqual(fields);
+        for (const field of fields) expect(sample[field], `${months} months: ${field}`).toBeGreaterThanOrEqual(0);
+      }
       const twelve = work.get(12)!, twentyFour = work.get(24)!;
       for (const [field, baseline] of Object.entries(twelve)) {
         expect(baseline, field).toBeGreaterThan(0);
