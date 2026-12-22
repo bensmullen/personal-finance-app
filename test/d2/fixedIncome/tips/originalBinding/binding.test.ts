@@ -33,6 +33,7 @@ describe("canonical TIPS physical posting", () => {
     const result = applyFixedIncomeEventAtomically(state, selection, run);
     if (result.status !== "committed") throw new Error(result.code);
     expect(result.transactions).toHaveLength(2);
+    expect(result.transactions.map(tx => tx.type)).toEqual(["fixed_income_indexation", "fixed_income_computed_coupon"]);
     expect(result.transactions[0]!.legs.some(leg => leg.type === "cash")).toBe(false);
     expect(result.transactions[0]!.legs.find(leg => leg.type === "income")!.amount.equals(money("40"))).toBe(true);
     expect(result.transactions[1]!.legs.find(leg => leg.type === "cash")!.amount.equals(money("10.40"))).toBe(true);
@@ -64,12 +65,26 @@ describe("canonical TIPS physical posting", () => {
   });
 
   it("uses normal household scheduling in detail, summary and independent reference execution", () => {
-    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const { state, selection, run, position } = physical(physicalCoupon, "1000");
     const before = canonicalSerialize(state);
     const { optimized, independent, summary } = scheduledRuns(state, selection, run, "2026-03-01", 2);
     expect(optimized.periods.at(-1)!.netWorth.equals(money("1075.40"))).toBe(true);
     expect(summary.periods.at(-1)!.netWorth.equals(money("1075.40"))).toBe(true);
-    expect(optimized.periods.at(-1)!.transactions.map(tx => tx.type)).toEqual(["fixed_income_indexation", "fixed_income_computed_coupon"]);
+    // The source binder imposes indexation -> coupon in the atomic writer
+    // (asserted above). Both household executors publish their period journal
+    // in canonical date/transaction-ID order, including same-instant effects.
+    const journal = optimized.periods.at(-1)!.transactions;
+    expect(journal).toHaveLength(2);
+    expect(journal.map(tx => tx.id)).toEqual(journal.map(tx => tx.id).sort((a, b) => a.localeCompare(b)));
+    const indexation = journal.find(tx => tx.type === "fixed_income_indexation")!;
+    const coupon = journal.find(tx => tx.type === "fixed_income_computed_coupon")!;
+    expect(indexation.legs.some(leg => leg.type === "cash")).toBe(false);
+    expect(indexation.legs.find(leg => leg.type === "asset")!.amount).toEqual(money("40"));
+    expect(indexation.legs.find(leg => leg.type === "income")!.amount).toEqual(money("40"));
+    expect(coupon.legs.find(leg => leg.type === "cash")!.amount).toEqual(money("10.40"));
+    expect(coupon.legs.find(leg => leg.type === "income")!.amount).toEqual(money("10.40"));
+    expect(canonicalSerialize(independent.periods.at(-1)!.transactions)).toBe(canonicalSerialize(journal));
+    expect(optimized.state.positions[position]!.fixedIncome!.basis).toEqual(money("1040"));
     expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(optimized.state));
     for (const result of [optimized, independent, summary]) {
       expect(result.outputCapabilities?.netWorth?.status).toBe("incomplete");
@@ -77,7 +92,7 @@ describe("canonical TIPS physical posting", () => {
     }
     expect(canonicalSerialize(state)).toBe(before);
   });
-  it.each(["absent", "wrong"] as const)("refuses a %s canonical tax owner before household posting", taxOwner => {
+  it.each(["absent", "wrong", "wrong-household", "lookalike"] as const)("refuses a %s canonical tax owner before household posting", taxOwner => {
     const { state, selection, run } = physical(physicalCoupon, "1000");
     const before = canonicalSerialize(state);
     const executions = scheduledExecution(state, selection, run, "2026-03-01", 2, taxOwner);

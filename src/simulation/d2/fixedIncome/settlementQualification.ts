@@ -177,6 +177,17 @@ function observeTips(selection: Extract<FixedIncomeSelection, { family: "tips" }
   // subsequent opening. The event must first reconcile its complete economics.
   if (occurrence.coverage.some(row => ["indexation", "basis", "computed_coupon", "maturity"].includes(row.affectedOutput) && row.coverage === "incomplete"))
     return { code: "FIXED_INCOME_TIPS_ECONOMICS_INCOMPLETE", coverage: occurrence.coverage };
+  // The binder's proposal dependencies govern the atomic writer's order.
+  // In particular, coupon and maturity use principal after CPI indexation.
+  // Validate that order before compacting away the proposal dependencies.
+  const indexation = occurrence.economics.find(effect => effect.kind === "indexation");
+  const preceding = new Set<string>();
+  for (const effect of occurrence.economics) {
+    requireFact(effect.dependsOn.every(id => preceding.has(id)) &&
+      (effect.kind === "indexation" || indexation !== undefined && effect.dependsOn.includes(indexation.operationId)),
+    "FIXED_INCOME_TIPS_CAUSAL_ORDER_MISMATCH");
+    preceding.add(effect.operationId);
+  }
   return { facts: { identity: identityOf(occurrence.identity), instrumentId: occurrence.identity.issueId, securityId: occurrence.identity.securityId,
     purchaseDate: lot.purchaseDate, fundingAccountId: lot.fundingAccountId, destinationAccountId: lot.destination.accountId,
     openingAt: lot.opening.at, openingValue: lot.opening.carrying, openingBasis: lot.opening.basis,

@@ -15,8 +15,9 @@ import { forecastTransportCounters } from "../../../../../src/application/perfor
 import { addPersonalObject, type JsonObject } from "../../../../../src/application/personalMvp.js";
 import { calculationFingerprint } from "../../../../../src/application/interactiveForecast.js";
 import { executeForecastWorkerRequest } from "../../../../../ui/forecast/execute.js";
-import { runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../../src/simulation/householdExecution.js";
+import { registerRestoredReplayAdmission, runCompiledHouseholdProjection, runHouseholdForecastSummary, type HouseholdKernelParticipant } from "../../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import type { ReplayRestoreMeasurement } from "../../../../../src/simulation/r3/replayArtifact.js";
 import { createRunContext, runId } from "../../../../../src/simulation/run.js";
 import { domainId } from "../../../../../src/identity/index.js";
 import { fixture as tipsFixture, pin as pinTips, publishers as tipsPublishers } from "../../tips/originalBinding/fixtures.js";
@@ -77,7 +78,11 @@ const workerOriginal = original("worker-redemption", workerOwner);
 const eeBank = bankPublisher("ee-physical-bank", physicalEEOwner.householdId, physicalEEOwner.personId);
 const workerBank = bankPublisher("ee-worker-bank", workerOwner.householdId, workerOwner.personId, workerOwner.bankAccountId);
 const eePublisher = "physical-ee-issuer";
-registerFixedIncomeEEPublisher(eePublisher, id => [physicalOriginal, physicalAccrual, physicalBadQuote, physicalPrior, physicalPenalty, workerOriginal].find(item => item.sourceId === id));
+let workerIssuerWithdrawn = false;
+registerFixedIncomeEEPublisher(eePublisher, id => {
+  if (workerIssuerWithdrawn && id === workerOriginal.sourceId) return undefined;
+  return [physicalOriginal, physicalAccrual, physicalBadQuote, physicalPrior, physicalPenalty, workerOriginal].find(item => item.sourceId === id);
+});
 
 function physical(o: EEOriginal, opening = "100", previouslyRecognized = "0") {
   const { lot, period, effectiveAt, knownAt } = o.request;
@@ -146,7 +151,7 @@ describe("canonical Series EE physical posting", () => {
       expect(result.outputCapabilities?.netWorth?.diagnostics.some(row => row.category === "fixed_income_residence_mismatch")).toBe(true);
     }
   });
-  it.each(["absent", "wrong"] as const)("refuses a %s canonical tax owner before household redemption", taxOwner => {
+  it.each(["absent", "wrong", "wrong-household", "lookalike"] as const)("refuses a %s canonical tax owner before household redemption", taxOwner => {
     const { state, selection, run } = physical(physicalOriginal);
     const before = canonicalSerialize(state);
     const executions = scheduledExecution(state, selection, run, "2020-05-01", 4, taxOwner);
@@ -161,6 +166,31 @@ describe("canonical Series EE physical posting", () => {
       expect(result.state.liabilities[taxBalanceIds("US:FEDERAL", "2020").liabilityId]!.balance).toEqual(money("0.30"));
       expect(result.state.accounts[physicalEEOwner.bankAccountId]!.cash).toEqual(money("128.03"));
       expect(result.periods.at(-1)!.netWorth).toEqual(money("127.73"));
+    }
+  });
+  it("rejects a candidate whose BANK original is withdrawn by an external posting observer", () => {
+    const { state, selection, run } = physical(physicalOriginal);
+    const before = canonicalSerialize(state);
+    let observedRedemption = false;
+    const callback: HouseholdKernelParticipant = {
+      id: "external-ee-observer", version: "1", economicInputs: {},
+      prepare: () => ({ id: "external-ee-observer", operations: [] }),
+      observe: (descriptor, facts, runtime) => {
+        if (descriptor.operationClass === "fixed_income:occurrence" && facts.taxEconomics?.length) {
+          observedRedemption = true;
+          eeBank.withdraw();
+        }
+        return runtime;
+      },
+    };
+    const executions = scheduledExecution(state, selection, run, "2020-05-01", 4, "canonical", [callback]);
+    for (const execute of [executions.optimized, executions.summary]) {
+      observedRedemption = false;
+      try {
+        expect(execute).toThrow("FIXED_INCOME_COMMITTED_SOURCE_CHANGED");
+        expect(observedRedemption).toBe(true);
+        expect(canonicalSerialize(state)).toBe(before);
+      } finally { eeBank.restore(); }
     }
   });
   it("uses the ordinary production compiler and baseline worker with independently addressed EE", () => {
@@ -202,6 +232,17 @@ describe("canonical Series EE physical posting", () => {
       expect(canonicalSerialize(state)).toBe(restored);
     } finally { eeBank.restore(); }
   });
+  it.each(["lotId", "basisId"] as const)("rejects a second holding with the same canonical %s", field => {
+    const { state, selection, run, holdingId } = physical(physicalOriginal);
+    const position = state.positions[holdingId]!;
+    const duplicateId = domainId("position", "91000000-0000-4000-8000-000000000018");
+    state.positions[duplicateId] = { ...position, id: duplicateId, fixedIncome: { ...position.fixedIncome!,
+      lotId: field === "lotId" ? position.fixedIncome!.lotId : "different-lot",
+      basisId: field === "basisId" ? position.fixedIncome!.basisId : "different-basis" } };
+    const before = canonicalSerialize(state);
+    expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_DUPLICATE_LOT_OR_BASIS");
+    expect(canonicalSerialize(state)).toBe(before);
+  });
   it("rejects a previously incomplete redemption replay when the independent BANK admission changes", () => {
     const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = workerOriginal.request.lot;
     const selection: FixedIncomeSelection = { family: "series_ee", publisherId: eePublisher, bank: workerBank.address,
@@ -215,6 +256,26 @@ describe("canonical Series EE physical posting", () => {
       workerBank.restore();
       expect(workerMonthly(run)).toMatchObject({ outcome: "error" });
     } finally { workerBank.restore(); }
+  });
+  it("reobserves the EE issuer after the final selected-evidence callback and on warm and cold archive restore", () => {
+    const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = workerOriginal.request.lot;
+    const selection: FixedIncomeSelection = { family: "series_ee", publisherId: eePublisher, bank: workerBank.address,
+      binding: { ...pin(workerOriginal), identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } } };
+    const run = workerRun(selection, "100", "100", purchaseDate, "2020-01-01", "2020-05-01", "2020-04-01");
+    if (run.response.outcome !== "result" || !("points" in run.response.result)) throw new Error("EE worker forecast unavailable");
+    const proof = structuredClone(householdEvidenceProof(run.response.result.points));
+    const restored = restoreHouseholdForecastEvidence(proof, run.model);
+    expect(restored.periods.at(-1)!.cash).toEqual(money("128.03"));
+    expect(() => registerRestoredReplayAdmission(restored.replay, () => {})).toThrow("fixed-income history was not independently admitted");
+    expect(() => registerRestoredReplayAdmission(restored.replay, () => {}, {
+      state: restored.replay.kernel.executable.reconciledOpeningState,
+    })).toThrow("fixed-income history was not independently admitted");
+    try {
+      expect(workerMonthly(run, () => { workerIssuerWithdrawn = true; })).toMatchObject({ outcome: "error" });
+      expect(workerIssuerWithdrawn).toBe(true);
+      expect(() => restoreHouseholdForecastEvidence(proof, run.model)).toThrow();
+      expect(() => restoreHouseholdForecastEvidence(structuredClone(proof), run.model)).toThrow();
+    } finally { workerIssuerWithdrawn = false; }
   });
 });
 
@@ -267,19 +328,28 @@ describe("Series EE retained original history through the ordinary worker", () =
       if (!artifact) throw new Error("EE history replay evidence missing");
       expect(artifact.encoded).not.toContain(publication);
       const transported = structuredClone(artifact);
-      const cold = restoreHouseholdForecastEvidence(transported, model);
+      const baselineReads = reads;
+      const measurements: ReplayRestoreMeasurement[] = [];
+      const observer = { now: () => 0, record: (measurement: ReplayRestoreMeasurement) => { measurements.push(measurement); } };
+      const cold = restoreHouseholdForecastEvidence(transported, model, observer);
       expect(cold.periods.at(-1)!.investmentValue).toEqual(money(balances[count]!));
-      expect(restoreHouseholdForecastEvidence(transported, model)).toBe(cold);
+      const coldReads = reads - baselineReads;
+      expect(restoreHouseholdForecastEvidence(transported, model, observer)).toBe(cold);
+      const warmReads = reads - baselineReads - coldReads;
+      expect(measurements.map(measurement => measurement.cache)).toEqual(["cold", "warm"]);
+      const { checkpointRecordChanges } = measurements[0]!;
+      expect(checkpointRecordChanges).toBeGreaterThan(0);
       const transport = forecastTransportCounters(result);
       expect(transport.sharedReplayProofCount).toBe(1);
-      const sample = { reads, consumedOriginalBytes, distinctOriginalBytes: [...sizes.values()].reduce((sum, size) => sum + size, 0),
+      const sample = { reads, baselineReads, coldReads, warmReads, checkpointRecordChanges: checkpointRecordChanges!,
+        consumedOriginalBytes, distinctOriginalBytes: [...sizes.values()].reduce((sum, size) => sum + size, 0),
         archiveBytes: new TextEncoder().encode(artifact.encoded).length, transportBytes: transport.portableSectionsBytesAfter! };
       console.info("Synthetic EE source history", JSON.stringify({ count, ...sample }));
       expect(sample.reads).toBeGreaterThanOrEqual(count);
       expect(sample.consumedOriginalBytes).toBeGreaterThanOrEqual(sample.distinctOriginalBytes);
       return sample;
     });
-    for (const metric of ["reads", "archiveBytes", "transportBytes"] as const) {
+    for (const metric of ["reads", "baselineReads", "coldReads", "warmReads", "checkpointRecordChanges", "archiveBytes", "transportBytes"] as const) {
       expect(samples[2]![metric], metric).toBeLessThanOrEqual(samples[1]![metric] * 2.5);
     }
   });
@@ -294,7 +364,9 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     const tips = tipsFixture("joint-treasury", false, treasury, true);
     registerFixedIncomeTipsPublishers(tipsPublishers([tips]));
     const jointBank = bankPublisher("joint-treasury-bank", household, person(), bank(), "household");
-    const authoredEE = original("joint-treasury", eeOwner);
+    // These are two distinct independently owned lots and basis histories.
+    // Reusing the TIPS tag would falsely address the same lot and basis twice.
+    const authoredEE = original("joint-series-ee", eeOwner);
     const date = civilDate, issueMonth = date("2025-10-01"), openingAt = date("2026-01-01"), effectiveAt = date("2026-01-15");
     const legal = (value: EESource): EESource => ({ ...value, publishedAt: issueMonth, asOf: issueMonth,
       start: issueMonth, endExclusive: date("2028-01-01") });
@@ -341,6 +413,9 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
       simulationStart: instant("2026-01-01T00:00:00.000Z"), simulationEnd: instant("2026-02-01T00:00:00.000Z"), baseCurrency: USD });
     const compiled = compileHouseholdKernelForRun(model, compiler, runContext);
     if (compiled.status !== "compiled") throw new Error(compiled.diagnostics.map(row => `${row.code}: ${row.message}`).join(", "));
+    const tipsIdentity = tips.security.identity;
+    expect(lotId).not.toBe(tipsIdentity.lotId);
+    expect(basisId).not.toBe(tipsIdentity.basisId);
     const input = { compiled: compiled.value.executable, runContext };
     const detail = runCompiledHouseholdProjection(input), independent = reference(input);
     const summary = runHouseholdForecastSummary({ kernel: compiled.value.kernel, overlay: compiled.value.executable, runContext });
@@ -351,7 +426,16 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     expect(detail.state.accounts[bank()]!.cash).toEqual(money("47.99"));
     expect(detail.state.accounts[bank(4)]!.cash).toEqual(money("1200"));
     expect(detail.state.positions[treasury.holdingId]!.carryingValue).toEqual(money("1040"));
+    expect(detail.state.positions[treasury.holdingId]!.fixedIncome!.basis).toEqual(money("1040"));
     expect(detail.state.positions[eeOwner.holdingId]!.quantity.amount.isZero()).toBe(true);
+    expect(detail.state.positions[eeOwner.holdingId]!.fixedIncome!.basis).toEqual(money("0"));
+    // This fixture's issuer jurisdictions differ from the household's NY
+    // residence. Its exact independent BANK and position evidence remains
+    // valid, while after-tax net worth must retain the tax owner's diagnostic.
+    for (const result of [detail, independent, summary]) {
+      expect(result.outputCapabilities?.netWorth?.status).toBe("incomplete");
+      expect(result.outputCapabilities?.netWorth?.diagnostics.some(row => row.category === "fixed_income_residence_mismatch")).toBe(true);
+    }
     const expenseFirst = compileHouseholdKernelForRun(model, { ...compiler, contentionPolicy: { ...compiler.contentionPolicy,
       rules: compiler.contentionPolicy.rules.map(({ before, after }) => ({ before: after, after: before })) } }, runContext);
     if (expenseFirst.status !== "compiled") throw new Error("Combined expense-first compiler unavailable");
@@ -362,8 +446,11 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     expect(response).toMatchObject({ outcome: "result", result: { requiresBenefitSourceObservation: true, requiresFixedIncomeSourceObservation: true } });
     if (response.outcome !== "result" || !("points" in response.result)) throw new Error("Combined Treasury worker forecast unavailable");
     expect(response.result.points[0]).toMatchObject({ cash: { amount: "1247.99", currency: "USD" }, investmentValue: { amount: "1040", currency: "USD" } });
+    expect(response.result.points[0]!.outputCapabilities?.netWorth?.status).toBe("incomplete");
     const proof = householdEvidenceProof(response.result.points);
     expect(restoreHouseholdForecastEvidence(structuredClone(proof), model).periods[0]!.cash).toEqual(money("1247.99"));
+    expect(workerMonthly({ response, model, request })).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+      detail: { cashChange: "-3752.01", otherReceipts: "103.03" } });
     jointBank.withdraw();
     try { expect(() => restoreHouseholdForecastEvidence(structuredClone(proof), model)).toThrow(); }
     finally { jointBank.restore(); }

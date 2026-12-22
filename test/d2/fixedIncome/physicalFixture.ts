@@ -3,7 +3,7 @@ import { createAuthoritativeState, type FixedIncomePositionBasis } from "../../.
 import { registerHouseholdBankOriginalProvider, type HouseholdBankOriginal } from "../../../src/simulation/d2/integration/householdBank/index.js";
 import { createHouseholdFixedIncomeParticipant } from "../../../src/simulation/d2/fixedIncome/household.js";
 import type { FixedIncomeRunScope, FixedIncomeSelection } from "../../../src/simulation/d2/fixedIncome/settlementQualification.js";
-import { compileHouseholdKernel, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../src/simulation/householdExecution.js";
+import { compileHouseholdKernel, runCompiledHouseholdProjection, runHouseholdForecastSummary, type HouseholdKernelParticipant } from "../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPrimitiveRuntimeStateStore } from "../../../src/simulation/period.js";
 import { createRunContext } from "../../../src/simulation/run.js";
@@ -70,17 +70,20 @@ export function bankPublisher(publisherId: string, householdId: string, personId
 }
 
 export function scheduledExecution(state: ReturnType<typeof openingState>, selection: FixedIncomeSelection,
-  scope: FixedIncomeRunScope, end: string, executionMonths: number, taxOwner: "canonical" | "absent" | "wrong" | "qualified" = "canonical") {
+  scope: FixedIncomeRunScope, end: string, executionMonths: number,
+  taxOwner: "canonical" | "absent" | "wrong" | "wrong-household" | "lookalike" | "qualified" = "canonical",
+  additional: readonly HouseholdKernelParticipant[] = []) {
   const run = { ...scope, simulationEnd: instant(`${end}T00:00:00.000Z`) };
   const runContext = createRunContext({ ...run, baseCurrency: USD });
   const identity = selection.binding.identity;
+  const taxHousehold = taxOwner === "wrong-household" ? workerOwner.householdId : identity.householdId;
   const year = run.simulationStart.slice(0, 4), nextYear = String(Number(year) + 1);
   const account = domainId("account", physicalOwner.bankAccountId);
   const qualified = taxOwner === "qualified";
   const federal = taxRule(1, { jurisdiction: "US:FEDERAL", effectiveFrom: instant(`${year}-01-01T00:00:00.000Z`),
     effectiveUntil: instant(`${nextYear}-01-01T00:00:00.000Z`), income: { ...taxRule().income!, standardDeduction: money("0") } });
-  const tax = createHouseholdTaxParticipant({ catalog: qualified ? [federal] : [], ownerId: domainId("household", identity.householdId),
-    filingStatuses: { [year]: { householdId: identity.householdId, taxYear: year, status: "known", value: "single", sources: [] } },
+  const tax = createHouseholdTaxParticipant({ catalog: qualified ? [federal] : [], ownerId: domainId("household", taxHousehold),
+    filingStatuses: { [year]: { householdId: taxHousehold, taxYear: year, status: "known", value: "single", sources: [] } },
     benefitPeople: [{ personId: taxOwner === "wrong" ? workerOwner.personId : identity.personId, eligibility: [], residence: qualified ? [{
       effective_date: `${year}-01-01`, state_jurisdiction: selection.family === "tips" ? "US:synthetic" : "US:STATE",
       ...(selection.family === "tips" ? {} : { local_jurisdiction: "US:STATE:CITY" }),
@@ -88,7 +91,9 @@ export function scheduledExecution(state: ReturnType<typeof openingState>, selec
     ...(qualified ? { refundAccountId: account, fundingPolicy: createFundingPolicy({ id: fundingPolicyId("fixed-income-tax"),
       orderedSources: [{ kind: "cash_account", accountId: account }], allowPartial: false, insufficientFundsBehavior: "unfunded" }),
       settlements: [{ id: "fixed-income-federal-final", jurisdiction: "US:FEDERAL", taxYear: year, at: instant(`${nextYear}-04-15T00:00:00.000Z`) }] } : {}) });
-  const compiled = { participants: [createHouseholdFixedIncomeParticipant({ run, events: [selection] }), ...(taxOwner === "absent" ? [] : [tax])],
+  const selectedTax = taxOwner === "lookalike" ? { ...tax } : tax;
+  const compiled = { participants: [createHouseholdFixedIncomeParticipant({ run, events: [selection] }),
+    ...(taxOwner === "absent" ? [] : [selectedTax]), ...additional],
     reconciledOpeningState: state, reconciledPrimitiveState: createPrimitiveRuntimeStateStore({}),
     scenarioIdentity: run.scenarioId, executionMonths, scenarioBindings: {} };
   const optimized = () => runCompiledHouseholdProjection({ compiled, runContext });

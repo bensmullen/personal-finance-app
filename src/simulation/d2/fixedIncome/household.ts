@@ -19,7 +19,16 @@ export interface HouseholdFixedIncomeSelection {
 
 const owned = new WeakSet<object>();
 export const ownsHouseholdFixedIncome = (participant: object): boolean => owned.has(participant);
+const participantId = "d2_fixed_income";
 const codec = "d2-fixed-income/v1";
+export const claimsHouseholdFixedIncome = (participant: HouseholdKernelParticipant): boolean =>
+  participant.id === participantId || participant.portableCodec === codec;
+export function assertHouseholdFixedIncomeOperationOwner(participant: HouseholdKernelParticipant,
+  prepared: ReturnType<HouseholdKernelParticipant["prepare"]>): void {
+  if (!ownsHouseholdFixedIncome(participant) && prepared.operations.some(({ descriptor }) => descriptor.operationClass === "fixed_income:occurrence"))
+    throw new ValidationError({ severity: "error", code: "FIXED_INCOME_PARTICIPANT_OWNER_REQUIRED", entityType: "household_projection",
+      message: "Selected fixed-income originals require the source-owned participant." });
+}
 const eventAddress = (selection: FixedIncomeSelection) =>
   selection.family === "tips" ? selection.binding.event : selection.binding;
 const executionFailure = (eventId: string, message: string) => new ValidationError({
@@ -48,7 +57,7 @@ export function createHouseholdFixedIncomeParticipant(raw: HouseholdFixedIncomeS
     byMonth.set(month, rows);
     holdings.add(selection.binding.identity.holdingId);
   }
-  const id = "d2_fixed_income";
+  const id = participantId;
   const participant = Object.freeze({
     id, version: "fixed-income-household/v1", portableCodec: codec, economicInputs: input,
     prepare: (context, period, opening, _work, tier) => {

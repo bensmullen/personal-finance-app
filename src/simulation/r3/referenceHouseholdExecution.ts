@@ -13,7 +13,7 @@ import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, withFsaPayrollPredecessor } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
-import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
+import { assertHouseholdFixedIncomeOperationOwner, observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "../d2/integration/ssaMedicare/nonpaymentObservation.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -416,7 +416,7 @@ const runCompiledHouseholdProjectionInternal = (
   const observeBoundDebt = hasBoundConsumerDebt({ ...compiled,
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
   const requestedParticipants = [...(compiled.participants ?? []), ...(request.participants ?? [])];
-  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
+  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
     (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
@@ -424,6 +424,7 @@ const runCompiledHouseholdProjectionInternal = (
     if (observeBenefits) {
       observeHouseholdPensionSources(requestedParticipants, runContext);
       observeSsaNonpaymentSources(requestedParticipants, runContext);
+      observeHouseholdFixedIncomeSources(requestedParticipants, runContext, state);
     }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
   };
@@ -589,6 +590,7 @@ const runCompiledHouseholdProjectionInternal = (
             descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" || descriptor.operationClass === "fixed_income:occurrence")] : work, "detail");
         const prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
         if (prepared.id !== participant.id) throw new Error("HOUSEHOLD_PARTICIPANT_MISMATCH");
+        assertHouseholdFixedIncomeOperationOwner(participant, prepared);
         for (const operation of prepared.operations) {
           if (extensions.has(operation.descriptor.id)) throw new Error("HOUSEHOLD_WORK_PLAN_INVALID: duplicate operation");
           extensions.set(operation.descriptor.id, { ...operation, execute: (opening: OperationState, statuses: Map<string, string>) => {
