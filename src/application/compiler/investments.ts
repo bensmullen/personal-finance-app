@@ -34,6 +34,7 @@ import {
   Rate,
   RoundingPolicy,
   SHARE,
+  decimal,
   money,
   rateConvention,
 } from "../../values/index.js";
@@ -97,6 +98,7 @@ export interface InvestmentCompilerRequest {
   readonly transferInstructions: readonly InvestmentTransferExecutionInstruction[];
   readonly purchaseInstructions: readonly InvestmentPurchaseExecutionInstruction[];
   readonly scenarioId?: string;
+  readonly fixedIncomeHoldings?: readonly { readonly holdingId: string; readonly family: "tips" | "series_ee" }[];
 }
 
 export interface CompiledInvestments {
@@ -1075,11 +1077,16 @@ export const compileInvestments = (
     }
   }
 
+  const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
+  const fixedIncomeAccounts = new Set<string>();
   const inScopeInvestmentIds = new Set<string>();
   for (const [id, investment] of investments) {
     const account = accounts.get(String(investment.account_id).toLowerCase())!;
     const accountOwner = String(account.owner_id).toLowerCase();
-    if (accountOwner === ownerId || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
+    if (selectedFixedIncome.has(id) && household.value.memberIds.includes(accountOwner)) {
+      inScopeInvestmentIds.add(id);
+      fixedIncomeAccounts.add(String(investment.account_id).toLowerCase());
+    } else if (accountOwner === ownerId || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
     else if (accountOwner === household.value.householdId)
       return unsupportedResult(
         "HOUSEHOLD_OWNED_INVESTMENT_ACCOUNT_UNSUPPORTED",
@@ -1097,7 +1104,7 @@ export const compileInvestments = (
   const accountStates: AuthoritativeState["accounts"] = {};
   for (const id of [...referencedAccountIds].sort()) {
     const account = accounts.get(id)!;
-    if (String(account.owner_id).toLowerCase() !== ownerId && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
+    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
         `Participating Account ${id} must be owned by executionOwnerId.`,
@@ -1173,6 +1180,12 @@ export const compileInvestments = (
   const slots: string[] = [];
   for (const id of [...inScopeInvestmentIds].sort()) {
     const investment = investments.get(id)!;
+    const fixedIncome = selectedFixedIncome.get(id);
+    if (fixedIncome !== undefined && (investment.investment_type !== "bond" || investment.instrument_subtype !== fixedIncome ||
+        investment.return_model_id != null || purchaseTargets.has(id) || !decimal(String(investment.quantity)).equals(decimal("1"))))
+      return unsupportedResult("FIXED_INCOME_EXCLUSIVE_POSITION_REQUIRED",
+        "Selected fixed income requires a single canonical owned lot and its original issuer, without modeled returns or purchases.",
+        "Investment", id, "instrument_subtype");
     if (
       investment.expected_return !== undefined &&
       investment.expected_return !== null
@@ -1207,7 +1220,7 @@ export const compileInvestments = (
       investment.investment_type !== "equity" &&
       investment.investment_type !== "fund" &&
       !(investment.investment_type === "crypto" || investment.investment_type === "option" && investment.instrument_subtype === "long_equity_call" ||
-        investment.investment_type === "bond" && ["treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(investment.instrument_subtype)))
+        investment.investment_type === "bond" && (fixedIncome !== undefined || ["treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(investment.instrument_subtype))))
     )
       return unsupportedResult(
         "INVESTMENT_TYPE_UNSUPPORTED",
@@ -1278,6 +1291,9 @@ export const compileInvestments = (
         "return_model_id",
       );
   }
+  if ([...selectedFixedIncome.keys()].some(id => !positions[id]))
+    return unsupportedResult("FIXED_INCOME_HOLDING_REQUIRED", "Every selected original must address an owned opening Investment.",
+      "InvestmentCompilerRequest", undefined, "fixedIncomeHoldings");
   for (const item of request.transferInstructions)
     slots.push(`Transfer:${item.id.toLowerCase()}:schedule`);
   for (const item of request.purchaseInstructions)

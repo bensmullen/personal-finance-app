@@ -4,6 +4,127 @@ import { bindTipsOriginals, tipsRoleOriginalDigest, type TipsOriginalCode } from
 import { civilDate as date } from "../../../../../src/time/index.js";
 import { money, decimal } from "../../../../../src/values/index.js";
 import { fixture, pin, publishers, roles, source, type Originals } from "./fixtures.js";
+import { registerFixedIncomeTipsPublishers, type FixedIncomeSelection } from "../../../../../src/simulation/d2/fixedIncome/settlementQualification.js";
+import { applyFixedIncomeEventAtomically } from "../../../../../src/state/index.js";
+import { canonicalSerialize } from "../../../../../src/simulation/run.js";
+import { domainId } from "../../../../../src/identity/index.js";
+import { recognizeFixedIncomeTaxEconomics } from "../../../../../src/simulation/tax/participant.js";
+import { bankPublisher, openingState, runFor, scheduledRuns, workerOwner, workerRun, workerMonthly } from "../../physicalFixture.js";
+import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
+
+const physicalCoupon = fixture("physical-coupon"), physicalMaturity = fixture("physical-maturity", true);
+const missingCpi = fixture("physical-no-cpi");
+missingCpi.cpi = { ...missingCpi.cpi, payload: { ...missingCpi.cpi.payload, observations: [] } };
+const workerOriginal = fixture("worker-coupon", false, workerOwner);
+registerFixedIncomeTipsPublishers(publishers([physicalCoupon, physicalMaturity, missingCpi, workerOriginal]));
+const physicalBank = bankPublisher("tips-physical-bank", "hh", "alice");
+const workerBank = bankPublisher("tips-worker-bank", workerOwner.householdId, workerOwner.personId, workerOwner.bankAccountId);
+const physical = (original: Originals, value: string) => {
+  const binding = pin(original), { identity, event } = binding;
+  const state = openingState("alice", identity.holdingId, value, { family: "tips", householdId: "hh",
+    instrumentId: identity.issueId, securityId: identity.securityId, lotId: identity.lotId, basisId: identity.basisId, at: event.period.start, basis: money(value) });
+  const selection: FixedIncomeSelection = { family: "tips", binding, bank: physicalBank.address };
+  return { state, selection, run: runFor(event.period.start, event.effectiveAt, event.period.endExclusive), position: identity.holdingId };
+};
+
+describe("canonical TIPS physical posting", () => {
+  it("posts $40 noncash OID and $10.40 cash coupon in the same atomic occurrence", () => {
+    const { state, selection, run, position } = physical(physicalCoupon, "1000");
+    const result = applyFixedIncomeEventAtomically(state, selection, run);
+    if (result.status !== "committed") throw new Error(result.code);
+    expect(result.transactions).toHaveLength(2);
+    expect(result.transactions[0]!.legs.some(leg => leg.type === "cash")).toBe(false);
+    expect(result.transactions[0]!.legs.find(leg => leg.type === "income")!.amount.equals(money("40"))).toBe(true);
+    expect(result.transactions[1]!.legs.find(leg => leg.type === "cash")!.amount.equals(money("10.40"))).toBe(true);
+    expect(result.event.effects[0]!.taxCharacter[0]!.incomeCharacter).toBe("noncash_inflation_oid");
+    const tax = recognizeFixedIncomeTaxEconomics(result.event);
+    expect(tax.taxEconomics.map(row => row.income.taxableInterest.amount.toString())).toEqual(["40", "10.4"]);
+    expect(tax.taxEconomics.map(row => row.exemptStateLocalInterest!.amount.toString())).toEqual(["40", "10.4"]);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("35.40"))).toBe(true);
+    expect(state.positions[position]!.carryingValue.equals(money("1040"))).toBe(true);
+    expect(state.positions[position]!.fixedIncome!.basis!.equals(money("1040"))).toBe(true);
+    expect(Object.values(state.obligations)).toHaveLength(1);
+    expect(state.identities.recognitionIds).toHaveLength(2);
+    const before = canonicalSerialize(state);
+    expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow();
+    expect(canonicalSerialize(state)).toBe(before);
+  });
+
+  it("retires the deflated lot at $1000 par while separately paying $9.50", () => {
+    const { state, selection, run, position } = physical(physicalMaturity, "1100");
+    const result = applyFixedIncomeEventAtomically(state, selection, run);
+    if (result.status !== "committed") throw new Error(result.code);
+    expect(result.transactions[0]!.legs.some(leg => leg.type === "cash")).toBe(false);
+    expect(result.event.effects[2]!.cashDelta.equals(money("1000"))).toBe(true);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("1034.50"))).toBe(true);
+    expect(state.positions[position]!.quantity.amount.isZero()).toBe(true);
+    expect(state.positions[position]!.carryingValue.isZero()).toBe(true);
+    expect(state.positions[position]!.fixedIncome!.basis!.isZero()).toBe(true);
+    expect(result.event.coverage.find(row => row.affectedOutput === "federal_tax")!.coverage).toBe("incomplete");
+  });
+
+  it("uses normal household scheduling in detail, summary and independent reference execution", () => {
+    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const before = canonicalSerialize(state);
+    const { optimized, independent, summary } = scheduledRuns(state, selection, run, "2026-03-01", 2);
+    expect(optimized.periods.at(-1)!.netWorth.equals(money("1075.40"))).toBe(true);
+    expect(summary.periods.at(-1)!.netWorth.equals(money("1075.40"))).toBe(true);
+    expect(optimized.periods.at(-1)!.transactions.map(tx => tx.type)).toEqual(["fixed_income_indexation", "fixed_income_computed_coupon"]);
+    expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(optimized.state));
+    expect(canonicalSerialize(state)).toBe(before);
+  });
+  it("uses the ordinary production compiler and baseline worker with independently addressed TIPS", () => {
+    const run = workerRun({ family: "tips", binding: pin(workerOriginal), bank: workerBank.address },
+      "1000", "1000", "2025-08-01", "2026-01-01", "2026-03-01", "2026-02-01");
+    const { response, model } = run;
+    expect(response).toMatchObject({ outcome: "result", result: { requiresFixedIncomeSourceObservation: true } });
+    if (response.outcome !== "result" || !("points" in response.result)) throw new Error("TIPS worker forecast unavailable");
+    expect(response.result.points.at(-1)).toMatchObject({ cash: { amount: "35.4", currency: "USD" },
+      investmentValue: { amount: "1040", currency: "USD" } });
+    const replay = response.result.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.replayArtifact as { basis: unknown };
+    const restored = restoreHouseholdForecastEvidence(structuredClone(replay.basis), model);
+    expect(restored.periods.at(-1)!.cash.equals(money("35.40"))).toBe(true);
+    expect(workerMonthly(run)).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+      detail: { income: "10.4", deposited: "10.4", cashChange: "10.4", otherReceipts: "0" } });
+    try {
+      expect(workerMonthly(run, workerBank.withdraw)).toMatchObject({ outcome: "error" });
+    } finally { workerBank.restore(); }
+  });
+
+  it("refuses missing CPI and missing BANK permission without posting any effect", () => {
+    for (const original of [physicalCoupon, missingCpi]) {
+      const { state, selection, run } = physical(original, "1000");
+      const before = canonicalSerialize(state);
+      const result = applyFixedIncomeEventAtomically(state, { ...selection, bank: { publisherId: "unavailable", sourceId: "absent" } }, run);
+      expect(result.status).toBe("incomplete");
+      expect(canonicalSerialize(state)).toBe(before);
+    }
+  });
+
+  it("rolls back a staged coupon and indexation on final source withdrawal", () => {
+    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const before = canonicalSerialize(state);
+    physicalBank.withdrawAfterNextRead();
+    try {
+      expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_SOURCE_CHANGED_BEFORE_COMMIT");
+      expect(canonicalSerialize(state)).toBe(before);
+    } finally { physicalBank.restore(); }
+  });
+
+  it("refuses a mismatched canonical owner or alternate publisher version before moving cash", () => {
+    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const bank = state.accounts["wrapper-cash"]!;
+    state.accounts["wrapper-cash"] = { ...bank, ownerId: domainId("person", "other-owner") };
+    const before = canonicalSerialize(state);
+    expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_BANK_OWNER_MISMATCH");
+    expect(canonicalSerialize(state)).toBe(before);
+    if (selection.family !== "tips") throw new Error("Wrong synthetic source family");
+    const altered = { ...selection, binding: { ...selection.binding, originals: { ...selection.binding.originals,
+      cpi: { ...selection.binding.originals.cpi, version: "unpublished-version" } } } };
+    expect(applyFixedIncomeEventAtomically(state, altered, run).status).toBe("incomplete");
+    expect(canonicalSerialize(state)).toBe(before);
+  });
+});
 
 const bind = (o: Originals) => bindTipsOriginals([pin(o)], publishers([o]));
 const refused = (o: Originals, code: TipsOriginalCode) => {

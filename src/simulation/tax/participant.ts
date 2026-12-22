@@ -23,11 +23,46 @@ import { activeTaxFact, resolveTaxEligibility } from "./facts.js";
 import { TaxEconomicLedger } from "./economics.js";
 import { TaxDiagnosticLedger } from "./diagnostics.js";
 import { createTaxDiagnosticKey, taxBalanceIds, taxDiagnostic, taxOutputCapabilities, type CompiledTaxIncome, type HouseholdTaxInput, type RecognizedTaxEconomics, type TaxCapabilityDiagnostic, type PayrollWithholdingEvidence } from "./contracts.js";
+import type { QualifiedFixedIncomeEvent } from "../d2/fixedIncome/settlementQualification.js";
 export { taxBalanceIds } from "./contracts.js";
 
 const creditUnit = Unit.of("usd_tax_credit");
 const zero = () => Money.zero(USD);
 export const emptyTaxIncome = (): TaxIncomeFacts => Object.freeze({ wages: zero(), taxableInterest: zero(), ordinaryDividends: zero(), qualifiedDividends: zero(), shortTermGains: zero(), longTermGains: zero(), traditionalContributions: zero(), eligibleTraditionalDeduction: zero(), traditionalDistributions: zero(), traditionalDistributionBasisRecovered: zero(), rothContributions: zero(), rothDistributions: zero(), taxableRothDistributions: zero() });
+
+/** Tax owns the conversion from independently qualified instrument character
+ * to recognized annual economics. A redemption's BANK proceeds are never an
+ * income base. Missing law or unsupported signed adjustments remain incomplete. */
+export function recognizeFixedIncomeTaxEconomics(event: QualifiedFixedIncomeEvent): {
+  readonly taxEconomics: readonly RecognizedTaxEconomics[];
+  readonly taxDiagnostics: readonly TaxCapabilityDiagnostic[];
+} {
+  const taxEconomics: RecognizedTaxEconomics[] = [], taxDiagnostics: TaxCapabilityDiagnostic[] = [];
+  const at = instant(`${event.effectiveAt}T00:00:00.000Z`);
+  const residence = [event.stateJurisdiction, ...(event.localJurisdiction === undefined ? [] : [event.localJurisdiction])];
+  for (const coverage of event.coverage) {
+    if (coverage.affectedOutput.includes("tax") && coverage.coverage === "incomplete")
+      taxDiagnostics.push(taxDiagnostic("fixed_income_tax_character", coverage.diagnosticCode ?? "Fixed-income tax character is incomplete.",
+        undefined, event.occurrenceId));
+  }
+  if (event.taxBucket !== "taxable") return { taxEconomics, taxDiagnostics };
+  for (const effect of event.effects) {
+    const federal = effect.taxCharacter.find(fact => fact.jurisdiction === "US");
+    if (federal === undefined || federal.taxable.isZero()) continue;
+    if (federal.taxable.isNegative() && (event.family !== "tips" || federal.incomeCharacter !== "noncash_deflation_adjustment"))
+      throw new Error("FIXED_INCOME_UNQUALIFIED_SIGNED_INTEREST");
+    const localExempt = residence.every(jurisdiction => effect.taxCharacter.some(fact =>
+      fact.jurisdiction === jurisdiction && fact.taxable.isZero()));
+    if (!localExempt) taxDiagnostics.push(taxDiagnostic("fixed_income_state_local_character",
+      "Independent state and local Treasury interest treatment is required.", undefined, effect.claimId));
+    taxEconomics.push({ sourceId: effect.claimId, at, income: { ...emptyTaxIncome(), taxableInterest: federal.taxable },
+      fixedIncome: { family: event.family, personId: event.identity.personId, lotId: event.identity.lotId,
+        basisId: event.identity.basisId, character: federal.incomeCharacter },
+      ...(localExempt ? { exemptStateLocalInterest: federal.taxable } : {}), allocation: "1", traceRefs: [],
+      facts: { residenceJurisdictions: residence.map(jurisdictionKey), workJurisdictions: [], eligibility: {} } });
+  }
+  return { taxEconomics, taxDiagnostics };
+}
 const sumIncome = (inputs: readonly TaxIncomeFacts[]): TaxIncomeFacts => Object.freeze(Object.fromEntries(Object.keys(emptyTaxIncome()).map(key => [key, inputs.reduce((sum, input) => sum.plus(input[key as keyof TaxIncomeFacts]), zero())])) as unknown as TaxIncomeFacts);
 
 function niitBases(rule: TaxCoreRule, income: TaxIncomeFacts) {
@@ -251,9 +286,24 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
       if (facts.taxEconomics !== undefined || facts.taxDiagnostics !== undefined) {
         const year = descriptor.sequencingInstant.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
         const diagnostics = [...(facts.taxDiagnostics ?? [])];
-        for (const economic of facts.taxEconomics ?? []) if (economic.facts.residenceJurisdictions.length === 0 &&
+        const economics = (facts.taxEconomics ?? []).map(economic => {
+          if (!economic.fixedIncome || input.benefitPeople === undefined) return economic;
+          const person = input.benefitPeople.find(row => row.personId === economic.fixedIncome!.personId);
+          const date = economic.at.slice(0, 10);
+          const residence = person?.residence.find(row => activeTaxFact(row, date));
+          const jurisdictions = residence === undefined ? [] : [jurisdictionKey(residence.state_jurisdiction),
+            ...(residence.local_jurisdiction === undefined ? [] : [residence.local_jurisdiction])];
+          const residenceMatches = jurisdictions.length > 0 && canonicalSerialize(jurisdictions) === canonicalSerialize(economic.facts.residenceJurisdictions);
+          if (!residenceMatches)
+            diagnostics.push(taxDiagnostic("fixed_income_residence_mismatch", "Effective canonical residence must reconcile to the issuer's tax characterization.", undefined, economic.sourceId));
+          return { ...economic, facts: { ...economic.facts, residenceJurisdictions: residenceMatches ? jurisdictions : [],
+            eligibility: resolveTaxEligibility([...input.eligibility, ...(person?.eligibility ?? [])], date),
+            ...(residence?.municipality === undefined ? {} : { residenceMunicipality: residence.municipality }),
+            ...(residence?.psd_code === undefined ? {} : { residencePsdCode: residence.psd_code }) } };
+        });
+        for (const economic of economics) if (economic.facts.residenceJurisdictions.length === 0 &&
           Object.values(economic.income).some(value => !value.isZero())) diagnostics.push(taxDiagnostic("residence_jurisdiction_periods", "Supply effective residence tax facts for this operation.", undefined, economic.sourceId));
-        runtime = withYear(runtime, year, { ...prior, economics: prior.economics.with(facts.taxEconomics ?? []), diagnostics: prior.diagnostics.withoutSources(facts.resolvedTaxDiagnosticSourceIds ?? []).with(diagnostics) });
+        runtime = withYear(runtime, year, { ...prior, economics: prior.economics.with(economics), diagnostics: prior.diagnostics.withoutSources(facts.resolvedTaxDiagnosticSourceIds ?? []).with(diagnostics) });
       }
       if (descriptor.operationClass !== "cash_income_settlement") return runtime;
       const id = descriptor.id.split(":")[1]!;
@@ -308,7 +358,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
         finalSettlement !== undefined && other.settlement !== undefined && (other.settlement.priority ?? 0) < (finalSettlement.priority ?? 0)
       )).map(other => other.id);
       return { descriptor: { id, domain: "tax", operationClass: instruction === undefined ? "tax:close" : "tax:payment", sequencingInstant: at,
-        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa")).map(item => item.id),
+        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence")).map(item => item.id),
           ...(input.domainOperations ?? []).filter(item => period.start <= item.at && item.at <= at).map(item => "domain:" + item.id), ...sameInstantBefore],
         resourceAccesses: instruction === undefined && finalSettlement === undefined ? [] : [
           ...(input.fundingPolicy?.orderedSources ?? []).map(source => ({ kind: "account_cash" as const, accountId: source.accountId, mode: "consume" as const })),
@@ -467,6 +517,17 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               const compositeContributionIds = new Set(health.flatMap(h =>
                 (h.fsa?.contributions ?? (h.composite ? h.deduction?.contributions : undefined) ?? []).map(c => c.id)));
               let income = sumIncome(incomes);
+              const tipsInterest = new Map<string, Money>();
+              for (const [index, entry] of group.entries.entries()) {
+                if (entry.fixedIncome?.family !== "tips") continue;
+                const lot = entry.fixedIncome;
+                const key = canonicalSerialize([lot.personId, lot.lotId, lot.basisId]);
+                tipsInterest.set(key, (tipsInterest.get(key) ?? zero()).plus(incomes[index]!.taxableInterest));
+              }
+              if ([...tipsInterest.values()].some(amount => amount.isNegative())) {
+                diagnostics.push(taxDiagnostic("fixed_income_signed_interest", "Net negative annual TIPS interest requires independently sourced excess-deflation treatment.", group.jurisdiction));
+                continue;
+              }
               if (group.jurisdiction === "US:FEDERAL") {
                 const people = new Set(group.entries.map(entry => sources.get(entry.sourceId)?.ownerId));
                 const applicable = contributions.filter(entry => people.has(entry.personId));

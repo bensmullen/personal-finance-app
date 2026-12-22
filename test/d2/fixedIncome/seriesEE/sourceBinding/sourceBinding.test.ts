@@ -5,6 +5,11 @@ import type { EERequest, EESource } from "../../../../../src/simulation/d2/fixed
 import { canonicalSerialize } from "../../../../../src/simulation/run.js";
 import { civilDate } from "../../../../../src/time/index.js";
 import { decimal, money, RoundingPolicy } from "../../../../../src/values/index.js";
+import { registerFixedIncomeEEPublisher, type FixedIncomeSelection } from "../../../../../src/simulation/d2/fixedIncome/settlementQualification.js";
+import { applyFixedIncomeEventAtomically } from "../../../../../src/state/index.js";
+import { bankPublisher, openingState, runFor, scheduledRuns, workerOwner, workerRun, workerMonthly } from "../../physicalFixture.js";
+import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
+import { recognizeFixedIncomeTaxEconomics } from "../../../../../src/simulation/tax/participant.js";
 
 // Independently authored illustrative evidence; none of these are Treasury terms.
 const month = (n: number) => civilDate(`2020-${String(n + 1).padStart(2, "0")}-01`);
@@ -12,13 +17,14 @@ const publication = "SYNTHETIC_ORIGINAL_DOCUMENT_ONLY:" + "issuer appendix ".rep
 const source = (id: string, jurisdiction = "US"): EESource => ({ sourceId: id, ruleSnapshotId: `${id}:law`,
   ruleFamily: "series_ee", sourcePublication: publication, authority: "externally_verified", version: "illustration-1",
   publishedAt: month(0), asOf: month(0), jurisdiction, start: month(0), endExclusive: civilDate("2022-01-01"), projectionStatus: "verified" });
-const original = (id = "000"): EEOriginal => {
+const original = (id = "000", owner = { householdId: "house", personId: "original-owner", wrapperId: "wrapper",
+  holdingId: `holding:${id}`, bankAccountId: "wrapper-cash" }): EEOriginal => {
   const s = source(`evidence:${id}`);
   const request: EERequest = {
-    lot: { householdId: "house", personId: "original-owner", beneficiaryId: "beneficiary", holdingId: `holding:${id}`,
-      bondId: `bond:${id}`, lotId: `lot:${id}`, basisId: `basis:${id}`, wrapperId: "wrapper", taxBucket: "taxable",
+    lot: { householdId: owner.householdId, personId: owner.personId, beneficiaryId: "beneficiary", holdingId: owner.holdingId,
+      bondId: `bond:${id}`, lotId: `lot:${id}`, basisId: `basis:${id}`, wrapperId: owner.wrapperId, taxBucket: "taxable",
       stateJurisdiction: "US:STATE", localJurisdiction: "US:STATE:CITY", fundingAccountId: "purchase-bank",
-      destination: { accountId: "wrapper-cash", personId: "original-owner", wrapperId: "wrapper", kind: "wrapper_cash" },
+      destination: { accountId: owner.bankAccountId, personId: owner.personId, wrapperId: owner.wrapperId, kind: "wrapper_cash" },
       issueMonth: month(0), purchaseDate: month(0), acquisitionDate: month(0), face: money("200"), purchaseCost: money("100"),
       acquisitionCost: money("100"), treatment: "ordinary_original_owner", source: s,
       opening: { at: month(0), carrying: money("100"), purchaseBasis: money("100"), recognizedFederalInterest: money("0"),
@@ -40,6 +46,128 @@ const pin = (o: EEOriginal, occurrenceId = o.sourceId): EEBinding => ({ occurren
   action: o.request.action, effectiveAt: o.request.effectiveAt, knownAt: o.request.knownAt, period: o.request.period });
 const bind = (o: EEOriginal) => bindSeriesEESources([pin(o)], () => o);
 const changed = (o: EEOriginal, request: EERequest): EEOriginal => ({ ...o, request });
+
+const physicalOriginal = original("physical");
+const accrualOriginal = original("physical-accrual");
+const physicalAccrual = changed(accrualOriginal, { ...accrualOriginal.request, action: "valuation", effectiveAt: month(1) });
+const badQuote = original("physical-bad-quote");
+const physicalBadQuote = changed(badQuote, { ...badQuote.request,
+  redemptionQuote: { ...badQuote.request.redemptionQuote!, amount: money("103.04") } });
+const priorOriginal = original("physical-prior-recognition");
+const physicalPrior = changed(priorOriginal, { ...priorOriginal.request, period: { ...priorOriginal.request.period, start: month(1) },
+  lot: { ...priorOriginal.request.lot, opening: { ...priorOriginal.request.lot.opening, at: month(1), carrying: money("101"),
+    recognizedFederalInterest: money("1"), source: { ...priorOriginal.request.lot.opening.source, asOf: month(1) } } } });
+const penaltyOriginal = original("physical-forfeiture");
+const physicalPenalty = changed(penaltyOriginal, { ...penaltyOriginal.request, rule: { ...penaltyOriginal.request.rule!,
+  penalty: { ...penaltyOriginal.request.rule!.penalty, endExclusive: month(6) } },
+  redemptionQuote: { ...penaltyOriginal.request.redemptionQuote!, amount: money("102.01") } });
+const workerOriginal = original("worker-redemption", workerOwner);
+const eeBank = bankPublisher("ee-physical-bank", "house", "original-owner");
+const workerBank = bankPublisher("ee-worker-bank", workerOwner.householdId, workerOwner.personId, workerOwner.bankAccountId);
+const eePublisher = "physical-ee-issuer";
+registerFixedIncomeEEPublisher(eePublisher, id => [physicalOriginal, physicalAccrual, physicalBadQuote, physicalPrior, physicalPenalty, workerOriginal].find(item => item.sourceId === id));
+
+function physical(o: EEOriginal, opening = "100", previouslyRecognized = "0") {
+  const { lot, period, effectiveAt, knownAt } = o.request;
+  const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = lot;
+  const state = openingState(personId, holdingId, opening, { family: "series_ee", householdId,
+    instrumentId: bondId, lotId, basisId, at: period.start, basis: money("100"), previouslyRecognizedFederalInterest: money(previouslyRecognized), election: "redemption" });
+  const selection: FixedIncomeSelection = { family: "series_ee", publisherId: eePublisher, bank: eeBank.address,
+    binding: { ...pin(o), identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } } };
+  return { state, selection, run: runFor(period.start, knownAt, period.endExclusive), holdingId, effectiveAt };
+}
+
+describe("canonical Series EE physical posting", () => {
+  it("retires $100 basis and holding for $103.03 proceeds and $3.03 interest once", () => {
+    const { state, selection, run, holdingId } = physical(physicalOriginal);
+    const result = applyFixedIncomeEventAtomically(state, selection, run);
+    if (result.status !== "committed") throw new Error(result.code);
+    expect(result.transactions).toHaveLength(1);
+    expect(result.transactions[0]!.legs.find(leg => leg.type === "income")!.amount.equals(money("3.03"))).toBe(true);
+    expect(result.event.effects[0]!.taxCharacter.find(fact => fact.jurisdiction === "US")!.taxable.equals(money("3.03"))).toBe(true);
+    expect(recognizeFixedIncomeTaxEconomics(result.event).taxEconomics.map(row => row.income.taxableInterest.amount.toString())).toEqual(["3.03"]);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("128.03"))).toBe(true);
+    expect(state.positions[holdingId]!.fixedIncome!.basis!.isZero()).toBe(true);
+    expect(state.positions[holdingId]!.carryingValue.isZero()).toBe(true);
+    expect(state.positions[holdingId]!.quantity.amount.isZero()).toBe(true);
+    expect(Object.values(state.obligations)[0]!.originalAmount.equals(money("103.03"))).toBe(true);
+    const before = canonicalSerialize(state);
+    expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow();
+    expect(canonicalSerialize(state)).toBe(before);
+  });
+  it("accrues $1 without a BANK deposit or currently taxable redemption-election interest", () => {
+    const { state, selection, run, holdingId } = physical(physicalAccrual);
+    const { bank: _bank, ...noncash } = selection;
+    const result = applyFixedIncomeEventAtomically(state, noncash, run);
+    if (result.status !== "committed") throw new Error(result.code);
+    expect(result.transactions[0]!.legs.some(leg => leg.type === "cash")).toBe(false);
+    expect(result.event.effects[0]!.taxCharacter.find(fact => fact.jurisdiction === "US")!.taxable.isZero()).toBe(true);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("25"))).toBe(true);
+    expect(state.positions[holdingId]!.carryingValue.equals(money("101"))).toBe(true);
+    expect(state.positions[holdingId]!.fixedIncome!.basis!.equals(money("100"))).toBe(true);
+  });
+  it("recognizes only the $2.03 remainder of interest after $1 of prior recognized history", () => {
+    const { state, selection, run, holdingId } = physical(physicalPrior, "101", "1");
+    const posted = applyFixedIncomeEventAtomically(state, selection, run);
+    if (posted.status !== "committed") throw new Error(posted.code);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("128.03"))).toBe(true);
+    expect(state.positions[holdingId]!.fixedIncome!.basis!.isZero()).toBe(true);
+    expect(posted.event.effects[0]!.taxCharacter.find(fact => fact.jurisdiction === "US")!.taxable.equals(money("2.03"))).toBe(true);
+    expect(recognizeFixedIncomeTaxEconomics(posted.event).taxEconomics.map(row => row.income.taxableInterest.amount.toString())).toEqual(["2.03"]);
+    expect(posted.transactions[0]!.legs.find(leg => leg.type === "income")!.amount.equals(money("2.03"))).toBe(true);
+  });
+  it("physically settles $102.01 after the original issuer's early forfeiture", () => {
+    const { state, selection, run } = physical(physicalPenalty);
+    const posted = applyFixedIncomeEventAtomically(state, selection, run);
+    if (posted.status !== "committed") throw new Error(posted.code);
+    expect(state.accounts["wrapper-cash"]!.cash.equals(money("127.01"))).toBe(true);
+    expect(posted.event.effects[0]!.taxCharacter.find(fact => fact.jurisdiction === "US")!.taxable.equals(money("2.01"))).toBe(true);
+  });
+  it("settles the same original redemption in detail, summary and independent reference execution", () => {
+    const { state, selection, run } = physical(physicalOriginal);
+    const { optimized, independent, summary } = scheduledRuns(state, selection, run, "2020-05-01", 4);
+    expect(optimized.periods.at(-1)!.netWorth.equals(money("128.03"))).toBe(true);
+    expect(summary.periods.at(-1)!.netWorth.equals(money("128.03"))).toBe(true);
+    expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(optimized.state));
+  });
+  it("uses the ordinary production compiler and baseline worker with independently addressed EE", () => {
+    const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = workerOriginal.request.lot;
+    const selection: FixedIncomeSelection = { family: "series_ee", publisherId: eePublisher, bank: workerBank.address,
+      binding: { ...pin(workerOriginal), identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } } };
+    const run = workerRun(selection, "100", "100", purchaseDate, "2020-01-01", "2020-05-01", "2020-04-01");
+    const { response, model } = run;
+    expect(response).toMatchObject({ outcome: "result", result: { requiresFixedIncomeSourceObservation: true } });
+    if (response.outcome !== "result" || !("points" in response.result)) throw new Error("EE worker forecast unavailable");
+    expect(response.result.points.at(-1)).toMatchObject({ cash: { amount: "128.03", currency: "USD" },
+      investmentValue: { amount: "0", currency: "USD" } });
+    const replay = response.result.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.replayArtifact as { basis: unknown };
+    const restored = restoreHouseholdForecastEvidence(structuredClone(replay.basis), model);
+    expect(restored.periods.at(-1)!.cash.equals(money("128.03"))).toBe(true);
+    expect(workerMonthly(run)).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+      detail: { cashChange: "103.03", otherReceipts: "103.03", receipts: [expect.objectContaining({ label: "Series EE redemption proceeds", amount: "103.03" })] } });
+    try {
+      expect(workerMonthly(run, workerBank.withdraw)).toMatchObject({ outcome: "error" });
+    } finally { workerBank.restore(); }
+  });
+  it("rejects a cent quote discrepancy, mismatched canonical basis and withdrawn BANK", () => {
+    const mismatched = physical(physicalBadQuote);
+    expect(applyFixedIncomeEventAtomically(mismatched.state, mismatched.selection, mismatched.run).status).toBe("incomplete");
+    expect(mismatched.state.accounts["wrapper-cash"]!.cash.equals(money("25"))).toBe(true);
+    const { state, selection, run, holdingId } = physical(physicalOriginal);
+    const pos = state.positions[holdingId]!;
+    state.positions[holdingId] = { ...pos, fixedIncome: { ...pos.fixedIncome!, basis: money("100.01") } };
+    const before = canonicalSerialize(state);
+    expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_LOT_OR_BASIS_MISMATCH");
+    expect(canonicalSerialize(state)).toBe(before);
+    state.positions[holdingId] = pos;
+    const restored = canonicalSerialize(state);
+    eeBank.withdrawAfterNextRead();
+    try {
+      expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_SOURCE_CHANGED_BEFORE_COMMIT");
+      expect(canonicalSerialize(state)).toBe(restored);
+    } finally { eeBank.restore(); }
+  });
+});
 
 describe("independent original Series EE source binder", () => {
   it("re-reads publisher and emits exact conditional original-cost redemption character", () => {

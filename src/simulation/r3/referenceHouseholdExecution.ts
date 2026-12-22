@@ -13,6 +13,7 @@ import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, withFsaPayrollPredecessor } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "../d2/integration/ssaMedicare/nonpaymentObservation.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -482,7 +483,7 @@ const runCompiledHouseholdProjectionInternal = (
   const { verifyCommitted: verifyCommittedPremiums } = planPremiumGuardDispatch(participants,
     compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, () => {}, false);
   const ownsBenefit = (participant: HouseholdKernelParticipant) =>
-    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant);
+    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant);
   const hasBenefitWork = participants.some(ownsBenefit);
   const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork);
   const additional = medicare === undefined ? participants.filter(participant =>
@@ -585,7 +586,7 @@ const runCompiledHouseholdProjectionInternal = (
       try {
         const prepare = () => participant.prepare(periodContext, period, input,
           hasBenefitWork && isCanonicalTaxParticipant(participant) ? [...work, ...[...extensions.values()].map(operation => operation.descriptor).filter(descriptor =>
-            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare")] : work, "detail");
+            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" || descriptor.operationClass === "fixed_income:occurrence")] : work, "detail");
         const prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
         if (prepared.id !== participant.id) throw new Error("HOUSEHOLD_PARTICIPANT_MISMATCH");
         for (const operation of prepared.operations) {
@@ -1513,6 +1514,7 @@ export const runCompiledHouseholdProjection = (
   verifyConsumerDebtRelease?.();
   observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   observeHouseholdPensionSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeHouseholdFixedIncomeSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext, closingState ?? result.state);
   observeSsaNonpaymentSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   // After telemetry, release the actual indexed journal that produced the
   // public copy. Rebuilding its structural proof indexes would cold-import

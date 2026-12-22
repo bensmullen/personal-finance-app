@@ -11,12 +11,14 @@ export const source = (sourceId: string, at = "2025-01-01", jurisdiction = "US")
   publishedAt: date(at), asOf: date(at), start: date("2024-01-01"), endExclusive: date("2028-01-01"), jurisdiction, projectionStatus: "verified",
 });
 export type Originals = { [K in TipsOriginalRole]: TipsRoleOriginal<K> };
-export function fixture(tag = "000", maturity = false): Originals {
+export function fixture(tag = "000", maturity = false, owner = {
+  householdId: "hh", personId: "alice", wrapperId: "wrapper", holdingId: `holding:${tag}`, bankAccountId: "wrapper-cash",
+}): Originals {
   const at = date(maturity ? "2026-08-01" : "2026-02-01"), openingAt = date(maturity ? "2026-07-01" : "2026-01-01");
   const lot: TipsLot = {
-    householdId: "hh", personId: "alice", wrapperId: "wrapper", holdingId: `holding:${tag}`, lotId: `lot:${tag}`, basisId: `basis:${tag}`,
+    householdId: owner.householdId, personId: owner.personId, wrapperId: owner.wrapperId, holdingId: owner.holdingId, lotId: `lot:${tag}`, basisId: `basis:${tag}`,
     securityId: "security", issueId: "issue", taxBucket: "taxable", stateJurisdiction: "US:synthetic",
-    destination: { accountId: "wrapper-cash", personId: "alice", wrapperId: "wrapper", kind: "wrapper_cash" },
+    destination: { accountId: owner.bankAccountId, personId: owner.personId, wrapperId: owner.wrapperId, kind: "wrapper_cash" },
     issueDate: date("2025-08-01"), purchaseDate: date("2025-08-01"), maturityDate: date("2026-08-01"), purchaseKind: "issuance_at_par",
     fundingAccountId: "purchase-evidence", originalPrincipal: money("1000"), parAmount: money("1000"), fundingCost: money("1000"),
     denomination: "USD", annualCouponRate: decimal("0.02"), firstCouponDate: date("2026-02-01"), lastCouponDate: date("2026-08-01"),
@@ -42,7 +44,7 @@ export function fixture(tag = "000", maturity = false): Originals {
   const months = maturity ? [date("2026-04-01"), date("2026-05-01")] : [date("2025-10-01"), date("2025-11-01")];
   const payloads: TipsOriginalPayloads = {
     security: { complete: true, issues: [{ securityId, issueId, issueDate, maturityDate, annualCouponRate, firstCouponDate, lastCouponDate, couponDates, denomination }] },
-    terms: { complete: true, rules: [rule] }, ownership: { lot: owned, beneficialOwnerId: "alice", floorEligible: true },
+    terms: { complete: true, rules: [rule] }, ownership: { lot: owned, beneficialOwnerId: owner.personId, floorEligible: true },
     basis: { checkpointId: `checkpoint:${tag}`, status: "committed", opening },
     funding: { complete: true, entries: [{ operationId: `purchase:${tag}`, identity, accountId: lot.fundingAccountId,
       fundedAt: lot.purchaseDate, status: "posted", debit: money("1000"), acquisitionCredit: money("1000") }] },

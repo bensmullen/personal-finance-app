@@ -1,5 +1,5 @@
 import { domainId } from "../../../identity/index.js";
-import type { AuthoritativeState, HouseholdBankEventContext, HouseholdBankRoutePin } from "../../../state/index.js";
+import { registerFixedIncomePostingAuthority, type AuthoritativeState, type HouseholdBankEventContext, type HouseholdBankRoutePin } from "../../../state/index.js";
 import { civilDate, instant, type CivilDate } from "../../../time/index.js";
 import { Money, USD, money } from "../../../values/index.js";
 import { qualifyHouseholdBankRoute } from "../integration/householdBank/index.js";
@@ -88,6 +88,7 @@ export interface QualifiedFixedIncomeEvent {
   readonly family: FixedIncomeSelection["family"];
   readonly identity: FixedIncomeLotIdentity;
   readonly instrumentId: string;
+  readonly securityId?: string;
   readonly purchaseDate: CivilDate;
   readonly fundingAccountId: string;
   readonly destinationAccountId: string;
@@ -167,7 +168,7 @@ function observeTips(selection: Extract<FixedIncomeSelection, { family: "tips" }
   // subsequent opening. The event must first reconcile its complete economics.
   if (occurrence.coverage.some(row => ["indexation", "basis", "computed_coupon", "maturity"].includes(row.affectedOutput) && row.coverage === "incomplete"))
     return { code: "FIXED_INCOME_TIPS_ECONOMICS_INCOMPLETE", coverage: occurrence.coverage };
-  return { facts: { identity: identityOf(occurrence.identity), instrumentId: occurrence.identity.issueId,
+  return { facts: { identity: identityOf(occurrence.identity), instrumentId: occurrence.identity.issueId, securityId: occurrence.identity.securityId,
     purchaseDate: lot.purchaseDate, fundingAccountId: lot.fundingAccountId, destinationAccountId: lot.destination.accountId,
     openingAt: lot.opening.at, openingValue: lot.opening.carrying, openingBasis: lot.opening.basis,
     stateJurisdiction: lot.stateJurisdiction, taxBucket: lot.taxBucket, effects: occurrence.economics.map(compactEffect),
@@ -239,16 +240,26 @@ export function qualifyFixedIncomeEvent(raw: FixedIncomeSelection, run: FixedInc
   }
 }
 
-/** Candidate-local check shared by a future physical writer and compiler.
+/** Candidate-local check shared by the physical writer and compiler.
  * Neither the issuer opening nor a model balance can substitute for the actual
  * canonical position and owner. No writes occur here. */
 export function assertFixedIncomeEventPosition(event: QualifiedFixedIncomeEvent, state: AuthoritativeState): void {
   const { identity } = event;
   const account = state.accounts[identity.wrapperId];
   const position = state.positions[identity.holdingId];
-  requireFact(account?.kind === "brokerage" && account.ownerId === identity.personId && position?.accountId === identity.wrapperId &&
+  const lot = position?.fixedIncome;
+  requireFact(account?.kind === "brokerage" && event.taxBucket !== "tax_deferred" && account.ownerId === identity.personId && position?.accountId === identity.wrapperId &&
     position.quantity.amount.equals(money("1").amount) && position.carryingValue.equals(event.openingValue) &&
     position.price.equals(event.openingValue), "FIXED_INCOME_POSITION_OR_OWNER_MISMATCH");
+  requireFact(lot !== undefined && lot.family === event.family && lot.householdId === identity.householdId &&
+    lot.instrumentId === event.instrumentId && lot.securityId === event.securityId && lot.lotId === identity.lotId && lot.basisId === identity.basisId &&
+    lot.at === event.openingAt && same(lot.basis, event.openingBasis) &&
+    (event.family !== "series_ee" || (same(lot.previouslyRecognizedFederalInterest, event.previouslyRecognizedFederalInterest) &&
+      lot.election === event.election)), "FIXED_INCOME_LOT_OR_BASIS_MISMATCH");
+  requireFact(!Object.values(state.positions).some(other => other.id !== position.id && other.fixedIncome !== undefined &&
+    other.fixedIncome.householdId === identity.householdId &&
+    (other.fixedIncome.lotId === identity.lotId || other.fixedIncome.basisId === identity.basisId)),
+    "FIXED_INCOME_DUPLICATE_LOT_OR_BASIS");
   if (event.bank !== undefined) {
     const { context, pin } = event.bank;
     const destination = state.accounts[context.bankAccountId];
@@ -256,3 +267,5 @@ export function assertFixedIncomeEventPosition(event: QualifiedFixedIncomeEvent,
       destination.cash.currency.equals(USD), "FIXED_INCOME_BANK_OWNER_MISMATCH");
   }
 }
+
+registerFixedIncomePostingAuthority({ qualify: qualifyFixedIncomeEvent, assertPosition: assertFixedIncomeEventPosition });

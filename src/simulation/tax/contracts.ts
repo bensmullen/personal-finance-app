@@ -213,6 +213,9 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  /** Compact independently qualified instrument identity for annual signed OID reconciliation. */
+  readonly fixedIncome?: { readonly family: "tips" | "series_ee"; readonly personId: string; readonly lotId: string;
+    readonly basisId: string; readonly character: string };
   readonly exemptInterestForProvisionalIncome?: Money;
   readonly retirementBenefit?: { readonly kind: "ssa" | "pension"; readonly personId: string; readonly gross: Money;
     readonly basisRecovered?: Money; readonly basisLaw?: { readonly method: "simplified_method"; readonly ruleSnapshotId: string; readonly ruleVersion: string };
