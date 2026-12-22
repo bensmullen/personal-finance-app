@@ -29,8 +29,12 @@ describe('native review-to-fix MVP', () => {
     assert.equal(qualify(x).reason,'REVIEW_NOT_ACTIONABLE_AT_HEAD');
     x=caseData(); x.reviewComment.body=receipt('completed',head,false);
     assert.equal(qualify(x).reason,'REVIEW_NOT_ACTIONABLE_AT_HEAD');
-    x=caseData(); x.comments.push({body:'<!-- pfm-native-autofix-pilot:v1 head='+head+' -->'});
+    x=caseData(); x.comments.push({user:{login:'attacker',type:'User'}, body:commentBody(head)});
+    assert.equal(qualify(x).reason,'READY', 'spoofed duplicate must not suppress automation');
+    x=caseData(); x.comments.push({user:{login:'github-actions[bot]',type:'Bot'},body:commentBody(head)});
     assert.equal(qualify(x).reason,'ALREADY_REQUESTED');
+    x=caseData(); x.comments.push({user:{login:'github-actions[bot]',type:'Bot'},body:'<!-- pfm-native-autofix-pilot:v1 head='+head+' -->'});
+    assert.equal(qualify(x).reason,'READY', 'only an exact request suppresses another request');
   });
   it('rejects wrong bot, spoofed repo, fork, broad scope and nonopted in PRs', () => {
     for (const mutate of [
