@@ -52,4 +52,17 @@ control directory. The original signed envelope remains the authority. See
 for the binding and hold conditions. The foreground host composition and
 end-to-end acceptance evidence remain prerequisites to live qualification.
 
+The #369 follow-on exercises the existing composition using the native
+`workflow_run` publisher inputs and a bounded foreground wait for both the red
+and repaired green heads. See [execution evidence](execution.md#run-one-foreground-supervised-pilot).
+The offline evidence is eligible for independent selected-CI/source review
+(`EVIDENCE_READY` after those checks). `LIVE_ACTIVATION=NOT_QUALIFIED` until
+the operator and independent reviewer establish the actual signed host,
+separate permissions and principals, provider login, shared numeric GF-05
+allowance, receipt and stop/late-settlement evidence, and the PM approves the
+specific canary. GitHub event publication and foreground polling are distinct
+from a live push notification receiver. A native `/goal` thread alone has no
+qualified GitHub event delivery in this pilot. #368 and the P3/P4 gates remain
+as approved.
+
 Roll back to manual V3 bootstrap, read-only preflight and issue-pointer flow by setting the coordinator aside. Actions admins can separately disable **Ordinary CI review observation** if the observer needs rollback. The original full pilot acceptance remains applicable. [Original pilot acceptance](https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7536971474) · [Manual MVP contract](https://github.com/bensmullen/personal-finance-app/issues/369#issuecomment-7555160760)

@@ -269,12 +269,27 @@ it.each(["review_dispatch_association", "review_dispatch_roles", "review_dispatc
   expect(result).not.toHaveProperty("item");
 });
 
-it.each(["wrong-publisher-repo", "wrong-checkout", "wrong-archive-run", "wrong-parser", "wrong-issue"] as const)(
+it.each(["wrong-publisher-repo", "wrong-checkout", "wrong-archive-run", "wrong-parser", "wrong-issue",
+  "missing", "duplicate", "wrong-archive-head", "publisher-rerun"] as const)(
   "holds a foreign or substituted provider input (%s)", async (fault) => {
     const input = pinned();
     expect(await prepareReviewDispatch(input, authority(input), publisher(green, {}, { fault })))
       .toMatchObject({ status: "HELD", reason: "DISPATCH_INTAKE_HELD" });
   });
+
+it("holds a native publisher archive from the prior head even when a fresh publisher claims the new run", async () => {
+  const previous = await prepareReviewEvidence({ mode: "run", run: 23, attempt: 1 }, dispatchProvider({
+    red: true, explainedRed: true, candidate: { head: alternate, base, branch, runId: 23, runNumber: 10 },
+  }));
+  expect(previous.observation).toMatchObject({ head: alternate, run_id: 23, classification: "REVIEW_FAILURE" });
+  const input = pinned(green);
+  const read = publisher(previous);
+  const result = await prepareReviewDispatch(input, authority(input), read);
+  expect(result).toMatchObject({ status: "HELD", reason: "DISPATCH_INTAKE_HELD" });
+  expect(result).not.toHaveProperty("item");
+  expect(read.paths.filter((path) => path === "/observer-zip")).toHaveLength(1);
+  expect(read.methods.every((method) => method === "GET")).toBe(true);
+});
 
 it.each(["head", "base", "attempt"])("holds %s drift during intake", async (drift) => {
   const input = pinned();
