@@ -41,9 +41,11 @@ import { provenance, source as medicalSource } from "../fsaCash/scenario.js";
 
 import { id, start, payday, period, known, jurisdiction, employer, scope, scopeKey, gross, retirement, position, incomeId, expenseId, payable, recurrence, credit, transactionId, successorScope, successorYear, closeAt, medicalOriginals, medicalReadMeters, fixture } from "./payrollFixture.js";
 
-const compactGrowth = new Map<number, Record<string, number>>();
-
 describe("actual health FSA payroll", () => {
+  const compactCases = [[1, "990"], [12, "880"], [24, "760"]] as const;
+  // Retain only completed numeric measurements, never the live compact
+  // publisher, medical meter, indexed state, or restored checkpoint.
+  const compactSamples = new Map<number, Readonly<Record<string, number>>>();
   it.each([true, false])("posts the independently signed composed paycheck with person BANK=%s", ownBank => {
     const f = fixture(`439:route:${ownBank}`, ownBank);
     const actual = f.post();
@@ -304,7 +306,9 @@ describe("actual health FSA payroll", () => {
     expect(callbacks).toBeGreaterThan(0);
   });
 
-  it.each([[1, "990"], [12, "880"], [24, "760"]] as const)("records actual publisher and archive work for %s incremental funding/claim pairs", (count, remaining) => {
+  function measureCompact(count: number, remaining: string): Readonly<Record<string, number>> {
+    const cached = compactSamples.get(count);
+    if (cached !== undefined) return cached;
     const setupStarted = performance.now();
     const f = fixture(`439:source-work:${count}`, true, { lifecycle: true, measureSourceWork: true });
     const snapshot = snapshotAuthoritativeCheckpoint(f.opening);
@@ -412,7 +416,6 @@ describe("actual health FSA payroll", () => {
       postingArchiveBytes: Buffer.byteLength(canonicalSerialize(state.d2PostedTransactions)),
       deltaBytes: Buffer.byteLength(canonicalSerialize(delta)),
     };
-    compactGrowth.set(count, growth);
     console.info("FSA core source work", { count, setupSource, setup, incremental, afterRestore, medicalReads, indexedWork: work, growth,
       timingMs: { setup: setupMs, append: appendMs, restore: restoreMs, intrinsicLegacyMeasurement: intrinsicLegacyMeasurementMs }, intrinsicLegacyHistoryBytes });
     if (count === 1) {
@@ -426,10 +429,27 @@ describe("actual health FSA payroll", () => {
       expect(() => observeAuthoritativeSourceHistory(state, f.context)).toThrow();
       expect(() => createAuthoritativeState(materializeExecutionState(restored))).toThrow();
     }
+    const sample = Object.freeze(growth);
+    compactSamples.set(count, sample);
+    return sample;
+  }
+
+  it.each(compactCases)("records actual publisher and archive work for %s incremental funding/claim pairs", (count, remaining) => {
+    measureCompact(count, remaining);
   });
 
   it("bounds actual compact source and canonical archive growth across doubling", () => {
+    const compactGrowth = new Map(compactCases.map(([count, remaining]) => [count, measureCompact(count, remaining)]));
     expect([...compactGrowth.keys()]).toEqual([1, 12, 24]);
+    for (const [count, remaining] of compactCases) expect(measureCompact(count, remaining)).toBe(compactGrowth.get(count));
+    for (const [count, sample] of compactGrowth) {
+      expect(Object.keys(sample)).toEqual(["reads", "payrollRows", "receiptRows", "rawBytes", "uniqueRawBytes", "indexedEntries",
+        "indexedNodes", "restrictedArchiveBytes", "postingArchiveBytes", "deltaBytes"]);
+      for (const [metric, value] of Object.entries(sample)) expect(value, `${count} pairs: ${metric}`).toBeGreaterThanOrEqual(0);
+      // measureCompact checks exactly two indexed entries per pair before restore.
+      // This cumulative sample also includes the subsequent restore and source checks.
+      expect(sample.indexedEntries).toBeGreaterThanOrEqual(2 * count);
+    }
     const twelve = compactGrowth.get(12)!, twentyFour = compactGrowth.get(24)!;
     for (const [metric, baseline] of Object.entries(twelve)) {
       expect(baseline, metric).toBeGreaterThan(0);
