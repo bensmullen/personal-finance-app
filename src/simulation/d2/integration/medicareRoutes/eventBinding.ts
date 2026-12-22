@@ -40,6 +40,7 @@ type PartEvidence = Pick<MedicareRouteObligation, "claimId" | "evidenceDigest">;
 type EventIdentity = Pick<HouseholdBankEventContext, "eventId" | "eventAt" | "bankAccountId">;
 type SsaEvent = Omit<MedicareRouteSsaInstallment, "originalRef"> & EventIdentity & {
   readonly conditionalDeduction: Money;
+  readonly conditionalWithholding?: import("../../../../semantics/settlement.js").SsaPayableEvidence["taxWithholding"];
   readonly conditionalNet: Money;
   readonly deductions: readonly PartEvidence[];
 };
@@ -246,7 +247,7 @@ export function bindMedicareRouteEvents(input: MedicareRouteEventPlanInput, sour
   readonly document: MedicareRouteOriginalDocument;
   readonly obligations: readonly MedicareObligation[];
   readonly payments: ReadonlyMap<string, { readonly payment: CoordinatedPayableAward }>;
-}): MedicareRouteEventPlan {
+}, nativeWithholding?: ReadonlyMap<string, import("../../../../semantics/settlement.js").SsaPayableEvidence["taxWithholding"]>): MedicareRouteEventPlan {
   const { inventory, document } = source;
   const { original, evidenceTier, committed, postable, netCashCoverage, taxEffectsCoverage, householdTotal, excluded } = inventory;
   const { runId } = input;
@@ -299,9 +300,14 @@ export function bindMedicareRouteEvents(input: MedicareRouteEventPlanInput, sour
       return { claimId: row.claimId, evidenceDigest: row.evidenceDigest };
     }).sort((a, b) => compare(a.claimId, b.claimId));
     need(rows.size === 0 && exact(selection.grossAmount), "Complete positive SSA deduction set and exact gross required");
-    const conditionalNet = selection.grossAmount.minus(conditionalDeduction);
-    need(!conditionalNet.isNegative(), "SSA deduction exceeds independently reconstructed gross");
+    const withholding = nativeWithholding?.get(eventId);
+    need(nativeWithholding === undefined || withholding !== undefined && exact(withholding.amount) &&
+      withholding.payable.paymentId === selection.paymentClaimId && withholding.payable.recipientId === selection.recipientPersonId &&
+      withholding.payable.paymentAt === eventAt, "Exact native SSA withholding identity required");
+    const conditionalNet = selection.grossAmount.minus(conditionalDeduction).minus(withholding?.amount ?? money("0"));
+    need(!conditionalNet.isNegative(), "SSA deduction and withholding exceed independently reconstructed gross");
     return { ...selection, eventAt, eventId, bankAccountId: context.bankAccountId, conditionalDeduction, conditionalNet,
+      ...(withholding?.status === "verified_positive" ? { conditionalWithholding: withholding } : {}),
       deductions: selected };
   });
   need(installments.size === 0, "Missing expected SSA event");

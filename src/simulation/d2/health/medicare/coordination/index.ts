@@ -224,7 +224,7 @@ export function composeMedicareObligations(request: MedicareCoordinationRequest)
               || sources.some(s => s && (s.projectionStatus !== "verified" || s.jurisdiction !== "US" || s.asOf > installment.start))
               || months.length !== 1 || !payment || payment.recipientPersonId !== person || payment.coverage !== "complete"
               || payment.effectiveAt < period.start || payment.effectiveAt >= period.endExclusive
-              || !payment.grossAmount || !exact(payment.grossAmount) || !payment.grossAmount.isPositive()
+              || !payment.grossAmount || !exact(payment.grossAmount)
               || payment.grossAmount.amount.compare(amount.amount) < 0
               || payment.effectiveAt < b.effectiveAt || terms.length !== 1 || !term || term.benefitId !== route.benefitId
               || term.householdId !== p.householdId || term.coverageId !== b.coverageId || term.recipientId !== b.recipientId

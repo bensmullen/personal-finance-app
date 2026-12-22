@@ -109,6 +109,19 @@ describe("conditional SSA Medicare deduction proposals", () => {
     expect(proposal.terms.premium.source.version).toBe("synthetic-v1");
     expect(() => Reflect.apply(applySettlement, undefined, [b.claim, { ...proposal }])).toThrow();
   });
+  it("deducts independently stated positive income-tax withholding exactly once", () => {
+    const p = payable();
+    const positive: SsaPayableEvidence = { ...p, taxWithholding: { ...p.taxWithholding, status: "verified_positive",
+      jurisdiction: "US:FEDERAL", taxYear: "2026", payeeId: "synthetic-tax-authority", amount: money("100") } };
+    const result = group([request("part_b", "200", positive)], positive);
+    expect(result.deductionAmount.equals(money("200"))).toBe(true);
+    expect(result.conditionalNetPayable.equals(money("1200"))).toBe(true);
+    expect(result.committed).toBe(false);
+    expect(() => group([request("part_b", "1400.01", positive)], positive)).toThrow();
+    if (positive.taxWithholding.status !== "verified_positive") throw new Error("Expected positive withholding");
+    const wrongYear = { ...positive.taxWithholding, taxYear: "2025" };
+    expect(() => group([request("part_b", "200", positive)], { ...positive, taxWithholding: wrongYear })).toThrow();
+  });
 
   it("matches full base plus IRMAA without consuming source capacity", () => {
     const b = request("part_b", "80"), d = request("part_d", "120");

@@ -66,6 +66,25 @@ describe("T1A Phase A deterministic core (synthetic rules)", () => {
     expect(result.ordinaryTaxableBase.equals(money("11000"))).toBe(true);
     expect(calculate(taxInput({ rothDistributions: money("1000"), taxableRothDistributions: money("600") }, { basicDeductionElection: money("0") })).ordinaryTax.equals(money("60"))).toBe(true);
   });
+  it("uses sourced annual provisional-income thresholds and pension basis independently of withholding", () => {
+    const rule = taxRule(1, { jurisdiction: "US:FEDERAL", income: { ...taxRule().income!, retirementBenefits: {
+      pension: "gross_less_qualified_basis", socialSecurity: { lowerThreshold: money("1000"), higherThreshold: money("2000"),
+        provisionalBenefitFraction: Ratio.parse("0.5"), lowerInclusionFraction: Ratio.parse("0.25"),
+        higherInclusionFraction: Ratio.parse("0.6"), lowerTierCap: money("250") },
+    } } });
+    const retirementBenefits = { socialSecurityGross: money("2000"), pensionGross: money("800"),
+      pensionBasisRecovered: money("700"), provisionalIncomeAdjustments: money("0") };
+    const result = calculate(taxInput({ wages: money("1100") }, { retirementBenefits, withholding: money("10") }), rule);
+    expect(result.taxablePension!.equals(money("100"))).toBe(true);
+    expect(result.taxableSocialSecurity!.equals(money("370"))).toBe(true);
+    expect(result.totalLiability.equals(money("57"))).toBe(true);
+    expect(result.balanceDue.equals(money("47"))).toBe(true);
+    const { provisionalIncomeAdjustments: _adjustments, ...missingAdjustments } = retirementBenefits;
+    const { pensionBasisRecovered: _basis, ...missingBasis } = retirementBenefits;
+    for (const facts of [missingAdjustments, missingBasis])
+      expect(errorCode(() => calculate(taxInput({}, { retirementBenefits: facts }), rule))).toBe(issueCodes.ruleInputInvalid);
+    expect(errorCode(() => calculate(taxInput({}, { retirementBenefits }), taxRule(1, { jurisdiction: "US:FEDERAL" })))).toBe(issueCodes.ruleInputInvalid);
+  });
   it("applies wage caps per employee and combined additional-tax thresholds", () => {
     const rule = taxRule(1, { payroll: syntheticPayroll });
     for (const wage of ["99999", "100000", "100001"]) {

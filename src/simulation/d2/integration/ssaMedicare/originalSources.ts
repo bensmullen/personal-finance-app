@@ -47,6 +47,16 @@ function need(ok: boolean): asserts ok {
     entityType: "ssa_medicare_payment", message: "Independent original inventories must match the exact consumed A1/C2 event and cutoff" });
 }
 type OriginalObservation = Pick<RunContext, "asOf" | "dataCutoff">;
+export function observeSsaNonpayment(pin: SsaOriginalPin, context: OriginalObservation) {
+  need(adapter !== undefined && pin.dataCutoff === context.dataCutoff.slice(0, 10));
+  const sources = registeredSsaPublishers.get(pin.publisherId) ?? [];
+  const result = bindSsaOriginals({ householdId: pin.householdId, horizon: pin.eventPeriod,
+    knownAt: civilDate(context.asOf.slice(0, 10)), dataCutoff: pin.dataCutoff, pins: [pin] }, sources);
+  need(result.originals.length === 1 && result.coverage.length === 1 && !result.coverage[0]!.diagnosticCodes.length &&
+    same(result.coverage[0]!.period, pin.eventPeriod) && (result.coverage[0]!.coverage === "not_applicable" && result.installments.length === 0 ||
+      result.coverage[0]!.coverage === "conditional" && result.installments.length === 1 && result.installments[0]!.grossAmount.isZero()));
+  return result;
+}
 type Capture = <T>(key: string, read: () => T) => T;
 
 function trackReads(sources: SsaMedicareOriginalAdapter) {
@@ -239,7 +249,7 @@ export function reviewSsaMedicareOriginals(q: SsaMedicarePaymentFacts, cutoff?: 
   return {
     composition: value => {
       if (native) need(value.memberMonths.length === 1 && value.diagnostics.length === 0 &&
-        value.obligations.length === pins.irmaa.length && value.obligations.every(row => row.memberObligation.isPositive()));
+        value.obligations.length === pins.irmaa.length && value.obligations.every(row => !row.memberObligation.isNegative()));
       // Match the original producer result to each actual composed obligation,
       // including explicit zero surcharges, before any physical posting.
       for (const c of result.candidates) {

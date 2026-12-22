@@ -1,5 +1,5 @@
 import { sha256 } from "../../../../../rules/tax/t1b/contentIdentity.js";
-import { civilDate } from "../../../../../time/index.js";
+import { civilDate, instant } from "../../../../../time/index.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
 import { canonicalSerialize as key } from "../../../../run.js";
 import { calculateQuotedBenefits, type BenefitPeriod, type BenefitSource } from "../index.js";
@@ -35,7 +35,8 @@ function read(pin: PensionOriginalPin, claim: PensionOriginalClaim, request: Pen
   const ports = providers.filter(p => p.role === pin.role && p.publisherId === pin.publisherId);
   need(ports.length > 0, "MISSING_PROVIDER"); need(ports.length === 1, "UNQUALIFIED_INVENTORY");
   const query = immutableConfiguration({ role: pin.role, householdId: request.householdId,
-    entitlementId: claim.identity.entitlementId, knownAt: request.knownAt, dataCutoff: request.dataCutoff });
+    entitlementId: claim.identity.entitlementId, knownAt: request.knownAt, dataCutoff: request.dataCutoff,
+    ...(request.run === undefined ? {} : { run: request.run }) });
   let fetched: PensionOriginalInventory | undefined;
   try { fetched = ports[0]!.readOriginals(query); } catch { throw new Refused("ORIGINAL_UNAVAILABLE"); }
   need(Boolean(fetched), "ORIGINAL_UNAVAILABLE");
@@ -66,7 +67,8 @@ function read(pin: PensionOriginalPin, claim: PensionOriginalClaim, request: Pen
     o.payload.confirmations.length <= 1200 && o.payload.confirmations.every(c => Boolean(c) && typeof c === "object"), "INVALID_ORIGINAL");
   if (o.role === "history") need(Array.isArray(o.payload.installments) &&
     o.payload.installments.length <= 1200 && o.payload.installments.every(row => Boolean(row) && typeof row === "object"), "INVALID_ORIGINAL");
-  if (o.role === "legal") need(Array.isArray(o.payload.instructions) && o.payload.instructions.length <= 1200, "INVALID_ORIGINAL");
+  if (o.role === "legal") need(Array.isArray(o.payload.instructions) && o.payload.instructions.length <= 1200 &&
+    o.payload.instructions.every(row => row.basisRecoveries === undefined || Array.isArray(row.basisRecoveries) && row.basisRecoveries.length <= 1200), "INVALID_ORIGINAL");
   if (o.role === "plan") need(Array.isArray(o.payload.award.cola?.changes) &&
     o.payload.award.cola!.changes.length <= 1200, "INVALID_ORIGINAL");
   need(o.sourceId === pin.sourceId && o.version === pin.sourceVersion && o.originalId === pin.originalId &&
@@ -174,6 +176,12 @@ export function bindPensionOriginals(input: PensionBindingRequest,
   civilDate(request.knownAt); civilDate(request.dataCutoff); period(request.horizon);
   need(id(request.householdId) && request.dataCutoff <= request.knownAt && request.claims.length <= 64,
     "INVALID_ORIGINAL");
+  if (request.run !== undefined) {
+    instant(request.run.asOf); instant(request.run.dataCutoff);
+    need(id(request.run.runId) && id(request.run.scenarioId) && request.run.dataCutoff <= request.run.asOf &&
+      request.run.asOf.slice(0, 10) === request.knownAt && request.run.dataCutoff.slice(0, 10) === request.dataCutoff &&
+      same(request.run.horizon, request.horizon), "INVALID_ORIGINAL");
+  }
   const coverage: PensionBindingResult["coverage"][number][] = [];
   const intents: PensionBindingResult["intents"][number][] = [];
   const refs = new Map<string, PensionOriginalReference>();
@@ -236,6 +244,7 @@ export function bindPensionOriginals(input: PensionBindingRequest,
   }
   const eligible = qualified.filter(q => !failures.has(q.claim));
   const result = provePensionPayments({ householdId: request.householdId, knownAt: request.knownAt, horizon: request.horizon,
+    ...(request.run === undefined ? {} : { allowIncompleteTaxBasis: true as const, historicalPlanBook: true as const }),
     awards: eligible.flatMap(q => q.request.awards), originals: eligible.flatMap(q => q.request.originals),
     confirmations: eligible.flatMap(q => q.request.confirmations), instructions: eligible.flatMap(q => q.request.instructions),
     history: eligible.flatMap(q => q.request.history) });

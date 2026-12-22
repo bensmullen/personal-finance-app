@@ -4,7 +4,7 @@ import { claimId, settlementId } from "../../../../../semantics/identity.js";
 import type { SsaDeductionSource, SsaPayableEvidence } from "../../../../../semantics/settlement.js";
 import { registerHouseholdEconomicOriginalAuthority, ssaMedicarePaymentJournal,
   type HouseholdBankEventContext, type HouseholdBankRoutePin, type HouseholdEconomicWitness,
-  type NativeHouseholdPostingAttachment } from "../../../../../state/index.js";
+  type NativeHouseholdPostingAttachment, type SsaMedicarePaymentInput } from "../../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../../time/index.js";
 import { Currency, DecimalAmount, money, Money, Ratio, RoundingPolicy } from "../../../../../values/index.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
@@ -14,7 +14,7 @@ import { irmaaOriginalDigest } from "../../../health/medicare/originalBinding/in
 import { coordinateSocialSecurity, type CoordinatedPayableAward } from "../../../retirement/benefits/coordination/index.js";
 import { qualifyHouseholdBankRoute } from "../../householdBank/index.js";
 import type { SsaMedicarePaymentFacts } from "../index.js";
-import { observeMixedSsaLegalOriginals, type SsaMedicareOriginalSources } from "../originalSources.js";
+import { observeMixedSsaLegalOriginals, reviewSsaMedicareOriginals, type SsaMedicareOriginalSources } from "../originalSources.js";
 import { irmaaPinKey, requireIrmaaCandidate, type MedicareBankIrmaaObservation } from "../../medicareBank/originalSources.js";
 import { at, fail, knownBy, prepareNativeDeductionBatch, qualifyRawPayment, requireCoordinatedPayable, same } from "./qualification.js";
 
@@ -52,6 +52,9 @@ export interface SsaInstallmentOriginal {
     readonly entitlementId: string;
     readonly amount: Money;
     readonly source: SsaDeductionSource;
+    readonly jurisdiction?: "US:FEDERAL";
+    readonly taxYear?: string;
+    readonly payeeId?: string;
   };
   readonly bank: { readonly publisherId: string; readonly sourceId: string };
 }
@@ -155,9 +158,19 @@ function originalPayable(s: SsaInstallmentOriginal, award: CoordinatedPayableAwa
   const identity = { householdId: c.householdId, recipientId: c.personId, workerRecordId: quoted.workerRecordPersonId,
     awardId: quoted.awardId, entitlementId: quoted.entitlementId, paymentId: award.claimId, rightClaimId: claimId(award.claimId),
     rightRecognitionId: `ssa-recognition:${award.claimId}`, paymentAt: c.eventAt };
+  const withholding = s.withholding;
+  const common = { payable: identity, amount: withholding.amount, source: withholding.source };
+  requireOriginal(withholding.amount instanceof Money);
+  const taxWithholding: SsaPayableEvidence["taxWithholding"] = withholding.amount.isZero()
+    ? { ...common, status: "verified_zero" }
+    : { ...common, status: "verified_positive", jurisdiction: withholding.jurisdiction!,
+      taxYear: withholding.taxYear!, payeeId: withholding.payeeId! };
+  if (!withholding.amount.isZero()) requireOriginal(withholding.jurisdiction === "US:FEDERAL" &&
+    withholding.taxYear === c.eventAt.slice(0, 4) && originalId(withholding.payeeId));
+  else requireOriginal(withholding.jurisdiction === undefined && withholding.taxYear === undefined && withholding.payeeId === undefined);
   return { ...identity, kind: "coordinated_ssa_payable", benefitKind: quoted.benefitKind,
     eligibility: "eligible", grossPayable: award.grossAmount, source: s.payableSource,
-    taxWithholding: { status: "verified_zero", payable: identity, amount: s.withholding.amount, source: s.withholding.source } };
+    taxWithholding };
 }
 
 function originalDeductions(m: MedicareInstallmentOriginal, rows: readonly MedicareObligation[],
@@ -186,11 +199,20 @@ function payableIdentity({ householdId, recipientId, workerRecordId, awardId, en
 export function qualifyNativeSsaMedicareInput(input: NativeSsaMedicareOriginalInput, observation?: Observation,
   retainSourceCheck?: (check: () => void) => void) {
   try {
-    return rebuildNativeSsaMedicarePayment(immutableConfiguration(input), observation, retainSourceCheck);
+    const result = rebuildNativeSsaMedicarePayment(immutableConfiguration(input), observation, retainSourceCheck);
+    requireOriginal(result.payment !== undefined);
+    return { payment: result.payment, raw: result.raw };
   } catch (error) {
     if (error instanceof ValidationError) throw error;
     return fail("SSA_MEDICARE_SOURCE_INCOMPLETE", "Valid current SSA, Medicare and household BANK originals required");
   }
+}
+
+/** Independently admit an explicit zero award without constructing a financial right. */
+export function observeNativeSsaZeroCoverage(input: NativeSsaMedicareOriginalInput, observation?: Observation): string {
+  const result = rebuildNativeSsaMedicarePayment(immutableConfiguration(input), observation);
+  requireOriginal(result.zeroCoverageDigest !== undefined);
+  return result.zeroCoverageDigest;
 }
 
 function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, observation?: Observation,
@@ -214,9 +236,10 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
   const c2: MedicareCoordinationRequest = { premiums: m.premiums, inventories: m.inventories,
     irmaa: m.irmaa, deductionTerms: m.deductionTerms, banks: [], awards: [award.quotedAward] };
   const composed = composeMedicareObligations(c2);
-  requireOriginal(m.instructions.length === composed.obligations.length &&
+  const positive = composed.obligations.filter(row => row.memberObligation.isPositive());
+  requireOriginal(m.instructions.length === positive.length &&
     m.deductionTerms.length === composed.obligations.length);
-  const deductions = originalDeductions(m, composed.obligations, payable, c);
+  const deductions = originalDeductions(m, positive, payable, c);
   const { publisherId, sourceId } = s.bank;
   const bankRoute = () => qualifyHouseholdBankRoute(publisherId, sourceId, c);
   const route = bankRoute();
@@ -227,7 +250,15 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
     nativeHousehold: nativeSsaAttachment(c, route, input.ssaPublisherId, ssa.selected, input.medicarePublisherId, medicare.selected),
   };
   let checkDomainSources: (() => void) | undefined;
-  const payment = qualifyRawPayment(raw, householdId, personId, dataCutoff, input, observation,
+  let payment: SsaMedicarePaymentInput | undefined;
+  let zeroCoverageDigest: string | undefined;
+  if (payable.grossPayable.isZero()) {
+    requireOriginal(payable.taxWithholding.status === "verified_zero" && payable.taxWithholding.amount.isZero() &&
+      composed.medicareTotalCoverage === "complete" && positive.length === 0 && knownBy(raw, c.dataCutoff));
+    const review = reviewSsaMedicareOriginals(raw, dataCutoff, observation);
+    review.composition(composed); review.finish();
+    zeroCoverageDigest = irmaaOriginalDigest({ mode: "ssa-native-zero/v1", attachment: raw.nativeHousehold, payable, obligations: composed.obligations });
+  } else payment = qualifyRawPayment(raw, householdId, personId, dataCutoff, input, observation,
     retainSourceCheck === undefined ? undefined : check => { checkDomainSources = check; });
   if (observation !== undefined && (observation.asOf !== c.asOf || observation.dataCutoff !== c.dataCutoff)) {
     requireOriginal(observation.dataCutoff >= c.dataCutoff && observation.asOf >= c.asOf);
@@ -252,7 +283,7 @@ function rebuildNativeSsaMedicarePayment(input: NativeSsaMedicareOriginalInput, 
       requireOriginal(same(bankRoute(), route));
     });
   }
-  return { payment, raw };
+  return { payment, raw, zeroCoverageDigest };
 }
 
 interface NativePublicationCommitment {
@@ -363,7 +394,8 @@ export function observeNativeMixedSsaEvent(input: {
   const medicare = observeMixedPublication(medicareReaders.get(medicarePublisherId), medicarePublisherId, c, observed);
   const s = ssa.selected.document, m = medicare.selected.document;
   exactRecord(s, "recipient award payableSource withholding bank");
-  exactRecord(s.withholding, "awardId workerRecordId entitlementId amount source");
+  exactRecord(s.withholding, s.withholding.amount.isZero() ? "awardId workerRecordId entitlementId amount source"
+    : "awardId workerRecordId entitlementId amount source jurisdiction taxYear payeeId");
   exactRecord(s.bank, "publisherId sourceId");
   exactRecord(m, "premiums inventories irmaa surchargeOriginals deductionTerms instructions");
   const personId = c.personId;

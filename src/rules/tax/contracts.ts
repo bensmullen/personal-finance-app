@@ -14,6 +14,8 @@ export const fullYearResidentEligibilityKey = (jurisdiction: string): string => 
  * Missing/false facts gate 2026 federal selection; Phase A never infers this fact.
  */
 export const federalBaseDeductionOnlyEligibilityKey = "federal_base_deduction_only";
+/** Explicit annual household fact that no provisional-income adjustments remain outside recognized tax facts. */
+export const completeProvisionalIncomeAdjustmentsKey = (year: string): string => `ssa_provisional_income_adjustments_complete:${year}`;
 export interface TaxJurisdictionFacts {
   /** Authoritative taxing jurisdictions, never mailing-city labels. Empty arrays mean explicitly none. */
   readonly residenceJurisdictions: readonly string[];
@@ -65,6 +67,18 @@ export interface IncomeTaxDefinition {
   readonly preferentialBrackets?: readonly TaxBracket[];
   readonly capitalLossDeductionLimit: Money;
   readonly traditionalContributionDeduction: boolean;
+  /** Effective-dated, filing-status-specific benefit treatment. Absence leaves the affected base unresolved. */
+  readonly retirementBenefits?: {
+    readonly socialSecurity?: {
+      readonly lowerThreshold: Money;
+      readonly higherThreshold: Money;
+      readonly provisionalBenefitFraction: Ratio;
+      readonly lowerInclusionFraction: Ratio;
+      readonly higherInclusionFraction: Ratio;
+      readonly lowerTierCap: Money;
+    };
+    readonly pension?: "gross_less_qualified_basis";
+  };
   readonly minimumTaxableBase?: Money;
   readonly maximumAdjustedGrossIncome?: Money;
   /** Separately characterized legal bases, e.g. MA short gains and combined surtax base. */
@@ -124,6 +138,14 @@ export interface TaxIncomeFacts {
 }
 export interface TaxCalculationInput {
   readonly income: TaxIncomeFacts;
+  readonly retirementBenefits?: {
+    readonly socialSecurityGross: Money;
+    readonly pensionGross: Money;
+    /** Explicit qualified recovery; omitted basis is unknown even for a fully funded payment. */
+    readonly pensionBasisRecovered?: Money;
+    /** Complete signed adjustment for tax-exempt interest and other legally required provisional-income modifications. */
+    readonly provisionalIncomeAdjustments?: Money;
+  };
   readonly withholding: Money;
   readonly estimatedPayments: Money;
   readonly priorPaymentCredit: Money;
@@ -151,6 +173,8 @@ export interface TaxCoreResult {
   readonly taxableTraditionalDistributions: Money;
   readonly taxableRothDistributions: Money;
   readonly capitalLossDeduction: Money;
+  readonly taxableSocialSecurity?: Money;
+  readonly taxablePension?: Money;
   readonly unusedCapitalLoss: Money;
   readonly traditionalDeductionApplied: Money;
   readonly basicDeductionApplied: Money;

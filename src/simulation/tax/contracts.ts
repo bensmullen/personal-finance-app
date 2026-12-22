@@ -1,5 +1,4 @@
 import type { AccountId } from "../../accounting/index.js";
-import { domainId } from "../../identity/index.js";
 import type { FundingPolicy } from "../../funding/index.js";
 import type { DomainId } from "../../identity/index.js";
 import type { CalculationTraceRef } from "../../lineage/index.js";
@@ -12,12 +11,7 @@ import type { PayrollHealthDeductionEvidence } from "../../state/index.js";
 export type { PayrollHealthSourceBinding, PayrollHealthDeductionEvidence, AppliedPayrollHealthWageBase } from "../../state/index.js";
 
 /** Shared payroll/accrual identity; never open a second withholding position. */
-export const taxBalanceIds = (jurisdiction: string, year: string) => {
-  let hash = 14695981039346656037n;
-  for (const character of `${jurisdiction}:${year}`) hash = BigInt.asUintN(64, (hash ^ BigInt(character.codePointAt(0)!)) * 1099511628211n);
-  const suffix = (hash & 0xffffffffffffn).toString(16).padStart(12, "0");
-  return { liabilityId: domainId("liability", `f15c0000-0000-4000-8a01-${suffix}`), creditPositionId: domainId("position", `f15c0000-0000-4000-8a02-${suffix}`) };
-};
+export { taxBalanceIds } from "../../state/index.js";
 
 /** Explicit projected election, not evidence of an actual future remittance. */
 export interface PayrollWithholdingElection {
@@ -120,6 +114,7 @@ export interface ProjectedTaxLawQualification {
   readonly effectiveUntil: Instant;
 }
 export interface HouseholdTaxInput {
+  readonly benefitPeople?: readonly { readonly personId: string; readonly residence: readonly ResidenceTaxPeriod[]; readonly eligibility: readonly TaxEligibilityPeriod[] }[];
   readonly payrollWithholding?: readonly PayrollWithholdingElection[];
   readonly projectedCurrentLawAssumption?: ProjectedCurrentLawAssumption;
   readonly domainOperations?: readonly { readonly id: string; readonly at: Instant }[];
@@ -218,6 +213,10 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  readonly exemptInterestForProvisionalIncome?: Money;
+  readonly retirementBenefit?: { readonly kind: "ssa" | "pension"; readonly personId: string; readonly gross: Money;
+    readonly basisRecovered?: Money; readonly basisLaw?: { readonly method: "simplified_method"; readonly ruleSnapshotId: string; readonly ruleVersion: string };
+    readonly withholdingJurisdictions: readonly string[] };
   /** Bounded ordinary lump-sum term-life proceeds excluded from federal gross income. */
   readonly excludedFederalTermLifeBenefit?: Money;
   /** Treasury interest remains in the federal base and is excluded from state/local bases. */

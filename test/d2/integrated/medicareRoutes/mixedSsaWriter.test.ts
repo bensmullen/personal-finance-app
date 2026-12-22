@@ -29,6 +29,7 @@ const mixed = book.author();
 const inverse = book.author("2026-06", [{ ssaParts: ["part_d"] }]);
 const both = book.author("2026-06", [{ elected: ["part_a", "part_b", "part_d"], ssaParts: ["part_b", "part_d"],
   base: { part_a: "10.17", part_b: "60", part_d: "90" } }]);
+const taxWithheld = book.author("2026-06", [{ ssaParts: ["part_b", "part_d"], taxWithholding: "100" }]);
 const bankOnly = book.author("2026-06", [{ ssaParts: [] }]);
 const exhausted = book.author("2026-06", [{ gross: "80" }]);
 const zero = book.author("2026-06", [{ base: { part_b: "0", part_d: "90" }, surcharge: { b: "0", d: "30" } }]);
@@ -67,13 +68,30 @@ const commitmentPayload = (value: unknown): string => JSON.stringify(JSON.parse(
 
 afterEach(() => {
   for (const key of Object.keys(book.controls) as (keyof typeof book.controls)[]) delete book.controls[key];
-  for (const month of [mixed, inverse, both, bankOnly, exhausted, zero, noElection, twoRecipients, legacy, ...months]) {
+  for (const month of [mixed, inverse, both, taxWithheld, bankOnly, exhausted, zero, noElection, twoRecipients, legacy, ...months]) {
     delete month.publishers.controls.route;
     month.reset();
   }
 });
 
 describe("isolated mixed Medicare SSA writer", () => {
+  it("posts 1500 gross, 200 Medicare, 100 tax credit and 1200 BANK exactly once", () => {
+    const { descriptor, plan } = prepare(taxWithheld.input);
+    const before = opening(), after = stage(before, descriptor), receipt = receiptOf(after);
+    amount(plan.ssa[0]!.conditionalNet, "1200");
+    amount(receipt.netBank, "1200");
+    amount(after.accounts[credit]!.cash, "1217.39");
+    expect(receipt.payable.taxWithholding.status).toBe("verified_positive");
+    const legs = receipt.transaction.legs;
+    amount(legs.filter(leg => leg.type === "expense").reduce((sum, leg) => sum.plus(leg.amount), money("0")), "200");
+    amount(legs.filter(leg => leg.type === "asset").reduce((sum, leg) => sum.plus(leg.amount), money("0")), "100");
+    expect(Object.values(after.positions).map(position => position.carryingValue.amount.toString())).toEqual(["100"]);
+    assertBalanced(receipt.transaction);
+    expect(() => stage(after, descriptor)).toThrow();
+    const restored = restoreAuthoritativeCheckpointDelta(before, delta(after, before));
+    expect(equal(restored, after)).toBe(true);
+    observeAuthoritativeSourceHistory(restored, observation);
+  });
   it.each([
     [mixed, [["part_b", "80"]], "1500", "80", "1420", "1437.39", 1, 0, 4],
     [inverse, [["part_d", "120"]], "1500", "120", "1380", "1397.39", 1, 0, 4],

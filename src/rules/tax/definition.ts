@@ -73,6 +73,19 @@ export const assertTaxCoreDefinition = (rule: TaxCoreRule): void => {
     if (income.basis === "explicit_taxable_base" && (income.capitalTreatment !== "ordinary" || !income.standardDeduction.isZero() || !income.capitalLossDeductionLimit.isZero() || income.traditionalContributionDeduction)) invalid("Explicit taxable bases must already contain deductions and character adjustments");
     if (income.minimumTaxableBase !== undefined) assertTaxMoney(income.minimumTaxableBase);
     if (income.maximumAdjustedGrossIncome !== undefined) assertTaxMoney(income.maximumAdjustedGrossIncome);
+    if (income.retirementBenefits !== undefined) {
+      const benefits = income.retirementBenefits;
+      if (income.basis !== "recognized_income" || rule.jurisdiction !== "US:FEDERAL" ||
+          rule.filingStatus === "all" || benefits.pension !== undefined && benefits.pension !== "gross_less_qualified_basis")
+        invalid("Retirement benefit treatment requires an explicit federal annual filing rule");
+      if (benefits.socialSecurity !== undefined) {
+        const ssa = benefits.socialSecurity;
+        for (const amount of [ssa.lowerThreshold, ssa.higherThreshold, ssa.lowerTierCap]) assertTaxMoney(amount);
+        for (const fraction of [ssa.provisionalBenefitFraction, ssa.lowerInclusionFraction, ssa.higherInclusionFraction]) rate(fraction);
+        if (ssa.higherThreshold.compare(ssa.lowerThreshold) < 0 || ssa.higherInclusionFraction.value.compare(ssa.lowerInclusionFraction.value) < 0)
+          invalid("Invalid provisional-income threshold or inclusion order");
+      }
+    }
     if (income.additionalTaxes !== undefined) {
       if (new Set(income.additionalTaxes.map((component) => component.key)).size !== income.additionalTaxes.length) invalid("Additional income tax keys must be unique");
       for (const component of income.additionalTaxes) {

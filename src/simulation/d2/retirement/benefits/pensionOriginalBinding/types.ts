@@ -1,6 +1,6 @@
 import type { CivilDate } from "../../../../../time/index.js";
 import type { BenefitPeriod, BenefitSource, QuotedBenefit } from "../index.js";
-import type { PensionBankConfirmation, PensionInstruction, PensionHistory, PensionPaymentIntent } from "../pensionPayment/index.js";
+import type { OriginalPension, PensionBankConfirmation, PensionInstruction, PensionHistory, PensionPaymentIntent } from "../pensionPayment/index.js";
 
 export type PensionOriginalRole = "plan" | "bank" | "legal" | "history";
 export interface PensionIdentity {
@@ -16,7 +16,7 @@ export interface PensionIdentity {
 export interface PensionOriginalPayloads {
   readonly plan: {
     readonly award: QuotedBenefit;
-    readonly employeeBasis: "none" | "unresolved";
+    readonly employeeBasis: OriginalPension["employeeBasis"];
     readonly paymentMethod: "quoted_whole_installment" | "unsupported";
   };
   readonly bank: {
@@ -72,6 +72,13 @@ export interface PensionOriginalQuery {
   readonly entitlementId: string;
   readonly knownAt: CivilDate;
   readonly dataCutoff: CivilDate;
+  readonly run?: {
+    readonly runId: string;
+    readonly scenarioId: string;
+    readonly asOf: import("../../../../../time/index.js").Instant;
+    readonly dataCutoff: import("../../../../../time/index.js").Instant;
+    readonly horizon: BenefitPeriod;
+  };
 }
 export interface PensionOriginalInventory {
   readonly query: PensionOriginalQuery;
@@ -108,6 +115,7 @@ export interface PensionBindingRequest {
   readonly dataCutoff: CivilDate;
   readonly horizon: BenefitPeriod;
   readonly claims: readonly PensionOriginalClaim[];
+  readonly run?: PensionOriginalQuery["run"];
 }
 export interface PensionOriginalReference extends PensionOriginalPin {
   readonly referenceId: string;

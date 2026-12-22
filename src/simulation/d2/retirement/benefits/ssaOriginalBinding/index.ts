@@ -73,7 +73,7 @@ function read(pin: SsaOriginalPin, knownAt: CivilDate, provider: SsaOriginalProv
 
 function identities(pin: SsaOriginalPin, o: SsaOriginalPublication): void {
   const r = o.recipient, ds = r.determinations;
-  need(r.quotes.length > 0 && r.quotes.length <= 64 && ds.length > 0 && ds.length <= 64, "INVALID_ORIGINAL");
+  need(r.quotes.length <= 64 && ds.length <= 64 && (r.quotes.length > 0 && ds.length > 0 || !r.enabled && r.quotes.length === 0 && ds.length === 0), "INVALID_ORIGINAL");
   need(setEqual(pin.workerRecordPersonIds, [...r.quotes.map(q => q.award.workerRecordPersonId), ...ds.map(d => d.paymentWorkerRecordPersonId)]) &&
     setEqual(pin.entitlementIds, [...r.quotes.map(q => q.award.entitlementId), ...ds.map(d => d.paymentEntitlementId)]) &&
     setEqual(pin.awardIds, [...r.quotes.map(q => q.award.awardId), ...ds.map(d => d.paymentAwardId)]) &&
@@ -83,7 +83,7 @@ function identities(pin: SsaOriginalPin, o: SsaOriginalPublication): void {
   for (const q of r.quotes) {
     const a = q.award;
     need(a.householdId === pin.householdId && a.recipientPersonId === pin.recipientPersonId &&
-      id(a.workerRecordPersonId) && id(a.entitlementId) && a.quote?.basis === "at_claim", "IDENTITY_MISMATCH");
+      id(a.workerRecordPersonId) && id(a.entitlementId) && (a.quote?.basis === "at_claim" || a.quote?.basis === "full_retirement_age" && a.claimingAdjustment !== undefined), "IDENTITY_MISMATCH");
     need(a.cola!.changes.length <= 1200, "INVALID_ORIGINAL");
     for (const identity of [a.quote!, a.verifiedAward!]) {
       need(identity.recipientPersonId === a.recipientPersonId && identity.workerRecordPersonId === a.workerRecordPersonId &&
@@ -207,12 +207,16 @@ export function bindSsaOriginals(request: {
         }
         const start = civilDate(`${row.month}-01`), year = Number(row.month.slice(0, 4)), month = Number(row.month.slice(5, 7));
         const endExclusive = civilDate(`${String(month === 12 ? year + 1 : year).padStart(4, "0")}-${String(month === 12 ? 1 : month + 1).padStart(2, "0")}-01`);
+        if (row.coverage === "not_applicable") {
+          try { available(start < horizon.start ? horizon.start : start); }
+          catch (e) { codes.push(e instanceof Refused ? e.code : "INVALID_ORIGINAL"); }
+        }
         rows.push({ sourceId: pin.sourceId, originalId: pin.originalId, recipientPersonId: row.recipientPersonId,
           period: { start: start < horizon.start ? horizon.start : start, endExclusive: endExclusive > horizon.endExclusive ? horizon.endExclusive : endExclusive },
           affectedOutput: "gross_schedule", coverage: codes.length ? "incomplete" : row.coverage === "complete" ? "conditional" : row.coverage,
           diagnosticCodes: unique(codes) });
       }
-      if (accepted.length) originals.push({ referenceId: ref, publisherId: pin.publisherId, sourceId: pin.sourceId,
+      if (accepted.length || rows.some(row => row.coverage === "not_applicable")) originals.push({ referenceId: ref, publisherId: pin.publisherId, sourceId: pin.sourceId,
         sourceVersion: pin.sourceVersion, originalId: pin.originalId, digest: pin.digest,
         traceRefs: unique(result.proposals.flatMap(p => p.traceRefs)) });
       installments.push(...accepted);

@@ -21,12 +21,22 @@ import type { CapabilityDiagnostic, CompileResult } from "./types.js";
 import { compileHouseholdTax, type HouseholdTaxCompilerRequest } from "./tax.js";
 import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simulation/tax.js";
 import type { HouseholdKernelParticipant } from "../../simulation/householdExecution.js";
+import type { HouseholdPensionSelection } from "../../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
+import type { NativeSsaMedicareOccurrence } from "../../simulation/d2/integration/ssaMedicare/index.js";
+import type { SsaOriginalPin } from "../../simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
+import type { MixedMedicareRouteConfiguration } from "../../simulation/d2/integration/medicareRoutes/index.js";
 import { Currency, money, type Money } from "../../values/index.js";
 import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canonicalId, objects, preflightCanonicalCollections, resolveHouseholdScope, resolveOwnerScope, UUID, utcDate, type CanonicalObject, type HouseholdScope } from "./shared.js";
 
 /** Application boundary for the one reconciled PR20 execution input. */
 export interface HouseholdProjectionCompilerRequest {
   readonly fsaCashSource?: FsaCashRunReference;
+  readonly benefitSources?: {
+    readonly pension?: HouseholdPensionSelection["claims"];
+    readonly ssa?: readonly NativeSsaMedicareOccurrence[];
+    readonly ssaNonpayments?: readonly SsaOriginalPin[];
+    readonly mixedMedicare?: MixedMedicareRouteConfiguration;
+  };
   /** Opening balances are authored at simulationStart. Publisher evidence is observed by the run. */
   readonly openingMode?: "b1-historical-opening/v1";
   readonly forecastLawPolicy?: "projected_current_law";
@@ -204,6 +214,17 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     return unsupported([capability("FSA_SELECTED_RUN_REQUIRED", "The selected FSA election inventory requires actual run qualification.",
       "household_projection")]);
   const healthMembers = selectedFsaRunMembers(model, request.fsaCashSource, selectedFsaRun);
+  const benefitMembers = [...(request.benefitSources?.pension ?? []).flatMap(({ claim }) =>
+    [claim.identity.participantPersonId, ...(claim.identity.beneficiaryId === null ? [] : [claim.identity.beneficiaryId])]),
+    ...(request.benefitSources?.ssa ?? []).map(row => row.personId),
+    ...(request.benefitSources?.ssaNonpayments ?? []).map(row => row.recipientPersonId),
+    ...(request.benefitSources?.mixedMedicare?.descriptors ?? []).flatMap(row => [...row.ssa.map(event => event.personId), ...row.bank.map(event => event.personId)])];
+  if (benefitMembers.some(member => !scope.value.memberIds.includes(member)))
+    return invalid("BENEFIT_MEMBER_MISMATCH", "Selected benefit sources must address canonical household members.");
+  if (request.benefitSources !== undefined && (benefitMembers.length === 0 && !request.benefitSources.mixedMedicare?.descriptors.length ||
+      (request.benefitSources.ssaNonpayments ?? []).some(pin => pin.householdId !== scope.value.householdId) ||
+      (request.benefitSources.mixedMedicare?.descriptors ?? []).some(month => month.reference.query.householdId !== scope.value.householdId)))
+    return invalid("BENEFIT_HOUSEHOLD_MISMATCH", "Selected benefits require independently addressed sources for the canonical household.");
   const healthParticipant = selectedFsaRunParticipant(selectedFsaRun);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
@@ -218,11 +239,24 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&
-      !scope.value.memberIds.every(member => healthMembers.includes(member)))
+      request.benefitSources?.mixedMedicare === undefined && !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member)))
     return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported spouse-family HSA contract or independently selected member source scope.", "household_projection", "Household", scope.value.householdId, "members")]);
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
   const inScope = (type: "Income" | "Expense" | "Investment" | "Liability") => objects(model, type).some((item) => { const id = canonicalId(item, `${type.toLowerCase()}_id`); return id !== undefined && activeOwner(model, item, scope.value, type, id); });
+  // Documentary pension payments may all be known after an earlier authored
+  // cash opening. An empty investment or liability domain must not require
+  // rolling today's values backward in that cash-only replay.
+  if (request.benefitSources !== undefined && firstBoundary.asOf !== undefined && firstBoundary.asOf > firstBoundary.simulationStart &&
+      !inScope("Investment") && !inScope("Liability") && !hasDomainMechanics(model)) {
+    const cashAccounts = objects(model, "Account").filter(row => ["cash", "checking", "savings"].includes(String(row.account_type)) &&
+      canonicalId(row, "account_id") !== undefined && activeOwner(model, row, scope.value, "Account", canonicalId(row, "account_id")!));
+    if (!cashAccounts.length || cashAccounts.some(row => row.opening_date !== firstBoundary.simulationStart) ||
+        objects(model, "Asset").some(row => row.owner_id === scope.value.householdId || scope.value.memberIds.includes(String(row.owner_id))))
+      return invalid("BENEFIT_OPENING_BOUNDARY_UNSUPPORTED", "Historical benefit payments require an explicitly dated cash opening and no unobserved asset roll-back.");
+    const { investments: _investments, liabilities: _liabilities, ...cashRequest } = request;
+    request = cashRequest;
+  }
   if (request.openingMode !== undefined && (request.openingMode !== "b1-historical-opening/v1" ||
       [request.cashFlow, request.investments, request.liabilities].some(boundary =>
         boundary !== undefined && boundary.asOf !== firstBoundary.simulationStart)))
@@ -230,7 +264,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
-      request.fsaCashSource !== undefined ||
+      request.fsaCashSource !== undefined || request.benefitSources !== undefined ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {
@@ -260,7 +294,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const owners = new Set(compiled.map((value) => String(value.input.ownerId)));
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope) {
     const scenario = compiled[0]!.scenarioIdentity;
-    const participants = new Set([...healthMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
+    const participants = new Set([...healthMembers, ...benefitMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
       .map(binding => binding.personId)]);
     const owner = String(compiled[0]!.input.ownerId);
     if (scope.value.memberIds.some(member => member !== owner && !participants.has(member)))
@@ -280,6 +314,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         source.scenarioId === liabilities.value.scenarioIdentity && liabilities.value.openingState.liabilities[source.liabilityId] !== undefined)))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires independently addressed B1 liabilities and associated opening cash.");
   const tax = compileHouseholdTax(model, { ...request.tax, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
+    ...(request.benefitSources === undefined ? {} : { benefitSources: true as const }),
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     ...(request.forecastLawPolicy === "projected_current_law" ? { projectedCurrentLawThrough: firstBoundary.simulationEnd } : {}) });
   if (tax.status !== "compiled") return tax;

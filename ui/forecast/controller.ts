@@ -166,7 +166,7 @@ export class EvidenceController {
     const key = `${selection.operation}:${selection.startIndex}:${selection.liabilityId}`;
     const forecast = this.source.forecast;
     const cacheable = forecast.status !== "unavailable" && forecast.requiresConsumerDebtObservation !== true &&
-      forecast.requiresHealthSourceObservation !== true;
+      forecast.requiresHealthSourceObservation !== true && forecast.requiresBenefitSourceObservation !== true;
     if (refresh) this.#cache.delete(key);
     const cached = cacheable ? this.#cache.get(key) : undefined;
     if (cached) { changed(cached); return () => {}; }
@@ -298,7 +298,7 @@ export class ForecastController {
   #record(record: PerformanceRecord): void { try { this.record(record); } catch { /* Observational only. */ } }
   #now(): number | undefined { try { const value = this.now(); return Number.isFinite(value) ? value : undefined; } catch { return undefined; } }
   submit(input: ForecastSubmission, immediate = false): void {
-    const cacheable = input.operation === "baseline_forecast" && input.request.compiler.fsaCashSource === undefined &&
+    const cacheable = input.operation === "baseline_forecast" && input.request.compiler.fsaCashSource === undefined && input.request.compiler.benefitSources === undefined &&
       (input.request.compiler.liabilities?.consumerDebtSources?.length ?? 0) === 0;
     const cached = cacheable ? this.#cache.get(input.fingerprint) : undefined;
     // Only the current immutable result and its original model may keep the
@@ -375,7 +375,8 @@ export class ForecastController {
           }
           this.#stop();
           if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true) &&
-              !("requiresHealthSourceObservation" in result && result.requiresHealthSourceObservation === true))
+              !("requiresHealthSourceObservation" in result && result.requiresHealthSourceObservation === true) &&
+              !("requiresBenefitSourceObservation" in result && result.requiresBenefitSourceObservation === true))
             this.#cache.put(input.fingerprint, result);
           this.#publish({ ...settledForecastState(this.#state, isCacheableBaseline(result.status) ? result.status : "unsupported", result,
             result.status === "unavailable" ? result.message : undefined),
