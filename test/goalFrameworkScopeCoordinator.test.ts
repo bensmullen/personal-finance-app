@@ -77,6 +77,7 @@ it.each([
   const root = realpathSync(mkdtempSync(join(tmpdir(), "gf-pilot-composed-")));
   const foreground = scenario.startsWith("foreground-");
   const sharedProvider = foreground && scenario !== "foreground-red-green";
+  const exerciseWait = scenario === "foreground-shared-red-green";
   const mediated = scenario.startsWith("mediated-") || foreground;
   const stopBeforePublicationRead = scenario === "read-budget" || scenario === "rejected-publication";
   const publicationFailure = new Error("Fixture publisher rejected during teardown");
@@ -149,6 +150,8 @@ it.each([
         requests: stopBeforePublicationRead ? 3 : 450, bytes: 8 * 1024 ** 2 } };
     const receipts: { head: string; digest: string; owner: string }[] = [];
     const downloads: string[] = [];
+    const ordinaryWaits = new Set<number>();
+    const publisherWaits = new Set<number>();
     const allocations: string[] = [];
     const amendments: string[] = [];
     const retainedEvidence = new Map<string, { companion: ReturnType<typeof ref>; observation: ReturnType<typeof ref> }>();
@@ -198,12 +201,20 @@ it.each([
       if (init.method === "PATCH") {
         expect(path).toBe("/issues/" + issue);
         expect(new Headers(init.headers).get("authorization")).toBe("Bearer fixture-issue-control");
+        if (exerciseWait) {
+          expect(allocations).toEqual(["pilot-implementation-0", "pilot-review-0"]);
+          expect(downloads).toHaveLength(1);
+          expect(receipts).toHaveLength(1);
+          expect(f.ledger.lookup("pilot-review-0")).toMatchObject({ status: "terminal", billed: null });
+        }
         body = JSON.parse(String(init.body)).body;
         amendments.push(body);
         syncKickoff();
         if (scenario.endsWith("lost-ack")) throw new Error("Fixture dropped write acknowledgement");
         return issueResponse();
       }
+      // The only control-plane write is the original issue correction above.
+      expect(init.method ?? "GET").toBe("GET");
       if (path === "/issues/" + issue) return issueResponse();
       if (foreground && path === "/issues/" + goal.issue) return Response.json({ number: goal.issue, state: "open", repository_url: api, body: "Fixture goal" });
       if (path.startsWith("/git/ref/heads/")) {
@@ -222,6 +233,16 @@ it.each([
       }
       if (path === "/actions/workflows/20/runs" && scenario === "pending-ci") return reply("workflow_runs", []);
       if (path === "/actions/workflows/80/runs" && scenario === "pending-callback") return reply("workflow_runs", []);
+      if (exerciseWait && path === "/actions/workflows/20/runs" && !ordinaryWaits.has(published)) {
+        ordinaryWaits.add(published);
+        expect(allocations).toHaveLength(published * 2 - 1);
+        return reply("workflow_runs", []);
+      }
+      if (exerciseWait && path === "/actions/workflows/80/runs" && !publisherWaits.has(published)) {
+        publisherWaits.add(published);
+        expect(allocations).toHaveLength(published * 2 - 1);
+        return reply("workflow_runs", []);
+      }
       if (path === "/actions/workflows/80/runs" && scenario === "ambiguous-callback") {
         const { workflow_runs: [first] } = await (await sourceEvidence!.fetcher(address, init)).json();
         return reply("workflow_runs", [first, { ...first, id: first.id + 100 }]);
@@ -425,14 +446,18 @@ it.each([
         const run = 24 + published;
         const publisher = 88 + published;
         const red = mediated ? published === 1 : !scenario.startsWith("green") && (scenario !== "two-repairs" || published < 3);
-        const ordinary = dispatchProvider({ red, explainedRed: mediated, draft: true, attempt: scenario === "rerun" ? 2 : 1,
+        const attempt = scenario === "rerun" ? 2 : 1;
+        const ordinary = dispatchProvider({ red, explainedRed: mediated, draft: true, attempt,
           candidate: { head: checkpoint.head, base, branch, runId: run, runNumber: published } });
         sourceEvidence = undefined;
         const publishing = (async () => {
           // The read budget can keep the supervisor from reaching the fetcher.
           // In those cases the test holds publication open until teardown.
           if (stopBeforePublicationRead) await publicationBarrier;
-          const publication = await prepareReviewEvidence({ mode: "pr", pr: 51 }, { ...ordinary, revision: base, now: at });
+          // Match SOURCE_RUN/SOURCE_ATTEMPT from the production workflow_run publisher.
+          const publication = await prepareReviewEvidence({ mode: "run", run, attempt }, { ...ordinary, revision: base, now: at });
+          expect(publication.observation).toMatchObject({ pr: 51, head: checkpoint.head, base, run_id: run, attempt,
+            classification: red ? "REVIEW_FAILURE" : "CI_REVIEW_CANDIDATE" });
           if (mediated) {
             expect(publication.companion, JSON.stringify(publication.companion.issues)).toMatchObject({ status: "PREPARED" });
             if (red) expect(publication.companion.aggregate_failure).toMatchObject({ job: 402, gate: "typecheck", failed_job: 401 });
@@ -446,7 +471,7 @@ it.each([
           syncKickoff();
           if (scenario === "rejected-publication") throw publicationFailure;
           sourceEvidence = publisherFixture(publication, ordinary.fetcher, { at: at(), artifactId: 600 + published,
-            subject: { issue, base, publisher, title: "Ordinary CI source " + run + "/1" } });
+            subject: { issue, base, publisher, title: "Ordinary CI source " + run + "/" + attempt } });
         })();
         publications.push(publishing.then<PromiseSettledResult<void>, PromiseSettledResult<void>>(
           () => ({ status: "fulfilled", value: undefined }),
@@ -748,6 +773,33 @@ it.each([
         expect(JSON.parse(record.toString("utf8"))).toMatchObject({ schema: "GF_OFFLINE_REVIEW_DISPOSITION_V1",
           principal: reviewer.principal, processes: { roleRunner: { fixture: true, role: "review" }, roleChild: { fixture: true, role: "review" } },
           terminal: { outcome: "completed" } });
+      }
+      if (exerciseWait) {
+        const records = (kind: string) => readdirSync(join(dir, "host"))
+          .filter((name) => name.startsWith(`foreground-${kind}-`))
+          .map((name) => JSON.parse(readFileSync(join(dir, "host", name), "utf8")).value);
+        const observations = records("ci").sort((a, b) => a.observation.run_id - b.observation.run_id);
+        expect(observations).toMatchObject(receipts.map(({ head }, ordinal) => ({
+          observation: { pr: 51, head, base, run_id: 25 + ordinal, attempt: 1,
+            classification: ordinal === 0 ? "REVIEW_FAILURE" : "CI_REVIEW_CANDIDATE" }, publisher: 89 + ordinal,
+        })));
+        const retained = records("review-evidence").sort((a, b) => a.subject.run - b.subject.run);
+        expect(retained).toHaveLength(2);
+        for (const [ordinal, evidence] of retained.entries()) {
+          expect(evidence.subject).toMatchObject({ issue, pr: 51, branch, base, head: receipts[ordinal]!.head,
+            run: 25 + ordinal, attempt: 1, observation: { digest: validateObservation(observations[ordinal].observation) } });
+          expect(evidence.publisher).toMatchObject({ id: 89 + ordinal, event: "workflow_run" });
+          expect(sha256(evidence.companionBytes)).toBe(evidence.references.companion.digest);
+        }
+        expect(ordinaryWaits).toEqual(new Set([1, 2]));
+        expect(publisherWaits).toEqual(new Set([1, 2]));
+        expect(outcome).toMatchObject({ status: "PM_MERGE_HANDOFF", repairs: 1, costs: { ciPolls: 4, callbackPolls: 4 },
+          candidate: { pr: 51, head: receipts[1]!.head, receipt: receipts[1]!.digest },
+          ordinary: { run: 26, attempt: 1, classification: "CI_REVIEW_CANDIDATE" }, billing: "PENDING" });
+        expect(outcome.costs.requests).toBeLessThanOrEqual(input.limits.requests);
+        expect(outcome.costs.bytes).toBeLessThanOrEqual(input.limits.bytes);
+        expect(allocations).toEqual(["pilot-implementation-0", "pilot-review-0", "pilot-implementation-1", "pilot-review-1"]);
+        expect(new Set(receipts.map(({ owner }) => owner)).size).toBe(2);
       }
     }
     const protocolResults = mediatedStarts.map((session) => {
