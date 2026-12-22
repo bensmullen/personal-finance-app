@@ -8,20 +8,20 @@ import { registerFixedIncomeTipsPublishers, type FixedIncomeSelection } from "..
 import { applyFixedIncomeEventAtomically } from "../../../../../src/state/index.js";
 import { canonicalSerialize } from "../../../../../src/simulation/run.js";
 import { domainId } from "../../../../../src/identity/index.js";
-import { recognizeFixedIncomeTaxEconomics } from "../../../../../src/simulation/tax/participant.js";
-import { bankPublisher, openingState, runFor, scheduledRuns, workerOwner, workerRun, workerMonthly } from "../../physicalFixture.js";
+import { recognizeFixedIncomeTaxEconomics, taxBalanceIds } from "../../../../../src/simulation/tax/participant.js";
+import { bankPublisher, openingState, physicalOwner, runFor, scheduledExecution, scheduledRuns, workerOwner, workerRun, workerMonthly } from "../../physicalFixture.js";
 import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
 
-const physicalCoupon = fixture("physical-coupon"), physicalMaturity = fixture("physical-maturity", true);
-const missingCpi = fixture("physical-no-cpi");
+const physicalCoupon = fixture("physical-coupon", false, physicalOwner), physicalMaturity = fixture("physical-maturity", true, physicalOwner);
+const missingCpi = fixture("physical-no-cpi", false, physicalOwner);
 missingCpi.cpi = { ...missingCpi.cpi, payload: { ...missingCpi.cpi.payload, observations: [] } };
 const workerOriginal = fixture("worker-coupon", false, workerOwner);
 registerFixedIncomeTipsPublishers(publishers([physicalCoupon, physicalMaturity, missingCpi, workerOriginal]));
-const physicalBank = bankPublisher("tips-physical-bank", "hh", "alice");
+const physicalBank = bankPublisher("tips-physical-bank", physicalOwner.householdId, physicalOwner.personId);
 const workerBank = bankPublisher("tips-worker-bank", workerOwner.householdId, workerOwner.personId, workerOwner.bankAccountId);
 const physical = (original: Originals, value: string) => {
   const binding = pin(original), { identity, event } = binding;
-  const state = openingState("alice", identity.holdingId, value, { family: "tips", householdId: "hh",
+  const state = openingState(identity.personId, identity.holdingId, value, { family: "tips", householdId: identity.householdId,
     instrumentId: identity.issueId, securityId: identity.securityId, lotId: identity.lotId, basisId: identity.basisId, at: event.period.start, basis: money(value) });
   const selection: FixedIncomeSelection = { family: "tips", binding, bank: physicalBank.address };
   return { state, selection, run: runFor(event.period.start, event.effectiveAt, event.period.endExclusive), position: identity.holdingId };
@@ -40,7 +40,7 @@ describe("canonical TIPS physical posting", () => {
     const tax = recognizeFixedIncomeTaxEconomics(result.event);
     expect(tax.taxEconomics.map(row => row.income.taxableInterest.amount.toString())).toEqual(["40", "10.4"]);
     expect(tax.taxEconomics.map(row => row.exemptStateLocalInterest!.amount.toString())).toEqual(["40", "10.4"]);
-    expect(state.accounts["wrapper-cash"]!.cash.equals(money("35.40"))).toBe(true);
+    expect(state.accounts[physicalOwner.bankAccountId]!.cash.equals(money("35.40"))).toBe(true);
     expect(state.positions[position]!.carryingValue.equals(money("1040"))).toBe(true);
     expect(state.positions[position]!.fixedIncome!.basis!.equals(money("1040"))).toBe(true);
     expect(Object.values(state.obligations)).toHaveLength(1);
@@ -56,7 +56,7 @@ describe("canonical TIPS physical posting", () => {
     if (result.status !== "committed") throw new Error(result.code);
     expect(result.transactions[0]!.legs.some(leg => leg.type === "cash")).toBe(false);
     expect(result.event.effects[2]!.cashDelta.equals(money("1000"))).toBe(true);
-    expect(state.accounts["wrapper-cash"]!.cash.equals(money("1034.50"))).toBe(true);
+    expect(state.accounts[physicalOwner.bankAccountId]!.cash.equals(money("1034.50"))).toBe(true);
     expect(state.positions[position]!.quantity.amount.isZero()).toBe(true);
     expect(state.positions[position]!.carryingValue.isZero()).toBe(true);
     expect(state.positions[position]!.fixedIncome!.basis!.isZero()).toBe(true);
@@ -71,7 +71,28 @@ describe("canonical TIPS physical posting", () => {
     expect(summary.periods.at(-1)!.netWorth.equals(money("1075.40"))).toBe(true);
     expect(optimized.periods.at(-1)!.transactions.map(tx => tx.type)).toEqual(["fixed_income_indexation", "fixed_income_computed_coupon"]);
     expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(optimized.state));
+    for (const result of [optimized, independent, summary]) {
+      expect(result.outputCapabilities?.netWorth?.status).toBe("incomplete");
+      expect(result.outputCapabilities?.netWorth?.diagnostics.some(row => row.category === "fixed_income_residence_mismatch")).toBe(true);
+    }
     expect(canonicalSerialize(state)).toBe(before);
+  });
+  it.each(["absent", "wrong"] as const)("refuses a %s canonical tax owner before household posting", taxOwner => {
+    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const before = canonicalSerialize(state);
+    const executions = scheduledExecution(state, selection, run, "2026-03-01", 2, taxOwner);
+    for (const execute of Object.values(executions)) expect(execute).toThrow("Selected fixed-income originals require the canonical tax participant");
+    expect(canonicalSerialize(state)).toBe(before);
+  });
+  it("accrues synthetic annual federal tax on both OID and coupon through the canonical owner", () => {
+    const { state, selection, run } = physical(physicalCoupon, "1000");
+    const executions = scheduledExecution(state, selection, run, "2026-03-01", 2, "qualified");
+    for (const execute of Object.values(executions)) {
+      const result = execute();
+      expect(result.state.liabilities[taxBalanceIds("US:FEDERAL", "2026").liabilityId]!.balance).toEqual(money("5.04"));
+      expect(result.state.accounts[physicalOwner.bankAccountId]!.cash).toEqual(money("35.40"));
+      expect(result.periods.at(-1)!.netWorth).toEqual(money("1070.36"));
+    }
   });
   it("uses the ordinary production compiler and baseline worker with independently addressed TIPS", () => {
     const run = workerRun({ family: "tips", binding: pin(workerOriginal), bank: workerBank.address },
@@ -81,6 +102,7 @@ describe("canonical TIPS physical posting", () => {
     if (response.outcome !== "result" || !("points" in response.result)) throw new Error("TIPS worker forecast unavailable");
     expect(response.result.points.at(-1)).toMatchObject({ cash: { amount: "35.4", currency: "USD" },
       investmentValue: { amount: "1040", currency: "USD" } });
+    expect(response.result.points.at(-1)!.outputCapabilities?.netWorth?.status).toBe("incomplete");
     const replay = response.result.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.replayArtifact as { basis: unknown };
     const restored = restoreHouseholdForecastEvidence(structuredClone(replay.basis), model);
     expect(restored.periods.at(-1)!.cash.equals(money("35.40"))).toBe(true);
@@ -88,6 +110,7 @@ describe("canonical TIPS physical posting", () => {
       detail: { income: "10.4", deposited: "10.4", cashChange: "10.4", otherReceipts: "0" } });
     try {
       expect(workerMonthly(run, workerBank.withdraw)).toMatchObject({ outcome: "error" });
+      expect(() => restoreHouseholdForecastEvidence(structuredClone(replay.basis), model)).toThrow();
     } finally { workerBank.restore(); }
   });
 
@@ -99,6 +122,19 @@ describe("canonical TIPS physical posting", () => {
       expect(result.status).toBe("incomplete");
       expect(canonicalSerialize(state)).toBe(before);
     }
+  });
+
+  it("rejects a previously released incomplete worker result when its BANK source becomes available", () => {
+    workerBank.withdraw();
+    try {
+      const run = workerRun({ family: "tips", binding: pin(workerOriginal), bank: workerBank.address },
+        "1000", "1000", "2025-08-01", "2026-01-01", "2026-03-01", "2026-02-01");
+      expect(run.response).toMatchObject({ outcome: "result", result: { status: "incomplete" } });
+      if (run.response.outcome !== "result" || !("points" in run.response.result)) throw new Error("Missing incomplete TIPS result");
+      expect(run.response.result.points.at(-1)).toMatchObject({ cash: { amount: "25" }, investmentValue: { amount: "1000" } });
+      workerBank.restore();
+      expect(workerMonthly(run)).toMatchObject({ outcome: "error" });
+    } finally { workerBank.restore(); }
   });
 
   it("rolls back a staged coupon and indexation on final source withdrawal", () => {
@@ -113,8 +149,8 @@ describe("canonical TIPS physical posting", () => {
 
   it("refuses a mismatched canonical owner or alternate publisher version before moving cash", () => {
     const { state, selection, run } = physical(physicalCoupon, "1000");
-    const bank = state.accounts["wrapper-cash"]!;
-    state.accounts["wrapper-cash"] = { ...bank, ownerId: domainId("person", "other-owner") };
+    const bank = state.accounts[physicalOwner.bankAccountId]!;
+    state.accounts[physicalOwner.bankAccountId] = { ...bank, ownerId: domainId("person", workerOwner.personId) };
     const before = canonicalSerialize(state);
     expect(() => applyFixedIncomeEventAtomically(state, selection, run)).toThrow("FIXED_INCOME_BANK_OWNER_MISMATCH");
     expect(canonicalSerialize(state)).toBe(before);

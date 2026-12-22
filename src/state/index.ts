@@ -7109,18 +7109,37 @@ const fixedIncomeOccurrenceKey = (selection: FixedIncomeSelection) => idempotenc
   paymentValue([selection.family, selection.binding.identity, selection.family === "tips" ? selection.binding.event.occurrenceId : selection.binding.occurrenceId]));
 const fixedIncomeCommitment = (event: QualifiedFixedIncomeEvent, scope: FixedIncomeRunScope) =>
   idempotencyKey("fixed-income-observation", sha256(paymentValue([event, scope])));
+const fixedIncomeIncompleteCommitment = (selection: FixedIncomeSelection, incomplete: Extract<FixedIncomeQualification, { status: "incomplete" }>, scope: FixedIncomeRunScope) =>
+  idempotencyKey("fixed-income-incomplete-observation", sha256(paymentValue([selection, incomplete, scope])));
 
 /** Verify compact committed occurrence commitments against live publishers at release. */
 export function observeCommittedFixedIncomeSources(state: AuthoritativeState, selections: readonly FixedIncomeSelection[],
   scope: FixedIncomeRunScope): void {
   if (selections.length === 0) return;
-  const keys = new Set(state.identities.externalIdempotencyKeys);
+  const keys = identityIndexes.get(state.identities)?.externalIdempotencyKeys ?? new Set(state.identities.externalIdempotencyKeys);
   for (const selection of selections) {
     if (!keys.has(fixedIncomeOccurrenceKey(selection))) continue;
     const refreshed = fixedIncomePostingAuthority?.qualify(selection, scope);
-    if (refreshed?.status !== "qualified" || !keys.has(fixedIncomeCommitment(refreshed.event, scope)))
+    const commitment = refreshed?.status === "qualified" ? fixedIncomeCommitment(refreshed.event, scope)
+      : refreshed?.status === "incomplete" ? fixedIncomeIncompleteCommitment(selection, refreshed, scope) : undefined;
+    if (commitment === undefined || !keys.has(commitment))
       throw new Error("FIXED_INCOME_COMMITTED_SOURCE_CHANGED");
   }
+}
+
+/** Persist only the observation of an incomplete scheduled occurrence. No
+ * journal, claim, position, basis or cash is created by this admission. */
+export function retainIncompleteFixedIncomeObservation(state: AuthoritativeState, selection: FixedIncomeSelection,
+  scope: FixedIncomeRunScope): Extract<FixedIncomeQualification, { status: "incomplete" }> {
+  assertMedicareWriterAdmission(state);
+  const observed = fixedIncomePostingAuthority?.qualify(selection, scope);
+  if (observed?.status !== "incomplete") throw new Error("FIXED_INCOME_SOURCE_CHANGED_BEFORE_COMMIT");
+  const candidate = cloneAuthoritativeState(state);
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeOccurrenceKey(selection));
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeIncompleteCommitment(selection, observed, scope));
+  validateAuthoritativeState(candidate);
+  commitCandidate(state, candidate);
+  return observed;
 }
 
 /** Stage all effects in a single isolated state candidate. The original binder
@@ -7175,7 +7194,7 @@ export function applyFixedIncomeEventAtomically(state: AuthoritativeState, raw: 
       if (fact.amount.isZero()) continue;
       legs.push({ type: fact.amount.isNegative() ? "loss" : "income", posting: fact.amount.isNegative() ? "debit" : "credit",
         amount: fact.amount.isNegative() ? fact.amount.negated() : fact.amount,
-        entityId: domainId("income", fact.character) });
+        entityId: positionId });
     }
     if (legs.length > 0) {
       // A zero-value retirement still needs a quantity posting and a balanced journal.

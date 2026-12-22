@@ -292,6 +292,8 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
       const modelLot = lot !== null && typeof lot === "object" && !Array.isArray(lot) ? lot : undefined;
       if (!position || atMidnight(event.openingAt) !== run.simulationStart || state.accounts[identity.wrapperId]?.ownerId !== identity.personId ||
           !modelLot || modelLot.id !== identity.lotId || modelLot.acquired !== event.purchaseDate ||
+          (holding?.acquisition_date != null && holding.acquisition_date !== event.purchaseDate) ||
+          (holding?.cost_basis != null && (event.openingBasis === null || typeof holding.cost_basis !== "string" || !money(holding.cost_basis).equals(event.openingBasis))) ||
           typeof modelLot.quantity !== "string" || !decimal(modelLot.quantity).equals(decimal("1")) ||
           event.openingBasis !== null && (typeof modelLot.basis !== "string" || !money(modelLot.basis).equals(event.openingBasis)))
         throw new ValidationError({ severity: "error", code: "FIXED_INCOME_OPENING_LOT_MISMATCH", entityType: "Investment",

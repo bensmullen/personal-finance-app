@@ -1,6 +1,6 @@
 import { domainId } from "../../../identity/index.js";
 import { ValidationError } from "../../../diagnostics/index.js";
-import { applyFixedIncomeEventAtomically, cloneAuthoritativeState, observeCommittedFixedIncomeSources,
+import { applyFixedIncomeEventAtomically, cloneAuthoritativeState, observeCommittedFixedIncomeSources, retainIncompleteFixedIncomeObservation,
   registerHouseholdCallbackOwner, type AuthoritativeState } from "../../../state/index.js";
 import { instant } from "../../../time/index.js";
 import type { HouseholdKernelParticipant } from "../../householdExecution.js";
@@ -79,11 +79,14 @@ export function createHouseholdFixedIncomeParticipant(raw: HouseholdFixedIncomeS
             resourceAccesses: bank === undefined ? [] : [{ kind: "account_cash", accountId: domainId("account", bank.context.bankAccountId), mode: "produce" }] },
           execute: opening => {
             if (expected.status === "incomplete") {
-              const actual = qualifyFixedIncomeEvent(selection, input.run);
+              const state = cloneAuthoritativeState(opening.state);
+              let actual: ReturnType<typeof retainIncompleteFixedIncomeObservation>;
+              try { actual = retainIncompleteFixedIncomeObservation(state, selection, input.run); }
+              catch (error) { throw executionFailure(eventId, error instanceof Error ? error.message : "Fixed-income source observation failed."); }
               if (canonicalSerialize(actual) !== canonicalSerialize(expected)) throw executionFailure(eventId, "Fixed-income issuer evidence changed before execution.");
               const diagnostics = [taxDiagnostic("fixed_income_source", expected.code, undefined, eventId)];
               const incomplete = { dependency: "tax_independent" as const, status: "incomplete" as const, diagnostics };
-              return { ...opening, facts: { taxDiagnostics: diagnostics, outputCapabilities: {
+              return { ...opening, state, facts: { taxDiagnostics: diagnostics, outputCapabilities: {
                 ...taxOutputCapabilities(diagnostics), currentPosition: incomplete, statementIncome: incomplete,
               } } };
             }
@@ -98,7 +101,11 @@ export function createHouseholdFixedIncomeParticipant(raw: HouseholdFixedIncomeS
             if (posted.status !== "committed" || canonicalSerialize(posted.event) !== canonicalSerialize(expected.event))
               throw executionFailure(eventId, "Fixed-income issuer evidence changed before execution.");
             const tax = recognizeFixedIncomeTaxEconomics(posted.event);
-            const facts = { ...tax, outputCapabilities: taxOutputCapabilities(tax.taxDiagnostics) };
+            // The issuer character is consumed by the canonical tax participant.
+            // Only its annual evaluation can establish tax-dependent completeness.
+            const facts = { ...tax, ...(tax.taxDiagnostics.length === 0 ? {} : {
+              outputCapabilities: taxOutputCapabilities(tax.taxDiagnostics),
+            }) };
             if (tier === "summary") {
               const sink = new SummaryOperationSink(context.baseCurrency);
               for (const transaction of posted.transactions) sink.transaction(transaction);

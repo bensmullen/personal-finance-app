@@ -134,6 +134,15 @@ function checkRun(selection: FixedIncomeSelection, run: FixedIncomeRunScope): vo
     run.simulationStart <= opening && opening < at && at < run.simulationEnd && at <= known && known <= run.dataCutoff &&
     event.effectiveAt < event.period.endExclusive, "FIXED_INCOME_RUN_BOUNDARY_MISMATCH");
   requireFact(Object.values(identityOf(selection.binding.identity)).every(token) && token(event.occurrenceId), "FIXED_INCOME_IDENTITY_INVALID");
+  // Issuer lot, issue and claim identifiers remain publisher-scoped strings.
+  // The addresses that resolve in canonical household state must be UUIDs.
+  const { householdId, personId, wrapperId, holdingId } = selection.binding.identity;
+  try {
+    requireFact(domainId("household", householdId) === householdId && domainId("person", personId) === personId &&
+      domainId("account", wrapperId) === wrapperId && domainId("position", holdingId) === holdingId &&
+      domainId("run", run.runId) === run.runId && domainId("scenario", run.scenarioId) === run.scenarioId,
+    "FIXED_INCOME_IDENTITY_INVALID");
+  } catch { throw new NotAdmitted("FIXED_INCOME_IDENTITY_INVALID"); }
 }
 
 const compactEffect = (effect: FixedIncomeEffect): FixedIncomeEffect => ({

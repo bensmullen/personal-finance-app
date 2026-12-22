@@ -45,10 +45,19 @@ export function recognizeFixedIncomeTaxEconomics(event: QualifiedFixedIncomeEven
       taxDiagnostics.push(taxDiagnostic("fixed_income_tax_character", coverage.diagnosticCode ?? "Fixed-income tax character is incomplete.",
         undefined, event.occurrenceId));
   }
-  if (event.taxBucket !== "taxable") return { taxEconomics, taxDiagnostics };
+  if (event.taxBucket !== "taxable") {
+    if (event.taxBucket === "unknown") taxDiagnostics.push(taxDiagnostic("fixed_income_tax_bucket",
+      "The independently addressed holding has no established tax treatment.", undefined, event.occurrenceId));
+    return { taxEconomics, taxDiagnostics };
+  }
   for (const effect of event.effects) {
     const federal = effect.taxCharacter.find(fact => fact.jurisdiction === "US");
-    if (federal === undefined || federal.taxable.isZero()) continue;
+    if (federal === undefined) {
+      if (effect.kind !== "maturity" && effect.recognitionFacts.some(fact => !fact.amount.isZero()))
+        taxDiagnostics.push(taxDiagnostic("fixed_income_federal_character", "Recognized Treasury economics require independently sourced federal tax character.", "US:FEDERAL", effect.claimId));
+      continue;
+    }
+    if (federal.taxable.isZero()) continue;
     if (federal.taxable.isNegative() && (event.family !== "tips" || federal.incomeCharacter !== "noncash_deflation_adjustment"))
       throw new Error("FIXED_INCOME_UNQUALIFIED_SIGNED_INTEREST");
     const localExempt = residence.every(jurisdiction => effect.taxCharacter.some(fact =>

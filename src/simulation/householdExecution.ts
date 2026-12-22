@@ -18,7 +18,7 @@ import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeF
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "./d2/retirement/benefits/pensionOriginalBinding/household.js";
-import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "./d2/fixedIncome/household.js";
+import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome, type HouseholdFixedIncomeSelection } from "./d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "./d2/integration/ssaMedicare/nonpaymentObservation.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
 import { createTaxDiagnosticKey, type TaxCapabilityDiagnostic, type TaxOutputCapabilities } from "./tax/contracts.js";
@@ -208,12 +208,21 @@ export interface HouseholdKernelParticipant {
 /** A benefit participant can delegate annual characterization only to the
  * owned tax participant that receives actual posted benefit economics. */
 export function assertBenefitTaxOwner(participants: readonly HouseholdKernelParticipant[]): void {
+  const fixedIncome = participants.filter(ownsHouseholdFixedIncome);
+  const tax = participants.filter(isCanonicalTaxParticipant);
+  if (fixedIncome.length > 0) {
+    const input = tax[0]?.economicInputs as import("./tax/contracts.js").HouseholdTaxInput | undefined;
+    if (tax.length !== 1 || input === undefined || !Array.isArray(input.benefitPeople) || fixedIncome.some(participant =>
+      (participant.economicInputs as HouseholdFixedIncomeSelection).events.some(({ binding: { identity } }) =>
+        input.ownerId !== identity.householdId || !input.benefitPeople!.some(person => person.personId === identity.personId))))
+      throw new ValidationError({ severity: "error", code: "FIXED_INCOME_TAX_OWNER_REQUIRED", entityType: "household_projection",
+        message: "Selected fixed-income originals require the canonical tax participant for their household and beneficial owners." });
+  }
   const delegated = participants.some(participant => ownsHouseholdPension(participant)
     ? (participant.economicInputs as { readonly canonicalTax?: true }).canonicalTax === true
     : (isSsaMedicareAuthorityParticipant(participant) || isMixedMedicareAuthorityParticipant(participant)) &&
       (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true);
   if (!delegated) return;
-  const tax = participants.filter(isCanonicalTaxParticipant);
   if (tax.length !== 1 || !Array.isArray((tax[0]!.economicInputs as { readonly benefitPeople?: unknown }).benefitPeople))
     throw new ValidationError({ severity: "error", code: "BENEFIT_TAX_OWNER_REQUIRED", entityType: "household_projection",
       message: "Selected benefits require the canonical tax participant with effective household recipient facts." });

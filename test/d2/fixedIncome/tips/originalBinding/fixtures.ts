@@ -13,22 +13,24 @@ export const source = (sourceId: string, at = "2025-01-01", jurisdiction = "US")
 export type Originals = { [K in TipsOriginalRole]: TipsRoleOriginal<K> };
 export function fixture(tag = "000", maturity = false, owner = {
   householdId: "hh", personId: "alice", wrapperId: "wrapper", holdingId: `holding:${tag}`, bankAccountId: "wrapper-cash",
-}): Originals {
-  const at = date(maturity ? "2026-08-01" : "2026-02-01"), openingAt = date(maturity ? "2026-07-01" : "2026-01-01");
+}, januaryCoupon = false): Originals {
+  const at = date(maturity ? "2026-08-01" : januaryCoupon ? "2026-01-15" : "2026-02-01"), openingAt = date(maturity ? "2026-07-01" : "2026-01-01");
+  const issueAt = date(januaryCoupon ? "2025-07-15" : "2025-08-01"), firstCouponAt = date(januaryCoupon ? "2026-01-15" : "2026-02-01"),
+    maturesAt = date(januaryCoupon ? "2026-07-15" : "2026-08-01");
   const lot: TipsLot = {
     householdId: owner.householdId, personId: owner.personId, wrapperId: owner.wrapperId, holdingId: owner.holdingId, lotId: `lot:${tag}`, basisId: `basis:${tag}`,
     securityId: "security", issueId: "issue", taxBucket: "taxable", stateJurisdiction: "US:synthetic",
     destination: { accountId: owner.bankAccountId, personId: owner.personId, wrapperId: owner.wrapperId, kind: "wrapper_cash" },
-    issueDate: date("2025-08-01"), purchaseDate: date("2025-08-01"), maturityDate: date("2026-08-01"), purchaseKind: "issuance_at_par",
+    issueDate: issueAt, purchaseDate: issueAt, maturityDate: maturesAt, purchaseKind: "issuance_at_par",
     fundingAccountId: "purchase-evidence", originalPrincipal: money("1000"), parAmount: money("1000"), fundingCost: money("1000"),
-    denomination: "USD", annualCouponRate: decimal("0.02"), firstCouponDate: date("2026-02-01"), lastCouponDate: date("2026-08-01"),
-    couponDates: [date("2026-02-01"), date("2026-08-01")], lotTreatment: "single_ordinary_lot", source: source("lot", "2025-08-01"),
+    denomination: "USD", annualCouponRate: decimal("0.02"), firstCouponDate: firstCouponAt, lastCouponDate: maturesAt,
+    couponDates: [firstCouponAt, maturesAt], lotTreatment: "single_ordinary_lot", source: source("lot", issueAt),
     opening: { at: openingAt, carrying: money(maturity ? "1100" : "1000"), basis: money(maturity ? "1100" : "1000"),
       cumulativeIndexation: money(maturity ? "100" : "0"), source: source("opening", openingAt) },
   };
   const rule: TipsRule = { issueId: "issue", source: source("rule"), seriesId: "synthetic-cpi", lagMonths: 3,
     interpolation: "linear_day_minus_one_over_days_in_current_month", calendar: "gregorian_unadjusted",
-    base: { referenceDate: lot.issueDate, denominator: decimal("100"), source: source("base", "2025-08-01") },
+    base: { referenceDate: lot.issueDate, denominator: decimal("100"), source: source("base", issueAt) },
     referenceRounding: new RoundingPolicy(5, "half_up"), ratioRounding: new RoundingPolicy(7, "half_up"),
     principalRounding: new RoundingPolicy(2, "half_up"), couponRounding: new RoundingPolicy(2, "half_up"),
     couponConvention: "indexed_principal_times_annual_rate_times_sourced_fraction", carryingBasisConvention: "signed_indexation_no_other_adjustments",
@@ -38,7 +40,7 @@ export function fixture(tag = "000", maturity = false, owner = {
     ] };
   const identity = tipsOriginalIdentity(lot);
   const event: TipsOriginalBinding["event"] = { occurrenceId: `event:${tag}`, operationId: `operation:${tag}`, claimId: `claim:${tag}`,
-    effectiveAt: at, effectiveMonth: at.slice(0, 7), knownAt: at, period: { start: openingAt, endExclusive: date(maturity ? "2026-08-02" : "2026-02-02") } };
+    effectiveAt: at, effectiveMonth: at.slice(0, 7), knownAt: at, period: { start: openingAt, endExclusive: date(maturity ? "2026-08-02" : januaryCoupon ? "2026-01-16" : "2026-02-02") } };
   const { securityId, issueId, issueDate, maturityDate, annualCouponRate, firstCouponDate, lastCouponDate, couponDates, denomination,
     opening, ...owned } = lot;
   const months = maturity ? [date("2026-04-01"), date("2026-05-01")] : [date("2025-10-01"), date("2025-11-01")];
@@ -49,7 +51,7 @@ export function fixture(tag = "000", maturity = false, owner = {
     funding: { complete: true, entries: [{ operationId: `purchase:${tag}`, identity, accountId: lot.fundingAccountId,
       fundedAt: lot.purchaseDate, status: "posted", debit: money("1000"), acquisitionCredit: money("1000") }] },
     cpi: { complete: true, seriesId: rule.seriesId, months, observations: months.map((month, n) => ({
-      seriesId: rule.seriesId, month, value: decimal(maturity ? n ? "95" : "110" : n ? "104" : "100"),
+      seriesId: rule.seriesId, month, value: decimal(maturity ? n ? "95" : "110" : n ? januaryCoupon ? "108.85714" : "104" : "100"),
       source: source(`cpi:${month}`, maturity ? n ? "2026-06-15" : "2026-05-15" : n ? "2025-12-15" : "2025-11-15"),
     })) },
     law: { authority: "enacted", legalSourceId: "synthetic-legal-authority", taxRules: [

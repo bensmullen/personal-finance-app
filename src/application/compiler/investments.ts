@@ -1181,11 +1181,17 @@ export const compileInvestments = (
   for (const id of [...inScopeInvestmentIds].sort()) {
     const investment = investments.get(id)!;
     const fixedIncome = selectedFixedIncome.get(id);
+    const accountId = String(investment.account_id).toLowerCase();
     if (fixedIncome !== undefined && (investment.investment_type !== "bond" || investment.instrument_subtype !== fixedIncome ||
         investment.return_model_id != null || purchaseTargets.has(id) || !decimal(String(investment.quantity)).equals(decimal("1"))))
       return unsupportedResult("FIXED_INCOME_EXCLUSIVE_POSITION_REQUIRED",
         "Selected fixed income requires a single canonical owned lot and its original issuer, without modeled returns or purchases.",
         "Investment", id, "instrument_subtype");
+    if (fixedIncome !== undefined && (accounts.get(accountId)?.account_type !== "taxable_brokerage" ||
+        accounts.get(accountId)?.tax_treatment !== "taxable" ||
+        (investment.tax_treatment != null && !["inherited", "taxable"].includes(String(investment.tax_treatment)))))
+      return unsupportedResult("FIXED_INCOME_TAX_WRAPPER_UNSUPPORTED", "Ordinary source-qualified Treasury holdings require a consistent taxable brokerage wrapper and holding treatment.",
+        "Investment", id, "tax_treatment");
     if (
       investment.expected_return !== undefined &&
       investment.expected_return !== null
@@ -1230,7 +1236,6 @@ export const compileInvestments = (
         "investment_type",
       );
     const quantity = Quantity.parse(String(investment.quantity), SHARE);
-    const accountId = String(investment.account_id).toLowerCase();
     const price =
       investment.price === undefined || investment.price === null
         ? quantity.amount.isZero()
