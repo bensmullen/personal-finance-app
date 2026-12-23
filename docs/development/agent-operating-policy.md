@@ -88,6 +88,27 @@ Use `apply_patch` for repository content edits so the hook can reject an
 out-of-scope path before mutation. Post-tool scope checks also include untracked
 files, so alternate write mechanisms cannot silently broaden the diff.
 
+## Native-only routing rule (latest PM directive, 2026-12-23)
+
+Use native Codex CLI, native Goals when actually enabled and compatible with
+existing permissions, and managed Code Review. **Do not propose, create, dispatch,
+qualify, or extend custom GitHub CI polling, V3-continuation hooks, automated
+supervisors, schedulers, host/mediator/signers or GF-06–09 as a substitute for
+native Codex.** The merged #467 prototype is dormant; its live synthetic
+qualification and original #466 are PAUSED and cannot block D2 delivery.
+Retain all prior code/evidence and current V3 safety controls.
+
+When a native feature appears unavailable, check its official current behavior,
+the observed installed CLI and `.codex/config.toml` first. In particular, the
+repo currently sets `[features] goals = false`; earlier handoffs also launched
+Codex with `--disable goals`. Distinguish a native capability/config mismatch
+from a proven product limitation. Report a minimal configuration/permission
+change only if necessary; seek separate PM approval **before modifying** any
+config, hook or framework code. Do not create a new custom implementation goal
+or a chain of qualification issues. Native Goals do not replace exact-head QA
+or PM-only merges, nor automatically start dependent tasks or revive a dead
+process.
+
 ## ChatGPT operator terminal instructions
 
 For **every user-facing Bash/shell command block**, ChatGPT must put an
@@ -254,7 +275,7 @@ Codex does not install dependencies or switch package managers. GitHub Actions
 owns ordinary verification and remains authoritative. Separate manually
 triggered engineering-validation workflows own expensive evidence.
 
-**Native CI continuation qualification:** The finite pilot in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) remains inactive until the implementation is independently reviewed and merged. The actual hook must then admit the exact opt-in from one live original V3 issue, verify the merged observer and bind its same-turn reservations to the active receipt. Use the one bounded observer command only after the initial draft PR publication and a host-confirmed native Goal budget. No inherited permission, reopened receipt, recursive Codex process, credentials service or automatic merge. Issue #466 and every ordinary task retain AL-003.
+**Paused experimental continuation:** PR #467 merged the custom V3 observer but it is dormant and **not a current task-start option**. The synthetic pilot and original #466 are PAUSED by the latest #362 directive. Do not activate or extend it, create another automation framework task, or interpret Goals as bypassing AL-003. Keep receipts, original V3 scope and PM-only merges; use the native-only routing rule above.
 
 ## Completion contract
 
