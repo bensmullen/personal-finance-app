@@ -254,6 +254,8 @@ Codex does not install dependencies or switch package managers. GitHub Actions
 owns ordinary verification and remains authoritative. Separate manually
 triggered engineering-validation workflows own expensive evidence.
 
+**Native CI continuation qualification (inactive):** The PM-approved finite pilot is specified in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md). Existing prohibition, AL-003 publication Stop and V3 receipt ownership remain in force. A future independently audited and merged per-task opt-in may grant bounded same-process exact-head CI observation without new credentials, privileged agents, broad writes or automatic merging; the specification by itself grants nothing.
+
 ## Completion contract
 
 Codex must end an authorized implementation turn with one explicit status.
