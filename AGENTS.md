@@ -1,5 +1,9 @@
 # Personal Finance App — Agent Rules
 
+## Native-only development (PM, 2026-12-23)
+
+**NO CUSTOM AUTOMATION.** Use built-in Codex CLI/Goals and Code Review. GF-06–09 and #466 are PAUSED; #467 remains dormant. Check actual native config/permissions before proposing a minimal PM-approved fix; never invent a custom framework. Preserve V3, QA, receipts and PM merges. Details: operating policy.
+
 ## Authority and invariants
 
 Financial correctness, specification conformance, determinism, explainability,
@@ -134,7 +138,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Native CI continuation qualification:** PM approved the narrow experiment in `docs/development/native-ci-repair-continuation-pilot.md`. It remains inactive until independently audited and merged. Only a distinct original V3 issue carrying the named opt-in, admitted by the actual merged hook with a bounded native Goal, may use the exact read-only CI observer and same-turn in-scope repair. All other tasks (including #466) retain AL-003 publication and Stop. Closed receipts stay closed, and GF-06–09 remain paused.
+**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. Ordinary AL-003 remains active until an independently approved native-only change. Do not rebuild Goals.
 
 ## Completion contract
 
@@ -149,8 +153,9 @@ checkpoint; never discard WIP or falsely report completion.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the turn after publication except for the
-named, merged native CI trial above; reviewer owns independent CI review. If
+GitHub CLI is publication-only. End the implementation turn after publication
+under current AL-003; reviewer owns independent CI review. The custom trial is
+paused and does not grant any continuation permission. If
 `gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
