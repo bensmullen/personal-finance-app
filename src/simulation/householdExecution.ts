@@ -18,6 +18,7 @@ import { assertFsaCashFactoryIdentity, installFsaCashPreparationReader, observeF
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "./d2/integration/medicareRoutes/execution.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "./d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { assertHouseholdFixedIncomeOperationOwner, claimsHouseholdFixedIncome, observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome, type HouseholdFixedIncomeSelection } from "./d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "./d2/integration/ssaMedicare/nonpaymentObservation.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
 import { createTaxDiagnosticKey, type TaxCapabilityDiagnostic, type TaxOutputCapabilities } from "./tax/contracts.js";
@@ -207,12 +208,24 @@ export interface HouseholdKernelParticipant {
 /** A benefit participant can delegate annual characterization only to the
  * owned tax participant that receives actual posted benefit economics. */
 export function assertBenefitTaxOwner(participants: readonly HouseholdKernelParticipant[]): void {
+  if (participants.some(participant => claimsHouseholdFixedIncome(participant) && !ownsHouseholdFixedIncome(participant)))
+    throw new ValidationError({ severity: "error", code: "FIXED_INCOME_PARTICIPANT_OWNER_REQUIRED", entityType: "household_projection",
+      message: "Selected fixed-income originals require the source-owned participant." });
+  const fixedIncome = participants.filter(ownsHouseholdFixedIncome);
+  const tax = participants.filter(isCanonicalTaxParticipant);
+  if (fixedIncome.length > 0) {
+    const input = tax[0]?.economicInputs as import("./tax/contracts.js").HouseholdTaxInput | undefined;
+    if (tax.length !== 1 || input === undefined || !Array.isArray(input.benefitPeople) || fixedIncome.some(participant =>
+      (participant.economicInputs as HouseholdFixedIncomeSelection).events.some(({ binding: { identity } }) =>
+        input.ownerId !== identity.householdId || !input.benefitPeople!.some(person => person.personId === identity.personId))))
+      throw new ValidationError({ severity: "error", code: "FIXED_INCOME_TAX_OWNER_REQUIRED", entityType: "household_projection",
+        message: "Selected fixed-income originals require the canonical tax participant for their household and beneficial owners." });
+  }
   const delegated = participants.some(participant => ownsHouseholdPension(participant)
     ? (participant.economicInputs as { readonly canonicalTax?: true }).canonicalTax === true
     : (isSsaMedicareAuthorityParticipant(participant) || isMixedMedicareAuthorityParticipant(participant)) &&
       (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true);
   if (!delegated) return;
-  const tax = participants.filter(isCanonicalTaxParticipant);
   if (tax.length !== 1 || !Array.isArray((tax[0]!.economicInputs as { readonly benefitPeople?: unknown }).benefitPeople))
     throw new ValidationError({ severity: "error", code: "BENEFIT_TAX_OWNER_REQUIRED", entityType: "household_projection",
       message: "Selected benefits require the canonical tax participant with effective household recipient facts." });
@@ -416,29 +429,35 @@ const policyPrecedes = (
     after.operationClass,
   );
 
-const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeState, visited?: (nodes: number) => void): string =>
-  canonicalSerialize({
+const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeState, visited?: (nodes: number) => void,
+  includesFixedIncome = false): string => {
+  const detailedWitnesses = [
+    ...execution.additionalFacts,
+    ...execution.cashPeriods,
+    ...execution.investmentPeriods,
+    ...execution.liabilityPeriods,
+  ].flatMap(period => period.transactions ?? []).map(transaction => canonicalSerialize({
+    id: transaction.id,
+    type: transaction.type,
+    date: transaction.date,
+    legs: transaction.legs,
+  }));
+  const summaryFacts = includesFixedIncome ? execution.additionalFacts.filter(fact => fact.summary !== undefined) : [
+    ...execution.additionalFacts.filter(fact => fact.summary?.cash !== undefined),
+    ...execution.additionalFacts.filter(fact => fact.summary?.investment !== undefined),
+    ...execution.additionalFacts.filter(fact => fact.summary?.debt !== undefined),
+  ];
+  const transactions = detailedWitnesses.concat(summaryFacts.flatMap(fact => fact.summary!.evidence.witnesses));
+  // Independent Treasury and retirement receipts can commute at one instant.
+  // The committed journal is ordered by transaction identity; compare every
+  // exact witness while keeping actual funding outcomes and state in the key.
+  if (includesFixedIncome) transactions.sort();
+  return canonicalSerialize({
     runtime: operationRuntime(execution.state),
     state: opening === undefined ? execution.state : authoritativeStateChangesSince(execution.state, opening,
       (left, right) => left === right || canonicalSerialize(left) === canonicalSerialize(right), visited),
     primitiveState: execution.primitiveState,
-    transactions: [
-      ...execution.additionalFacts,
-      ...execution.cashPeriods,
-      ...execution.investmentPeriods,
-      ...execution.liabilityPeriods,
-    ]
-      .flatMap((period) => period.transactions ?? [])
-      .map((transaction) => canonicalSerialize({
-        id: transaction.id,
-        type: transaction.type,
-        date: transaction.date,
-        legs: transaction.legs,
-      })).concat([
-        ...execution.additionalFacts.filter(fact => fact.summary?.cash !== undefined),
-        ...execution.additionalFacts.filter(fact => fact.summary?.investment !== undefined),
-        ...execution.additionalFacts.filter(fact => fact.summary?.debt !== undefined),
-      ].flatMap(fact => fact.summary!.evidence.witnesses)),
+    transactions,
     constraints: [...execution.cashPeriods, ...execution.liabilityPeriods, ...execution.additionalFacts]
       .flatMap((period) => period.constraintOutcomes ?? [])
       .map((outcome) => outcome).concat(execution.additionalFacts.flatMap(fact =>
@@ -452,6 +471,7 @@ const outcomeSignature = (execution: InstantExecution, opening?: AuthoritativeSt
       ...execution.additionalFacts.flatMap<LiquidityShortfall | VerticalSlice4LiquidityShortfall>(fact => fact.summary?.cash?.liquidityShortfalls ?? fact.summary?.debt?.liquidityShortfalls ?? []),
     ] as readonly unknown[],
   });
+};
 
 /** The authoritative PR20 execution path: one state/runtime stream and one commit per month. */
 const runCompiledHouseholdProjectionInternal = (
@@ -475,7 +495,7 @@ const runCompiledHouseholdProjectionInternal = (
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
   const observeBoundDebt = hasBoundConsumerDebt(request.compiled) || hasBoundConsumerDebt({ participants: request.participants ?? [] });
   const requestedParticipants = [...(request.compiled.participants ?? []), ...(request.participants ?? [])];
-  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
+  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
     (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
@@ -483,6 +503,7 @@ const runCompiledHouseholdProjectionInternal = (
     if (observeBenefits) {
       observeHouseholdPensionSources(requestedParticipants, runContext);
       observeSsaNonpaymentSources(requestedParticipants, runContext);
+      observeHouseholdFixedIncomeSources(requestedParticipants, runContext, state);
     }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
   };
@@ -506,7 +527,7 @@ const runCompiledHouseholdProjectionInternal = (
   const compiled = kernel.executable;
   const participants = [...(compiled.participants ?? []), ...(lateMixed ? [] : request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   assertBenefitTaxOwner(participants);
-  const hasNativeBenefitWork = participants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant));
+  const hasNativeBenefitWork = participants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant));
   const mixedMode = participants.some(isMixedMedicareAuthorityParticipant);
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant) &&
     (!mixedMode || !isDomainMechanicsParticipant(participant))));
@@ -674,7 +695,7 @@ const runCompiledHouseholdProjectionInternal = (
       try {
         const work = [...builtins, ...(mixed === undefined ? [] : [mixed])].flatMap(item => item.operations.map(operation => operation.descriptor));
         if (hasNativeBenefitWork && isCanonicalTaxParticipant(participant)) work.push(...additional.flatMap(item => item.operations.map(operation => operation.descriptor).filter(descriptor =>
-          descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare")));
+          descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" || descriptor.operationClass === "fixed_income:occurrence")));
         const prepare = () => participant.prepare(periodContext, period, participantOpening, work, tier);
         prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
       } finally {
@@ -689,6 +710,7 @@ const runCompiledHouseholdProjectionInternal = (
       if (prepared.id !== participant.id)
         throw new ValidationError({ severity: "error", code: "HOUSEHOLD_PARTICIPANT_MISMATCH",
           message: "Prepared participant identity must match its registration.", entityType: "household_projection" });
+      assertHouseholdFixedIncomeOperationOwner(participant, prepared);
       additional.push({ id: prepared.id, operations: prepared.operations.map(operation => ({
         ...operation,
         execute: (opening: OperationState, statuses: Map<string, string>) => {
@@ -1007,6 +1029,7 @@ const runCompiledHouseholdProjectionInternal = (
               group.some((item) => item.id === edge.after),
           );
           const groupIds = new Set(group.map(item => item.id));
+          const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation =>
             operation.loan.originalSource !== undefined && groupIds.has(operation.descriptor.id)).map(operation => operation.descriptor.id));
           const contracts = group.map(item => prepared.operations.commutativity(item,
@@ -1027,7 +1050,7 @@ const runCompiledHouseholdProjectionInternal = (
             // Keep one complete comparison encoding for all their branches.
             const signature = (execution: InstantExecution) => {
               const outcome = outcomeSignature(execution, participants.length === 0 ? candidateState : undefined,
-                nodes => performance.counters({ contentionStateIndexNodesVisited: nodes }));
+                nodes => performance.counters({ contentionStateIndexNodesVisited: nodes }), includesFixedIncome);
               return execution.debitDenials.size === 0 ? outcome : canonicalSerialize({ denials: [...execution.debitDenials].sort(), outcome });
             };
             try {
@@ -1067,8 +1090,11 @@ const runCompiledHouseholdProjectionInternal = (
                       )
                       .map((after) => ({ before: before.id, after: after.id })),
                   );
-            const constrained = performance.measure("engine.schedule_contention", () =>
-              compare([...groupEdges, ...policyEdges]));
+            // An empty or already implied policy cannot alter the reachable
+            // outcomes. The first comparison drained every distinct branch.
+            const constrained = includesFixedIncome && externalParticipants.size === 0 &&
+              policyEdges.every(edge => edgeExists(groupEdges, edge.before, edge.after)) ? alternatives
+              : performance.measure("engine.schedule_contention", () => compare([...groupEdges, ...policyEdges]));
             if (constrained.first === undefined)
               throw new ValidationError({
                 severity: "error",
@@ -1469,6 +1495,7 @@ export const runCompiledHouseholdProjection = (
   verifyConsumerDebtRelease?.();
   observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   observeHouseholdPensionSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeHouseholdFixedIncomeSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext, closingState ?? result.state);
   observeSsaNonpaymentSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
@@ -1508,12 +1535,24 @@ const restoredReplayAdmission = new WeakMap<object, { readonly observe: () => vo
 const regeneratedMixedReplays = new WeakMap<object, { readonly terminal: AuthoritativeState;
   readonly checkpoints: readonly HouseholdReplayCheckpoint[] }>();
 const regeneratedDebtReplays = new WeakMap<object, AuthoritativeState>();
+const admittedFixedIncomeReplayRoots = new WeakMap<object, WeakSet<AuthoritativeState>>();
+const retainFixedIncomeReplayRoot = (replay: object, state: AuthoritativeState): void => {
+  let roots = admittedFixedIncomeReplayRoots.get(replay);
+  if (roots === undefined) {
+    roots = new WeakSet<AuthoritativeState>();
+    admittedFixedIncomeReplayRoots.set(replay, roots);
+  }
+  roots.add(state);
+};
 const isMixedReplayKernel = (kernel: CompiledHouseholdKernel): boolean =>
   kernel.executable.participants?.some(isMixedMedicareAuthorityParticipant) === true;
 
 /** Recheck independently supplied originals when a restored basis is actually used. */
 export const registerRestoredReplayAdmission = (replay: HouseholdForecastSummaryResult["replay"],
   observe: () => void, history?: RestoredSourceHistory): void => {
+  if (replay.kernel.executable.participants?.some(ownsHouseholdFixedIncome) &&
+      (!history || !admittedFixedIncomeReplayRoots.get(replay)?.has(history.state)))
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: fixed-income history was not independently admitted");
   if (hasBoundConsumerDebt(replay.kernel.executable) &&
       (!history || history.state !== regeneratedDebtReplays.get(replay) && history.state !== forecastTerminalRoots.get(replay) ||
         consumerDebtReplayObservers.get(replay) === undefined))
@@ -1537,6 +1576,7 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
   const mixed = isMixedReplayKernel(kernel);
   const scope = mixed ? undefined : qualifyHouseholdMedicareRunScope(runContext, participants, kernel.cash?.input.householdId);
   const observeSources = (state: AuthoritativeState) => {
+    observeHouseholdFixedIncomeSources(participants, runContext, state);
     if (mixed) {
       const verifyWages = mixedReplayWageObservers.get(forecast.replay);
       if (verifyWages === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing mixed Medicare execution admission");
@@ -1578,6 +1618,9 @@ export const captureRestoredHouseholdSourceObservation = (forecast: Pick<Househo
 /** Private committed root for encoding a delta against the last checkpoint. */
 export const householdReplayTerminalRoot = (forecast: Pick<HouseholdForecastSummaryResult, "replay"> & Partial<Pick<HouseholdForecastSummaryResult, "state">>): AuthoritativeState => {
   const root = forecastTerminalRoots.get(forecast.replay) ?? restoredReplayAdmission.get(forecast.replay)?.history?.state;
+  const fixedIncome = forecast.replay.kernel.executable.participants?.some(ownsHouseholdFixedIncome) === true;
+  if (fixedIncome && root === undefined)
+    throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing committed fixed-income root");
   if (isMixedReplayKernel(forecast.replay.kernel) && (root === undefined || !forecastCheckpoints.has(forecast)))
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing committed mixed Medicare root");
   const state = root ?? forecast.state;
@@ -1589,6 +1632,7 @@ export const householdReplayTerminalRoot = (forecast: Pick<HouseholdForecastSumm
   if (root !== undefined) {
     restoreOperationRuntime(snapshot, operationRuntime(root));
     if (isMixedReplayKernel(forecast.replay.kernel) && forecastTerminalRoots.has(forecast.replay)) forecastTerminalRoots.set(forecast.replay, snapshot);
+    if (fixedIncome) retainFixedIncomeReplayRoot(forecast.replay, snapshot);
   }
   return snapshot;
 };
@@ -1738,12 +1782,17 @@ const collectHouseholdForecastSummary = (
     performance.finish();
   }
   const committedRoot = forecastTerminalRoots.get(forecast.replay)!;
+  // A nonmixed, nonrestricted fixed-income summary is released by the public
+  // wrapper below. No outward callback intervenes after this private collector.
+  if (!isMixedReplayKernel(kernel) && committedRoot.fsaRestrictedEvents === undefined &&
+      kernel.executable.participants?.some(ownsHouseholdFixedIncome)) return forecast;
   if (!privateComparison) {
     if (committedRoot.fsaRestrictedEvents !== undefined && !isMixedReplayKernel(kernel)) {
       observeForecastSourceRoot(forecast);
     } else {
       observeFsaCashRunSources(kernel.executable.participants, runContext);
       observeHouseholdPensionSources(kernel.executable.participants, runContext);
+      observeHouseholdFixedIncomeSources(kernel.executable.participants, runContext, committedRoot);
       observeSsaNonpaymentSources(kernel.executable.participants, runContext);
       if (verifyMedicareRelease || verifyConsumerDebtRelease || committedRoot.fsaRestrictedEvents !== undefined || committedRoot.d2PostedTransactions !== undefined) {
         verifyMedicareRelease?.();
@@ -1782,10 +1831,11 @@ export const assertHouseholdReplayRegenerates = (
   const boundDebt = hasBoundConsumerDebt(kernel.executable);
   const boundBenefits = kernel.executable.participants?.some(participant => ownsHouseholdPension(participant) ||
     isSsaMedicareAuthorityParticipant(participant) && (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true) === true;
+  const boundFixedIncome = kernel.executable.participants?.some(ownsHouseholdFixedIncome) === true;
   const selectedHealth = kernel.executable.participants?.some(participant => ownsFsaCashParticipant(participant) &&
     (participant.version === "health-inventory/v3" || participant.version === "cash-inventory/v2")) === true;
   const expected = collectHouseholdForecastSummary({ kernel, runContext }, undefined, true,
-    mixed || selectedHealth || boundBenefits ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
+    mixed || selectedHealth || boundBenefits || boundFixedIncome ? forecast.periods.at(-1)?.period.end ?? runContext.simulationStart : undefined);
   const mismatch = (boundary: string): never => {
     // Regeneration may stop on a missing original. Observe the actual
     // archived postings before classifying the result as a replay mismatch.
@@ -1805,7 +1855,7 @@ export const assertHouseholdReplayRegenerates = (
     const oldAdds = new Set(actual.identities.externalIdempotencyKeys?.add);
     const newAdds = new Set(regenerated.identities.externalIdempotencyKeys?.add);
     const recordKeys = Object.keys(regenerated.records);
-    for (const key of mixed || boundDebt || selectedHealth || boundBenefits ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
+    for (const key of mixed || boundDebt || selectedHealth || boundBenefits || boundFixedIncome ? new Set([...recordKeys, ...Object.keys(actual.records)]) : recordKeys) {
       const old = actual.records[key]!, next = regenerated.records[key]!;
       if (!old || !next) mismatch(`${boundary} records: ${key}`);
       if (equal(old, next)) continue;
@@ -1823,7 +1873,7 @@ export const assertHouseholdReplayRegenerates = (
       }
     }
     const identityKeys = Object.keys(regenerated.identities);
-    for (const key of boundDebt || selectedHealth || boundBenefits ? new Set([...identityKeys, ...Object.keys(actual.identities)]) : identityKeys) {
+    for (const key of boundDebt || selectedHealth || boundBenefits || boundFixedIncome ? new Set([...identityKeys, ...Object.keys(actual.identities)]) : identityKeys) {
       const old = actual.identities[key]!, next = regenerated.identities[key]!;
       if (!old || !next) mismatch(`${boundary} identities: ${key}`);
       if (key === "externalIdempotencyKeys" && legacyKeys.size) {
@@ -1843,7 +1893,7 @@ export const assertHouseholdReplayRegenerates = (
   }
   const expectedTerminal = forecastTerminalRoots.get(expected.replay)!;
   compare(terminal, expectedTerminal, "terminal");
-  if (terminalExecution !== undefined || mixed || hasCurrentRevolvingDebt(kernel.executable)) {
+  if (terminalExecution !== undefined || mixed || boundFixedIncome || hasCurrentRevolvingDebt(kernel.executable)) {
     if (terminalExecution === undefined) return mismatch("terminal runtime missing");
     if (!equal(terminalExecution.primitiveState, expected.primitiveState)) mismatch("terminal primitive runtime");
     if (!equal(terminalExecution.runtime, operationRuntime(expectedTerminal))) mismatch("terminal operation runtime");
@@ -1856,6 +1906,7 @@ export const assertHouseholdReplayRegenerates = (
     regeneratedDebtReplays.set(forecast.replay, terminal);
     consumerDebtReplayObservers.set(forecast.replay, consumerDebtReplayObservers.get(expected.replay)!);
   }
+  if (boundFixedIncome && isAuthoritativeCheckpointSnapshot(terminal)) retainFixedIncomeReplayRoot(forecast.replay, terminal);
 };
 
 export type HouseholdReplayPhase = "replay_started" | "replay_executed" | "verification_started"

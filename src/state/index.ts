@@ -28,6 +28,7 @@ import type { MedicareRouteRunScopeReference, MedicareRouteRunSelection } from "
 import type { RunContext } from "../simulation/run.js";
 import type { FsaEventContext, FsaEventReference, FsaRestrictedBalance, FsaRestrictedEffect, FsaRestrictedProof,
   QualifyFsaEvent, QualifiedFsaEvent } from "../simulation/d2/integration/healthShared/contracts.js";
+import type { FixedIncomeSelection, FixedIncomeRunScope, FixedIncomeQualification, QualifiedFixedIncomeEvent } from "../simulation/d2/fixedIncome/settlementQualification.js";
 
 /** Source-owner lookup addresses; neither these values nor their fingerprint
  * authenticate the external source. Domain owners must independently qualify. */
@@ -185,6 +186,7 @@ export interface HouseholdBankEventContext extends D2SettlementSourceContext {
   readonly bankAccountId: AccountId;
   readonly direction: "credit" | "debit";
   readonly pensionRun?: { readonly scenarioId: string; readonly start: Instant; readonly end: Instant };
+  readonly fixedIncomeRun?: { readonly scenarioId: string; readonly start: Instant; readonly end: Instant };
 }
 export interface HouseholdBankRoutePin {
   readonly version: "household-bank-route/v1";
@@ -818,10 +820,10 @@ export const registerSsaMedicareSourceAuthority = (qualify: NonNullable<typeof s
 export const isSsaMedicareAuthorityParticipant = (participant: object): boolean => ownsSsaMedicareParticipant?.(participant) === true;
 /** Bounded composition-root ports. Factories install private identity
  * predicates once, never a participant ID or codec declaration. */
-type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "b1_heloc_original" | "b1_card_original" | "tax" | "pension";
+type HouseholdCallbackOwner = "fsa" | "card" | "heloc_servicing" | "medicare_bank" | "medicare_routes" | "aftertax_premiums" | "retirement_cash" | "heloc_draws" | "b1_heloc_original" | "b1_card_original" | "tax" | "pension" | "fixed_income";
 const householdCallbackOwners = new Map<HouseholdCallbackOwner, (participant: object) => boolean>();
 const callbackOwnerNames: readonly HouseholdCallbackOwner[] = Object.freeze([
-  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "b1_heloc_original", "b1_card_original", "tax", "pension",
+  "fsa", "card", "heloc_servicing", "medicare_bank", "medicare_routes", "aftertax_premiums", "retirement_cash", "heloc_draws", "b1_heloc_original", "b1_card_original", "tax", "pension", "fixed_income",
 ]);
 export const registerHouseholdCallbackOwner = (owner: HouseholdCallbackOwner, owns: (participant: object) => boolean): void => {
   if (!callbackOwnerNames.includes(owner) || householdCallbackOwners.has(owner))
@@ -1243,6 +1245,21 @@ export interface PositionState {
   quantity: Quantity;
   readonly price: Money;
   carryingValue: Money;
+  readonly fixedIncome?: FixedIncomePositionBasis;
+}
+
+/** Source-addressed single owned lot; basis is distinct from carrying value. */
+export interface FixedIncomePositionBasis {
+  readonly family: FixedIncomeSelection["family"];
+  readonly householdId: string;
+  readonly instrumentId: string;
+  readonly securityId?: string;
+  readonly lotId: string;
+  readonly basisId: string;
+  readonly at: import("../time/index.js").CivilDate;
+  readonly basis: Money | null;
+  readonly previouslyRecognizedFederalInterest?: Money | null;
+  readonly election?: QualifiedFixedIncomeEvent["election"];
 }
 
 export interface LiabilityState {
@@ -3337,7 +3354,8 @@ export const createAuthoritativeIdentityRegistry = (
 
 const copyAuthoritativeState = (draft: AuthoritativeStateDraft): AuthoritativeState => ({
   accounts: Object.fromEntries(Object.entries(draft.accounts ?? {}).map(([key, value]) => [key, { ...value }])),
-  positions: Object.fromEntries(Object.entries(draft.positions ?? {}).map(([key, value]) => [key, { ...value }])),
+  positions: Object.fromEntries(Object.entries(draft.positions ?? {}).map(([key, value]) => [key, { ...value,
+    ...(value.fixedIncome === undefined ? {} : { fixedIncome: freezePayment(value.fixedIncome) }) }])),
   liabilities: Object.fromEntries(Object.entries(draft.liabilities ?? {}).map(([key, value]) => [key, { ...value }])),
   obligations: Object.fromEntries(Object.entries(draft.obligations ?? {}).map(([key, value]) => [key, materializeClaimLifecycle(value)])),
   identities: createAuthoritativeIdentityRegistry(draft.identities),
@@ -3596,6 +3614,17 @@ function validateState(state: AuthoritativeState, transactionId?: string, source
     }
   }
   for (const [, position] of positionEntries) {
+    const fixedIncome = position.fixedIncome;
+    if (fixedIncome !== undefined) {
+      civilDate(fixedIncome.at);
+      if (fixedIncome.basis !== null && (!fixedIncome.basis.currency.equals(USD) || fixedIncome.basis.isNegative() ||
+          !fixedIncome.basis.amount.fitsScale(2)) ||
+          fixedIncome.previouslyRecognizedFederalInterest != null &&
+          (!fixedIncome.previouslyRecognizedFederalInterest.currency.equals(USD) ||
+            fixedIncome.previouslyRecognizedFederalInterest.isNegative() ||
+            !fixedIncome.previouslyRecognizedFederalInterest.amount.fitsScale(2)))
+        throw new Error("FIXED_INCOME_INVALID_POSITION_BASIS");
+    }
     if (position.quantity.isNegative() || position.price.isNegative() || position.carryingValue.isNegative()) {
       failValidation({
         severity: "error",
@@ -7043,6 +7072,7 @@ export const positionValuationCandidate = (
   if (position === undefined) {
     failValidation({ severity: "error", code: issueCodes.stateTargetNotFound, message: `Unknown position ${input.positionId} in valuation`, entityType: "position", entityId: input.positionId });
   }
+  if (position.fixedIncome !== undefined) throw new Error("FIXED_INCOME_ISSUER_VALUATION_REQUIRED");
   if (input.price.isNegative()) {
     failValidation({ severity: "error", code: issueCodes.negativePositionInvariant, message: `Valuation creates a negative price in ${input.positionId}`, entityType: "position", entityId: input.positionId, fieldPath: "price" });
   }
@@ -7059,6 +7089,142 @@ export const positionValuationCandidate = (
 export const applyPositionValuationAtomically = (state: AuthoritativeState, input: PositionValuationInput): void => {
   commitCandidate(state, positionValuationCandidate(state, input));
 };
+
+interface FixedIncomePostingAuthority {
+  qualify(selection: FixedIncomeSelection, run: FixedIncomeRunScope): FixedIncomeQualification;
+  assertPosition(event: QualifiedFixedIncomeEvent, state: AuthoritativeState): void;
+}
+let fixedIncomePostingAuthority: FixedIncomePostingAuthority | undefined;
+
+/** Installed by the original publisher adapter. Replay addresses cannot install authority. */
+export function registerFixedIncomePostingAuthority(authority: FixedIncomePostingAuthority): void {
+  if (fixedIncomePostingAuthority !== undefined) throw new Error("FIXED_INCOME_AUTHORITY_DUPLICATE");
+  fixedIncomePostingAuthority = Object.freeze({ ...authority });
+}
+
+export type FixedIncomePostingResult = Extract<FixedIncomeQualification, { status: "incomplete" }> |
+  { readonly status: "committed"; readonly event: QualifiedFixedIncomeEvent; readonly transactions: readonly AccountingTransaction[] };
+
+const fixedIncomeOccurrenceKey = (selection: FixedIncomeSelection) => idempotencyKey("fixed-income-occurrence",
+  paymentValue([selection.family, selection.binding.identity, selection.family === "tips" ? selection.binding.event.occurrenceId : selection.binding.occurrenceId]));
+const fixedIncomeCommitment = (event: QualifiedFixedIncomeEvent, scope: FixedIncomeRunScope) =>
+  idempotencyKey("fixed-income-observation", sha256(paymentValue([event, scope])));
+const fixedIncomeIncompleteCommitment = (selection: FixedIncomeSelection, incomplete: Extract<FixedIncomeQualification, { status: "incomplete" }>, scope: FixedIncomeRunScope) =>
+  idempotencyKey("fixed-income-incomplete-observation", sha256(paymentValue([selection, incomplete, scope])));
+
+/** Verify compact committed occurrence commitments against live publishers at release. */
+export function observeCommittedFixedIncomeSources(state: AuthoritativeState, selections: readonly FixedIncomeSelection[],
+  scope: FixedIncomeRunScope): void {
+  if (selections.length === 0) return;
+  const keys = identityIndexes.get(state.identities)?.externalIdempotencyKeys ?? new Set(state.identities.externalIdempotencyKeys);
+  for (const selection of selections) {
+    if (!keys.has(fixedIncomeOccurrenceKey(selection))) continue;
+    const refreshed = fixedIncomePostingAuthority?.qualify(selection, scope);
+    const commitment = refreshed?.status === "qualified" ? fixedIncomeCommitment(refreshed.event, scope)
+      : refreshed?.status === "incomplete" ? fixedIncomeIncompleteCommitment(selection, refreshed, scope) : undefined;
+    if (commitment === undefined || !keys.has(commitment))
+      throw new Error("FIXED_INCOME_COMMITTED_SOURCE_CHANGED");
+  }
+}
+
+/** Persist only the observation of an incomplete scheduled occurrence. No
+ * journal, claim, position, basis or cash is created by this admission. */
+export function retainIncompleteFixedIncomeObservation(state: AuthoritativeState, selection: FixedIncomeSelection,
+  scope: FixedIncomeRunScope): Extract<FixedIncomeQualification, { status: "incomplete" }> {
+  assertMedicareWriterAdmission(state);
+  const observed = fixedIncomePostingAuthority?.qualify(selection, scope);
+  if (observed?.status !== "incomplete") throw new Error("FIXED_INCOME_SOURCE_CHANGED_BEFORE_COMMIT");
+  const candidate = cloneAuthoritativeState(state);
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeOccurrenceKey(selection));
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeIncompleteCommitment(selection, observed, scope));
+  validateAuthoritativeState(candidate);
+  commitCandidate(state, candidate);
+  return observed;
+}
+
+/** Stage all effects in a single isolated state candidate. The original binder
+ * supplies ordered indexation, coupon and maturity (or EE accrual/redemption).
+ * No caller-supplied economic amounts are admitted to this entry point. */
+export function applyFixedIncomeEventAtomically(state: AuthoritativeState, raw: FixedIncomeSelection,
+  run: FixedIncomeRunScope): FixedIncomePostingResult {
+  assertMedicareWriterAdmission(state);
+  const authority = fixedIncomePostingAuthority;
+  if (!authority) throw new Error("FIXED_INCOME_AUTHORITY_REQUIRED");
+  const selection = freezePayment(raw), scope = freezePayment(run);
+  const qualified = authority.qualify(selection, scope);
+  if (qualified.status === "incomplete") return qualified;
+  const event = qualified.event;
+  authority.assertPosition(event, state);
+  const positionId = domainId("position", event.identity.holdingId);
+  const opening = state.positions[positionId]!;
+  const lot = opening.fixedIncome!;
+  const at = instant(`${event.effectiveAt}T00:00:00.000Z`);
+  let candidate = cloneAuthoritativeState(state);
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeOccurrenceKey(selection));
+  registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", fixedIncomeCommitment(event, scope));
+  let basis = lot.basis;
+  let priorInterest = lot.previouslyRecognizedFederalInterest;
+  const transactions: AccountingTransaction[] = [];
+  for (const effect of event.effects) {
+    const position = candidate.positions[positionId]!;
+    const retiring = effect.kind === "maturity" || effect.kind === "redemption";
+    const physical = effect.cashDelta.isPositive();
+    registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", idempotencyKey("fixed-income-claim", effect.claimId));
+    registerAuthoritativeIdentity(candidate.identities, "externalIdempotencyKeys", idempotencyKey("fixed-income-operation", effect.operationId));
+    const recognized = recognitionId(`fixed-income:${effect.claimId}`);
+    if (physical || effect.recognitionFacts.some(fact => !fact.amount.isZero()))
+      registerAuthoritativeIdentity(candidate.identities, "recognitionIds", recognized);
+    if (physical) {
+      const id = claimId(effect.claimId);
+      if (candidate.obligations[id] !== undefined) throw new Error("FIXED_INCOME_DUPLICATE_CLAIM");
+      const settled = settlementId(`fixed-income:${effect.claimId}`);
+      registerAuthoritativeIdentity(candidate.identities, "settlementIds", settled);
+      const right = createRight({ id, category: effect.kind, originatingRecognitionId: recognized,
+        economicOwnerId: domainId("person", event.identity.personId), originalAmount: effect.cashDelta, recognizedAt: at, dueAt: at });
+      candidate.obligations[id] = materializeClaimLifecycle({ ...right, outstandingAmount: Money.zero(USD), settlementIds: [settled] });
+    }
+    const legs: AccountingLegDraft[] = [];
+    if (physical) legs.push({ type: "cash", posting: "debit", amount: effect.cashDelta,
+      accountId: event.bank!.context.bankAccountId, cashFlowClass: retiring ? "investing" : "operating" });
+    if (!effect.assetDelta.isZero() || retiring) legs.push({ type: "asset", entityId: positionId,
+      posting: effect.assetDelta.isPositive() ? "debit" : "credit",
+      amount: effect.assetDelta.isNegative() ? effect.assetDelta.negated() : effect.assetDelta,
+      ...(retiring ? { quantity: position.quantity } : {}) });
+    for (const fact of effect.recognitionFacts) {
+      if (fact.amount.isZero()) continue;
+      legs.push({ type: fact.amount.isNegative() ? "loss" : "income", posting: fact.amount.isNegative() ? "debit" : "credit",
+        amount: fact.amount.isNegative() ? fact.amount.negated() : fact.amount,
+        entityId: positionId });
+    }
+    if (legs.length > 0) {
+      // A zero-value retirement still needs a quantity posting and a balanced journal.
+      if (legs.length === 1 && legs[0]!.amount.isZero()) legs.push({ type: "equity", posting: "debit", amount: money("0") });
+      const transaction = createAccountingTransaction({ id: accountingTransactionId(`fixed-income:${effect.operationId}`),
+        type: `fixed_income_${effect.kind}`, date: at, legs: legs.map(createAccountingLeg) });
+      candidate = stageAccountingTransaction(candidate, transaction, undefined, undefined, false, true);
+      transactions.push(transaction);
+    }
+    if (basis === null && !effect.basisDelta.isZero()) throw new Error("FIXED_INCOME_BASIS_REQUIRED");
+    if (basis !== null) basis = basis.plus(effect.basisDelta);
+    const federal = effect.taxCharacter.find(fact => fact.jurisdiction === "US");
+    if (event.family === "series_ee" && !retiring && priorInterest != null) {
+      if (federal === undefined) priorInterest = null;
+      else priorInterest = priorInterest.plus(federal.taxable);
+    }
+    const posted = candidate.positions[positionId]!;
+    if (retiring && (!posted.carryingValue.isZero() || !posted.quantity.amount.isZero() || basis === null || !basis.isZero()))
+      throw new Error("FIXED_INCOME_TERMINAL_POSITION_MISMATCH");
+    candidate.positions[positionId] = { ...posted, price: posted.carryingValue,
+      fixedIncome: freezePayment({ ...lot, at: event.effectiveAt, basis,
+        ...(priorInterest === undefined ? {} : { previouslyRecognizedFederalInterest: priorInterest }) }) };
+  }
+  validateAuthoritativeState(candidate);
+  const refreshed = authority.qualify(selection, scope);
+  if (refreshed.status !== "qualified" || paymentValue(refreshed.event) !== paymentValue(event))
+    throw new Error("FIXED_INCOME_SOURCE_CHANGED_BEFORE_COMMIT");
+  commitCandidate(state, candidate);
+  return Object.freeze({ status: "committed", event, transactions: Object.freeze(transactions) });
+}
 
 /** Applies a complete accounting transaction to isolated candidate state and
  * commits only after all invariants pass. Optional D2 proof registration is
@@ -7079,6 +7245,7 @@ const stageAccountingTransaction = (
   proofRegistration?: D2PostingRegistration,
   mixed?: MixedSsaStage | MixedBankStage,
   stageRestrictedDeposit = false,
+  fixedIncomePosting = false,
 ): AuthoritativeState => {
   const bankStage = mixed !== undefined && !("input" in mixed) ? mixed : undefined;
   if (mixed === undefined) assertMedicareWriterAdmission(state);
@@ -7187,6 +7354,7 @@ const stageAccountingTransaction = (
     } else if (leg.type === "asset") {
       const position = candidate.positions[leg.entityId];
       if (position === undefined) return stateTargetMissing(transaction, "position", leg.entityId);
+      if (position.fixedIncome !== undefined && !fixedIncomePosting) throw new Error("FIXED_INCOME_ISSUER_POSTING_REQUIRED");
       position.carryingValue = position.carryingValue.plus(signedAmount);
       if (leg.quantity !== undefined) {
         position.quantity = leg.posting === "debit"
@@ -7196,6 +7364,7 @@ const stageAccountingTransaction = (
     } else if (leg.type === "contingent") {
       const position = candidate.positions[leg.entityId];
       if (position === undefined) return stateTargetMissing(transaction, "position", leg.entityId);
+      if (position.fixedIncome !== undefined) throw new Error("FIXED_INCOME_CONTINGENT_POSITION_UNSUPPORTED");
       const entry = candidate.contingentPositions?.[leg.entityId] ?? { positionId: leg.entityId, quantity: new Quantity(decimal("0"), position.quantity.unit), carryingValue: Money.zero(leg.amount.currency) };
       candidate.contingentPositions = { ...candidate.contingentPositions, [leg.entityId]: {
         ...entry, carryingValue: entry.carryingValue.plus(signedAmount),

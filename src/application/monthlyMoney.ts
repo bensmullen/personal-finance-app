@@ -121,7 +121,8 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     const debtPaymentLabel = debt && (debt.role === "settlement" ? debt.query.binding.family === "credit_card" ? "Credit card payment" : "HELOC payment" : undefined);
     const benefit = benefitFor(tx);
     const ssaPayment = tx.type === "ssa_medicare_same_event" && (benefit?.family === "ssa" || mixedPayments.has(tx.id));
-    const incomeJournal = benefit !== undefined || ssaPayment || tx.type === "income" || tx.type === "payroll_income";
+    const fixedIncomeCoupon = tx.type === "fixed_income_computed_coupon" || tx.type === "fixed_income_quoted_coupon";
+    const incomeJournal = benefit !== undefined || ssaPayment || tx.type === "income" || tx.type === "payroll_income" || fixedIncomeCoupon;
     if (benefit !== undefined) {
       const gross = tx.legs.filter(leg => leg.type === "income" && leg.posting === "credit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency));
       const net = tx.legs.filter(leg => leg.type === "cash" && leg.posting === "debit").reduce((sum, leg) => sum.plus(leg.amount), Money.zero(currency));
@@ -174,7 +175,8 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
         } else if (leg.posting === "debit" && !incomeJournal && !internalTransfer) {
           otherReceipts = otherReceipts.plus(leg.amount);
-          receipts.push({ id: `${tx.id}:leg:${index}`, label: debt && tx.type === "heloc_draw" ? "HELOC draw" : tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" : "Other posted receipt",
+          receipts.push({ id: `${tx.id}:leg:${index}`, label: debt && tx.type === "heloc_draw" ? "HELOC draw" : tx.type === "tax_refund" ? "Tax refund" : tx.type === "sale" ? "Investment sale proceeds" : tx.type === "death_benefit" ? "Insurance benefit" :
+            tx.type === "fixed_income_maturity" ? "TIPS maturity proceeds" : tx.type === "fixed_income_redemption" ? "Series EE redemption proceeds" : "Other posted receipt",
             amount: leg.amount.amount.toString(), accountId: String(leg.accountId) });
         }
         if (leg.posting === "credit" && !internalTransfer) {

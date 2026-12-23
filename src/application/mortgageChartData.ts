@@ -1,7 +1,7 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
 import { householdBenefitRows, issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
-import { hasBoundConsumerDebt, hasBoundRetirementBenefits, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
+import { hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
 import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
@@ -223,7 +223,7 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
     points.length > (operation === "monthly_evidence" ? 1 : 12)) throw new Error("Unavailable evidence window");
   points = points.slice();
   const original = restoreHouseholdForecastEvidence(basis, model, observation);
-  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) || hasBoundRetirementBenefits(original.replay.kernel.executable) ||
+  const reobserveConsumerDebt = (hasBoundConsumerDebt(original.replay.kernel.executable) || hasBoundRetirementBenefits(original.replay.kernel.executable) || hasBoundFixedIncome(original.replay.kernel.executable) ||
     original.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash)) ? () => {
     assertProof();
     observeHouseholdForecastSources(original);

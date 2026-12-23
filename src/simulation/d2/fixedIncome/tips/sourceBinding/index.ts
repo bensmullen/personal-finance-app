@@ -68,14 +68,15 @@ const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
 const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
 const id = (s: string): boolean => typeof s === "string" && s.trim().length > 0 && s.length <= 200;
 const hash = (value: unknown): string => sha256(canonicalSerialize(value));
-const sorted = <T>(rows: readonly T[]): T[] => [...rows].sort((a, b) => compare(canonicalSerialize(a), canonicalSerialize(b)));
+const sorted = <T>(rows: readonly T[]): T[] => rows.length < 2 ? [...rows] : rows.map(row => ({ row, key: canonicalSerialize(row) }))
+  .sort((a, b) => compare(a.key, b.key)).map(item => item.row);
 /** Sort evidence sets without eliminating conflicting duplicate observations. */
 const normalized = (r: TipsRequest): TipsRequest => ({ ...r,
   observations: sorted(r.observations), taxRules: sorted(r.taxRules), lot: { ...r.lot, couponDates: sorted(r.lot.couponDates) },
   ...(r.rule ? { rule: { ...r.rule, couponPeriods: sorted(r.rule.couponPeriods) } } : {}),
 });
-export const tipsOriginalDigest = (o: TipsOriginal): string =>
-  `tips-original/v1:sha256:${hash({ ...o, request: normalized(o.request) })}`;
+const originalDigest = (encoded: string): string => `tips-original/v1:sha256:${sha256(encoded)}`;
+export const tipsOriginalDigest = (o: TipsOriginal): string => originalDigest(canonicalSerialize({ ...o, request: normalized(o.request) }));
 export const tipsOriginalIdentity = (lot: TipsLot): TipsIdentity => immutableConfiguration({
   householdId: lot.householdId, personId: lot.personId, wrapperId: lot.wrapperId, securityId: lot.securityId,
   issueId: lot.issueId, holdingId: lot.holdingId, lotId: lot.lotId, basisId: lot.basisId,
@@ -114,12 +115,16 @@ export const bindTipsSources = (bindings: readonly TipsBinding[], lookup: TipsLo
       requireFact(b.period.start < b.effectiveAt && b.effectiveAt < b.period.endExclusive && b.effectiveAt <= b.knownAt, "INVALID_BINDING");
       requireFact(occurrences.get(b.occurrenceId) === 1, "DUPLICATE_OCCURRENCE");
       requireFact(claims.get(eventKey(b)) === 1, "DUPLICATE_CLAIM");
+      let observedContent: string | undefined;
       const read = (): TipsOriginal => {
         let fetched: TipsOriginal | undefined;
         try { fetched = lookup(b.sourceId, b.effectiveAt); } catch { throw new Refused("ORIGINAL_UNAVAILABLE"); }
         requireFact(fetched !== undefined && fetched.status === "active", "ORIGINAL_UNAVAILABLE");
         const o = immutableConfiguration(fetched!);
-        requireFact(o.sourceId === b.sourceId && o.version === b.sourceVersion && tipsOriginalDigest(o) === b.digest, "ORIGINAL_CHANGED");
+        const encoded = canonicalSerialize({ ...o, request: normalized(o.request) });
+        requireFact(o.sourceId === b.sourceId && o.version === b.sourceVersion &&
+          (observedContent === undefined ? originalDigest(encoded) === b.digest : encoded === observedContent), "ORIGINAL_CHANGED");
+        observedContent = encoded;
         return o;
       };
       const original = read();

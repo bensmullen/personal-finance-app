@@ -6,7 +6,7 @@ import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
 import type { TipsOutput, TipsRequest, TipsSource } from "../index.js";
 import { bindTipsSources, tipsOriginalDigest, type TipsOriginal, type TipsIdentity } from "../sourceBinding/index.js";
 import type { TipsOriginalBinding, TipsOriginalCode, TipsOriginalProviders, TipsOriginalResult, TipsOriginalRole,
-  TipsRoleOriginal, TipsOriginalQuery } from "./types.js";
+  TipsRoleOriginal, TipsOriginalQuery, TipsSettlementLotFacts } from "./types.js";
 export type * from "./types.js";
 
 const roles = ["security", "terms", "ownership", "basis", "funding", "cpi", "law", "history"] as const;
@@ -17,13 +17,18 @@ const id = (s: string): boolean => typeof s === "string" && s.trim().length > 0 
 const hash = (v: unknown): string => sha256(canonicalSerialize(v));
 // Original arrays are inventories; order never conveys precedence.
 const normalize = (v: unknown): unknown => {
-  if (Array.isArray(v)) return v.map(normalize).sort((a, b) => cmp(canonicalSerialize(a), canonicalSerialize(b)));
+  if (Array.isArray(v) && v.length < 2) return v.map(normalize);
+  if (Array.isArray(v)) return v.map(item => {
+    const value = normalize(item);
+    return { value, key: canonicalSerialize(value) };
+  }).sort((a, b) => cmp(a.key, b.key)).map(item => item.value);
   if (v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype)
     return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, normalize(x)]));
   return v;
 };
+const roleDigest = (encoded: string): string => `tips-role-original/v1:sha256:${sha256(encoded)}`;
 export const tipsRoleOriginalDigest = <K extends TipsOriginalRole>(o: TipsRoleOriginal<K>): string =>
-  `tips-role-original/v1:sha256:${hash(normalize(o))}`;
+  roleDigest(canonicalSerialize(normalize(o)));
 class Refused extends Error { constructor(readonly code: TipsOriginalCode) { super(code); } }
 const need = (ok: boolean, code: TipsOriginalCode): void => { if (!ok) throw new Refused(code); };
 const position = (i: TipsIdentity): unknown => [i.householdId, i.personId, i.wrapperId, i.holdingId, i.lotId];
@@ -49,6 +54,24 @@ const dated = (v: unknown, cutoff: CivilDate): void => {
 /** Trusted role registrations supply originals; digests only pin their content.
  * The unchanged source binder alone invokes proposeTips. No economic formulas here. */
 export function bindTipsOriginals(input: readonly TipsOriginalBinding[], providers: TipsOriginalProviders): TipsOriginalResult {
+  return bindOriginals(input, providers);
+}
+
+/** Settlement also needs the authenticated opening, even if the v1 proposal
+ * diagnostics say that tax characterization is incomplete. A published empty
+ * or unverified law inventory supplies no applicable tax rules. It cannot
+ * invalidate independently qualified principal and coupon arithmetic. The v1
+ * conditional binding retains its original strict legal-inventory contract. */
+export function bindTipsOriginalForSettlement(binding: TipsOriginalBinding, providers: TipsOriginalProviders): {
+  readonly result: TipsOriginalResult; readonly lot?: TipsSettlementLotFacts;
+} {
+  let lot: TipsSettlementLotFacts | undefined;
+  const result = bindOriginals([binding], providers, facts => { lot = facts; });
+  return immutableConfiguration({ result, ...(lot === undefined ? {} : { lot }) });
+}
+
+function bindOriginals(input: readonly TipsOriginalBinding[], providers: TipsOriginalProviders,
+  settlementLot?: (facts: TipsSettlementLotFacts) => void): TipsOriginalResult {
   if (input.length > 256) throw new RangeError("TIPS_ORIGINAL_BATCH_LIMIT");
   const bindings = immutableConfiguration(input);
   const occurrences: TipsOriginalResult["occurrences"][number][] = [];
@@ -76,6 +99,7 @@ export function bindTipsOriginals(input: readonly TipsOriginalBinding[], provide
       need(new Set(roles.map(r => providers[r]!.producerId)).size === roles.length
         && new Set(roles.map(r => providers[r]!.read)).size === roles.length, "INDEPENDENT_PROVIDER_REQUIRED");
       let cpiScope: TipsOriginalQuery["cpiScope"] = null;
+      const observedContent = new Map<TipsOriginalRole, string>();
       const read = <K extends TipsOriginalRole>(role: K): TipsRoleOriginal<K> => {
         const pin = b.originals[role], provider = providers[role]!;
         need([pin.producerId, pin.sourceId, pin.version].every(id) && /^tips-role-original\/v1:sha256:[a-f0-9]{64}$/.test(pin.digest), "INVALID_BINDING");
@@ -84,13 +108,17 @@ export function bindTipsOriginals(input: readonly TipsOriginalBinding[], provide
         catch { throw new Refused("ORIGINAL_UNAVAILABLE"); }
         need(fetched !== undefined && fetched.status === "active", "ORIGINAL_UNAVAILABLE");
         const o = immutableConfiguration(fetched!);
+        const encoded = canonicalSerialize(normalize(o));
+        const previous = observedContent.get(role);
         need(o.contractVersion === "tips-role-original/v1" && o.role === role && o.producerId === provider.producerId
-          && o.sourceId === pin.sourceId && o.version === pin.version && tipsRoleOriginalDigest(o) === pin.digest, "ORIGINAL_CHANGED");
+          && o.sourceId === pin.sourceId && o.version === pin.version &&
+          (previous === undefined ? roleDigest(encoded) === pin.digest : encoded === previous), "ORIGINAL_CHANGED");
         need(same(o.identity, i) && same(o.event, e), "ORIGINAL_SCOPE_MISMATCH");
         for (const d of [o.publishedAt, o.knownAt, o.asOf, o.start, o.endExclusive]) civilDate(d);
         need(o.publishedAt <= o.knownAt && o.knownAt <= e.effectiveAt && o.knownAt <= e.knownAt
           && o.publishedAt <= o.asOf && o.asOf === e.effectiveAt && o.start <= e.effectiveAt && e.effectiveAt < o.endExclusive, "CHRONOLOGY_INVALID");
         dated(o.payload, e.effectiveAt);
+        observedContent.set(role, encoded);
         return o;
       };
       const security = read("security").payload, terms = read("terms").payload;
@@ -108,7 +136,8 @@ export function bindTipsOriginals(input: readonly TipsOriginalBinding[], provide
       need(id(f.operationId) && same(f.identity, i) && f.accountId === lot.fundingAccountId && f.status === "posted"
         && f.fundedAt === lot.purchaseDate && f.fundedAt <= basis.opening.at
         && f.debit.equals(lot.fundingCost) && f.acquisitionCredit.equals(lot.parAmount), "FUNDING_UNPAID");
-      need(law.authority === "enacted" && id(law.legalSourceId) && law.taxRules.length > 0, "LEGAL_AUTHORITY_REQUIRED");
+      need(id(law.legalSourceId) && (law.authority === "enacted" || settlementLot !== undefined && law.authority === "unverified")
+        && (settlementLot !== undefined || law.taxRules.length > 0), "LEGAL_AUTHORITY_REQUIRED");
       need(history.complete === "since_inception_including_pending" && history.entries.length <= 10000, "INVENTORY_INCOMPLETE");
       const historyOps = new Set<string>(), historyClaims = new Set<string>();
       let recognized = money("0");
@@ -146,7 +175,7 @@ export function bindTipsOriginals(input: readonly TipsOriginalBinding[], provide
       const cpi = read("cpi").payload;
       need(cpi.complete === true && cpi.seriesId === rule.seriesId && same([...cpi.months].sort(cmp), months)
         && cpi.observations.length <= 64 && cpi.observations.every(p => p.seriesId === rule.seriesId && months.includes(p.month)), "INVENTORY_INCOMPLETE");
-      const request: TipsRequest = { lot, rule, observations: cpi.observations, taxRules: law.taxRules,
+      const request: TipsRequest = { lot, rule, observations: cpi.observations, taxRules: law.authority === "enacted" ? law.taxRules : [],
         period: e.period, effectiveAt: e.effectiveAt, knownAt: e.knownAt, action: "scheduled_observation" };
       const original: TipsOriginal = { sourceId: `assembled:${hash([i, e.occurrenceId])}`, version: "v1", status: "active",
         openingCommit: { checkpointId: basis.checkpointId, status: "committed" }, request };
@@ -165,6 +194,11 @@ export function bindTipsOriginals(input: readonly TipsOriginalBinding[], provide
         continue;
       }
       const { original: _assembled, ...compact } = occurrence;
+      settlementLot?.(immutableConfiguration({ purchaseDate: lot.purchaseDate, fundingAccountId: lot.fundingAccountId,
+        destination: lot.destination, originalPrincipal: lot.originalPrincipal, taxBucket: lot.taxBucket,
+        stateJurisdiction: lot.stateJurisdiction, maturityDate: lot.maturityDate,
+        opening: { at: lot.opening.at, carrying: lot.opening.carrying, basis: lot.opening.basis,
+          cumulativeIndexation: lot.opening.cumulativeIndexation } }));
       occurrences.push({ ...compact, contractVersion: "tips-original-binding/v1", originals: b.originals, operationId: e.operationId, claimId: e.claimId });
     } catch (error) {
       diagnostics.push({ occurrenceId: b.event.occurrenceId, code: error instanceof Refused ? error.code : "INVALID_BINDING",

@@ -166,7 +166,8 @@ export class EvidenceController {
     const key = `${selection.operation}:${selection.startIndex}:${selection.liabilityId}`;
     const forecast = this.source.forecast;
     const cacheable = forecast.status !== "unavailable" && forecast.requiresConsumerDebtObservation !== true &&
-      forecast.requiresHealthSourceObservation !== true && forecast.requiresBenefitSourceObservation !== true;
+      forecast.requiresHealthSourceObservation !== true && forecast.requiresBenefitSourceObservation !== true &&
+      forecast.requiresFixedIncomeSourceObservation !== true;
     if (refresh) this.#cache.delete(key);
     const cached = cacheable ? this.#cache.get(key) : undefined;
     if (cached) { changed(cached); return () => {}; }
@@ -376,7 +377,8 @@ export class ForecastController {
           this.#stop();
           if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true) &&
               !("requiresHealthSourceObservation" in result && result.requiresHealthSourceObservation === true) &&
-              !("requiresBenefitSourceObservation" in result && result.requiresBenefitSourceObservation === true))
+              !("requiresBenefitSourceObservation" in result && result.requiresBenefitSourceObservation === true) &&
+              !("requiresFixedIncomeSourceObservation" in result && result.requiresFixedIncomeSourceObservation === true))
             this.#cache.put(input.fingerprint, result);
           this.#publish({ ...settledForecastState(this.#state, isCacheableBaseline(result.status) ? result.status : "unsupported", result,
             result.status === "unavailable" ? result.message : undefined),

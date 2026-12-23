@@ -72,3 +72,16 @@ export interface TipsOriginalResult {
     readonly affectedOutputs: readonly TipsOutput[]; readonly coverage: "incomplete";
     readonly outputs?: readonly TipsBoundCoverage[] }[];
 }
+
+/** The small part of the authenticated lot needed to reconcile a canonical
+ * position before settlement. The original publisher books remain external. */
+export interface TipsSettlementLotFacts {
+  readonly purchaseDate: TipsLot["purchaseDate"];
+  readonly fundingAccountId: string;
+  readonly destination: TipsLot["destination"];
+  readonly originalPrincipal: TipsLot["originalPrincipal"];
+  readonly taxBucket: TipsLot["taxBucket"];
+  readonly stateJurisdiction: string;
+  readonly maturityDate: TipsLot["maturityDate"];
+  readonly opening: Pick<TipsLot["opening"], "at" | "carrying" | "basis" | "cumulativeIndexation">;
+}

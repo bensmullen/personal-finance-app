@@ -13,6 +13,7 @@ import { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 import { ownsAftertaxPremiumGuard, planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashParticipant, withFsaPayrollPredecessor } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { assertHouseholdFixedIncomeOperationOwner, observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "../d2/integration/ssaMedicare/nonpaymentObservation.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
@@ -376,11 +377,8 @@ export const firstReferenceDependencyOrder = (
   return Object.freeze(ordered);
 };
 
-const outcomeSignature = (execution: InstantExecution): string =>
-  canonicalSerialize({
-    state: execution.state,
-    primitiveState: execution.primitiveState,
-    transactions: [
+const outcomeSignature = (execution: InstantExecution, includesFixedIncome = false): string => {
+  const transactions = [
       ...execution.cashPeriods,
       ...execution.investmentPeriods,
       ...execution.liabilityPeriods,
@@ -391,7 +389,11 @@ const outcomeSignature = (execution: InstantExecution): string =>
         type: transaction.type,
         date: transaction.date,
         legs: transaction.legs,
-      })),
+      }));
+  return canonicalSerialize({
+    state: execution.state,
+    primitiveState: execution.primitiveState,
+    transactions: includesFixedIncome ? transactions.map(canonicalSerialize).sort() : transactions,
     constraints: [...execution.cashPeriods, ...execution.liabilityPeriods]
       .flatMap((period) => period.constraintOutcomes)
       .map((outcome) => outcome),
@@ -402,6 +404,18 @@ const outcomeSignature = (execution: InstantExecution): string =>
       ),
     ] as readonly unknown[],
   });
+};
+
+// The period reports the closing BANK state, not the cash balance sampled
+// immediately after an individual pension receipt. Independent same-instant
+// Treasury receipts may change that sample without changing any posting.
+// Keep every other extension fact, including all funding and tax evidence.
+const fixedIncomeExtensionSignature = (facts: readonly HouseholdOperationFacts[]): readonly string[] =>
+  facts.map(fact => {
+    if (fact.cash === undefined) return canonicalSerialize(fact);
+    const { endingCash: _endingCash, ...cash } = fact.cash;
+    return canonicalSerialize({ ...fact, cash });
+  }).sort();
 
 /** The authoritative PR20 execution path: one state/runtime stream and one commit per month. */
 const runCompiledHouseholdProjectionInternal = (
@@ -415,7 +429,7 @@ const runCompiledHouseholdProjectionInternal = (
   const observeBoundDebt = hasBoundConsumerDebt({ ...compiled,
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
   const requestedParticipants = [...(compiled.participants ?? []), ...(request.participants ?? [])];
-  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
+  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
     (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
@@ -423,6 +437,7 @@ const runCompiledHouseholdProjectionInternal = (
     if (observeBenefits) {
       observeHouseholdPensionSources(requestedParticipants, runContext);
       observeSsaNonpaymentSources(requestedParticipants, runContext);
+      observeHouseholdFixedIncomeSources(requestedParticipants, runContext, state);
     }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
   };
@@ -482,7 +497,7 @@ const runCompiledHouseholdProjectionInternal = (
   const { verifyCommitted: verifyCommittedPremiums } = planPremiumGuardDispatch(participants,
     compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, () => {}, false);
   const ownsBenefit = (participant: HouseholdKernelParticipant) =>
-    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant);
+    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant);
   const hasBenefitWork = participants.some(ownsBenefit);
   const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork);
   const additional = medicare === undefined ? participants.filter(participant =>
@@ -585,9 +600,10 @@ const runCompiledHouseholdProjectionInternal = (
       try {
         const prepare = () => participant.prepare(periodContext, period, input,
           hasBenefitWork && isCanonicalTaxParticipant(participant) ? [...work, ...[...extensions.values()].map(operation => operation.descriptor).filter(descriptor =>
-            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare")] : work, "detail");
+            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" || descriptor.operationClass === "fixed_income:occurrence")] : work, "detail");
         const prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
         if (prepared.id !== participant.id) throw new Error("HOUSEHOLD_PARTICIPANT_MISMATCH");
+        assertHouseholdFixedIncomeOperationOwner(participant, prepared);
         for (const operation of prepared.operations) {
           if (extensions.has(operation.descriptor.id)) throw new Error("HOUSEHOLD_WORK_PLAN_INVALID: duplicate operation");
           extensions.set(operation.descriptor.id, { ...operation, execute: (opening: OperationState, statuses: Map<string, string>) => {
@@ -1046,32 +1062,37 @@ const runCompiledHouseholdProjectionInternal = (
               group.some((item) => item.id === edge.after),
           );
           const candidates = performance.measure("engine.schedule_contention", () => linearizations(group, groupEdges));
+          const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation => operation.loan.originalSource !== undefined &&
             group.some(item => item.id === operation.descriptor.id)).map(operation => operation.descriptor.id));
           const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork ? outcomeSignature(preview) :
-            canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview),
-              ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: preview.extensionFacts } : {}) });
-          performance.counters({ referenceContentionPreviews: candidates.length });
-          const previews = performance.measure("engine.schedule_contention", () => candidates.map((candidate) =>
-            executeAt(
-              at,
-              [
-                ...candidate,
-                ...sameInstant
-                  .filter(
-                    (item) => !group.some((member) => member.id === item.id),
-                  )
-                  .sort((left, right) => left.id.localeCompare(right.id)),
-              ],
-              candidateState,
-              candidatePrimitiveState,
-              sourced,
-            ),
-          ));
-          const signatures = performance.measure("engine.schedule_contention", () => {
-            performance.counters({ referenceOutcomeSignatures: previews.length });
-            return new Set(previews.map(previewSignature));
-          });
+            canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview, includesFixedIncome),
+              ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: includesFixedIncome
+                ? fixedIncomeExtensionSignature(preview.extensionFacts) : preview.extensionFacts } : {}) });
+          const remainder = sameInstant.filter(item => !group.some(member => member.id === item.id))
+            .sort((left, right) => left.id.localeCompare(right.id));
+          // Policy-constrained orders are a subset of the independently
+          // enumerated orders at this exact opening. Private native previews
+          // need only run once per order. External participant callbacks and
+          // the final selected execution retain their independent observations.
+          const previewSignatures = includesFixedIncome && externalParticipants.size === 0 ? new Map<string, string>() : undefined;
+          const comparePreviews = (orders: readonly (readonly HouseholdWorkDescriptor[])[]) =>
+            performance.measure("engine.schedule_contention", () => {
+              const signatures = new Set<string>();
+              for (const order of orders) {
+                const key = previewSignatures === undefined ? undefined : canonicalSerialize(order.map(item => item.id));
+                let signature = key === undefined ? undefined : previewSignatures!.get(key);
+                if (signature === undefined) {
+                  const preview = executeAt(at, [...order, ...remainder], candidateState, candidatePrimitiveState, sourced);
+                  signature = previewSignature(preview);
+                  performance.counters({ referenceContentionPreviews: 1, referenceOutcomeSignatures: 1 });
+                  if (key !== undefined) previewSignatures!.set(key, signature);
+                }
+                signatures.add(signature);
+              }
+              return signatures;
+            });
+          const signatures = comparePreviews(candidates);
           if (signatures.size > 1) {
             const policy = scheduled.value.policy;
             const policyEdges =
@@ -1086,7 +1107,8 @@ const runCompiledHouseholdProjectionInternal = (
                       )
                       .map((after) => ({ before: before.id, after: after.id })),
                   );
-            const constrained = performance.measure("engine.schedule_contention", () => linearizations(group, [
+            const unchangedPolicy = previewSignatures !== undefined && policyEdges.every(edge => edgeExists(groupEdges, edge.before, edge.after));
+            const constrained = unchangedPolicy ? candidates : performance.measure("engine.schedule_contention", () => linearizations(group, [
               ...groupEdges,
               ...policyEdges,
             ]));
@@ -1104,29 +1126,10 @@ const runCompiledHouseholdProjectionInternal = (
                   ...(policy === undefined ? [] : [policy.id]),
                 ],
               });
-            performance.counters({ referenceContentionPreviews: constrained.length });
-            const constrainedPreviews = performance.measure("engine.schedule_contention", () => constrained.map((candidate) =>
-              executeAt(
-                at,
-                [
-                  ...candidate,
-                  ...sameInstant
-                    .filter(
-                      (item) => !group.some((member) => member.id === item.id),
-                    )
-                    .sort((left, right) => left.id.localeCompare(right.id)),
-                ],
-                candidateState,
-                candidatePrimitiveState,
-                sourced,
-              ),
-            ));
+            const constrainedSignatures = unchangedPolicy ? signatures : comparePreviews(constrained);
             if (
               policy === undefined ||
-              performance.measure("engine.schedule_contention", () => {
-                performance.counters({ referenceOutcomeSignatures: constrainedPreviews.length });
-                return new Set(constrainedPreviews.map(previewSignature)).size > 1;
-              })
+              constrainedSignatures.size > 1
             ) {
               const policyText =
                 policy === undefined
@@ -1513,6 +1516,7 @@ export const runCompiledHouseholdProjection = (
   verifyConsumerDebtRelease?.();
   observeFsaCashRunSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   observeHouseholdPensionSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeHouseholdFixedIncomeSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext, closingState ?? result.state);
   observeSsaNonpaymentSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   // After telemetry, release the actual indexed journal that produced the
   // public copy. Rebuilding its structural proof indexes would cold-import
