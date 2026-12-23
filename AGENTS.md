@@ -1,8 +1,8 @@
 # Personal Finance App — Agent Rules
 
-## Current development strategy — native Codex only (PM directive 2026-12-23)
+## Native-only development (PM, 2026-12-23)
 
-**NO CUSTOM AUTOMATION WORK.** Use built-in Codex CLI/Goals and managed Code Review. GF-06–09 and custom CI observer/pilot #466 are PAUSED, not D2 prerequisites; merged #467 stays dormant. Do not expand or activate custom hooks/polling or propose alternative supervisors. Check native runtime/config first (`.codex/config.toml` currently has `goals=false`); report exact AL-003/tool permission conflicts and seek specific PM approval for a minimal change, not a new framework. Retain original V3, receipts, QA and PM-only merges.
+**NO CUSTOM AUTOMATION.** Use built-in Codex CLI/Goals and Code Review. GF-06–09 and #466 are PAUSED; #467 remains dormant. Check actual native config/permissions before proposing a minimal PM-approved fix; never invent a custom framework. Preserve V3, QA, receipts and PM merges. Details: operating policy.
 
 ## Authority and invariants
 
@@ -138,7 +138,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Custom CI continuation paused:** PR #467's bounded observer code is merged but **not active or authorized for new tasks**. The synthetic live pilot and original #466 are explicitly PAUSED under the latest #362 directive. Do not opt in a task, run the pilot or extend the hook; preserve the existing code and evidence. Ordinary AL-003 publication/Stop remains in force unless a later separately approved policy change is merged. Native Goals must be used as a product capability, not recreated as a custom framework.
+**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. Ordinary AL-003 remains active until an independently approved native-only change. Do not rebuild Goals.
 
 ## Completion contract
 
