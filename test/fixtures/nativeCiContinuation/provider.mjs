@@ -14,10 +14,10 @@ const stamp = (lines) => Buffer.from(lines.map((line) => `${start} ${line}`).joi
 const step = (name, number, conclusion = 'success') => ({ name, number, status: 'completed', conclusion,
   started_at: start, completed_at: end });
 const checkout = ['##[group]Run actions/checkout@v4', '[command]/usr/bin/git log -1 --format=%H', integration];
-const plan = ['##[group]Run node tools/ci/verification-plan.mjs --base base --head head',
-  ...JSON.stringify({ gates: flags }, null, 2).split('\n')];
+const planLines = (gates) => ['##[group]Run node tools/ci/verification-plan.mjs --base base --head head',
+  ...JSON.stringify({ gates }, null, 2).split('\n')];
 
-export function providerFixture(fault = '') {
+export function providerFixture(fault = '', zip) {
   const workflow = { id: 99, name: 'test-and-deploy', path: '.github/workflows/test.yml' };
   const pull = { number: request.pr, state: 'open', draft: true, head, base, merge_commit_sha: integration };
   const run = { id: 400, run_number: 12, run_attempt: 1, workflow_id: workflow.id, path: workflow.path,
@@ -30,7 +30,40 @@ export function providerFixture(fault = '') {
     job(2, 'typecheck', [step('Run actions/checkout@v4', 1), step('Run npm run typecheck', 2)]),
     job(3, 'test', [step('Require every selected gate', 1), step('Checkout shard evidence verifier', 2),
       step('Require exact-head successful receipts from every selected child', 3)])];
-  const logs = { 1: stamp([...checkout, ...plan]), 2: stamp(checkout), 3: stamp(checkout) };
+  const logs = { 1: stamp([...checkout, ...planLines(flags)]), 2: stamp(checkout), 3: stamp(checkout) };
+  const artifacts = [], archives = new Map();
+  if (fault.startsWith('shard-')) {
+    logs[1] = stamp([...checkout, ...planLines({ ...flags, unit: true })]);
+    const shards = Array.from({ length: 6 }, (_, index) => [{ id: index === 2 ? 'test/nativeCiPilot.test.ts' : `test/unit-fixture-${index}.test.ts` }]);
+    for (let i = 0; i < shards.length; i++) {
+      const failed = i === 2 && ['shard-red', 'shard-timeout'].includes(fault);
+      const id = 10 + i, name = `unit (shard ${i + 1}/6)`, test = shards[i][0].id;
+      jobs.push(job(id, name, [step('Run actions/checkout@v4', 1), step('Run npm run codex:test', 2, failed ? 'failure' : 'success')], failed ? 'failure' : 'success'));
+      logs[id] = stamp(checkout);
+      const title = 'synthetic pilot assertion';
+      const archive = zip([
+        { name: 'assignment.json', data: JSON.stringify({ schema: 1, kind: 'unit', count: 6, sha: integration, shards, inventory: shards.flat() }) },
+        { name: 'execution.json', data: JSON.stringify({ schema: 1, sha: integration, kind: 'unit', runId: String(run.id), runAttempt: '1',
+          shard: { index: i + 1, count: 6 }, status: failed ? 'failed' : 'passed', reportValid: !failed,
+          exit: Number(failed), signal: null, context: null }) },
+        { name: 'report.json', data: JSON.stringify({ success: !failed, numTotalTests: 1, numFailedTests: Number(failed),
+          testResults: [{ name: `/home/runner/work/personal-finance-app/personal-finance-app/${test}`, status: failed ? 'failed' : 'passed',
+            assertionResults: [{ title, fullName: title, ancestorTitles: [], status: failed ? 'failed' : 'passed',
+              failureMessages: failed ? ['AssertionError: synthetic mismatch'] : [] }] }] }) },
+        { name: 'runner.log', data: failed ? `⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  ${test} > ${title}\n${fault === 'shard-timeout' ? 'Error: Test timed out in 5000ms.' : 'AssertionError: synthetic mismatch'}\n` : 'passed' },
+      ]);
+      const artifact = { id: 500 + i, name: `unit-diagnostics-${i + 1}-${integration}`, size_in_bytes: archive.length,
+        digest: 'sha256:' + createHash('sha256').update(archive).digest('hex'), expired: false,
+        created_at: new Date(Date.now() - 1000).toISOString(), expires_at: new Date(Date.now() + 60000).toISOString(),
+        workflow_run: { id: run.id, repository_id: repo.id, head_repository_id: repo.id, head_sha: request.head } };
+      artifacts.push(artifact); archives.set(artifact.id, archive);
+      if (failed) {
+        run.conclusion = 'failure'; jobs[2].conclusion = 'failure'; jobs[2].steps[0].conclusion = 'failure';
+        logs[3] = stamp(['Selected gate unit did not succeed (failure). Browser shards require selected typecheck/build/feasibility success.']);
+      }
+    }
+    if (fault === 'shard-missing') artifacts.pop();
+  }
   if (fault === 'red') {
     run.conclusion = 'failure';
     jobs[1].conclusion = jobs[2].conclusion = 'failure';
@@ -41,6 +74,8 @@ export function providerFixture(fault = '') {
   if (fault === 'pending') { run.status = 'in_progress'; run.conclusion = null; }
   if (fault === 'wrong-base') pull.base = { ...base, sha: 'd'.repeat(40) };
   if (fault === 'wrong-pr') run.pull_requests[0] = { ...run.pull_requests[0], number: 18 };
+  if (fault === 'wrong-branch') pull.head = { ...head, ref: 'codex/other' };
+  if (fault === 'fork') pull.head = { ...head, repo: { ...repo, id: 999 } };
   if (fault === 'wrong-attempt') run.run_attempt = 2;
   if (fault === 'stale-merge') pull.merge_commit_sha = 'd'.repeat(40);
   if (fault === 'cancelled') run.conclusion = 'cancelled';
@@ -65,8 +100,10 @@ export function providerFixture(fault = '') {
     async list(route) {
       if (route.startsWith('/actions/workflows/99/runs?')) return fault === 'missing-run' ? [] : [run];
       if (route === `/actions/runs/${run.id}/attempts/1/jobs`) return jobs;
+      if (route === `/actions/runs/${run.id}/artifacts`) return artifacts;
       throw new Error(`unexpected fixture route ${route}`);
     },
     async jobLog(id) { return logs[id]; },
+    async download(id) { return archives.get(id); },
   } };
 }

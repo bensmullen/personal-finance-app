@@ -2,6 +2,7 @@
 import fnmatch
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -26,6 +27,7 @@ CONTROL_PATHS = (
     "docs/development/agent-", "docs/development/goal-framework/",
     "docs/development/milestone-issue-", "tools/roadmap/",
     "test/goalFramework", "test/fixtures/goalFramework/",
+    "test/nativeCiContinuation.test.ts", "test/nativeCiPilot.test.ts", "test/fixtures/nativeCiContinuation/",
     "test/goalIssueMetadata.test.ts", "test/milestoneIssueRegister.test.ts",
 )
 TASK_MARKERS = ("PFM_TASK_V3", "PFM_TASK_V2")
@@ -51,6 +53,7 @@ NATIVE_CI_TOKENS = 60000
 NATIVE_CI_SECONDS = 90 * 60
 NATIVE_CI_MAX_PROBES = 120
 NATIVE_CI_MAX_REPAIRS = 5
+NATIVE_CI_USAGE_SECONDS = 120
 NATIVE_CI_GATES = {
     "spec": ["spec"], "architecture": ["architecture"], "tooling": ["codex-tooling"],
     "typecheck": ["typecheck"], "build": ["build"], "feasibility": ["forecast-feasibility"],
@@ -1720,7 +1723,7 @@ def native_ci_merged_base(root):
         if result.returncode or not direct_worktree_path(root, name) or (root / name).read_text() != result.stdout:
             raise ValueError("NATIVE_CI_MERGED_TOOLING_UNVERIFIED")
     untracked = run_git(["ls-files", "--others", "--exclude-standard", "--", *paths], root)
-    if (run_git(["diff", "--quiet", main, "--", *paths], root).returncode or
+    if (run_git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", main, "--", *paths], root).returncode or
             untracked.returncode or untracked.stdout):
         raise ValueError("NATIVE_CI_MERGED_TOOLING_UNVERIFIED")
     return main
@@ -1731,24 +1734,61 @@ def native_ci_opt_in(prompt, metadata, values, paths, root):
     if not markers:
         return None
     issue = (metadata or {}).get("issue")
-    if (markers != [NATIVE_CI_MODE] or not issue or issue["number"] == 466 or
+    if (markers != [NATIVE_CI_MODE] or not issue or issue["number"] == 466 or values["TASK_KIND"] != "framework" or
             values["DEPENDENCY_POLICY"] != "locked" or
             not all(path == "test/nativeCiPilot.test.ts" or re.fullmatch(
                 r"test/fixtures/nativeCiContinuation/pilot/(?:[A-Za-z0-9_-]+/)*"
                 r"(?:[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*|\*\*)", path) for path in paths)):
         raise ValueError("NATIVE_CI_OPT_IN_INVALID: requires a distinct live issue and synthetic nonfinancial pilot paths.")
     base = native_ci_merged_base(root)
+    # An already published branch may contain prior synthetic pilot commits.
+    # Its entire history above the merged base must obey the same narrow scope.
+    commits = run_git(["log", "--format=%H %P", f"{base}..HEAD"], root, bounded=True)
+    if commits.returncode or len(commits.stdout.splitlines()) > 20:
+        raise ValueError("NATIVE_CI_BASELINE_HISTORY_UNVERIFIED")
+    parent = git_value(["rev-parse", "HEAD"], root)
+    for line in commits.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 2 or fields[0] != parent or any(not allowed(path, paths) for path in committed_paths(root, fields[0])):
+            raise ValueError("NATIVE_CI_BASELINE_SCOPE_VIOLATION")
+        parent = fields[1]
+    if parent != base:
+        raise ValueError("NATIVE_CI_BASELINE_HISTORY_UNVERIFIED")
+    runtime = root / ".codex/runtime"
+    if runtime.exists():
+        receipts = list(itertools.islice(runtime.glob("*.json"), 257))
+        if len(receipts) > 256:
+            raise ValueError("NATIVE_CI_RECEIPT_HISTORY_UNVERIFIED")
+        for path in receipts:
+            if path.name == "latest-task.json":
+                continue
+            try:
+                historical = json.loads(bounded_regular_bytes(path, STATE_MAX_BYTES))
+                if historical.get("NATIVE_CI", {}).get("issue") == issue["number"]:
+                    raise ValueError("NATIVE_CI_ALREADY_AUTHORIZED")
+            except ValueError:
+                raise
+            except (OSError, AttributeError, TypeError):
+                raise ValueError("NATIVE_CI_RECEIPT_HISTORY_UNVERIFIED") from None
     return {"mode": NATIVE_CI_MODE, "issue": issue["number"], "base": base,
             "phase": "IMPLEMENT", "repairs": 0, "probes": 0, "history": [], "pushes": [], "pending": None}
 
 
 def native_ci_save(root, payload, state):
+    prior = prior_state(root, include_closed=True)
+    if (not prior or not prior.get("ACTIVE") or not current_grant(root, payload, prior) or
+            load_state(root, payload) != prior or
+            any(prior.get(key) != state.get(key) for key in ("AUTHORIZATION_ID", "TASK_IDENTITY", "TASK_ISSUE",
+                "WORKTREE", "SESSION_ID", "TURN_ID", "BASE_HEAD", "TARGET_BRANCH", "ALLOWED_PATHS", "DEPENDENCY_POLICY"))):
+        raise ValueError("NATIVE_CI_RECEIPT_OWNERSHIP_CHANGED")
     save_state(root, payload, state, durable=True)
     if not acknowledge_receipt(root, payload, state, active=True):
         raise ValueError("NATIVE_CI_RECEIPT_ACK_MISSING")
 
 
 def native_ci_terminal(ci, reason):
+    if ci.get("pending"):
+        ci["unresolved_tool"] = ci["pending"]
     ci.update(phase="TERMINAL", reason=reason, pending=None, usage_ready=False)
 
 
@@ -1779,6 +1819,11 @@ def native_ci_source_error(root, state):
 def native_ci_deadline(ci):
     return (time.time() * 1000 >= ci.get("deadline", 0) or
             time.monotonic() >= ci.get("monotonic_deadline", 0))
+
+
+def native_ci_take_usage(ci):
+    return (ci.pop("usage_ready", False) and
+            0 <= time.monotonic() - ci.get("usage_observed_mono", 0) <= NATIVE_CI_USAGE_SECONDS)
 
 
 def native_ci_input_digest(value):
@@ -1862,8 +1907,11 @@ def native_ci_goal_pre(payload, root, state):
     ci = state["NATIVE_CI"]
     tool = payload["tool_name"]
     arguments = payload["tool_input"]
-    if not state.get("ACTIVE") or ci["phase"] == "IMPLEMENT" or ci.get("pending"):
+    if not state.get("ACTIVE") or ci["phase"] == "IMPLEMENT":
         deny("NATIVE_CI_GOAL_INACTIVE: requires the active published task with no outstanding tool.")
+        return
+    if current_branch(root) != state["TARGET_BRANCH"]:
+        native_ci_refuse(root, payload, state, "TASK_OR_BRANCH_CHANGED")
         return
     if tool == "update_goal":
         if ci.get("goal_stopped"):
@@ -1874,10 +1922,19 @@ def native_ci_goal_pre(payload, root, state):
             return
         if ci["phase"] != "TERMINAL":
             native_ci_terminal(ci, "NATIVE_GOAL_STOPPED")
+        elif ci.get("pending"):
+            deny("NATIVE_CI_TOOL_RESULT_OUTSTANDING")
+            return
         native_ci_reserve(root, payload, state, "goal_stop")
         return
-    if ci["phase"] == "TERMINAL" or native_ci_deadline(ci):
-        native_ci_refuse(root, payload, state, "BUDGET_OR_TERMINAL")
+    if ci.get("pending"):
+        native_ci_refuse(root, payload, state, "MISSING_OR_CONCURRENT_TOOL_RESULT")
+        return
+    if ci["phase"] == "TERMINAL":
+        deny("NATIVE_CI_STOP: " + ci["reason"])
+        return
+    if native_ci_deadline(ci):
+        native_ci_refuse(root, payload, state, "WALL_TIME_EXHAUSTED")
         return
     if tool == "create_goal":
         if (ci.get("goal_created") or ci["phase"] != "AWAIT_CI" or
@@ -1934,7 +1991,7 @@ def native_ci_before(root, payload, state, command):
         if phase == "IMPLEMENT":
             ci["deadline"] = int(time.time() * 1000) + NATIVE_CI_SECONDS * 1000
             ci["monotonic_deadline"] = time.monotonic() + NATIVE_CI_SECONDS
-        elif not ci.pop("usage_ready", False):
+        elif not native_ci_take_usage(ci):
             deny("NATIVE_CI_USAGE_REQUIRED: obtain a fresh native get_goal result before push.")
             return True
         elif native_ci_live_subject_error(ci, state["TARGET_BRANCH"]):
@@ -1957,7 +2014,7 @@ def native_ci_before(root, payload, state, command):
         if (phase != "AWAIT_CI" or ci["probes"] >= NATIVE_CI_MAX_PROBES or
                 publication_tracking_error(root, state, exact=True) or status.returncode or status.stdout):
             native_ci_refuse(root, payload, state, "OBSERVATION_NOT_ADMISSIBLE")
-        elif not ci.pop("usage_ready", False):
+        elif not native_ci_take_usage(ci):
             deny("NATIVE_CI_USAGE_REQUIRED: obtain a fresh native get_goal result before observation.")
         else:
             ci["probes"] += 1
@@ -1969,12 +2026,15 @@ def native_ci_before(root, payload, state, command):
     if live_task_issue_error(state):
         native_ci_refuse(root, payload, state, "TASK_SOURCE_CHANGED")
         return True
+    if local_publication_error(root, state):
+        native_ci_refuse(root, payload, state, "WORKTREE_OR_SCOPE_CHANGED")
+        return True
     if not ci.get("repair_started"):
         if native_ci_live_subject_error(ci, state["TARGET_BRANCH"]):
             native_ci_refuse(root, payload, state, "CI_SUBJECT_CHANGED_BEFORE_REPAIR")
             return True
         ci["repair_started"] = True
-    if not ci.pop("usage_ready", False):
+    if not native_ci_take_usage(ci):
         deny("NATIVE_CI_USAGE_REQUIRED: obtain a fresh native get_goal result before repair mutation.")
         return True
     native_ci_reserve(root, payload, state, "commit" if parts[:2] == ["git", "commit"] else "repair")
@@ -2094,10 +2154,15 @@ def native_ci_post(payload, root, state):
         native_ci_save(root, payload, state)
         return
     kind = pending["kind"]
+    ci["last_tool"] = {"kind": kind, "tool_use_id": pending["tool_use_id"],
+                       "input_digest": pending["input_digest"], "observed_at_ms": int(time.time() * 1000)}
     ci["pending"] = None
     values = native_ci_response_values(payload.get("tool_response"))
     try:
-        if not values or (native_ci_deadline(ci) and kind != "goal_stop"):
+        observed = any((isinstance(value, str) and value.strip()) or
+                       (isinstance(value, dict) and (isinstance(value.get("goal"), dict) or
+                        type(value.get("exit_code")) is int or type(value.get("exitCode")) is int)) for value in values)
+        if not observed or (native_ci_deadline(ci) and kind != "goal_stop"):
             raise ValueError("MISSING_RESULT_OR_DEADLINE")
         if any((isinstance(value, dict) and any(type(value.get(key)) is int and value[key] != 0
                 for key in ("exit_code", "exitCode"))) or (isinstance(value, str) and
@@ -2135,6 +2200,7 @@ def native_ci_post(payload, root, state):
                 raise ValueError("NATIVE_GOAL_BUDGET_EXHAUSTED_OR_INACTIVE")
             else:
                 ci["usage_ready"] = True
+                ci["usage_observed_mono"] = time.monotonic()
         elif kind == "probe":
             reports = []
             for value in values:
@@ -2148,6 +2214,10 @@ def native_ci_post(payload, root, state):
                 raise ValueError("CI_RESULT_UNVERIFIED")
             report = reports[0]
             if report.get("status") == "BLOCKED":
+                if (report.get("pr") == ci["pr"] and report.get("head") == ci["head"] and
+                        report.get("base") == ci["base"] and type(report.get("run")) is int and report["run"] > 0 and
+                        report.get("attempt") == 1 and re.fullmatch(r"[a-f0-9]{40}", str(report.get("integration")))):
+                    ci["blocked_observation"] = {key: report[key] for key in ("pr", "head", "base", "run", "attempt", "integration")}
                 reason = report.get("reason")
                 raise ValueError(reason if isinstance(reason, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", reason)
                                  else "CI_OBSERVATION_UNCERTAIN")
@@ -2155,6 +2225,8 @@ def native_ci_post(payload, root, state):
             if (git_value(["rev-parse", "HEAD"], root) != ci["head"] or status.returncode or status.stdout or
                     publication_tracking_error(root, state, exact=True)):
                 raise ValueError("CI_HEAD_CHANGED")
+            if live_task_issue_error(state):
+                raise ValueError("TASK_SOURCE_CHANGED")
             native_ci_accept_report(ci, report)
         elif kind == "commit":
             head = git_value(["rev-parse", "HEAD"], root)
@@ -2702,7 +2774,10 @@ def pre_tool(payload, root):
             return
         for path in paths:
             if not direct_worktree_path(root, path):
-                deny(f"Patch path must stay within this worktree: {path}")
+                if state.get("NATIVE_CI") and state["NATIVE_CI"]["phase"] != "IMPLEMENT" and state.get("ACTIVE"):
+                    native_ci_refuse(root, payload, state, "SCOPE_VIOLATION")
+                else:
+                    deny(f"Patch path must stay within this worktree: {path}")
                 return
             if not allowed(path, state["ALLOWED_PATHS"]):
                 if state.get("NATIVE_CI") and state["NATIVE_CI"]["phase"] != "IMPLEMENT":

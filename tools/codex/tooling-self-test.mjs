@@ -529,7 +529,7 @@ const nativeDenied = (result) => result?.hookSpecificOutput?.permissionDecision 
   assert(f.invoke('UserPromptSubmit', { prompt: nativePrompt }).decision === 'block', 'inline opt-in cannot activate');
 }
 
-function nativeFixture() {
+function nativeFixture(preexisting = false) {
   const f = recoveryFixture({ initial: 'none' });
   for (const name of ['.codex/hooks/pfm-policy.py', '.codex/hooks/pfm-hook-entry.py', 'tools/codex/native-ci-continuation.mjs']) {
     const dest = path.join(f.repository, name);
@@ -541,6 +541,13 @@ function nativeFixture() {
   f.git('fetch', 'origin', 'main');
   f.git('push', '-u', 'origin', 'codex/policy-self-test');
   fs.writeFileSync(f.issue, nativePrompt);
+  if (preexisting) {
+    fs.appendFileSync(path.join(f.repository, 'src/allowed.ts'), '// unrelated branch history\n');
+    f.git('add', 'src/allowed.ts'); f.git('commit', '-m', 'unrelated preexisting history');
+    f.git('push', 'origin', 'codex/policy-self-test');
+    assert(f.start().reason === 'NATIVE_CI_BASELINE_SCOPE_VIOLATION', 'pilot cannot inherit unrelated preexisting commits');
+    return f;
+  }
   const state = () => {
     const runtime = path.join(f.repository, '.codex/runtime');
     const pointer = JSON.parse(fs.readFileSync(path.join(runtime, 'latest-task.json'), 'utf8'));
@@ -577,6 +584,7 @@ function nativeFixture() {
   assert(state().ACTIVE, 'first edit owns native writer');
   assert(f.start({ session_id: 'foreign' }).decision === 'block', 'foreign writer is rejected');
   assert(f.start({ turn_id: 'second' }).decision === 'block', 'same session cannot reset CI budget by new turn');
+  assert(f.start({ prompt: 'PFM_TASK_ISSUE: 86', turn_id: 'second' }).decision === 'block', 'another issue cannot take the writer');
   f.git('add', 'test/nativeCiPilot.test.ts'); f.git('commit', '-m', 'synthetic trial');
   const push = 'git push -u origin codex/policy-self-test';
   const initialPush = admit(nativePayload(push));
@@ -618,6 +626,7 @@ function nativeFixture() {
   return { ...f, state, pre, post, admit, usage, probe, repair, stop, goal, objective };
 }
 
+nativeFixture(true);
 {
   const f = nativeFixture();
   assert(f.probe('FAIL', 100).phase === 'REPAIR', 'complete shard red grants one repair');
@@ -661,6 +670,41 @@ for (const [reason, changes] of [['CI_IDENTITY_CHANGED', { attempt: 2 }], ['CI_I
   fs.appendFileSync(f.issue, '\nchanged source authority\n');
   const tool = { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: test/nativeCiPilot.test.ts\n@@\n+// repair\n*** End Patch' } };
   assert(nativeDenied(f.pre(tool).decision) && f.state().NATIVE_CI.reason === 'TASK_SOURCE_CHANGED', 'changed issue cannot grant repair');
+}
+{
+  const f = nativeFixture();
+  assert(f.probe('PENDING', 100).phase === 'AWAIT_CI', 'pending run grants no repair');
+  assert(f.probe('PASS', 101).reason === 'CI_IDENTITY_CHANGED', 'a different run cannot replace an observed pending run');
+  assert(f.stop().continue === true, 'changed run preserves the branch');
+}
+{
+  const f = nativeFixture();
+  f.usage();
+  const payload = f.admit(nativePayload(nativeCommand));
+  assert(nativeDenied(f.pre({ tool_name: 'get_goal', tool_input: {} }).decision), 'unobserved tool result cannot retry');
+  assert(f.state().NATIVE_CI.unresolved_tool.tool_use_id === payload.tool_use_id, 'unobserved reservation retained');
+  assert(f.stop().continue === true, 'unobserved observation closes safely');
+}
+{
+  const f = nativeFixture();
+  const payload = f.admit({ tool_name: 'get_goal', tool_input: {} });
+  f.post(payload, { goal: { objective: f.objective, token_budget: 60000, tokens_used: 60000, status: 'active' } });
+  assert(f.state().NATIVE_CI.reason === 'NATIVE_GOAL_BUDGET_EXHAUSTED_OR_INACTIVE', 'native token ceiling stops the task');
+  assert(f.stop().continue === true, 'usage stop closes without cleanup');
+}
+{
+  const f = nativeFixture();
+  assert(nativeDenied(f.pre({ tool_name: 'get_goal', tool_input: {} }, { PFM_NATIVE_FIXTURE_EXPIRE_WALL: '1' }).decision),
+    'wall-time ceiling stops new tool admission');
+  assert(f.state().NATIVE_CI.reason === 'WALL_TIME_EXHAUSTED' && f.stop().continue === true, 'wall-time stop is durable');
+}
+{
+  const f = nativeFixture();
+  f.probe('FAIL', 100); f.usage();
+  const tool = { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Update File: test/nativeCiPilot.test.ts\n@@\n+// repair\n*** End Patch' } };
+  assert(nativeDenied(f.pre(tool, { PFM_NATIVE_FIXTURE_PR_CHANGED: '1' }).decision) &&
+    f.state().NATIVE_CI.reason === 'CI_SUBJECT_CHANGED_BEFORE_REPAIR', 'PR drift blocks repair even after observed red');
+  assert(f.stop().continue === true, 'PR drift preserves the task');
 }
 
 // Exact same-boundary ref consolidation: exercise the real policy entry.

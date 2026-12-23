@@ -14,19 +14,34 @@ Demonstrate one bounded **single-process, same-session** repair loop using alrea
 
 The proposed versioned issue field is `NATIVE_CI_CONTINUATION: native-ci-repair-v1`.
 Only an authenticated, open original V3 issue may carry it. The initial trial
-must be a distinct locked-dependency task, confined to the dedicated synthetic
+must be a distinct locked-dependency framework task, confined to the dedicated synthetic
 `test/nativeCiPilot.test.ts` and `test/fixtures/nativeCiContinuation/pilot/`
 surface. The implementing framework issue #466 is excluded. Admission must
 verify that the hook, its bounded entry point, observer and verification
 dependencies match the live merged main baseline before granting the opt-in.
+Any existing feature commits above that baseline must form one linear history
+with changes confined to the same synthetic task scope.
 An unmerged implementation cannot qualify itself. The operator may enable
 native Goals for the named trial only after reviewer acceptance and PM merge,
 using the pinned executable. Missing native Goal support or unverified host
-usage evidence terminates the trial. The initial ceiling is 60,000 native Goal
+usage evidence terminates the trial. The fixtures exercise native Goal tool
+responses with an issue-bound objective, active status, token budget and
+monotone token usage. The separate live trial must confirm the actual pinned
+runtime supplies these host events and enforces the token ceiling. The initial ceiling is 60,000 native Goal
 tokens, 90 minutes from initial publication, 120 finite observations, five
 repairs, and two repeated identical failure fingerprints. A pending observation
 remains associated with the same run and attempt. All tool reservations and
-results are bound to the active original issue, session and turn.
+results are bound to the active original issue, session and turn. One fresh
+host usage observation (at most 120 seconds old) is consumed per probe or
+repair mutation. Each observer invocation is limited to 25 seconds, 100
+read-only provider requests and the existing bounded evidence-reader byte
+limits. An incomplete tool return cannot grant repair. Only the first full
+workflow attempt is admitted, avoiding mixed-attempt shard evidence. Each
+new published head needs its own complete run. The observer retains bounded
+job and shard IDs/digests, selection, failed-diagnostic fingerprint, run and
+integration identities, and publication metadata in the hook-owned receipt.
+Synthetic diagnostic messages may appear in the tool result for diagnosis.
+Raw logs and full artifacts stay out of the receipt and the repository.
 
 All conditions must be true **before** a CI-enabled repair turn:
 - A preexisting original `PFM_TASK_V3` issue authorizes the precise branch, issue, paths, complete outcome, test/evidence and dependencies. A reviewer explicitly marks this *particular task* eligible for the named experimental continuation mode; another task never inherits the opt-in.

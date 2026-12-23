@@ -2,6 +2,13 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// The full local verifier has no CI-read mode. Its default operator entry
+// stays separate from the exact, hook-reserved native CI observer command.
+if (process.argv.length !== 2) {
+  console.error("The full local verifier accepts no arguments.");
+  process.exit(2);
+}
+
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), "../..");
 const npm = process.platform === "win32" ? "npm.cmd" : "npm";

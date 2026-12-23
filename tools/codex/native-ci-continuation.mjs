@@ -12,6 +12,7 @@ import { hostedUnitRoot, sameIds } from '../ci/collect-test-durations.mjs';
 const repository = 'bensmullen/personal-finance-app';
 const workflowPath = '.github/workflows/test.yml';
 const plannerPath = 'tools/ci/verification-plan.mjs';
+const probeMs = 25000;
 const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -94,6 +95,7 @@ function pullIdentity(pr, request) {
 }
 
 function failureDetails(job, bytes) {
+  requireCI(job.name === 'typecheck', 'FAILURE_OUTSIDE_PILOT');
   const failed = job.steps.filter((step) => step.conclusion === 'failure');
   requireCI(failed.length > 0 && failed.length <= 8, 'FAILURE_STEPS_UNKNOWN');
   return failed.map((step) => {
@@ -103,6 +105,10 @@ function failureDetails(job, bytes) {
     const evidence = lines.filter((line) => /(?:^\s*FAIL\s|AssertionError:|Error:|error TS\d+|##\[error\])/.test(line));
     requireCI(evidence.length > 0 && evidence.length <= 40 && evidence.join('\n').length <= 4000 &&
       evidence.some((line) => !/Process completed with exit code/.test(line)), 'FAILURE_DETAILS_INCOMPLETE');
+    const compilerErrors = evidence.filter((line) => /error TS\d+/.test(line));
+    requireCI(compilerErrors.length > 0 && compilerErrors.every((line) =>
+      /(?:^|\s)test\/(?:nativeCiPilot\.test\.ts|fixtures\/nativeCiContinuation\/pilot\/[A-Za-z0-9_./-]+)\(/.test(line)),
+    'FAILURE_OUTSIDE_PILOT');
     const normalized = evidence.map((line) => line.replace(/\b[a-f0-9]{40}\b/g, '<commit>')
       .replace(/\b\d+(?:\.\d+)?\s*(?:ms|seconds)\b/g, '<duration>').trim());
     // Only scoped synthetic diagnostics may be presented to the model. A
@@ -152,8 +158,13 @@ async function shardEvidence(provider, artifacts, budget, job, run, pr, assignme
   'SHARD_FAILURE_INCOMPLETE');
   const failedFiles = report.testResults.filter((file) => file.assertionResults.some((test) => test.status === 'failed'));
   requireCI(failedFiles.every((file) => file.name === `${hostedUnitRoot}/test/nativeCiPilot.test.ts`), 'FAILURE_OUTSIDE_PILOT');
+  const logDetails = log.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '').split('\n')
+    .filter((line) => /^\s*FAIL\s+test\/nativeCiPilot\.test\.ts\b|^\s*(?:AssertionError|Error):/.test(line));
+  requireCI(logDetails.length > 0 && logDetails.length <= 40 && logDetails.join('\n').length <= 4000, 'FAILURE_DETAILS_INCOMPLETE');
   const details = failedFiles.flatMap((file) => file.assertionResults.filter((test) => test.status === 'failed').map((test) => {
-    const lines = [test.title, ...(test.failureMessages ?? [])].map((message) => String(message).split('\n')[0]);
+    const lines = [[...test.ancestorTitles, test.title].join(' › '), ...(test.failureMessages ?? [])]
+      .map((message) => String(message).split('\n')[0]);
+    if (lines.slice(1).every((line) => line === 'STACK_TRACE_ERROR')) lines.push(...logDetails);
     requireCI(lines.length > 1 && lines.join('\n').length <= 2000 && lines.every((line) =>
       !/[\x00-\x1f\x7f]|(?:bearer\s|gh[pousr]_|github_pat_|password\s*[=:]|token\s*[=:])/i.test(line)), 'DIAGNOSTICS_UNSAFE');
     return { step: 0, signature: digest(JSON.stringify(lines)), lines };
@@ -164,14 +175,20 @@ async function shardEvidence(provider, artifacts, budget, job, run, pr, assignme
 // One synchronous, read-only observation in the owning Codex tool call.
 // The provider and checkout reader are the ordinary CI evidence primitives;
 // no supervisor, scheduler, credentials service or publisher is involved.
-export async function observeNativeCI(request, provider, pins) {
+export async function observeNativeCI(request, provider, pins, wait = delay, observeSubject = () => {}) {
   const prRoute = `/pulls/${request.pr}`;
   const pr = pullIdentity(await provider.json(prRoute), request);
   const workflow = await provider.json('/actions/workflows/test.yml');
   requireCI(positive(workflow.id) && workflow.path === workflowPath && workflow.name === 'test-and-deploy', 'WORKFLOW_UNKNOWN');
   const route = `/actions/workflows/${workflow.id}/runs?event=pull_request&head_sha=${pr.head}`;
-  const currentRun = async () => {
-    const inventory = await provider.list(route, 'workflow_runs');
+  const currentRun = async (startup = false) => {
+    let inventory = await provider.list(route, 'workflow_runs');
+    // Actions may not have registered the first run immediately after push.
+    // A bounded startup grace cannot authorize any repair or accept a missing run.
+    for (let retry = 0; startup && !request.run && inventory.length === 0 && retry < 2; retry++) {
+      await wait(2000);
+      inventory = await provider.list(route, 'workflow_runs');
+    }
     requireCI(inventory.length > 0 && inventory.every((run) => run.head_sha === pr.head), 'RUN_MISSING_OR_UNBOUND');
     const matches = inventory.filter((run) => run.head_branch === pr.ref);
     requireCI(matches.length === 1, 'RUN_MISSING_OR_AMBIGUOUS');
@@ -180,13 +197,14 @@ export async function observeNativeCI(request, provider, pins) {
     requireCI(source.attempt === 1 && (!request.run || request.run === source.id), 'RUN_ATTEMPT_CHANGED');
     return { run, source };
   };
-  const { run, source } = await currentRun();
+  const { run, source } = await currentRun(true);
   const runRoute = `/actions/runs/${source.id}`;
   const exact = await provider.json(runRoute);
   requireCI(JSON.stringify(associatedRun(exact, workflow.id, pr)) === JSON.stringify(source) &&
     positive(run.check_suite_id) && exact.check_suite_id === run.check_suite_id, 'RUN_CHANGED');
   const result = { pr: pr.number, head: pr.head, base: pr.base, integration: pr.integration,
     run: source.id, attempt: source.attempt };
+  observeSubject(result);
   if (source.status !== 'completed') {
     requireCI(source.conclusion === null && JSON.stringify(pullIdentity(await provider.json(prRoute), request)) === JSON.stringify(pr), 'PR_CHANGED');
     return { ...result, status: 'PENDING' };
@@ -214,8 +232,9 @@ export async function observeNativeCI(request, provider, pins) {
     const log = await provider.jobLog(job.id);
     if (job.name === 'test' && failed.length) {
       const step = stepOf(job, 'Require every selected gate');
+      const firstFailedGate = Object.keys(gateJobs).find((gate) => gateJobs[gate].some((name) => failed.includes(name)));
       requireCI(step.conclusion === 'failure' && stepLines(log, step).some((line) =>
-        /^Selected gate \w+ did not succeed \(failure\)\./.test(line)), 'AGGREGATE_FAILURE_UNKNOWN');
+        line.startsWith(`Selected gate ${firstFailedGate} did not succeed (failure).`)), 'AGGREGATE_FAILURE_UNKNOWN');
       continue;
     }
     const checkout = await readCheckoutObservation({ jobLog: () => log }, job, job.steps);
@@ -226,9 +245,11 @@ export async function observeNativeCI(request, provider, pins) {
       if (diagnostic) diagnostics.push(diagnostic);
     } else if (failed.includes(job.name)) diagnostics.push({ name: job.name, details: failureDetails(job, log) });
   }
-  const final = (await currentRun()).source;
-  requireCI(JSON.stringify(final) === JSON.stringify(source) &&
-    JSON.stringify(associatedRun(await provider.json(runRoute), workflow.id, pr)) === JSON.stringify(source) &&
+  const final = await currentRun();
+  const finalExact = await provider.json(runRoute);
+  requireCI(final.run.check_suite_id === run.check_suite_id && finalExact.check_suite_id === run.check_suite_id &&
+    JSON.stringify(final.source) === JSON.stringify(source) &&
+    JSON.stringify(associatedRun(finalExact, workflow.id, pr)) === JSON.stringify(source) &&
     JSON.stringify(pullIdentity(await provider.json(prRoute), request)) === JSON.stringify(pr), 'CI_CHANGED');
   const signatures = diagnostics.sort((a, b) => a.name.localeCompare(b.name)).map(({ name, details }) =>
     [name, details.map(({ step, signature }) => [step, signature])]);
@@ -259,14 +280,18 @@ function readReceipt() {
 
 export async function nativeCICommand() {
   let binding;
+  let subject;
   try {
     const { state, ci, reservation, unchanged } = readReceipt();
     binding = { authorization: state.AUTHORIZATION_ID, nonce: reservation.nonce, issue: ci.issue };
+    const deadline = Math.min(ci.deadline, Date.now() + probeMs);
     const provider = githubEvidenceProvider(process.env.GH_TOKEN || process.env.GITHUB_TOKEN, fetch,
-      { deadlineMs: Math.min(90000, ci.deadline - Date.now()), requests: 100, apiBytes: 8 * 1024 ** 2 });
+      { deadlineMs: deadline - Date.now(), requests: 100, apiBytes: 8 * 1024 ** 2,
+        expired: () => Date.now() >= deadline });
     const pins = Object.fromEntries([workflowPath, plannerPath].map((path) => [path, digest(readFileSync(path))]));
-    const result = await observeNativeCI({ pr: ci.pr, branch: state.TARGET_BRANCH, head: ci.head, base: ci.base, run: ci.run }, provider, pins);
-    if (result.status === 'PENDING') await delay(Math.min(20000, Math.max(0, ci.deadline - Date.now())));
+    const result = await observeNativeCI({ pr: ci.pr, branch: state.TARGET_BRANCH, head: ci.head, base: ci.base, run: ci.run },
+      provider, pins, delay, (value) => { subject = value; });
+    if (result.status === 'PENDING') await delay(Math.min(20000, Math.max(0, deadline - Date.now())));
     requireCI(unchanged() && Date.now() < ci.deadline, 'RECEIPT_OR_DEADLINE_CHANGED');
     const { diagnostics, ...record } = result;
     if (diagnostics?.length) {
@@ -276,8 +301,8 @@ export async function nativeCICommand() {
     }
     console.log('PFM_NATIVE_CI_RESULT ' + JSON.stringify({ ...binding, ...record }));
   } catch (error) {
-    console.log('PFM_NATIVE_CI_RESULT ' + JSON.stringify({ ...binding, status: 'BLOCKED',
-      reason: error instanceof Uncertain ? error.message : 'AUTHENTICATED_OBSERVATION_UNAVAILABLE' }));
+    const reason = /^[A-Z0-9_]{1,80}$/.test(error?.message) ? error.message : 'AUTHENTICATED_OBSERVATION_UNAVAILABLE';
+    console.log('PFM_NATIVE_CI_RESULT ' + JSON.stringify({ ...binding, ...subject, status: 'BLOCKED', reason }));
   }
 }
 

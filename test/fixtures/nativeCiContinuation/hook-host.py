@@ -4,8 +4,10 @@ import io
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
+sys.dont_write_bytecode = True
 policy = Path(__file__).resolve().parents[3] / '.codex/hooks/pfm-policy.py'
 spec = importlib.util.spec_from_file_location('native_ci_fixture_policy', policy)
 module = importlib.util.module_from_spec(spec)
@@ -56,6 +58,9 @@ class FixtureOpener:
 
 module.urllib.request.build_opener = lambda *handlers: FixtureOpener()
 os.environ['GH_TOKEN'] = 'synthetic-fixture-token'
+if os.environ.get('PFM_NATIVE_FIXTURE_EXPIRE_WALL'):
+    actual_time = time.time
+    module.time.time = lambda: actual_time() + module.NATIVE_CI_SECONDS + 60
 if len(sys.argv) == 4 and sys.argv[1] == '--pre-tool-entry':
     module.ADMISSION_DEADLINE = float(sys.argv[2])
     module.ADMISSION_ENTRY_ROOT = Path(sys.argv[3]).resolve()

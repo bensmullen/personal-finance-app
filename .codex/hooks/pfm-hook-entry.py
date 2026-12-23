@@ -110,6 +110,7 @@ def verify_ci_reservation(result, payload, root):
                 state.get("AUTHORIZATION_ID") != result["authorization"] or
                 ci.get("mode") != "native-ci-repair-v1" or ci.get("issue") != state["TASK_ISSUE"]["number"] or
                 ci.get("admitted_tool_use_id") != payload["tool_use_id"] or
+                not re.fullmatch(r"[a-f0-9]{32}", pending.get("nonce", "")) or
                 pending.get("tool_use_id") != payload["tool_use_id"] or pending.get("tool") != payload["tool_name"] or
                 pending.get("input_digest") != hashlib.sha256(json.dumps(payload["tool_input"], sort_keys=True,
                     separators=(",", ":")).encode()).hexdigest()):

@@ -149,8 +149,9 @@ checkpoint; never discard WIP or falsely report completion.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the turn after publication; reviewer owns
-CI. If `gh` is unavailable after push, report
+GitHub CLI is publication-only. End the turn after publication except for the
+named, merged native CI trial above; reviewer owns independent CI review. If
+`gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
 ## ChatGPT operator terminal instructions
