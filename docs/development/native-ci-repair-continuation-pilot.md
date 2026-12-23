@@ -1,6 +1,6 @@
 # Native CI-to-repair continuation qualification (PM-approved pilot)
 
-**Status: PROPOSED; NOT ACTIVATED.** PM authorized this narrow qualification on 2026-12-23. This document specifies the intended *native Codex CLI* continuation experiment; it does **not** amend or bypass the current `AGENTS.md`, verification policy, `AL-003` stop-on-publication, or the actual `PFM_TASK_V3` hook. Until an independently accepted and merged implementation explicitly enables an opt-in gate, every Codex implementation still publishes once and stops.
+**Status: PROPOSED; NOT ACTIVATED.** PM authorized this narrow qualification on 2026-12-23. Original framework issue #466 implements the proposed gate for independent review. Its own turn remains subject to `AL-003` and must publish once and Stop. Until the independently audited implementation is merged, every Codex implementation still publishes once and stops. Actual native continuation and token enforcement require a separate live nonfinancial qualification before any extension.
 
 **Owner:** #362 limited native-first exception; original task issue remains the only source of V3 authorization. Shared retirement/IRA/529 and independent S8-5B evidence are future separate, nonoverlapping original product contracts; no parallel writer may own a shared tax/capacity/state/worker path. PM retains all merges, financial decisions and UAT. This is not a restart of GF-06–09 supervisors, cloud host, signer/mediator or scheduler.
 
@@ -11,6 +11,22 @@ Demonstrate one bounded **single-process, same-session** repair loop using alrea
 *Before implementation,* examine the actual installed Codex CLI version, `--help`, native Goal/continuation semantics, permissions and exact V3 hook behavior. Do not assume a documentation-described Goal resumes after Stop or a bot-issued `@codex address that feedback` automatically authorizes writes. Version-pinned executable and startup updates disabled remain default. If native long-running in-process CI observation cannot coexist with current V3 closure, implement a **reviewable policy/hook opt-in** under a separately authorized framework issue and merge it before a real pilot. No unreviewed local workaround.
 
 ## Explicit per-task admission
+
+The proposed versioned issue field is `NATIVE_CI_CONTINUATION: native-ci-repair-v1`.
+Only an authenticated, open original V3 issue may carry it. The initial trial
+must be a distinct locked-dependency task, confined to the dedicated synthetic
+`test/nativeCiPilot.test.ts` and `test/fixtures/nativeCiContinuation/pilot/`
+surface. The implementing framework issue #466 is excluded. Admission must
+verify that the hook, its bounded entry point, observer and verification
+dependencies match the live merged main baseline before granting the opt-in.
+An unmerged implementation cannot qualify itself. The operator may enable
+native Goals for the named trial only after reviewer acceptance and PM merge,
+using the pinned executable. Missing native Goal support or unverified host
+usage evidence terminates the trial. The initial ceiling is 60,000 native Goal
+tokens, 90 minutes from initial publication, 120 finite observations, five
+repairs, and two repeated identical failure fingerprints. A pending observation
+remains associated with the same run and attempt. All tool reservations and
+results are bound to the active original issue, session and turn.
 
 All conditions must be true **before** a CI-enabled repair turn:
 - A preexisting original `PFM_TASK_V3` issue authorizes the precise branch, issue, paths, complete outcome, test/evidence and dependencies. A reviewer explicitly marks this *particular task* eligible for the named experimental continuation mode; another task never inherits the opt-in.
