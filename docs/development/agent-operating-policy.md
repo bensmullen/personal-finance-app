@@ -254,7 +254,7 @@ Codex does not install dependencies or switch package managers. GitHub Actions
 owns ordinary verification and remains authoritative. Separate manually
 triggered engineering-validation workflows own expensive evidence.
 
-**Native CI continuation qualification (inactive):** The PM-approved finite pilot is specified in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md). Existing prohibition, AL-003 publication Stop and V3 receipt ownership remain in force. A future independently audited and merged per-task opt-in may grant bounded same-process exact-head CI observation without new credentials, privileged agents, broad writes or automatic merging; the specification by itself grants nothing.
+**Native CI continuation qualification:** The finite pilot in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) remains inactive until the implementation is independently reviewed and merged. The actual hook must then admit the exact opt-in from one live original V3 issue, verify the merged observer and bind its same-turn reservations to the active receipt. Use the one bounded observer command only after the initial draft PR publication and a host-confirmed native Goal budget. No inherited permission, reopened receipt, recursive Codex process, credentials service or automatic merge. Issue #466 and every ordinary task retain AL-003.
 
 ## Completion contract
 

@@ -89,6 +89,45 @@ def verify_writer(result, payload, root):
         raise Refusal("WRITER_ADMISSION_ACK_MISSING: preserve the receipt and worktree.") from None
 
 
+def verify_ci_reservation(result, payload, root):
+    """A separate admission acknowledgement; the writer check stays intact."""
+    runtime = root / ".codex" / "runtime"
+    name = f"{payload['session_id']}-{payload['turn_id']}.json"
+    try:
+        if runtime.is_symlink() or runtime.parent.is_symlink():
+            raise ValueError("Receipt directory is aliased")
+        pointer_bytes = read_record(runtime / "latest-task.json", 2048)
+        data = read_record(runtime / name, INPUT_BYTES)
+        state = json.loads(data)
+        ci = state["NATIVE_CI"]
+        pending = ci["pending"]
+        phases = {"push": {"PUSHING"}, "pr": {"AWAIT_PR"}, "probe": {"AWAIT_CI"},
+                  "goal": {"AWAIT_CI", "REPAIR", "REPAIR_COMMITTED"}, "goal_stop": {"TERMINAL"},
+                  "commit": {"REPAIR"}, "repair": {"REPAIR"}}
+        kind = pending["kind"]
+        if (json.loads(pointer_bytes) != {"path": name, "sha256": hashlib.sha256(data).hexdigest()} or
+                pointer_bytes != read_record(runtime / "latest-task.json", 2048) or
+                state.get("ACTIVE") is not True or state.get("PREPARED") is not False or
+                state.get("WORKTREE") != str(root) or state.get("SESSION_ID") != payload["session_id"] or
+                state.get("TURN_ID") != payload["turn_id"] or
+                not isinstance(result["authorization"], str) or not result["authorization"] or
+                state.get("AUTHORIZATION_ID") != result["authorization"] or
+                ci.get("mode") != "native-ci-repair-v1" or ci.get("issue") != state["TASK_ISSUE"]["number"] or
+                ci.get("phase") not in phases.get(kind, set()) or
+                (kind != "goal_stop" and (time.time() * 1000 >= ci["deadline"] or
+                                         time.monotonic() >= ci["monotonic_deadline"])) or
+                (kind == "probe" and (time.time() * 1000 >= pending["probe_deadline_ms"] or
+                                      time.monotonic() >= pending["probe_monotonic_deadline"])) or
+                ci.get("admitted_tool_use_id") != payload["tool_use_id"] or
+                not re.fullmatch(r"[a-f0-9]{32}", pending.get("nonce", "")) or
+                pending.get("tool_use_id") != payload["tool_use_id"] or pending.get("tool") != payload["tool_name"] or
+                pending.get("input_digest") != hashlib.sha256(json.dumps(payload["tool_input"], sort_keys=True,
+                    separators=(",", ":")).encode()).hexdigest()):
+            raise ValueError("Receipt does not identify this CI reservation")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        raise Refusal("NATIVE_CI_ADMISSION_ACK_MISSING: preserve the receipt and worktree.") from None
+
+
 def interpret(output, payload, root):
     try:
         result = json.loads(output)
@@ -100,6 +139,9 @@ def interpret(output, payload, root):
         return {}
     if isinstance(result, dict) and set(result) == {"pfm_policy_result", "authorization"} and result["pfm_policy_result"] == "writer":
         verify_writer(result, payload, root)
+        return {}
+    if isinstance(result, dict) and set(result) == {"pfm_policy_result", "authorization"} and result["pfm_policy_result"] == "ci":
+        verify_ci_reservation(result, payload, root)
         return {}
     if isinstance(result, dict) and set(result) == {"hookSpecificOutput"}:
         specific = result["hookSpecificOutput"]

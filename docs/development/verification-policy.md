@@ -452,7 +452,7 @@ the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies
 compact, AL-003 requires one push then end without CI supervision, and AL-004
 preserves independent acceptance flows plus holistic integration coverage.
 
-**Proposed native CI continuation pilot (inactive):** The PM-approved finite experiment is specified in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md). This paragraph documents a future qualification, not a live CI polling exception, a verifier budget change or a V3 receipt bypass. Existing AL-003/Stop behavior remains authoritative until a reviewed, tested, merged per-task opt-in is implemented. No custom GF supervisor restart or auto-merge is authorized.
+**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. Existing local preflight limits and AL-003 for all other tasks, including #466, remain authoritative.
 
 **Receipt integrity:** `save_state()` publishes one hash-bound latest receipt;
 Stop compares that receipt's authorization with the current turn. Previously

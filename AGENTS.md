@@ -134,7 +134,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Native CI continuation qualification:** PM approved a narrow proposed experiment on 2026-12-23, specified in `docs/development/native-ci-repair-continuation-pilot.md`. It is **NOT ACTIVE**: this AGENTS prohibition and the actual V3 hook/AL-003 Stop lifecycle remain binding until a separately authorized, independently verified, merged opt-in implementation grants one named original task limited continuation. Do not interpret the proposal as permission to poll CI, reopen closed receipts or add a host supervisor.
+**Native CI continuation qualification:** PM approved the narrow experiment in `docs/development/native-ci-repair-continuation-pilot.md`. It remains inactive until independently audited and merged. Only a distinct original V3 issue carrying the named opt-in, admitted by the actual merged hook with a bounded native Goal, may use the exact read-only CI observer and same-turn in-scope repair. All other tasks (including #466) retain AL-003 publication and Stop. Closed receipts stay closed, and GF-06–09 remain paused.
 
 ## Completion contract
 
@@ -149,8 +149,9 @@ checkpoint; never discard WIP or falsely report completion.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the turn after publication; reviewer owns
-CI. If `gh` is unavailable after push, report
+GitHub CLI is publication-only. End the turn after publication except for the
+named, merged native CI trial above; reviewer owns independent CI review. If
+`gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
 ## ChatGPT operator terminal instructions

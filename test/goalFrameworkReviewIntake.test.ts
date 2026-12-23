@@ -109,10 +109,13 @@ const prepared = await prepareReviewEvidence({ mode: "pr", pr: 51 }, {
 
 it.each(["PARSER_RESPONSE", "PARSER_EXIT", "PYTHON_PIN"] as const)(
   "retains the parser hold with a private %s diagnostic", async (category) => {
-    const directory = realpathSync(mkdtempSync(join(tmpdir(), "pfm-intake-parser-")));
+    const directory = mkdtempSync(join(tmpdir(), "pfm-intake-parser-"));
     try {
-      const path = join(directory, "parser");
-      const script = "#!/bin/sh\necho PRIVATE_PARSER_STDERR >&2\necho PRIVATE_PARSER_STDOUT\n" +
+      const path = join(realpathSync(directory), "parser");
+      // Consume the complete parser request before exiting, so a large policy
+      // cannot cause spawnSync to report a broken stdin pipe instead of the
+      // fixture's intended response or exit category.
+      const script = "#!/bin/sh\n/bin/cat >/dev/null || exit 78\necho PRIVATE_PARSER_STDERR >&2\necho PRIVATE_PARSER_STDOUT\n" +
         (category === "PARSER_EXIT" ? "exit 7\n" : "");
       writeFileSync(path, script, { mode: 0o700 });
       const result = await reviewIntake(approval, { ...publisherFixture(prepared, source()),
