@@ -134,6 +134,8 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
+**Native CI continuation qualification:** PM approved a narrow proposed experiment on 2026-12-23, specified in `docs/development/native-ci-repair-continuation-pilot.md`. It is **NOT ACTIVE**: this AGENTS prohibition and the actual V3 hook/AL-003 Stop lifecycle remain binding until a separately authorized, independently verified, merged opt-in implementation grants one named original task limited continuation. Do not interpret the proposal as permission to poll CI, reopen closed receipts or add a host supervisor.
+
 ## Completion contract
 
 End with `TASK_STATUS: COMPLETE` and `ACCEPTANCE_STATUS: SATISFIED`, or

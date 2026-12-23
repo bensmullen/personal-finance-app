@@ -48,12 +48,19 @@ describe("issue-backed roadmap traceability", () => {
     expect(abandonedReceiptRepair.owner_stage).toBe("engineering-framework-reliability-abandoned-receipt");
     expect(abandonedReceiptRepair.blocking_gate).toBe("FRAMEWORK_RELIABILITY");
     expect(abandonedReceiptRepair.depends_on).toEqual([249]);
-    expect(registry.stage_gates.FRAMEWORK_RELIABILITY?.required_issue_numbers).toEqual([218, 231, 249, 322]);
+    expect(registry.stage_gates.FRAMEWORK_RELIABILITY?.required_issue_numbers).toEqual([218, 231, 249, 322, 466]);
+    const nativeContinuation = registry.issues.find(row => row.issue_number === 466)!;
+    expect(nativeContinuation.owner_stage).toBe("native-codex-ci-repair-continuation-qualification");
+    expect(nativeContinuation.blocking_gate).toBe("FRAMEWORK_RELIABILITY");
+    expect(nativeContinuation.depends_on).toEqual([322]);
+    expect(nativeContinuation.spec_requirement_ids).toEqual(["PFA-PERF-019", "PFA-PERF-021", "PFA-UX-024"]);
+    expect(registry.issues.find(row => row.issue_number === 149)?.depends_on).not.toContain(466);
     for (const row of registry.issues.filter(row => ![231, 249].includes(row.issue_number)))
       expect(row.depends_on).not.toContain(218);
     for (const row of registry.issues.filter(row => row.issue_number !== 249)) expect(row.depends_on).not.toContain(231);
     for (const row of registry.issues.filter(row => row.issue_number !== 322)) expect(row.depends_on).not.toContain(249);
-    for (const row of registry.issues) expect(row.depends_on).not.toContain(322);
+    for (const row of registry.issues.filter(row => row.issue_number !== 466)) expect(row.depends_on).not.toContain(322);
+    for (const row of registry.issues.filter(row => row.issue_number !== 466)) expect(row.depends_on).not.toContain(466);
     expect(roadmap).toContain("#322");
     for (const candidate of [134, 217]) expect(registry.issues.map(row => row.issue_number)).not.toContain(candidate);
   });
