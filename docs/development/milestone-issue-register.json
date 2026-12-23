@@ -39,7 +39,9 @@
         426,
         439,
         453,
-        460
+        460,
+        469,
+        470
       ]
     },
     "R11": {
@@ -433,7 +435,9 @@
         285,
         286,
         426,
-        439
+        439,
+        469,
+        470
       ],
       "spec_requirement_ids": [
         "PFA-DET-015",
@@ -1405,6 +1409,57 @@
         "PFA-UX-024"
       ],
       "scope": "Explicit PM-authorized native-first, default-off same-session bounded CI observation and repair V3 receipt qualification. Separate from paused GF-06–09; source policy approval under #362 is narrative authority, not a GOAL_FRAMEWORK phase dependency. No hosted supervisor, new credentials, auto-merge, or product-financial write grant."
+    },
+    {
+      "issue_number": 469,
+      "owner_stage": "D2-D-retirement-IRA-529-lifecycle",
+      "blocking_gate": "D2",
+      "depends_on": [
+        146,
+        147,
+        148,
+        278,
+        331,
+        348,
+        426,
+        439,
+        453,
+        460
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-017",
+        "PFA-DET-018",
+        "PFA-DET-022",
+        "PFA-DET-023",
+        "PFA-INV-025",
+        "PFA-INV-026",
+        "PFA-INV-028",
+        "PFA-TAX-015"
+      ],
+      "scope": "One coherent source-qualified A2/A3/feasible A4/B3 physical retirement, IRA and 529 lifecycle with shared person/year capacity, canonical payroll/BANK/positions/basis/claims/tax, optimized/reference, archive/replay and ordinary worker evidence. #350 recurring funded RMD publisher and #120 UAT remain distinct mandatory gates."
+    },
+    {
+      "issue_number": 470,
+      "owner_stage": "D2-D-S8-5B-merged-capabilities-proof",
+      "blocking_gate": "D2",
+      "depends_on": [
+        148,
+        331,
+        348,
+        426,
+        439,
+        453,
+        460
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-016",
+        "PFA-DET-019",
+        "PFA-DET-020",
+        "PFA-DET-021",
+        "PFA-DET-023",
+        "PFA-TAX-015"
+      ],
+      "scope": "Disjoint test-only S8-5B evidence on accepted merged A1/B1/B2/C1–C3 and genuinely supported existing retirement/529, source-to-posting/tax/reference/replay/worker and bounded growth. Final S8-5B after #469 and #470 accepted merges remains #149, with #350 and #120 mandatory."
     }
   ],
   "legacy_open_task_reconciliation": {
