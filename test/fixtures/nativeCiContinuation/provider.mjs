@@ -4,7 +4,7 @@ export const repository = 'bensmullen/personal-finance-app';
 export const request = { pr: 17, branch: 'codex/native-ci-pilot', head: 'a'.repeat(40), base: 'b'.repeat(40) };
 export const integration = 'c'.repeat(40);
 export const flags = { spec: false, architecture: false, tooling: false, typecheck: true,
-  build: false, feasibility: false, unit: false, e2e: false };
+  build: false, feasibility: false, unit: true, e2e: false };
 const repo = { id: 123, full_name: repository };
 const head = { sha: request.head, ref: request.branch, repo };
 const base = { sha: request.base, ref: 'main', repo };
@@ -15,7 +15,7 @@ const step = (name, number, conclusion = 'success') => ({ name, number, status: 
   started_at: start, completed_at: end });
 const checkout = ['##[group]Run actions/checkout@v4', '[command]/usr/bin/git log -1 --format=%H', integration];
 const planLines = (gates) => ['##[group]Run node tools/ci/verification-plan.mjs --base base --head head',
-  ...JSON.stringify({ gates }, null, 2).split('\n')];
+  ...JSON.stringify({ gates, files: ['test/nativeCiPilot.test.ts'] }, null, 2).split('\n')];
 
 export function providerFixture(fault = '', zip) {
   const workflow = { id: 99, name: 'test-and-deploy', path: '.github/workflows/test.yml' };
@@ -32,11 +32,11 @@ export function providerFixture(fault = '', zip) {
       step('Require exact-head successful receipts from every selected child', 3)])];
   const logs = { 1: stamp([...checkout, ...planLines(flags)]), 2: stamp(checkout), 3: stamp(checkout) };
   const artifacts = [], archives = new Map();
-  if (fault.startsWith('shard-')) {
-    logs[1] = stamp([...checkout, ...planLines({ ...flags, unit: true })]);
+  {
+    if (fault === 'underselected') logs[1] = stamp([...checkout, ...planLines({ ...flags, unit: false })]);
     const shards = Array.from({ length: 6 }, (_, index) => [{ id: index === 2 ? 'test/nativeCiPilot.test.ts' : `test/unit-fixture-${index}.test.ts` }]);
     for (let i = 0; i < shards.length; i++) {
-      const failed = i === 2 && ['shard-red', 'shard-timeout'].includes(fault);
+      const failed = i === 2 && ['shard-red', 'shard-timeout', 'shard-foreign-failure'].includes(fault);
       const id = 10 + i, name = `unit (shard ${i + 1}/6)`, test = shards[i][0].id;
       jobs.push(job(id, name, [step('Run actions/checkout@v4', 1), step('Run npm run codex:test', 2, failed ? 'failure' : 'success')], failed ? 'failure' : 'success'));
       logs[id] = stamp(checkout);
@@ -50,7 +50,7 @@ export function providerFixture(fault = '', zip) {
           testResults: [{ name: `/home/runner/work/personal-finance-app/personal-finance-app/${test}`, status: failed ? 'failed' : 'passed',
             assertionResults: [{ title, fullName: title, ancestorTitles: [], status: failed ? 'failed' : 'passed',
               failureMessages: failed ? ['AssertionError: synthetic mismatch'] : [] }] }] }) },
-        { name: 'runner.log', data: failed ? `⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  ${test} > ${title}\n${fault === 'shard-timeout' ? 'Error: Test timed out in 5000ms.' : 'AssertionError: synthetic mismatch'}\n` : 'passed' },
+        { name: 'runner.log', data: failed ? `⎯⎯⎯ Failed Tests 1 ⎯⎯⎯\n FAIL  ${fault === 'shard-foreign-failure' ? 'test/other.test.ts' : test} > ${title}\n${fault === 'shard-timeout' ? 'Error: Test timed out in 5000ms.' : 'AssertionError: synthetic mismatch'}\n` : 'passed' },
       ]);
       const artifact = { id: 500 + i, name: `unit-diagnostics-${i + 1}-${integration}`, size_in_bytes: archive.length,
         digest: 'sha256:' + createHash('sha256').update(archive).digest('hex'), expired: false,
@@ -70,6 +70,14 @@ export function providerFixture(fault = '', zip) {
     jobs[1].steps[1].conclusion = jobs[2].steps[0].conclusion = 'failure';
     logs[2] = stamp([...checkout, '##[group]Run npm run typecheck', 'test/nativeCiPilot.test.ts(4,1): error TS2322: Type mismatch']);
     logs[3] = stamp(['Selected gate typecheck did not succeed (failure). Browser shards require selected typecheck/build/feasibility success.']);
+  }
+  if (fault === 'wrong-failure-step') {
+    run.conclusion = 'failure';
+    jobs[1].conclusion = jobs[2].conclusion = 'failure';
+    jobs[1].steps[1] = step('Run npm ci', 2, 'failure');
+    jobs[2].steps[0].conclusion = 'failure';
+    logs[2] = stamp([...checkout, 'test/nativeCiPilot.test.ts(4,1): error TS2322: Type mismatch']);
+    logs[3] = stamp(['Selected gate typecheck did not succeed (failure).']);
   }
   if (fault === 'pending') { run.status = 'in_progress'; run.conclusion = null; }
   if (fault === 'wrong-base') pull.base = { ...base, sha: 'd'.repeat(40) };

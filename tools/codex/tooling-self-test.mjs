@@ -514,7 +514,7 @@ const nativeCommand = 'node tools/codex/native-ci-continuation.mjs';
 const nativeHost = path.join(root, 'test/fixtures/nativeCiContinuation/hook-host.py');
 const nativePrompt = ['PFM_TASK_V3', 'TASK_KIND: framework', 'TARGET_BRANCH: codex/policy-self-test',
   'DEPENDENCY_POLICY: locked', 'NATIVE_CI_CONTINUATION: native-ci-repair-v1', 'ALLOWED_PATHS:',
-  '- test/nativeCiPilot.test.ts', 'OBJECTIVE:', 'Synthetic nonfinancial native CI trial', 'ACCEPTANCE:',
+  '- test/nativeCiPilot.test.ts', '- test/fixtures/nativeCiContinuation/pilot/**', 'OBJECTIVE:', 'Synthetic nonfinancial native CI trial', 'ACCEPTANCE:',
   'Complete selected CI on new head'].join('\n');
 const nativePayload = (command) => ({ tool_name: 'Bash', tool_input: { command } });
 const nativeDenied = (result) => result?.hookSpecificOutput?.permissionDecision === 'deny';
@@ -531,7 +531,11 @@ const nativeDenied = (result) => result?.hookSpecificOutput?.permissionDecision 
 
 function nativeFixture(preexisting = false) {
   const f = recoveryFixture({ initial: 'none' });
-  for (const name of ['.codex/hooks/pfm-policy.py', '.codex/hooks/pfm-hook-entry.py', 'tools/codex/native-ci-continuation.mjs']) {
+  for (const name of ['.codex/hooks/pfm-policy.py', '.codex/hooks/pfm-hook-entry.py', 'tools/codex/native-ci-continuation.mjs',
+    '.codex/config.toml', '.github/workflows/test.yml', 'tools/ci/verification-plan.mjs', 'tools/ci/goal-framework-evidence.mjs',
+    'tools/ci/test-shard-config.mjs', 'tools/ci/collect-test-durations.mjs', 'tools/ci/plan-test-shards.mjs',
+    'tools/codex/goal-framework/events.mjs', 'tools/codex/goal-framework/contracts.mjs', 'tools/codex/goal-framework/schemas/v1.mjs',
+    'tools/codex/goal-framework/cli-entrypoint.mjs']) {
     const dest = path.join(f.repository, name);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     fs.copyFileSync(path.join(root, name), dest);
@@ -541,11 +545,13 @@ function nativeFixture(preexisting = false) {
   f.git('fetch', 'origin', 'main');
   f.git('push', '-u', 'origin', 'codex/policy-self-test');
   fs.writeFileSync(f.issue, nativePrompt);
+  const start = (extra = {}, env = {}) => f.invoke('UserPromptSubmit', { prompt: 'PFM_TASK_ISSUE: 85', ...extra }, env, nativeHost);
+  assert(f.start().reason === 'NATIVE_CI_TEST_SOURCE_FORBIDDEN', 'legacy fixture environment cannot authenticate opt-in');
   if (preexisting) {
     fs.appendFileSync(path.join(f.repository, 'src/allowed.ts'), '// unrelated branch history\n');
     f.git('add', 'src/allowed.ts'); f.git('commit', '-m', 'unrelated preexisting history');
     f.git('push', 'origin', 'codex/policy-self-test');
-    assert(f.start().reason === 'NATIVE_CI_BASELINE_SCOPE_VIOLATION', 'pilot cannot inherit unrelated preexisting commits');
+    assert(start().reason === 'NATIVE_CI_BASELINE_SCOPE_VIOLATION', 'pilot cannot inherit unrelated preexisting commits');
     return f;
   }
   const state = () => {
@@ -560,7 +566,7 @@ function nativeFixture(preexisting = false) {
     assert(response.status === 0, 'native fixture policy entry failed: ' + response.stderr);
     return { payload, decision: JSON.parse(response.stdout) };
   };
-  const post = (payload, response) => f.invoke('PostToolUse', { ...payload, tool_response: response }, {}, nativeHost);
+  const post = (payload, response, env = {}) => f.invoke('PostToolUse', { ...payload, tool_response: response }, env, nativeHost);
   const admit = (tool) => {
     const { payload, decision } = pre(tool);
     assert(JSON.stringify(decision) === '{}', 'native fixture admission: ' + JSON.stringify(decision));
@@ -575,16 +581,21 @@ function nativeFixture(preexisting = false) {
   const usage = () => goal('get_goal', {});
   const testFile = path.join(f.repository, 'test/nativeCiPilot.test.ts');
   const patch = { tool_name: 'apply_patch', tool_input: { command: '*** Begin Patch\n*** Add File: test/nativeCiPilot.test.ts\n+// synthetic\n*** End Patch' } };
-  assert(f.start({ prompt: 'PFM_TASK_ISSUE: 466' }).decision === 'block', 'issue 466 cannot opt itself in');
-  assert(f.start().hookSpecificOutput?.additionalContext.includes('Named synthetic native CI opt-in'), 'merged named issue prepared');
+  assert(start({ prompt: 'PFM_TASK_ISSUE: 466' }).decision === 'block', 'issue 466 cannot opt itself in');
+  assert(start({}, { PFM_NATIVE_FIXTURE_NO_TOKEN: '1' }).decision === 'block', 'missing credential cannot admit the trial');
+  assert(start().hookSpecificOutput?.additionalContext.includes('Named synthetic native CI opt-in'), 'merged named issue prepared');
+  assert(start({ session_id: 'foreign' }).decision === 'block', 'prepared native receipt cannot be replaced');
+  assert(nativeDenied(pre({ tool_name: 'apply_patch', tool_input: { command:
+    '*** Begin Patch\n*** Add File: test/fixtures/nativeCiContinuation/pilot/AGENTS.md\n+synthetic\n*** End Patch' } }).decision),
+  'synthetic subtree cannot authorize nested agent instructions');
   assert(nativeDenied(pre(nativePayload(nativeCommand)).decision), 'prepared receipt cannot probe');
   const first = admit(patch);
   fs.mkdirSync(path.dirname(testFile), { recursive: true }); fs.writeFileSync(testFile, '// synthetic\n');
   post(first, { exit_code: 0 });
   assert(state().ACTIVE, 'first edit owns native writer');
-  assert(f.start({ session_id: 'foreign' }).decision === 'block', 'foreign writer is rejected');
-  assert(f.start({ turn_id: 'second' }).decision === 'block', 'same session cannot reset CI budget by new turn');
-  assert(f.start({ prompt: 'PFM_TASK_ISSUE: 86', turn_id: 'second' }).decision === 'block', 'another issue cannot take the writer');
+  assert(start({ session_id: 'foreign' }).decision === 'block', 'foreign writer is rejected');
+  assert(start({ turn_id: 'second' }).decision === 'block', 'same session cannot reset CI budget by new turn');
+  assert(start({ prompt: 'PFM_TASK_ISSUE: 86', turn_id: 'second' }).decision === 'block', 'another issue cannot take the writer');
   f.git('add', 'test/nativeCiPilot.test.ts'); f.git('commit', '-m', 'synthetic trial');
   const push = 'git push -u origin codex/policy-self-test';
   const initialPush = admit(nativePayload(push));
@@ -595,18 +606,22 @@ function nativeFixture(preexisting = false) {
   goal('create_goal', { objective, token_budget: 60000 });
   const flags = { spec: false, architecture: false, tooling: false, typecheck: true, unit: true,
     build: false, feasibility: false, e2e: false };
-  const probe = (outcome, run, fingerprint = 'a'.repeat(64), changes = {}) => {
+  const probe = (outcome, run, signature = 'a'.repeat(64), changes = {}, env = {}) => {
     usage();
     const payload = admit(nativePayload(nativeCommand));
     const receipt = state(), ci = receipt.NATIVE_CI;
     const jobs = ['verification-plan', 'test', 'typecheck', ...Array.from({ length: 6 }, (_, i) => `unit (shard ${i + 1}/6)`)]
       .map((name, i) => ({ id: i + 1, name, conclusion: outcome === 'FAIL' && ['test', 'unit (shard 3/6)'].includes(name) ? 'failure' : 'success' }));
+    const signatures = outcome === 'FAIL' ? [['unit (shard 3/6)', [[0, signature]]]] : [];
     const report = { authorization: receipt.AUTHORIZATION_ID, nonce: ci.pending.nonce, issue: ci.issue,
-      pr: ci.pr, head: ci.head, base: ci.base, integration: 'c'.repeat(40), run, attempt: 1, status: outcome,
+      pr: ci.pr, head: ci.head, base: ci.base, integration: createHash('sha1').update(ci.head + ci.base).digest('hex'), run, attempt: 1,
+      workflow: 10, check_suite: run + 5000, status: outcome,
       ...(outcome === 'PENDING' ? {} : { flags, jobs, shards: jobs.filter((job) => job.name.startsWith('unit (')).map((job) =>
         ({ name: job.name, artifact: 'github-artifact:' + job.id, digest: 'd'.repeat(64), assignment: 'e'.repeat(64),
-          outcome: job.conclusion === 'success' ? 'PASS' : 'FAIL' })), fingerprint: outcome === 'FAIL' ? fingerprint : null }), ...changes };
-    post(payload, 'PFM_NATIVE_CI_RESULT ' + JSON.stringify(report));
+          outcome: job.conclusion === 'success' ? 'PASS' : 'FAIL' })), failure_signatures: signatures,
+        fingerprint: outcome === 'FAIL' ? createHash('sha256').update(JSON.stringify(signatures)).digest('hex') : null }) };
+    post(payload, 'PFM_NATIVE_CI_RESULT ' + JSON.stringify({ ...report, ...changes }),
+      { PFM_NATIVE_FIXTURE_LIVE_REPORT: JSON.stringify(report), ...env });
     return state().NATIVE_CI;
   };
   const repair = () => {
@@ -623,7 +638,7 @@ function nativeFixture(preexisting = false) {
   };
   const stop = (complete = false) => f.invoke('Stop', { last_assistant_message: complete
     ? 'TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED' : 'TASK_STATUS: BLOCKED\nBLOCKER: synthetic stop' }, {}, nativeHost);
-  return { ...f, state, pre, post, admit, usage, probe, repair, stop, goal, objective };
+  return { ...f, start, state, pre, post, admit, usage, probe, repair, stop, goal, objective };
 }
 
 nativeFixture(true);
@@ -639,12 +654,33 @@ nativeFixture(true);
   f.assertNoUnsafeCommands();
 }
 for (const [reason, changes] of [['CI_IDENTITY_CHANGED', { attempt: 2 }], ['CI_IDENTITY_CHANGED', { head: 'd'.repeat(40) }],
-  ['CI_IDENTITY_CHANGED', { pr: 28 }], ['CI_SELECTED_JOB_MISSING', { jobs: [{ id: 1, name: 'verification-plan', conclusion: 'success' },
+  ['CI_IDENTITY_CHANGED', { pr: 28 }], ['CI_RESULT_UNVERIFIED', { nonce: 'f'.repeat(32) }],
+  ['CI_OBSERVATION_UNCERTAIN', { status: 'BLOCKED', reason: 'PASS' }],
+  ['CI_EVIDENCE_INVALID', { flags: { spec: false, architecture: false, tooling: false, typecheck: false, unit: false,
+    build: false, feasibility: false, e2e: false } }], ['CI_SELECTED_JOB_MISSING', { jobs: [{ id: 1, name: 'verification-plan', conclusion: 'success' },
     { id: 2, name: 'test', conclusion: 'success' }] }]]) {
   const f = nativeFixture();
   assert(f.probe('PASS', 100, undefined, changes).reason === reason, 'uncertain observation closes repair authority');
   assert(f.stop().continue === true && !f.state().ACTIVE, 'uncertain CI preserves clean closed checkpoint');
   f.assertNoUnsafeCommands();
+}
+{
+  const f = nativeFixture();
+  assert(f.probe('PASS', 100, undefined, {}, { PFM_NATIVE_FIXTURE_JOB_CHANGED: '1' }).reason === 'CI_JOB_INVENTORY_CHANGED',
+    'a matching tool nonce cannot substitute a different live job inventory');
+  assert(f.stop().continue === true && !f.state().ACTIVE, 'forged disposition preserves closed checkpoint');
+}
+{
+  const f = nativeFixture();
+  assert(f.probe('FAIL', 100, undefined, { failure_signatures: [] }).reason === 'CI_FAILURE_EVIDENCE_INCOMPLETE',
+    'red result must retain scoped diagnostics for every failed child');
+  assert(f.stop().continue === true, 'incomplete diagnostics stop without cleanup');
+}
+{
+  const f = nativeFixture();
+  assert(f.probe('PASS', 100, undefined, {}, { PFM_NATIVE_FIXTURE_EXPIRE_PROBE: '1' }).reason === 'PROBE_TIME_EXHAUSTED',
+    'late observer result cannot authorize acceptance');
+  assert(f.stop().continue === true, 'probe deadline preserves checkpoint');
 }
 {
   const f = nativeFixture();
@@ -681,9 +717,30 @@ for (const [reason, changes] of [['CI_IDENTITY_CHANGED', { attempt: 2 }], ['CI_I
   const f = nativeFixture();
   f.usage();
   const payload = f.admit(nativePayload(nativeCommand));
+  const permission = f.invoke('PermissionRequest', { ...payload, tool_use_id: 'foreign-tool' }, {}, nativeHost);
+  assert(permission.hookSpecificOutput?.decision?.behavior === 'deny', 'a different tool cannot consume a probe reservation');
+  assert(f.start({ session_id: 'after-exit' }).decision === 'block' && f.state().NATIVE_CI.pending.tool_use_id === payload.tool_use_id,
+    'a disconnected process cannot be replaced while its observation is outstanding');
+  assert(f.invoke('SessionStart', { session_id: 'restarted' }, {}, nativeHost).continue === false,
+    'native SessionStart reentry stops while the original receipt is outstanding');
   assert(nativeDenied(f.pre({ tool_name: 'get_goal', tool_input: {} }).decision), 'unobserved tool result cannot retry');
   assert(f.state().NATIVE_CI.unresolved_tool.tool_use_id === payload.tool_use_id, 'unobserved reservation retained');
   assert(f.stop().continue === true, 'unobserved observation closes safely');
+}
+{
+  const f = nativeFixture();
+  f.usage();
+  const payload = f.admit(nativePayload(nativeCommand));
+  f.post({ ...payload, tool_use_id: 'wrong-result' }, { exit_code: 0 });
+  assert(f.state().NATIVE_CI.reason === 'TOOL_RESULT_IDENTITY_CHANGED', 'a different tool result cannot release observation');
+  assert(f.stop().continue === true, 'mismatched result stops without retry');
+}
+{
+  const f = nativeFixture();
+  f.usage();
+  assert(nativeDenied(f.pre(nativePayload(nativeCommand), { PFM_NATIVE_FIXTURE_NO_TOKEN: '1' }).decision) &&
+    f.state().NATIVE_CI.reason === 'CI_AUTH_UNAVAILABLE', 'missing credentials invalidate observation authority');
+  assert(f.stop().continue === true, 'missing credentials preserve checkpoint');
 }
 {
   const f = nativeFixture();

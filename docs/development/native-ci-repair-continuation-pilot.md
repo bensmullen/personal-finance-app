@@ -43,6 +43,19 @@ integration identities, and publication metadata in the hook-owned receipt.
 Synthetic diagnostic messages may appear in the tool result for diagnosis.
 Raw logs and full artifacts stay out of the receipt and the repository.
 
+Native admission and subsequent source checks require the authenticated GitHub
+issue response and the approved origin. The legacy policy fixture environment
+is ineligible for native admission. A synthetic harness substitutes the provider
+transport only inside tests. The dedicated pilot scope excludes nested agent
+instructions, dependency manifests and paths outside the named test/fixture
+surface. The pilot always requires typecheck and all six unit shards. A
+completed observation retains the scoped failure signatures for every failing
+selected child, and the hook independently rechecks the live PR, run attempt
+and complete job inventory before accepting its disposition. After initial
+publication, a blocked Stop may publish a WIP checkpoint only after an admitted repair and while its
+original PR/source/base remain proven. If checkpoint publication is unsafe,
+preserve the local work and receipt for operator recovery.
+
 All conditions must be true **before** a CI-enabled repair turn:
 - A preexisting original `PFM_TASK_V3` issue authorizes the precise branch, issue, paths, complete outcome, test/evidence and dependencies. A reviewer explicitly marks this *particular task* eligible for the named experimental continuation mode; another task never inherits the opt-in.
 - Operator-owned `bootstrap-pr.sh` reports `PR_WORKTREE_READY`, matching clean branch/upstream, authentic `PR_TASK_RECEIPT` provenance, and printed read-only `PREFLIGHT_OK`. Reject ACTIVE/foreign/ambiguous receipts and preserve WIP without deleting/replacing them.

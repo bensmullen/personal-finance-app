@@ -101,6 +101,10 @@ def verify_ci_reservation(result, payload, root):
         state = json.loads(data)
         ci = state["NATIVE_CI"]
         pending = ci["pending"]
+        phases = {"push": {"PUSHING"}, "pr": {"AWAIT_PR"}, "probe": {"AWAIT_CI"},
+                  "goal": {"AWAIT_CI", "REPAIR", "REPAIR_COMMITTED"}, "goal_stop": {"TERMINAL"},
+                  "commit": {"REPAIR"}, "repair": {"REPAIR"}}
+        kind = pending["kind"]
         if (json.loads(pointer_bytes) != {"path": name, "sha256": hashlib.sha256(data).hexdigest()} or
                 pointer_bytes != read_record(runtime / "latest-task.json", 2048) or
                 state.get("ACTIVE") is not True or state.get("PREPARED") is not False or
@@ -109,6 +113,11 @@ def verify_ci_reservation(result, payload, root):
                 not isinstance(result["authorization"], str) or not result["authorization"] or
                 state.get("AUTHORIZATION_ID") != result["authorization"] or
                 ci.get("mode") != "native-ci-repair-v1" or ci.get("issue") != state["TASK_ISSUE"]["number"] or
+                ci.get("phase") not in phases.get(kind, set()) or
+                (kind != "goal_stop" and (time.time() * 1000 >= ci["deadline"] or
+                                         time.monotonic() >= ci["monotonic_deadline"])) or
+                (kind == "probe" and (time.time() * 1000 >= pending["probe_deadline_ms"] or
+                                      time.monotonic() >= pending["probe_monotonic_deadline"])) or
                 ci.get("admitted_tool_use_id") != payload["tool_use_id"] or
                 not re.fullmatch(r"[a-f0-9]{32}", pending.get("nonce", "")) or
                 pending.get("tool_use_id") != payload["tool_use_id"] or pending.get("tool") != payload["tool_name"] or

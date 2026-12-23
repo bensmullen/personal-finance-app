@@ -8,7 +8,7 @@ import { providerFixture, request } from './fixtures/nativeCiContinuation/provid
 
 describe('native CI selected plan and exact attempt', () => {
   it.each(['', 'red', 'pending'])('observes the complete bound result (%s)', async (fault) => {
-    const { provider, pins } = providerFixture(fault);
+    const { provider, pins } = providerFixture(fault, zip);
     const result = await observeNativeCI(request, provider, pins);
     expect(result.status).toBe(fault === 'red' ? 'FAIL' : fault === 'pending' ? 'PENDING' : 'PASS');
     expect(result.head).toBe(request.head);
@@ -17,8 +17,8 @@ describe('native CI selected plan and exact attempt', () => {
   });
 
   it.each(['wrong-base', 'wrong-pr', 'wrong-branch', 'fork', 'wrong-attempt', 'stale-merge', 'cancelled',
-    'missing-job', 'skipped', 'changed-pr', 'missing-run'])('rejects %s', async (fault) => {
-    const { provider, pins } = providerFixture(fault);
+    'missing-job', 'skipped', 'changed-pr', 'missing-run', 'underselected', 'wrong-failure-step'])('rejects %s', async (fault) => {
+    const { provider, pins } = providerFixture(fault, zip);
     await expect(observeNativeCI(request, provider, pins, async () => {})).rejects.toThrow();
   });
 
@@ -30,7 +30,7 @@ describe('native CI selected plan and exact attempt', () => {
     if (fault === 'shard-red') expect(result.shards).toContainEqual(expect.objectContaining({ name: 'unit (shard 3/6)', outcome: 'FAIL' }));
   });
 
-  it.each(['shard-missing', 'shard-timeout'])('rejects incomplete shard evidence (%s)', async (fault) => {
+  it.each(['shard-missing', 'shard-timeout', 'shard-foreign-failure'])('rejects incomplete shard evidence (%s)', async (fault) => {
     const { provider, pins } = providerFixture(fault, zip);
     await expect(observeNativeCI(request, provider, pins)).rejects.toThrow();
   });

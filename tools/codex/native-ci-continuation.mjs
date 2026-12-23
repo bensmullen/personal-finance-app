@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, lstatSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -81,6 +81,11 @@ function selection(bytes, job) {
   const first = lines.indexOf('{'), last = lines.lastIndexOf('}');
   requireCI(first >= 0 && last > first, 'PLAN_LOG_UNKNOWN');
   const plan = parseEvidenceJson(Buffer.from(lines.slice(first, last + 1).join('\n')));
+  requireCI(Array.isArray(plan.files) && plan.files.length > 0 && plan.files.every((path) =>
+    typeof path === 'string' && (path === 'test/nativeCiPilot.test.ts' ||
+      (/^test\/fixtures\/nativeCiContinuation\/pilot\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(path) &&
+        !/(?:^|\/)(?:AGENTS(?:\.override)?\.md|package(?:-lock)?\.json)$/i.test(path)))) &&
+    plan.gates?.typecheck === true && plan.gates?.unit === true, 'PILOT_PLAN_INCOMPLETE');
   return plan.gates;
 }
 
@@ -97,17 +102,19 @@ function pullIdentity(pr, request) {
 function failureDetails(job, bytes) {
   requireCI(job.name === 'typecheck', 'FAILURE_OUTSIDE_PILOT');
   const failed = job.steps.filter((step) => step.conclusion === 'failure');
-  requireCI(failed.length > 0 && failed.length <= 8, 'FAILURE_STEPS_UNKNOWN');
+  requireCI(failed.length === 1 && failed[0] === stepOf(job, 'Run npm run typecheck'), 'FAILURE_STEPS_UNKNOWN');
   return failed.map((step) => {
     const lines = stepLines(bytes, step);
+    requireCI(lines.filter((line) => line === '##[group]Run npm run typecheck').length === 1, 'FAILURE_STEPS_UNKNOWN');
     // Reject missing or oversized diagnostics instead of authorizing a repair
     // on a clipped log. The raw log never enters the receipt.
     const evidence = lines.filter((line) => /(?:^\s*FAIL\s|AssertionError:|Error:|error TS\d+|##\[error\])/.test(line));
     requireCI(evidence.length > 0 && evidence.length <= 40 && evidence.join('\n').length <= 4000 &&
       evidence.some((line) => !/Process completed with exit code/.test(line)), 'FAILURE_DETAILS_INCOMPLETE');
     const compilerErrors = evidence.filter((line) => /error TS\d+/.test(line));
-    requireCI(compilerErrors.length > 0 && compilerErrors.every((line) =>
-      /(?:^|\s)test\/(?:nativeCiPilot\.test\.ts|fixtures\/nativeCiContinuation\/pilot\/[A-Za-z0-9_./-]+)\(/.test(line)),
+    requireCI(compilerErrors.length > 0 && evidence.every((line) => compilerErrors.includes(line) ||
+      /^##\[error\]Process completed with exit code [1-9]\d*\.$/.test(line)) && compilerErrors.every((line) =>
+      /^\s*test\/(?:nativeCiPilot\.test\.ts|fixtures\/nativeCiContinuation\/pilot\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)\(\d+,\d+\): error TS\d+:/.test(line)),
     'FAILURE_OUTSIDE_PILOT');
     const normalized = evidence.map((line) => line.replace(/\b[a-f0-9]{40}\b/g, '<commit>')
       .replace(/\b\d+(?:\.\d+)?\s*(?:ms|seconds)\b/g, '<duration>').trim());
@@ -158,13 +165,18 @@ async function shardEvidence(provider, artifacts, budget, job, run, pr, assignme
   'SHARD_FAILURE_INCOMPLETE');
   const failedFiles = report.testResults.filter((file) => file.assertionResults.some((test) => test.status === 'failed'));
   requireCI(failedFiles.every((file) => file.name === `${hostedUnitRoot}/test/nativeCiPilot.test.ts`), 'FAILURE_OUTSIDE_PILOT');
-  const logDetails = log.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '').split('\n')
-    .filter((line) => /^\s*FAIL\s+test\/nativeCiPilot\.test\.ts\b|^\s*(?:AssertionError|Error):/.test(line));
-  requireCI(logDetails.length > 0 && logDetails.length <= 40 && logDetails.join('\n').length <= 4000, 'FAILURE_DETAILS_INCOMPLETE');
+  const logLines = log.toString('utf8').replace(/\x1b\[[0-9;]*m/g, '').split('\n');
   const details = failedFiles.flatMap((file) => file.assertionResults.filter((test) => test.status === 'failed').map((test) => {
-    const lines = [[...test.ancestorTitles, test.title].join(' › '), ...(test.failureMessages ?? [])]
-      .map((message) => String(message).split('\n')[0]);
-    if (lines.slice(1).every((line) => line === 'STACK_TRACE_ERROR')) lines.push(...logDetails);
+    const title = [...test.ancestorTitles, test.title];
+    const header = `test/nativeCiPilot.test.ts > ${title.join(' > ')}`;
+    const headers = logLines.flatMap((line, index) => /^\s*FAIL\s+/.test(line) &&
+      line.replace(/^\s*FAIL\s+/, '').trimEnd() === header ? [index] : []);
+    requireCI(headers.length === 1, 'FAILURE_DETAILS_INCOMPLETE');
+    const following = logLines.slice(headers[0] + 1, headers[0] + 41);
+    const nextHeader = following.findIndex((line) => /^\s*FAIL\s/.test(line));
+    const message = following.slice(0, nextHeader < 0 ? following.length : nextHeader).find((line) => line.trim());
+    requireCI(/^\s*(?:AssertionError|Error):/.test(message ?? ''), 'FAILURE_DETAILS_INCOMPLETE');
+    const lines = [title.join(' › '), message.trim()];
     requireCI(lines.length > 1 && lines.join('\n').length <= 2000 && lines.every((line) =>
       !/[\x00-\x1f\x7f]|(?:bearer\s|gh[pousr]_|github_pat_|password\s*[=:]|token\s*[=:])/i.test(line)), 'DIAGNOSTICS_UNSAFE');
     return { step: 0, signature: digest(JSON.stringify(lines)), lines };
@@ -203,7 +215,7 @@ export async function observeNativeCI(request, provider, pins, wait = delay, obs
   requireCI(JSON.stringify(associatedRun(exact, workflow.id, pr)) === JSON.stringify(source) &&
     positive(run.check_suite_id) && exact.check_suite_id === run.check_suite_id, 'RUN_CHANGED');
   const result = { pr: pr.number, head: pr.head, base: pr.base, integration: pr.integration,
-    run: source.id, attempt: source.attempt };
+    run: source.id, attempt: source.attempt, workflow: workflow.id, check_suite: run.check_suite_id };
   observeSubject(result);
   if (source.status !== 'completed') {
     requireCI(source.conclusion === null && JSON.stringify(pullIdentity(await provider.json(prRoute), request)) === JSON.stringify(pr), 'PR_CHANGED');
@@ -254,7 +266,7 @@ export async function observeNativeCI(request, provider, pins, wait = delay, obs
   const signatures = diagnostics.sort((a, b) => a.name.localeCompare(b.name)).map(({ name, details }) =>
     [name, details.map(({ step, signature }) => [step, signature])]);
   return { ...result, status: failed.length ? 'FAIL' : 'PASS', flags, jobs: jobs.map(({ id, name, conclusion }) => ({ id, name, conclusion })),
-    shards, fingerprint: failed.length ? digest(JSON.stringify(signatures)) : null, diagnostics };
+    shards, failure_signatures: signatures, fingerprint: failed.length ? digest(JSON.stringify(signatures)) : null, diagnostics };
 }
 
 function readReceipt() {
@@ -262,9 +274,20 @@ function readReceipt() {
   const runtime = resolve(root, '.codex/runtime');
   requireCI(realpathSync(runtime) === runtime, 'RECEIPT_PATH');
   const read = (name, limit) => {
-    const file = resolve(runtime, name), info = lstatSync(file);
-    requireCI(info.isFile() && info.nlink === 1 && info.size <= limit, 'RECEIPT_PATH');
-    return readFileSync(file);
+    const fd = openSync(resolve(runtime, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = fstatSync(fd);
+      requireCI(info.isFile() && info.nlink === 1 && info.size <= limit, 'RECEIPT_PATH');
+      const bytes = Buffer.alloc(info.size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, null);
+        if (!count) break;
+        offset += count;
+      }
+      requireCI(offset === info.size, 'RECEIPT_CHANGED');
+      return bytes.subarray(0, offset);
+    } finally { closeSync(fd); }
   };
   const pointerBytes = read('latest-task.json', 2048);
   const pointer = JSON.parse(pointerBytes);
@@ -273,9 +296,16 @@ function readReceipt() {
   requireCI(digest(bytes) === pointer.sha256 && pointerBytes.equals(read('latest-task.json', 2048)), 'RECEIPT_CHANGED');
   const state = JSON.parse(bytes), ci = state.NATIVE_CI, reservation = ci?.pending;
   requireCI(state.ACTIVE === true && state.PREPARED === false && state.WORKTREE === root &&
-    state.TASK_ISSUE?.number === ci?.issue && reservation?.kind === 'probe' && ci.phase === 'AWAIT_CI' &&
+    /^[a-f0-9]{32}$/.test(state.AUTHORIZATION_ID) && positive(ci?.issue) && ci.issue !== 466 &&
+    state.TASK_ISSUE?.number === ci.issue && ci.mode === 'native-ci-repair-v1' && reservation?.kind === 'probe' &&
+    reservation.tool === 'Bash' && reservation.tool_use_id === ci.admitted_tool_use_id && /^[a-f0-9]{32}$/.test(reservation.nonce) &&
+    reservation.input_digest === digest(JSON.stringify({ command: 'node tools/codex/native-ci-continuation.mjs' })) &&
+    ci.phase === 'AWAIT_CI' && positive(ci.pr) && sha(ci.head) && sha(ci.base) &&
+    positive(ci.probes) && ci.probes <= 120 && ci.usage_ready === undefined &&
+    positive(reservation.probe_deadline_ms) && Date.now() < reservation.probe_deadline_ms &&
     pointer.path === `${state.SESSION_ID}-${state.TURN_ID}.json` && Date.now() < ci.deadline, 'RECEIPT_INACTIVE');
-  return { state, ci, reservation, unchanged: () => pointerBytes.equals(read('latest-task.json', 2048)) };
+  return { state, ci, reservation, unchanged: () => pointerBytes.equals(read('latest-task.json', 2048)) &&
+    bytes.equals(read(pointer.path, 1024 ** 2)) };
 }
 
 export async function nativeCICommand() {
@@ -284,15 +314,17 @@ export async function nativeCICommand() {
   try {
     const { state, ci, reservation, unchanged } = readReceipt();
     binding = { authorization: state.AUTHORIZATION_ID, nonce: reservation.nonce, issue: ci.issue };
-    const deadline = Math.min(ci.deadline, Date.now() + probeMs);
+    const deadline = Math.min(ci.deadline, reservation.probe_deadline_ms, Date.now() + probeMs);
+    const monotonicDeadline = performance.now() + Math.max(0, deadline - Date.now());
+    const expired = () => Date.now() >= deadline || performance.now() >= monotonicDeadline;
     const provider = githubEvidenceProvider(process.env.GH_TOKEN || process.env.GITHUB_TOKEN, fetch,
       { deadlineMs: deadline - Date.now(), requests: 100, apiBytes: 8 * 1024 ** 2,
-        expired: () => Date.now() >= deadline });
+        expired });
     const pins = Object.fromEntries([workflowPath, plannerPath].map((path) => [path, digest(readFileSync(path))]));
     const result = await observeNativeCI({ pr: ci.pr, branch: state.TARGET_BRANCH, head: ci.head, base: ci.base, run: ci.run },
       provider, pins, delay, (value) => { subject = value; });
-    if (result.status === 'PENDING') await delay(Math.min(20000, Math.max(0, deadline - Date.now())));
-    requireCI(unchanged() && Date.now() < ci.deadline, 'RECEIPT_OR_DEADLINE_CHANGED');
+    if (result.status === 'PENDING') await delay(Math.min(20000, Math.max(0, deadline - Date.now() - 1000)));
+    requireCI(unchanged() && !expired(), 'RECEIPT_OR_DEADLINE_CHANGED');
     const { diagnostics, ...record } = result;
     if (diagnostics?.length) {
       const text = JSON.stringify(diagnostics);
