@@ -1,5 +1,29 @@
 # Personal Finance App — Agent Rules
 
+## Current operating strategy — native Codex only (PM directive, 2026-12-23)
+
+**STOP CUSTOM AUTONOMY FRAMEWORK WORK.** Use built-in Codex CLI and native Goals
+(only when supported and enabled in the actual installed runtime), plus managed
+GitHub Code Review. The custom GF-06–09 supervisor/host/scheduler and the
+custom CI-to-repair mechanism/pilot are **PAUSED, not prerequisites to D2**.
+Merged PR #467 is retained as dormant historical code; original #466 is
+**PAUSED / NOT DISPATCHABLE**. Do not start another custom pilot, build/modify
+custom polling/repair infrastructure, create a framework implementation issue,
+or expand the V3 hook for autonomy without fresh, explicit PM approval of
+that precise exception. Prior approval to qualify #466 was superseded.
+
+Existing V3 issue scopes, receipts, one-writer safeguards, financial correctness
+and PM-only merges remain binding. When native Goals or CI evidence are blocked,
+**first** verify official native capabilities, the installed CLI, live config and
+the exact current hook restriction. Report the smallest *existing configuration
+or permission* conflict, rather than designing an alternative orchestration
+system. Do not modify config/hooks for that conflict without separate PM
+authorization. The checked-in `.codex/config.toml` currently sets
+`[features] goals = false`; prior start commands also disabled Goals.
+A thread-scoped Goal can iterate while permitted but does not promise GitHub
+webhook delivery or automatic recovery after process exit. Advance authorized
+D2 product work independently of dormant custom-autonomy qualification.
+
 ## Authority and invariants
 
 Financial correctness, specification conformance, determinism, explainability,
@@ -134,7 +158,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Native CI continuation qualification:** PM approved the narrow experiment in `docs/development/native-ci-repair-continuation-pilot.md`. It remains inactive until independently audited and merged. Only a distinct original V3 issue carrying the named opt-in, admitted by the actual merged hook with a bounded native Goal, may use the exact read-only CI observer and same-turn in-scope repair. All other tasks (including #466) retain AL-003 publication and Stop. Closed receipts stay closed, and GF-06–09 remain paused.
+**Custom CI continuation paused:** PR #467's bounded observer code is merged but **not active or authorized for new tasks**. The synthetic live pilot and original #466 are explicitly PAUSED under the latest #362 directive. Do not opt in a task, run the pilot or extend the hook; preserve the existing code and evidence. Ordinary AL-003 publication/Stop remains in force unless a later separately approved policy change is merged. Native Goals must be used as a product capability, not recreated as a custom framework.
 
 ## Completion contract
 
@@ -149,8 +173,9 @@ checkpoint; never discard WIP or falsely report completion.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the turn after publication except for the
-named, merged native CI trial above; reviewer owns independent CI review. If
+GitHub CLI is publication-only. End the implementation turn after publication
+under current AL-003; reviewer owns independent CI review. The custom trial is
+paused and does not grant any continuation permission. If
 `gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
