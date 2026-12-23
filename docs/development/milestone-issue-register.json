@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-22",
+  "as_of": "2026-12-23",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -1390,6 +1390,16 @@
         "PFA-TAX-015"
       ],
       "scope": "Single coherent B2 source-qualified TIPS and Series EE physical indexation/coupon/redemption, canonical cash/positions/basis/annual tax recognition, independent real issuer/CPI/vintage/lot admission, cold/archive/reference/worker and 1/12/24 bounded original-source growth; existing #149 final S8-5B and #120 UAT remain separate, #350 publisher NO-GO excluded."
+    },
+    {
+      "issue_number": 466,
+      "owner_stage": "native-codex-ci-repair-continuation-qualification",
+      "blocking_gate": "GOAL_FRAMEWORK_P3",
+      "depends_on": [
+        362
+      ],
+      "spec_requirement_ids": [],
+      "scope": "Narrow PM-approved native-first V3 per-task opt-in CI polling and bounded same-session repair qualification, default-off, current AL-003 unchanged until independently merged hook implementation and nonfinancial pilot. No GF-06–09 supervisor, added service/keys, privileged GitHub bot, self-merge or financial writer."
     }
   ],
   "legacy_open_task_reconciliation": {
