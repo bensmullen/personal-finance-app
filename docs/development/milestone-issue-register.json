@@ -102,7 +102,8 @@
         218,
         231,
         249,
-        322
+        322,
+        466
       ]
     },
     "CI_OPTIMIZATION": {
@@ -1394,12 +1395,16 @@
     {
       "issue_number": 466,
       "owner_stage": "native-codex-ci-repair-continuation-qualification",
-      "blocking_gate": "GOAL_FRAMEWORK_P3",
+      "blocking_gate": "FRAMEWORK_RELIABILITY",
       "depends_on": [
-        362
+        322
       ],
-      "spec_requirement_ids": [],
-      "scope": "Narrow PM-approved native-first V3 per-task opt-in CI polling and bounded same-session repair qualification, default-off, current AL-003 unchanged until independently merged hook implementation and nonfinancial pilot. No GF-06–09 supervisor, added service/keys, privileged GitHub bot, self-merge or financial writer."
+      "spec_requirement_ids": [
+        "PFA-PERF-019",
+        "PFA-PERF-021",
+        "PFA-UX-024"
+      ],
+      "scope": "Explicit PM-authorized native-first, default-off same-session bounded CI observation and repair V3 receipt qualification. Separate from paused GF-06–09; source policy approval under #362 is narrative authority, not a GOAL_FRAMEWORK phase dependency. No hosted supervisor, new credentials, auto-merge, or product-financial write grant."
     }
   ],
   "legacy_open_task_reconciliation": {
