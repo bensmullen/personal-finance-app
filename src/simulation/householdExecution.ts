@@ -1090,8 +1090,11 @@ const runCompiledHouseholdProjectionInternal = (
                       )
                       .map((after) => ({ before: before.id, after: after.id })),
                   );
-            const constrained = performance.measure("engine.schedule_contention", () =>
-              compare([...groupEdges, ...policyEdges]));
+            // An empty or already implied policy cannot alter the reachable
+            // outcomes. The first comparison drained every distinct branch.
+            const constrained = includesFixedIncome && externalParticipants.size === 0 &&
+              policyEdges.every(edge => edgeExists(groupEdges, edge.before, edge.after)) ? alternatives
+              : performance.measure("engine.schedule_contention", () => compare([...groupEdges, ...policyEdges]));
             if (constrained.first === undefined)
               throw new ValidationError({
                 severity: "error",
@@ -1779,6 +1782,10 @@ const collectHouseholdForecastSummary = (
     performance.finish();
   }
   const committedRoot = forecastTerminalRoots.get(forecast.replay)!;
+  // A nonmixed, nonrestricted fixed-income summary is released by the public
+  // wrapper below. No outward callback intervenes after this private collector.
+  if (!isMixedReplayKernel(kernel) && committedRoot.fsaRestrictedEvents === undefined &&
+      kernel.executable.participants?.some(ownsHouseholdFixedIncome)) return forecast;
   if (!privateComparison) {
     if (committedRoot.fsaRestrictedEvents !== undefined && !isMixedReplayKernel(kernel)) {
       observeForecastSourceRoot(forecast);

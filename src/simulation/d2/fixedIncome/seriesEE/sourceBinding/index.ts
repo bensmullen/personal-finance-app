@@ -23,6 +23,9 @@ export interface EEBinding {
   readonly knownAt: EERequest["knownAt"];
   readonly period: EERequest["period"];
 }
+export type EESettlementBinding = Omit<EEBinding, "identity"> & {
+  readonly identity: Pick<EELot, "householdId" | "personId" | "wrapperId" | "holdingId" | "lotId" | "basisId" | "bondId" | "issueMonth" | "purchaseDate">;
+};
 export type EEBindingCode = "INVALID_BINDING" | "ORIGINAL_UNAVAILABLE" | "ORIGINAL_CHANGED"
   | "IDENTITY_MISMATCH" | "EVENT_MISMATCH" | "EVALUATION_INCOMPLETE" | "DUPLICATE_OCCURRENCE" | "DUPLICATE_CLAIM";
 export interface EEBindingDiagnostic {
@@ -62,8 +65,8 @@ export interface EEBindingResult {
 }
 
 /** Complete original content evidence, not publisher authentication or legal approval. */
-export const eeRequestDigest = (original: EERequest): string =>
-  `ee-request/v1:sha256:${sha256(canonicalSerialize(original))}`;
+const requestDigest = (encoded: string): string => `ee-request/v1:sha256:${sha256(encoded)}`;
+export const eeRequestDigest = (original: EERequest): string => requestDigest(canonicalSerialize(original));
 const digestPattern = /^ee-request\/v1:sha256:[a-f0-9]{64}$/;
 const same = (a: unknown, b: unknown): boolean => canonicalSerialize(a) === canonicalSerialize(b);
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -81,7 +84,28 @@ class BindingFailure extends Error {
 const requireBinding = (ok: boolean, code: EEBindingCode): void => { if (!ok) throw new BindingFailure(code); };
 
 /** Pure, bounded batch. No original catalogs, callback, or evaluator proposals escape. */
-export const bindSeriesEESources = (bindings: readonly EEBinding[], lookup: EELookup): EEBindingResult => {
+export const bindSeriesEESources = (bindings: readonly EEBinding[], lookup: EELookup): EEBindingResult => bindOriginals(bindings, lookup);
+
+/** The compact settlement address needs the full issuer identity. Admit the
+ * opening read here and carry that same validated snapshot into the v1 binder.
+ * The binder still independently rereads the publisher after evaluation. */
+export function bindSeriesEEForSettlement(raw: EESettlementBinding, lookup: EELookup):
+  { readonly code: string } | { readonly result: EEBindingResult; readonly lot: EELot } {
+  const binding = immutableConfiguration(raw);
+  const original = immutableConfiguration(lookup(binding.sourceId));
+  if (original?.status !== "active") return { code: "FIXED_INCOME_EE_ORIGINAL_UNAVAILABLE" };
+  const encoded = canonicalSerialize(original.request);
+  if (original.sourceId !== binding.sourceId || original.version !== binding.sourceVersion || requestDigest(encoded) !== binding.digest)
+    return { code: "FIXED_INCOME_EE_ORIGINAL_CHANGED" };
+  const lot = original.request.lot;
+  const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = lot;
+  if (!same(binding.identity, { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate }))
+    return { code: "FIXED_INCOME_EE_IDENTITY_MISMATCH" };
+  return { lot, result: bindOriginals([{ ...binding, identity: eeOriginalIdentity(lot) }], lookup, { original, encoded }) };
+}
+
+function bindOriginals(bindings: readonly EEBinding[], lookup: EELookup,
+  initial?: { readonly original: EEOriginal; readonly encoded: string }): EEBindingResult {
   const pins = immutableConfiguration(bindings);
   const candidates: EEConditionalOccurrence[] = [];
   const diagnostics: EEBindingDiagnostic[] = [];
@@ -94,16 +118,19 @@ export const bindSeriesEESources = (bindings: readonly EEBinding[], lookup: EELo
     try {
       requireBinding([b.occurrenceId, b.sourceId, b.sourceVersion].every(nonblank) && digestPattern.test(b.digest), "INVALID_BINDING");
       requireBinding(counts.get(b.occurrenceId) === 1, "DUPLICATE_OCCURRENCE");
+      let encoded = initial?.encoded;
       const read = (): EEOriginal => {
         let fetched: EEOriginal | undefined;
         try { fetched = lookup(b.sourceId); } catch { throw new BindingFailure("ORIGINAL_UNAVAILABLE"); }
         requireBinding(fetched !== undefined && fetched.status === "active", "ORIGINAL_UNAVAILABLE");
         const original = immutableConfiguration(fetched!);
-        requireBinding(original.sourceId === b.sourceId && original.version === b.sourceVersion
-          && eeRequestDigest(original.request) === b.digest, "ORIGINAL_CHANGED");
+        const observed = canonicalSerialize(original.request);
+        requireBinding(original.sourceId === b.sourceId && original.version === b.sourceVersion &&
+          (encoded === undefined ? requestDigest(observed) === b.digest : observed === encoded), "ORIGINAL_CHANGED");
+        encoded = observed;
         return original;
       };
-      const request = read().request;
+      const request = (initial?.original ?? read()).request;
       requireBinding(same(eeOriginalIdentity(request.lot), b.identity), "IDENTITY_MISMATCH");
       requireBinding(request.action === b.action && request.effectiveAt === b.effectiveAt && request.knownAt === b.knownAt
         && same(request.period, b.period), "EVENT_MISMATCH");
@@ -135,4 +162,4 @@ export const bindSeriesEESources = (bindings: readonly EEBinding[], lookup: EELo
   });
   return immutableConfiguration({ occurrences,
     diagnostics: diagnostics.sort((a, b) => compare(canonicalSerialize(a), canonicalSerialize(b))) });
-};
+}

@@ -17,13 +17,18 @@ const id = (s: string): boolean => typeof s === "string" && s.trim().length > 0 
 const hash = (v: unknown): string => sha256(canonicalSerialize(v));
 // Original arrays are inventories; order never conveys precedence.
 const normalize = (v: unknown): unknown => {
-  if (Array.isArray(v)) return v.map(normalize).sort((a, b) => cmp(canonicalSerialize(a), canonicalSerialize(b)));
+  if (Array.isArray(v) && v.length < 2) return v.map(normalize);
+  if (Array.isArray(v)) return v.map(item => {
+    const value = normalize(item);
+    return { value, key: canonicalSerialize(value) };
+  }).sort((a, b) => cmp(a.key, b.key)).map(item => item.value);
   if (v && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype)
     return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, normalize(x)]));
   return v;
 };
+const roleDigest = (encoded: string): string => `tips-role-original/v1:sha256:${sha256(encoded)}`;
 export const tipsRoleOriginalDigest = <K extends TipsOriginalRole>(o: TipsRoleOriginal<K>): string =>
-  `tips-role-original/v1:sha256:${hash(normalize(o))}`;
+  roleDigest(canonicalSerialize(normalize(o)));
 class Refused extends Error { constructor(readonly code: TipsOriginalCode) { super(code); } }
 const need = (ok: boolean, code: TipsOriginalCode): void => { if (!ok) throw new Refused(code); };
 const position = (i: TipsIdentity): unknown => [i.householdId, i.personId, i.wrapperId, i.holdingId, i.lotId];
@@ -94,6 +99,7 @@ function bindOriginals(input: readonly TipsOriginalBinding[], providers: TipsOri
       need(new Set(roles.map(r => providers[r]!.producerId)).size === roles.length
         && new Set(roles.map(r => providers[r]!.read)).size === roles.length, "INDEPENDENT_PROVIDER_REQUIRED");
       let cpiScope: TipsOriginalQuery["cpiScope"] = null;
+      const observedContent = new Map<TipsOriginalRole, string>();
       const read = <K extends TipsOriginalRole>(role: K): TipsRoleOriginal<K> => {
         const pin = b.originals[role], provider = providers[role]!;
         need([pin.producerId, pin.sourceId, pin.version].every(id) && /^tips-role-original\/v1:sha256:[a-f0-9]{64}$/.test(pin.digest), "INVALID_BINDING");
@@ -102,13 +108,17 @@ function bindOriginals(input: readonly TipsOriginalBinding[], providers: TipsOri
         catch { throw new Refused("ORIGINAL_UNAVAILABLE"); }
         need(fetched !== undefined && fetched.status === "active", "ORIGINAL_UNAVAILABLE");
         const o = immutableConfiguration(fetched!);
+        const encoded = canonicalSerialize(normalize(o));
+        const previous = observedContent.get(role);
         need(o.contractVersion === "tips-role-original/v1" && o.role === role && o.producerId === provider.producerId
-          && o.sourceId === pin.sourceId && o.version === pin.version && tipsRoleOriginalDigest(o) === pin.digest, "ORIGINAL_CHANGED");
+          && o.sourceId === pin.sourceId && o.version === pin.version &&
+          (previous === undefined ? roleDigest(encoded) === pin.digest : encoded === previous), "ORIGINAL_CHANGED");
         need(same(o.identity, i) && same(o.event, e), "ORIGINAL_SCOPE_MISMATCH");
         for (const d of [o.publishedAt, o.knownAt, o.asOf, o.start, o.endExclusive]) civilDate(d);
         need(o.publishedAt <= o.knownAt && o.knownAt <= e.effectiveAt && o.knownAt <= e.knownAt
           && o.publishedAt <= o.asOf && o.asOf === e.effectiveAt && o.start <= e.effectiveAt && e.effectiveAt < o.endExclusive, "CHRONOLOGY_INVALID");
         dated(o.payload, e.effectiveAt);
+        observedContent.set(role, encoded);
         return o;
       };
       const security = read("security").payload, terms = read("terms").payload;

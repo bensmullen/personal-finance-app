@@ -8,7 +8,7 @@ import { canonicalSerialize, type RunContext } from "../../run.js";
 import { bindTipsOriginalForSettlement, type TipsOriginalBinding, type TipsOriginalProviders,
   type TipsOriginalRole } from "./tips/originalBinding/index.js";
 import type { TipsConditionalOccurrence } from "./tips/sourceBinding/index.js";
-import { bindSeriesEESources, eeOriginalIdentity, eeRequestDigest, type EEBinding,
+import { bindSeriesEEForSettlement, type EESettlementBinding,
   type EEConditionalOccurrence, type EELookup } from "./seriesEE/sourceBinding/index.js";
 import type { EELot } from "./seriesEE/index.js";
 
@@ -23,9 +23,7 @@ export interface FixedIncomeLotIdentity {
   readonly lotId: string;
   readonly basisId: string;
 }
-export type EESettlementAddress = Omit<EEBinding, "identity"> & {
-  readonly identity: FixedIncomeLotIdentity & Pick<EELot, "bondId" | "issueMonth" | "purchaseDate">;
-};
+export type EESettlementAddress = EESettlementBinding;
 interface BankAddress { readonly publisherId: string; readonly sourceId: string }
 export type FixedIncomeSelection = (
   | { readonly family: "tips"; readonly binding: TipsOriginalBinding }
@@ -199,17 +197,9 @@ function observeEE(selection: Extract<FixedIncomeSelection, { family: "series_ee
   const lookup = eePublishers.get(selection.publisherId);
   requireFact(lookup !== undefined, "FIXED_INCOME_EE_PUBLISHER_REQUIRED");
   const binding = selection.binding;
-  const original = immutableConfiguration(lookup(binding.sourceId));
-  requireFact(original?.status === "active", "FIXED_INCOME_EE_ORIGINAL_UNAVAILABLE");
-  requireFact(original.sourceId === binding.sourceId && original.version === binding.sourceVersion &&
-    eeRequestDigest(original.request) === binding.digest, "FIXED_INCOME_EE_ORIGINAL_CHANGED");
-  const lot = original.request.lot;
-  const address = { ...identityOf(lot), bondId: lot.bondId, issueMonth: lot.issueMonth, purchaseDate: lot.purchaseDate };
-  requireFact(same(binding.identity, address), "FIXED_INCOME_EE_IDENTITY_MISMATCH");
-  // The complete identity (including Money and vintage facts) is obtained
-  // from the independently pinned original. The v1 binder independently reads
-  // and checks that original again before and after its existing evaluator.
-  const evaluated = bindSeriesEESources([{ ...binding, identity: eeOriginalIdentity(lot) }], lookup);
+  const observed = bindSeriesEEForSettlement(binding, lookup);
+  if ("code" in observed) throw new NotAdmitted(observed.code);
+  const { lot, result: evaluated } = observed;
   const occurrence = evaluated.occurrences[0];
   if (!occurrence) return { code: evaluated.diagnostics[0]?.code ?? "FIXED_INCOME_EE_INCOMPLETE",
     coverage: evaluated.diagnostics[0]?.outputs ?? [] };

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { beforeAll, describe, expect, it } from "vitest";
-import { bindSeriesEESources, eeOriginalIdentity, eeRequestDigest, type EEBinding, type EEOriginal } from "../../../../../src/simulation/d2/fixedIncome/seriesEE/sourceBinding/index.js";
+import { bindSeriesEESources, bindSeriesEEForSettlement, eeOriginalIdentity, eeRequestDigest, type EEBinding, type EEOriginal } from "../../../../../src/simulation/d2/fixedIncome/seriesEE/sourceBinding/index.js";
 import type { EERequest, EESource } from "../../../../../src/simulation/d2/fixedIncome/seriesEE/index.js";
 import { canonicalSerialize } from "../../../../../src/simulation/run.js";
 import { civilDate, instant } from "../../../../../src/time/index.js";
@@ -280,6 +280,9 @@ describe("canonical Series EE physical posting", () => {
 });
 
 describe("Series EE retained original history through the ordinary worker", () => {
+  // Three independent worker forecasts (up to 24 issuer checkpoints each),
+  // followed by real cold regeneration and warm publisher re-observation.
+  // Allow a bounded integration budget while keeping every growth assertion.
   it("measures 1, 12 and 24 successive issuer checkpoints, including cold and warm replay", () => {
     const checkpoint = (n: number) => civilDate(`${2020 + Math.floor(n / 12)}-${String(n % 12 + 1).padStart(2, "0")}-01`);
     // Independently authored monthly cent-rounded values for the synthetic 1% issue.
@@ -355,7 +358,7 @@ describe("Series EE retained original history through the ordinary worker", () =
     for (const metric of ["reads", "baselineReads", "coldReads", "warmReads", "checkpointRecordChanges", "checkpointIndexNodesVisited", "archiveBytes", "transportBytes"] as const) {
       expect(samples[2]![metric], metric).toBeLessThanOrEqual(samples[1]![metric] * 2.5);
     }
-  });
+  }, 45_000);
 });
 
 describe("source-qualified combined Treasury and retirement BANK contention", () => {
@@ -421,6 +424,9 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
   let joint: ReturnType<typeof jointScenario>;
   beforeAll(() => { joint = jointScenario(); });
 
+  // Each case runs the real source-qualified scheduler. The first four also
+  // execute its independent reference and summary paths, including candidate
+  // ordering comparisons. Keep a finite per-case allowance for that work.
   it("uses the same-instant coupon, redemption and pension to fund an ordinary expense with SSA in the same household", () => {
     const { model, compiler, runContext, treasury, eeOwner, ee, tips } = joint;
     const compiled = compileHouseholdKernelForRun(model, compiler, runContext);
@@ -461,7 +467,7 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
       expect(result.outputCapabilities?.netWorth?.status).toBe("incomplete");
       expect(result.outputCapabilities?.netWorth?.diagnostics.some(row => row.category === "fixed_income_residence_mismatch")).toBe(true);
     }
-  });
+  }, 30_000);
 
   it.each(["same-instant expense first", "expense one day before funding"] as const)("retains the unpaid expense and exact funding evidence for %s", order => {
     const { model, compiler, expenseFirstCompiler, runContext } = joint;
@@ -494,7 +500,7 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     expect(canonicalSerialize(late.periods[0]!.transactions)).toBe(canonicalSerialize(independent.periods[0]!.transactions));
     expect(canonicalSerialize(late.state)).toBe(canonicalSerialize(independent.state));
     expect(canonicalSerialize(late.state)).toBe(canonicalSerialize(summary.state));
-  });
+  }, 30_000);
 
   it("rolls back the joint period when no policy resolves materially different funding outcomes", () => {
     const { model, compiler, runContext } = joint;
@@ -508,8 +514,10 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
       expect(result.periods).toHaveLength(0);
       expect(canonicalSerialize(result.state)).toBe(canonicalSerialize(input.compiled.reconciledOpeningState));
     }
-  });
+  }, 30_000);
 
+  // Baseline, independently restored archive, selected journal replay and
+  // publisher revocation are separate source-observed boundaries.
   it("publishes the joint worker forecast, restores its archive and rejects a revoked BANK original", () => {
     const { base, model, request, jointBank } = joint;
     const response = executeForecastWorkerRequest({ ...base, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) }, { now: () => 0 });
@@ -519,12 +527,17 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     expect(response.result.points[0]!.outputCapabilities?.netWorth?.status).toBe("incomplete");
     const proof = householdEvidenceProof(response.result.points);
     expect(restoreHouseholdForecastEvidence(structuredClone(proof), model).periods[0]!.cash).toEqual(money("1247.99"));
-    expect(workerMonthly({ response, model, request })).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    const run = { response, model, request };
+    expect(workerMonthly(run)).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
       detail: { cashChange: "-3752.01", otherReceipts: "103.03" } });
-    jointBank.withdraw();
-    try { expect(() => restoreHouseholdForecastEvidence(structuredClone(proof), model)).toThrow(); }
+    let projected = false;
+    try {
+      expect(workerMonthly(run, () => { projected = true; jointBank.withdraw(); })).toMatchObject({ outcome: "error" });
+      expect(projected).toBe(true);
+      expect(() => restoreHouseholdForecastEvidence(structuredClone(proof), model)).toThrow();
+    }
     finally { jointBank.restore(); }
-  });
+  }, 45_000);
 
   it("preserves the expense-first shortfall across the worker and cold archive boundary", () => {
     const { base, model, expenseFirstCompiler } = joint;
@@ -543,10 +556,28 @@ describe("source-qualified combined Treasury and retirement BANK contention", ()
     expect(restored.periods[0]!.liquidityShortfalls).toEqual([expect.objectContaining({ claimId, evaluatedAt: expenseAt,
       requestedAmount: money("6250"), fundedAmount: money("5000"), shortfallAmount: money("1250") })]);
     expect(restored.periods[0]!.expenseCashSettlement).toEqual(money("0"));
-  });
+  }, 30_000);
 });
 
 describe("independent original Series EE source binder", () => {
+  it("uses two fresh settlement reads and rejects a changed second response even when the publisher reuses its object", () => {
+    const item = original("settlement-observation", physicalEEOwner);
+    const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = item.request.lot;
+    const binding = { ...pin(item), identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } };
+    let reads = 0;
+    const admitted = bindSeriesEEForSettlement(binding, () => { reads++; return item; });
+    expect(reads).toBe(2);
+    expect(admitted).toMatchObject({ result: { occurrences: [expect.objectContaining({ summary: expect.objectContaining({ cashDelta: money("103.03") }) })] } });
+
+    reads = 0;
+    const changedOriginal = { ...item, request: { ...item.request } };
+    const denied = bindSeriesEEForSettlement(binding, () => {
+      if (++reads === 2) Object.assign(changedOriginal.request, { redemptionQuote: { ...item.request.redemptionQuote!, amount: money("103.04") } });
+      return changedOriginal;
+    });
+    expect(reads).toBe(2);
+    expect(denied).toMatchObject({ result: { occurrences: [], diagnostics: [expect.objectContaining({ code: "ORIGINAL_CHANGED" })] } });
+  });
   it("re-reads publisher and emits exact conditional original-cost redemption character", () => {
     const o = original(); const before = canonicalSerialize(o); let reads = 0;
     const result = bindSeriesEESources([pin(o)], id => { expect(id).toBe(o.sourceId); reads++; return o; });

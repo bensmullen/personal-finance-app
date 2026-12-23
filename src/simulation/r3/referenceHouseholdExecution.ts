@@ -1069,27 +1069,30 @@ const runCompiledHouseholdProjectionInternal = (
             canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview, includesFixedIncome),
               ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: includesFixedIncome
                 ? fixedIncomeExtensionSignature(preview.extensionFacts) : preview.extensionFacts } : {}) });
-          performance.counters({ referenceContentionPreviews: candidates.length });
-          const previews = performance.measure("engine.schedule_contention", () => candidates.map((candidate) =>
-            executeAt(
-              at,
-              [
-                ...candidate,
-                ...sameInstant
-                  .filter(
-                    (item) => !group.some((member) => member.id === item.id),
-                  )
-                  .sort((left, right) => left.id.localeCompare(right.id)),
-              ],
-              candidateState,
-              candidatePrimitiveState,
-              sourced,
-            ),
-          ));
-          const signatures = performance.measure("engine.schedule_contention", () => {
-            performance.counters({ referenceOutcomeSignatures: previews.length });
-            return new Set(previews.map(previewSignature));
-          });
+          const remainder = sameInstant.filter(item => !group.some(member => member.id === item.id))
+            .sort((left, right) => left.id.localeCompare(right.id));
+          // Policy-constrained orders are a subset of the independently
+          // enumerated orders at this exact opening. Private native previews
+          // need only run once per order. External participant callbacks and
+          // the final selected execution retain their independent observations.
+          const previewSignatures = includesFixedIncome && externalParticipants.size === 0 ? new Map<string, string>() : undefined;
+          const comparePreviews = (orders: readonly (readonly HouseholdWorkDescriptor[])[]) =>
+            performance.measure("engine.schedule_contention", () => {
+              const signatures = new Set<string>();
+              for (const order of orders) {
+                const key = previewSignatures === undefined ? undefined : canonicalSerialize(order.map(item => item.id));
+                let signature = key === undefined ? undefined : previewSignatures!.get(key);
+                if (signature === undefined) {
+                  const preview = executeAt(at, [...order, ...remainder], candidateState, candidatePrimitiveState, sourced);
+                  signature = previewSignature(preview);
+                  performance.counters({ referenceContentionPreviews: 1, referenceOutcomeSignatures: 1 });
+                  if (key !== undefined) previewSignatures!.set(key, signature);
+                }
+                signatures.add(signature);
+              }
+              return signatures;
+            });
+          const signatures = comparePreviews(candidates);
           if (signatures.size > 1) {
             const policy = scheduled.value.policy;
             const policyEdges =
@@ -1104,7 +1107,8 @@ const runCompiledHouseholdProjectionInternal = (
                       )
                       .map((after) => ({ before: before.id, after: after.id })),
                   );
-            const constrained = performance.measure("engine.schedule_contention", () => linearizations(group, [
+            const unchangedPolicy = previewSignatures !== undefined && policyEdges.every(edge => edgeExists(groupEdges, edge.before, edge.after));
+            const constrained = unchangedPolicy ? candidates : performance.measure("engine.schedule_contention", () => linearizations(group, [
               ...groupEdges,
               ...policyEdges,
             ]));
@@ -1122,29 +1126,10 @@ const runCompiledHouseholdProjectionInternal = (
                   ...(policy === undefined ? [] : [policy.id]),
                 ],
               });
-            performance.counters({ referenceContentionPreviews: constrained.length });
-            const constrainedPreviews = performance.measure("engine.schedule_contention", () => constrained.map((candidate) =>
-              executeAt(
-                at,
-                [
-                  ...candidate,
-                  ...sameInstant
-                    .filter(
-                      (item) => !group.some((member) => member.id === item.id),
-                    )
-                    .sort((left, right) => left.id.localeCompare(right.id)),
-                ],
-                candidateState,
-                candidatePrimitiveState,
-                sourced,
-              ),
-            ));
+            const constrainedSignatures = unchangedPolicy ? signatures : comparePreviews(constrained);
             if (
               policy === undefined ||
-              performance.measure("engine.schedule_contention", () => {
-                performance.counters({ referenceOutcomeSignatures: constrainedPreviews.length });
-                return new Set(constrainedPreviews.map(previewSignature)).size > 1;
-              })
+              constrainedSignatures.size > 1
             ) {
               const policyText =
                 policy === undefined

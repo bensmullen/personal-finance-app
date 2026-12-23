@@ -472,7 +472,8 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     roots.at(-1)?.state ?? forecast.replay.kernel.executable.reconciledOpeningState, work, () => { comparisons++; });
   const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
   const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
-  const retainTerminalExecution = b1Graph || mixed || currentRevolving || hasBoundRetirementBenefits(kernel.executable) || hasBoundFixedIncome(kernel.executable) ||
+  const boundFixedIncome = hasBoundFixedIncome(kernel.executable);
+  const retainTerminalExecution = b1Graph || mixed || currentRevolving || hasBoundRetirementBenefits(kernel.executable) || boundFixedIncome ||
     participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
@@ -482,7 +483,9 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
     ...(inheritedAddresses.length ? { inheritedMedicareAddresses: inheritedAddresses } : {}),
     checkpoints, terminalDelta, ...(modeledPayroll === undefined ? {} : { modeledPayroll }),
     ...(taxFromModel === undefined ? {} : { taxFromModel }) }, graph);
-  const encoded = b1Graph ? encodeB1Graph(wire) : sourcedDebt || mixed ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
+  // The v3 decoder already accepts these compact graph tags. Fixed-income
+  // archives use the same shared roots and avoid verbose tags for every node.
+  const encoded = b1Graph ? encodeB1Graph(wire) : sourcedDebt || mixed || boundFixedIncome ? JSON.stringify(wire, compactGraphTag) : JSON.stringify(wire);
   // Change detection, like the run fingerprint; this is not authentication.
   const integrity = createInputFingerprint({ runContext: forecast.replay.runContext, openingState: encoded });
   const artifact = Object.freeze({ version: mixed ? "household-replay/v4" as const : "household-replay/v3" as const, encoded, integrity });
