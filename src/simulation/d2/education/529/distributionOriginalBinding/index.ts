@@ -137,6 +137,14 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
       }
       need(usage.complete === "all_household_education_uses_including_pending" && usage.at === e.cutoff && usage.entries.length <= 10000,
         "COMPLETE_INVENTORY_REQUIRED");
+      const priorRothTransfers = plan.priorRothTransfers ?? [];
+      const trusteeUsage = usage.priorRothTransfers ?? [];
+      need(priorRothTransfers.length <= 10000 && trusteeUsage.length === priorRothTransfers.length, "COMPLETE_INVENTORY_REQUIRED");
+      const trusteeUseById = new Map(trusteeUsage.map(transfer => [transfer.operationId, transfer]));
+      need(trusteeUseById.size === trusteeUsage.length && priorRothTransfers.every(({ source: _source, ...transfer }) => {
+        const independent = trusteeUseById.get(transfer.operationId);
+        return independent !== undefined && same(transfer, independent);
+      }), "CONTESTED_CLAIM");
       unique(usage.entries.map(u => u.usage.operationId), "CONTESTED_CLAIM");
       unique(usage.entries.map(u => u.usage.claimId), "CONTESTED_CLAIM");
       for (const u of usage.entries) {
@@ -194,7 +202,7 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
       need(trustee.authorization.gross.equals(e.gross), "ORIGINAL_SCOPE_MISMATCH");
       const request: EducationRequest = { operationId: e.operationId, claimId: e.claimId, kind: e.kind,
         effectiveAt: e.effectiveAt, knownAt: e.cutoff, taxYear: e.taxYear, currency: e.gross.currency, gross: trustee.authorization.gross,
-        plan: p, rules: law.rules, qualification: law.qualification, expense, route: r, authorization: trustee.authorization,
+        plan: p, priorRothTransfers, rules: law.rules, qualification: law.qualification, expense, route: r, authorization: trustee.authorization,
         usage: { at: usage.at, complete: "verified_complete", source: usage.source,
           entries: usage.entries.filter(u => u.usage.beneficiaryId === i.beneficiaryId).map(u => u.usage) } };
       const evaluated = propose529Distribution(request);

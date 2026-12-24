@@ -47,6 +47,7 @@ export function qualifyEducationCash(input: EducationCashSelection, run: Educati
   let plan: OriginalPayloads["plan"] | undefined;
   let route: OriginalPayloads["route"] | undefined;
   let usage: OriginalPayloads["usage"] | undefined;
+  let payment: OriginalPayloads["payment"] | undefined;
   const result = bind529DistributionOriginals([{ identity, originals, event: { ...event, gross: trustee.payload.authorization.gross } }], {
     ...ports,
     ...(ports.plan === undefined ? {} : { plan: (pin, cutoff) => {
@@ -64,6 +65,11 @@ export function qualifyEducationCash(input: EducationCashSelection, run: Educati
       usage = original && immutableConfiguration(original.payload);
       return original;
     } }),
+    ...(ports.payment === undefined ? {} : { payment: (pin, cutoff) => {
+      const original = ports.payment!(pin, cutoff);
+      payment = original && immutableConfiguration(original.payload);
+      return original;
+    } }),
   });
   const admitted = result.occurrences[0];
   const originalFailure = result.diagnostics[0];
@@ -72,18 +78,33 @@ export function qualifyEducationCash(input: EducationCashSelection, run: Educati
       `The 529 distribution original is incomplete (${originalFailure.code}${originalFailure.missingPort ? `, ${originalFailure.missingPort}` : ""}).`);
   const { economics } = admitted;
   const snapshot = plan.plan.snapshot;
-  if (route.route.kind !== "owned_bank" || economics.bankReceiptCharacter !== "owned_transfer" ||
-      economics.expense?.recognize || !economics.ownedBankCashDelta.equals(economics.grossAmount) ||
+  if (economics.expense?.recognize ||
       !snapshot.unencumberedCash || !snapshot.currentValue || !snapshot.contributionBasis ||
       !economics.taxFacts || identity.sourceAccountId === identity.destinationAccountId || identity.planAccountId === identity.destinationAccountId)
-    fail("EDUCATION_CASH_ROUTE_INCOMPLETE", "The supported 529 route requires liquid plan cash and the original owned BANK credit. Direct institution settlement requires its canonical claim writer.");
+    fail("EDUCATION_CASH_ROUTE_INCOMPLETE", "The 529 distribution needs liquid plan cash and independently observed basis, tax character and prior expense recognition.");
+  let destination: Pick<EducationCashPosting, "institution" | "bankCashBefore">;
+  if (route.route.kind === "institution") {
+    const paid = payment?.entries.find(row => row.paidExpenseId === identity.tuition?.paidExpenseId);
+    const payable = paid?.canonicalPayable, claim = paid?.unpaidClaim;
+    if (!paid || !payable?.liabilityId || !payable.recognitionId || !claim || paid.recognition.status !== "already_recognized" ||
+        !economics.expense || economics.expense.institutionClaimId !== claim.claimId || !economics.institutionPaymentAmount.equals(economics.grossAmount))
+      fail("EDUCATION_INSTITUTION_PAYABLE_ORIGINAL_REQUIRED", "Direct institution payment requires a separate original naming the already recognized canonical tuition payable.");
+    destination = { institution: { claimId: claim.claimId, recognitionId: payable.recognitionId, liabilityId: payable.liabilityId,
+      outstandingBefore: claim.outstanding, originallyBilled: economics.expense.amount } };
+  } else {
+    if (economics.bankReceiptCharacter !== "owned_transfer" || !economics.ownedBankCashDelta.equals(economics.grossAmount))
+      fail("EDUCATION_CASH_ROUTE_INCOMPLETE", "The authorized BANK credit must match the independently signed owned transfer.");
+    destination = { bankCashBefore: route.route.openingCash };
+  }
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = run;
   return {
     posting: immutableConfiguration({ selection, run: { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd },
       gross: economics.grossAmount, basisRecovered: economics.basisRecovered, planBasisBefore: snapshot.contributionBasis,
-      planValueBefore: snapshot.currentValue, sourceCashBefore: snapshot.unencumberedCash, bankCashBefore: route.route.openingCash,
+      planValueBefore: snapshot.currentValue, sourceCashBefore: snapshot.unencumberedCash,
+      ...destination,
       federalTaxableEarnings: economics.taxFacts.taxable, ruleSnapshotId: economics.taxFacts.ruleSnapshotId }),
     priorDistributions: plan.plan.distributions.map(({ operationId, claimId, gross, basisRecovered }) => ({ operationId, claimId, gross, basisRecovered })),
+    priorRothTransfers: (plan.priorRothTransfers ?? []).map(({ source: _source, ...transfer }) => transfer),
     priorExpenseUses: usage.entries.map(({ economicExpenseId, usage: row }) => ({ economicExpenseId, operationId: row.operationId,
       claimId: row.claimId, paidExpenseId: row.paidExpenseId, amount: row.amount, state: row.state })),
   };
@@ -99,25 +120,34 @@ export function observeEducationCashSources(owners: readonly HouseholdKernelPart
 export function createEducationCashParticipant(input: EducationCashSelection): HouseholdKernelParticipant {
   const selection = educationCashSelection(input), { identity, event } = selection;
   const at = instant(`${event.effectiveAt}T00:00:00.000Z`);
-  const accountIds = [...new Set([identity.sourceAccountId, identity.planAccountId, identity.destinationAccountId])].map(id => domainId("account", id));
   const participant = Object.freeze({ id: "d2_education_cash", version: codec, portableCodec: codec, economicInputs: selection,
-    prepare: (context, period, _opening, _work, tier) => ({ id: "d2_education_cash", operations: at < period.start || at >= period.end ? [] : [{
-      descriptor: { id: event.operationId, domain: "education", operationClass: "education:529_cash_distribution", sequencingInstant: at,
-        dependsOn: [], resourceAccesses: accountIds.map(accountId => ({ kind: "account_cash", accountId,
-          mode: accountId === identity.destinationAccountId ? "produce" : "consume" })), traceRefs: [] },
-      execute: candidate => {
-        const transaction = applyEducationCashAtomically(candidate.state, selection, context);
-        if (tier === "summary") {
-          const sink = new SummaryOperationSink(context.baseCurrency);
-          sink.transaction(transaction);
-          return { ...candidate, facts: { summary: { evidence: sink.snapshot() } } };
-        }
-        return { ...candidate, facts: { transactions: [transaction] } };
-      },
-    }] }),
+    prepare: (context, period, _opening, work, tier) => {
+      if (at < period.start || at >= period.end) return { id: "d2_education_cash", operations: [] };
+      const { posting } = qualifyEducationCash(selection, context);
+      const { institution } = posting;
+      const accountIds = [...new Set([identity.sourceAccountId, identity.planAccountId,
+        ...(institution === undefined ? [identity.destinationAccountId] : [])])].map(id => domainId("account", id));
+      if (institution !== undefined && work?.some(operation => operation.sequencingInstant === at &&
+          (operation.domain === "liabilities" || operation.operationClass === "cash_expense_settlement")))
+        fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant liability or expense settlement requires an independently authorized tuition claim order.");
+      return { id: "d2_education_cash", operations: [{
+        descriptor: { id: event.operationId, domain: "education", operationClass: "education:529_cash_distribution", sequencingInstant: at,
+          dependsOn: [], resourceAccesses: accountIds.map(accountId => ({ kind: "account_cash", accountId,
+            mode: accountId === identity.destinationAccountId ? "produce" : "consume" })), traceRefs: [] },
+        execute: candidate => {
+          const transaction = applyEducationCashAtomically(candidate.state, selection, context);
+          if (tier === "summary") {
+            const sink = new SummaryOperationSink(context.baseCurrency);
+            sink.transaction(transaction);
+            return { ...candidate, facts: { summary: { evidence: sink.snapshot() } } };
+          }
+          return { ...candidate, facts: { transactions: [transaction] } };
+        },
+      }] };
+    },
     observe: (descriptor, _facts, runtime) => {
       if (descriptor.id !== event.operationId && descriptor.sequencingInstant === at &&
-          descriptor.resourceAccesses.some(access => accountIds.includes(access.accountId)))
+          descriptor.resourceAccesses.some(access => [identity.sourceAccountId, identity.planAccountId, identity.destinationAccountId].includes(access.accountId)))
         fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant 529 plan or BANK work requires independently authorized cross-source order.");
       return runtime;
     },

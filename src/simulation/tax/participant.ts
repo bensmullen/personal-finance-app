@@ -275,7 +275,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
     observe: (descriptor, facts, runtime, observation) => {
       if (descriptor.operationClass === "retirement:ira_conversion") {
         const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
-        if (proof?.registration.kind !== "ira_conversion_original") return runtime;
+        if (proof?.registration.kind !== "ira_conversion_original" || proof.registration.conversion.characterization !== "annual_closeout_required") return runtime;
         const year = proof.transaction.date.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
         return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([taxDiagnostic("ira_conversion_annual_closeout",
           "Effective Form 8606 law, prior basis and the full year-end Traditional, SEP and SIMPLE inventory are required to characterize this conversion and its Roth vintage.",
@@ -418,7 +418,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
         finalSettlement !== undefined && other.settlement !== undefined && (other.settlement.priority ?? 0) < (finalSettlement.priority ?? 0)
       )).map(other => other.id);
       return { descriptor: { id, domain: "tax", operationClass: instruction === undefined ? "tax:close" : "tax:payment", sequencingInstant: at,
-        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence" || item.operationClass === "retirement:ordinary_distribution" || item.operationClass === "education:529_cash_distribution" || item.operationClass === "education:529_roth_transfer" || item.operationClass === "retirement:workplace_cash_deposit" || item.operationClass === "retirement:ira_conversion" || item.operationClass === "retirement:ira_annual_closeout")).map(item => item.id),
+        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence" || item.operationClass === "retirement:ordinary_distribution" || item.operationClass === "education:529_cash_distribution" || item.operationClass === "education:529_roth_transfer" || item.operationClass === "retirement:workplace_cash_deposit" || item.operationClass === "retirement:ira_conversion" || item.operationClass === "retirement:ira_regular_contribution" || item.operationClass === "retirement:ira_annual_closeout")).map(item => item.id),
           ...(input.domainOperations ?? []).filter(item => period.start <= item.at && item.at <= at).map(item => "domain:" + item.id), ...sameInstantBefore],
         resourceAccesses: instruction === undefined && finalSettlement === undefined ? [] : [
           ...(input.fundingPolicy?.orderedSources ?? []).map(source => ({ kind: "account_cash" as const, accountId: source.accountId, mode: "consume" as const })),
@@ -644,9 +644,13 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                     ? group.entries.reduce((sum, entry, index) => sum.plus((healthBase(index, "periodic") ?? entry.income.wages).times(decimal(entry.allocation))), zero())
                     : income.wages } }) });
               totals.set(group.jurisdiction, (totals.get(group.jurisdiction) ?? zero()).plus(application.result.totalLiability));
-              const contributionTraces = contributions.map(entry => calculationTraceRef(calculationTraceId(`tax:contribution:${entry.id}`),
-                entry.character === "education_529_roth_transfer" || entry.character.startsWith("workplace_original_") ? [] :
-                  entry.buckets.flatMap(bucket => bucket.ruleIds.map(ruleId => domainId("tax-rule", ruleId)))));
+              const contributionTraces = contributions.map(entry => {
+                const proof = state.d2PostedTransactions?.[accountingTransactionId(entry.id)];
+                const usesOriginalRule = entry.character === "education_529_roth_transfer" || entry.character.startsWith("workplace_original_") ||
+                  proof?.registration.kind === "ira_conversion_original" && proof.registration.conversion.characterization === "nondeductible_basis_addition";
+                return calculationTraceRef(calculationTraceId(`tax:contribution:${entry.id}`), usesOriginalRule ? [] :
+                  entry.buckets.flatMap(bucket => bucket.ruleIds.map(ruleId => domainId("tax-rule", ruleId))));
+              });
               const filingTraces = filing?.sources.map(source => calculationTraceRef(calculationTraceId(`tax:filing:${filing.householdId}:${year}:${source.id}:${source.ruleVersion}:${source.value}`))) ?? [];
               appliedTraces.set(group.jurisdiction, mergeTraceRefs(appliedTraces.get(group.jurisdiction), application.traceRefs, group.entries.flatMap(entry => entry.traceRefs), contributionTraces, filingTraces) ?? []);
               ruleTraces.push(...application.traceRefs, ...group.entries.flatMap(entry => entry.traceRefs), ...filingTraces);

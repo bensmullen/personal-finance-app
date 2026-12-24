@@ -5,12 +5,13 @@ import { instant } from "../../../../src/time/index.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { createWorkplaceCashParticipant, registerWorkplaceCashOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceCash.js";
+import type { WorkplaceCashSelection } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import type { OriginalProvider } from "../../../../src/simulation/d2/retirement/plans/originalBinding/types.js";
 import { five, scenario, type Route } from "../../retirement/plans/originalBinding/fixtures.js";
 import { fixture, ids, uuid } from "../retirementCash/scenario.js";
-import { employerWage } from "../../../fixtures/employerWage.js";
+import { employerWage, type EmployerWageSourceMode } from "../../../fixtures/employerWage.js";
 
 const books = new Map<string, readonly OriginalProvider[]>();
 registerWorkplaceCashOriginals(run => books.get(run.runId) ?? []);
@@ -75,7 +76,7 @@ describe("Workplace original employer cash and annual capacity", () => {
     } finally { books.delete(unsigned.f.context.runId); }
   });
 
-  it("uses prior 401(k) elective room and commits the signed 403(b) paycheck and federal credit together", () => {
+  it.each([false, true])("commits the signed 403(b) paycheck and federal credit with after-tax election %s", afterTax => {
     const family = "403b", source = scenario([{ family, payer: "employee", person: ids.person }]);
     const account = domainId("account", uuid(302)), position = domainId("position", uuid(303)), priorAccount = domainId("account", uuid(304));
     const incomeId = domainId("income", uuid(305));
@@ -96,16 +97,22 @@ describe("Workplace original employer cash and annual capacity", () => {
         provenance: "synthetic employer archive", userConfirmed: true, calculation: { kind: "fixed", amount: money("19.81") } },
     });
     const wage = paycheck.income.householdWageSource!;
-    source.edit("plan", o => ({ ...o, householdId: ids.household, payload: { members: o.payload.members.map(m => ({ ...m, destinationAccountId: account })) } }));
+    const bucket = afterTax ? { taxBucket: "non_roth_after_tax", contributionType: "employee_after_tax" } as const
+      : { taxBucket: "pretax", contributionType: "ordinary_deferral" } as const;
+    source.edit("plan", o => ({ ...o, householdId: ids.household, payload: { members: o.payload.members.map(m => ({ ...m, destinationAccountId: account,
+      permissions: m.permissions.map(p => ({ ...p, ...bucket })),
+    })) } }));
     source.edit("funding", o => ({ ...o, householdId: ids.household, payload: { authorizations: o.payload.authorizations.map(a => ({ ...a,
-      destinationAccountId: account, employeePayrollSettlement: { wageSourceId: wage.original.sourceId, wageRevisionId: wage.original.revisionId,
+      ...bucket, destinationAccountId: account, employeePayrollSettlement: { wageSourceId: wage.original.sourceId, wageRevisionId: wage.original.revisionId,
         bankCashBefore: money("19.82"), destinationCashBefore: money("150.27"), positionId: position, withholding: money("19.81") },
     })) } }));
     source.edit("legal", o => ({ ...o, householdId: ids.household, payload: { ...o.payload,
-      permissions: o.payload.permissions.map(p => ({ ...p, destinationAccountId: account })) } }));
+      permissions: o.payload.permissions.map(p => ({ ...p, destinationAccountId: account, permission: { ...p.permission, ...bucket },
+        capacities: afterTax ? p.capacities.filter(scope => scope.limitScope.kind !== "aggregate_deferral") : p.capacities,
+      })) } }));
     source.edit("history", o => ({ ...o, householdId: ids.household }));
     const [funding] = source.originals.filter(o => o.role === "funding"), event = funding!.payload.authorizations[0]!;
-    const selection = { scenarioId: f.context.scenarioId, householdId: ids.household, personId: ids.person, destinationAccountId: account,
+    const selection: WorkplaceCashSelection = { scenarioId: f.context.scenarioId, householdId: ids.household, personId: ids.person, destinationAccountId: account,
       family, effectiveAt: event.effectiveAt, operationId: event.operationId, pins: source.request().pins,
       payroll: { incomeId, bankAccountId: ids.bank, bank: wage.bank, original: wage.original } };
     books.set(f.context.runId, source.providers);
@@ -117,14 +124,32 @@ describe("Workplace original employer cash and annual capacity", () => {
       expect(candidate.accounts[account]!.cash).toEqual(money("150.27"));
       expect(candidate.positions[position]!.carryingValue).toEqual(money("1.01"));
       expect(candidate.positions[taxBalanceIds("US:FEDERAL", "2026").creditPositionId]!.carryingValue).toEqual(money("19.81"));
-      expect(candidate.contributions?.[event.operationId]?.buckets.find(bucket => bucket.identity === `person:${ids.person}:401k_elective:2026`))
-        .toMatchObject({ amount: money("1.01"), usedBefore: money("17.25"), remainingBefore: money("982.75") });
+      const usage = candidate.contributions?.[event.operationId];
+      const elective = usage?.buckets.find(scope => scope.identity === `person:${ids.person}:401k_elective:2026`);
+      if (afterTax) {
+        expect(usage).toMatchObject({ character: "workplace_original_employee_non_roth_after_tax", amount: money("1.01") });
+        expect(elective).toBeUndefined();
+        expect(usage?.buckets.find(scope => scope.identity === `person:${ids.person}:401k_additions:${employerId}:2026`))
+          .toMatchObject({ amount: money("1.01"), usedBefore: money("0"), remainingBefore: money("1000") });
+      } else expect(elective).toMatchObject({ amount: money("1.01"), usedBefore: money("17.25"), remainingBefore: money("982.75") });
       expect(canonicalSerialize(createAuthoritativeState(candidate))).toBe(canonicalSerialize(candidate));
-      paycheck.source.mode = "bank_permission";
-      expect(() => observeAuthoritativeSourceHistory(candidate, f.context)).toThrow();
-      const failed = createAuthoritativeState(state), before = canonicalSerialize(failed);
-      expect(() => applyWorkplaceCashAtomically(failed, selection, f.context)).toThrow();
-      expect(canonicalSerialize(failed)).toBe(before);
+      const invalidModes: readonly EmployerWageSourceMode[] = ["missing", "withdrawn", "changed", "duplicate", "late", "bank_owner", "bank_other_person", "bank_permission"];
+      for (const mode of invalidModes) {
+        paycheck.source.mode = mode;
+        expect(() => observeAuthoritativeSourceHistory(candidate, f.context), mode).toThrow();
+        const failed = createAuthoritativeState(state), before = canonicalSerialize(failed);
+        expect(() => applyWorkplaceCashAtomically(failed, selection, f.context), mode).toThrow();
+        expect(canonicalSerialize(failed), mode).toBe(before);
+      }
+      paycheck.source.mode = "available";
+      let historyReads = 0;
+      books.set(f.context.runId, source.providers.map(port => port.role !== "history" ? port : { ...port,
+        readOriginals: query => ++historyReads > 2 ? undefined : port.readOriginals(query),
+      }));
+      const revokedDuringCommit = createAuthoritativeState(state), prefix = canonicalSerialize(revokedDuringCommit);
+      expect(() => applyWorkplaceCashAtomically(revokedDuringCommit, selection, f.context)).toThrow(/independently authenticated/);
+      expect(historyReads).toBeGreaterThan(2);
+      expect(canonicalSerialize(revokedDuringCommit)).toBe(prefix);
     } finally { books.delete(f.context.runId); }
   });
 });

@@ -9,16 +9,26 @@ import { uuid } from "../retirementCash/scenario.js";
 
 type Book = { readonly [K in ConversionRole]: IraConversionOriginal<K> };
 export const conversionBooks = new Map<string, Book>();
+type RegularBook = Book & { readonly compensation: IraConversionOriginal<"compensation"> };
+type FixtureBook = { readonly [K in ConversionRole | "compensation"]?: IraConversionOriginal<K> };
+export const regularIraBooks = new Map<string, RegularBook>();
+export const iraOriginalReads = new Map<string, number>();
 registerIraConversionOriginals({
-  custody: (_pin, scope, observation) => read("custody", scope.runId, observation),
-  instruction: (_pin, scope, observation) => read("instruction", scope.runId, observation),
-  permission: (_pin, scope, observation) => read("permission", scope.runId, observation),
-  history: (_pin, scope, observation) => read("history", scope.runId, observation),
+  custody: (pin, scope, observation) => read("custody", scope.runId, pin.sourceId, observation),
+  instruction: (pin, scope, observation) => read("instruction", scope.runId, pin.sourceId, observation),
+  permission: (pin, scope, observation) => read("permission", scope.runId, pin.sourceId, observation),
+  history: (pin, scope, observation) => read("history", scope.runId, pin.sourceId, observation),
+  compensation: (pin, scope, observation) => read("compensation", scope.runId, pin.sourceId, observation),
 });
-function read<K extends ConversionRole>(role: K, run: string, { asOf, dataCutoff }: { asOf: ReturnType<typeof instant>; dataCutoff: ReturnType<typeof instant> }) {
-  const original = conversionBooks.get(run)?.[role];
-  return original && { original, checkedAt: asOf, completeThrough: dataCutoff };
+function read<K extends ConversionRole | "compensation">(role: K, run: string, sourceId: string,
+  { asOf, dataCutoff }: { asOf: ReturnType<typeof instant>; dataCutoff: ReturnType<typeof instant> }) {
+  iraOriginalReads.set(run, (iraOriginalReads.get(run) ?? 0) + 1);
+  const book: FixtureBook | undefined = sourceId.startsWith("synthetic-regular-ira:") ? regularIraBooks.get(run) : conversionBooks.get(run);
+  const original = book?.[role];
+  return original?.sourceId === sourceId ? { original, checkedAt: asOf, completeThrough: dataCutoff } : undefined;
 }
+const pin = <K extends ConversionRole | "compensation">(o: IraConversionOriginal<K>) => ({ publisherId: o.publisherId, sourceId: o.sourceId,
+  revisionId: o.revisionId, digest: iraConversionDigest(o) });
 
 export function conversionModel(months = 1, publish = true) {
   const modelBase = createSyntheticPersonalDraft();
@@ -44,8 +54,6 @@ export function conversionModel(months = 1, publish = true) {
     history: original("history", { coverage: "complete_person_year_conversion_usage", rows: [] }),
   };
   if (publish) conversionBooks.set(run.runId, book);
-  const pin = <K extends ConversionRole>(o: IraConversionOriginal<K>) => ({ publisherId: o.publisherId, sourceId: o.sourceId,
-    revisionId: o.revisionId, digest: iraConversionDigest(o) });
   const selection: IraConversionSelection = { ...event, originals: { custody: pin(book.custody), instruction: pin(book.instruction),
     permission: pin(book.permission), history: pin(book.history) } };
   const model = { ...modelBase, objects: { ...modelBase.objects, Account: [
@@ -61,4 +69,38 @@ export function conversionModel(months = 1, publish = true) {
     investmentExecutionOwnerId: personId, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
     liabilityExecutionOwnerId: personId, liabilityExecutionProfiles: [], retirementBindings: [], iraConversionSource: selection }, run.runId);
   return { run, book, selection, model, request };
+}
+
+export function backdoorModel(months = 1) {
+  const base = conversionModel(months, false);
+  const bank = "90000000-0000-4000-8000-000000000004";
+  const { run, selection } = base;
+  const { scenarioId, householdId, personId } = selection;
+  const operationId = "synthetic-regular-ira:contribution";
+  const event = { scenarioId, householdId, personId, sourceAccountId: bank, destinationAccountId: selection.sourceAccountId,
+    sourceFamily: "bank_cash", movement: "nondeductible_regular_contribution", effectiveAt: civilDate("2026-01-10"), operationId } as const;
+  const original = <K extends ConversionRole | "compensation">(role: K, payload: IraConversionOriginal<K>["payload"]): IraConversionOriginal<K> => ({
+    role, publisherId: `regular-ira-${role}`, sourceId: `${operationId}:${role}`, revisionId: "1", scope: { ...event, ...run },
+    publishedAt: instant("2026-01-10T00:00:00.000Z"), knownAt: instant("2026-01-10T00:00:00.000Z"), status: "active", payload,
+  });
+  const regular: RegularBook = {
+    custody: original("custody", { sourceOwnerId: personId, destinationOwnerId: personId, sourceFamily: "bank_cash", bankKind: "checking",
+      destinationFamily: "traditional_ira", sourceCashBefore: money("50.01"), destinationCashBefore: money("800.20"), cash: "settled_unencumbered" }),
+    instruction: original("instruction", { authorizationId: "regular-order", claimId: "regular-deposit", gross: money("23.18"), withholding: money("0"),
+      route: "own_bank_to_traditional_ira", signedBy: "regular-ira-instruction" }),
+    permission: original("permission", { permission: "permitted", ruleId: "synthetic-ira-annual-rule", route: "own_bank_to_traditional_ira",
+      regularCapacity: { treatment: "nondeductible", maximum: money("100.04") } }),
+    history: original("history", { coverage: "complete_person_year_regular_ira_usage", rows: [], regularUsage: [] }),
+    compensation: original("compensation", { coverage: "complete_person_year_eligible_compensation", maximum: money("70.02"), used: money("0"),
+      ruleSnapshotId: "synthetic-ira-eligible-compensation-rule" }),
+  };
+  const contribution = { ...event, originals: { custody: pin(regular.custody), instruction: pin(regular.instruction), permission: pin(regular.permission),
+    history: pin(regular.history) }, compensationOriginal: pin(regular.compensation) };
+  const { book } = base;
+  const custody: Book["custody"] = { ...book.custody, payload: { ...book.custody.payload, sourceCashBefore: money("823.38") } };
+  conversionBooks.set(run.runId, { ...book, custody });
+  regularIraBooks.set(run.runId, regular);
+  const conversion = { ...selection, originals: { ...selection.originals, custody: pin(custody) } };
+  const request = { ...base.request, compiler: { ...base.request.compiler, iraConversionSource: conversion, iraContributionSource: contribution } };
+  return { ...base, request, selection: conversion, contribution };
 }

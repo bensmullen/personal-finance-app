@@ -17,6 +17,7 @@ export interface DistributionEvent {
 export type TuitionBill = Omit<EducationExpense, "adjustments" | "adjustedEligible" | "adjustmentsComplete" | "unreimbursedUse" | "recognition" | "unpaidClaim">;
 export interface OriginalPayloads {
   readonly plan: { readonly plan: Request["plan"]; readonly complete: "all_current_lots" | "unknown";
+    readonly priorRothTransfers?: Request["priorRothTransfers"];
     readonly lots: readonly { readonly lotId: string; readonly basisId: string; readonly basis: Money; readonly earnings: Money }[] };
   readonly funding: { readonly complete: "since_inception" | "unknown"; readonly entries: readonly {
     readonly lotId: string; readonly basisId: string; readonly operationId: string;
@@ -37,11 +38,14 @@ export interface OriginalPayloads {
     readonly payment: { readonly operationId: string; readonly status: "posted"; readonly accountKind: "BANK";
       readonly accountId: string; readonly payerId: string; readonly paidAt: Request["effectiveAt"]; readonly amount: Money } | null;
     readonly recognition: EducationExpense["recognition"]; readonly unpaidClaim: EducationExpense["unpaidClaim"];
+    /** The institution's independent payment ledger binds an already posted payable. */
+    readonly canonicalPayable?: { readonly liabilityId: string; readonly recognitionId: string };
   }[] };
   readonly law: { readonly rules: NonNullable<Request["rules"]>; readonly qualification: Request["qualification"] };
   /** Household register, across all plans/providers, including pending use. */
   readonly usage: { readonly complete: "all_household_education_uses_including_pending" | "unknown";
     readonly at: Request["effectiveAt"]; readonly source: Request["usage"]["source"];
+    readonly priorRothTransfers?: readonly Omit<NonNullable<Request["priorRothTransfers"]>[number], "source">[];
     readonly entries: readonly { readonly householdId: string; readonly economicExpenseId: string; readonly usage: ExpenseUsage }[] };
   readonly trustee: { readonly authorization: Request["authorization"] };
   readonly route: { readonly route: Request["route"]; readonly accountKind: "BANK" | "institution"; readonly payeeId: string };

@@ -129,7 +129,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     // and replay phases begin after sourceAdmitted and are delivered live.
     const pendingPhases: { phase: Phase; counts?: EvidenceWorkerResponse["verification"] }[] = [];
     let awaitingAdmission = deferReceipt;
-    const observation = { now: () => clock.now(), phase: (phase: Phase,
+    const observation = { now: () => clock.now(), ...(deferReceipt ? { buffersRestorePhases: true as const } : {}), phase: (phase: Phase,
       counts?: EvidenceWorkerResponse["verification"]) => {
         if (awaitingAdmission) {
           if (progress) pendingPhases.push({ phase, ...(counts === undefined ? {} : { counts }) });

@@ -7,7 +7,7 @@ import type { Money } from "../../../../values/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
-import { domainId } from "../../../../identity/index.js";
+import { domainId, generatedOccurrenceKey } from "../../../../identity/index.js";
 import { qualifyHouseholdBankRoute } from "../householdBank/index.js";
 import type { RecurringIncomeStream, VerticalSlice2Input } from "../../../verticalSlice2.js";
 import { qualifyModeledPayroll } from "./modeledPayroll.js";
@@ -196,11 +196,19 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
 
 /** Retrieve the exact standalone signed paycheck for a separately qualified
  * plan election. Benefit composites still use the existing paycheck writer. */
-export function observeWorkplacePaycheck(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext, incomeId: string) {
+export function observeWorkplacePaycheck(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext,
+  selection: { readonly incomeId: string; readonly scenarioId: RunContext["scenarioId"] }) {
   const observed = read(source.original, context), { original } = observed;
-  need(original.health === undefined && original.fsa === undefined && original.incomeId === incomeId && original.transaction.type === "payroll_income" &&
+  const { stream, gross, transaction } = original;
+  const { incomeId } = selection;
+  const period = utcMonthlyPeriods(instant(`${context.eventAt.slice(0, 7)}-01T00:00:00.000Z`), 1)[0]!;
+  const occurrenceId = generatedOccurrenceKey({ scenarioId: selection.scenarioId, primitiveInstanceId: stream.primitiveIds.recurrence,
+    scheduledAt: context.eventAt, semanticEffectType: "income-recognition", economicTargetId: domainId("income", incomeId) });
+  need(original.health === undefined && original.fsa === undefined && transaction.type === "payroll_income" &&
+    context.eventAt >= stream.start && (stream.end === undefined || context.eventAt < stream.end) &&
+    utcMonthlyOccurrences(stream.recurrence.anchor, period, stream.recurrence.invalidDayPolicy).includes(context.eventAt) &&
     source.bank.publisherId !== source.original.publisherId);
-  return { original, evidence: qualifyObservedWage(source, context, original, observed) };
+  return { original, evidence: qualifyObservedWage(source, context, { stream, incomeId, occurrenceId, period, gross, transaction }, observed) };
 }
 function qualifyObservedWage(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext,
   expected: { readonly stream: WageStreamOriginal; readonly incomeId: string; readonly occurrenceId: string; readonly period: Period; readonly gross: Money; readonly transaction: AccountingTransaction },

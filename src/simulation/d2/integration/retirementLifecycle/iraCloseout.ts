@@ -99,10 +99,20 @@ function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutS
       !original.isZero() || positions.length !== 0))
       fail("IRA_CLOSEOUT_VALUE_INCOMPLETE", "Every eligible IRA must match its independently sourced year-end value, including closed and zero accounts.");
   }
+  const basisAdditions = new Map(year.basisAdditions.map(addition => [addition.operationId, addition]));
+  let postedBasisAdditions = 0;
   const relevant = Object.values(state.d2PostedTransactions ?? {}).flatMap(proof => {
     const r = proof.registration;
     if (r.personId !== selection.personId || r.householdId !== selection.householdId || proof.transaction.date.slice(0, 4) !== String(selection.taxYear)) return [];
-    if (r.kind === "ira_conversion_original") return [{ id: r.operationId, txId: proof.transaction.id, at: r.conversion.selection.effectiveAt,
+    if (r.kind === "ira_conversion_original" && r.conversion.characterization === "nondeductible_basis_addition") {
+      const addition = basisAdditions.get(r.operationId), { conversion } = r;
+      if (!addition || addition.transactionId !== proof.transaction.id || addition.accountId !== conversion.selection.destinationAccountId ||
+          addition.effectiveAt !== conversion.selection.effectiveAt || !addition.amount.equals(conversion.gross))
+        fail("IRA_CLOSEOUT_JOURNAL_INCOMPLETE", "A committed nondeductible contribution is missing or changed in the independent annual basis book.");
+      postedBasisAdditions++;
+      return [];
+    }
+    if (r.kind === "ira_conversion_original" && r.conversion.characterization === "annual_closeout_required") return [{ id: r.operationId, txId: proof.transaction.id, at: r.conversion.selection.effectiveAt,
       accountId: r.conversion.selection.sourceAccountId, gross: r.conversion.gross, kind: "ira_roth_conversion" }];
     if (r.kind === "retirement_cash_distribution" && r.distribution.instrumentFamily !== "workplace_plan") {
       const d = r.distribution;
@@ -116,11 +126,8 @@ function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutS
     const row = distributions.get(actual.id);
     return !row || row.transactionId !== actual.txId || row.sourceAccountId !== actual.accountId || row.effectiveAt !== actual.at ||
       row.kind !== actual.kind || !row.gross.equals(actual.gross);
-  }) || year.basisAdditions.some(addition => {
-    const entry = state.contributions?.[addition.operationId];
-    return !entry || entry.character !== "traditional_ira" || entry.personId !== selection.personId || entry.accountId !== addition.accountId ||
-      entry.at.slice(0, 10) !== addition.effectiveAt || !entry.amount.equals(addition.amount) || !state.identities.postedTransactionIds.some(id => id === addition.transactionId);
-  })) fail("IRA_CLOSEOUT_JOURNAL_INCOMPLETE", "Annual basis and character require the exact committed IRA distributions and nondeductible contribution journals.");
+  }) || postedBasisAdditions !== basisAdditions.size)
+    fail("IRA_CLOSEOUT_JOURNAL_INCOMPLETE", "Annual basis and character require the exact committed IRA distributions and source-backed nondeductible contribution journals.");
 }
 
 const codec = "d2-ira-annual-closeout/v1";

@@ -649,10 +649,27 @@ export interface RetirementDistributionSourceAuthority {
    * available cash/reservations and dates. Never echo the caller's record. */
   readonly qualify: (source: D2SourceBinding, context: D2SettlementSourceContext) => RetirementSourceObservation;
 }
-let retirementSourceAuthority: RetirementDistributionSourceAuthority | undefined;
-export const registerRetirementDistributionSourceAuthority = (authority: RetirementDistributionSourceAuthority): void => {
-  if (retirementSourceAuthority !== undefined) throw new Error("RETIREMENT_SOURCE_AUTHORITY_DUPLICATE");
-  retirementSourceAuthority = Object.freeze({ ...authority });
+const retirementPublisherAuthorities = new Map<string, RetirementDistributionSourceAuthority>();
+let legacyRetirementSourceAuthority: RetirementDistributionSourceAuthority | undefined;
+let historicalRawRetirementRoute: { readonly authority: RetirementDistributionSourceAuthority;
+  readonly matches: (source: D2SourceBinding) => boolean } | undefined;
+export const registerRetirementDistributionSourceAuthority = (authority: RetirementDistributionSourceAuthority, route?: {
+  readonly publisherId: string;
+  /** Historical raw receipts predate the native publisher witness. */
+  readonly matchesHistoricalRawSource?: (source: D2SourceBinding) => boolean;
+}): void => {
+  const registered = Object.freeze({ ...authority });
+  if (route === undefined) {
+    if (legacyRetirementSourceAuthority !== undefined) throw new Error("RETIREMENT_SOURCE_AUTHORITY_DUPLICATE");
+    legacyRetirementSourceAuthority = registered;
+    return;
+  }
+  if (!route.publisherId.trim() || retirementPublisherAuthorities.has(route.publisherId) ||
+      (route.matchesHistoricalRawSource !== undefined && historicalRawRetirementRoute !== undefined))
+    throw new Error("RETIREMENT_SOURCE_AUTHORITY_DUPLICATE");
+  retirementPublisherAuthorities.set(route.publisherId, registered);
+  if (route.matchesHistoricalRawSource !== undefined)
+    historicalRawRetirementRoute = { authority: registered, matches: route.matchesHistoricalRawSource };
 };
 
 export interface EducationCashPosting {
@@ -663,7 +680,9 @@ export interface EducationCashPosting {
   readonly planBasisBefore: Money;
   readonly planValueBefore: Money;
   readonly sourceCashBefore: Money;
-  readonly bankCashBefore: Money;
+  readonly bankCashBefore?: Money;
+  readonly institution?: { readonly claimId: string; readonly recognitionId: string; readonly liabilityId: string;
+    readonly outstandingBefore: Money; readonly originallyBilled: Money };
   readonly federalTaxableEarnings: Money;
   readonly ruleSnapshotId: string;
 }
@@ -672,6 +691,7 @@ export interface EducationCashObservation {
   readonly posting: EducationCashPosting;
   readonly priorDistributions: readonly { readonly operationId: string; readonly claimId: string; readonly gross: Money;
     readonly basisRecovered: Money }[];
+  readonly priorRothTransfers?: readonly Omit<import("../simulation/d2/education/529/types.js").Historical529RothTransfer, "source">[];
   readonly priorExpenseUses: readonly { readonly operationId: string; readonly claimId: string; readonly economicExpenseId: string;
     readonly paidExpenseId: string; readonly amount: Money; readonly state: "posted" | "pending_authorized" }[];
 }
@@ -744,12 +764,16 @@ export interface IraConversionPosting {
   readonly sourceCashBefore: Money;
   readonly destinationCashBefore: Money;
   readonly permissionRuleId: string;
-  readonly characterization: "annual_closeout_required";
+  readonly characterization: "annual_closeout_required" | "traditional_ira_basis_continuity" | "nondeductible_basis_addition";
+  readonly regularCapacity?: { readonly bankKind: "checking" | "savings"; readonly maximum: Money; readonly used: Money;
+    readonly compensationMaximum: Money; readonly compensationRuleId: string };
 }
 export interface IraConversionObservation {
   readonly posting: IraConversionPosting;
   readonly history: readonly { readonly operationId: string; readonly claimId: string; readonly authorizationId: string;
     readonly sourceAccountId: string; readonly destinationAccountId: string; readonly gross: Money }[];
+  readonly regularUsage?: readonly { readonly operationId: string; readonly accountId: string; readonly effectiveAt: string;
+    readonly character: "traditional_ira" | "roth_ira" | "education_529_roth_transfer"; readonly amount: Money }[];
 }
 type IraConversionAuthority = (selection: IraConversionPosting["selection"], run: IraConversionPosting["run"],
   observation: D2SettlementSourceContext) => IraConversionObservation;
@@ -4588,9 +4612,16 @@ const validateRetirementDistributions = (state: AuthoritativeState): void => {
 const qualifyRetirement = (d: RetirementDistributionRecord, context: D2SettlementSourceContext): RetirementSourceObservation => {
   instant(context.asOf); instant(context.dataCutoff);
   if (d.source.knownAt > context.dataCutoff) return { status: "incomplete", reason: "source_not_qualified" };
-  if (!retirementSourceAuthority) return { status: "incomplete", reason: "source_unavailable" };
-  const result = retirementSourceAuthority.qualify(d.source, context);
-  if (result.status === "qualified" && !samePaymentValue(result.distribution, d)) d2Invalid("Retirement evidence differs from independently qualified original source");
+  const publisherId = d.nativeHousehold?.originals[0]?.original.publisherId;
+  const authority = publisherId !== undefined ? retirementPublisherAuthorities.get(publisherId) ?? legacyRetirementSourceAuthority
+    : historicalRawRetirementRoute?.matches(d.source) ? historicalRawRetirementRoute.authority : legacyRetirementSourceAuthority;
+  if (!authority) return { status: "incomplete", reason: "source_unavailable" };
+  const result = authority.qualify(d.source, context);
+  if (result.status === "qualified") {
+    if (!samePaymentValue(result.distribution, d)) d2Invalid("Retirement evidence differs from independently qualified original source");
+    if (d.nativeHousehold && authority.requiresNativeCashFrontier && result.cashFrontier === undefined)
+      return { status: "incomplete", reason: "source_not_qualified" };
+  }
   return result;
 };
 /** Restored cash truth is portable even when its source owner is unavailable.
@@ -4623,8 +4654,8 @@ const assertRetirementCashFrontier = (state: AuthoritativeState, d: RetirementDi
   qualification: Extract<RetirementSourceObservation, { status: "qualified" }>): void => {
   if (!d.nativeHousehold) return;
   const frontier = qualification.cashFrontier;
-  if (frontier === undefined && retirementSourceAuthority?.requiresNativeCashFrontier !== true) return;
-  if (!frontier || !state.accounts[d.sourceAccountId]!.cash.equals(frontier.sourceCashBefore) ||
+  if (frontier === undefined) return;
+  if (!state.accounts[d.sourceAccountId]!.cash.equals(frontier.sourceCashBefore) ||
       !state.accounts[d.destinationAccountId]!.cash.equals(frontier.bankCashBefore))
     failValidation({ severity: "error", code: "RETIREMENT_STALE_BALANCE", entityType: "retirement_cash_distribution",
       entityId: d.operationId, message: "Posting cash must match the independently confirmed retirement and BANK balances." });
@@ -4664,11 +4695,28 @@ const educationPostingKeys = ({ identity, event }: EducationCashPosting["selecti
   idempotencyKey("education:cash-date", JSON.stringify([identity.sourceAccountId, event.effectiveAt])),
   idempotencyKey("education:destination-date", JSON.stringify([identity.destinationAccountId, event.effectiveAt])),
 ];
-const educationCashTransaction = ({ selection: { event, identity }, gross }: EducationCashPosting) => createAccountingTransaction({
-  id: accountingTransactionId(event.operationId), date: instant(`${event.effectiveAt}T00:00:00.000Z`), type: "education_529_cash_distribution",
-  legs: [createAccountingLeg({ type: "cash", posting: "debit", accountId: domainId("account", identity.destinationAccountId), amount: gross, cashFlowClass: "investing" }),
-    createAccountingLeg({ type: "cash", posting: "credit", accountId: domainId("account", identity.sourceAccountId), amount: gross, cashFlowClass: "investing" })],
+const educationCashTransaction = ({ selection: { event, identity }, gross, institution }: EducationCashPosting) => createAccountingTransaction({
+  id: accountingTransactionId(event.operationId), date: instant(`${event.effectiveAt}T00:00:00.000Z`),
+  type: institution === undefined ? "education_529_cash_distribution" : "education_529_institution_settlement",
+  legs: [institution === undefined
+    ? createAccountingLeg({ type: "cash", posting: "debit", accountId: domainId("account", identity.destinationAccountId), amount: gross, cashFlowClass: "investing" })
+    : createAccountingLeg({ type: "liability", posting: "debit", entityId: domainId("liability", institution.liabilityId), amount: gross }),
+  createAccountingLeg({ type: "cash", posting: "credit", accountId: domainId("account", identity.sourceAccountId), amount: gross,
+    cashFlowClass: institution === undefined ? "investing" : "operating" })],
 });
+const educationSettlementId = (operationId: string): SettlementId => settlementId(`education-institution:${operationId}`);
+function educationInstitutionClaim(state: AuthoritativeState, posting: EducationCashPosting) {
+  const { institution, selection: { identity, event } } = posting;
+  if (!institution) return d2Invalid("Education institution posting has no canonical payable source");
+  const claim = state.obligations[institution.claimId], liability = state.liabilities[institution.liabilityId];
+  if (event.kind !== "qualified_distribution" || !identity.tuition || !claim || claim.kind !== "obligation" || claim.category !== "expense_payable" ||
+      claim.originatingRecognitionId !== institution.recognitionId || claim.economicOwnerId !== identity.ownerId ||
+      claim.balanceEntityId !== institution.liabilityId || !liability || liability.id !== institution.liabilityId ||
+      !claim.originalAmount.equals(institution.originallyBilled) || claim.recognizedAt > instant(`${event.effectiveAt}T00:00:00.000Z`) ||
+      !state.identities.recognitionIds.includes(claim.originatingRecognitionId))
+    return d2Invalid("Education institution settlement must address its exact previously recognized owned tuition payable");
+  return { claim, liability };
+}
 const observeEducationCashPosting = (posting: EducationCashPosting, context: D2SettlementSourceContext): EducationCashObservation => {
   const fresh = educationCashAuthority?.(posting.selection, posting.run, context);
   if (!fresh || !samePaymentValue(posting, fresh.posting)) return d2Invalid("Education distribution original is unavailable or changed");
@@ -4676,20 +4724,40 @@ const observeEducationCashPosting = (posting: EducationCashPosting, context: D2S
 };
 
 function checkEducationCashOpening(state: AuthoritativeState, observation: EducationCashObservation): void {
-  const { posting, priorDistributions, priorExpenseUses } = observation;
+  const { posting, priorDistributions, priorExpenseUses, priorRothTransfers } = observation;
   const { selection: { identity: i }, gross } = posting;
   const source = state.accounts[i.sourceAccountId], plan = state.accounts[i.planAccountId], bank = state.accounts[i.destinationAccountId];
-  if (!source || !plan || !bank || source.kind !== "other" || plan.kind !== "other" || source.ownerId !== i.ownerId ||
-      plan.ownerId !== i.ownerId || bank.ownerId !== i.ownerId || !["checking", "savings"].includes(bank.kind) ||
-      !source.cash.equals(posting.sourceCashBefore) || !bank.cash.equals(posting.bankCashBefore) || source.cash.compare(gross) < 0)
-    return d2Invalid("Education distribution requires its exact owned plan and BANK cash frontier");
+  if (!source || !plan || source.kind !== "other" || plan.kind !== "other" || source.ownerId !== i.ownerId || plan.ownerId !== i.ownerId ||
+      !source.cash.equals(posting.sourceCashBefore) || source.cash.compare(gross) < 0)
+    return d2Invalid("Education distribution requires its exact owned plan cash frontier");
+  if (posting.institution === undefined) {
+    if (!bank || bank.ownerId !== i.ownerId || !["checking", "savings"].includes(bank.kind) || !posting.bankCashBefore || !bank.cash.equals(posting.bankCashBefore))
+      return d2Invalid("Education distribution requires its exact owned BANK cash frontier");
+  } else {
+    const { claim, liability } = educationInstitutionClaim(state, posting);
+    if (posting.bankCashBefore !== undefined || !claim.outstandingAmount.equals(posting.institution.outstandingBefore) ||
+        claim.outstandingAmount.compare(gross) < 0 || liability.balance.compare(claim.outstandingAmount) < 0)
+      return d2Invalid("Education institution payable frontier differs from its independent original");
+  }
   const positions = Object.values(state.positions).filter(position => position.accountId === source.id || position.accountId === plan.id);
   const cash = source === plan ? source.cash : source.cash.plus(plan.cash);
   const value = positions.reduce((total, position) => total.plus(position.carryingValue), cash);
   if (!value.equals(posting.planValueBefore)) d2Invalid("Education plan carrying value differs from the original");
   const byOperation = new Map(priorDistributions.map(row => [row.operationId, row]));
+  const rothByOperation = new Map(priorRothTransfers?.map(row => [row.operationId, row]));
   const expenseUses = new Map(priorExpenseUses.map(row => [row.operationId, row]));
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
+    if (proof.registration.kind === "education_529_roth") {
+      const prior = proof.registration.education, { identity, event } = prior.selection.binding;
+      if (identity.householdId !== i.householdId || (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId)) continue;
+      const original = rothByOperation.get(event.operationId);
+      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId || identity.beneficiaryId !== i.beneficiaryId ||
+          identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId || !original || original.claimId !== event.claimId ||
+          original.destinationAccountId !== identity.destinationAccountId || original.effectiveAt !== event.effectiveAt ||
+          !original.gross.equals(prior.gross) || !original.basisRecovered.equals(prior.basisRecovered))
+        d2Invalid("Education plan history omits or changes a committed trustee Roth transfer");
+      continue;
+    }
     if (proof.registration.kind !== "education_529_cash") continue;
     const prior = proof.registration.education, { identity, event } = prior.selection;
     if (identity.householdId !== i.householdId) continue;
@@ -4710,7 +4778,7 @@ function checkEducationCashOpening(state: AuthoritativeState, observation: Educa
   }
 }
 
-/** The same candidate owns both cash legs, basis evidence and usage identities. */
+/** The same candidate owns plan funding, recipient settlement, basis and usage. */
 export function applyEducationCashAtomically(state: AuthoritativeState, selection: EducationCashPosting["selection"],
   context: RunContext): AccountingTransaction {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
@@ -4721,9 +4789,22 @@ export function applyEducationCashAtomically(state: AuthoritativeState, selectio
   const { identity, event } = education.selection;
   const r: D2PostingRegistration = { kind: "education_529_cash", role: "original", operationId: event.operationId,
     householdId: domainId("household", identity.householdId), personId: domainId("person", identity.ownerId),
-    bankAccountId: domainId("account", identity.destinationAccountId), education };
+    bankAccountId: domainId("account", education.institution === undefined ? identity.destinationAccountId : identity.sourceAccountId), education };
   const tx = educationCashTransaction(education);
   const opening = cloneAuthoritativeState(state);
+  if (education.institution !== undefined) {
+    const { claim } = educationInstitutionClaim(state, education);
+    const id = educationSettlementId(event.operationId), accountId = domainId("account", identity.sourceAccountId);
+    const policy = createFundingPolicy({ id: fundingPolicyId(id), orderedSources: [{ kind: "cash_account", accountId }],
+      allowPartial: false, insufficientFundsBehavior: "unfunded" });
+    const proposal = createSettlementProposal({ id: settlementProposalId(id), claimId: claim.id, requestedAmount: education.gross,
+      requestedAt: tx.date, fundingPolicyId: policy.id }, claim);
+    const funding = resolveFunding(proposal, claim, policy, { [accountId]: opening.accounts[accountId]!.cash }, tx.date);
+    if (!isAcceptedFundingResolution(funding)) return d2Invalid("Education institution settlement requires available owned plan cash");
+    const settlement = createSettlement({ id, settledAt: tx.date }, funding, claim, opening.identities.settlementIds);
+    opening.obligations[claim.id] = applySettlement(claim, settlement);
+    registerAuthoritativeIdentity(opening.identities, "settlementIds", id);
+  }
   for (const key of educationPostingKeys(education.selection)) registerAuthoritativeIdentity(opening.identities, "externalIdempotencyKeys", key);
   approvedEducationCashRegistrations.add(r);
   const candidate = stageAccountingTransaction(opening, tx, r);
@@ -4737,10 +4818,20 @@ function validateEducationCashPosting(state: AuthoritativeState, proof: D2Posted
   const posting = r.education, { identity: i, event } = posting.selection;
   const bank = state.accounts[i.destinationAccountId], source = state.accounts[i.sourceAccountId], plan = state.accounts[i.planAccountId];
   if (r.nativeHousehold !== undefined || r.role !== "original" || r.operationId !== event.operationId || r.householdId !== i.householdId ||
-      r.personId !== i.ownerId || r.bankAccountId !== i.destinationAccountId || !bank || !source || !plan || bank.ownerId !== i.ownerId ||
+      r.personId !== i.ownerId || !source || !plan ||
       source.ownerId !== i.ownerId || plan.ownerId !== i.ownerId || source.kind !== "other" || plan.kind !== "other" ||
-      !["checking", "savings"].includes(bank.kind) || !proof.transaction.legs.every(leg => leg.amount.currency.equals(bank.cash.currency)) ||
+      !proof.transaction.legs.every(leg => leg.amount.currency.equals(source.cash.currency)) ||
       !samePaymentValue(educationCashTransaction(posting), proof.transaction)) d2Invalid("Education distribution journal differs from its source-bound effect");
+  if (posting.institution === undefined) {
+    if (r.bankAccountId !== i.destinationAccountId || !bank || bank.ownerId !== i.ownerId || !["checking", "savings"].includes(bank.kind) ||
+        !bank.cash.currency.equals(posting.gross.currency)) d2Invalid("Education distribution differs from the admitted BANK route");
+  } else {
+    const { claim } = educationInstitutionClaim(state, posting);
+    const id = educationSettlementId(event.operationId);
+    if (r.bankAccountId !== i.sourceAccountId || !claim.settlementIds.includes(id) || !state.identities.settlementIds.includes(id) ||
+        claim.outstandingAmount.compare(posting.institution.outstandingBefore.minus(posting.gross)) > 0)
+      d2Invalid("Education institution journal lacks its canonical paid tuition settlement");
+  }
 }
 
 const educationRothTransaction = ({ selection: { binding: { identity, event } }, gross }: EducationRothPosting) => createAccountingTransaction({
@@ -4936,7 +5027,9 @@ const iraConversionKeys = ({ selection, claimId, authorizationId }: IraConversio
   idempotencyKey("ira-conversion:authorization", authorizationId),
 ];
 const iraConversionTransaction = ({ selection, gross }: IraConversionPosting) => createAccountingTransaction({
-  id: accountingTransactionId(selection.operationId), date: instant(`${selection.effectiveAt}T00:00:00.000Z`), type: "ira_roth_conversion_direct",
+  id: accountingTransactionId(selection.operationId), date: instant(`${selection.effectiveAt}T00:00:00.000Z`),
+  type: selection.movement === "nondeductible_regular_contribution" ? "ira_nondeductible_cash_contribution" :
+    selection.movement === "direct_traditional_rollover" ? "ira_traditional_rollover_direct" : "ira_roth_conversion_direct",
   legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: gross, cashFlowClass: "investing", accountId: domainId("account", selection.destinationAccountId) }),
     createAccountingLeg({ type: "cash", posting: "credit", amount: gross, cashFlowClass: "investing", accountId: domainId("account", selection.sourceAccountId) })],
 });
@@ -4946,17 +5039,43 @@ const observeIraConversionPosting = (posting: IraConversionPosting, context: D2S
   return fresh;
 };
 
-function checkIraConversionOpening(state: AuthoritativeState, { posting, history }: IraConversionObservation): void {
+const iraNondeductibleContribution = ({ selection, regularCapacity, gross, permissionRuleId }: IraConversionPosting): ContributionState | undefined => {
+  if (regularCapacity === undefined) return undefined;
+  const { personId, effectiveAt, destinationAccountId, operationId } = selection;
+  const year = Number(effectiveAt.slice(0, 4)), { maximum, compensationMaximum, used, compensationRuleId } = regularCapacity;
+  const sharedLimit = maximum.compare(compensationMaximum) <= 0 ? maximum : compensationMaximum;
+  return { id: operationId, at: instant(`${effectiveAt}T00:00:00.000Z`), personId, accountId: destinationAccountId,
+    character: "traditional_ira", amount: gross, eligibleDeduction: Money.zero(gross.currency), buckets: [
+      { identity: iraSharedBucket(personId, year), amount: gross, annualLimit: sharedLimit, usedBefore: used,
+        remainingBefore: sharedLimit.minus(used), ruleIds: [permissionRuleId] },
+      { identity: `person:${personId}:ira_compensation:${year}`, amount: gross, annualLimit: compensationMaximum,
+        usedBefore: used, remainingBefore: compensationMaximum.minus(used), ruleIds: [compensationRuleId] },
+    ] };
+};
+
+function checkIraConversionOpening(state: AuthoritativeState, { posting, history, regularUsage }: IraConversionObservation): void {
   const { selection, gross } = posting;
   const source = state.accounts[selection.sourceAccountId], destination = state.accounts[selection.destinationAccountId];
-  if (!source || !destination || source.kind !== "retirement" || destination.kind !== "retirement" || source.ownerId !== selection.personId ||
+  if (!source || !destination || source.kind !== (posting.regularCapacity?.bankKind ?? "retirement") || destination.kind !== "retirement" || source.ownerId !== selection.personId ||
       destination.ownerId !== selection.personId || !source.cash.equals(posting.sourceCashBefore) ||
       !destination.cash.equals(posting.destinationCashBefore) || source.cash.compare(gross) < 0)
     return d2Invalid("IRA conversion must match exact owned custody cash and recipient balances");
+  const contribution = iraNondeductibleContribution(posting);
+  if (contribution !== undefined) {
+    const expected = contribution.buckets[0]!;
+    const byOperation = new Map(regularUsage?.map(row => [row.operationId, row]));
+    const matching = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === expected.identity));
+    if (matching.length !== byOperation.size || matching.some(entry => {
+      const original = byOperation.get(entry.id), bucket = entry.buckets.find(row => row.identity === expected.identity)!;
+      return !original || entry.personId !== selection.personId || entry.accountId !== original.accountId ||
+        entry.at.slice(0, 10) !== original.effectiveAt || entry.character !== original.character ||
+        !entry.amount.equals(original.amount) || !bucket.amount.equals(original.amount) || !bucket.annualLimit.equals(expected.annualLimit);
+    })) d2Invalid("Nondeductible contribution requires matching independent and canonical person-year IRA use");
+  }
   const byOperation = new Map(history.map(row => [row.operationId, row]));
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
     const r = proof.registration;
-    if (r.kind !== "ira_conversion_original" || r.personId !== selection.personId ||
+    if (r.kind !== "ira_conversion_original" || r.personId !== selection.personId || r.conversion.selection.movement !== selection.movement ||
         proof.transaction.date.slice(0, 4) !== selection.effectiveAt.slice(0, 4)) continue;
     const prior = r.conversion, original = byOperation.get(r.operationId);
     if (r.householdId !== selection.householdId || !original || original.claimId !== prior.claimId || original.authorizationId !== prior.authorizationId ||
@@ -4975,6 +5094,11 @@ export function applyIraConversionAtomically(state: AuthoritativeState, selectio
     householdId: domainId("household", selection.householdId), personId: domainId("person", selection.personId),
     bankAccountId: domainId("account", selection.destinationAccountId), conversion };
   const tx = iraConversionTransaction(conversion), opening = cloneAuthoritativeState(state);
+  const contribution = iraNondeductibleContribution(conversion);
+  if (contribution !== undefined) {
+    if (opening.contributions?.[contribution.id] !== undefined) d2Invalid("Duplicate IRA contribution identity");
+    opening.contributions = { ...opening.contributions, [contribution.id]: freezePayment(contribution) };
+  }
   for (const key of iraConversionKeys(conversion)) registerAuthoritativeIdentity(opening.identities, "externalIdempotencyKeys", key);
   approvedIraConversionRegistrations.add(r);
   const candidate = stageAccountingTransaction(opening, tx, r);
@@ -4988,9 +5112,10 @@ function validateIraConversionPosting(state: AuthoritativeState, proof: D2Posted
   const { selection } = r.conversion, source = state.accounts[selection.sourceAccountId], destination = state.accounts[selection.destinationAccountId];
   if (r.nativeHousehold !== undefined || r.role !== "original" || r.operationId !== selection.operationId || r.householdId !== selection.householdId ||
       r.personId !== selection.personId || r.bankAccountId !== selection.destinationAccountId || source?.ownerId !== selection.personId ||
-      source.kind !== "retirement" || destination?.ownerId !== selection.personId || destination.kind !== "retirement" ||
-      !samePaymentValue(iraConversionTransaction(r.conversion), proof.transaction) || state.contributions?.[r.operationId] !== undefined)
-    d2Invalid("IRA conversion journal must match its original and use no regular IRA contribution room");
+      source.kind !== (r.conversion.regularCapacity?.bankKind ?? "retirement") || destination?.ownerId !== selection.personId || destination.kind !== "retirement" ||
+      !samePaymentValue(iraConversionTransaction(r.conversion), proof.transaction) ||
+      !samePaymentValue(iraNondeductibleContribution(r.conversion), state.contributions?.[r.operationId]))
+    d2Invalid("IRA movement journal and regular capacity effect must match the independently admitted movement");
 }
 // A separate commitment inventory binds posting identity to its original
 // operation/source registration. It is consistency evidence, not provider auth.
@@ -7054,9 +7179,16 @@ export const observeAuthoritativeSourceHistory = (state: AuthoritativeState, con
   observeAuthoritativeSourceHistoryWith(state, context, medicareMonthObservation(context));
 };
 
+const observedImmutableSourceRoots = new WeakSet<AuthoritativeState>();
 function observeAuthoritativeSourceHistoryWith(state: AuthoritativeState, context: D2SettlementSourceContext,
   source: ReturnType<typeof medicareMonthObservation>, boundary?: MedicareBoundaryScope): void {
-  validateState(state, undefined, state.medicareRouteMonths === undefined ? undefined : source);
+  // The same sealed legacy replay root crosses several progress and result
+  // boundaries. Its immutable journal and claim indexes need structural
+  // admission once. The publisher and permission reads below remain fresh.
+  if (!observedImmutableSourceRoots.has(state)) {
+    validateState(state, undefined, state.medicareRouteMonths === undefined ? undefined : source);
+    if (checkpointSnapshots.has(state) && state.medicareRouteMonths === undefined) observedImmutableSourceRoots.add(state);
+  }
   // The retirement journal has been matched to the actual posting above.
   // Its own observation checks the distribution source and native BANK route.
   observeD2SettlementReceiptHistory(state, context, true, source);

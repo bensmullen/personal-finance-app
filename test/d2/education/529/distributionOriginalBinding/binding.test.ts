@@ -61,6 +61,23 @@ describe("synthetic original distribution economics — PFA-DET §5.7/§5.11", (
     expect(p.expense).toBeNull(); expect(f.counts.size).toBe(6);
     expect([...f.counts.values()]).toEqual(Array(6).fill(2));
   });
+  it("deducts independently reconciled trustee Roth basis before a later nonqualified distribution", () => {
+    const f = fixture("continuity", "nonqualified_distribution");
+    const effectiveAt = civilDate("2026-01-14");
+    const prior = { operationId: "prior-trustee-roth", claimId: "prior-trustee-claim", destinationAccountId: "beneficiary-roth",
+      effectiveAt, gross: money("500"), basisRecovered: money("400"), earnings: money("100") };
+    replace(f, "plan", o => ({ ...o, payload: { ...o.payload,
+      priorRothTransfers: [{ ...prior, source: f.source("prior-trustee-roth-source", effectiveAt) }],
+      lots: [{ ...o.payload.lots[0]!, basis: money("5600"), earnings: money("3900") }],
+      plan: { ...o.payload.plan, snapshot: { ...o.payload.plan.snapshot, currentValue: money("9500"), contributionBasis: money("5600"),
+        earnings: money("3900"), unencumberedCash: money("2500") } },
+    } }));
+    refused(f, "COMPLETE_INVENTORY_REQUIRED");
+    replace(f, "usage", o => ({ ...o, payload: { ...o.payload, priorRothTransfers: [prior] } }));
+    expect(economics(f)).toMatchObject({ basisRecovered: money("589.49"), earnings: money("410.54") });
+    replace(f, "usage", o => ({ ...o, payload: { ...o.payload, priorRothTransfers: [{ ...prior, basisRecovered: money("399.99"), earnings: money("100.01") }] } }));
+    refused(f, "CONTESTED_CLAIM");
+  });
   it("settles an independently sourced institution claim while proposing separate expense recognition", () => {
     const p = economics(fixture("000", "qualified_distribution", true));
     expect(p.ownedBankCashDelta.equals(money("0"))).toBe(true);

@@ -90,11 +90,15 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     readonly net: string; readonly withholding: string; readonly medicare: string }[] = [];
   const retirementDistributions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly net: string; readonly withholding: string }[] = [];
-  const educationMovements: { readonly id: string; readonly kind: "qualified_distribution" | "nonqualified_distribution" | "roth_trustee_transfer";
+  const educationMovements: { readonly id: string; readonly kind: "qualified_distribution" | "nonqualified_distribution" | "roth_trustee_transfer" | "institution_settlement";
     readonly sourceAccountId: string; readonly destinationAccountId: string; readonly gross: string; readonly basisRecovered: string;
     readonly federalTaxableEarnings?: string }[] = [];
   const iraConversions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly characterization: "annual_closeout_required" }[] = [];
+  const iraRollovers: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
+    readonly destinationAccountId: string; readonly gross: string; readonly characterization: "traditional_ira_basis_continuity" }[] = [];
+  const iraContributions: { readonly id: string; readonly personId: string; readonly accountId: string; readonly amount: string;
+    readonly characterization: "nondeductible_basis_addition" }[] = [];
   const workplaceDeposits: { readonly id: string; readonly personId: string; readonly accountId: string;
     readonly family: string; readonly bucket: string; readonly amount: string; readonly payer: "employee" | "employer" }[] = [];
   const executable = basis.replay.kernel.executable;
@@ -140,15 +144,20 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     if (education !== undefined) {
       const { selection } = education;
       const identity = "binding" in selection ? selection.binding.identity : selection.identity;
-      educationMovements.push({ id: tx.id, kind: "binding" in selection ? "roth_trustee_transfer" : selection.event.kind,
+      educationMovements.push({ id: tx.id, kind: "binding" in selection ? "roth_trustee_transfer" :
+        tx.type === "education_529_institution_settlement" ? "institution_settlement" : selection.event.kind,
         sourceAccountId: identity.sourceAccountId, destinationAccountId: identity.destinationAccountId,
         gross: education.gross.amount.toString(), basisRecovered: education.basisRecovered.amount.toString(),
         ...("federalTaxableEarnings" in education ? { federalTaxableEarnings: education.federalTaxableEarnings.amount.toString() } : {}) });
     }
     if (lifecycle && "characterization" in lifecycle) {
       const { selection, gross, characterization } = lifecycle;
-      iraConversions.push({ id: tx.id, personId: selection.personId, sourceAccountId: selection.sourceAccountId,
-        destinationAccountId: selection.destinationAccountId, gross: gross.amount.toString(), characterization });
+      const movement = { id: tx.id, personId: selection.personId, sourceAccountId: selection.sourceAccountId,
+        destinationAccountId: selection.destinationAccountId, gross: gross.amount.toString() };
+      if (characterization === "annual_closeout_required") iraConversions.push({ ...movement, characterization });
+      else if (characterization === "traditional_ira_basis_continuity") iraRollovers.push({ ...movement, characterization });
+      else iraContributions.push({ id: tx.id, personId: selection.personId, accountId: selection.destinationAccountId,
+        amount: gross.amount.toString(), characterization });
     }
     const workplace = lifecycle && "sponsorId" in lifecycle ? lifecycle : undefined;
     if (workplace !== undefined) {
@@ -285,8 +294,11 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
         label: debtPaymentLabel ?? (fsaRole === "original" ? "Medical expenses paid"
-          : retirement !== undefined ? "Retirement cash distribution" : education !== undefined ? "529 cash movement"
+          : retirement !== undefined ? "Retirement cash distribution" : tx.type === "education_529_institution_settlement" ? "529 tuition payment"
+          : education !== undefined ? "529 cash movement"
           : tx.type === "ira_roth_conversion_direct" ? "Direct Roth conversion"
+          : tx.type === "ira_traditional_rollover_direct" ? "Direct Traditional IRA rollover"
+          : tx.type === "ira_nondeductible_cash_contribution" ? "Nondeductible IRA contribution"
           : tx.type === "expense_settlement" ? "Living costs paid" : "Other modeled cash movement") });
     }
     if (incomeJournal) {
@@ -337,6 +349,8 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     ...(retirementDistributions.length || hasBoundRetirementCash(executable) ? { retirementDistributions } : {}),
     ...(educationMovements.length === 0 ? {} : { educationMovements }),
     ...(iraConversions.length === 0 ? {} : { iraConversions }),
+    ...(iraRollovers.length === 0 ? {} : { iraRollovers }),
+    ...(iraContributions.length === 0 ? {} : { iraContributions }),
     ...(workplaceDeposits.length === 0 ? {} : { workplaceDeposits }),
     ...(issuerCardMinimums.length === 0 ? {} : { issuerCardMinimums: Object.freeze(issuerCardMinimums) }),
     // Posted-election coverage never proves all legal taxes or disposable pay.

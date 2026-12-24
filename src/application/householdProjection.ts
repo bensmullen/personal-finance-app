@@ -108,6 +108,7 @@ export interface PersonalHouseholdSessionExecutionConfiguration {
   readonly educationRothSource?: HouseholdProjectionCompilerRequest["educationRothSource"];
   readonly workplaceCashSource?: HouseholdProjectionCompilerRequest["workplaceCashSource"];
   readonly iraConversionSource?: HouseholdProjectionCompilerRequest["iraConversionSource"];
+  readonly iraContributionSource?: HouseholdProjectionCompilerRequest["iraContributionSource"];
   readonly iraCloseoutSource?: HouseholdProjectionCompilerRequest["iraCloseoutSource"];
   readonly benefitSources?: HouseholdProjectionCompilerRequest["benefitSources"];
   readonly openingMode?: HouseholdProjectionCompilerRequest["openingMode"];
@@ -164,6 +165,7 @@ export const createHouseholdForecastRequest = (
       ...(configuration.educationRothSource === undefined ? {} : { educationRothSource: educationRothSelection(configuration.educationRothSource) }),
       ...(configuration.workplaceCashSource === undefined ? {} : { workplaceCashSource: workplaceCashSelection(configuration.workplaceCashSource) }),
       ...(configuration.iraConversionSource === undefined ? {} : { iraConversionSource: iraConversionSelection(configuration.iraConversionSource) }),
+      ...(configuration.iraContributionSource === undefined ? {} : { iraContributionSource: iraConversionSelection(configuration.iraContributionSource) }),
       ...(configuration.iraCloseoutSource === undefined ? {} : { iraCloseoutSource: iraCloseoutSelection(configuration.iraCloseoutSource) }),
       ...(configuration.benefitSources === undefined ? {} : { benefitSources: immutableConfiguration(configuration.benefitSources) }),
       ...(configuration.openingMode === undefined ? {} : { openingMode: configuration.openingMode }),
@@ -318,8 +320,9 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     executable = { ...executable, participants: [...(executable.participants ?? []), participant],
       nonInvestmentPositionIds: [...new Set([...(executable.nonInvestmentPositionIds ?? []), ...creditPositions])].sort() };
   }
-  if (compiler.iraConversionSource !== undefined) {
-    const participant = createHouseholdIraConversionParticipant(model, executable.reconciledOpeningState, compiler.iraConversionSource,
+  for (const selection of [compiler.iraContributionSource, compiler.iraConversionSource]) {
+    if (selection === undefined) continue;
+    const participant = createHouseholdIraConversionParticipant(model, executable.reconciledOpeningState, selection,
       createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }));
     executable = { ...executable, participants: [...(executable.participants ?? []), participant] };
   }

@@ -3,6 +3,8 @@ import { domainId } from "../../../../src/identity/index.js";
 import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically,
   observeAuthoritativeSourceHistory, type AuthoritativeState } from "../../../../src/state/index.js";
 import { instant } from "../../../../src/time/index.js";
+import { createObligation } from "../../../../src/semantics/index.js";
+import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
 import { registerEducationCashOriginals, createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
 import { registerEducationRothOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
@@ -41,8 +43,8 @@ function opening(planCash: string, investedValue: string): AuthoritativeState {
     price: money(investedValue), carryingValue: money(investedValue) } } });
 }
 
-function withdrawal(kind: "qualified_distribution" | "nonqualified_distribution") {
-  const document = makeWithdrawal("cash", kind);
+function withdrawal(kind: "qualified_distribution" | "nonqualified_distribution", institution = false) {
+  const document = makeWithdrawal("cash", kind, institution);
   for (const role of allRoles) {
     if (!document.binding.originals[role]) continue;
     replace(document, role, original => replaceIds(original, { household, parent, child, "container-cash": plan,
@@ -114,6 +116,51 @@ describe("Independently sourced 529 physical lifecycle", () => {
     } finally { cashBooks.delete(f.context.runId); }
   });
 
+  it("settles only the independently named, previously recognized institution payable", () => {
+    const { document, f, selection } = withdrawal("qualified_distribution", true);
+    const liability = domainId("liability", uuid(290)), recognized = recognitionId("tuition-recognition"), id = claimId("institution-claim-cash");
+    const recognizedAt = instant("2026-01-01T00:00:00.000Z");
+    const state = createAuthoritativeState({ ...f.state, liabilities: { [liability]: { id: liability, balance: money("2000.09") } },
+      obligations: { [id]: createObligation({ id, category: "expense_payable", originatingRecognitionId: recognized, economicOwnerId: parent,
+        balanceEntityId: liability, originalAmount: money("2000.09"), recognizedAt }) },
+      identities: { ...f.state.identities, recognitionIds: [recognized] } });
+    replace(document, "payment", original => ({ ...original, payload: { ...original.payload, entries: original.payload.entries.map(row => ({
+      ...row, recognition: { ...row.recognition, status: "already_recognized" },
+    })) } }));
+    cashBooks.set(f.context.runId, document.ports);
+    try {
+      const configured = () => ({ ...selection, originals: document.binding.originals });
+      const before = canonicalSerialize(state);
+      expect(() => applyEducationCashAtomically(state, configured(), f.context)).toThrow(/canonical tuition payable/);
+      expect(canonicalSerialize(state)).toBe(before);
+      replace(document, "payment", original => ({ ...original, payload: { ...original.payload, entries: original.payload.entries.map(row => ({
+        ...row, canonicalPayable: { liabilityId: liability, recognitionId: recognized },
+      })) } }));
+      const stale = createAuthoritativeState(state);
+      stale.obligations[id] = { ...stale.obligations[id]!, outstandingAmount: money("2000.08") };
+      const staleBefore = canonicalSerialize(stale);
+      expect(() => applyEducationCashAtomically(stale, configured(), f.context)).toThrow(/payable frontier/);
+      expect(canonicalSerialize(stale)).toBe(staleBefore);
+      const opening = createKernel(1, state, "2026-01");
+      const kernel = applyHouseholdExecutionOverlay(opening.kernel, { participants: [createEducationCashParticipant(configured())] });
+      const actual = runHouseholdKernel({ kernel, runContext: opening.context, resultTier: "detail" });
+      const frozen = reference({ compiled: kernel.executable, runContext: opening.context });
+      expect(actual.periods, JSON.stringify(actual.diagnostics)).toHaveLength(1);
+      expect(actual.state).toEqual(frozen.state);
+      expect(actual.periods[0]!.transactions).toEqual(frozen.periods[0]!.transactions);
+      expect(actual.periods[0]!.transactions.map(tx => tx.type)).toEqual(["education_529_institution_settlement"]);
+      expect(actual.state.accounts[source]!.cash).toEqual(money("1999.97"));
+      expect(actual.state.accounts[bank]!.cash).toEqual(money("50.01"));
+      expect(actual.state.obligations[id]!.outstandingAmount).toEqual(money("1000.06"));
+      expect(actual.state.liabilities[liability]!.balance).toEqual(money("1000.06"));
+      expect(actual.periods[0]!.statements.expenses).toEqual(money("0"));
+      expect(actual.state.identities.recognitionIds).toEqual([recognized]);
+      expect(canonicalSerialize(createAuthoritativeState(actual.state))).toBe(canonicalSerialize(actual.state));
+      cashBooks.delete(f.context.runId);
+      expect(() => observeAuthoritativeSourceHistory(actual.state, f.context)).toThrow(/trustee instruction/);
+    } finally { cashBooks.delete(f.context.runId); }
+  });
+
   it("credits the beneficiary Roth and records ordinary IRA room only with a signed eligible-lot transfer", () => {
     const { document, f, selection } = trusteeTransfer();
     rothBooks.set(f.context.runId, document.ports);
@@ -135,10 +182,13 @@ describe("Independently sourced 529 physical lifecycle", () => {
       const empty = canonicalSerialize(stale);
       expect(() => applyEducationRothAtomically(stale, selection, f.context)).toThrow(/person\/year IRA usage/);
       expect(canonicalSerialize(stale)).toBe(empty);
-      const { compensation: _compensation, ...withoutCompensation } = document.ports;
-      rothBooks.set(f.context.runId, withoutCompensation);
-      expect(() => applyEducationRothAtomically(createAuthoritativeState(f.state), selection, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
-      expect(() => observeAuthoritativeSourceHistory(committed, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
+      for (const role of ["annual", "compensation"] as const) {
+        const missing = { ...document.ports };
+        delete missing[role];
+        rothBooks.set(f.context.runId, missing);
+        expect(() => applyEducationRothAtomically(createAuthoritativeState(f.state), selection, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
+        expect(() => observeAuthoritativeSourceHistory(committed, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
+      }
     } finally { rothBooks.delete(f.context.runId); }
   });
 });

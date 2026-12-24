@@ -17,10 +17,14 @@ import { createIraCloseoutParticipant, iraCloseoutSelection, qualifyIraCloseout,
 import type { HouseholdProjectionCompilerRequest } from "./householdProjection.js";
 
 export const workplaceAccountTypes = Object.freeze({ "403b": "403b", governmental_457b: "457b", federal_tsp: "other", sep_ira: "sep_ira", simple_ira: "simple_ira" });
-export const hasSelectedLifecycleSource = (selection: Pick<HouseholdProjectionCompilerRequest,
-  "retirementCashSource" | "educationCashSource" | "educationRothSource" | "workplaceCashSource" | "iraConversionSource" | "iraCloseoutSource">): boolean =>
+type LifecycleSourceKey = "retirementCashSource" | "educationCashSource" | "educationRothSource" |
+  "workplaceCashSource" | "iraConversionSource" | "iraContributionSource" | "iraCloseoutSource";
+type LifecycleSourceSelection = { readonly [Key in LifecycleSourceKey]?: HouseholdProjectionCompilerRequest[Key] | undefined };
+
+export const hasSelectedLifecycleSource = (selection: LifecycleSourceSelection): boolean =>
   selection.retirementCashSource !== undefined || selection.educationCashSource !== undefined || selection.educationRothSource !== undefined ||
-  selection.workplaceCashSource !== undefined || selection.iraConversionSource !== undefined || selection.iraCloseoutSource !== undefined;
+  selection.workplaceCashSource !== undefined || selection.iraConversionSource !== undefined || selection.iraContributionSource !== undefined ||
+  selection.iraCloseoutSource !== undefined;
 
 /** A transport address. Original inventories and permission stay with the host. */
 export function retirementCashSelection(input: SelectedRetirementCashOriginal): SelectedRetirementCashOriginal {
@@ -59,15 +63,16 @@ export function createHouseholdEducationCashParticipant(model: PortableModelEnve
   input: EducationCashSelection, context: RunContext) {
   const selection = educationCashSelection(input), i = selection.identity;
   const scope = resolveHouseholdScope(model);
+  const { posting } = qualifyEducationCash(selection, context);
   const bank = opening.accounts[i.destinationAccountId];
   const plans = [i.planAccountId, i.sourceAccountId];
   if (scope.status !== "compiled" || i.householdId !== scope.value.householdId ||
-      ![i.ownerId, i.beneficiaryId].every(person => scope.value.memberIds.includes(person)) || bank?.ownerId !== i.ownerId ||
-      !["checking", "savings"].includes(bank.kind) || plans.some(id => opening.accounts[id]?.ownerId !== i.ownerId ||
+      ![i.ownerId, i.beneficiaryId].every(person => scope.value.memberIds.includes(person)) ||
+      (posting.institution === undefined && (bank?.ownerId !== i.ownerId || !["checking", "savings"].includes(bank.kind))) ||
+      plans.some(id => opening.accounts[id]?.ownerId !== i.ownerId ||
         !objects(model, "Account").some(account => account.account_id === id && account.account_type === "529")))
     throw new ValidationError({ severity: "error", code: "EDUCATION_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
-      message: "Selected 529 cash must address the canonical owner, beneficiary, plan and owned BANK account." });
-  qualifyEducationCash(selection, context);
+      message: "Selected 529 cash must address the canonical owner, beneficiary, plan and independently authorized settlement route." });
   return createEducationCashParticipant(selection);
 }
 
@@ -111,12 +116,17 @@ export function createHouseholdIraConversionParticipant(model: PortableModelEnve
   const selection = iraConversionSelection(input), scope = resolveHouseholdScope(model);
   const accounts = objects(model, "Account"), from = accounts.find(row => row.account_id === selection.sourceAccountId);
   const to = accounts.find(row => row.account_id === selection.destinationAccountId);
+  const rollover = selection.movement === "direct_traditional_rollover";
+  const regular = selection.movement === "nondeductible_regular_contribution";
+  const { posting } = qualifyIraConversion(selection, context);
+  const sourceMatches = regular ? from?.account_type === posting.regularCapacity?.bankKind && posting.regularCapacity !== undefined &&
+      opening.accounts[selection.sourceAccountId]?.kind === posting.regularCapacity.bankKind
+    : from?.account_type === selection.sourceFamily && from.tax_treatment === "tax_deferred";
   if (scope.status !== "compiled" || scope.value.householdId !== selection.householdId || !scope.value.memberIds.includes(selection.personId) ||
-      from?.account_type !== selection.sourceFamily || from.tax_treatment !== "tax_deferred" || to?.account_type !== "roth_ira" ||
-      to.tax_treatment !== "tax_free" || [selection.sourceAccountId, selection.destinationAccountId].some(id => opening.accounts[id]?.ownerId !== selection.personId))
+      !sourceMatches || to?.account_type !== (rollover || regular ? "traditional_ira" : "roth_ira") ||
+      to.tax_treatment !== (rollover || regular ? "tax_deferred" : "tax_free") || [selection.sourceAccountId, selection.destinationAccountId].some(id => opening.accounts[id]?.ownerId !== selection.personId))
     throw new ValidationError({ severity: "error", code: "IRA_CONVERSION_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
-      message: "Selected conversion must match distinct canonical Traditional, SEP or SIMPLE IRA and Roth IRA accounts of the same owner." });
-  qualifyIraConversion(selection, context);
+      message: "The selected IRA movement must match the independently permitted source and destination account families of the same owner." });
   return createIraConversionParticipant(selection);
 }
 

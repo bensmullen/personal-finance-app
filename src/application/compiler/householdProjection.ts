@@ -44,6 +44,7 @@ export interface HouseholdProjectionCompilerRequest {
   readonly educationRothSource?: EducationRothSelection;
   readonly workplaceCashSource?: WorkplaceCashSelection;
   readonly iraConversionSource?: IraConversionSelection;
+  readonly iraContributionSource?: IraConversionSelection;
   readonly iraCloseoutSource?: IraCloseoutSelection;
   readonly benefitSources?: {
     readonly pension?: HouseholdPensionSelection["claims"];
@@ -254,9 +255,14 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const educationMembers = education.flatMap(identity => [identity.ownerId, identity.beneficiaryId]);
   const workplace = request.workplaceCashSource;
   const conversion = request.iraConversionSource;
+  const regularIra = request.iraContributionSource;
   const closeout = request.iraCloseoutSource;
+  if (conversion?.movement === "nondeductible_regular_contribution" ||
+      (regularIra !== undefined && regularIra.movement !== "nondeductible_regular_contribution"))
+    return invalid("IRA_MOVEMENT_SELECTION_MISMATCH", "A nondeductible regular contribution requires its own selection, separate from the conversion or rollover.");
   const lifecycleMembers = [...educationMembers, ...(workplace === undefined ? [] : [workplace.personId]),
-    ...(conversion === undefined ? [] : [conversion.personId]), ...(closeout === undefined ? [] : [closeout.personId])];
+    ...(conversion === undefined ? [] : [conversion.personId]), ...(regularIra === undefined ? [] : [regularIra.personId]),
+    ...(closeout === undefined ? [] : [closeout.personId])];
   const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
     .map(accountId => ({ ownerId: identity.ownerId, accountId, accountType: "529" as const })));
   const selectedCash = hasSelectedLifecycleSource(request);
@@ -307,7 +313,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       })))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
   const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [
-    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined || request.educationCashSource !== undefined || workplace?.payroll !== undefined],
+    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined || request.educationCashSource !== undefined || workplace?.payroll !== undefined || regularIra !== undefined],
     ["investments", "investments", inScope("Investment") || selectedCash],
     ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
@@ -321,7 +327,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         ...(workplace === undefined ? [] : [{ ownerId: workplace.personId, accountId: workplace.destinationAccountId,
           accountType: workplaceAccountTypes[workplace.family], originalRetirement: true as const }]),
         ...(conversion === undefined ? [] : [{ ownerId: conversion.personId, accountId: conversion.sourceAccountId, accountType: conversion.sourceFamily },
-          { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: "roth_ira" }])]),
+          { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: conversion.movement === "direct_traditional_rollover" ? "traditional_ira" : "roth_ira" }]),
+        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])]),
     request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");

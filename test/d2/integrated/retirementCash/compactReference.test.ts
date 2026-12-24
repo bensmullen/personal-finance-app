@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { money } from "../../../../src/values/index.js";
+import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../src/accounting/index.js";
+import { calculationTraceId } from "../../../../src/lineage/index.js";
 import { instant } from "../../../../src/time/index.js";
 import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 import { attachRetirementCash, createRetirementCashParticipant, createReferencedRetirementCashParticipant,
@@ -17,7 +19,9 @@ import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../..
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { funded, ordinaryHouseholdModel, publishOrdinaryWithdrawal, sources } from "./fundedScenario.js";
 import { fixture, ids } from "./scenario.js";
-import { applyRetirementDistributionAtomically, cloneAuthoritativeState, taxBalanceIds } from "../../../../src/state/index.js";
+import { applyRetirementDistributionAtomically, cloneAuthoritativeState, createAuthoritativeState, requalifyRetirementDistributionHistory,
+  registerHouseholdEconomicOriginalAuthority, registerRetirementDistributionSourceAuthority, retirementDistributionSourceFingerprint,
+  taxBalanceIds, type RetirementDistributionRecord } from "../../../../src/state/index.js";
 import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
@@ -25,6 +29,69 @@ import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js
 import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 describe("Single independently sourced ordinary retirement distribution", () => {
+  it("keeps a historical native v2 issuer admissible beside a raw custodian with a strict frontier", () => {
+    const opening = fixture().state;
+    const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
+      [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
+    const { selection, raw } = publishOrdinaryWithdrawal(f, "mixed-native-issuers");
+    const state = createAuthoritativeState(f.state);
+    const admitted = qualifyRetirementRecordedSource(raw, selection.operationId, f.context, selection.contentDigest);
+    if (admitted.status !== "qualified" || !admitted.distribution.nativeHousehold) throw new Error("Missing raw fixture source");
+    const route = admitted.distribution.nativeHousehold.route!;
+    const effectiveAt = instant("2026-06-20T00:00:00.000Z"), operationId = "historical-native-v2-withdrawal";
+    const transactionId = accountingTransactionId(operationId), publisherId = "synthetic-historical-retirement-v2";
+    const source = { sourceId: "historical-custody", sourceVersion: "1", ruleVersion: "historical-liquid-cash-v1",
+      publishedAt: selection.eventAt, knownAt: selection.eventAt, sourceApprovalId: "historical-ownership",
+      paymentApprovalId: "historical-authorized-amount", householdId: ids.household, personId: ids.person };
+    const context = { ...admitted.distribution.nativeHousehold.context, eventAt: effectiveAt, eventId: operationId };
+    const witness = { original: { version: "household-economic-original/v1", family: "retirement", publisherId,
+      sourceId: source.sourceId, revisionId: "1", digest: "historical-original-revision-1" }, source: { kind: "account", id: ids.ira },
+      payer: { kind: "person", id: ids.person }, beneficiary: ids.person } as const;
+    const gross = money("23.17");
+    const historical: RetirementDistributionRecord = { version: "retirement-distribution/v2", transactionId, originalPostingProofId: transactionId,
+      operationId, withdrawalId: "historical-claim", authorizationId: "historical-withdrawal-instruction", householdId: ids.household,
+      personId: ids.person, sourceAccountId: ids.ira, destinationAccountId: ids.bank, effectiveAt, taxYear: 2026, gross, netBank: gross,
+      withholding: money("0"), instrumentFamily: "traditional_ira", taxBucket: "pretax", beneficiaryId: null, distributionKind: "ordinary_cash",
+      source, sourceEvidenceFingerprint: retirementDistributionSourceFingerprint(source), traceIds: [calculationTraceId("historical-custody:1")],
+      allocations: [], rmdSatisfaction: "not_applied", tax: "incomplete",
+      nativeHousehold: { version: "native-household-posting/v1", transactionId, family: "retirement", cashRole: "bank", context, route, originals: [witness] } };
+    const journal = createAccountingTransaction({ id: transactionId, type: "retirement_cash_transfer", date: effectiveAt, legs: [
+      createAccountingLeg({ type: "cash", posting: "debit", amount: gross, accountId: ids.bank, cashFlowClass: "investing" }),
+      createAccountingLeg({ type: "cash", posting: "credit", amount: gross, accountId: ids.ira, cashFlowClass: "investing" }),
+    ] });
+    let historicalActive = true;
+    registerRetirementDistributionSourceAuthority({ qualify: binding => historicalActive && binding.sourceId === source.sourceId
+      ? { status: "qualified", distribution: historical } : { status: "incomplete", reason: "source_unavailable" } }, { publisherId });
+    registerHouseholdEconomicOriginalAuthority("retirement", publisherId, { qualify: (ref, observed) =>
+      historicalActive && canonicalSerialize(ref) === canonicalSerialize(witness.original) && canonicalSerialize(observed) === canonicalSerialize(context)
+        ? { witness, context, transaction: journal, requiredFamilies: ["retirement"] } : undefined });
+    try {
+      const stale = createAuthoritativeState(f.state);
+      stale.accounts[ids.ira]!.cash = money("999.99");
+      const staleBefore = canonicalSerialize(stale);
+      expect(() => applyRetirementDistributionAtomically(stale, admitted.distribution, f.context)).toThrow(/independently confirmed/);
+      expect(canonicalSerialize(stale)).toBe(staleBefore);
+      expect(applyRetirementDistributionAtomically(state, admitted.distribution, f.context).status).toBe("qualified");
+      const afterRaw = canonicalSerialize(state);
+      expect(() => applyRetirementDistributionAtomically(state, { ...historical, gross: money("23.18"), netBank: money("23.18") }, f.context))
+        .toThrow(/journal changed/);
+      expect(canonicalSerialize(state)).toBe(afterRaw);
+      expect(applyRetirementDistributionAtomically(state, historical, f.context).status).toBe("qualified");
+      expect(state.accounts[ids.ira]!.cash).toEqual(money("479.20"));
+      expect(state.accounts[ids.bank]!.cash).toEqual(money("700.99"));
+      expect(Object.values(state.retirementDistributionAllocations ?? {})).toHaveLength(2);
+      const cold = createAuthoritativeState(state);
+      requalifyRetirementDistributionHistory(cold, f.context, true);
+      const prefix = canonicalSerialize(cold);
+      historicalActive = false;
+      expect(() => requalifyRetirementDistributionHistory(cold, f.context, true)).toThrow(/original unavailable/);
+      historicalActive = true;
+      sources.delete(raw.sourceId);
+      expect(() => requalifyRetirementDistributionHistory(cold, f.context, true)).toThrow(/original unavailable/);
+      expect(canonicalSerialize(cold)).toBe(prefix);
+    } finally { historicalActive = false; sources.delete(raw.sourceId); }
+  });
+
   it.each([
     { withheld: "19.81", bank: "677.82", net: "477.82" },
     { withheld: "0", bank: "697.63", net: "497.63" },

@@ -15,7 +15,9 @@ export const ownsLifecycleCash = (participant: HouseholdKernelParticipant): bool
 
 export const isRunBoundLifecycleCashOperation = (operationClass: string | undefined): boolean =>
   operationClass === "education:529_cash_distribution" || operationClass === "education:529_roth_transfer" ||
-  operationClass === "retirement:workplace_cash_deposit" || operationClass === "retirement:ira_conversion" || operationClass === "retirement:ira_annual_closeout";
+  operationClass === "retirement:workplace_cash_deposit" || operationClass === "retirement:ira_conversion" ||
+  operationClass === "retirement:ira_regular_contribution" || operationClass === "retirement:ira_rollover" ||
+  operationClass === "retirement:ira_annual_closeout";
 
 export function observeLifecycleCashSources(participants: readonly HouseholdKernelParticipant[] | undefined, run: RunContext): void {
   observeSelectedRetirementCashSources(participants, run);

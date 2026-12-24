@@ -29,6 +29,7 @@ export interface RetirementRawSourcePort {
   readonly read: (reference: RetirementSourceReference, context: D2SettlementSourceContext) => RetirementRawSource | undefined;
 }
 let provider: RetirementRawSourcePort | undefined;
+const rawPublisherId = "d2-retirement-original";
 const same = (a: unknown, b: unknown) => canonicalSerialize(a) === canonicalSerialize(b);
 const at = (date: string) => instant(`${date}T00:00:00.000Z`);
 const canonicalRaw = (value: unknown): unknown => {
@@ -123,9 +124,10 @@ export function registerRetirementRawSourcePort(port: RetirementRawSourcePort): 
       const { sourceCashBefore, bankCashBefore } = confirmation;
       return { ...qualification, cashFrontier: { sourceCashBefore, bankCashBefore } };
     } catch { return { status: "incomplete", reason: "source_not_qualified" }; }
-  } });
+  } }, { publisherId: rawPublisherId, matchesHistoricalRawSource: source =>
+    source.ruleVersion.startsWith("retirement-raw/v2:sha256:") || source.ruleVersion.startsWith("{") });
   provider = Object.freeze({ read: port.read });
-  registerHouseholdEconomicOriginalAuthority("retirement", "d2-retirement-original", { qualify: (ref, context) => {
+  registerHouseholdEconomicOriginalAuthority("retirement", rawPublisherId, { qualify: (ref, context) => {
     try {
       const raw = readRetirementRawSource({ sourceId: ref.sourceId, sourceVersion: ref.revisionId,
         contentDigest: ref.digest }, context);
@@ -273,7 +275,7 @@ function rebuildRetirementDistribution(raw: RetirementRawSource, operationId: st
   const nativeHousehold: RetirementDistributionRecord["nativeHousehold"] = household ? {
     version: "native-household-posting/v1", transactionId: accountingTransactionId(operationId), family: "retirement", cashRole: "bank",
     context: eventContext, route: qualifyHouseholdBankRoute(bank!.publisherId, bank!.sourceId, eventContext),
-    originals: [{ original: { version: "household-economic-original/v1", family: "retirement", publisherId: "d2-retirement-original",
+    originals: [{ original: { version: "household-economic-original/v1", family: "retirement", publisherId: rawPublisherId,
       sourceId: raw.sourceId, revisionId: raw.sourceVersion, digest: retirementRawSourceDigest(raw) },
       source: { kind: "account", id: domainId("account", c.sourceAccountId) }, payer: { kind: "person", id: source.personId }, beneficiary: source.personId }],
   } : undefined;

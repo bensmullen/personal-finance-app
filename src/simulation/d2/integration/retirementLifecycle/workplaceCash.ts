@@ -86,7 +86,7 @@ export function qualifyWorkplaceCash(input: WorkplaceCashSelection, run: Workpla
       original: selected.original, journalKind: "payroll_income" }, {
       runId: run.runId, eventId, eventAt: at, asOf: observation.asOf, dataCutoff: observation.dataCutoff,
       householdId: domainId("household", selection.householdId), personId: domainId("person", selection.personId), bankAccountId, direction: "credit",
-    }, selected.incomeId);
+    }, { incomeId: selected.incomeId, scenarioId: run.scenarioId });
     const [credit] = original.transaction.legs.filter(leg => leg.type === "cash" && leg.accountId === bankAccountId && leg.posting === "debit");
     const [allocation] = original.transaction.legs.filter(leg => leg.type === "asset" && leg.entityId === positionId && leg.posting === "debit");
     const elections = (original.stream.payrollWithholding ?? []).filter(row => row.start <= at && (row.end === undefined || at < row.end));

@@ -418,6 +418,8 @@ export interface ReplayRestoreObserver {
   readonly record: (measurement: ReplayRestoreMeasurement) => void;
   /** Extra serialization is for independent/manual engineering validation only. */
   readonly includeCheckpointBytes?: boolean;
+  /** A private worker collector holds restore phases through source admission. */
+  readonly buffersRestorePhases?: true;
   /** Bounded progress survives a later failure; never receives source contents. */
   readonly phase?: (phase: "restore_started" | "decoded" | "integrity_validated" | "participants_restored" | "source_requalified" | "kernel_compiled" | "checkpoints_validated" | "restore_warm") => void;
 }
@@ -714,7 +716,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     const { verifyCommitted } = planPremiumGuardDispatch(kernel.executable.participants ?? [], kernel.cash?.input.expenses ?? [],
       kernel.cash?.input.householdId, () => {}, false);
     for (const period of restored.periods) verifyCommitted(sourceHistoryState, period.period, true);
-    if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
+    if (!mixed && observer?.phase !== undefined && observer.buffersRestorePhases !== true)
+      observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
       verifyTerminalExecution ? restored.terminalExecution : undefined) };
   });

@@ -18,17 +18,23 @@ const writeResponse = (response: unknown) => new Promise<void>((resolve, reject)
 });
 const ordinary = process.env.PFM_ORDINARY_RETIREMENT_WORKER;
 if (ordinary !== undefined) {
-  const { months, requests, family } = JSON.parse(readFileSync(path, "utf8"));
+  const { months, requests, family, revokeOnProjectedRequestId } = JSON.parse(readFileSync(path, "utf8"));
+  let withdrawConversion: (() => void) | undefined;
   if (ordinary === "present") {
-    if (family === "ira_conversion") {
-      const { conversionModel } = await import("../retirementLifecycle/conversionFixture.js");
-      conversionModel(months);
+    if (family === "ira_conversion" || family === "ira_backdoor") {
+      const { backdoorModel, conversionBooks, conversionModel } = await import("../retirementLifecycle/conversionFixture.js");
+      const fixture = family === "ira_backdoor" ? backdoorModel(months) : conversionModel(months);
+      withdrawConversion = () => { conversionBooks.delete(fixture.run.runId); };
     } else ordinaryHouseholdModel(months);
   }
   const responses: unknown[] = [];
   const worker = globalThis as unknown as { onmessage: (event: { data: unknown }) => void;
-    postMessage(response: unknown): void };
-  worker.postMessage = response => responses.push(response);
+    postMessage(response: { outcome: string; requestId: number; phase?: string }): void };
+  worker.postMessage = response => {
+    responses.push(response);
+    if (response.outcome === "progress" && response.phase === "projected" && response.requestId === revokeOnProjectedRequestId)
+      withdrawConversion?.();
+  };
   await import("../../../../ui/forecast/household.worker.js");
   for (const data of requests) worker.onmessage({ data });
   await writeResponse(responses);

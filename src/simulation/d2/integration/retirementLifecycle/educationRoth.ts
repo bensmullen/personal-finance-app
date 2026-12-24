@@ -30,7 +30,7 @@ export function qualifyEducationRoth(input: EducationRothSelection, run: Educati
   const selection = educationRothSelection(input), { binding: { identity, event } } = selection;
   const at = instant(`${event.effectiveAt}T00:00:00.000Z`);
   const knownAt = instant(`${event.knownAt}T00:00:00.000Z`);
-  if (selection.scenarioId !== run.scenarioId || at < run.simulationStart || at >= run.simulationEnd || knownAt > run.dataCutoff ||
+  if (selection.scenarioId !== run.scenarioId || at < run.simulationStart || at >= run.simulationEnd || at > run.dataCutoff || knownAt > run.dataCutoff ||
       run.dataCutoff > run.asOf || run.asOf > observation.asOf || run.dataCutoff > observation.dataCutoff || observation.dataCutoff > observation.asOf)
     fail("EDUCATION_ROTH_SCOPE_MISMATCH", "The 529 Roth original must belong to the admitted run, cutoff and horizon.");
   let ports: RothOriginalPorts;
