@@ -64,6 +64,22 @@ describe("issue-backed roadmap traceability", () => {
     expect(roadmap).toContain("#322");
     for (const candidate of [134, 217]) expect(registry.issues.map(row => row.issue_number)).not.toContain(candidate);
   });
+  it("allocates native Goal CI-to-review #475 independently of paused custom #466 and product milestones", () => {
+    const nativeGoalCi = registry.issues.find(row => row.issue_number === 475)!;
+    expect(nativeGoalCi.owner_stage).toBe("native-codex-goal-ci-review-three-repair-qualification");
+    expect(nativeGoalCi.blocking_gate).toBe("NATIVE_GOAL_CI");
+    expect(nativeGoalCi.depends_on).toEqual([322]);
+    expect(nativeGoalCi.depends_on).not.toContain(466);
+    expect(nativeGoalCi.spec_requirement_ids).toEqual(["PFA-PERF-019", "PFA-PERF-021", "PFA-UX-024"]);
+    expect(registry.stage_gates.NATIVE_GOAL_CI.required_issue_numbers).toEqual([475]);
+    for (const gate of ["D2", "R11", "D1_U1", "GOAL_FRAMEWORK_P4"]) {
+      expect(registry.stage_gates[gate]?.required_issue_numbers).not.toContain(475);
+    }
+    for (const row of registry.issues.filter(row => row.issue_number !== 475))
+      expect(row.depends_on).not.toContain(475);
+    const paused = registry.issues.find(row => row.issue_number === 466)!;
+    expect(paused.blocking_gate).toBe("FRAMEWORK_RELIABILITY");
+  });
   it("registers each private-alpha/U1 issue exactly once with a stable mandatory stage", () => {
     expect(registry.schema_version).toBe(1);
     const ids = registry.issues.map(item => item.issue_number);
