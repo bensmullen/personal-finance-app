@@ -634,10 +634,14 @@ export interface RetirementDistributionRecord {
 }
 export type RetirementSourceQualification = { readonly status: "qualified"; readonly distribution: RetirementDistributionRecord }
   | { readonly status: "incomplete"; readonly reason: "source_unavailable" | "source_not_qualified" };
+type RetirementSourceObservation = RetirementSourceQualification & {
+  /** Independently confirmed pre-event balances, used only for a new posting. */
+  readonly cashFrontier?: { readonly sourceCashBefore: Money; readonly bankCashBefore: Money };
+};
 export interface RetirementDistributionSourceAuthority {
   /** Independently re-evaluate A4 ownership, ordinary cash permission, approvals,
    * available cash/reservations and dates. Never echo the caller's record. */
-  readonly qualify: (source: D2SourceBinding, context: D2SettlementSourceContext) => RetirementSourceQualification;
+  readonly qualify: (source: D2SourceBinding, context: D2SettlementSourceContext) => RetirementSourceObservation;
 }
 let retirementSourceAuthority: RetirementDistributionSourceAuthority | undefined;
 export const registerRetirementDistributionSourceAuthority = (authority: RetirementDistributionSourceAuthority): void => {
@@ -4471,7 +4475,7 @@ const validateRetirementDistributions = (state: AuthoritativeState): void => {
   }
   retirementHistories.set(state, { index, postings, consumed, sources, events, identities: indexedIdentityRegistry(state.identities) });
 };
-const qualifyRetirement = (d: RetirementDistributionRecord, context: D2SettlementSourceContext): RetirementSourceQualification => {
+const qualifyRetirement = (d: RetirementDistributionRecord, context: D2SettlementSourceContext): RetirementSourceObservation => {
   instant(context.asOf); instant(context.dataCutoff);
   if (d.source.knownAt > context.dataCutoff) return { status: "incomplete", reason: "source_not_qualified" };
   if (!retirementSourceAuthority) return { status: "incomplete", reason: "source_unavailable" };
@@ -4511,6 +4515,13 @@ export const applyRetirementDistributionAtomically = (state: AuthoritativeState,
   validateRetirementDistribution(state, d.transactionId, d);
   const qualification = qualifyRetirement(d, context);
   if (qualification.status === "incomplete") return qualification;
+  if (d.nativeHousehold) {
+    const frontier = qualification.cashFrontier;
+    if (!frontier || !state.accounts[d.sourceAccountId]!.cash.equals(frontier.sourceCashBefore) ||
+        !state.accounts[d.destinationAccountId]!.cash.equals(frontier.bankCashBefore))
+      failValidation({ severity: "error", code: "RETIREMENT_STALE_BALANCE", entityType: "retirement_cash_distribution",
+        entityId: d.operationId, message: "Posting cash must match the independently confirmed retirement and BANK balances." });
+  }
   const registration: D2PostingRegistration = { role: "original", kind: "retirement_cash_distribution", operationId: d.operationId,
     householdId: d.householdId, personId: d.personId, bankAccountId: d.destinationAccountId, distribution: d,
     ...(d.nativeHousehold === undefined ? {} : { nativeHousehold: d.nativeHousehold }) };

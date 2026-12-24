@@ -10,6 +10,8 @@ describe("independent A2 original qualification: conditional economics", () => {
     expect(result.coverage.every(c => c.coverage === "conditional")).toBe(true);
     expect(result.candidates.map(c => c.family)).toEqual(five.map(r => r.family));
     expect(result.candidates.every(c => c.amount.equals(money("1.01")))).toBe(true);
+    expect(result.candidates[0]).toMatchObject({ operationId: "operation:0:000", claimId: "claim:0:000",
+      authorizationId: "signed-authorization:0:000", fundingSourceReferenceId: "signed-source-item:0:000" });
     const shared = result.capacityProposals.find(c => c.limitScope.kind === "aggregate_deferral")!;
     expect(shared.priorUsage.equals(money("17.25"))).toBe(true);
     expect(shared.proposedIncrement.equals(money("3.03"))).toBe(true);

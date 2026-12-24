@@ -28,6 +28,7 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
   readonly identities?: { readonly household: typeof ids.household; readonly person: typeof ids.person;
     readonly ira: typeof ids.ira; readonly bank: typeof ids.bank };
   readonly sourceCashBefore?: string;
+  readonly bankCashBefore?: string;
   readonly withholding?: string;
   readonly confirmedWithholding?: string;
 }) {
@@ -61,6 +62,7 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
     },
     members: proposed.members.map(member => ({ ...member, source: own(member.source) })),
     confirmations: proposed.confirmations.map(q => ({ ...q, sourceCashBefore: money(options?.sourceCashBefore ?? "1000"),
+      bankCashBefore: money(options?.bankCashBefore ?? "200"),
       source: own(q.source), bankSource: own(q.bankSource), ordering: { ...q.ordering, source: own(q.ordering.source) },
       ...(remittanceAmount.isZero() ? {} : { withholdingRemittances: [remittance] }) })),
   };

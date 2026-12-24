@@ -115,11 +115,13 @@ export function registerRetirementRawSourcePort(port: RetirementRawSourcePort): 
   if (provider) throw new Error("RETIREMENT_RAW_SOURCE_PORT_DUPLICATE");
   registerRetirementDistributionSourceAuthority({ qualify: (source, context) => {
     try {
-    const raw = readRetirementRawSource(source, context);
-    const confirmation = raw?.cash.confirmations.find(q => q.source.id === source.sourceApprovalId);
-    const qualification = raw && confirmation && qualifyRetirementRecordedSource(raw, confirmation.operationId, context, source.ruleVersion);
-    return qualification?.status === "qualified" && same(qualification.distribution.source, source)
-      ? qualification : { status: "incomplete", reason: "source_not_qualified" };
+      const raw = readRetirementRawSource(source, context);
+      const confirmation = raw?.cash.confirmations.find(q => q.source.id === source.sourceApprovalId);
+      const qualification = raw && confirmation && qualifyRetirementRecordedSource(raw, confirmation.operationId, context, source.ruleVersion);
+      if (!confirmation || qualification?.status !== "qualified" || !same(qualification.distribution.source, source))
+        return { status: "incomplete", reason: "source_not_qualified" };
+      const { sourceCashBefore, bankCashBefore } = confirmation;
+      return { ...qualification, cashFrontier: { sourceCashBefore, bankCashBefore } };
     } catch { return { status: "incomplete", reason: "source_not_qualified" }; }
   } });
   provider = Object.freeze({ read: port.read });
@@ -235,7 +237,9 @@ function rebuildRetirementDistribution(raw: RetirementRawSource, operationId: st
     || q.reservations.some(r => !stamp(r.source, r.id))
     || new Set(q.reservations.map(r => r.id)).size !== q.reservations.length) return incomplete;
   const reserved = q.reservations.reduce((sum, r) => sum.plus(r.amount), Money.zero(USD));
-  if (q.sourceCashBefore.minus(reserved).compare(c.grossAmount) < 0) return incomplete;
+  const unreservedCash = q.sourceCashBefore.minus(reserved);
+  if (unreservedCash.compare(c.grossAmount) < 0 ||
+      (plainHousehold && raw.cash.withdrawals.requests.length === 1 && !unreservedCash.equals(account.liquidity.available))) return incomplete;
   const rows = plainHousehold ? [] : boundAllocations!.filter(a => a.withdrawalId === c.claimId);
   const allocations: RetirementDistributionRecord["allocations"] = rows.map(row => {
     const o = obligations.find(o => o.id === row.rmdObligationId)!;

@@ -98,7 +98,7 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
     ["plan-account", b.identity.householdId, b.identity.planAccountId],
     ["cash", b.identity.householdId, b.identity.sourceAccountId],
     ["roth", b.identity.householdId, b.identity.destinationAccountId],
-    ["capacity", b.identity.householdId, b.identity.beneficiaryId, b.event.taxYear],
+    ["capacity", b.identity.beneficiaryId, b.event.taxYear],
     ...(["annual", "compensation"] as const).map(k => ["capacity-original", b.originals[k].providerId, b.originals[k].sourceId]),
   ].map(canonicalSerialize);
   const counts = new Map<string, number>();

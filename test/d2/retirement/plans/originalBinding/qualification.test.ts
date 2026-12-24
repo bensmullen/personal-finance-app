@@ -42,6 +42,12 @@ describe("source qualification and hostile originals", () => {
     s.edit("plan", o => ({ ...o, payload: { members: o.payload.members.map((m, i) => i ? m : { ...m, ownerPersonId: "other-person" }) } }));
     rejected(s.run(), "IDENTITY_CONFLICT");
   });
+  it.each(["claimId", "authorizationId"] as const)("rejects a blank original %s", field => {
+    const s = scenario();
+    s.edit("funding", o => ({ ...o, payload: { authorizations: o.payload.authorizations.map((a, i) =>
+      i ? a : { ...a, [field]: "" }) } }));
+    rejected(s.run(), "IDENTITY_CONFLICT");
+  });
   it.each(["plan", "funding", "legal", "history"] as OriginalRole[])("re-reads all roles after missing %s", role => {
     const s = scenario();
     rejected(s.run(s.request(), s.providers.filter(p => p.role !== role)), "MISSING_PROVIDER");

@@ -195,6 +195,7 @@ describe("#147 conditional ORIGINAL 529→beneficiary Roth binding", () => {
     for (const other of [a.binding, { ...independent.binding, event: { ...independent.binding.event, claimId: a.binding.event.claimId } },
       { ...independent.binding, identity: { ...independent.binding.identity, householdId: a.binding.identity.householdId,
         beneficiaryId: a.binding.identity.beneficiaryId } },
+      { ...independent.binding, identity: { ...independent.binding.identity, beneficiaryId: a.binding.identity.beneficiaryId } },
       { ...independent.binding, originals: { ...independent.binding.originals, annual: a.binding.originals.annual } },
     ]) {
       const contested = bind529RothSources([a.binding, other], ports);

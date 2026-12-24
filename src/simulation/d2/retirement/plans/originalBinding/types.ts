@@ -174,7 +174,11 @@ export interface BindingResult {
   readonly tax: "incomplete";
   readonly settlement: "incomplete";
   readonly originals: readonly OriginalReference[];
-  readonly candidates: readonly (ContributionCandidate & { readonly sourceRefs: readonly string[] })[];
+  readonly candidates: readonly (ContributionCandidate & {
+    readonly claimId: string;
+    readonly authorizationId: string;
+    readonly sourceRefs: readonly string[];
+  })[];
   readonly capacityProposals: readonly CapacityProposal[];
   readonly coverage: readonly {
     readonly operationId: string;

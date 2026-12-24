@@ -131,6 +131,7 @@ function snapshot(configuration: RetirementCashInput): RetirementCashInput {
     requests: ordered(raw.requests.map(r => ({ ...r, targetObligationIds: ordered(r.targetObligationIds),
       ...(r.withholding ? { withholding: { ...r.withholding, instructions: ordered(r.withholding.instructions) } } : {}) }))) },
     members: ordered(configuration.members), confirmations: ordered(configuration.confirmations.map(q => ({ ...q,
+      ...(q.withholdingRemittances === undefined ? {} : { withholdingRemittances: ordered(q.withholdingRemittances) }),
       reservations: ordered(q.reservations), ordering: { ...q.ordering, after: ordered(q.ordering.after) } }))) });
 }
 const at = (date: string) => instant(`${date}T00:00:00.000Z`);
@@ -294,8 +295,10 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
         }
         const traceRefs = [...new Set([...c.traceRefs, q.source.id, q.bankSource.id, q.ordering.source.id, member.source.id,
           ...q.reservations.map(p => p.source.id), c.operationId, c.authorizationId])].sort().map(id => calculationTraceRef(calculationTraceId(id)));
-        operations.push({ descriptor: { id: c.operationId, domain: "investments",
-          operationClass: compact && householdDestination && reference === undefined ? "retirement:ordinary_distribution" : "investment_transfer",
+        const classification = compact && householdDestination && reference === undefined
+          ? { domain: "retirement", operationClass: "retirement:ordinary_distribution" } as const
+          : { domain: "investments", operationClass: "investment_transfer" } as const;
+        operations.push({ descriptor: { id: c.operationId, ...classification,
           sequencingInstant: at(c.effectiveAt), dependsOn: q.ordering.after.filter(id => !postedIds.has(id)),
           resourceAccesses: [{ kind: "account_cash", accountId: source.id, mode: "consume" }, { kind: "account_cash", accountId: bank.id, mode: "produce" }], traceRefs },
         execute: candidate => {
@@ -551,6 +554,7 @@ export function admitSelectedRetirementCash(input: SelectedRetirementCashOrigina
   const [request] = raw.cash.withdrawals.requests;
   const [confirmation] = raw.cash.confirmations;
   if (!request || !confirmation || raw.cash.withdrawals.requests.length !== 1 || raw.cash.confirmations.length !== 1 ||
+      raw.availability.length !== 1 ||
       !request.bank.householdDestination || !raw.cash.householdBank || raw.priorOperationIds.length !== 0 ||
       raw.binding.allocations.length !== 0 || raw.binding.rmd.requests.length !== 0 ||
       raw.cash.fundedRmd !== undefined || raw.cash.rmd !== undefined || confirmation.ordering.after.length !== 0)
