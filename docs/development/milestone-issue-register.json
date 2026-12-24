@@ -41,7 +41,8 @@
         453,
         460,
         469,
-        470
+        470,
+        478
       ]
     },
     "R11": {
@@ -1456,7 +1457,8 @@
         426,
         439,
         453,
-        460
+        460,
+        478
       ],
       "spec_requirement_ids": [
         "PFA-DET-016",
@@ -1481,6 +1483,26 @@
         "PFA-UX-024"
       ],
       "scope": "PM-authorized, opt-in native Codex Goal same-session implement/publish/exact-head CI and managed Code Review observation with maximum three same-PR repair pushes. Original V3 writer/receipts, no custom supervisor/observer, independent financial QA and PM-only merges retained. Separate from the paused #466 custom pilot and all D2 product gates."
+    },
+    {
+      "issue_number": 478,
+      "owner_stage": "D2-D-authenticated-source-composition-pension-frontier",
+      "blocking_gate": "D2",
+      "depends_on": [
+        439,
+        453,
+        460,
+        469
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-016",
+        "PFA-DET-019",
+        "PFA-DET-020",
+        "PFA-DET-021",
+        "PFA-DET-023",
+        "PFA-TAX-015"
+      ],
+      "scope": "After accepted #469, one production original-source integration goal: preserve full canonical household identity for FSA + B2 Treasury without double posting and provide authenticated bounded per-installment pension BANK/history with revision/withdrawal completeness through replay and final worker. Protect #470 test-only invariant, distinct #350 real RMD producer and #120 UAT; missing external issuer authority remains explicitly incomplete."
     }
   ],
   "legacy_open_task_reconciliation": {
