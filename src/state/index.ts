@@ -619,6 +619,8 @@ export interface RetirementDistributionRecord {
   readonly gross: Money;
   readonly netBank: Money;
   readonly withholding: Money;
+  readonly withholdingCredits?: readonly { readonly instructionId: string; readonly authorizationId: string;
+    readonly jurisdiction: string; readonly destinationId: string; readonly amount: Money }[];
   readonly instrumentFamily: "traditional_ira" | "sep_ira" | "simple_ira" | "workplace_plan";
   readonly taxBucket: "pretax";
   readonly beneficiaryId: null;
@@ -4273,16 +4275,18 @@ export function authoritativeFsaOpeningTransfer(state: AuthoritativeState, trans
 export const retirementDistributionSourceFingerprint = (source: RetirementDistributionRecord["source"]): string => paymentValue(source);
 const retirementExact = (m: Money): boolean => m instanceof Money && m.currency.code === "USD" && m.amount.fitsScale(2) && !m.isNegative();
 const retirementTransactions = new WeakMap<RetirementDistributionRecord, AccountingTransaction>();
-const retirementTransaction = (d: RetirementDistributionRecord): AccountingTransaction => {
+export const retirementDistributionTransaction = (d: RetirementDistributionRecord): AccountingTransaction => {
   const existing = retirementTransactions.get(d);
   if (existing !== undefined) return existing;
   const transaction = createAccountingTransaction({ id: d.transactionId, type: "retirement_cash_transfer", date: d.effectiveAt, legs: [
-    createAccountingLeg({ type: "cash", posting: "debit", amount: d.netBank, accountId: d.destinationAccountId, cashFlowClass: "investing" }),
+    ...(d.netBank.isZero() ? [] : [createAccountingLeg({ type: "cash", posting: "debit", amount: d.netBank, accountId: d.destinationAccountId, cashFlowClass: "investing" })]),
     createAccountingLeg({ type: "cash", posting: "credit", amount: d.gross, accountId: d.sourceAccountId, cashFlowClass: "investing" }),
+    ...(d.withholdingCredits ?? []).map(credit => benefitWithholdingLeg(credit.jurisdiction, String(d.taxYear), credit.amount)),
   ] });
   if (frozenPaymentValues.has(d)) retirementTransactions.set(d, transaction);
   return transaction;
 };
+const retirementTransaction = retirementDistributionTransaction;
 // These are exact structural commitments. Reuse their bytes for immutable
 // journal rows without carrying any publisher admission across observations.
 const frozenRetirementKeys = new WeakMap<RetirementDistributionRecord, readonly IdempotencyKey[]>();
@@ -4293,9 +4297,11 @@ const retirementKeys = (d: RetirementDistributionRecord): readonly IdempotencyKe
     idempotencyKey("retirement-j1:record", paymentValue(d)),
     idempotencyKey("retirement-j1:operation", d.operationId),
     idempotencyKey("retirement-j1:withdrawal", d.withdrawalId),
-    ...[d.authorizationId, d.source.sourceApprovalId, d.source.paymentApprovalId, ...d.allocations.map(a => a.approvalId)]
+    ...[d.authorizationId, d.source.sourceApprovalId, d.source.paymentApprovalId, ...d.allocations.map(a => a.approvalId),
+      ...(d.withholdingCredits ?? []).map(credit => credit.authorizationId)]
       .map(id => idempotencyKey("retirement-j1:approval", id)),
     ...d.allocations.map(a => idempotencyKey("retirement-j1:allocation", a.allocationId)),
+    ...(d.withholdingCredits ?? []).map(credit => idempotencyKey("retirement-j1:withholding", credit.instructionId)),
   ];
   if (frozenPaymentValues.has(d)) frozenRetirementKeys.set(d, keys);
   return keys;
@@ -4312,7 +4318,7 @@ const validateRetirementDistribution = (state: AuthoritativeState, key: string, 
       !["traditional_ira", "sep_ira", "simple_ira", "workplace_plan"].includes(d.instrumentFamily) ||
       d.taxBucket !== "pretax" || d.beneficiaryId !== null ||
       ![d.gross, d.netBank, d.withholding].every(retirementExact) || !d.gross.isPositive() ||
-      !d.withholding.isZero() || !d.netBank.equals(d.gross) ||
+      !d.netBank.plus(d.withholding).equals(d.gross) ||
       !Number.isSafeInteger(d.taxYear) || d.taxYear < 1001 || d.taxYear > 9997 || Number(d.effectiveAt.slice(0, 4)) !== d.taxYear ||
       s.householdId !== d.householdId || s.personId !== d.personId || s.publishedAt > s.knownAt || s.knownAt > d.effectiveAt ||
       d.sourceEvidenceFingerprint !== retirementDistributionSourceFingerprint(s) ||
@@ -4322,6 +4328,16 @@ const validateRetirementDistribution = (state: AuthoritativeState, key: string, 
       !bank || bank.id !== d.destinationAccountId || !["checking", "savings"].includes(bank.kind) || bank.ownerId !== (d.nativeHousehold ? d.householdId : d.personId) ||
       !retirementExact(source.cash) || !retirementExact(bank.cash)) d2Invalid("Invalid ordinary pretax retirement CASH distribution evidence");
   instant(d.effectiveAt); instant(s.publishedAt); instant(s.knownAt);
+  if (d.withholdingCredits !== undefined) {
+    const credits = d.withholdingCredits;
+    if (!d.nativeHousehold || d.allocations.length !== 0 || !Array.isArray(credits) || credits.length === 0 ||
+        new Set(credits.map(credit => credit.jurisdiction)).size !== credits.length ||
+        credits.some(credit => ![credit.instructionId, credit.authorizationId, credit.jurisdiction, credit.destinationId].every(v => typeof v === "string" && v.trim().length > 0) ||
+          credit.destinationId === d.sourceAccountId || credit.destinationId === d.destinationAccountId ||
+          !retirementExact(credit.amount) || !credit.amount.isPositive()) ||
+        !credits.reduce((sum, credit) => sum.plus(credit.amount), Money.zero(d.gross.currency)).equals(d.withholding))
+      d2Invalid("Withholding credit must match the exact native ordinary cash distribution");
+  } else if (!d.withholding.isZero()) d2Invalid("Retirement withholding requires its canonical credit instructions");
   if (d.nativeHousehold) {
     if (bank!.kind !== d.nativeHousehold.route?.accountKind) d2Invalid("Retirement destination BANK kind changed");
     qualifyNativePosting(retirementTransaction(d), d.nativeHousehold, "retirement", d.householdId, d.personId, d.destinationAccountId, "credit");
@@ -4503,7 +4519,10 @@ export const applyRetirementDistributionAtomically = (state: AuthoritativeState,
   if (d.nativeHousehold) approvedNativeRegistrations.add(registration);
   approvedRetirementRegistrations.add(registration);
   // All posting, journal and one-time inventories commit on this candidate.
-  const candidate = stageAccountingTransaction(state, transaction, registration);
+  const opening = d.withholdingCredits === undefined ? state : cloneAuthoritativeState(state);
+  for (const credit of d.withholdingCredits ?? [])
+    ensureBenefitWithholdingPosition(opening, d.destinationAccountId, credit.jurisdiction, String(d.taxYear));
+  const candidate = stageAccountingTransaction(opening, transaction, registration);
   const late = qualifyRetirement(d, context);
   if (late.status === "incomplete") return late;
   qualifyNativeRegistration(transaction, registration, context);
@@ -5077,12 +5096,13 @@ const qualifyNativePosting = (tx: AccountingTransaction, a: NativeHouseholdPosti
     if (a.route !== undefined || tx.legs.some(l => l.type === "cash")) d2Invalid("Issuer original must remain NONBANK");
   } else {
     const route = a.route;
-    const zeroNetSsa = family === "ssa" && tx.legs.every(l => l.type !== "cash");
+    const zeroNet = family === "ssa" && tx.legs.every(l => l.type !== "cash") ||
+      family === "retirement" && direction === "credit" && cash.length === 0;
     if (!route || route.version !== "household-bank-route/v1" ||
         route.personOwnerId !== undefined && !(sourceQualifiedSsa && family === "ssa" && direction === "credit" && route.personOwnerId === personId) ||
         !["checking", "savings"].includes(route.accountKind) ||
         ![route.publisherId, route.sourceId, route.revisionId, route.digest].every(householdToken) ||
-        !householdBankRouteAuthority?.qualify(route, c) || !zeroNetSsa && (cash.length !== 1 ||
+        !householdBankRouteAuthority?.qualify(route, c) || !zeroNet && (cash.length !== 1 ||
         cash[0]!.posting !== (direction === "credit" ? "debit" : "credit") || !cash[0]!.amount.isPositive()))
       d2Invalid("Native BANK direction or independently qualified route missing");
   }
@@ -5600,7 +5620,7 @@ const validateD2Posting = (state: AuthoritativeState, key: string, proof: D2Post
     if (paymentValue(r.nativeHousehold) !== paymentValue(d.nativeHousehold)) d2Invalid("Retirement native route differs");
     if (r.role !== "original" || r.operationId !== d.operationId || r.householdId !== d.householdId ||
         r.personId !== d.personId || r.bankAccountId !== d.destinationAccountId || tx.date !== d.effectiveAt ||
-        tx.type !== "retirement_cash_transfer" || !amount.equals(d.gross)) d2Invalid("Retirement posting registration differs from distribution");
+        tx.type !== "retirement_cash_transfer") d2Invalid("Retirement posting registration differs from distribution");
     expected = retirementTransaction(d).legs;
   }
   if (paymentValue(tx.legs.map(({ traceRefs: _trace, ...leg }) => leg)) !== paymentValue(expected))

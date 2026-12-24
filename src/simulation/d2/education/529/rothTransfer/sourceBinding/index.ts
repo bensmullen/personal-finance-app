@@ -43,7 +43,7 @@ export interface RothSourceBinding {
 }
 export type RothBindingCode = "INVALID_BINDING" | "ORIGINAL_UNAVAILABLE" | "ORIGINAL_CHANGED"
   | "ORIGINAL_SCOPE_MISMATCH" | "ORIGINAL_AFTER_EVENT" | "INDEPENDENT_CAPACITY_REQUIRED"
-  | "CAPACITY_USAGE_CONFLICT" | "CONTESTED_CLAIM" | "EVALUATION_INCOMPLETE";
+  | "CAPACITY_USAGE_CONFLICT" | "PRODUCER_ROLE_CONFLICT" | "CONTESTED_CLAIM" | "EVALUATION_INCOMPLETE";
 export type RothCompactCoverage = Pick<RothCoverage, "affectedOutput" | "coverage" | "diagnosticCode" | "missingFacts" | "ruleSnapshotId">;
 export type RothCompactEconomics = Pick<RothProposal, "grossAmount" | "eligibleAmount" | "excludedAmount"
   | "eligibleBasis" | "eligibleEarnings" | "excludedBasis" | "excludedEarnings"
@@ -90,6 +90,7 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
   if (input.length > 256) throw new RangeError("ROTH_BINDING_BATCH_LIMIT");
   const bindings = immutableConfiguration(input);
   const occurrences: RothBoundOccurrence[] = [], diagnostics: RothBindingResult["diagnostics"][number][] = [];
+  const finalAdmissions: (() => void)[] = [];
   // Full-batch admission includes candidates whose originals later fail. No winner by iteration order.
   const keys = (b: RothSourceBinding): string[] => [
     ["event", b.event.eventId], ["operation", b.event.operationId], ["claim", b.event.claimId],
@@ -103,6 +104,10 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
   const counts = new Map<string, number>();
   for (const b of bindings) for (const k of new Set(keys(b))) counts.set(k, (counts.get(k) ?? 0) + 1);
   const ordered = [...bindings].sort((a, b) => compare(canonicalSerialize(a), canonicalSerialize(b)));
+  const diagnose = (b: RothSourceBinding, e: unknown) => {
+    diagnostics.push({ eventId: b.event.eventId, operationId: b.event.operationId, coverage: "incomplete",
+      code: e instanceof Refused ? e.code : "INVALID_BINDING", missingPort: e instanceof Refused ? e.port : null });
+  };
   for (const b of ordered) {
     try {
       need([...Object.values(b.identity), b.event.eventId, b.event.operationId, b.event.claimId].every(id), "INVALID_BINDING");
@@ -113,8 +118,10 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
       for (const role of ["annual", "compensation"] as const) {
         if (!ports[role]) throw new Refused("INDEPENDENT_CAPACITY_REQUIRED", role);
       }
-      need(b.originals.plan.providerId !== b.originals.annual.providerId
-        && b.originals.plan.providerId !== b.originals.compensation.providerId, "INDEPENDENT_CAPACITY_REQUIRED");
+      const transactionPublishers = new Set([b.originals.plan.providerId, b.originals.trustee.providerId, b.originals.law.providerId]);
+      need(!transactionPublishers.has(b.originals.annual.providerId) && !transactionPublishers.has(b.originals.compensation.providerId),
+        "INDEPENDENT_CAPACITY_REQUIRED");
+      need(transactionPublishers.size === 3, "PRODUCER_ROLE_CONFLICT");
       const read = <K extends RothOriginalRole>(role: K): RothOriginal<K> => {
         const pin = b.originals[role], port = ports[role];
         need([pin.providerId, pin.sourceId, pin.version].every(id)
@@ -132,8 +139,8 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
         need(o.publishedAt <= o.cutoff && o.cutoff === b.event.effectiveAt, "ORIGINAL_AFTER_EVENT");
         return o;
       };
-      let evaluated: RothTransferResult;
-      let admissionFailed = false;
+      let occurrence: RothBoundOccurrence | undefined;
+      let firstFailure: { readonly error: unknown } | undefined;
       try {
         const plan = read("plan"), trustee = read("trustee"), law = read("law"), annual = read("annual"), compensation = read("compensation");
         const p = plan.payload.plan, h = plan.payload.holdings, d = trustee.payload.destination;
@@ -141,38 +148,41 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
           planId: p.planId, providerId: p.providerId, planAccountId: p.accountId, sourceAccountId: p.cashAccountId,
           holdingId: h.holdingId, destinationAccountId: d.accountId, receivingTrusteeId: d.receivingTrusteeId }), "ORIGINAL_SCOPE_MISMATCH");
         need(same(annual.payload.usage, compensation.payload.usage), "CAPACITY_USAGE_CONFLICT");
-        evaluated = propose529RothTransfers([{ ...plan.payload, ...trustee.payload, ...law.payload,
+        const evaluated = propose529RothTransfers([{ ...plan.payload, ...trustee.payload, ...law.payload,
           operationId: b.event.operationId, claimId: b.event.claimId, effectiveAt: b.event.effectiveAt,
           knownAt: b.event.effectiveAt, taxYear: b.event.taxYear,
           kind: "529_beneficiary_roth_direct_trustee_transfer", currency: p.source.currency,
           amount: trustee.payload.authorization.amount, usage: annual.payload.usage,
           annualCapacity: annual.payload.capacity, compensationCapacity: compensation.payload.capacity }]);
-      } catch (error) {
-        admissionFailed = true;
-        throw error;
-      }
-      finally {
-        // Re-read EVERY mandatory source even after another re-read fails or evaluation throws/is incomplete.
-        let race: unknown;
-        for (const role of roles) try { read(role); } catch (e) { race ??= e; }
-        if (race && !admissionFailed) throw race;
-      }
-      const proposal = evaluated.proposals[0];
-      occurrences.push({ contractVersion: "529-roth-source-binding/v1", identity: b.identity,
-        event: { eventId: b.event.eventId, operationId: b.event.operationId, claimId: b.event.claimId,
-          effectiveAt: b.event.effectiveAt, knownAt: b.event.knownAt, taxYear: b.event.taxYear },
-        originals: { plan: compactPin(b.originals.plan), trustee: compactPin(b.originals.trustee), law: compactPin(b.originals.law),
-          annual: compactPin(b.originals.annual), compensation: compactPin(b.originals.compensation) },
-        committed: false, postable: false, physicalTransfer: "not_applied",
-        capacityReservation: "incomplete", taxLiability: "incomplete", economics: proposal ? compactEconomics(proposal) : null,
-        bound: evaluated.bounds[0] ?? null,
-        coverage: evaluated.coverage.map(({ affectedOutput, coverage, diagnosticCode, missingFacts, ruleSnapshotId }) =>
-          ({ affectedOutput, coverage, diagnosticCode, missingFacts, ruleSnapshotId })) });
-      if (!proposal) throw new Refused("EVALUATION_INCOMPLETE");
+        const proposal = evaluated.proposals[0];
+        occurrence = { contractVersion: "529-roth-source-binding/v1", identity: b.identity,
+          event: { eventId: b.event.eventId, operationId: b.event.operationId, claimId: b.event.claimId,
+            effectiveAt: b.event.effectiveAt, knownAt: b.event.knownAt, taxYear: b.event.taxYear },
+          originals: { plan: compactPin(b.originals.plan), trustee: compactPin(b.originals.trustee), law: compactPin(b.originals.law),
+            annual: compactPin(b.originals.annual), compensation: compactPin(b.originals.compensation) },
+          committed: false, postable: false, physicalTransfer: "not_applied",
+          capacityReservation: "incomplete", taxLiability: "incomplete", economics: proposal ? compactEconomics(proposal) : null,
+          bound: evaluated.bounds[0] ?? null,
+          coverage: evaluated.coverage.map(({ affectedOutput, coverage, diagnosticCode, missingFacts, ruleSnapshotId }) =>
+            ({ affectedOutput, coverage, diagnosticCode, missingFacts, ruleSnapshotId })) };
+      } catch (error) { firstFailure = { error }; }
+      finalAdmissions.push(() => {
+        // Observe after initial evaluation of the entire batch, including
+        // siblings that can revoke an earlier event at their source callback.
+        // All roles are re-read even when one fails. Independent reads do
+        // not establish a cross-publisher transaction fence.
+        let failure = firstFailure;
+        for (const role of roles) try { read(role); } catch (error) { failure ??= { error }; }
+        if (failure !== undefined) diagnose(b, failure.error);
+        else if (occurrence !== undefined) {
+          occurrences.push(occurrence);
+          if (occurrence.economics === null) diagnose(b, new Refused("EVALUATION_INCOMPLETE"));
+        }
+      });
     } catch (e) {
-      diagnostics.push({ eventId: b.event.eventId, operationId: b.event.operationId, coverage: "incomplete",
-        code: e instanceof Refused ? e.code : "INVALID_BINDING", missingPort: e instanceof Refused ? e.port : null });
+      finalAdmissions.push(() => diagnose(b, e));
     }
   }
+  for (const admit of finalAdmissions) admit();
   return immutableConfiguration({ occurrences, diagnostics });
 }

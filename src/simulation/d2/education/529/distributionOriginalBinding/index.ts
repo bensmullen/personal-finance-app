@@ -3,7 +3,7 @@ import { civilDate } from "../../../../../time/index.js";
 import { Money } from "../../../../../values/index.js";
 import { canonicalSerialize } from "../../../../run.js";
 import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
-import { propose529Distribution, type EducationRequest, type EducationResult, type EducationProposal, type EducationSource } from "../index.js";
+import { propose529Distribution, type EducationRequest, type EducationProposal, type EducationSource } from "../index.js";
 import type { BindingCode, CompactEconomics, DistributionBinding, DistributionBindingResult, DistributionOriginal,
   DistributionOriginalPorts, OriginalPin, OriginalRole } from "./types.js";
 export type * from "./types.js";
@@ -51,6 +51,7 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
   const bindings = immutableConfiguration(input);
   const occurrences: DistributionBindingResult["occurrences"][number][] = [];
   const diagnostics: DistributionBindingResult["diagnostics"][number][] = [];
+  const finalAdmissions: (() => void)[] = [];
   const keys = (b: DistributionBinding): string[] => {
     const h = b.identity.householdId, t = b.identity.tuition;
     return [["event", h, b.event.eventId], ["operation", h, b.event.operationId], ["claim", h, b.event.claimId],
@@ -62,6 +63,9 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
   const counts = new Map<string, number>();
   for (const b of bindings) for (const key of new Set(keys(b))) counts.set(key, (counts.get(key) ?? 0) + 1);
   for (const b of [...bindings].sort((a, c) => compare(canonicalSerialize(a), canonicalSerialize(c)))) {
+    let reobserve: (() => void) | undefined;
+    let occurrence: DistributionBindingResult["occurrences"][number] | undefined;
+    let failure: { readonly error: unknown } | undefined;
     try {
       const i = b.identity, e = b.event, qualified = e.kind === "qualified_distribution";
       need([i.householdId, i.ownerId, i.beneficiaryId, i.planId, i.providerId, i.planAccountId,
@@ -93,6 +97,11 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
         "ORIGINAL_CHRONOLOGY_INVALID");
         observationsAt(o.payload, e.cutoff);
         return o;
+      };
+      reobserve = () => {
+        let firstFailure: { readonly error: unknown } | undefined;
+        for (const role of roles) try { read(role); } catch (error) { firstFailure ??= { error }; }
+        if (firstFailure !== undefined) throw firstFailure.error;
       };
       const plan = read("plan").payload, funding = read("funding").payload, law = read("law").payload;
       const usage = read("usage").payload, trustee = read("trustee").payload, route = read("route").payload;
@@ -188,21 +197,14 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
         plan: p, rules: law.rules, qualification: law.qualification, expense, route: r, authorization: trustee.authorization,
         usage: { at: usage.at, complete: "verified_complete", source: usage.source,
           entries: usage.entries.filter(u => u.usage.beneficiaryId === i.beneficiaryId).map(u => u.usage) } };
-      let evaluated: EducationResult;
-      try { evaluated = propose529Distribution(request); }
-      finally {
-        // Even a failed first re-read must not skip another independent source.
-        let race: unknown;
-        for (const role of roles) try { read(role); } catch (error) { race ??= error; }
-        if (race) throw race;
-      }
+      const evaluated = propose529Distribution(request);
       const originals: Partial<Record<OriginalRole, OriginalPin>> = {};
       for (const role of roles) {
         const pin = b.originals[role]!;
         originals[role] = { producerId: pin.producerId, sourceId: pin.sourceId, version: pin.version, digest: pin.digest };
       }
       const proposal = evaluated.proposals[0];
-      occurrences.push({ contractVersion: "529-distribution-original/v1",
+      occurrence = { contractVersion: "529-distribution-original/v1",
         identity: { householdId: i.householdId, ownerId: i.ownerId, beneficiaryId: i.beneficiaryId, planId: i.planId,
           providerId: i.providerId, planAccountId: i.planAccountId, sourceAccountId: i.sourceAccountId,
           destinationAccountId: i.destinationAccountId, payeeId: i.payeeId, tuition: i.tuition ? {
@@ -213,13 +215,24 @@ export function bind529DistributionOriginals(input: readonly DistributionBinding
         committed: false, postable: false, physicalDistribution: "not_applied", settlement: "incomplete",
         taxLiability: "incomplete", penalty: "incomplete", economics: proposal ? compact(proposal) : null,
         coverage: evaluated.coverage.map(({ affectedOutput, coverage, diagnosticCode, ruleSnapshotId }) =>
-          ({ affectedOutput, coverage, diagnosticCode, ruleSnapshotId })) });
-      if (!proposal) throw new Refused("EVALUATION_INCOMPLETE");
-    } catch (error) {
-      diagnostics.push({ eventId: b.event.eventId, operationId: b.event.operationId,
-        code: error instanceof Refused ? error.code : "INVALID_BINDING", missingPort: error instanceof Refused ? error.port : null,
-        coverage: "incomplete" });
-    }
+          ({ affectedOutput, coverage, diagnosticCode, ruleSnapshotId })) };
+    } catch (error) { failure = { error }; }
+    finalAdmissions.push(() => {
+      // A different event's original lookup can change an earlier event.
+      // Run the second observation pass after every initial evaluation.
+      try { reobserve?.(); } catch (error) { failure ??= { error }; }
+      if (failure === undefined && occurrence !== undefined) {
+        occurrences.push(occurrence);
+        if (occurrence.economics === null) failure = { error: new Refused("EVALUATION_INCOMPLETE") };
+      }
+      if (failure !== undefined) {
+        const { error } = failure;
+        diagnostics.push({ eventId: b.event.eventId, operationId: b.event.operationId,
+          code: error instanceof Refused ? error.code : "INVALID_BINDING", missingPort: error instanceof Refused ? error.port : null,
+          coverage: "incomplete" });
+      }
+    });
   }
+  for (const admit of finalAdmissions) admit();
   return immutableConfiguration({ occurrences, diagnostics });
 }

@@ -269,6 +269,18 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
     id: "tax", version: input.benefitPeople !== undefined ? "t1a-household-v3" : input.filingStatuses === undefined ? "t1a-household-v1" : "t1a-household-v2",
     portableCodec: input.benefitPeople !== undefined ? "household-tax/v3" : input.filingStatuses === undefined ? "household-tax/v1" : "household-tax/v2", economicInputs: Object.freeze({ ...input, catalogFingerprint: fingerprint }),
     observe: (descriptor, facts, runtime, observation) => {
+      if (descriptor.operationClass === "retirement:ordinary_distribution") {
+        const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
+        if (proof?.registration.kind !== "retirement_cash_distribution") return runtime;
+        const { distribution } = proof.registration;
+        const year = String(distribution.taxYear), prior = yearRuntime(taxRuntime(runtime), year);
+        // The custodial gross and remittance establish physical cash and tax
+        // credits. They do not establish year-closeout basis or penalty law.
+        return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([
+          taxDiagnostic("retirement_distribution_character", "Complete original annual retirement basis and effective law are required to recognize taxable distribution income.", undefined, distribution.operationId),
+          taxDiagnostic("retirement_distribution_penalty", "Effective early-distribution law and eligibility evidence are required to calculate any additional tax.", undefined, distribution.operationId),
+        ]) });
+      }
       if (input.benefitPeople !== undefined && observation && ["pension:payment", "cash_flow:ssa_medicare", "medicare_routes:ssa"].includes(descriptor.operationClass ?? "")) {
         const proof = observation.postingProofs?.[accountingTransactionId(descriptor.id)];
         const r = proof?.registration;
@@ -367,7 +379,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
         finalSettlement !== undefined && other.settlement !== undefined && (other.settlement.priority ?? 0) < (finalSettlement.priority ?? 0)
       )).map(other => other.id);
       return { descriptor: { id, domain: "tax", operationClass: instruction === undefined ? "tax:close" : "tax:payment", sequencingInstant: at,
-        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence")).map(item => item.id),
+        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence" || item.operationClass === "retirement:ordinary_distribution")).map(item => item.id),
           ...(input.domainOperations ?? []).filter(item => period.start <= item.at && item.at <= at).map(item => "domain:" + item.id), ...sameInstantBefore],
         resourceAccesses: instruction === undefined && finalSettlement === undefined ? [] : [
           ...(input.fundingPolicy?.orderedSources ?? []).map(source => ({ kind: "account_cash" as const, accountId: source.accountId, mode: "consume" as const })),

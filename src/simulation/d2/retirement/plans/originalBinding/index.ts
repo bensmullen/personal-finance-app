@@ -125,13 +125,19 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     for (const ref of l.capacities) need(laws.capacities.some(c => c.personId === l.personId && same(c.limitScope, ref.limitScope) &&
       c.ruleSnapshotId === ref.ruleSnapshotId), "INCOMPLETE_INVENTORY");
   }
-  const capacityIds = new Set(laws.capacities.map(c => capacityKey(c.personId, request.taxYear, c)));
+  const capacitiesById = new Map(laws.capacities.map(c => [capacityKey(c.personId, request.taxYear, c), c]));
+  const operationsByCapacity = new Map<string, (typeof h.operations)[number][]>();
   for (const o of h.operations) {
     civilDate(o.effectiveAt); exact(o.amount);
     need(Number(o.effectiveAt.slice(0, 4)) === request.taxYear && o.amount.isPositive() &&
       h.people.some(p => p.personId === o.personId && p.sponsorIds.includes(o.sponsorId)) && families.includes(o.family) &&
-      o.capacityKeys.length > 0 && unique(o.capacityKeys) && o.capacityKeys.every(k => capacityIds.has(k) &&
-        laws.capacities.some(c => c.personId === o.personId && capacityKey(c.personId, request.taxYear, c) === k)), "INCOMPLETE_HISTORY");
+      o.capacityKeys.length > 0 && unique(o.capacityKeys) && o.capacityKeys.every(k => capacitiesById.get(k)?.personId === o.personId),
+    "INCOMPLETE_HISTORY");
+    for (const k of o.capacityKeys) {
+      const scoped = operationsByCapacity.get(k);
+      if (scoped) scoped.push(o);
+      else operationsByCapacity.set(k, [o]);
+    }
   }
   const priorCapacities: PriorCapacity[] = [];
   for (const c of laws.capacities) {
@@ -141,15 +147,20 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     need(rows.length === 1, "INCOMPLETE_HISTORY");
     const row = rows[0]!, k = capacityKey(c.personId, request.taxYear, c);
     exact(row.used);
-    const operations = h.operations.filter(o => o.effectiveAt < request.asOf && o.capacityKeys.includes(k));
+    const committed = operationsByCapacity.get(k) ?? [];
+    const operations = committed.filter(o => o.effectiveAt < request.asOf);
     need(unique(row.operationIds) && same([...row.operationIds].sort(compare), operations.map(o => o.operationId).sort(compare)), "INCOMPLETE_HISTORY");
-    need(operations.every(o => o.personId === c.personId && o.amount.currency.equals(c.maximum.currency)) &&
+    need(committed.every(o => o.amount.currency.equals(c.maximum.currency)) &&
       row.used.currency.equals(c.maximum.currency), "INCOMPLETE_HISTORY");
     // Reconcile the authoritative itemization, not contribution/cap arithmetic.
     const total = operations.reduce((sum, o) => sum.plus(o.amount), Money.zero(c.maximum.currency));
     need(total.equals(row.used) && (operations.length === 0 ? row.evidence === "confirmed_zero" : row.evidence === "itemized_consumption"), "INCOMPLETE_HISTORY");
+    // A committed, future-dated original still occupies this year's room.
+    // The publisher's before-cutoff subtotal stays reconciled independently.
+    const reserved = committed.filter(o => o.effectiveAt >= request.asOf)
+      .reduce((sum, o) => sum.plus(o.amount), Money.zero(c.maximum.currency));
     priorCapacities.push({ personId: c.personId, taxYear: request.taxYear, limitScope: c.limitScope,
-      ruleSnapshotId: c.ruleSnapshotId, maximum: c.maximum, used: row.used,
+      ruleSnapshotId: c.ruleSnapshotId, maximum: c.maximum, used: row.used.plus(reserved),
       source: source(legal, c.ruleSnapshotId, c.effective), usageSource: source(history),
       asOf: request.asOf, completeness: "complete" });
   }

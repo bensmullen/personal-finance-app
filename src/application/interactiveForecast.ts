@@ -151,6 +151,7 @@ export const isCacheableBaseline = (status: string): status is "completed" | "in
 /** Verify transport pairing without changing the engine's financial status. */
 export const baselineResultMatchesRequest = (result: PersonalHouseholdForecastReadModel, request: HouseholdForecastRequest): boolean => {
   if (result.status === "unavailable") return true;
+  if ((result.requiresRetirementCashSourceObservation === true) !== (request.compiler.retirementCashSource !== undefined)) return false;
   try {
     validateForecastDiagnostics(result.diagnostics ?? [], [result.openingSnapshot?.outputCapabilities, ...result.points.map(point => point.outputCapabilities)],
       result.diagnosticCatalogs, result.diagnosticCatalogs ? { runId: request.runIdentity, inputFingerprint: result.diagnosticCatalogs.source.inputFingerprint } : undefined);

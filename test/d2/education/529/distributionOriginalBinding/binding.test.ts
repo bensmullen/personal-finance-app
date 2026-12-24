@@ -213,6 +213,21 @@ describe("independently runnable source negatives", () => {
 });
 
 describe("source re-read, replay and unrelated members", () => {
+  it("rechecks the paid expense after a sibling lookup withdraws it", () => {
+    const first = fixture("000"), sibling = fixture("001");
+    let withdrawn = false;
+    const ports = Object.fromEntries(allRoles.map(role => [role, (pin: { sourceId: string }) => {
+      const isFirst = pin.sourceId === first.originals[role].sourceId;
+      if (!isFirst && role === "plan") withdrawn = true;
+      const original = (isFirst ? first : sibling).originals[role];
+      return isFirst && withdrawn && role === "payment" ? { ...original, status: "withdrawn" } : original;
+    }])) as DistributionOriginalPorts;
+    const result = bind([sibling.binding, first.binding], ports);
+    expect(result.occurrences.map(row => row.event.eventId)).toEqual([sibling.binding.event.eventId]);
+    expect(result.diagnostics).toMatchObject([{ eventId: first.binding.event.eventId,
+      code: "ORIGINAL_UNAVAILABLE", missingPort: "payment" }]);
+  });
+
   it.each(allRoles)("re-reads all originals and suppresses withdrawal of %s", role => {
     const f = fixture(); let reads = 0;
     f.ports = { ...f.ports, [role]: () => { f.counts.set(role, ++reads);

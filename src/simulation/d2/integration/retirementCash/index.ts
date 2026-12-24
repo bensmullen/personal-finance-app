@@ -232,8 +232,8 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
         stamp(q.ordering.source, raw.householdId, c.actorId, c.operationId, c.effectiveAt, context);
         if (q.runId !== context.runId || !same(q.period, period) || q.source.asOf !== c.effectiveAt || q.bankSource.asOf !== c.effectiveAt)
           fail("RETIREMENT_SOURCE_UNAVAILABLE", "Exact original run, period and event cash confirmations required");
-        if (!c.withholdingAmount.isZero() || !c.netAmount.equals(c.grossAmount) || r.withholding!.instructions.some(i => !i.amount.isZero()))
-          fail("RETIREMENT_WITHHOLDING_UNSUPPORTED", "Only explicitly complete jurisdictional zero withholding can physically post");
+        if (!c.withholdingAmount.isZero() && (!compact || !householdDestination || reference !== undefined))
+          fail("RETIREMENT_WITHHOLDING_UNSUPPORTED", "Positive withholding requires a single original household withdrawal");
         if (!unique(q.reservations.map(p => p.id)) || !unique(q.ordering.after)
           || ![q.sourceCashBefore, q.bankCashBefore, ...q.reservations.map(p => p.amount)].every(exact))
           fail("RETIREMENT_LIQUIDITY_INVALID", "Exact nonnegative cash and independent unique reservations required");
@@ -281,7 +281,7 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
           // Check the final posted prefix frontier for each touched account.
           // IDs alone never license a changed event balance as an identical replay.
           for (const [account, expected] of [[source, q.sourceCashBefore.minus(c.grossAmount)],
-            [bank, q.bankCashBefore.plus(c.grossAmount)]] as const) {
+            [bank, q.bankCashBefore.plus(c.netAmount)]] as const) {
             const laterPosted = active.some(other => postedIds.has(other.operationId) && other !== c
               && [other.sourceAccountId, other.destinationAccountId].includes(account.id)
               && (other.effectiveAt > c.effectiveAt || reaches(other.operationId, c.operationId)));
@@ -292,7 +292,8 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
         }
         const traceRefs = [...new Set([...c.traceRefs, q.source.id, q.bankSource.id, q.ordering.source.id, member.source.id,
           ...q.reservations.map(p => p.source.id), c.operationId, c.authorizationId])].sort().map(id => calculationTraceRef(calculationTraceId(id)));
-        operations.push({ descriptor: { id: c.operationId, domain: "investments", operationClass: "investment_transfer",
+        operations.push({ descriptor: { id: c.operationId, domain: "investments",
+          operationClass: compact && householdDestination && reference === undefined ? "retirement:ordinary_distribution" : "investment_transfer",
           sequencingInstant: at(c.effectiveAt), dependsOn: q.ordering.after.filter(id => !postedIds.has(id)),
           resourceAccesses: [{ kind: "account_cash", accountId: source.id, mode: "consume" }, { kind: "account_cash", accountId: bank.id, mode: "produce" }], traceRefs },
         execute: candidate => {
@@ -304,9 +305,7 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             fail("RETIREMENT_STALE_BALANCE", "Execution cash must equal event confirmations and preserve pending reservations");
           if (candidate.state.identities.postedTransactionIds.includes(txId) || keys.some(key => candidate.state.identities.externalIdempotencyKeys.includes(key)))
             fail("RETIREMENT_STALE_OR_DUPLICATE", "Withdrawal identity or authorization already consumed");
-          let transaction = createAccountingTransaction({ id: txId, type: "retirement_cash_transfer", date: at(c.effectiveAt), traceRefs,
-            legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: c.grossAmount, accountId: bank.id, cashFlowClass: "investing" }),
-              createAccountingLeg({ type: "cash", posting: "credit", amount: c.grossAmount, accountId: source.id, cashFlowClass: "investing" })] });
+          let transaction: ReturnType<typeof createAccountingTransaction>;
           if (postingReference) {
             // Publisher availability is live admission authority, not immutable
             // descriptor identity. Replay fingerprints opening-period work before
@@ -332,7 +331,12 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             const reconciliation = reference ? evaluateFundedRmdSatisfaction(reference, candidate.state, context, period.end) : undefined;
             if (reconciliation?.annual?.diagnostics.some(d => ["obligation_overallocated", "transaction_overallocated"].includes(d.sourceEntityPath)))
               fail("RETIREMENT_RMD_OVERALLOCATED", "Actual historical plus new allocations exceed authenticated RMD capacity");
-          } else applyAccountingTransactionAtomically(candidate.state, transaction);
+          } else {
+            transaction = createAccountingTransaction({ id: txId, type: "retirement_cash_transfer", date: at(c.effectiveAt), traceRefs,
+              legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: c.netAmount, accountId: bank.id, cashFlowClass: "investing" }),
+                createAccountingLeg({ type: "cash", posting: "credit", amount: c.grossAmount, accountId: source.id, cashFlowClass: "investing" })] });
+            applyAccountingTransactionAtomically(candidate.state, transaction);
+          }
           for (const key of keys) registerAuthoritativeIdentity(candidate.state.identities, "externalIdempotencyKeys", key);
           if (tier === "summary") {
             const sink = new SummaryOperationSink(USD); sink.transaction(transaction);
@@ -537,7 +541,8 @@ const singleOriginalParticipants = new WeakSet<HouseholdKernelParticipant>();
 export const ownsSelectedRetirementCash = (participant: HouseholdKernelParticipant): boolean => singleOriginalParticipants.has(participant);
 
 export function admitSelectedRetirementCash(input: SelectedRetirementCashOriginal, context: RunContext) {
-  if (input.scenarioId !== context.scenarioId || input.eventAt < context.simulationStart || input.eventAt >= context.simulationEnd)
+  if (input.scenarioId !== context.scenarioId || input.eventAt < context.simulationStart || input.eventAt >= context.simulationEnd ||
+      input.eventAt > context.asOf || input.eventAt > context.dataCutoff)
     fail("RETIREMENT_SCOPE_MISMATCH", "The selected distribution must belong to the actual scenario and forecast horizon");
   const raw = readRetirementRawSource(input, context);
   if (!raw) fail("RETIREMENT_SOURCE_UNAVAILABLE", "The selected distribution requires a registered independent retirement custodian original");
@@ -555,8 +560,15 @@ export function admitSelectedRetirementCash(input: SelectedRetirementCashOrigina
     fail("RETIREMENT_SCOPE_MISMATCH", "The original must match the selected withdrawal, owner, accounts, run and date");
   const qualified = qualifyRetirementRawSource(raw, input.operationId, context);
   if (qualified.status !== "qualified")
-    fail("RETIREMENT_AUTHORIZATION_INCOMPLETE", "The original must qualify for the supported liquid, zero-withholding A4 route");
-  return raw;
+    fail("RETIREMENT_AUTHORIZATION_INCOMPLETE", "The original must qualify for the supported ordinary liquid cash distribution");
+  return { raw, distribution: qualified.distribution };
+}
+
+export function observeSelectedRetirementCashSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext): void {
+  for (const participant of participants ?? []) {
+    if (ownsSelectedRetirementCash(participant))
+      admitSelectedRetirementCash(participant.economicInputs as SelectedRetirementCashOriginal, context);
+  }
 }
 
 /** Only references cross the codec. The selected operation still goes through
@@ -577,7 +589,7 @@ export function createSelectedRetirementCashParticipant(selection: SelectedRetir
           sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
         execute: candidate => ({ ...candidate, facts: coverageFacts() }),
       }] };
-      const raw = admitSelectedRetirementCash(input, context);
+      const { raw } = admitSelectedRetirementCash(input, context);
       if (Object.values(opening.state.retirementDistributionAllocations ?? {}).some(row => row.householdId === input.householdId && row.operationId !== operationId))
         fail("RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED", "Repeating independently revocable funded distributions requires publisher history authority");
       return createInlineRetirementCashParticipant({ ...raw.cash, originalSource: input }, true).prepare(context, period, opening, work, tier);

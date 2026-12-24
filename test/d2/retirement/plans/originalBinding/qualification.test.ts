@@ -12,6 +12,26 @@ function rejected(result: BindingResult, code?: string): void {
 }
 
 describe("source qualification and hostile originals", () => {
+  it("holds future committed 401(k) usage against the shared limit without consuming governmental 457(b) room", () => {
+    const bind = (pending: string) => {
+      const s = scenario([{ family: "403b" }, { family: "federal_tsp" }, { family: "governmental_457b" }]);
+      s.edit("history", o => ({ ...o, payload: { ...o.payload, operations: [...o.payload.operations,
+        { ...o.payload.operations[0]!, operationId: "future-401k", claimId: "future-401k-claim",
+          sourceReferenceId: "future-401k-payroll", effectiveAt: civilDate("2026-12-15"), amount: money(pending) },
+      ] } }));
+      return s.run();
+    };
+    const exact = bind("980.73");
+    expect(exact.diagnostics).toEqual([]);
+    expect(exact.capacityProposals.find(row => row.limitScope.kind === "aggregate_deferral")).toMatchObject({
+      priorUsage: money("997.98"), proposedIncrement: money("2.02"), proposedUsage: money("1000"), proposedHeadroom: money("0"),
+    });
+    expect(exact.capacityProposals.find(row => row.limitScope.kind === "governmental_457")).toMatchObject({
+      priorUsage: money("0"), proposedIncrement: money("1.01"), proposedHeadroom: money("998.99"),
+    });
+    rejected(bind("980.74"), "CAPACITY_EXCEEDED");
+  });
+
   it.each(["personId", "sponsorId", "destinationAccountId", "planId"] as const)("rejects a wrong funding %s", field => {
     const s = scenario();
     s.edit("funding", o => ({ ...o, payload: { authorizations: o.payload.authorizations.map((a, i) => i ? a : { ...a, [field]: "wrong" }) } }));

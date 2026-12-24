@@ -42,7 +42,8 @@ import {
 } from "../simulation/run.js";
 import type { CalculationTraceRef } from "../lineage/index.js";
 import { mergeTraceRefs, createReplayTraceAnchor, resolveReplayTraceAnchors } from "../lineage/index.js";
-import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact, registerModeledPayrollReplayAuthority, hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, hasBoundRetirementCash, type ModeledPayrollReplayBasis } from "../simulation/r3/replayArtifact.js";
+import { createHouseholdRetirementCashParticipant, retirementCashSelection } from "./compiler/retirementSources.js";
 import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
 import { selectScenario } from "./compiler/scenarioSelection.js";
 import { observeFsaCashRunSources, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../simulation/d2/integration/fsaCash/index.js";
@@ -96,6 +97,7 @@ type HouseholdDiagnostic = ForecastDiagnostic<ValidationIssue | CapabilityDiagno
 export interface PersonalHouseholdSessionExecutionConfiguration {
   readonly fsaCashSource?: FsaCashRunReference;
   readonly fixedIncomeSources?: HouseholdProjectionCompilerRequest["fixedIncomeSources"];
+  readonly retirementCashSource?: HouseholdProjectionCompilerRequest["retirementCashSource"];
   readonly benefitSources?: HouseholdProjectionCompilerRequest["benefitSources"];
   readonly openingMode?: HouseholdProjectionCompilerRequest["openingMode"];
   readonly forecastLawPolicy?: "projected_current_law";
@@ -130,7 +132,8 @@ export const createHouseholdForecastRequest = (
   );
   const common = {
     baseCurrency: configuration.baseCurrency,
-    asOf: configuration.openingMode === "b1-historical-opening/v1" || configuration.fixedIncomeSources?.length ? configuration.simulationStart : configuration.asOf,
+    asOf: configuration.openingMode === "b1-historical-opening/v1" || configuration.fixedIncomeSources?.length || configuration.retirementCashSource !== undefined
+      ? configuration.simulationStart : configuration.asOf,
     simulationStart: configuration.simulationStart,
     simulationEnd: configuration.simulationEnd,
     months,
@@ -145,6 +148,7 @@ export const createHouseholdForecastRequest = (
     compiler: Object.freeze({
       ...(configuration.fsaCashSource === undefined ? {} : { fsaCashSource: immutableConfiguration(configuration.fsaCashSource) }),
       ...(configuration.fixedIncomeSources === undefined ? {} : { fixedIncomeSources: immutableConfiguration(configuration.fixedIncomeSources) }),
+      ...(configuration.retirementCashSource === undefined ? {} : { retirementCashSource: retirementCashSelection(configuration.retirementCashSource) }),
       ...(configuration.benefitSources === undefined ? {} : { benefitSources: immutableConfiguration(configuration.benefitSources) }),
       ...(configuration.openingMode === undefined ? {} : { openingMode: configuration.openingMode }),
       ...(configuration.forecastLawPolicy === undefined ? {} : { forecastLawPolicy: configuration.forecastLawPolicy }),
@@ -205,6 +209,7 @@ const atMidnight = (date: string) => `${date}T00:00:00.000Z`;
 function validateForecastBoundary(compiler: HouseholdProjectionCompilerRequest, run: ForecastTemplate): void {
   const historical = compiler.openingMode === "b1-historical-opening/v1";
   const fixedIncome = (compiler.fixedIncomeSources?.length ?? 0) > 0;
+  const retirementCash = compiler.retirementCashSource !== undefined;
   const boundaries = [compiler.cashFlow, compiler.investments, compiler.liabilities].filter(item => item !== undefined);
   if (boundaries.length === 0 || boundaries.some(item => atMidnight(item.simulationStart) !== run.simulationStart ||
       atMidnight(item.simulationEnd) !== run.simulationEnd || item.baseCurrency !== run.baseCurrency.code)) {
@@ -220,7 +225,10 @@ function validateForecastBoundary(compiler: HouseholdProjectionCompilerRequest, 
   if (fixedIncome && boundaries.some(item => item.asOf === undefined || atMidnight(item.asOf) !== run.simulationStart))
     throw new ValidationError({ severity: "error", code: "FIXED_INCOME_AUTHORED_OPENING_REQUIRED", entityType: "household_projection",
       message: "Fixed-income original settlement requires explicitly authored canonical balances at the simulation opening." });
-  if (!historical && !fixedIncome && boundaries.some(item => item.asOf !== undefined && atMidnight(item.asOf) !== run.asOf)) {
+  if (retirementCash && boundaries.some(item => item.asOf === undefined || atMidnight(item.asOf) !== run.simulationStart))
+    throw new ValidationError({ severity: "error", code: "RETIREMENT_AUTHORED_OPENING_REQUIRED", entityType: "household_projection",
+      message: "Selected retirement cash requires independently reconciled canonical balances at simulation opening." });
+  if (!historical && !fixedIncome && !retirementCash && boundaries.some(item => item.asOf !== undefined && atMidnight(item.asOf) !== run.asOf)) {
     throw new ValidationError({ severity: "error", code: "HOUSEHOLD_AS_OF_MISMATCH", entityType: "household_projection",
       message: "Household asOf must match every participating compiler boundary." });
   }
@@ -268,6 +276,12 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
   };
   let executable = compiler.fsaCashSource === undefined ? withDebt
     : bindFsaCashForRun(model, compiler.fsaCashSource, withDebt, createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }), selectedFsaRun);
+  if (compiler.retirementCashSource !== undefined) {
+    const { participant, creditPositions } = createHouseholdRetirementCashParticipant(model, executable.reconciledOpeningState, compiler.retirementCashSource,
+      createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }));
+    executable = { ...executable, participants: [...(executable.participants ?? []), participant],
+      nonInvestmentPositionIds: [...new Set([...(executable.nonInvestmentPositionIds ?? []), ...creditPositions])].sort() };
+  }
   if (compiler.fixedIncomeSources?.length) {
     const selections = compiler.fixedIncomeSources;
     const state = cloneAuthoritativeState(executable.reconciledOpeningState);
@@ -383,7 +397,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
   if (!model?.objects || !payload || !payload.request?.compiler ||
     payload.modelFingerprint !== modeledPayrollKey(model) || payload.contextFingerprint !== modeledPayrollKey(context) ||
-    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined && payload.request.compiler.benefitSources === undefined && !payload.request.compiler.fixedIncomeSources?.length) || payload.manifest.length > 1200 ||
+    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined && payload.request.compiler.benefitSources === undefined && !payload.request.compiler.fixedIncomeSources?.length && payload.request.compiler.retirementCashSource === undefined) || payload.manifest.length > 1200 ||
     canonicalSerialize(payload.manifest) !== canonicalSerialize(payrollManifest(executable)) ||
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
@@ -583,6 +597,7 @@ export type PersonalHouseholdForecastReadModel =
       readonly requiresHealthSourceObservation?: true;
       readonly requiresBenefitSourceObservation?: true;
       readonly requiresFixedIncomeSourceObservation?: true;
+      readonly requiresRetirementCashSourceObservation?: true;
       readonly projectedLaw?: CompiledHouseholdProjection["projectedLaw"];
       readonly diagnosticCatalogs?: ForecastCatalogTable;
       readonly points: readonly HouseholdForecastPoint[];
@@ -1102,6 +1117,7 @@ const toReadModel = (
     ...(result.replay.kernel.executable.participants?.some(ownsRunBoundFsaCash) ? { requiresHealthSourceObservation: true as const } : {}),
     ...(hasBoundRetirementBenefits(result.replay.kernel.executable) ? { requiresBenefitSourceObservation: true as const } : {}),
     ...(hasBoundFixedIncome(result.replay.kernel.executable) ? { requiresFixedIncomeSourceObservation: true as const } : {}),
+    ...(hasBoundRetirementCash(result.replay.kernel.executable) ? { requiresRetirementCashSourceObservation: true as const } : {}),
     diagnosticCatalogs: transport.table(),
     requestedHorizon: result.requestedHorizon,
     ...(result.reachedThrough === undefined
@@ -1281,9 +1297,10 @@ const executeInternal = (
     const result = runHouseholdForecastSummary({ kernel, overlay: executable, runContext: context }, observer);
     const manifest = payrollManifest(executable);
     const boundDebt = hasBoundConsumerDebt(executable);
-    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt && compiler.fsaCashSource === undefined && compiler.benefitSources === undefined && !compiler.fixedIncomeSources?.length ? undefined : immutableConfiguration({
+    const modeledPayroll: ModeledPayrollReplayBasis | undefined = manifest.length === 0 && !boundDebt && compiler.fsaCashSource === undefined && compiler.benefitSources === undefined && !compiler.fixedIncomeSources?.length && compiler.retirementCashSource === undefined ? undefined : immutableConfiguration({
       version: boundDebt ? "b1-household-model-replay/v1" : compiler.fsaCashSource !== undefined ? "health-household-model-replay/v1"
-        : compiler.benefitSources !== undefined ? "benefit-household-model-replay/v1" : compiler.fixedIncomeSources?.length ? "fixed-income-household-model-replay/v1" : "modeled-payroll-replay/v1",
+        : compiler.benefitSources !== undefined ? "benefit-household-model-replay/v1" : compiler.fixedIncomeSources?.length ? "fixed-income-household-model-replay/v1"
+        : compiler.retirementCashSource !== undefined ? "retirement-cash-household-model-replay/v1" : "modeled-payroll-replay/v1",
       issuer: "application-household/v1", payload: {
         modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler },
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,

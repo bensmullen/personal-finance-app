@@ -23,6 +23,7 @@ import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simul
 import type { HouseholdKernelParticipant } from "../../simulation/householdExecution.js";
 import type { HouseholdPensionSelection } from "../../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
 import type { FixedIncomeSelection } from "../../simulation/d2/fixedIncome/settlementQualification.js";
+import type { SelectedRetirementCashOriginal } from "../../simulation/d2/integration/retirementCash/index.js";
 import type { NativeSsaMedicareOccurrence } from "../../simulation/d2/integration/ssaMedicare/index.js";
 import type { SsaOriginalPin } from "../../simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
 import type { MixedMedicareRouteConfiguration } from "../../simulation/d2/integration/medicareRoutes/index.js";
@@ -33,6 +34,7 @@ import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canoni
 export interface HouseholdProjectionCompilerRequest {
   readonly fsaCashSource?: FsaCashRunReference;
   readonly fixedIncomeSources?: readonly FixedIncomeSelection[];
+  readonly retirementCashSource?: SelectedRetirementCashOriginal;
   readonly benefitSources?: {
     readonly pension?: HouseholdPensionSelection["claims"];
     readonly ssa?: readonly NativeSsaMedicareOccurrence[];
@@ -275,7 +277,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
-      request.fsaCashSource !== undefined || request.benefitSources !== undefined || fixedIncomeSelections.length > 0 ||
+      request.fsaCashSource !== undefined || request.benefitSources !== undefined || request.retirementCashSource !== undefined || fixedIncomeSelections.length > 0 ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {
@@ -283,13 +285,16 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         return id !== undefined && activeOwner(model, row, scope.value, "Asset", id);
       })))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
-  const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [["cashFlow", "cash flow", inScope("Income") || inScope("Expense")], ["investments", "investments", inScope("Investment")], ["liabilities", "liabilities", inScope("Liability")]];
+  const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [
+    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined],
+    ["investments", "investments", inScope("Investment") || request.retirementCashSource !== undefined],
+    ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
   if (missing.length) return unsupported(missing);
   const results = [
     request.cashFlow === undefined ? undefined : compileHouseholdCashFlow(model, request.cashFlow),
     request.investments === undefined ? undefined : compileInvestments(model, { ...request.investments,
-      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }),
+      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource?.sourceAccountId),
     request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");
@@ -326,7 +331,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         source.scenarioId === liabilities.value.scenarioIdentity && liabilities.value.openingState.liabilities[source.liabilityId] !== undefined)))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires independently addressed B1 liabilities and associated opening cash.");
   const tax = compileHouseholdTax(model, { ...request.tax, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
-    ...(request.benefitSources === undefined && fixedIncomeSelections.length === 0 ? {} : { benefitSources: true as const }),
+    ...(request.benefitSources === undefined && fixedIncomeSelections.length === 0 && request.retirementCashSource === undefined ? {} : { benefitSources: true as const }),
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     ...(request.forecastLawPolicy === "projected_current_law" ? { projectedCurrentLawThrough: firstBoundary.simulationEnd } : {}) });
   if (tax.status !== "compiled") return tax;

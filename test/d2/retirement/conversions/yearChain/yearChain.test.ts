@@ -35,7 +35,7 @@ describe("independently qualified original-only IRA basis year chain", () => {
     const calls: number[] = [], p = provider(facts), before = JSON.stringify(input);
     const result = evaluateIraBasisYearChain(input, { ...p, lookupOriginalReturn(q) { calls.push(q.taxYear); return p.lookupOriginalReturn(q); } });
     expect(result.coverage).toBe("conditional");
-    expect(calls).toEqual([2025, 2026, 2027, 2028]);
+    expect(calls).toEqual([2025, 2026, 2027, 2028, 2025, 2026, 2027, 2028]);
     // 200 * 100 / 1000 = 20; 180 * 100 / 1000 = 18;
     // min(162, 200) * 200 / 200 = 162, exhausting basis.
     expect(result.years.map(y => {
@@ -83,6 +83,24 @@ describe("independently qualified original-only IRA basis year chain", () => {
     const result = evaluateIraBasisYearChain(input, provider(facts.slice(0, 3)));
     const complete = evaluateIraBasisYearChain(input, provider(facts));
     expect(result.years.slice(0, 2)).toEqual(complete.years.slice(0, 2));
+  });
+
+  it("invalidates only the affected annual prefix and dependent years when a previously read original is revoked", () => {
+    const { input, facts } = fixture(), p = provider(facts);
+    const calls: number[] = [];
+    let revoked = false;
+    const result = evaluateIraBasisYearChain(input, { ...p, lookupOriginalReturn(q) {
+      calls.push(q.taxYear);
+      const fact = p.lookupOriginalReturn(q);
+      if (q.taxYear === 2028) revoked = true;
+      return fact && revoked && q.taxYear === 2027 ? { ...fact, originalStatus: "revoked" } : fact;
+    } });
+    expect(result.coverage).toBe("incomplete");
+    expect(result.years[0]?.details?.taxable).toEqual(money("80"));
+    expect(result.years.slice(1).map(row => [row.reasons, row.details])).toEqual([
+      [["ORIGINAL_HISTORY_CHANGED"], null], [["DEPENDENT_YEAR_INCOMPLETE"], null],
+    ]);
+    expect(calls).toEqual([2025, 2026, 2027, 2028, 2025, 2026, 2027, 2028]);
   });
 
   it("rejects original/amended/unknown and revision relationships independently of user flags", () => {

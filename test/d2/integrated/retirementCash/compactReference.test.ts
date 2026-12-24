@@ -8,14 +8,130 @@ import { money } from "../../../../src/values/index.js";
 import { instant } from "../../../../src/time/index.js";
 import { sha256 } from "../../../../src/rules/tax/t1b/contentIdentity.js";
 import { attachRetirementCash, createRetirementCashParticipant, createReferencedRetirementCashParticipant,
-  evaluateFundedRmdSatisfaction, type FundedRetirementCashReferences } from "../../../../src/simulation/d2/integration/retirementCash/index.js";
+  createSelectedRetirementCashParticipant, evaluateFundedRmdSatisfaction, type FundedRetirementCashReferences } from "../../../../src/simulation/d2/integration/retirementCash/index.js";
 import { retirementRawSourceDigest, qualifyRetirementRecordedSource, type RetirementRawSource } from "../../../../src/simulation/d2/integration/retirementCash/source.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel, replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
-import { funded, sources } from "./fundedScenario.js";
+import { funded, ordinaryHouseholdModel, publishOrdinaryWithdrawal, sources } from "./fundedScenario.js";
 import { fixture, ids } from "./scenario.js";
+import { taxBalanceIds } from "../../../../src/state/index.js";
+import { runCompiledHouseholdProjection as runReference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
+
+describe("Single independently sourced ordinary retirement distribution", () => {
+  it.each([
+    { withheld: "19.81", bank: "677.82", net: "477.82" },
+    { withheld: "0", bank: "697.63", net: "497.63" },
+    { withheld: "497.63", bank: "200", net: "0" },
+  ])("posts literal gross, net and credit cents for withholding $withheld", ({ withheld, bank, net }) => {
+    const opening = fixture().state;
+    const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
+      [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
+    const { selection, raw } = publishOrdinaryWithdrawal(f, `literal-withholding:${withheld}`, { withholding: withheld });
+    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createSelectedRetirementCashParticipant(selection)] });
+    const request = { kernel, runContext: f.context, resultTier: "detail" as const };
+    try {
+      const result = runHouseholdKernel(request);
+      const reference = runReference({ compiled: kernel.executable, runContext: f.context });
+      expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+      expect(result.state).toEqual(reference.state);
+      expect(result.periods[0]!.transactions).toEqual(reference.periods[0]!.transactions);
+      const journal = Object.values(result.state.retirementDistributionAllocations ?? {});
+      expect(journal).toMatchObject([{ gross: money("497.63"), netBank: money(net),
+        withholding: money(withheld), allocations: [], rmdSatisfaction: "not_applied", tax: "incomplete" }]);
+      expect(result.state.accounts[ids.ira]!.cash).toEqual(money("502.37"));
+      expect(result.state.accounts[ids.bank]!.cash).toEqual(money(bank));
+      const creditId = taxBalanceIds("US:FEDERAL", "2026").creditPositionId;
+      expect(result.state.positions[creditId]?.carryingValue ?? money("0")).toEqual(money(withheld));
+      expect(result.periods[0]!.statements.income).toEqual(money("0"));
+      sources.delete(raw.sourceId);
+      expect(() => runHouseholdKernel(request)).toThrow(/independent retirement custodian original/);
+    } finally { sources.delete(raw.sourceId); }
+  });
+
+  it("preserves the entire prefix after a one-cent mismatch in the authorized cash frontier", () => {
+    const opening = fixture().state;
+    const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
+      [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
+    const { selection, raw } = publishOrdinaryWithdrawal(f, "ordinary-cent-mismatch", { sourceCashBefore: "999.99" });
+    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createSelectedRetirementCashParticipant(selection)] });
+    try {
+      const result = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+      expect(result.periods).toEqual([]);
+      expect(result.diagnostics.map(diagnostic => diagnostic.code)).toContain("RETIREMENT_STALE_BALANCE");
+      expect(result.state).toEqual(f.state);
+    } finally { sources.delete(raw.sourceId); }
+  });
+
+  it.each([1, 12, 24])("keeps one pinned original through a %i-month application forecast and portable replay", months => {
+    const { model, request, raw } = ordinaryHouseholdModel(months);
+    const baseline: ForecastWorkerRequest = { operation: "baseline_forecast", model, request, requestId: 1,
+      fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: {
+        runId: request.runIdentity, dataClassification: "synthetic", executionLocation: "browser_worker", cacheState: "miss", modelCounts: {},
+      } };
+    const directory = mkdtempSync(join(tmpdir(), "pfm-ordinary-retirement-"));
+    try {
+      const response = executeForecastWorkerRequest(baseline, { now: () => 0 });
+      expect(response.outcome, JSON.stringify(response)).toBe("result");
+      if (response.outcome !== "result" || !("scope" in response.result) || response.result.status === "unavailable")
+        throw new Error(JSON.stringify(response));
+      const { points, diagnosticCatalogs } = response.result;
+      expect(points).toHaveLength(months);
+      expect(points[0]!.netWorth.amount).toBe("1200");
+      expect(response.result.requiresRetirementCashSourceObservation).toBe(true);
+      const basis = householdEvidenceProof(points)!;
+      expect(basis.encoded).not.toContain("Synthetic evidence only; not statutory law");
+      for (const field of ["sourceCashBefore", "complete_external_reservations", "priorOperationIds"])
+        expect(basis.encoded).not.toContain(field);
+      const evidence: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 2, fingerprint: baseline.fingerprint,
+        startIndex: 0, points: [points[0]!], source: { model, basis, ...(diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs }) } };
+      const expected = [{ gross: "497.63", net: "477.82", withholding: "19.81" }];
+      const warm = executeForecastWorkerRequest(evidence, { now: () => 0 });
+      expect(warm).toMatchObject({ outcome: "result", detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } });
+      if (months !== 1) {
+        const finalEvidence = { ...evidence, startIndex: months - 1, points: [points.at(-1)!] };
+        expect(executeForecastWorkerRequest(finalEvidence, { now: () => 0 })).toMatchObject({ outcome: "result" });
+        return;
+      }
+      const path = join(directory, "payload.json");
+      // A fresh worker restores the transported evidence before receiving a
+      // baseline. This exercises fresh monthly admission as well as baseline.
+      writeFileSync(path, JSON.stringify({ months, requests: [evidence, baseline] }));
+      for (const mode of ["present", "absent"]) {
+        const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+          fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
+          env: { ...process.env, PFM_RETIREMENT_CASH_TEST_PAYLOAD: path, PFM_ORDINARY_RETIREMENT_WORKER: mode } });
+        expect(child.error).toBeUndefined();
+        expect(child.status, child.stderr).toBe(0);
+        const responses = JSON.parse(child.stdout);
+        if (mode === "present") {
+          expect(responses.filter((event: { outcome: string }) => event.outcome !== "progress")).toMatchObject([
+            { outcome: "result", detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } },
+            { outcome: "result", result: { requiresRetirementCashSourceObservation: true } },
+          ]);
+        } else expect(responses).toMatchObject([{ outcome: "error" },
+          { outcome: "result", result: { status: "unavailable", diagnostics: [expect.objectContaining({ code: "RETIREMENT_SOURCE_UNAVAILABLE" })] } }]);
+      }
+      const phases: string[] = [];
+      const revoked = executeForecastWorkerRequest(evidence, { now: () => 0 }, event => {
+        if (event.outcome !== "progress") return;
+        phases.push(event.phase);
+        if (event.phase === "source_bound") sources.delete(raw.sourceId);
+      });
+      expect(phases).toContain("source_bound");
+      expect(phases).not.toContain("projected");
+      expect(revoked).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+      sources.delete(raw.sourceId);
+    }
+  }, 40_000);
+});
 
 // Independent pre-migration normalization, retained to verify the original proof.
 const originalWitness = (value: unknown): unknown => {

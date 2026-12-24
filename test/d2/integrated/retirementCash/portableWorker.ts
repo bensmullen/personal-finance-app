@@ -1,5 +1,5 @@
-// A new process explicitly imports the opt-in participant's registered codec.
-// No shared replay composition file is modified for this scoped integration.
+// A new process loads the historical codecs and independently installs the
+// selected synthetic books before the worker receives forecast transport.
 import "../../../../src/simulation/d2/integration/retirementCash/index.js";
 import { readFileSync } from "node:fs";
 import { restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
@@ -8,11 +8,24 @@ import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { instant } from "../../../../src/time/index.js";
 import { attachRetirementCash, evaluateFundedRmdSatisfaction } from "../../../../src/simulation/d2/integration/retirementCash/index.js";
 import { readRetirementRawSource, qualifyRetirementRawSource } from "../../../../src/simulation/d2/integration/retirementCash/source.js";
-import { funded, sources } from "./fundedScenario.js";
+import { funded, ordinaryHouseholdModel, sources } from "./fundedScenario.js";
 import { fixture } from "./scenario.js";
 import { expectRetirementReplayRejection } from "../jointHousehold/sourceHistoryEfficiency/retirementReplayRejection.js";
 const path = process.env.PFM_RETIREMENT_CASH_TEST_PAYLOAD;
 if (!path) throw new Error("RETIREMENT_CASH_TEST_PAYLOAD_MISSING");
+const ordinary = process.env.PFM_ORDINARY_RETIREMENT_WORKER;
+if (ordinary !== undefined) {
+  const { months, requests } = JSON.parse(readFileSync(path, "utf8"));
+  if (ordinary === "present") ordinaryHouseholdModel(months);
+  const responses: unknown[] = [];
+  const worker = globalThis as unknown as { onmessage: (event: { data: unknown }) => void;
+    postMessage(response: unknown): void };
+  worker.postMessage = response => responses.push(response);
+  await import("../../../../ui/forecast/household.worker.js");
+  for (const data of requests) worker.onmessage({ data });
+  process.stdout.write(JSON.stringify(responses));
+  process.exit(0);
+}
 const planEnvironment = process.env.PFM_RETIREMENT_CASH_TEST_PLAN;
 // Existing positive launchers can supply documentary plan inputs alongside the artifact.
 const legacy = planEnvironment === undefined ? JSON.parse(readFileSync(path, "utf8")) : undefined;

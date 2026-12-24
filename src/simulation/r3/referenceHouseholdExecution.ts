@@ -15,6 +15,7 @@ import { assertFsaCashFactoryIdentity, observeFsaCashRunSources, ownsFsaCashPart
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { assertHouseholdFixedIncomeOperationOwner, observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "../d2/integration/ssaMedicare/nonpaymentObservation.js";
+import { observeSelectedRetirementCashSources, ownsSelectedRetirementCash } from "../d2/integration/retirementCash/index.js";
 import { assertIssuerCardMinimumOwner, issuerCardMinimumEvidence, revolvingDebtBalances } from "../d2/integration/b1Shared/execution.js";
 import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
   prepareMixedMedicareOperations } from "../d2/integration/medicareRoutes/execution.js";
@@ -429,7 +430,7 @@ const runCompiledHouseholdProjectionInternal = (
   const observeBoundDebt = hasBoundConsumerDebt({ ...compiled,
     participants: [...(compiled.participants ?? []), ...(request.participants ?? [])] });
   const requestedParticipants = [...(compiled.participants ?? []), ...(request.participants ?? [])];
-  const observeBenefits = requestedParticipants.some(participant => ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
+  const observeBenefits = requestedParticipants.some(participant => ownsSelectedRetirementCash(participant) || ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
     (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
@@ -440,6 +441,7 @@ const runCompiledHouseholdProjectionInternal = (
       observeHouseholdFixedIncomeSources(requestedParticipants, runContext, state);
     }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
+    observeSelectedRetirementCashSources(requestedParticipants, runContext);
   };
   let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease(observeCommittedDebt);
@@ -497,7 +499,7 @@ const runCompiledHouseholdProjectionInternal = (
   const { verifyCommitted: verifyCommittedPremiums } = planPremiumGuardDispatch(participants,
     compiled.cashFlowInput?.expenses ?? [], compiled.cashFlowInput?.householdId, () => {}, false);
   const ownsBenefit = (participant: HouseholdKernelParticipant) =>
-    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant);
+    ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant) || ownsSelectedRetirementCash(participant);
   const hasBenefitWork = participants.some(ownsBenefit);
   const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork);
   const additional = medicare === undefined ? participants.filter(participant =>
@@ -600,7 +602,8 @@ const runCompiledHouseholdProjectionInternal = (
       try {
         const prepare = () => participant.prepare(periodContext, period, input,
           hasBenefitWork && isCanonicalTaxParticipant(participant) ? [...work, ...[...extensions.values()].map(operation => operation.descriptor).filter(descriptor =>
-            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" || descriptor.operationClass === "fixed_income:occurrence")] : work, "detail");
+            descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" ||
+            descriptor.operationClass === "fixed_income:occurrence" || descriptor.operationClass === "retirement:ordinary_distribution")] : work, "detail");
         const prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
         if (prepared.id !== participant.id) throw new Error("HOUSEHOLD_PARTICIPANT_MISMATCH");
         assertHouseholdFixedIncomeOperationOwner(participant, prepared);
@@ -1523,5 +1526,6 @@ export const runCompiledHouseholdProjection = (
   // the same transactions before making the independent outward reads.
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [], request.compiled.cashFlowInput?.householdId).verify();
+  observeSelectedRetirementCashSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   return result;
 };

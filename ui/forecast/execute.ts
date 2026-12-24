@@ -31,7 +31,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
       if (response.result.requiresConsumerDebtObservation || response.result.requiresHealthSourceObservation || response.result.requiresBenefitSourceObservation ||
-          response.result.requiresFixedIncomeSourceObservation) generatedSourceBasis = generatedBasis;
+          response.result.requiresFixedIncomeSourceObservation || response.result.requiresRetirementCashSourceObservation) generatedSourceBasis = generatedBasis;
     }
     return response;
   }

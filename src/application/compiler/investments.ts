@@ -351,6 +351,8 @@ const occurrences = (
 export const compileInvestments = (
   model: PortableModelEnvelope,
   request: InvestmentCompilerRequest,
+  /** An explicitly selected liquid retirement source may hold no positions. */
+  retirementCashAccountId?: string,
 ): CompileResult<CompiledInvestments> => {
   const preflight = preflightCanonicalCollections(model, [
     "Household",
@@ -1102,6 +1104,14 @@ export const compileInvestments = (
     );
 
   const accountStates: AuthoritativeState["accounts"] = {};
+  if (retirementCashAccountId !== undefined) {
+    const id = retirementCashAccountId;
+    const account = accounts.get(id);
+    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
+        String(account.owner_id).toLowerCase() !== ownerId)
+      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
+    referencedAccountIds.add(id);
+  }
   for (const id of [...referencedAccountIds].sort()) {
     const account = accounts.get(id)!;
     if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))

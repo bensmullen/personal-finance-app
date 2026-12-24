@@ -1,7 +1,7 @@
-import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../accounting/index.js";
+import { accountingTransactionId } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { calculationTraceId } from "../../../../lineage/index.js";
-import { registerHouseholdEconomicOriginalAuthority, registerRetirementDistributionSourceAuthority, retirementDistributionSourceFingerprint,
+import { registerHouseholdEconomicOriginalAuthority, registerRetirementDistributionSourceAuthority, retirementDistributionSourceFingerprint, retirementDistributionTransaction,
   type AuthoritativeState, type D2SettlementSourceContext, type RetirementDistributionRecord, type RetirementSourceQualification } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { DecimalAmount, Money, USD } from "../../../../values/index.js";
@@ -131,10 +131,7 @@ export function registerRetirementRawSourcePort(port: RetirementRawSourcePort): 
       if (!result || result.status !== "qualified") return undefined;
       const d = result.distribution, attachment = d.nativeHousehold;
       if (!attachment || !same(attachment.context, context) || !same(attachment.originals[0]!.original, ref)) return undefined;
-      return { witness: attachment.originals[0]!, context, requiredFamilies: ["retirement"],
-        transaction: createAccountingTransaction({ id: d.transactionId, type: "retirement_cash_transfer", date: d.effectiveAt,
-          legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: d.netBank, accountId: d.destinationAccountId, cashFlowClass: "investing" }),
-            createAccountingLeg({ type: "cash", posting: "credit", amount: d.gross, accountId: d.sourceAccountId, cashFlowClass: "investing" })] }) };
+      return { witness: attachment.originals[0]!, context, requiredFamilies: ["retirement"], transaction: retirementDistributionTransaction(d) };
     } catch { return undefined; }
   } });
 }
@@ -213,7 +210,12 @@ function rebuildRetirementDistribution(raw: RetirementRawSource, operationId: st
   const clock = availability[0]!;
   instant(clock.publishedAt); instant(clock.knownAt);
   if (clock.publishedAt > clock.knownAt || clock.knownAt > at(c.effectiveAt) || clock.knownAt > context.dataCutoff
-    || clock.knownAt > context.asOf || !c.withholdingAmount.isZero() || !c.grossAmount.equals(c.netAmount)) return incomplete;
+    || clock.knownAt > context.asOf) return incomplete;
+  const withholdingCredits = c.intents.flatMap(intent => intent.kind === "withheld_tax_advance_payment_credit" && intent.amount.isPositive()
+    ? [{ instructionId: intent.instructionId!, authorizationId: intent.authorizationId, jurisdiction: intent.jurisdiction!,
+      destinationId: intent.resourceId, amount: intent.amount }] : []);
+  if (withholdingCredits.length > 0 && (!plainHousehold || legacy || raw.cash.withdrawals.requests.length !== 1 ||
+      raw.priorOperationIds.length !== 0)) return incomplete;
   const account = raw.cash.withdrawals.cash.find(a => a.accountId === c.sourceAccountId);
   if (!account || account.instrumentFamily === "roth_ira" || !account.liquidity) return incomplete;
   const member = raw.cash.members.filter(m => m.personId === c.actorId);
@@ -277,6 +279,7 @@ function rebuildRetirementDistribution(raw: RetirementRawSource, operationId: st
     sourceAccountId: domainId("account", c.sourceAccountId), destinationAccountId: domainId("account", c.destinationAccountId),
     effectiveAt: at(c.effectiveAt), taxYear: Number(c.effectiveAt.slice(0, 4)), gross: c.grossAmount,
     netBank: c.netAmount, withholding: c.withholdingAmount, instrumentFamily: account.instrumentFamily, taxBucket: "pretax", beneficiaryId: null,
+    ...(withholdingCredits.length === 0 ? {} : { withholdingCredits }),
     distributionKind: "ordinary_cash", source, sourceEvidenceFingerprint: retirementDistributionSourceFingerprint(source),
     traceIds: [...new Set([...c.traceRefs, ...rows.flatMap(row => row.traceRefs), q.source.id, q.bankSource.id, q.ordering.source.id,
       ...raw.cash.members.map(m => m.source.id)])].sort().map(calculationTraceId), allocations, rmdSatisfaction: "not_applied", tax: "incomplete" }) };
