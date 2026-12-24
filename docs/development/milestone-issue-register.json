@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-23",
+  "as_of": "2026-12-24",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -106,6 +106,13 @@
         249,
         322,
         466
+      ]
+    },
+    "NATIVE_GOAL_CI": {
+      "stage": "Native Codex Goal CI and managed-review continuation qualification",
+      "blocking_transition": "The original #475 native-only same-session Goal, exact-head selected CI and managed Code Review loop with at most three combined repairs must be independently accepted, merged and proven on the installed runtime before opt-in product-task activation. #466 custom observer remains PAUSED and is not a dependency. No D2/R11 product milestone depends on framework activation.",
+      "required_issue_numbers": [
+        475
       ]
     },
     "CI_OPTIMIZATION": {
@@ -1460,6 +1467,20 @@
         "PFA-TAX-015"
       ],
       "scope": "Disjoint test-only S8-5B evidence on accepted merged A1/B1/B2/C1–C3 and genuinely supported existing retirement/529, source-to-posting/tax/reference/replay/worker and bounded growth. Final S8-5B after #469 and #470 accepted merges remains #149, with #350 and #120 mandatory."
+    },
+    {
+      "issue_number": 475,
+      "owner_stage": "native-codex-goal-ci-review-three-repair-qualification",
+      "blocking_gate": "NATIVE_GOAL_CI",
+      "depends_on": [
+        322
+      ],
+      "spec_requirement_ids": [
+        "PFA-PERF-019",
+        "PFA-PERF-021",
+        "PFA-UX-024"
+      ],
+      "scope": "PM-authorized, opt-in native Codex Goal same-session implement/publish/exact-head CI and managed Code Review observation with maximum three same-PR repair pushes. Original V3 writer/receipts, no custom supervisor/observer, independent financial QA and PM-only merges retained. Separate from the paused #466 custom pilot and all D2 product gates."
     }
   ],
   "legacy_open_task_reconciliation": {
