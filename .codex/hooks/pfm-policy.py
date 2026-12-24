@@ -2739,7 +2739,7 @@ def pre_tool(payload, root):
                 isinstance(objective, str) and
                 0 < len(objective.strip()) <= 8192 and
                 "\0" not in objective and
-                (budget is None or (type(budget) is int and 0 < budget <= 250000))
+                (budget is None or (type(budget) is int and 0 < budget <= 1_000_000))
             )
         else:
             valid = (set(tool_input) == {"status"} and
