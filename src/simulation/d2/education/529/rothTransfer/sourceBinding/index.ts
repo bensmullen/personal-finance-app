@@ -110,6 +110,9 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
       need(b.event.effectiveAt <= b.event.knownAt && Number.isSafeInteger(b.event.taxYear)
         && Number(b.event.effectiveAt.slice(0, 4)) === b.event.taxYear, "INVALID_BINDING");
       need(keys(b).every(k => counts.get(k) === 1), "CONTESTED_CLAIM");
+      for (const role of ["annual", "compensation"] as const) {
+        if (!ports[role]) throw new Refused("INDEPENDENT_CAPACITY_REQUIRED", role);
+      }
       need(b.originals.plan.providerId !== b.originals.annual.providerId
         && b.originals.plan.providerId !== b.originals.compensation.providerId, "INDEPENDENT_CAPACITY_REQUIRED");
       const read = <K extends RothOriginalRole>(role: K): RothOriginal<K> => {
@@ -129,25 +132,30 @@ export function bind529RothSources(input: readonly RothSourceBinding[], ports: R
         need(o.publishedAt <= o.cutoff && o.cutoff === b.event.effectiveAt, "ORIGINAL_AFTER_EVENT");
         return o;
       };
-      const plan = read("plan"), trustee = read("trustee"), law = read("law"), annual = read("annual"), compensation = read("compensation");
-      const p = plan.payload.plan, h = plan.payload.holdings, d = trustee.payload.destination;
-      need(same(b.identity, { householdId: p.householdId, ownerId: p.ownerId, beneficiaryId: p.beneficiaryId,
-        planId: p.planId, providerId: p.providerId, planAccountId: p.accountId, sourceAccountId: p.cashAccountId,
-        holdingId: h.holdingId, destinationAccountId: d.accountId, receivingTrusteeId: d.receivingTrusteeId }), "ORIGINAL_SCOPE_MISMATCH");
-      need(same(annual.payload.usage, compensation.payload.usage), "CAPACITY_USAGE_CONFLICT");
-      const request: Request = { ...plan.payload, ...trustee.payload, ...law.payload,
-        operationId: b.event.operationId, claimId: b.event.claimId, effectiveAt: b.event.effectiveAt,
-        knownAt: b.event.effectiveAt, taxYear: b.event.taxYear,
-        kind: "529_beneficiary_roth_direct_trustee_transfer", currency: p.source.currency,
-        amount: trustee.payload.authorization.amount, usage: annual.payload.usage,
-        annualCapacity: annual.payload.capacity, compensationCapacity: compensation.payload.capacity };
       let evaluated: RothTransferResult;
-      try { evaluated = propose529RothTransfers([request]); }
+      let admissionFailed = false;
+      try {
+        const plan = read("plan"), trustee = read("trustee"), law = read("law"), annual = read("annual"), compensation = read("compensation");
+        const p = plan.payload.plan, h = plan.payload.holdings, d = trustee.payload.destination;
+        need(same(b.identity, { householdId: p.householdId, ownerId: p.ownerId, beneficiaryId: p.beneficiaryId,
+          planId: p.planId, providerId: p.providerId, planAccountId: p.accountId, sourceAccountId: p.cashAccountId,
+          holdingId: h.holdingId, destinationAccountId: d.accountId, receivingTrusteeId: d.receivingTrusteeId }), "ORIGINAL_SCOPE_MISMATCH");
+        need(same(annual.payload.usage, compensation.payload.usage), "CAPACITY_USAGE_CONFLICT");
+        evaluated = propose529RothTransfers([{ ...plan.payload, ...trustee.payload, ...law.payload,
+          operationId: b.event.operationId, claimId: b.event.claimId, effectiveAt: b.event.effectiveAt,
+          knownAt: b.event.effectiveAt, taxYear: b.event.taxYear,
+          kind: "529_beneficiary_roth_direct_trustee_transfer", currency: p.source.currency,
+          amount: trustee.payload.authorization.amount, usage: annual.payload.usage,
+          annualCapacity: annual.payload.capacity, compensationCapacity: compensation.payload.capacity }]);
+      } catch (error) {
+        admissionFailed = true;
+        throw error;
+      }
       finally {
         // Re-read EVERY mandatory source even after another re-read fails or evaluation throws/is incomplete.
         let race: unknown;
         for (const role of roles) try { read(role); } catch (e) { race ??= e; }
-        if (race) throw race;
+        if (race && !admissionFailed) throw race;
       }
       const proposal = evaluated.proposals[0];
       occurrences.push({ contractVersion: "529-roth-source-binding/v1", identity: b.identity,
