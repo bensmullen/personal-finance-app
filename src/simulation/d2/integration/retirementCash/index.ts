@@ -2,11 +2,11 @@ import { accountingTransactionId, createAccountingLeg, createAccountingTransacti
 import { ValidationError } from "../../../../diagnostics/index.js";
 import { domainId, idempotencyKey, type DomainId } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
-import { applyAccountingTransactionAtomically, applyRetirementDistributionAtomically, registerAuthoritativeIdentity, requalifyRetirementDistributionHistory, registerHouseholdCallbackOwner } from "../../../../state/index.js";
+import { applyAccountingTransactionAtomically, applyRetirementDistributionAtomically, registerAuthoritativeIdentity, requalifyRetirementDistributionHistory, registerHouseholdCallbackOwner, type RetirementDistributionRecord } from "../../../../state/index.js";
 import { civilDate, instant, type Period } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
-import { applyHouseholdExecutionOverlay, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import { applyHouseholdExecutionOverlay, immutableConfiguration, type CompiledHouseholdKernel } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import type { HouseholdWorkDescriptor } from "../../../intraperiodScheduler.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
@@ -92,6 +92,8 @@ export interface RetirementCashConfirmation {
   readonly bankCashBefore: Money;
   readonly source: WithdrawalSource;
   readonly bankSource: WithdrawalSource;
+  /** Exact positive remittances confirmed in the independently published event. */
+  readonly withholdingRemittances?: RetirementDistributionRecord["withholdingCredits"];
   readonly reservations: readonly { readonly id: string; readonly amount: Money; readonly source: WithdrawalSource }[];
   readonly ordering: { readonly after: readonly string[]; readonly source: WithdrawalSource };
 }

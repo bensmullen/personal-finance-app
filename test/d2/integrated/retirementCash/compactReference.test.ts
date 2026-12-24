@@ -68,6 +68,23 @@ describe("Single independently sourced ordinary retirement distribution", () => 
     } finally { sources.delete(raw.sourceId); }
   });
 
+  it("refuses a sourced withholding instruction that differs by one cent from the remittance confirmation", () => {
+    const opening = fixture().state;
+    const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
+      [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
+    const { selection, raw } = publishOrdinaryWithdrawal(f, "ordinary-withholding-cent-mismatch", {
+      withholding: "19.81", confirmedWithholding: "19.80",
+    });
+    const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createSelectedRetirementCashParticipant(selection)] });
+    try {
+      expect(() => runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" }))
+        .toThrow(/original must qualify for the supported ordinary liquid cash distribution/);
+      expect(f.state.accounts[ids.ira]?.cash).toEqual(money("1000"));
+      expect(f.state.accounts[ids.bank]?.cash).toEqual(money("200"));
+      expect(f.state.retirementDistributionAllocations).toBeUndefined();
+    } finally { sources.delete(raw.sourceId); }
+  });
+
   it.each([1, 12, 24])("keeps one pinned original through a %i-month application forecast and portable replay", months => {
     const { model, request, raw } = ordinaryHouseholdModel(months);
     const baseline: ForecastWorkerRequest = { operation: "baseline_forecast", model, request, requestId: 1,
@@ -88,14 +105,20 @@ describe("Single independently sourced ordinary retirement distribution", () => 
       expect(basis.encoded).not.toContain("Synthetic evidence only; not statutory law");
       for (const field of ["sourceCashBefore", "complete_external_reservations", "priorOperationIds"])
         expect(basis.encoded).not.toContain(field);
-      const evidence: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 2, fingerprint: baseline.fingerprint,
-        startIndex: 0, points: [points[0]!], source: { model, basis, ...(diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs }) } };
+      const evidenceAt = (startIndex: number): EvidenceWorkerRequest => {
+        const point = points[startIndex]!;
+        const fingerprint = point.traceRefs.find(ref => ref.replayArtifact !== undefined)?.traceId;
+        if (fingerprint === undefined) throw new Error("Missing replay trace on selected month");
+        return { operation: "monthly_evidence", requestId: 2, fingerprint, startIndex, liabilityId: "", points: [point],
+          source: { model, basis, ...(diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs }) } };
+      };
+      const evidence = evidenceAt(0);
       const expected = [{ gross: "497.63", net: "477.82", withholding: "19.81" }];
       const warm = executeForecastWorkerRequest(evidence, { now: () => 0 });
       expect(warm).toMatchObject({ outcome: "result", detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } });
       if (months !== 1) {
-        const finalEvidence = { ...evidence, startIndex: months - 1, points: [points.at(-1)!] };
-        expect(executeForecastWorkerRequest(finalEvidence, { now: () => 0 })).toMatchObject({ outcome: "result" });
+        const finalEvidence = evidenceAt(months - 1);
+        expect(executeForecastWorkerRequest(finalEvidence, { now: () => 0 })).toMatchObject({ outcome: "result", detail: { retirementDistributions: [] } });
         return;
       }
       const path = join(directory, "payload.json");

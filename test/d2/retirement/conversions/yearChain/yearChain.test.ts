@@ -103,6 +103,21 @@ describe("independently qualified original-only IRA basis year chain", () => {
     expect(calls).toEqual([2025, 2026, 2027, 2028, 2025, 2026, 2027, 2028]);
   });
 
+  it("removes stale filing provenance from an already incomplete year", () => {
+    const { input, facts } = fixture(), p = provider(facts);
+    let priorRevoked = false;
+    const result = evaluateIraBasisYearChain(input, { ...p, lookupOriginalReturn(q) {
+      if (q.taxYear === 2026) {
+        priorRevoked = true;
+        return undefined;
+      }
+      if (q.taxYear === 2025 && priorRevoked) return undefined;
+      return p.lookupOriginalReturn(q);
+    } });
+    expect(result.years[0]).toMatchObject({ coverage: "incomplete", priorFilingId: null, priorSourceId: null,
+      reasons: ["HISTORY_LOOKUP_FAILED", "ORIGINAL_HISTORY_CHANGED"], details: null });
+  });
+
   it("rejects original/amended/unknown and revision relationships independently of user flags", () => {
     const { input, facts } = fixture();
     for (const filingKind of ["amended", "unknown"] as const) {

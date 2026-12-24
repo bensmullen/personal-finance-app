@@ -214,6 +214,7 @@ function rebuildRetirementDistribution(raw: RetirementRawSource, operationId: st
   const withholdingCredits = c.intents.flatMap(intent => intent.kind === "withheld_tax_advance_payment_credit" && intent.amount.isPositive()
     ? [{ instructionId: intent.instructionId!, authorizationId: intent.authorizationId, jurisdiction: intent.jurisdiction!,
       destinationId: intent.resourceId, amount: intent.amount }] : []);
+  if (!same(canonicalRaw(q.withholdingRemittances ?? []), canonicalRaw(withholdingCredits))) return incomplete;
   if (withholdingCredits.length > 0 && (!plainHousehold || legacy || raw.cash.withdrawals.requests.length !== 1 ||
       raw.priorOperationIds.length !== 0)) return incomplete;
   const account = raw.cash.withdrawals.cash.find(a => a.accountId === c.sourceAccountId);

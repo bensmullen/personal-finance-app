@@ -280,12 +280,12 @@ export function evaluateIraBasisYearChain(input: IraYearChainInput,
   }
   let earlierSourceChanged = false;
   const released = years.map(year => {
-    if (year.coverage === "incomplete") return year;
     const ownSourceChanged = changed.has(year.taxYear - 1) || changed.has(year.taxYear);
     if (!earlierSourceChanged && !ownSourceChanged) return year;
-    const reason = earlierSourceChanged ? "DEPENDENT_YEAR_INCOMPLETE" : "ORIGINAL_HISTORY_CHANGED";
+    const reason: IraChainReason = earlierSourceChanged ? "DEPENDENT_YEAR_INCOMPLETE" : "ORIGINAL_HISTORY_CHANGED";
     earlierSourceChanged = true;
-    return Object.freeze({ ...year, coverage: "incomplete" as const, reasons: Object.freeze([reason]),
+    const reasons = year.reasons.includes(reason) ? year.reasons : Object.freeze([...year.reasons, reason]);
+    return Object.freeze({ ...year, coverage: "incomplete" as const, reasons,
       priorFilingId: null, priorFilingVersion: null, priorSourceId: null, originalFilingId: null,
       originalFilingVersion: null, originalSourceId: null, details: null });
   });

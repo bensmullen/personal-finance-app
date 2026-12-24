@@ -29,12 +29,16 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
     readonly ira: typeof ids.ira; readonly bank: typeof ids.bank };
   readonly sourceCashBefore?: string;
   readonly withholding?: string;
+  readonly confirmedWithholding?: string;
 }) {
   const { household, person, ira, bank } = options?.identities ?? ids;
   const proposed = input(f, label, person, ira, bank);
   const [request] = proposed.withdrawals.requests;
   const date = request!.effectiveAt;
   const gross = money("497.63"), withheld = money(options?.withholding ?? "19.81");
+  const remittanceAmount = money(options?.confirmedWithholding ?? options?.withholding ?? "19.81");
+  const remittance = { instructionId: `${label}:federal`, authorizationId: `remit:${label}:federal`,
+    jurisdiction: "US:FEDERAL", destinationId: "tax:federal", amount: remittanceAmount };
   const own = <T extends { readonly householdId: string }>(record: T): T => ({ ...record, householdId: household });
   const cash: RetirementCashInput = {
     householdBank: { publisherId: bankPublisherId, sourceId: label },
@@ -57,7 +61,8 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
     },
     members: proposed.members.map(member => ({ ...member, source: own(member.source) })),
     confirmations: proposed.confirmations.map(q => ({ ...q, sourceCashBefore: money(options?.sourceCashBefore ?? "1000"),
-      source: own(q.source), bankSource: own(q.bankSource), ordering: { ...q.ordering, source: own(q.ordering.source) } })),
+      source: own(q.source), bankSource: own(q.bankSource), ordering: { ...q.ordering, source: own(q.ordering.source) },
+      ...(remittanceAmount.isZero() ? {} : { withholdingRemittances: [remittance] }) })),
   };
   const rmd = rmdInput(cash);
   const eventAt = instant(`${date}T00:00:00.000Z`);
