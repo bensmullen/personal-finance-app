@@ -63,11 +63,10 @@ gh api --hostname github.com --method GET 'repos/bensmullen/personal-finance-app
   evidence. The receipt stores IDs, outcomes and diagnostic fingerprints.
 - Resolve the Codex connector's GitHub bot account, then match its numeric
   identity, PR and exact reviewed head on submitted reviews and inline
-  findings. A submitted approval establishes clean disposition. An empty
-  list, an unpinned reaction or a clean-sounding comment leaves
-  `REVIEW_UNAVAILABLE`. The probe must establish which disposition the
-  installed integration actually supplies. GitHub writes are limited to the
-  existing branch push and draft creation.
+  findings. Read a single page of up to 100 items for each collection. A full
+  page leaves completeness unverified and blocks use of the evidence. A
+  submitted approval establishes a clean disposition. A submitted review with
+  verified inline findings establishes the findings disposition.
 - Confirm PR and workflow run again before using the assembled evidence.
   Keep one run under observation. A not-yet-discovered run or pending review
   on green stays pending up to the time limit. Recheck at most once every
@@ -78,6 +77,26 @@ gh api --hostname github.com --method GET 'repos/bensmullen/personal-finance-app
 GitHub API or authentication errors produce `CI_READ_UNAVAILABLE` or
 `REVIEW_UNAVAILABLE`. Report the specific evidence available. An absent
 service cannot establish a green result.
+
+### Managed review without findings
+
+The #475 reviewer observed the managed connector use a PR-level 👍 when it
+found no issues. GitHub's issue-reaction record identifies the actor and
+creation time. It provides no reviewed commit or review ID. Checking the PR
+head before and after reading the reaction cannot establish which commit the
+bot reviewed. A reaction can persist after a head change, and a reaction
+created after a push can come from review work that started on an older head.
+An approval uses the separate pull request review record, which supplies the
+reviewed commit and submission time. [GitHub reactions API](https://docs.github.com/en/rest/reactions/reactions#list-reactions-for-an-issue) · [GitHub pull request reviews API](https://docs.github.com/en/rest/pulls/reviews#list-reviews-for-a-pull-request)
+
+The configured integration has no verified head-bound signal for a
+reaction-only clean result. The hook admits only the review and inline
+comment reads for the pinned PR. An empty review inventory on green stays
+`REVIEW_UNAVAILABLE` through the bounded polling window and ends BLOCKED
+if it remains empty. A submitted `COMMENTED` review with no verified inline
+finding also leaves the disposition unavailable. A PR reaction cannot
+authorize a repair or satisfy completion. GitHub writes are limited to the
+existing branch push and draft creation.
 
 ## Repairs and terminal handoff
 
@@ -133,14 +152,17 @@ financial QA, product UAT and PM merge still apply.
   operator-profile tests in unit shard 3 at the old #477 head. Explicit CLI
   `--enable goals` keeps the pinned config intact. CLI auto-review governs
   permission requests. Managed Code Review is GitHub review evidence.
-- The #475 publication uses current AL-003. The current policy denied direct
-  GitHub CLI evidence reads. The issue's reviewer tied the prior red run
-  `51628721201/1` to head `38761fcd`. Tooling passed. Architecture and the
-  unit 2 navigation case both reported the cumulative UI instruction budget
-  at 12,317 bytes against 12,288. Selected CI must rerun the protocol and
-  tooling suites on the amended head. Live `gh` authentication, ZIP delivery, native hook envelopes,
-  queue waits, managed clean review and same-turn repair through terminal Stop
-  require the post-merge probe.
+- The #475 reviewer verified selected green CI at `d288292` in run
+  `51637620689/1`, including all six selected unit shards and the aggregate.
+  The eight E2E shards were outside that verification plan. Run the full
+  selected plan again at the repaired head and obtain fresh independent
+  managed review evidence there.
+- The #475 publication uses AL-003. Its active grant denied the bounded
+  GitHub CLI review and artifact ZIP evidence reads before execution. The
+  offline protocol exercises synthetic tool results and one session and turn
+  through three repairs and Stop. Live sandbox access, ZIP delivery, native
+  hook result envelopes, queue waits, the installed review disposition and
+  same-turn repair through terminal Stop still require the post-merge probe.
 - The operator and PM first review exact-head selected CI and merge #477.
   Use one approved nonfinancial original V3 issue to exercise same-turn
   initial push, a complete CI/read and review disposition, an authorized
@@ -150,7 +172,9 @@ financial QA, product UAT and PM merge still apply.
   [hooks](https://developers.openai.com/codex/hooks) and
   [GitHub integration](https://developers.openai.com/codex/integrations/github)
   against those observations. Goal persistence alone establishes neither a CI
-  trigger nor recovery after process exit.
+  trigger nor recovery after process exit. If the connector supplies only a
+  PR-level reaction on the otherwise green probe, record `REVIEW_UNAVAILABLE`
+  and withhold production opt-ins pending a verified head-bound signal.
 - Only a successful probe and PM acceptance permit later changes to the
   original #469 or #470 issue bodies between sessions. GF-06–09, #466 and
   #467 remain dormant. #475 itself publishes only one update to draft #477.

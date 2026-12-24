@@ -481,6 +481,72 @@ class Protocol(unittest.TestCase):
         self.now += policy["GOAL_CI_SECONDS"]
         self.assertTrue(self.hook("stop", last_assistant_message=BLOCKED)["continue"])
 
+    def test_managed_pr_reaction_cannot_complete_green_ci(self):
+        self.publish()
+        pr = self.pr()
+        pr["reactions"] = {"total_count": 1, "+1": 1}
+        self.read(pr)
+        self.read({"id": 12, "state": "active", "path": ".github/workflows/test.yml", "name": "test-and-deploy"})
+        self.read(self.run_inventory("success"))
+        self.read({"sha": self.integration(), "parents": [{"sha": BASE}, {"sha": self.remote}]})
+        self.read(self.jobs(()))
+        self.read(self.plan())
+        self.prepare_review()
+
+        # GitHub's issue-reaction record can name the genuine managed bot,
+        # but carries no review ID or commit even when posted recently.
+        reaction = {"id": 903, "user": BOT, "content": "+1", "created_at": clock(45)}
+        ci = self.ci()
+        for unbound in (reaction, {**reaction, "created_at": clock(5)},
+                        {**reaction, "user": {**BOT, "id": 999}}):
+            self.assertEqual(policy["goal_ci_reviews"](ci, [unbound]), {})
+        self.command(f"gh api --hostname github.com --method GET repos/{REPO}/issues/77/reactions", accepted=False)
+        self.read([])
+        self.assertEqual(self.ci()["poll_reason"], "REVIEW_UNAVAILABLE")
+        self.assertEqual(self.hook("stop", last_assistant_message=COMPLETE)["decision"], "block")
+
+        self.now += policy["GOAL_CI_SECONDS"]
+        self.pre("get_goal", {}, accepted=False)
+        self.assertEqual(self.ci()["reason"], "REVIEW_UNAVAILABLE")
+        self.assertEqual(self.ci()["history"], [])
+        self.assertEqual(self.ci()["repairs"], 0)
+        self.goal("update_goal", status="blocked")
+        self.assertTrue(self.hook("stop", last_assistant_message=BLOCKED)["continue"])
+        self.assertFalse(self.state()["ACTIVE"])
+
+    def test_review_page_limit_and_head_move_fail_closed(self):
+        self.publish()
+        self.subject("success")
+        self.read(self.jobs(()))
+        self.read(self.plan())
+        self.prepare_review()
+        ci = self.ci()
+        reviews = [self.review(), *[{**self.review(commit=BASE), "id": 10_000 + index} for index in range(99)]]
+        with self.assertRaisesRegex(ValueError, "REVIEW_INVENTORY_PARTIAL"):
+            policy["goal_ci_reviews"](ci, reviews)
+        self.read([self.review()])
+        comments = [{**self.finding(), "id": 10_000 + index} for index in range(100)]
+        with self.assertRaisesRegex(ValueError, "REVIEW_INVENTORY_PARTIAL"):
+            policy["goal_ci_comments"](self.ci(), comments, [TEST_PATH])
+        self.read([])
+        moved = self.pr()
+        moved["head"]["sha"] = HEADS[1]
+        self.read(moved)
+        self.assertEqual(self.ci()["reason"], "PR_HEAD_BASE_OR_INTEGRATION_CHANGED")
+        self.assertFalse(policy["goal_ci_terminal_green"](self.ci()))
+
+    def test_managed_review_read_timeout_is_terminal(self):
+        self.publish()
+        self.subject("success")
+        self.read(self.jobs(()))
+        self.read(self.plan())
+        self.prepare_review()
+        event, _ = self.command(policy["goal_ci_read_command"](self.ci(), BRANCH))
+        self.post(event, {"exit_code": 124, "stdout": ""})
+        self.assertEqual(self.ci()["phase"], "TERMINAL")
+        self.assertEqual(self.ci()["reason"], "REVIEW_UNAVAILABLE")
+        self.assertFalse(policy["goal_ci_terminal_green"](self.ci()))
+
     def test_ambiguous_ci_and_review_inputs(self):
         self.publish()
         self.subject("failure")
