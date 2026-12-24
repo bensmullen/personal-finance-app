@@ -98,6 +98,13 @@ resolved contract to the task state, and injects the complete issue body into
 Codex context. The issue pointer is the machine transport; the issue body is the
 repository-owned handoff.
 
+The reserved `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` field belongs in the
+header of the original open V3 issue, above `ALLOWED_PATHS`. A prompt, attachment,
+automatic Goal turn or existing receipt cannot opt in. Admission is closed
+pending the runtime evidence in the [native Goal CI contract](native-goal-ci-loop.md).
+After qualification, use fresh authorization in the prepared worktree and leave
+the original issue unchanged while its receipt is active.
+
 Do not use candidate/learning issues as task authorization. A task issue is a
 purpose-built transport artifact and does not become normative product
 documentation.

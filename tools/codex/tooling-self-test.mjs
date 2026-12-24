@@ -171,6 +171,23 @@ const prompt = [
 ].join("\n");
 
 const issueFixture = path.join(temp, "task-issue-49.md");
+const nativeGoalAdmission = JSON.parse(fs.readFileSync(
+  path.join(root, "test/fixtures/nativeGoalCiLoop/admission.json"), "utf8",
+));
+const goalIssueFixture = path.join(temp, "native-goal-issue.md");
+fs.writeFileSync(goalIssueFixture, prompt.replace("\nALLOWED_PATHS:",
+  "\n" + nativeGoalAdmission.marker + "\nALLOWED_PATHS:"));
+const goalIssueEnv = { PFM_POLICY_TEST_ISSUE_BODY_FILE: goalIssueFixture };
+const goalIssueRefusal = hook("UserPromptSubmit", {
+  prompt: "PFM_TASK_ISSUE: 49", turn_id: "unqualified-goal",
+  ...nativeGoalAdmission.hostFieldsWithoutVerifiedProvenance,
+}, goalIssueEnv);
+assert(goalIssueRefusal.decision === "block" &&
+  goalIssueRefusal.reason.startsWith("NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED:"),
+  "native Goal opt-in must fail closed without a verified host transition");
+assert(!fs.existsSync(path.join(hookRepo, ".codex/runtime/latest-task.json")),
+  "unqualified native Goal opt-in must not prepare a receipt");
+
 fs.writeFileSync(
   issueFixture,
   prompt + "\n## Semantic detail\nIssue-based semantic contract was injected by the policy hook.\n",
@@ -235,6 +252,9 @@ for (const protectedPath of [
   "test/goalFrameworkLifecycle.test.ts",
   "test/goalFrameworkPlan.test.ts",
   "test/fixtures/goalFramework/contracts/cases.json",
+  "docs/development/native-goal-ci-loop.md",
+  "test/nativeGoalCiLoop.test.ts",
+  "test/fixtures/nativeGoalCiLoop/admission.json",
   "test/goalIssueMetadata.test.ts",
   "test/milestoneIssueRegister.test.ts",
   // On typical macOS volumes these spellings can address the same files.
@@ -400,11 +420,53 @@ mustRun("git", ["push", "-u", "origin", "codex/policy-self-test"], { cwd: hookRe
 assert(mustRun("git", ["rev-parse", "@{u}"], { cwd: hookRepo }).stdout.trim() === implementationHead,
   "self-test publication must leave real origin and tracking refs at the implementation head");
 
+const goalContinuation = {
+  turn_id: "unverified-native-continuation",
+  ...nativeGoalAdmission.hostFieldsWithoutVerifiedProvenance,
+};
+const goalPointer = path.join(hookRepo, ".codex/runtime/latest-task.json");
+function assertGoalDoesNotInheritWriter() {
+  const pointerBefore = fs.readFileSync(goalPointer);
+  for (const session_id of [sessionId, "foreign-goal-session"]) {
+    const identity = { ...goalContinuation, session_id };
+    const issue = hook("UserPromptSubmit", { ...identity, prompt: "PFM_TASK_ISSUE: 49" }, goalIssueEnv);
+    assert(issue.decision === "block" && issue.reason.startsWith("NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED:"),
+      "a marked issue must not upgrade an existing or historical receipt");
+    const synthetic = hook("UserPromptSubmit", { ...identity, prompt: "Continue the active Goal." });
+    assert(synthetic.hookSpecificOutput?.additionalContext.includes("read-only"),
+      "an apparent automatic prompt does not establish V3 authority");
+    const repair = hook("PreToolUse", {
+      ...identity, tool_name: "Bash", tool_use_id: "unverified-repair-push",
+      tool_input: { command: "git push origin codex/policy-self-test" },
+    });
+    assert(repair.hookSpecificOutput?.permissionDecision === "deny",
+      "a different turn cannot publish under the previous turn's receipt");
+    const stop = hook("Stop", {
+      ...identity, last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED",
+    });
+    assert(stop.decision === "block", "an unverified Goal turn must not complete the writer's task");
+  }
+  assert(fs.readFileSync(goalPointer).equals(pointerBefore), "unverified Goal events must preserve the receipt pointer");
+}
+
+assertGoalDoesNotInheritWriter();
+for (const command of [
+  "gh run view 123 --repo bensmullen/personal-finance-app",
+  "gh pr merge 10 --repo bensmullen/personal-finance-app",
+  "gh api --method POST repos/bensmullen/personal-finance-app/pulls/10/reviews",
+  "gh run view 123; git push origin codex/policy-self-test",
+  "node tools/codex/native-ci-continuation.mjs",
+]) {
+  assert(pre(command).hookSpecificOutput?.permissionDecision === "deny",
+    "ordinary AL-003 must continue to deny post-publication operation: " + command);
+}
+
 const completeStop = hook("Stop", {
   last_assistant_message: "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED",
   stop_hook_active: false,
 });
 assert(completeStop?.continue === true, "mechanically complete/pushed task should be allowed to stop");
+assertGoalDoesNotInheritWriter();
 
 const missingStatus = hook("Stop", {
   last_assistant_message: "Finished.",

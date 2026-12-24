@@ -16,6 +16,13 @@ unit/property tests, web build, and Playwright E2E.
 
 The aggregate `test` gate is authoritative for ordinary pre-merge verification.
 
+The reviewer owns exact-head observation under AL-003. The reserved
+[native Goal CI exception](../../../docs/development/native-goal-ci-loop.md)
+requires a verified same-PR head, the selected plan, every selected job and
+shard, the terminal workflow attempt, and a verified managed review disposition.
+Admission is closed pending runtime qualification. A native Goal alone confers
+no GitHub read grant.
+
 ## Heavy engineering validation
 
 Use the manually triggered engineering-validation workflow for expensive work:

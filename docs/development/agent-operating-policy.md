@@ -109,6 +109,17 @@ or a chain of qualification issues. Native Goals do not replace exact-head QA
 or PM-only merges, nor automatically start dependent tasks or revive a dead
 process.
 
+### Issue-pinned native Goal CI exception
+
+PM approved the bounded native-only target in #475. The
+[native Goal CI contract](native-goal-ci-loop.md) records its admission boundary,
+required runtime evidence and three-repair limit. The marker is reserved on
+original open V3 issues and rejected with `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`
+until the hook can authenticate a native turn handoff and the installed sandbox
+can read exact-head CI and managed review. Default V3 tasks publish once and Stop
+under AL-003. Previous receipts and live product grants are ineligible for
+conversion in place. #475 itself uses the ordinary publication rule.
+
 ## ChatGPT operator terminal instructions
 
 For **every user-facing Bash/shell command block**, ChatGPT must put an

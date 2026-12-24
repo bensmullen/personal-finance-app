@@ -30,6 +30,8 @@ interrupt_message = false
 [features]
 hooks = true
 apps = false
+# Work's native Goal tools were observed. CLI turn-handoff and sandbox GitHub
+# qualification are required before enabling repository Goal CI continuation.
 goals = false
 fast_mode = false
 multi_agent = false

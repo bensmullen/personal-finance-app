@@ -90,7 +90,7 @@ def verify_writer(result, payload, root):
 
 
 def verify_ci_reservation(result, payload, root):
-    """A separate admission acknowledgement; the writer check stays intact."""
+    """Acknowledge only the historical synthetic CI reservation in its owning turn."""
     runtime = root / ".codex" / "runtime"
     name = f"{payload['session_id']}-{payload['turn_id']}.json"
     try:

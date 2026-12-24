@@ -28,6 +28,8 @@ CONTROL_PATHS = (
     "docs/development/milestone-issue-", "tools/roadmap/",
     "test/goalFramework", "test/fixtures/goalFramework/",
     "test/nativeCiContinuation.test.ts", "test/nativeCiPilot.test.ts", "test/fixtures/nativeCiContinuation/",
+    "test/nativeGoalCiLoop.test.ts", "test/fixtures/nativeGoalCiLoop/",
+    "docs/development/native-goal-ci-loop.md",
     "test/goalIssueMetadata.test.ts", "test/milestoneIssueRegister.test.ts",
 )
 TASK_MARKERS = ("PFM_TASK_V3", "PFM_TASK_V2")
@@ -47,6 +49,7 @@ GIT_INJECTED_ENV = {
 }
 REQUIRED_SCALARS = ("TASK_KIND", "TARGET_BRANCH", "DEPENDENCY_POLICY")
 REQUIRED_SECTIONS = ("ALLOWED_PATHS", "OBJECTIVE", "ACCEPTANCE")
+NATIVE_GOAL_CI_MARKER = "NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1"
 NATIVE_CI_MODE = "native-ci-repair-v1"
 NATIVE_CI_COMMAND = "node tools/codex/native-ci-continuation.mjs"
 NATIVE_CI_TOKENS = 60000
@@ -2463,12 +2466,46 @@ def session_start(payload, root):
     )
 
 
+def native_goal_ci_marker_lines(text):
+    return [line for line in text.splitlines() if re.match(r"NATIVE_GOAL_CI_REPAIR[ \t]*:", line)]
+
+
+def native_goal_ci_admission_error(prompt, task_prompt, metadata):
+    if native_goal_ci_marker_lines(prompt):
+        return "NATIVE_GOAL_CI_ISSUE_ONLY: put the opt-in on the original open V3 issue."
+    markers = native_goal_ci_marker_lines(task_prompt or "")
+    if not markers:
+        return None
+    if not (metadata or {}).get("issue"):
+        return "NATIVE_GOAL_CI_ISSUE_ONLY: put the opt-in on the original open V3 issue."
+    section_headers = {f"{name}:" for name in REQUIRED_SECTIONS}
+    header = []
+    for line in task_prompt.splitlines():
+        if line.rstrip() in section_headers:
+            break
+        if line.strip():
+            header.append(line)
+    if (markers != [NATIVE_GOAL_CI_MARKER] or not header or header[0] != "PFM_TASK_V3" or
+            NATIVE_GOAL_CI_MARKER not in header):
+        return "NATIVE_GOAL_CI_MARKER_INVALID: use one exact marker in the original V3 issue header."
+    # A Goal on this thread is insufficient. A trusted host lifecycle event
+    # must establish which next turn may inherit the current writer. Until
+    # qualified, refuse before preparing, checkpointing or transferring one.
+    return ("NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED: authenticated native turn handoff, "
+            "sandbox GitHub reads and managed exact-head review are required.")
+
+
 def user_prompt(payload, root):
     prompt = str(payload.get("prompt") or "")
     try:
         task_prompt, attachment_metadata = find_task_prompt(prompt)
     except (TaskAttachmentError, TaskIssueError, ValueError) as exc:
         emit({"decision": "block", "reason": str(exc)})
+        return
+
+    error = native_goal_ci_admission_error(prompt, task_prompt, attachment_metadata)
+    if error:
+        emit({"decision": "block", "reason": error})
         return
 
     if task_prompt is None:

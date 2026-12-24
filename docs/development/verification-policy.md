@@ -101,6 +101,15 @@ GitHub Actions owns ordinary verification. The manually triggered
 `engineering-validation` workflow owns expensive evidence. User acceptance
 testing remains an explicit human milestone gate where the roadmap requires it.
 
+Under AL-003 the independent reviewer observes complete exact-head CI after
+the ordinary publication Stop. A future qualified
+[issue-pinned native Goal loop](native-goal-ci-loop.md) may observe its own PR
+using a bounded read-only GitHub CLI grant. It must prove the selected plan, all
+selected jobs and shards, workflow attempt and aggregate outcome before using
+CI evidence to authorize a repair or claim green. Managed Code Review has its
+own exact-head completion evidence. Runtime admission for this exception is
+currently closed.
+
 ## 2. Ordinary CI routing
 
 `tools/ci/verification-plan.mjs` conservatively maps changed files to gates.

@@ -138,7 +138,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. Ordinary AL-003 remains active until an independently approved native-only change. Do not rebuild Goals.
+**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot dormant. The [native Goal CI contract](docs/development/native-goal-ci-loop.md) reserves an issue-only opt-in that currently fails admission with `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`. AL-003 governs publication until native lifecycle and GitHub access are qualified.
 
 ## Completion contract
 

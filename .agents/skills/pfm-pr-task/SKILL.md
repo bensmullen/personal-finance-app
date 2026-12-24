@@ -69,6 +69,11 @@ PFM_TASK_ISSUE: <issue-number>
 The policy hook validates and injects the issue body directly; do not paste the
 long handoff again.
 
+The [native Goal CI contract](../../../docs/development/native-goal-ci-loop.md)
+reserves `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for the original issue header.
+Admission currently reports `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`. Ordinary Goal
+tools do not change the writer or post-publication Stop rules.
+
 The remainder of the handoff is normal semantic implementation guidance. For
 complex work, include resolved decisions, failure states, requirement/evidence
 mapping, performance or concurrency boundaries, UAT, exclusions, and lookup
@@ -317,6 +322,9 @@ GitHub connector.
 ## Completion
 
 Push once and end without watching, polling or waiting for CI (active AL-003).
+The issue-only native Goal exception requires independently qualified merged
+hooks and a successful live probe. Framework work on that exception uses the
+ordinary one-publication Stop rule.
 AL-002 keeps live task authority compact; AL-004 preserves independently runnable
 acceptance flows and all four shards. Candidate #134 (bounded static preflight)
 and #217 (single-writer ownership) retain independent ChatGPT curation; Codex
