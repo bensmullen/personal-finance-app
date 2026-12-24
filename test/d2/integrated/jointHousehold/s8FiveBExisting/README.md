@@ -146,12 +146,11 @@ history each carry one row per month. A full book returned for each monthly
 preparation or posting therefore has quadratic total source-byte growth even
 when the admitted book and its digest are reused.
 
-The current reviewer section on #470 binds run `51633508240` and shard 2
-diagnostic artifact `17786134793` to head `859fc613e1258f78eb60fde34e6c402b4bf6c86d`.
-It records twelve soft failures in the growth case: both total-byte metrics,
-for both roles, in each of baseline, cold and warm. Its baseline measurements
-are below. The verification plan, typecheck and shards 1, 4, 5 and 6 passed.
-Shard 3 and all selected downstream stages awaited independent review.
+Run `51637870703` at `35c8e582205e6464ee470b9387c30a2ff626cea4`
+completed with unit shards 1 and 4 failing. Verification plan, typecheck and
+unit shards 2, 3, 5 and 6 passed. Artifact `17789577304` records all twelve
+growth failures across both byte metrics and both publishers in baseline,
+cold and warm paths. The baseline measurements are below.
 The fresh February worker case withdraws the pension history publisher during
 the projected notification and checks that the final result contains no detail.
 
@@ -197,6 +196,45 @@ worker release. Verify both total source-byte metrics against the existing
 publisher and consumer changes even if an in-process test can reuse one
 immutable object. Final observation follows ADR-023's separate publisher
 observations at their respective read instants.
+
+## Combined FSA and Treasury admission blocker for #149
+
+Shard 1 artifact `17789508355` from the same run records
+`FSA_CASH_RUN_SCOPE_INVALID` for direct and fresh-worker combined admission.
+The Cedar FSA publisher binds both inventory and frontier replies to the
+original household, two-member roster, full authored model and exact run
+scope. The source qualification test checks the coordinates on the forecast
+request, qualifies that exact inventory, and rejects the same source address
+on an unrelated run.
+
+Both `compileHouseholdKernelForRun` and the baseline worker first qualify
+FSA against the full model in `src/application/householdProjection.ts:849–850,
+1253–1257`. The shared compiler then removes the selected TIPS and EE
+Investments from its legacy-domain view
+(`src/application/compiler/householdProjection.ts:344–348`). The unmodified
+FSA binding reaches `hasDomainMechanics`, which calls
+`selectedHealthPolicyOwnership` on that filtered model
+(`src/application/compiler/domainMechanics.ts:39–43`). The ownership lookup
+checks the complete model fingerprint
+(`src/application/compiler/healthSources.ts:245–249`) and rejects the different
+view before any writer posts. Reissuing the inventory for the filtered view
+would fail the earlier full-model qualification. Removing the Treasury
+selection also changes the dated opening route. The ordinary liability
+compiler rejects the resulting retrospective balances, and B1 historical
+mode rejects selected FSA.
+
+The production owner needs to carry full-model-validated health policy
+ownership into the legacy-domain view while preserving B2's exclusive
+ownership of selected lots. The same compiler is used during cold model
+requalification (`src/application/householdProjection.ts:407–411`). The worker
+reobserves admitted sources on both sides of the projected callback and before
+releasing monthly detail (`ui/forecast/execute.ts:68–82,179–186`). The full
+combined financial test retains its literal BANK, liability, position and
+settlement oracles. Replay and the two fresh-worker months are independently
+runnable and still require an admitted full baseline. After production repair,
+the replay test checks that later FSA inventory withdrawal invalidates warm and
+cold access. The separate health and pension cohort retains its fresh-worker
+withdrawal evidence.
 
 ## #470 continuation evidence
 

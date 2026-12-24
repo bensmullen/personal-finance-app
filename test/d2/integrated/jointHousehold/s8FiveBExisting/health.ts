@@ -164,14 +164,16 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
   };
   const runPublisher = `cedar-fsa-selection:${key}`;
   const digest = fsaCashInventoryDigest(inventory);
+  const publishedScope = canonicalSerialize(inventory.scope);
   registerFsaCashRunPublisher(runPublisher, {
-    readInventory: sourceId => {
+    readInventory: (sourceId, scope) => {
       control.inventoryReads++;
-      return !control.inventoryWithdrawn && sourceId === inventory.sourceId ? inventory : undefined;
+      return !control.inventoryWithdrawn && sourceId === inventory.sourceId && canonicalSerialize(scope) === publishedScope
+        ? inventory : undefined;
     },
-    readFrontier: sourceId => {
+    readFrontier: (sourceId, scope) => {
       control.frontierReads++;
-      return !control.inventoryWithdrawn && sourceId === inventory.sourceId
+      return !control.inventoryWithdrawn && sourceId === inventory.sourceId && canonicalSerialize(scope) === publishedScope
         ? { sourceId, revision: inventory.revision, status: inventory.status, scope: inventory.scope, digest } : undefined;
     },
   });
