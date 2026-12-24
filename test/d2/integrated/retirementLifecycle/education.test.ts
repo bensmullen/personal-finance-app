@@ -1,112 +1,28 @@
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
 import { domainId } from "../../../../src/identity/index.js";
+import { calculationTraceId } from "../../../../src/lineage/index.js";
 import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically,
-  observeAuthoritativeSourceHistory, type AuthoritativeState } from "../../../../src/state/index.js";
+  observeAuthoritativeSourceHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { createObligation } from "../../../../src/semantics/index.js";
 import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
-import { money, Quantity, SHARE } from "../../../../src/values/index.js";
-import { registerEducationCashOriginals, createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
-import { createEducationRothParticipant, registerEducationRothOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
-import { applyHouseholdExecutionOverlay, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
+import { money, type Money } from "../../../../src/values/index.js";
+import { createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
+import { createEducationRothParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
+import { applyHouseholdExecutionOverlay, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { fixture as makeWithdrawal, replace, allRoles } from "../../education/529/distributionOriginalBinding/fixtures.js";
-import { fixture as makeRoth, request as makeRothRequest } from "../../education/529/rothTransfer/sourceBinding/fixtures.js";
-import { rothOriginalDigest, type RothOriginalPorts } from "../../../../src/simulation/d2/education/529/rothTransfer/sourceBinding/index.js";
-import type { DistributionOriginalPorts } from "../../../../src/simulation/d2/education/529/distributionOriginalBinding/types.js";
+import type { EvidenceWorkerRequest, EvidenceWorkerResponse } from "../../../../ui/forecast/protocol.js";
+import { replace } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
-
-const parent = domainId("person", uuid(282)), child = domainId("person", uuid(283)), household = domainId("household", uuid(284));
-const source = domainId("account", uuid(285)), plan = domainId("account", uuid(286)), bank = domainId("account", uuid(287));
-const roth = domainId("account", uuid(288)), holding = domainId("position", uuid(289));
-const cashBooks = new Map<string, DistributionOriginalPorts>();
-const rothBooks = new Map<string, RothOriginalPorts>();
-registerEducationCashOriginals(run => cashBooks.get(run.runId) ?? {});
-registerEducationRothOriginals(run => rothBooks.get(run.runId) ?? {});
-
-function replaceIds<T>(value: T, mapping: Readonly<Record<string, string>>): T {
-  if (typeof value === "string") return (mapping[value] ?? value) as T;
-  if (Array.isArray(value)) return value.map(item => replaceIds(item, mapping)) as T;
-  if (value && Object.getPrototypeOf(value) === Object.prototype)
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, replaceIds(item, mapping)])) as T;
-  return value;
-}
-
-function opening(planCash: string, investedValue: string): AuthoritativeState {
-  const account = (id: typeof bank, ownerId: typeof parent, kind: "checking" | "retirement" | "other", openingCash: string) =>
-    ({ id, ownerId, kind, cash: money(openingCash) });
-  return createAuthoritativeState({ accounts: {
-    [source]: account(source, parent, "other", planCash), [plan]: account(plan, parent, "other", "0"),
-    [bank]: account(bank, parent, "checking", "50.01"), [roth]: account(roth, child, "retirement", "100.02"),
-  }, positions: { [holding]: { id: holding, accountId: plan, quantity: Quantity.parse("1", SHARE),
-    price: money(investedValue), carryingValue: money(investedValue) } } });
-}
-
-function withdrawal(kind: "qualified_distribution" | "nonqualified_distribution", institution = false) {
-  const document = makeWithdrawal("cash", kind, institution);
-  for (const role of allRoles) {
-    if (!document.binding.originals[role]) continue;
-    replace(document, role, original => replaceIds(original, { household, parent, child, "container-cash": plan,
-      "plan-cash-cash": source, "owned-bank": bank }));
-  }
-  const { event: { gross: _gross, ...event }, originals } = document.binding;
-  const state = opening("3000", "7000"), f = createKernel(1, state, "2026-01");
-  return { document, f, selection: { scenarioId: f.context.scenarioId, identity: document.originals.plan.identity, event, originals } };
-}
-
-function trusteeTransfer() {
-  const request = replaceIds(makeRothRequest("physical"), { "hh-physical": household, "parent-physical": parent, "child-physical": child,
-    "container-physical": plan, "cash-physical": source, "holding-physical": holding, "roth-physical": roth });
-  const document = makeRoth(request);
-  document.originals.trustee = { ...document.originals.trustee, payload: { ...document.originals.trustee.payload,
-    allocation: [{ lotId: "old-physical", basisId: "old-basis-physical", basis: money("280.00"), earnings: money("70.01") }] } };
-  document.originals.law = { ...document.originals.law, payload: { ...document.originals.law.payload, allocation: "signed_eligible_lot_amounts" } };
-  const binding = { ...document.binding, originals: { ...document.binding.originals,
-    trustee: { ...document.binding.originals.trustee, digest: rothOriginalDigest(document.originals.trustee) },
-    law: { ...document.binding.originals.law, digest: rothOriginalDigest(document.originals.law) } } };
-  const state = opening("900", "100.05");
-  state.contributions = { "regular-physical": { id: "regular-physical", source: "opening", personId: child,
-    at: instant("2026-01-05T00:00:00.000Z"), accountId: roth, character: "roth_ira", amount: money("100.02"),
-    buckets: [{ identity: `person:${child}:ira_shared:2026`, amount: money("100.02"), annualLimit: money("450.03"), ruleIds: ["ira_annual"] }] } };
-  const f = createKernel(1, state, "2026-01");
-  return { document, f, selection: { scenarioId: f.context.scenarioId, binding } };
-}
-
-function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false) {
-  const { document } = withdrawal("nonqualified_distribution");
-  const prior = transfer.selection.binding;
-  const later = civilDate("2026-01-20"), gross = money("101.03");
-  for (const role of allRoles) {
-    if (!document.binding.originals[role]) continue;
-    replace(document, role, raw => {
-      const original = replaceIds(raw, { "2026-01-15": later, "plan-cash": prior.identity.planId, "custodian-cash": prior.identity.providerId });
-      return { ...original, event: { ...original.event, gross } };
-    });
-  }
-  const provenance = document.originals.plan.payload.plan.source;
-  const contributions = transfer.document.originals.plan.payload.plan.contributions.map(lot => ({ ...lot,
-    source: { ...provenance, sourceId: lot.fundingOperationId, publishedAt: lot.fundedAt, start: lot.fundedAt, asOf: lot.fundedAt } }));
-  const use = { operationId: prior.event.operationId, claimId: prior.event.claimId, destinationAccountId: prior.identity.destinationAccountId,
-    effectiveAt: prior.event.effectiveAt, gross: money("350.01"), basisRecovered: money(oneCentOff ? "280.01" : "280.00"),
-    earnings: money(oneCentOff ? "70.00" : "70.01") };
-  replace(document, "plan", original => ({ ...original, payload: { ...original.payload, priorRothTransfers: [{ ...use,
-    source: { ...provenance, sourceId: "plan-history:trustee-transfer", asOf: prior.event.effectiveAt } }],
-    lots: [{ lotId: "old-physical", basisId: "old-basis-physical", basis: money(oneCentOff ? "320.02" : "320.03"),
-      earnings: money(oneCentOff ? "80.02" : "80.01") },
-    { lotId: "recent-physical", basisId: "recent-basis-physical", basis: money("200.02"), earnings: money("49.98") }],
-    plan: { ...original.payload.plan, contributions, snapshot: { ...original.payload.plan.snapshot, unencumberedCash: money("549.99"),
-      currentValue: money("650.04"), contributionBasis: money(oneCentOff ? "520.04" : "520.05"), earnings: money(oneCentOff ? "130.00" : "129.99") } },
-  } }));
-  replace(document, "funding", original => ({ ...original, payload: { ...original.payload, entries: contributions.map(lot => ({
-    ...original.payload.entries[0]!, lotId: lot.lotId, basisId: lot.basisId, operationId: lot.fundingOperationId, fundedAt: lot.fundedAt,
-    bankDebit: lot.principal, planCredit: lot.principal,
-  })) } }));
-  replace(document, "usage", original => ({ ...original, payload: { ...original.payload, priorRothTransfers: [use] } }));
-  replace(document, "trustee", original => ({ ...original, payload: { authorization: { ...original.payload.authorization, gross } } }));
-  const { event: { gross: _gross, ...event }, originals } = document.binding;
-  return { document, selection: { scenarioId: transfer.f.context.scenarioId, identity: document.originals.plan.identity, event, originals } };
-}
+import { bank, cashAfterRoth, cashBooks, child, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
 
 describe("Independently sourced 529 physical lifecycle", () => {
   it.each([{ kind: "qualified_distribution", taxable: "0" }, { kind: "nonqualified_distribution", taxable: "400.01" }] as const)(
@@ -266,12 +182,94 @@ describe("Independently sourced 529 physical lifecycle", () => {
         kind: "education_529_cash", education: { planBasisBefore: money("520.05"), basisRecovered: money("80.83"), federalTaxableEarnings: money("20.20") },
       });
       expect(canonicalSerialize(createAuthoritativeState(actual.state))).toBe(canonicalSerialize(actual.state));
+      const summary = runHouseholdKernel({ kernel, runContext: f.context });
+      expect(summary.state).toEqual(actual.state);
+      const artifact = createPortableHouseholdReplayArtifact(summary);
+      const transported = JSON.parse(JSON.stringify(artifact));
+      expect(artifact.encoded).not.toContain("RAW_ORIGINAL_MARKER");
+      const restored = restorePortableHouseholdReplayArtifact(transported);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const replay = replayHouseholdForecastWindow(restored, f.period);
+        expect(replay.state).toEqual(actual.state);
+        expect(replay.periods[0]!.transactions).toEqual(actual.periods[0]!.transactions);
+      }
       const prefix = createAuthoritativeState(f.state);
+      const opening = canonicalSerialize(prefix);
+      expect(() => applyEducationCashAtomically(prefix, cash.selection, f.context)).toThrow(/plan cash frontier/);
+      expect(canonicalSerialize(prefix)).toBe(opening);
       applyEducationRothAtomically(prefix, transfer.selection, f.context);
       const before = canonicalSerialize(prefix);
+      const staleDate = civilDate("2026-01-15");
+      expect(() => applyEducationCashAtomically(prefix, { ...cash.selection,
+        event: { ...cash.selection.event, effectiveAt: staleDate, cutoff: staleDate } }, f.context)).toThrow(/ORIGINAL_SCOPE_MISMATCH/);
+      expect(canonicalSerialize(prefix)).toBe(before);
+      const posted = createAuthoritativeState(actual.state), committed = canonicalSerialize(posted);
+      expect(() => applyEducationCashAtomically(posted, cash.selection, f.context)).toThrow(/plan cash frontier/);
+      expect(canonicalSerialize(posted)).toBe(committed);
       cashBooks.set(f.context.runId, changed.document.ports);
       expect(() => applyEducationCashAtomically(prefix, changed.selection, f.context)).toThrow(/committed trustee Roth transfer/);
       expect(canonicalSerialize(prefix)).toBe(before);
+      cashBooks.set(f.context.runId, { ...cash.document.ports, trustee: () => ({ ...cash.document.originals.trustee, status: "withdrawn" }) });
+      expect(() => applyEducationCashAtomically(prefix, cash.selection, f.context)).toThrow(/ORIGINAL_UNAVAILABLE/);
+      expect(() => restorePortableHouseholdReplayArtifact(transported)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
+      expect(() => restorePortableHouseholdReplayArtifact({ ...transported })).toThrow(/portable checkpoint evidence is invalid or unavailable/);
+      expect(canonicalSerialize(prefix)).toBe(before);
     } finally { cashBooks.delete(f.context.runId); rothBooks.delete(f.context.runId); }
   });
+
+  it("releases both 529 movements from a freshly registered worker and detects withdrawal after projection", () => {
+    const transfer = trusteeTransfer(), { f } = transfer, cash = cashAfterRoth(transfer);
+    const directory = mkdtempSync(join(tmpdir(), "pfm-529-replay-"));
+    rothBooks.set(f.context.runId, transfer.document.ports);
+    cashBooks.set(f.context.runId, cash.document.ports);
+    try {
+      const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createEducationRothParticipant(transfer.selection),
+        createEducationCashParticipant(cash.selection)] });
+      const forecast = runHouseholdKernel({ kernel, runContext: f.context });
+      expect(forecast.periods, JSON.stringify(forecast.diagnostics)).toHaveLength(1);
+      const basis = createPortableHouseholdReplayArtifact(forecast);
+      const period = forecast.periods[0]!;
+      const { start, end } = period.period;
+      const fingerprint = calculationTraceId(`household:replay:${forecast.runMetadata.inputFingerprint}:${start}:${end}`);
+      const dto = (value: Money) => ({ amount: value.amount.toString(), currency: value.currency.code });
+      const zero = dto(money("0"));
+      const model = createSyntheticPersonalDraft();
+      const request: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 1, fingerprint, startIndex: 0, liabilityId: "",
+        points: [{ periodStart: start, periodEnd: end, cash: dto(period.cash), netWorth: dto(period.netWorth),
+          investmentValue: dto(period.investmentValue), assets: dto(period.assets), totalAssets: dto(period.assets),
+          liabilities: dto(period.liabilities), totalLiabilities: dto(period.liabilities), debtPrincipalReduction: zero,
+          statementIncome: dto(period.statements.income), statementExpenses: dto(period.statements.expenses), gains: dto(period.statements.gains),
+          operatingCashFlow: dto(period.statements.operatingCashFlow), investingCashFlow: dto(period.statements.investingCashFlow),
+          financingCashFlow: dto(period.statements.financingCashFlow), investmentContributionPrincipal: zero, fees: zero, unrealizedGain: zero,
+          debtBalances: [], liquidityShortfalls: [], traceIds: [fingerprint], traceRefs: [{ traceId: fingerprint, replayArtifact: { start, end } }],
+        }],
+        source: { basis, model: { ...model, objects: { ...model.objects, Insurance: [] } } },
+      };
+      const { source: _source, ...repeat } = request;
+      const file = join(directory, "payload.json");
+      writeFileSync(file, JSON.stringify({ family: "education_cash_after_roth", revokeOnProjectedRequestId: 2,
+        requests: [request, { ...repeat, requestId: 2 }] }));
+      const processResult = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+        fileURLToPath(new URL("../retirementCash/portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
+        env: { ...process.env, PFM_RETIREMENT_CASH_TEST_PAYLOAD: file, PFM_ORDINARY_RETIREMENT_WORKER: "present" } });
+      expect(processResult.error).toBeUndefined();
+      expect(processResult.status, processResult.stderr).toBe(0);
+      const replies: EvidenceWorkerResponse[] = JSON.parse(processResult.stdout);
+      const milestones = replies.flatMap(reply => reply.requestId === 1 && reply.outcome === "progress" &&
+        ["received", "source_bound", "restored", "projected"].includes(reply.phase) ? [reply.phase] : []);
+      expect(milestones).toEqual(["received", "source_bound", "restored", "projected"]);
+      expect(replies.filter(reply => reply.outcome !== "progress")).toMatchObject([
+        { requestId: 1, outcome: "result", sourceIdentityMatched: true, detail: { income: "0", educationMovements: [
+          { kind: "roth_trustee_transfer", gross: "350.01", basisRecovered: "280" },
+          { kind: "nonqualified_distribution", gross: "101.03", basisRecovered: "80.83", federalTaxableEarnings: "20.2" },
+        ] } },
+        { requestId: 2, outcome: "error", sourceIdentityMatched: false },
+      ]);
+      expect(replies.at(-2)).toMatchObject({ requestId: 2, outcome: "progress", phase: "projected", sourceIdentityMatched: true });
+    } finally {
+      cashBooks.delete(f.context.runId);
+      rothBooks.delete(f.context.runId);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 40_000);
 });

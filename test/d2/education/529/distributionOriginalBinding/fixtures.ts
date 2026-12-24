@@ -13,7 +13,8 @@ export const pin = <K extends OriginalRole>(o: DistributionOriginal<K>): Origina
 
 /** Fictional independent producers. No real IRS, custodian, university or BANK
  * connection is claimed. Expected cents are literal independent test oracles. */
-export function fixture(suffix = "000", kind: DistributionEvent["kind"] = "qualified_distribution", direct = false) {
+export function fixture(suffix = "000", kind: DistributionEvent["kind"] = "qualified_distribution", direct = false,
+  { effectiveAt: at = civilDate("2026-01-15"), gross = money("1000.03") }: Partial<Pick<DistributionEvent, "effectiveAt" | "gross">> = {}) {
   const tag = (s: string): string => `${s}-${suffix}`;
   const source = (name: string, asOf = at): EducationSource => ({ sourceId: tag(name),
     sourcePublication: "RAW_ORIGINAL_MARKER fictional producer document " + "x".repeat(512),
@@ -28,7 +29,7 @@ export function fixture(suffix = "000", kind: DistributionEvent["kind"] = "quali
     tuition: qualified ? { paidExpenseId: tag("paid-expense"), economicExpenseId: tag("economic-expense"),
       studentId: "student-record", institutionId: "university", termId: "spring-2026" } : null };
   const event: DistributionEvent = { eventId: tag("event"), operationId: tag("distribution"), claimId: tag("claim"),
-    kind, effectiveAt: at, cutoff: at, taxYear: 2026, gross: money("1000.03") };
+    kind, effectiveAt: at, cutoff: at, taxYear: 2026, gross };
   const bill: OriginalPayloads["tuition"]["bills"][number] = { expenseId: tag("bill"), paidExpenseId: tag("paid-expense"),
     beneficiaryId: "child", studentId: "student-record", institutionId: "university", payeeId: "bursar", termId: "spring-2026",
     ownerRelationship: "parent", category: "postsecondary_tuition", taxYear: 2026, incurredAt: civilDate("2026-01-01"),
@@ -62,7 +63,7 @@ export function fixture(suffix = "000", kind: DistributionEvent["kind"] = "quali
         categoryEligible: "yes", source: source("qualification") } : null },
     usage: { complete: "all_household_education_uses_including_pending", at, source: source("usage"), entries: [] },
     trustee: { authorization: { permitted: "yes", operationId: event.operationId, claimId: event.claimId,
-      destinationAccountId: identity.destinationAccountId, gross: money("1000.03"), source: source("trustee") } },
+      destinationAccountId: identity.destinationAccountId, gross, source: source("trustee") } },
     route: { accountKind: direct ? "institution" : "BANK", payeeId: direct ? "bursar" : "parent",
       route: direct ? { kind: "institution", accountId: tag("institution-account"), institutionId: "university", payeeId: "bursar", source: source("route") }
         : { kind: "owned_bank", accountId: "owned-bank", ownerId: "parent", householdId: "household", observedAt: at,

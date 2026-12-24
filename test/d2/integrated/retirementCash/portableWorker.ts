@@ -19,12 +19,19 @@ const writeResponse = (response: unknown) => new Promise<void>((resolve, reject)
 const ordinary = process.env.PFM_ORDINARY_RETIREMENT_WORKER;
 if (ordinary !== undefined) {
   const { months, requests, family, revokeOnProjectedRequestId } = JSON.parse(readFileSync(path, "utf8"));
-  let withdrawConversion: (() => void) | undefined;
+  let withdrawSource: (() => void) | undefined;
   if (ordinary === "present") {
     if (family === "ira_conversion" || family === "ira_backdoor") {
       const { backdoorModel, conversionBooks, conversionModel } = await import("../retirementLifecycle/conversionFixture.js");
       const fixture = family === "ira_backdoor" ? backdoorModel(months) : conversionModel(months);
-      withdrawConversion = () => { conversionBooks.delete(fixture.run.runId); };
+      withdrawSource = () => { conversionBooks.delete(fixture.run.runId); };
+    } else if (family === "education_cash_after_roth") {
+      const { cashAfterRoth, cashBooks, rothBooks, trusteeTransfer } = await import("../retirementLifecycle/educationFixture.js");
+      const transfer = trusteeTransfer();
+      const runId = transfer.f.context.runId;
+      rothBooks.set(runId, transfer.document.ports);
+      cashBooks.set(runId, cashAfterRoth(transfer).document.ports);
+      withdrawSource = () => { cashBooks.delete(runId); };
     } else ordinaryHouseholdModel(months);
   }
   const responses: unknown[] = [];
@@ -33,7 +40,7 @@ if (ordinary !== undefined) {
   worker.postMessage = response => {
     responses.push(response);
     if (response.outcome === "progress" && response.phase === "projected" && response.requestId === revokeOnProjectedRequestId)
-      withdrawConversion?.();
+      withdrawSource?.();
   };
   await import("../../../../ui/forecast/household.worker.js");
   for (const data of requests) worker.onmessage({ data });
