@@ -174,6 +174,8 @@ const issueFixture = path.join(temp, "task-issue-49.md");
 const nativeGoalAdmission = JSON.parse(fs.readFileSync(
   path.join(root, "test/fixtures/nativeGoalCiLoop/admission.json"), "utf8",
 ));
+// Exercise the real policy and bounded ZIP decoder on the oldest supported
+// Python in CI as well as through the unit shard.
 mustRun("python3", [
   "-I", path.join(root, "test/fixtures/nativeGoalCiLoop/protocol.py"), policy, hookEntry,
 ], { timeout: 15_000 });

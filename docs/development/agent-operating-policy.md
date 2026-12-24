@@ -119,6 +119,8 @@ publication, exact-head reads and terminal Stop. A changed turn or session
 has no continuation grant. Default V3 tasks publish once and Stop under AL-003.
 Previous receipts and live grants are ineligible for conversion in place.
 #475 itself uses the ordinary publication rule. PM controls which issues opt in.
+The post-merge live probe must verify exact-run ZIP access for failed unit
+shards and a head-bound managed review disposition before production opt-ins.
 
 ## ChatGPT operator terminal instructions
 

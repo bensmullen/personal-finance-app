@@ -74,6 +74,9 @@ defines `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for a fresh, original open
 issue. Merged admission keeps one writer and one CLI turn through one draft PR
 and at most three same-PR repairs. Verify the issue-bound Goal with `get_goal`
 before editing. Ordinary Goals retain default AL-003 behavior.
+The merged exception requires exact-head CI evidence, including bounded
+artifacts for failed unit shards, and a verified managed review disposition
+before successful Stop.
 
 The remainder of the handoff is normal semantic implementation guidance. For
 complex work, include resolved decisions, failure states, requirement/evidence

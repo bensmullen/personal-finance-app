@@ -105,7 +105,9 @@ Under default AL-003 the independent reviewer observes complete exact-head CI
 after the ordinary publication Stop. An admitted [native Goal loop](native-goal-ci-loop.md)
 uses bounded, literal GitHub CLI reads of its own draft PR in the original
 turn. Terminal green requires the exact workflow attempt, selected plan and
-jobs, all selected shards, aggregate outcome and completed managed review.
+jobs, all selected shards, aggregate outcome and verified managed clean
+review. Each failed unit shard needs its authenticated diagnostic ZIP and
+complete assertion inventory before a repair can use that evidence.
 Independent review and PM approval remain separate.
 
 ## 2. Ordinary CI routing

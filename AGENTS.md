@@ -138,7 +138,12 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot dormant. AL-003 prohibits CI polling and waiting by default. The [native Goal CI contract](docs/development/native-goal-ci-loop.md) permits an original-issue opt-in with merged hooks, one owning turn and up to three shared repair pushes. PM controls live qualification and later opt-ins.
+**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot
+dormant. AL-003 prohibits CI polling and waiting by default. The
+[native Goal CI contract](docs/development/native-goal-ci-loop.md) defines the
+original-issue exception with merged hooks, one owning turn, exact-head CI and
+managed review evidence, and up to three shared repair pushes. PM controls the
+post-merge live qualification and later production opt-ins.
 
 ## Completion contract
 

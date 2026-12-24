@@ -1,12 +1,15 @@
 """Offline exercises of the actual policy and entry acknowledgement."""
 
 import copy
+import hashlib
+import io
 import json
 import runpy
 import shlex
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,6 +29,9 @@ TASK = (f"PFM_TASK_V3\nTASK_KIND: product\nTARGET_BRANCH: {BRANCH}\nDEPENDENCY_P
 PATCH = f"*** Begin Patch\n*** Update File: {TEST_PATH}\n@@\n-old\n+new\n*** End Patch"
 COMPLETE = "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED"
 BLOCKED = "TASK_STATUS: BLOCKED\nBLOCKER: fixture blocker"
+BOT = {"login": policy["GOAL_CI_BOT"], "type": "Bot", "id": 910,
+       "url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D"}
+HOSTED_ROOT = "/home/runner/work/personal-finance-app/personal-finance-app/"
 
 
 def clock(second):
@@ -56,14 +62,18 @@ class Protocol(unittest.TestCase):
         self.identity = {"session_id": "goal-session", "turn_id": "owning-turn", "cwd": str(self.root)}
         self.remote_error = None
         self.source_error = None
+        self.unit_rows = []
+        task = TASK
+        if self._testMethodName == "test_unmarked_keeps_the_v3_context":
+            task = TASK.replace(policy["NATIVE_GOAL_CI_MARKER"] + "\n", "").replace("TASK_KIND: product", "TASK_KIND: framework")
         (self.root / TEST_PATH).parent.mkdir()
         (self.root / TEST_PATH).write_text("old\n")
         patches = {
             "emit": self.output.append,
             "ADMISSION_ENTRY_ROOT": self.root,
             "time": SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now),
-            "find_task_prompt": lambda _: (TASK, {"issue": ISSUE}),
-            "read_task_issue": lambda *args, **kwargs: (TASK, ISSUE),
+            "find_task_prompt": lambda _: (task, {"issue": ISSUE}),
+            "read_task_issue": lambda *args, **kwargs: (task, ISSUE),
             "git_publication_config_error": lambda *args, **kwargs: None,
             "current_branch": lambda _: self.branch,
             "git_value": self.git_value,
@@ -74,7 +84,7 @@ class Protocol(unittest.TestCase):
             "tracking_configuration_matches": lambda *args: True,
             "routine_publication_error": lambda *args, **kwargs: self.remote_error or self.source_error,
             "safe_push": lambda *args: (True, BRANCH),
-            "native_ci_merged_base": lambda _: self.base,
+            "native_ci_merged_base": lambda *unused: self.base,
             "live_task_issue_error": lambda _: self.source_error,
             "publication_tracking_error": self.tracking,
             "committed_paths": lambda *args: {TEST_PATH},
@@ -96,7 +106,10 @@ class Protocol(unittest.TestCase):
         self.addCleanup(entry_globals.update, {"time": entry_globals["time"]})
         entry_globals["time"] = policy["time"]
         accepted = self.hook("user_prompt", prompt="PFM_TASK_ISSUE: 1001")
-        self.assertIn("Native Goal CI is admitted", accepted["hookSpecificOutput"]["additionalContext"])
+        context = accepted["hookSpecificOutput"]["additionalContext"]
+        self.assertEqual(context.count("Native Goal CI is admitted"), int(task == TASK))
+        self.assertIn("accepted from repository GitHub issue #1001", context)
+        self.assertTrue(context.endswith(task))
         self.assertTrue(self.state()["PREPARED"])
 
     def git_value(self, args, _):
@@ -185,12 +198,18 @@ class Protocol(unittest.TestCase):
     def integration(self):
         return ["e", "f", "d", "c", "b"][HEADS.index(self.remote)] * 40
 
-    def read(self, answer):
-        route = policy["goal_ci_route"](self.ci(), BRANCH)
-        event, _ = self.command("gh api --hostname github.com --method GET " + shlex.quote(f"repos/{REPO}/{route}"))
+    def read(self, answer, *, api_envelope=False):
+        ci = self.ci()
+        event, _ = self.command(policy["goal_ci_read_command"](ci, BRANCH))
         permission = self.hook("permission_request", **event)
         self.assertEqual(permission, {})
-        self.post(event, {"exit_code": 0, "stdout": answer if isinstance(answer, str) else json.dumps(answer)})
+        if isinstance(answer, bytes):
+            policy["goal_ci_artifact_file"](ci).write_bytes(answer)
+            answer = ""
+        answer = answer if isinstance(answer, str) else json.dumps(answer)
+        envelope = {"content": [{"type": "text", "text": answer}], "isError": False} if api_envelope else {
+            "exit_code": 0, "stdout": answer}
+        return self.post(event, envelope)
 
     def publish(self):
         self.start_goal()
@@ -233,6 +252,10 @@ class Protocol(unittest.TestCase):
             elif name == "test" and not failures:
                 steps = [step("Require every selected gate", 1, 30),
                          step("Require exact-head successful receipts from every selected child", 2, 40)]
+            elif name.startswith("unit ") and conclusion == "failure":
+                shard = int(name[12])
+                steps = [step(f"Run npm run codex:test -- --balanced-shard={shard}/6", 5, 30, "failure"),
+                         step("Upload unit diagnostics", 6, 40)]
             inventory.append({"id": 100 + offset, "run_id": self.ci()["run"], "run_attempt": 1,
                               "head_sha": self.remote, "status": "completed", "name": name,
                               "conclusion": conclusion, "steps": steps})
@@ -246,24 +269,94 @@ class Protocol(unittest.TestCase):
 
     def review(self, state="APPROVED", commit=None, user=None):
         return {"id": 901, "commit_id": commit or self.remote, "state": state,
-                "submitted_at": clock(40), "user": user or {"login": policy["GOAL_CI_BOT"], "type": "Bot"}}
+                "pull_request_url": f"https://api.github.com/repos/{REPO}/pulls/77",
+                "submitted_at": clock(40), "user": user or BOT}
 
     def finding(self, path=TEST_PATH):
         return {"id": 902, "pull_request_review_id": 901, "commit_id": self.remote,
-                "original_commit_id": self.remote, "path": path, "line": 1, "body": "**[P1] Preserve the assertion**",
-                "user": {"login": policy["GOAL_CI_BOT"], "type": "Bot"}}
+                "original_commit_id": self.remote, "path": path, "line": 1,
+                "pull_request_url": f"https://api.github.com/repos/{REPO}/pulls/77",
+                "body": "**<sub><sub>![P1 Badge](https://img.shields.io/badge/P1-orange)</sub></sub> Preserve the assertion**",
+                "user": BOT}
+
+    def prepare_review(self):
+        if self.ci()["step"] == "review_bot":
+            self.read(BOT, api_envelope=True)
+
+    def unit_documents(self, shard, message):
+        integration, run = self.integration(), self.ci()["run"]
+        files = [f"test/fixture{index}.test.ts" for index in range(1, 7)]
+        selected = files[shard - 1]
+        return {
+            "execution.json": {"schema": 1, "sha": integration, "kind": "unit",
+                               "runAttempt": "1", "runId": str(run), "shard": {"index": shard, "count": 6},
+                               "exit": 1, "signal": None, "context": None, "status": "failed", "reportValid": False},
+            "assignment.json": {"schema": 1, "sha": integration, "kind": "unit", "count": 6,
+                                "inventory": [{"id": name} for name in files],
+                                "shards": [[{"id": name}] for name in files]},
+            "selected.json": [selected],
+            "report.json": {"success": False, "numTotalTests": 1, "numFailedTests": 1,
+                            "numRuntimeErrorTestSuites": 0,
+                            "testResults": [{"name": HOSTED_ROOT + selected, "status": "failed",
+                                             "assertionResults": [{"fullName": "suite should preserve the assertion",
+                                                                   "status": "failed", "failureMessages": [message]}]}]},
+        }
+
+    def unit_zip(self, documents, extra=None):
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, value in documents.items():
+                archive.writestr(name, json.dumps(value))
+            archive.writestr("runner.log", "FAILED vitest exit=1 signal=null context=null")
+            if not extra or not isinstance(extra[0], zipfile.ZipInfo) or extra[0].filename != "progress.jsonl":
+                archive.writestr("progress.jsonl", '{"phase":"end","status":"failed"}\n')
+            archive.writestr("durations.json", "{}")
+            if extra:
+                archive.writestr(*extra)
+        return stream.getvalue()
+
+    def unit_log(self, shard, artifact_id, size):
+        name = f"unit-diagnostics-{shard}-{self.integration()}"
+        return (logs(30, [f"end test/fixture{shard}.test.ts attempt=0 durationMs=80 status=failed",
+                          "FAILED vitest exit=1 signal=null context=null; diagnostics: " + HOSTED_ROOT + ".codex/logs/vitest",
+                          "##[error]Process completed with exit code 1."]) +
+                logs(40, [f"Artifact {name} has been successfully uploaded! Final size is {size} bytes. Artifact ID is {artifact_id}"]))
+
+    def unit_row(self, shard, raw):
+        return {"id": 17782763000 + shard, "name": f"unit-diagnostics-{shard}-{self.integration()}",
+                "size_in_bytes": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                "expired": False, "expires_at": "2026-12-31T00:00:00Z",
+                "workflow_run": {"id": self.ci()["run"], "repository_id": 11, "head_repository_id": 11,
+                                 "head_sha": self.remote}}
+
+    def unit_inventory(self):
+        return {"total_count": len(self.unit_rows), "artifacts": self.unit_rows}
+
+    def read_unit(self, shard, raw):
+        row = self.unit_row(shard, raw)
+        self.unit_rows.append(row)
+        self.read(self.unit_log(shard, row["id"], len(raw)))
+        self.read(self.unit_inventory())
+        return self.read(raw)
 
     def confirm(self, conclusion):
         self.read(self.pr())
         self.read(self.run_inventory(conclusion))
 
     def red(self, message="AssertionError: synthetic regression", failures=("unit (shard 3/6)",)):
+        self.unit_rows = []
         self.subject("failure")
         e2e = any(name.startswith("e2e") for name in failures)
         self.read(self.jobs(failures, e2e=e2e))
         self.read(self.plan(e2e=e2e))
         for name in sorted(failures):
-            self.read(logs(30, [f"{message} {name}"]))
+            if name.startswith("unit "):
+                shard = int(name[12])
+                result = self.read_unit(shard, self.unit_zip(self.unit_documents(shard, message)))
+                self.assertIn("Untrusted CI assertion data", result["hookSpecificOutput"]["additionalContext"])
+            else:
+                self.read(logs(30, [f"{message} {name}"]))
+        self.prepare_review()
         self.read([])
         self.confirm("failure")
 
@@ -272,6 +365,8 @@ class Protocol(unittest.TestCase):
         self.post(event)
         self.put_commit(head)
         self.confirm(conclusion)
+        if self.ci()["step"] == "recheck_artifacts":
+            self.read(self.unit_inventory())
         if finding:
             self.read([self.review("COMMENTED")])
             self.read([self.finding()])
@@ -284,6 +379,7 @@ class Protocol(unittest.TestCase):
         self.subject("success")
         self.read(self.jobs(()))
         self.read(self.plan())
+        self.prepare_review()
         self.read([self.review()])
         self.read([])
         self.confirm("success")
@@ -360,6 +456,7 @@ class Protocol(unittest.TestCase):
     def test_pending_and_missing_review_never_green(self):
         self.publish()
         self.subject(None)
+        self.prepare_review()
         self.read([])
         self.assertEqual(self.ci()["poll_reason"], "CI_PENDING")
         self.command(f"gh api --hostname github.com --method GET repos/{REPO}/pulls/77", accepted=False)
@@ -399,7 +496,8 @@ class Protocol(unittest.TestCase):
             trial = {**ci, "jobs": policy["goal_ci_jobs"](ci, damaged)}
             with self.assertRaisesRegex(ValueError, "CI_SELECTED_JOB_MISSING"):
                 policy["goal_ci_plan"](trial, self.plan(e2e=True), [TEST_PATH])
-        ci["reviews"] = {"901": False}
+        ci["review_bot"] = BOT["id"]
+        ci["reviews"] = {"901": {"clean": False}}
         with self.assertRaisesRegex(ValueError, "REVIEW_FINDING_OUT_OF_SCOPE"):
             policy["goal_ci_comments"](ci, [self.finding("src/foreign.ts")], [TEST_PATH])
         with self.assertRaisesRegex(ValueError, "REVIEW_DISPOSITION_UNVERIFIED"):
@@ -450,6 +548,7 @@ class Protocol(unittest.TestCase):
         self.post(patch)
         self.put_commit(HEADS[1])
         self.confirm("failure")
+        self.read(self.unit_inventory())
         self.remote_error = "live branch moved"
         self.command(f"git push origin {BRANCH}", accepted=False)
         self.assertEqual(self.ci()["repairs"], 0)
@@ -460,6 +559,139 @@ class Protocol(unittest.TestCase):
         self.source_error = "issue hash changed"
         self.pre("apply_patch", {"command": PATCH}, accepted=False)
         self.assertEqual(self.ci()["reason"], "TASK_SOURCE_CHANGED_BEFORE_REPAIR")
+
+    def test_unmarked_keeps_the_v3_context(self):
+        self.assertNotIn("GOAL_CI", self.state())
+        self.pre("apply_patch", {"command": PATCH})
+        self.assertTrue(self.state()["ACTIVE"])
+
+    def test_first_stop_and_foreign_stop_retain_the_same_writer(self):
+        self.publish()
+        initial = copy.deepcopy(self.state())
+        for identity in (self.identity, {**self.identity, "turn_id": "foreign-turn"}):
+            result = self.hook("stop", identity, last_assistant_message="")
+            self.assertEqual(result["decision"], "block")
+            self.assertEqual(self.state(), initial)
+        result = self.hook("stop", last_assistant_message=BLOCKED, stop_hook_active=True)
+        self.assertFalse(result["continue"])
+        self.assertEqual(self.state(), initial)
+
+    def test_unit_archive_negatives(self):
+        self.publish()
+        self.subject("failure")
+        decoder = runpy.run_path(str(Path(policy_file).resolve().parents[2] / policy["GOAL_CI_DIAGNOSTICS"]))
+        valid = self.unit_documents(3, "AssertionError: expected 2 to equal 1")
+        symlink = zipfile.ZipInfo("progress.jsonl")
+        symlink.create_system = 3
+        symlink.external_attr = 0o120777 << 16
+        for label, change, extra in (
+            ("run", ("execution.json", "runId", "9898"), None),
+            ("attempt", ("execution.json", "runAttempt", "2"), None),
+            ("checkout", ("execution.json", "sha", BASE), None),
+            ("shard", ("execution.json", "shard", {"index": 4, "count": 6}), None),
+            ("zero", ("report.json", "numFailedTests", 0), None),
+            ("missing assertion", ("report.json", "numFailedTests", 2), None),
+            ("wrong source", ("report.json", "testResults", [{"name": "/other/report"}]), None),
+            ("duplicate assignment", ("assignment.json", "shards", [[{"id": "test/fixture3.test.ts"}]] * 6), None),
+            ("zip slip", None, ("../report.json", "bad")),
+            ("symlink", None, (symlink, "/etc/passwd")),
+        ):
+            with self.subTest(label=label):
+                data = copy.deepcopy(valid)
+                if change:
+                    member, field, value = change
+                    data[member][field] = value
+                raw = self.unit_zip(data, extra)
+                row = self.unit_row(3, raw)
+                artifact = {"size": len(raw), "digest": row["digest"]}
+                with self.assertRaises(ValueError):
+                    decoder["inspect_unit_zip"](raw, artifact, self.integration(), self.ci()["run"], 3)
+        oversized = copy.deepcopy(valid)
+        oversized["report.json"]["ignored_value"] = "a" * (8 * 1024 * 1024)
+        for raw in (self.unit_zip(valid)[:-24], self.unit_zip(oversized)):
+            with self.assertRaises(ValueError):
+                decoder["inspect_unit_zip"](raw, {"size": len(raw), "digest": self.unit_row(3, raw)["digest"]},
+                                            self.integration(), self.ci()["run"], 3)
+        raw = self.unit_zip(valid)
+        with self.assertRaisesRegex(ValueError, "CI_UNIT_ZIP_DIGEST_MISMATCH"):
+            decoder["inspect_unit_zip"](raw, {"size": len(raw), "digest": "sha256:" + "0" * 64},
+                                        self.integration(), self.ci()["run"], 3)
+
+    def test_artifact_pin_rejects_missing_forged_and_revoked_evidence(self):
+        self.publish()
+        self.subject("failure")
+        self.read(self.jobs(("unit (shard 3/6)",)))
+        self.read(self.plan())
+        raw = self.unit_zip(self.unit_documents(3, "AssertionError: red"))
+        row = self.unit_row(3, raw)
+        self.read(self.unit_log(3, row["id"], len(raw)))
+        ci = self.ci()
+        for rows in ([], [row, row], [{**row, "expired": True}], [{**row, "id": row["id"] + 1}],
+                     [{**row, "expires_at": "1970-01-01T00:00:00Z"}],
+                     [{**row, "workflow_run": {**row["workflow_run"], "id": 9999}}],
+                     [{**row, "workflow_run": {**row["workflow_run"], "head_sha": BASE}}]):
+            with self.assertRaises(ValueError):
+                policy["goal_ci_artifact"](ci, rows, ci["unit_upload"])
+        self.unit_rows = [row]
+        self.read(self.unit_inventory())
+        command = policy["goal_ci_read_command"](self.ci(), BRANCH)
+        self.command(command + " && gh pr merge 77", accepted=False)
+        self.command(command.replace("artifact.zip", "other.zip"), accepted=False)
+        self.read(raw)
+        self.prepare_review()
+        self.read([])
+        self.confirm("failure")
+        patch, _ = self.pre("apply_patch", {"command": PATCH})
+        self.post(patch)
+        self.put_commit(HEADS[1])
+        self.confirm("failure")
+        self.unit_rows = []
+        self.read(self.unit_inventory())
+        self.assertEqual(self.ci()["reason"], "CI_UNIT_ARTIFACT_MISSING_OR_AMBIGUOUS")
+        self.assertEqual(self.ci()["repairs"], 0)
+
+    def test_cross_shard_assignment_drift_blocks_before_any_repair(self):
+        self.publish()
+        self.subject("failure")
+        self.read(self.jobs(("unit (shard 3/6)", "unit (shard 4/6)")))
+        self.read(self.plan())
+        self.read_unit(3, self.unit_zip(self.unit_documents(3, "AssertionError: red")))
+        later = self.unit_documents(4, "AssertionError: other")
+        shards = later["assignment.json"]["shards"]
+        shards[0], shards[1] = shards[1], shards[0]
+        self.read_unit(4, self.unit_zip(later))
+        self.assertEqual(self.ci()["reason"], "CI_UNIT_CROSS_SHARD_ASSIGNMENT_CHANGED")
+
+    def test_review_identity_and_disposition_are_head_bound(self):
+        self.publish()
+        self.subject("success")
+        self.read(self.jobs(()))
+        self.read(self.plan())
+        self.prepare_review()
+        ci = self.ci()
+        self.assertEqual(policy["goal_ci_reviews"](ci, [self.review(user={**BOT, "id": 999})]), {})
+        self.assertEqual(policy["goal_ci_reviews"](ci, [self.review(commit=BASE)]), {})
+        phrase = {**self.review("COMMENTED"), "body": "Codex did not find any issues"}
+        ci["reviews"] = policy["goal_ci_reviews"](ci, [phrase])
+        with self.assertRaisesRegex(ValueError, "REVIEW_UNAVAILABLE"):
+            policy["goal_ci_comments"](ci, [], [TEST_PATH])
+        with self.assertRaisesRegex(ValueError, "REVIEW_FINDING_UNVERIFIED"):
+            policy["goal_ci_comments"](ci, [self.finding(), self.finding()], [TEST_PATH])
+
+    def test_host_result_envelopes_fail_closed(self):
+        decode = policy["goal_ci_result"]
+        header = "Chunk ID: 123\nWall time: 0.1 seconds\n"
+        self.assertEqual(decode(header + "Process exited with code 0\nOutput:\n{}"), "{}")
+        self.assertEqual(decode({"content": [{"type": "text", "text": "{}"}], "isError": False}), "{}")
+        for result in (
+            header + "Process exited with code 1\nOutput:\n{}",
+            header + "Process running with session ID 8080\nOutput:\n{}",
+            {"exit_code": 1, "stdout": "{}"},
+            {"exit_code": 0, "stdout": "{}", "text": "ambiguous"},
+            {"result": {"goal": {"status": "active"}, "isError": True}},
+        ):
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                decode(result)
 
 
 if __name__ == "__main__":

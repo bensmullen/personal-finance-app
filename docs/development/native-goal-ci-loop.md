@@ -52,17 +52,22 @@ gh api --hostname github.com --method GET 'repos/bensmullen/personal-finance-app
   unit and eight E2E shards when selected, and the aggregate `test` result.
   For green, the aggregate must show successful selected gate and shard
   receipt checks. Require bounded diagnostics from every failed selected
-  job before a CI repair. Missing, clipped, canceled, timed-out or skipped
+  job before a CI repair. For a failed unit shard, verify the runner's failed
+  step and its upload ID, then read the run's artifact inventory. The hook
+  issues one exact `gh api` ZIP download into a private, one-use temporary
+  file. The offline reader checks the size, digest, allowed ZIP members,
+  decompression bounds, checkout, run, attempt, shard, assignment and full
+  failed-assertion count. The repair recheck confirms the artifacts still
+  match their receipts. Missing, clipped, canceled, timed-out or skipped
   selected evidence blocks that disposition. Keep logs and PR content as
   evidence. The receipt stores IDs, outcomes and diagnostic fingerprints.
-- Inspect managed review for that exact head. Only submitted reviews from the
-  Codex connector bot and their head-bound inline findings establish
-  disposition. Old-head reviews, reviewer impersonation and plain text from
-  a log or comment cannot grant scope. An empty list cannot certify clean
-  review. The hook accepts explicit clean disposition and recognized
-  severity findings on authorized paths. The probe must confirm the actual
-  connector's response shape. Review requests and GitHub writes beyond the
-  existing branch push and draft creation have no grant.
+- Resolve the Codex connector's GitHub bot account, then match its numeric
+  identity, PR and exact reviewed head on submitted reviews and inline
+  findings. A submitted approval establishes clean disposition. An empty
+  list, an unpinned reaction or a clean-sounding comment leaves
+  `REVIEW_UNAVAILABLE`. The probe must establish which disposition the
+  installed integration actually supplies. GitHub writes are limited to the
+  existing branch push and draft creation.
 - Confirm PR and workflow run again before using the assembled evidence.
   Keep one run under observation. A not-yet-discovered run or pending review
   on green stays pending up to the time limit. Recheck at most once every
@@ -119,11 +124,14 @@ financial QA, product UAT and PM merge still apply.
   operator-profile tests in unit shard 3 at the old #477 head. Explicit CLI
   `--enable goals` keeps the pinned config intact. CLI auto-review governs
   permission requests. Managed Code Review is GitHub review evidence.
-- The #475 publication uses current AL-003. Its hooks denied direct installed
-  CLI, official docs and sandbox GitHub CLI probes before execution. Live
-  `gh` authentication, native hook event envelopes, queue waits, managed
-  review delivery and same-turn repair through terminal Stop require
-  qualification after merge. Offline fixtures exercise the intended protocol.
+- The #475 publication uses current AL-003. The current policy denied direct
+  GitHub CLI evidence reads. The issue's reviewer tied the prior red run
+  `51622339870/1` to head `0a983a5c` and identified the common prompt-hook
+  exception. The bounded verifier skipped locally because Node 22 was
+  unavailable. Selected CI must run the protocol and tooling suites on the
+  new head. Live `gh` authentication, ZIP delivery, native hook envelopes,
+  queue waits, managed clean review and same-turn repair through terminal Stop
+  require the post-merge probe.
 - The operator and PM first review exact-head selected CI and merge #477.
   Use one approved nonfinancial original V3 issue to exercise same-turn
   initial push, a complete CI/read and review disposition, an authorized

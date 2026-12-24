@@ -102,7 +102,10 @@ The `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` opt-in belongs in the header of a
 fresh original open V3 issue, above `ALLOWED_PATHS`. A prompt, attachment,
 automatic Goal turn or existing receipt cannot opt in. Follow the PM-approved
 live probe in the [native Goal CI contract](native-goal-ci-loop.md). Leave the
-original issue unchanged while its receipt is active.
+original issue unchanged while its receipt is active. The probe verifies
+installed GitHub CLI access to the exact-run unit diagnostic ZIP and the
+managed connector's head-bound review disposition. Framework publication
+itself follows default AL-003.
 
 Do not use candidate/learning issues as task authorization. A task issue is a
 purpose-built transport artifact and does not become normative product

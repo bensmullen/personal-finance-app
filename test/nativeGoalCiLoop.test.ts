@@ -62,7 +62,7 @@ describe('native Goal CI qualification boundary', () => {
   });
 });
 
-it('retains the same V3 writer through three mixed repairs and enforces hostile receipt and evidence cases', () => {
+it('retains one V3 writer through three repairs and rejects unsafe CI artifacts, reviews and receipts', () => {
   const result = spawnSync('python3', ['-I', protocol, policy, entry], { encoding: 'utf8', timeout: 10_000 });
   expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 }, 12_000);

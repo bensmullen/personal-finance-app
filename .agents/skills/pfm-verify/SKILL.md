@@ -52,7 +52,9 @@ When a gate fails:
    intentionally changed in a dedicated framework PR.
 
 An admitted native Goal collects every selected failure and its bounded
-diagnostics before an in-scope repair. CI and managed review share three
+diagnostics before an in-scope repair. A failed unit shard requires the
+same-run, same-attempt diagnostic artifact and its complete assertion
+inventory. CI and managed review share three
 repair pushes. Follow the native Goal CI contract for selected skips,
 incomplete evidence and uncertain review.
 
