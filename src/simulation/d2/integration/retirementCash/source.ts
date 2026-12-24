@@ -113,7 +113,7 @@ export function qualifyRetirementRecordedSource(raw: RetirementRawSource, operat
  * Portable configuration contains addresses, never the publisher callback. */
 export function registerRetirementRawSourcePort(port: RetirementRawSourcePort): void {
   if (provider) throw new Error("RETIREMENT_RAW_SOURCE_PORT_DUPLICATE");
-  registerRetirementDistributionSourceAuthority({ qualify: (source, context) => {
+  registerRetirementDistributionSourceAuthority({ requiresNativeCashFrontier: true, qualify: (source, context) => {
     try {
       const raw = readRetirementRawSource(source, context);
       const confirmation = raw?.cash.confirmations.find(q => q.source.id === source.sourceApprovalId);

@@ -135,6 +135,8 @@ export interface TaxIncomeFacts {
   readonly rothDistributions: Money;
   /** Explicit taxable portion after nonqualified distribution basis/ordering analysis. */
   readonly taxableRothDistributions: Money;
+  /** Federal ordinary earnings from an independently qualified 529 distribution. */
+  readonly taxableEducationEarnings?: Money;
 }
 export interface TaxCalculationInput {
   readonly income: TaxIncomeFacts;

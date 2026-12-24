@@ -32,6 +32,11 @@ export interface FundingAuthorization extends MemberIdentity {
   /** The funding provider authenticates the complete signed authorization. */
   readonly signedBy: string;
   readonly authorizationId: string;
+  /** Explicit employer-only settled deposit confirmation. The plan election
+   * and signed amount on their own do not establish a physical deposit. */
+  readonly employerCashSettlement?: { readonly destinationCashBefore: Money; readonly deposited: Money; readonly settledAt: CivilDate };
+  readonly employeePayrollSettlement?: { readonly wageSourceId: string; readonly wageRevisionId: string; readonly positionId: string;
+    readonly bankCashBefore: Money; readonly destinationCashBefore: Money; readonly withholding: Money };
   readonly compensation: {
     readonly personId: string;
     readonly sponsorId: string;
@@ -157,6 +162,7 @@ export interface BindingRequest {
   readonly period: PlanPeriod;
   readonly operationIds: readonly string[];
   readonly pins: readonly OriginalPin[];
+  readonly qualification?: "observed";
 }
 export type BindingCode = "INVALID_ORIGINAL" | "MISSING_PROVIDER" | "UNAUTHENTICATED_SOURCE"
   | "INCOMPLETE_INVENTORY" | "COMPETING_ORIGINALS" | "KNOWN_REVISION" | "ORIGINAL_CHANGED"

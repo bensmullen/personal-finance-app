@@ -213,6 +213,8 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  readonly federalOnly?: true;
+  readonly iraCloseout?: { readonly personId: string; readonly taxYear: number; readonly sourceId: string; readonly remainingBasis: Money };
   /** Compact independently qualified instrument identity for annual signed OID reconciliation. */
   readonly fixedIncome?: { readonly family: "tips" | "series_ee"; readonly personId: string; readonly lotId: string;
     readonly basisId: string; readonly character: string };

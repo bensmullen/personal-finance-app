@@ -38,7 +38,7 @@ import { ownsFsaCashParticipant, ownsRunBoundFsaCash, selectedHealthPremiumInven
 import { observeFsaCashRunSources } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
-import { observeSelectedRetirementCashSources, ownsSelectedRetirementCash } from "../d2/integration/retirementCash/index.js";
+import { observeLifecycleCashSources, ownsLifecycleCash } from "../d2/integration/retirementLifecycle/observation.js";
 import { planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
@@ -73,7 +73,7 @@ export const hasBoundRetirementBenefits = (executable: ExecutableHouseholdProjec
 export const hasBoundFixedIncome = (executable: ExecutableHouseholdProjection): boolean =>
   executable.participants?.some(ownsHouseholdFixedIncome) === true;
 export const hasBoundRetirementCash = (executable: ExecutableHouseholdProjection): boolean =>
-  executable.participants?.some(ownsSelectedRetirementCash) === true;
+  executable.participants?.some(ownsLifecycleCash) === true;
 function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executable: ExecutableHouseholdProjection,
   context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
@@ -842,7 +842,7 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);
       if (mixed) observeHouseholdForecastSources(cached.forecast);
       else qualifyHouseholdMedicareRunScope(runContext, [], kernel.cash?.input.householdId).verify();
-      observeSelectedRetirementCashSources(kernel.executable.participants, runContext);
+      observeLifecycleCashSources(kernel.executable.participants, runContext);
       assertMixedWire();
       return cached.forecast;
     }

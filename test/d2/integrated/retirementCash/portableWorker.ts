@@ -13,17 +13,25 @@ import { fixture } from "./scenario.js";
 import { expectRetirementReplayRejection } from "../jointHousehold/sourceHistoryEfficiency/retirementReplayRejection.js";
 const path = process.env.PFM_RETIREMENT_CASH_TEST_PAYLOAD;
 if (!path) throw new Error("RETIREMENT_CASH_TEST_PAYLOAD_MISSING");
+const writeResponse = (response: unknown) => new Promise<void>((resolve, reject) => {
+  process.stdout.write(JSON.stringify(response), error => error ? reject(error) : resolve());
+});
 const ordinary = process.env.PFM_ORDINARY_RETIREMENT_WORKER;
 if (ordinary !== undefined) {
-  const { months, requests } = JSON.parse(readFileSync(path, "utf8"));
-  if (ordinary === "present") ordinaryHouseholdModel(months);
+  const { months, requests, family } = JSON.parse(readFileSync(path, "utf8"));
+  if (ordinary === "present") {
+    if (family === "ira_conversion") {
+      const { conversionModel } = await import("../retirementLifecycle/conversionFixture.js");
+      conversionModel(months);
+    } else ordinaryHouseholdModel(months);
+  }
   const responses: unknown[] = [];
   const worker = globalThis as unknown as { onmessage: (event: { data: unknown }) => void;
     postMessage(response: unknown): void };
   worker.postMessage = response => responses.push(response);
   await import("../../../../ui/forecast/household.worker.js");
   for (const data of requests) worker.onmessage({ data });
-  process.stdout.write(JSON.stringify(responses));
+  await writeResponse(responses);
   process.exit(0);
 }
 const planEnvironment = process.env.PFM_RETIREMENT_CASH_TEST_PLAN;
@@ -58,7 +66,7 @@ if (fundedPlan) {
 const { artifact, selected } = legacy ?? JSON.parse(readFileSync(path, "utf8"));
 if (negative) {
   const rejected = expectRetirementReplayRejection(() => restorePortableHouseholdReplayArtifact(artifact));
-  process.stdout.write(JSON.stringify({ rejected, ...negative }));
+  await writeResponse({ rejected, ...negative });
   process.exit(0);
 }
 const restored = restorePortableHouseholdReplayArtifact(artifact);

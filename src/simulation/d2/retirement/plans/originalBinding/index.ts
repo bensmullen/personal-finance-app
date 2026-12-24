@@ -101,6 +101,7 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     unique(originals.map(o => o.sourceId)) && new Set(originals.map(o => o.jurisdiction)).size === 1, "IDENTITY_CONFLICT");
   const members = plan.payload.members, auths = funding.payload.authorizations, laws = legal.payload;
   const h = history.payload;
+  need(auths.every(a => [a.operationId, a.claimId, a.sourceReferenceId, a.authorizationId].every(id)), "IDENTITY_CONFLICT");
   need(unique(members.map(identity)) && unique(auths.map(a => a.operationId)) &&
     unique(auths.map(a => a.claimId)) && unique(auths.map(a => a.sourceReferenceId)) &&
     unique(auths.map(a => a.authorizationId)), "REPLAYED_CLAIM");
@@ -170,11 +171,23 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
   // Validate the entire funding book, including unused/disputed rows.
   for (const a of auths) {
     civilDate(a.effectiveAt); exact(a.amount); exact(a.compensation.eligibleAmount); exact(a.compensation.contributionCap);
-    need([a.operationId, a.claimId, a.sourceReferenceId, a.authorizationId].every(id) &&
-      members.some(m => identity(m) === identity(a)) && a.signedBy === funding.publisherId &&
+    need(members.some(m => identity(m) === identity(a)) && a.signedBy === funding.publisherId &&
       id(a.sourceAccountId) && a.compensation.personId === a.personId && a.compensation.sponsorId === a.sponsorId &&
       id(a.compensation.sourceAccountId), "IDENTITY_CONFLICT");
     need([plan, funding, legal, history].every(o => inside(a.effectiveAt, o.effective)), "UNAVAILABLE_SOURCE");
+    if (a.employerCashSettlement !== undefined) {
+      const settlement = a.employerCashSettlement;
+      civilDate(settlement.settledAt);
+      exact(settlement.destinationCashBefore); exact(settlement.deposited);
+      need(a.kind === "employer" && a.payer === "employer" && settlement.settledAt === a.effectiveAt &&
+        settlement.destinationCashBefore.currency.equals(a.amount.currency) && settlement.deposited.equals(a.amount), "INVALID_ORIGINAL");
+    }
+    if (a.employeePayrollSettlement !== undefined) {
+      const settlement = a.employeePayrollSettlement;
+      for (const amount of [settlement.bankCashBefore, settlement.destinationCashBefore, settlement.withholding]) exact(amount);
+      need(a.kind === "payroll" && a.payer === "employee" && [settlement.wageSourceId, settlement.wageRevisionId, settlement.positionId].every(id) &&
+        [settlement.bankCashBefore, settlement.destinationCashBefore, settlement.withholding].every(amount => amount.currency.equals(a.amount.currency)), "INVALID_ORIGINAL");
+    }
     need(!h.operations.some(o => o.operationId === a.operationId || o.claimId === a.claimId ||
       o.sourceReferenceId === a.sourceReferenceId), "REPLAYED_CLAIM");
   }
@@ -224,7 +237,8 @@ export function bindPlanContributionOriginals(input: BindingRequest,
   if (!diagnostics.length) {
     try {
       const { authorizations, ...qualified } = derive(request, roles.map(r => reads.get(r)!.original));
-      evaluated = { authorizations, evaluation: evaluatePlanContributions({ asOf: request.asOf, period: request.period, ...qualified }) };
+      evaluated = { authorizations, evaluation: evaluatePlanContributions({ asOf: request.asOf, period: request.period, ...qualified,
+        ...(request.qualification === undefined ? {} : { qualification: request.qualification }) }) };
     } catch (e) { fail(e instanceof Refused ? e.code : "INVALID_ORIGINAL", "batch"); }
   }
   for (const role of roles) {

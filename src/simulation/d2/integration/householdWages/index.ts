@@ -193,6 +193,15 @@ export function qualifyHouseholdWage(source: HouseholdWageSourceRef, context: Ho
   source = selectHouseholdWageOccurrence(source, context.eventAt);
   return qualifyObservedWage(source, context, expected, read(source.original, context));
 }
+
+/** Retrieve the exact standalone signed paycheck for a separately qualified
+ * plan election. Benefit composites still use the existing paycheck writer. */
+export function observeWorkplacePaycheck(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext, incomeId: string) {
+  const observed = read(source.original, context), { original } = observed;
+  need(original.health === undefined && original.fsa === undefined && original.incomeId === incomeId && original.transaction.type === "payroll_income" &&
+    source.bank.publisherId !== source.original.publisherId);
+  return { original, evidence: qualifyObservedWage(source, context, original, observed) };
+}
 function qualifyObservedWage(source: HouseholdWageOccurrenceSourceRef, context: HouseholdBankEventContext,
   expected: { readonly stream: WageStreamOriginal; readonly incomeId: string; readonly occurrenceId: string; readonly period: Period; readonly gross: Money; readonly transaction: AccountingTransaction },
   { original, witness }: ReturnType<typeof read>): HouseholdDomainPostingEvidence {

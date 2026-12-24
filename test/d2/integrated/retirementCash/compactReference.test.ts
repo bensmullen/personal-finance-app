@@ -170,30 +170,33 @@ describe("Single independently sourced ordinary retirement distribution", () => 
       const expected = [{ gross: "497.63", net: "477.82", withholding: "19.81" }];
       const warm = executeForecastWorkerRequest(evidence, { now: () => 0 });
       expect(warm).toMatchObject({ outcome: "result", detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } });
-      if (months !== 1) {
-        const finalEvidence = evidenceAt(months - 1);
+      const finalEvidence = months === 1 ? undefined : evidenceAt(months - 1);
+      if (finalEvidence) {
         expect(executeForecastWorkerRequest(finalEvidence, { now: () => 0 })).toMatchObject({ outcome: "result", detail: { retirementDistributions: [] } });
-        return;
       }
       const path = join(directory, "payload.json");
       // A fresh worker restores the transported evidence before receiving a
       // baseline. This exercises fresh monthly admission as well as baseline.
-      writeFileSync(path, JSON.stringify({ months, requests: [evidence, baseline] }));
-      for (const mode of ["present", "absent"]) {
+      const terminalRequest = finalEvidence === undefined ? [] : [{ ...finalEvidence, requestId: 3, source: undefined }];
+      for (const mode of months === 1 ? ["present", "absent"] : ["present"]) {
+        writeFileSync(path, JSON.stringify({ months, requests: [evidence, ...terminalRequest, baseline] }));
         const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
           fileURLToPath(new URL("./portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
           env: { ...process.env, PFM_RETIREMENT_CASH_TEST_PAYLOAD: path, PFM_ORDINARY_RETIREMENT_WORKER: mode } });
         expect(child.error).toBeUndefined();
         expect(child.status, child.stderr).toBe(0);
+        expect(child.stdout.trim(), child.stderr).not.toBe("");
         const responses = JSON.parse(child.stdout);
         if (mode === "present") {
           expect(responses.filter((event: { outcome: string }) => event.outcome !== "progress")).toMatchObject([
-            { outcome: "result", detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } },
+            { outcome: "result", startIndex: 0, detail: { retirementDistributions: expected.map(value => expect.objectContaining(value)) } },
+            ...(finalEvidence === undefined ? [] : [{ outcome: "result", startIndex: months - 1, detail: { retirementDistributions: [] } }]),
             { outcome: "result", result: { requiresRetirementCashSourceObservation: true } },
           ]);
         } else expect(responses).toMatchObject([{ outcome: "error" },
           { outcome: "result", result: { status: "unavailable", diagnostics: [expect.objectContaining({ code: "RETIREMENT_SOURCE_UNAVAILABLE" })] } }]);
       }
+      if (months !== 1) return;
       const phases: string[] = [];
       const revoked = executeForecastWorkerRequest(evidence, { now: () => 0 }, event => {
         if (event.outcome !== "progress") return;

@@ -20,7 +20,8 @@ import { assertMixedMedicareCashContention, mixedMedicareOverlapGuard,
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "./d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { assertHouseholdFixedIncomeOperationOwner, claimsHouseholdFixedIncome, observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome, type HouseholdFixedIncomeSelection } from "./d2/fixedIncome/household.js";
 import { observeSsaNonpaymentSources } from "./d2/integration/ssaMedicare/nonpaymentObservation.js";
-import { observeSelectedRetirementCashSources, ownsSelectedRetirementCash } from "./d2/integration/retirementCash/index.js";
+import { isRunBoundLifecycleCashOperation, observeLifecycleCashSources, ownsLifecycleCash, ownsRunBoundLifecycleCash } from "./d2/integration/retirementLifecycle/observation.js";
+import { ownsIraCloseout, type IraCloseoutSelection } from "./d2/integration/retirementLifecycle/iraCloseout.js";
 import { createOutputCapabilityMerger } from "./r3/capabilities.js";
 import { createTaxDiagnosticKey, type TaxCapabilityDiagnostic, type TaxOutputCapabilities } from "./tax/contracts.js";
 import { fundingPoolConservationProof, guaranteedFundingIncomeProof } from "./r3/commutativity.js";
@@ -214,6 +215,13 @@ export function assertBenefitTaxOwner(participants: readonly HouseholdKernelPart
       message: "Selected fixed-income originals require the source-owned participant." });
   const fixedIncome = participants.filter(ownsHouseholdFixedIncome);
   const tax = participants.filter(isCanonicalTaxParticipant);
+  if (participants.some(ownsIraCloseout)) {
+    const input = tax[0]?.economicInputs as import("./tax/contracts.js").HouseholdTaxInput | undefined;
+    if (tax.length !== 1 || !input || participants.filter(ownsIraCloseout).some(participant =>
+      (participant.economicInputs as IraCloseoutSelection).householdId !== input.ownerId))
+      throw new ValidationError({ severity: "error", code: "IRA_CLOSEOUT_TAX_OWNER_REQUIRED", entityType: "household_projection",
+        message: "Selected IRA closeout requires the canonical tax participant for the original household." });
+  }
   if (fixedIncome.length > 0) {
     const input = tax[0]?.economicInputs as import("./tax/contracts.js").HouseholdTaxInput | undefined;
     if (tax.length !== 1 || input === undefined || !Array.isArray(input.benefitPeople) || fixedIncome.some(participant =>
@@ -496,7 +504,7 @@ const runCompiledHouseholdProjectionInternal = (
   const tier = periodRetention?.acceptSummary === undefined ? "detail" : "summary";
   const observeBoundDebt = hasBoundConsumerDebt(request.compiled) || hasBoundConsumerDebt({ participants: request.participants ?? [] });
   const requestedParticipants = [...(request.compiled.participants ?? []), ...(request.participants ?? [])];
-  const observeBenefits = requestedParticipants.some(participant => ownsSelectedRetirementCash(participant) || ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
+  const observeBenefits = requestedParticipants.some(participant => ownsLifecycleCash(participant) || ownsHouseholdFixedIncome(participant) || ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
     (participant.economicInputs as { readonly requiresModelSource?: true } | undefined)?.requiresModelSource === true);
   const committedDebtChecks: (() => void)[] = [];
   const observeCommittedDebt = () => recheckDebtObservationPhase(committedDebtChecks);
@@ -507,7 +515,7 @@ const runCompiledHouseholdProjectionInternal = (
       observeHouseholdFixedIncomeSources(requestedParticipants, runContext, state);
     }
     withoutDebtObservationCapture(() => observeAuthoritativeSourceHistory(state, runContext));
-    observeSelectedRetirementCashSources(requestedParticipants, runContext);
+    observeLifecycleCashSources(requestedParticipants, runContext);
   };
   let observeActiveDebt: (() => void) | undefined;
   if (observeBoundDebt) retainConsumerDebtRelease?.(observeCommittedDebt);
@@ -530,7 +538,7 @@ const runCompiledHouseholdProjectionInternal = (
   const participants = [...(compiled.participants ?? []), ...(lateMixed ? [] : request.participants ?? [])].sort((a, b) => a.id.localeCompare(b.id));
   assertBenefitTaxOwner(participants);
   const hasNativeBenefitWork = participants.some(participant => ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) ||
-    ownsHouseholdFixedIncome(participant) || ownsSelectedRetirementCash(participant));
+    ownsHouseholdFixedIncome(participant) || ownsLifecycleCash(participant));
   const mixedMode = participants.some(isMixedMedicareAuthorityParticipant);
   const externalParticipants = new Set(participants.filter(participant => !isOwnedHouseholdCallbackParticipant(participant) &&
     (!mixedMode || !isDomainMechanicsParticipant(participant))));
@@ -699,8 +707,9 @@ const runCompiledHouseholdProjectionInternal = (
         const work = [...builtins, ...(mixed === undefined ? [] : [mixed])].flatMap(item => item.operations.map(operation => operation.descriptor));
         if (hasNativeBenefitWork && isCanonicalTaxParticipant(participant)) work.push(...additional.flatMap(item => item.operations.map(operation => operation.descriptor).filter(descriptor =>
           descriptor.operationClass === "pension:payment" || descriptor.operationClass === "cash_flow:ssa_medicare" ||
-          descriptor.operationClass === "fixed_income:occurrence" || descriptor.operationClass === "retirement:ordinary_distribution")));
-        const prepare = () => participant.prepare(periodContext, period, participantOpening, work, tier);
+          descriptor.operationClass === "fixed_income:occurrence" || descriptor.operationClass === "retirement:ordinary_distribution" ||
+          isRunBoundLifecycleCashOperation(descriptor.operationClass))));
+        const prepare = () => participant.prepare(ownsRunBoundLifecycleCash(participant) ? runContext : periodContext, period, participantOpening, work, tier);
         prepared = external ? withoutDebtObservationCapture(prepare) : prepare();
       } finally {
         ownedParticipantInputs.delete(participantOpening);
@@ -1504,7 +1513,7 @@ export const runCompiledHouseholdProjection = (
   observeAuthoritativeSourceHistory(closingState ?? result.state, request.runContext);
   if (!verifyMedicareRelease) qualifyHouseholdMedicareRunScope(request.runContext, [...(request.compiled.participants ?? []), ...(request.participants ?? [])],
     request.compiled.cashFlowInput?.householdId).verify();
-  observeSelectedRetirementCashSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
+  observeLifecycleCashSources([...(request.compiled.participants ?? []), ...(request.participants ?? [])], request.runContext);
   return result;
 };
 
@@ -1597,14 +1606,14 @@ const observeForecastSourceRoot = (forecast: Pick<HouseholdForecastSummaryResult
     consumerDebtReplayObservers.get(forecast.replay)?.();
     if (history !== undefined) observeSources(history.state);
     else scope?.verify();
-    observeSelectedRetirementCashSources(participants, runContext);
+    observeLifecycleCashSources(participants, runContext);
     return history !== undefined && isAuthoritativeCheckpointSnapshot(history.state) ? history.state : undefined;
   }
   const state = forecastTerminalRoots.get(forecast.replay);
   if (state === undefined) throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: missing source history root");
   consumerDebtReplayObservers.get(forecast.replay)?.();
   observeSources(state);
-  observeSelectedRetirementCashSources(participants, runContext);
+  observeLifecycleCashSources(participants, runContext);
   return state;
 };
 
@@ -1806,7 +1815,7 @@ const collectHouseholdForecastSummary = (
         verifyConsumerDebtRelease?.();
         observeAuthoritativeSourceHistory(committedRoot, runContext);
       }
-      observeSelectedRetirementCashSources(kernel.executable.participants, runContext);
+      observeLifecycleCashSources(kernel.executable.participants, runContext);
     }
   }
   return forecast;
@@ -1840,7 +1849,7 @@ export const assertHouseholdReplayRegenerates = (
   const boundBenefits = kernel.executable.participants?.some(participant => ownsHouseholdPension(participant) ||
     isSsaMedicareAuthorityParticipant(participant) && (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true) === true;
   const boundFixedIncome = kernel.executable.participants?.some(ownsHouseholdFixedIncome) === true;
-  const boundRetirementCash = kernel.executable.participants?.some(ownsSelectedRetirementCash) === true;
+  const boundRetirementCash = kernel.executable.participants?.some(ownsLifecycleCash) === true;
   const selectedHealth = kernel.executable.participants?.some(participant => ownsFsaCashParticipant(participant) &&
     (participant.version === "health-inventory/v3" || participant.version === "cash-inventory/v2")) === true;
   const expected = collectHouseholdForecastSummary({ kernel, runContext }, undefined, true,
@@ -2071,6 +2080,6 @@ export const replayHouseholdForecastWindow = (
     verifyMedicareRelease?.();
     observeAuthoritativeSourceHistory(selectedRoot, runContext);
   }
-  observeSelectedRetirementCashSources(kernel.executable.participants, runContext);
+  observeLifecycleCashSources(kernel.executable.participants, runContext);
   return result;
 };

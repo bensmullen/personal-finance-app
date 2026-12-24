@@ -49,6 +49,19 @@ export interface HouseholdWorkDescriptor {
   readonly traceRefs: readonly CalculationTraceRef[];
 }
 
+// The canonical investment writer marks its own participant/year contention
+// scope. It is execution metadata, never an externally supplied order.
+const iraCapacityOwners = new WeakMap<HouseholdWorkDescriptor, string>();
+export function markIraCapacityWork(descriptor: HouseholdWorkDescriptor, personId: string): void {
+  iraCapacityOwners.set(descriptor, personId);
+}
+export const iraCapacityWorkOwner = (descriptor: HouseholdWorkDescriptor): string | undefined => iraCapacityOwners.get(descriptor);
+const workplaceCapacityScopes = new WeakMap<HouseholdWorkDescriptor, readonly string[]>();
+export const workplaceCapacityWorkScopes = (descriptor: HouseholdWorkDescriptor): readonly string[] => workplaceCapacityScopes.get(descriptor) ?? [];
+export function markWorkplaceCapacityWork(descriptor: HouseholdWorkDescriptor, scopeKeys: readonly string[]): void {
+  workplaceCapacityScopes.set(descriptor, Object.freeze([...scopeKeys]));
+}
+
 const consumerDebtWork = new WeakSet<HouseholdWorkDescriptor>();
 
 export function markConsumerDebtWork(descriptor: HouseholdWorkDescriptor): HouseholdWorkDescriptor {

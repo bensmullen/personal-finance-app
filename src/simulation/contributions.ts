@@ -45,7 +45,20 @@ export interface SourceQualifiedContributionYear {
   readonly problems: readonly string[];
 }
 const invalid = (message: string): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "contribution" });
-const usage = (state: AuthoritativeState) => Object.values(state.contributions ?? {}).flatMap(entry => entry.buckets.map(bucket => ({ contributionId: entry.id, bucketIdentity: bucket.identity, character: entry.character, amount: bucket.amount })));
+const workplaceSharedCharacters: Readonly<Record<string, string>> = Object.freeze({
+  workplace_original_employer_pretax: "employer_401k", workplace_original_employer_roth: "employer_401k",
+  workplace_original_employee_pretax: "traditional_401k", workplace_original_employee_roth: "roth_401k",
+  workplace_original_employee_non_roth_after_tax: "after_tax_401k",
+});
+const usage = (state: AuthoritativeState) => Object.values(state.contributions ?? {}).flatMap(entry => entry.buckets.map(bucket => ({
+  contributionId: entry.id, bucketIdentity: bucket.identity,
+  // The direct trustee movement shares regular IRA room. It has its own
+  // economic character and never enters the regular Roth contribution tax row.
+  character: entry.character === "education_529_roth_transfer" && bucket.identity === `person:${entry.personId}:ira_shared:${entry.at.slice(0, 4)}`
+    ? "roth_ira" : bucket.identity.startsWith(`person:${entry.personId}:401k_additions:`) || bucket.identity === `person:${entry.personId}:401k_elective:${entry.at.slice(0, 4)}`
+      ? workplaceSharedCharacters[entry.character] ?? entry.character : entry.character,
+  amount: bucket.amount,
+})));
 
 /** All applicable scope buckets are resolved before any financial candidate is posted. */
 export const decideContribution = (state: AuthoritativeState, policy: ContributionPolicy, accountId: string, at: Instant, requested: Money): ContributionBucketDecision => {

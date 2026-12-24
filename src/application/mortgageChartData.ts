@@ -5,7 +5,8 @@ import { hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, 
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
 import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
-import type { ConsumerDebtPostingEvidence, D2PostingRegistration, RetirementDistributionRecord } from "../state/index.js";
+import type { ConsumerDebtPostingEvidence, D2PostingRegistration, EducationCashPosting, EducationRothPosting, IraConversionPosting,
+  RetirementDistributionRecord, WorkplaceCashPosting } from "../state/index.js";
 import { instant } from "../time/index.js";
 import { Currency, Money, decimal, RoundingPolicy } from "../values/index.js";
 import { createForecastDiagnosticEquality, createForecastDiagnosticTransport, validateForecastCatalogTable, type ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
@@ -60,7 +61,8 @@ type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly cl
   readonly fsaPayrollFor: (transaction: EvidenceTransaction) => string | undefined;
   readonly aftertaxPremiumFor: (transaction: EvidenceTransaction) => boolean;
   readonly benefitFor: (transaction: EvidenceTransaction) => BenefitJournalEvidence | undefined;
-  readonly retirementFor: (transaction: EvidenceTransaction) => RetirementDistributionRecord | undefined };
+  readonly retirementFor: (transaction: EvidenceTransaction) => RetirementDistributionRecord | undefined;
+  readonly lifecycleFor: (transaction: EvidenceTransaction) => EducationCashPosting | EducationRothPosting | WorkplaceCashPosting | IraConversionPosting | undefined };
 type JournalWindow = Omit<EvidenceWindow, "closingLiabilities">;
 // At most 24 detailed periods per verified source. Keep only the closing loan
 // balances, not the replay's full closing state or identity/posting archives.
@@ -83,6 +85,7 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
   const aftertaxPremiums = new WeakSet<EvidenceTransaction>();
   const benefits = new WeakMap<EvidenceTransaction, BenefitJournalEvidence>();
   const retirement = new WeakMap<EvidenceTransaction, RetirementDistributionRecord>();
+  const lifecycle = new WeakMap<EvidenceTransaction, EducationCashPosting | EducationRothPosting | WorkplaceCashPosting | IraConversionPosting>();
   for (const period of replay.periods) for (const transaction of period.transactions) {
     const proof = replay.state.d2PostedTransactions?.[transaction.id];
     if (!proof) continue;
@@ -90,6 +93,12 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     if (registration.kind === "retirement_cash_distribution") {
       if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction)) throw new Error("Selected retirement cash differs from its admitted journal");
       retirement.set(transaction, registration.distribution);
+    }
+    if (registration.kind === "education_529_cash" || registration.kind === "education_529_roth" ||
+        registration.kind === "workplace_cash_original" || registration.kind === "ira_conversion_original") {
+      if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction)) throw new Error("Selected lifecycle movement differs from its admitted journal");
+      lifecycle.set(transaction, registration.kind === "workplace_cash_original" ? registration.workplace :
+        registration.kind === "ira_conversion_original" ? registration.conversion : registration.education);
     }
     if (registration.kind === "ssa_medicare_payment" || registration.kind === "household_domain" && registration.evidence.pension !== undefined) {
       if (canonicalSerialize(transaction) !== canonicalSerialize(proof.transaction)) throw new Error("Selected benefit differs from its admitted journal");
@@ -127,7 +136,8 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),
     aftertaxPremiumFor: (transaction: EvidenceTransaction) => aftertaxPremiums.has(transaction),
     benefitFor: (transaction: EvidenceTransaction) => benefits.get(transaction),
-    retirementFor: (transaction: EvidenceTransaction) => retirement.get(transaction) });
+    retirementFor: (transaction: EvidenceTransaction) => retirement.get(transaction),
+    lifecycleFor: (transaction: EvidenceTransaction) => lifecycle.get(transaction) });
   if (cache.size === 2) cache.delete(cache.keys().next().value!);
   cache.set(key, boundedReplay);
   evidenceWindows.set(basis, cache);
@@ -154,7 +164,7 @@ function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, 
       observeHouseholdForecastSources(basis);
       return { periods: Object.freeze([period]), consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
         fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor, benefitFor: boundedReplay.benefitFor,
-        retirementFor: boundedReplay.retirementFor };
+        retirementFor: boundedReplay.retirementFor, lifecycleFor: boundedReplay.lifecycleFor };
     }
   }
   const { closingLiabilities: _closingLiabilities, ...journal } = evidenceWindow(basis, start, end, observation);

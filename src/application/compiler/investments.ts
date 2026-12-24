@@ -353,6 +353,8 @@ export const compileInvestments = (
   request: InvestmentCompilerRequest,
   /** An explicitly selected liquid retirement source may hold no positions. */
   retirementCashAccountId?: string,
+  selectedOriginalAccounts: readonly { readonly ownerId: string; readonly accountId: string; readonly accountType: string;
+    readonly originalRetirement?: true }[] = [],
 ): CompileResult<CompiledInvestments> => {
   const preflight = preflightCanonicalCollections(model, [
     "Household",
@@ -1081,6 +1083,14 @@ export const compileInvestments = (
 
   const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
   const fixedIncomeAccounts = new Set<string>();
+  const originalAccounts = new Map(selectedOriginalAccounts.map(selection => [selection.accountId, selection]));
+  for (const { accountId: id, ownerId: originalOwner, accountType } of selectedOriginalAccounts) {
+    const account = accounts.get(id);
+    if (!account || account.account_type !== accountType || account.owner_id !== originalOwner ||
+        !household.value.memberIds.includes(String(account.owner_id)))
+      return invalidResult("ORIGINAL_LIFECYCLE_OPENING_INVALID", "Selected lifecycle cash must address the canonical plan's owned accounts.", "Account", id);
+    referencedAccountIds.add(id);
+  }
   const inScopeInvestmentIds = new Set<string>();
   for (const [id, investment] of investments) {
     const account = accounts.get(String(investment.account_id).toLowerCase())!;
@@ -1088,7 +1098,7 @@ export const compileInvestments = (
     if (selectedFixedIncome.has(id) && household.value.memberIds.includes(accountOwner)) {
       inScopeInvestmentIds.add(id);
       fixedIncomeAccounts.add(String(investment.account_id).toLowerCase());
-    } else if (accountOwner === ownerId || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
+    } else if (accountOwner === ownerId || originalAccounts.has(String(investment.account_id).toLowerCase()) || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
     else if (accountOwner === household.value.householdId)
       return unsupportedResult(
         "HOUSEHOLD_OWNED_INVESTMENT_ACCOUNT_UNSUPPORTED",
@@ -1114,7 +1124,7 @@ export const compileInvestments = (
   }
   for (const id of [...referencedAccountIds].sort()) {
     const account = accounts.get(id)!;
-    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
+    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !originalAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
         `Participating Account ${id} must be owned by executionOwnerId.`,
@@ -1122,7 +1132,7 @@ export const compileInvestments = (
         id,
         "owner_id",
       );
-    const kind = EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)];
+    const kind = originalAccounts.get(id)?.originalRetirement === true ? "retirement" : EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)];
     if (!kind)
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_TYPE_UNSUPPORTED",

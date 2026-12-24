@@ -6,8 +6,12 @@ import { propose529RothTransfers, type RothTransferRequest as Request, type Roth
 
 export interface RothOriginalPayloads {
   readonly plan: Pick<Request, "plan" | "history" | "holdings">;
-  readonly trustee: Pick<Request, "destination" | "authorization">;
-  readonly law: { readonly rules: NonNullable<Request["rules"]> };
+  readonly trustee: Pick<Request, "destination" | "authorization"> & {
+    /** Exact custodian allocation when an admitted transfer consumes part of the eligible pool. */
+    readonly allocation?: readonly { readonly lotId: string; readonly basisId: string;
+      readonly basis: Request["amount"]; readonly earnings: Request["amount"] }[];
+  };
+  readonly law: { readonly rules: NonNullable<Request["rules"]>; readonly allocation?: "signed_eligible_lot_amounts" };
   readonly annual: { readonly capacity: Request["annualCapacity"]; readonly usage: Request["usage"] };
   readonly compensation: { readonly capacity: Request["compensationCapacity"]; readonly usage: Request["usage"] };
 }
