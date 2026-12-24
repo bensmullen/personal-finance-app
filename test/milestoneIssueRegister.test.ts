@@ -59,7 +59,7 @@ describe("issue-backed roadmap traceability", () => {
       expect(row.depends_on).not.toContain(218);
     for (const row of registry.issues.filter(row => row.issue_number !== 249)) expect(row.depends_on).not.toContain(231);
     for (const row of registry.issues.filter(row => row.issue_number !== 322)) expect(row.depends_on).not.toContain(249);
-    for (const row of registry.issues.filter(row => row.issue_number !== 466)) expect(row.depends_on).not.toContain(322);
+    for (const row of registry.issues.filter(row => ![466, 475].includes(row.issue_number))) expect(row.depends_on).not.toContain(322);
     for (const row of registry.issues.filter(row => row.issue_number !== 466)) expect(row.depends_on).not.toContain(466);
     expect(roadmap).toContain("#322");
     for (const candidate of [134, 217]) expect(registry.issues.map(row => row.issue_number)).not.toContain(candidate);
