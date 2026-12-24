@@ -1006,6 +1006,9 @@ for (const initial of ["none", "prepared"]) {
   const before = f.snapshot();
   const create = { tool_name: "create_goal",
     tool_input: { objective: "Inspect checked-out PFM guidance with read-only evidence", token_budget: 8000 } };
+  const million = { tool_name: "create_goal", tool_input: { objective: create.tool_input.objective, token_budget: 1000000 } };
+  assert(JSON.stringify(f.invoke("PreToolUse", million)) === "{}",
+    "native create_goal admits the PM-approved million-token cumulative budget without writer admission");
   const entry = f.entry({ extra: create });
   assert(entry.status === 0 && JSON.stringify(JSON.parse(entry.stdout)) === "{}",
     "native create_goal passes through actual bounded PreToolUse entry without writer admission");
@@ -1022,7 +1025,7 @@ for (const initial of ["none", "prepared"]) {
     { tool_name: "create_goal", tool_input: { objective: "" } },
     { tool_name: "create_goal", tool_input: { objective: "x", token_budget: 0 } },
     { tool_name: "create_goal", tool_input: { objective: "x", token_budget: true } },
-    { tool_name: "create_goal", tool_input: { objective: "x", token_budget: 250001 } },
+    { tool_name: "create_goal", tool_input: { objective: "x", token_budget: 1000001 } },
     { tool_name: "create_goal", tool_input: { objective: "x", workspace_write: true } },
     { tool_name: "get_goal", tool_input: { mutate: true } },
     { tool_name: "update_goal", tool_input: { status: "active" } },
