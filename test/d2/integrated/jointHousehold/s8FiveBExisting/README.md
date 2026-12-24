@@ -3,6 +3,52 @@
 This directory is scoped to #470. The baseline for the source audit is
 `647c320527433ab764d42e9139a05533beb29ed6`.
 
+## Financial evidence
+
+The Cedar household contains two members, a joint BANK, a separately titled
+member BANK and an SSA destination. Source books are authored before execution.
+The reserve, taxable lots, restricted plan and debts have distinct owners,
+identities and effective dates. The fixtures use exact USD cents and synthetic
+tax and issuer terms. #331 supplies the earlier integration baseline. #426,
+#439, #453 and #460 supply the merged producer and consumer interfaces. #148
+retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
+019, 020, 021 and 023, PFA-TAX-015, §5.11 S1–S8 and ADR-023.
+
+| Evidence | Actual boundary exercised | Literal checks |
+| --- | --- | --- |
+| `benefitsTreasury.test.ts` | Explicit A1 and B2 selection through the application compiler, actual detail and summary, independent reference, synthetic annual tax owner | $1,277.81 SSA gross, $91.37 Medicare, $28.14 withheld and $1,158.30 BANK. Pension $739.47 gross, $37.16 withheld and $702.31 BANK. TIPS $56 noncash indexation and $10.56 coupon. EE $243.40 redemption of $240.99 basis. The $1,300 due-period bill requires the actual redemption, and an earlier bill cannot draw on the later proceeds. The separate synthetic annual law accrues $103.21 federal tax and applies $65.30 of actual withholding. |
+| `maturity.test.ts` and EE branches | Treasury original qualifier, canonical lot writer and tax-character bridge | Negative $157.50 TIPS indexation, $9.43 coupon, $1,000 floor redemption and explicit incomplete floor tax. EE redemption and current-accrual elections, noncash accrual, missing law, a one-cent quote difference, and duplicate maturity. |
+| `debt.test.ts` and `requiredExtra.test.ts` | Production B1 compiler and issuer/BANK writers, plus the fixed-lender extra-principal route | Separate borrowers and accounts, $71.23 purchase, $11.15 linked refund, $3.04 interest, $22.05 actual card settlement against $30 due, $60.05 HELOC draw, $101.41 student installments, and $100 required before $0.37 extra. A BANK withdrawal, later cash, and a one-cent lender change preserve the appropriate posted prefix. |
+| `payroll.test.ts` | Signed employer, Section 125 and FSA original providers, canonical payroll and annual tax participants, reference and summary | $983.27 gross, $116.98 elected premium with $158.02 employer subsidy, $33.81 FSA salary reduction, $71.19 withholding. The composed deposit is $761.29. Separate zero, missing wage law and balanced one-cent false-final cases preserve the relevant cash and funding boundaries. |
+| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | Separate $23.07 restricted employer grant, $83.28 paid medical expense and $70.19 reimbursement, unused entitlement, forfeiture, no election, and source withdrawal. The closeout cohort uses a fully reimbursed $70.19 eligible expense and checks the resulting forfeiture separately. |
+| `premiums.test.ts` | Explicit standalone Medicare and C1 after-tax attachments beside a sourced SSA payment, real scheduler and warm replay | Zero-net SSA still recognizes the $91.37 deduction. The other member's $41.23 BANK Medicare payment and the $37.83 after-tax health premium use distinct claims. Settlement consumes cash without recognizing expense again. |
+| `retirementCash.test.ts` | Existing single funded, member-BANK cash-only IRA adapter | $131.27 moves between owned accounts without adding statement income or household net worth. Retirement tax and RMD satisfaction remain incomplete. |
+| `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2 and C3. Unregistered originals, stale BANK permission in warm/cold archive, and EE withdrawal during the actual projected callback. |
+| `growth.test.ts` and `legacyHeloc.test.ts` | Bounded 1/12/24 pension application/worker archive and separate legacy HELOC writer/archive | Count source calls, immutable books and bytes, envelopes, retained claims/identities/journal proofs, worker structured-clone size proxy and portable bytes. Measure issuer history rows actually touched separately from the 0/66/276 intrinsic rows in the independently authored legacy books. Verify historical windows and terminal state. |
+
+The common source fixture has several compatible cohorts. The B1 historical
+compiler excludes benefits, modeled operations and selected health, while the
+selected C3 historical cash cohort is cash-only. The ordinary compiler can
+compose explicitly addressed B1, A1 and B2 sources with an authored opening.
+The signed payroll and standalone premium tests attach their independent
+sources at the production kernel boundary. The latter has a warm replay
+witness, and its test-only overlay has no application model-basis export.
+The worker cohort uses explicit request selection and independent registration,
+including cases where the response carries a capability limitation.
+
+The growth assertions measure bounded representative work. The returned
+publisher envelopes include repeated immutable evidence and do not measure CPU
+time. The legacy HELOC meter separately counts history bytes touched by the
+consumer. Full multi-family recurring stress and application growth under a
+normal C2 session remain engineering-validation work. Local verification was
+attempted with the audited launcher and returned SKIP because Node 22 was
+unavailable. GitHub CI and independent financial review own executable results.
+
+Unmerged A2/A3/A4 and physical 529-to-Roth B3 work remain with final S8-5B.
+The existing B3 eligibility fixture is conditional, and this checkpoint
+claims only the independently documented single IRA cash route. #350 and
+the final #149/#120 integration and UAT gates remain in force.
+
 ## C2 session readiness
 
 | Boundary | Reproducible source location at the audit baseline | Result |
@@ -11,6 +57,11 @@ This directory is scoped to #470. The baseline for the source audit is
 | Request producer | `ui/forecast/useInteractiveForecast.ts:60–76`, `effectiveConfiguration` and the baseline submission | The hook combines that configuration with session settings, calls `createHouseholdForecastRequest`, and forwards the resulting request. Neither the descriptor inventory nor a route-scope reference is constructed here. |
 | Compiler and selection | `src/application/householdProjection.ts:146–148, 315–335`, `createHouseholdForecastRequest` and `forecastExecutable` | Explicit `benefitSources` passes through to the compiler. `createMixedMedicareRouteParticipant` is reached only for an explicit `mixedMedicare` selection. |
 | Opt-in cold worker | `test/d2/integrated/medicareRoutes/mixedPortableWorker.ts:22–74, 103–120` | A separate test process authors originals, installs the publishers and publishes the run's month inventory before restoring the transported evidence. This is an opt-in composition test. |
+
+`medicareReadiness.test.ts` installs a matching source inventory and compares
+the ordinary request configuration with a request carrying the explicit
+descriptor. The unselected request hits the existing multi-member capability
+gate. The explicit request reaches compiler participant selection.
 
 Ordinary C2 selection, worker execution and final release remain **UNPROVEN /
 MISSING PRODUCTION INTEGRATION**. Final #149 must supply the normal descriptor

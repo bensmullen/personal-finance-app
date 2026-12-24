@@ -1,0 +1,145 @@
+import type { PersonalDraft } from "../../../../../src/application/personalMvp.js";
+import { fsaScopeId, type FsaReceipt, type FsaRequest } from "../../../../../src/simulation/d2/health/fsa/index.js";
+import { compileHouseholdKernelForRun } from "../../../../../src/application/householdProjection.js";
+import { fsaCashInventoryDigest, fsaCashSourceFingerprint, fsaMedicalServiceDigest, registerFsaCashRunPublisher,
+  registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer, type FsaCashInventory, type FsaCashRunReference,
+  type FsaCashSource } from "../../../../../src/simulation/d2/integration/fsaCash/index.js";
+import { depositOperationId, originalOperationId } from "../../../../../src/simulation/d2/integration/fsaCash/source.js";
+import { fsaRestrictedOriginalDigest, registerFsaRestrictedOriginalPublisher,
+  type FsaRestrictedOriginal } from "../../../../../src/simulation/d2/integration/healthShared/originals.js";
+import { modeledPayrollKey } from "../../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
+import { canonicalSerialize, type RunContext } from "../../../../../src/simulation/run.js";
+import { money } from "../../../../../src/values/index.js";
+import { evidence, provenance, source } from "../../fsaCash/scenario.js";
+import { grant, window } from "../../../health/fsa/payrollBinding/fixtures.js";
+import { date, family, type installBank } from "./household.js";
+import { instant } from "../../../../../src/time/index.js";
+import { uuid } from "../../medicareBank/scenario.js";
+import { scenario } from "./scenario.js";
+
+const medicalPublisher = "cedar-medical-cash";
+const originals = new Map<string, FsaCashSource>();
+let registered = false;
+
+export function installHealth(key: string, context: RunContext, model: PersonalDraft,
+  bank: ReturnType<typeof installBank>, mode: "elected" | "no_election" | "missing_law", closeYear = false) {
+  const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+  const scope = { householdId: family.household, personId: family.worker,
+    employerId: "cedar-employer", planId: "cedar-fsa", planYearId: "2026" };
+  const planKey = fsaScopeId(scope);
+  const seed = source(`cedar:${key}`, "70.19", "2026-01-10", "2026-02-03");
+  const { original: originalSeed, deposit: depositSeed } = seed;
+  const medicalPaid = money(closeYear ? "70.19" : "83.28");
+  const row = seed.request.receipts[0]!;
+  if (row.payment.status !== "paid" || !row.reimbursement || !row.decision || !row.destination)
+    throw new Error("Expected a medical receipt with its qualified payment and deposit coordinates");
+  const basePlan = seed.request.plan;
+  const plan = { ...basePlan, ...scope, annualElection: money("275.50"), employerContribution: money("23.07"),
+    planEmployerLimit: money("100"), planEvidence: evidence("health_fsa_plan", planKey),
+    members: [{ memberId: family.worker, coverage: basePlan.coverage,
+      evidence: evidence("health_fsa_member", [planKey, family.worker].map(encodeURIComponent).join("/")) }],
+    law: mode === "missing_law" ? null : { planYearId: scope.planYearId, electionLimit: money("2000"),
+      employerLimit: money("100"), totalLimit: money("2100"), evidence: evidence("health_fsa_law", scope.planYearId) },
+  };
+  const clinic = `cedar-clinic:${key}`;
+  const receipt: FsaReceipt = { ...row, ...scope, memberId: family.worker, payeeId: clinic, incurredAmount: medicalPaid,
+    payment: { ...row.payment, amount: medicalPaid },
+    destination: { ...row.destination, accountId: family.checking, ownerId: family.household, householdId: family.household,
+      householdBank: true, evidence: evidence("health_fsa_destination", family.checking) },
+    decision: { ...row.decision, eligibleAmount: money("70.19") },
+  };
+  const rawGrant = grant(`cedar-plan-credit:${key}`, "23.07");
+  if (rawGrant.funding.kind !== "employer_grant") throw new Error("Expected a separate employer-funded plan original");
+  const contribution = { ...rawGrant.contribution, ...scope, effectiveAt: date("2026-01-01") };
+  const history: FsaRequest = { ...seed.request, plan, receipts: [receipt],
+    historyEvidence: evidence("health_fsa_complete_history", planKey),
+  };
+  const opening = { ...history, receipts: [], payroll: [], evaluatedAt: date("2026-01-01"), historyThrough: date("2026-01-01") };
+  const common = { revisionId: "1", status: "active" as const, publishedAt: simulationStart, knownAt: simulationStart };
+  const open: FsaRestrictedOriginal = { ...common, effectiveAt: simulationStart, kind: "open", eventId: "cedar-fsa-opening", request: opening };
+  const employer: FsaRestrictedOriginal = { ...common, effectiveAt: simulationStart, kind: "payroll",
+    eventId: "cedar-fsa-employer-grant", contributionId: contribution.contributionId,
+    request: { ref: window("cedar-fsa-grant-request"), planRef: window(plan.planEvidence.ruleSnapshotId),
+      lawRef: window(evidence("health_fsa_law", scope.planYearId).ruleSnapshotId), request: { ...opening, payroll: [contribution] } },
+    contributions: [{ ...rawGrant, effectiveAt: simulationStart, contribution,
+      election: { ...rawGrant.election, scope, memberId: family.worker, annualEmployee: money("275.50"), annualEmployer: money("23.07") },
+      funding: { ...rawGrant.funding, employerId: scope.employerId, fundingOwnerId: scope.employerId } }],
+    journals: [], final: null, wageBases: [],
+  };
+  const reimbursement: FsaRestrictedOriginal = { ...common, effectiveAt: depositSeed.settledAt,
+    publishedAt: depositSeed.publishedAt, knownAt: depositSeed.knownAt, kind: "reimbursement", request: history,
+    eventId: "cedar-fsa-reimbursement", medicalProofId: originalSeed.proofId,
+    medicalReceiptId: originalSeed.medicalReceiptId, expensePaymentId: originalSeed.expensePaymentId,
+    receiptId: `fsa-cash:${encodeURIComponent(seed.sourceId)}:receipt`,
+  };
+  const closeAt = instant("2027-04-01T12:00:00.000Z");
+  const close: FsaRestrictedOriginal = { ...common, eventId: "cedar-fsa-forfeiture",
+    effectiveAt: closeAt, publishedAt: closeAt, knownAt: closeAt, kind: "close_no_transfer",
+    request: { ...history, evaluatedAt: date("2027-04-01"), historyThrough: date("2027-04-01") },
+  };
+  const publisherId = `cedar-fsa-plan:${key}`;
+  const control = { clinicWithdrawn: false, inventoryWithdrawn: false };
+  registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
+    const original = [open, employer, reimbursement, close].find(candidate => candidate.eventId === query.eventId);
+    if (canonicalSerialize(query.scope) !== canonicalSerialize(scope)) return undefined;
+    return original && { original, completeThrough: dataCutoff };
+  } });
+  const ref = (document: FsaRestrictedOriginal) => ({ version: "fsa-restricted-original/v1" as const,
+    scope, publisherId, eventId: document.eventId, digest: fsaRestrictedOriginalDigest(document) });
+  const invoice = { kind: "rendered_medical_service" as const, revision: "1", invoiceId: `cedar-invoice:${key}`,
+    issuerId: clinic, memberId: family.worker, payeeId: clinic, receiptId: originalSeed.medicalReceiptId,
+    paymentId: originalSeed.expensePaymentId, incurredAt: originalSeed.incurredAt, amount: medicalPaid,
+    publishedAt: originalSeed.paidAt, knownAt: originalSeed.paidAt };
+  registerFsaMedicalServiceIssuer(clinic, id => !control.clinicWithdrawn && id === invoice.invoiceId ? invoice : undefined);
+  const medical: FsaCashSource = { ...seed, request: history, provenance: provenance(history),
+    original: { ...originalSeed, ...scope, memberId: family.worker, payeeId: clinic, bankAccountId: family.checking,
+      amount: medicalPaid, bankCashBefore: money("421.19"), medicalService: {
+        issuerId: clinic, invoiceId: invoice.invoiceId, revision: invoice.revision, digest: fsaMedicalServiceDigest(invoice),
+      } },
+    deposit: { ...depositSeed, householdId: family.household, bankAccountId: family.checking, ownerId: family.household,
+      bankCashBefore: money(closeYear ? "1053.31" : "1040.22") },
+    restricted: { reference: ref(reimbursement), context: { runId, asOf, dataCutoff, eventAt: depositSeed.settledAt } },
+  };
+  const permissions = bank.route(`cedar-fsa-bank:${key}`, family.worker, family.checking, "both");
+  const c = { runId, asOf, dataCutoff, householdId: family.household, personId: family.worker, bankAccountId: family.checking };
+  const published: FsaCashSource = { ...medical, householdBank: {
+    bankPublisherId: permissions.publisherId, bankSourceId: permissions.sourceId,
+    originalContext: { ...c, direction: "debit", eventId: originalOperationId(medical), eventAt: originalSeed.paidAt },
+    settlementContext: { ...c, direction: "credit", eventId: depositOperationId(medical), eventAt: depositSeed.settledAt },
+  } };
+  originals.set(published.sourceId, published);
+  if (!registered) {
+    registerFsaCashSourceProvider({ lookup: id => originals.get(id) }, medicalPublisher);
+    registered = true;
+  }
+  const inventory: FsaCashInventory = { sourceId: `cedar-health-inventory:${key}`, revision: "1", status: "complete",
+    scope: { householdId: family.household, memberIds: [family.worker, family.retiree].sort(),
+      modelFingerprint: modeledPayrollKey(model), run: { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } },
+    sources: mode === "no_election" ? [] : [{ sourceId: published.sourceId, expectedSource: fsaCashSourceFingerprint(published) }],
+    stateEvents: mode === "no_election" ? [] : [open, employer, ...(closeYear ? [close] : [])].map(original =>
+      ({ at: original.effectiveAt, reference: ref(original) })),
+    memberSelections: [
+      mode === "no_election" ? { personId: family.worker, status: "no_election" } : { personId: family.worker, status: "elected", plans: [scope] },
+      { personId: family.retiree, status: "no_election" },
+    ],
+  };
+  const runPublisher = `cedar-fsa-selection:${key}`;
+  const digest = fsaCashInventoryDigest(inventory);
+  registerFsaCashRunPublisher(runPublisher, {
+    readInventory: sourceId => !control.inventoryWithdrawn && sourceId === inventory.sourceId ? inventory : undefined,
+    readFrontier: sourceId => !control.inventoryWithdrawn && sourceId === inventory.sourceId
+      ? { sourceId, revision: inventory.revision, status: inventory.status, scope: inventory.scope, digest } : undefined,
+  });
+  const selection: FsaCashRunReference = { version: "fsa-cash-run-reference/v2", publisherId: runPublisher,
+    sourceId: inventory.sourceId, revision: inventory.revision, digest };
+  return { scope, selection, control, published };
+}
+
+export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2, lane = "engine") {
+  const key = `${mode}:${months}:${lane}`;
+  const f = scenario(`health:${key}`, uuid(8900 + months), { months, treasury: false, ssa: false });
+  const health = installHealth(key, f.runContext, f.model, f.bank, mode, months > 15);
+  const { investments: _investments, liabilities: _liabilities, ...cash } = f.message.request.compiler;
+  const message = f.withCompiler({ ...cash, fsaCashSource: health.selection });
+  return { ...f, health, message, select: () => compileHouseholdKernelForRun(f.model, message.request.compiler, f.runContext) };
+}
