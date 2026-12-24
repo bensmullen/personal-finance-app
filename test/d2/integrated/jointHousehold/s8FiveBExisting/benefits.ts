@@ -11,13 +11,13 @@ import { at, date, family, horizon, start, type installBank, type meter } from "
 export const pensionEntitlement = "cedar-foundry-earned-pension";
 const roles = ["plan", "bank", "legal", "history"] as const;
 export function installPension(key: string, run: string, months: number,
-  bank: ReturnType<typeof installBank>, meter: ReturnType<typeof meter>) {
+  bank: ReturnType<typeof installBank>, counter: ReturnType<typeof meter>) {
   const { periods, end } = horizon(months);
   const eventPeriod = { start: date(start), endExclusive: date(end) };
   const published = date("2025-12-05");
-  const identity: PensionIdentity = { householdId: family.household, participantPersonId: family.retiree,
+  const identity = { householdId: family.household, participantPersonId: family.retiree,
     workerRecordPersonId: family.retiree, beneficiaryId: family.worker, entitlementId: pensionEntitlement,
-    pensionId: "cedar-foundry-db", planId: "cedar-foundry-plan", sponsorId: "cedar-foundry" };
+    pensionId: "cedar-foundry-db", planId: "cedar-foundry-plan", sponsorId: "cedar-foundry" } satisfies PensionIdentity;
   const publisher = (role: PensionOriginalRole) => `cedar-pension:${key}:${role}`;
   const source = (role: PensionOriginalRole): BenefitSource => ({ ruleSnapshotId: `cedar-foundry:${role}:2026`,
     jurisdiction: "US", ruleFamily: "pension", sourcePublication: `cedar:${role}`,
@@ -37,7 +37,7 @@ export function installPension(key: string, run: string, months: number,
         claimingMonth: date(start), electionId, adjustmentOrder: "claiming_then_cola_then_continuation", grossAmount: gross,
         asOf: published, dollarBasisAt: published, basis: "post_election", source: plan, coveredHorizon: eventPeriod },
       cola: { source: plan, coveredHorizon: { ...eventPeriod, start: published }, changes: [] },
-      election: { electionId, form, beneficiaryId: family.worker, source: plan },
+      election: { electionId, form, beneficiaryId: identity.beneficiaryId, source: plan },
     } },
     bank: { signedBy: publisher("bank"), institutionId, confirmations: paymentDates.map(effectiveAt => ({
       pensionId: identity.pensionId, planId: identity.planId, sponsorId: identity.sponsorId,
@@ -74,8 +74,8 @@ export function installPension(key: string, run: string, months: number,
       if (control.missing === original.role || query.householdId !== family.household ||
           query.entitlementId !== pensionEntitlement || query.run?.runId !== run || query.run.scenarioId !== family.scenario ||
           query.run.asOf !== at(end) || query.run.dataCutoff !== at(end) || query.dataCutoff < original.knownAt)
-        return meter.read(`pension:${original.role}`, undefined, []);
-      return meter.read(`pension:${original.role}`, { query, publisherId: original.publisherId,
+        return counter.read(`pension:${original.role}`, undefined, []);
+      return counter.read(`pension:${original.role}`, { query, publisherId: original.publisherId,
         authentication: "authenticated_publisher", completeness: "complete_since_commencement",
         completeThrough: query.dataCutoff, checkedAt: query.knownAt, originals: [original], revisions: [] }, [original]);
     },

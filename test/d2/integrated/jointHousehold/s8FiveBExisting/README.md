@@ -70,3 +70,28 @@ mixed-route cases in final S8-5B. #120 owns uncoached normal-session UAT.
 The other merged source APIs can be tested with an explicit caller selection
 at the production application/worker boundary. Such a test establishes only
 the entry point and release it actually invokes.
+
+## CI repair checkpoint
+
+The reviewer reported two TypeScript errors at PR #473 head `9fbb7ce`.
+The pension fixture now keeps the meter parameter distinct from its imported
+factory and checks the original identity against `PensionIdentity` while
+retaining the named beneficiary for the quoted award and election. The bounded
+verifier returned SKIP because Node 22 was unavailable.
+
+The exact-head unit diagnostics from run `51522299813` were unavailable in the
+implementation session. Source inspection shows that `premiums.test.ts` passes
+the full two-member Medicare request to `attachMedicareBank`, with confirmations
+only for the standalone BANK bill. The composer emits the worker's SSA
+deduction obligation as well. The standalone adapter rejects a non-BANK intent
+or a confirmation count that differs from the positive obligation count. A
+repair needs to reconcile the request with the independently authored BANK
+member source and independently check the downstream journal and replay
+assertions against the unit diagnostics. The current assertions are preserved.
+
+The pension growth test bounds source call counts, unique source bytes and
+serialized worker/archive and retained state sizes. Its repeated immutable
+publisher bytes remain measured separately and have no 12-to-24 growth
+assertion. The legacy HELOC test measures consumed historical rows separately
+from intrinsic issuer history. Neither fixture supplies ordinary C2 worker
+release or changes the final #149 and #120 gates.
