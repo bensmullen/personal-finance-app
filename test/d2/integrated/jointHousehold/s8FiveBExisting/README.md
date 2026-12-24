@@ -123,7 +123,7 @@ expects complete FSA cash coverage with tax-affected outputs still incomplete.
 
 ## Pension source-byte blocker for final #149
 
-`growth.test.ts` now asserts the existing 2.5× limit for both `returnedBytes`
+`growth.test.ts` asserts the existing 2.5× limit for both `returnedBytes`
 and `immutableBytesRead`, per pension publisher role across baseline, cold archive
 restore and warm reobservation. The 1/12/24 cash oracles and journal, archive
 and worker transport bounds remain in the same test. A failure reports the
@@ -138,13 +138,42 @@ registered original authority at lines 54–64 and 259–265, which calls the
 same full-book observer. The BANK confirmations and unpaid installment
 history each carry one row per month. A full book returned for each monthly
 preparation or posting therefore has quadratic total source-byte growth even
-when the admitted book and its digest are reused. The bounds retain the
-production contract and will report numeric ratios in CI.
+when the admitted book and its digest are reused.
 
-Final #149 needs a bounded production observation contract that can
-revalidate the active source revision and exact installment, payment and
-history identities without returning the same horizon-wide BANK and history
-books on each observation. It must retain failure on withdrawn or changed
-originals, zero-installment coverage, and final worker release checks on cold
-and warm paths. The C2, A4, legacy HELOC reference, tax authority and #120 UAT
-gates remain recorded above.
+The published reviewer section on #470 binds run `51627574970` and shard 2
+diagnostic artifact `17784349792` to head `bd34e571424f0d36c3a1117f5e4265ae2128471d`.
+It records twelve soft failures in the growth case: both total-byte metrics,
+for both roles, in each of baseline, cold and warm. Its baseline measurements
+are below. The plan and shards 1, 3, 4, 5 and 6 passed at that head. Typecheck
+failed on the FSA transaction keys, which now use `accountingTransactionId`.
+The January journal, February absence, receipts, reference state and worker
+prefix still have exact assertions. The fresh February worker case now also
+withdraws the pension history publisher at the projected callback and checks
+that no selected detail is released.
+
+| Baseline publisher and metric | 12 months | 24 months | Growth |
+| --- | ---: | ---: | ---: |
+| BANK `returnedBytes` | 2,253,039 | 8,280,363 | 3.675× |
+| BANK `immutableBytesRead` | 2,163,504 | 8,107,008 | 3.748× |
+| History `returnedBytes` | 702,039 | 2,260,167 | 3.219× |
+| History `immutableBytesRead` | 611,658 | 2,085,174 | 3.410× |
+
+`PENSION_SOURCE_BOOK_AMPLIFICATION` requires a production contract change.
+`pensionOriginalBinding/types.ts` queries by role, entitlement and full run
+scope. It provides no occurrence, segment or frontier query. `observeBook`
+requires exactly one original in each returned inventory and rechecks the
+run-wide pins against fresh replies. `pensionOriginalBinding/index.ts:117–168`
+requires full-horizon publication coverage, reconciles every required earlier
+installment from commencement and qualifies payments from the supplied BANK
+confirmations. A segment cannot carry that meaning under the existing API.
+
+Under #149, the owning pension source writer needs versioned, independently
+authenticated per-event BANK confirmations and installment-history segments
+with a complete since-commencement frontier. Require bounded fresh observations
+at commit and final outward release, with fail-closed amendment, withdrawal,
+missing-history and changed-last-installment cases. Reconcile exactly the
+existing legal ownership, gross/net/withholding cents, annual tax, claim and
+idempotency identities, zero-installment coverage, reference state, cold/warm
+replay and worker output. Keep both measured total byte metrics within 2.5×
+at 12→24 months, using actual publisher envelopes. The ordinary C2, A4, legacy
+HELOC reference, tax authority, #350 RMD publisher and #120 UAT gates remain open.

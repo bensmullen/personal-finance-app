@@ -11,7 +11,7 @@ export const workerKey = "fresh-cedar";
 export const workerIdentity = uuid(8780);
 export const debtWorkerIdentity = uuid(8781);
 export interface WorkerInput {
-  readonly mode: "available" | "unregistered" | "withdraw_after_projection";
+  readonly mode: "available" | "unregistered" | "withdraw_after_projection" | "withdraw_pension_history_after_projection";
   readonly cohort?: "debt" | "health";
   readonly request: ForecastWorkerRequest | EvidenceWorkerRequest;
 }
@@ -35,6 +35,9 @@ if (process.argv[2] && process.env.PFM_CEDAR_TEST_WORKER === "1") {
       if (response.phase === "projected" && mode === "withdraw_after_projection") {
         if (health !== undefined) health.health.control.clinicWithdrawn = true;
         else fixture!.treasury!.control.eeWithdrawn = true;
+      }
+      if (response.phase === "projected" && mode === "withdraw_pension_history_after_projection") {
+        fixture!.pension.control.missing = "history";
       }
       return;
     }

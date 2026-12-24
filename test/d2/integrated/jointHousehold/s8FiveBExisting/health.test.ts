@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { assertBalanced } from "../../../../../src/accounting/index.js";
+import { accountingTransactionId, assertBalanced } from "../../../../../src/accounting/index.js";
 import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
 import { householdEvidenceProof } from "../../../../../src/application/mortgageChartData.js";
 import { depositOperationId, originalOperationId } from "../../../../../src/simulation/d2/integration/fsaCash/source.js";
@@ -106,8 +106,12 @@ it("rejects the grant history published one day before as-of and retains only Ja
   expect(authoritativeFsaRestrictedPlan(output.state, f.health.scope)?.balance).toMatchObject({
     currentRemaining: money("298.57"), employerFunded: money("23.07"), employeeFunded: money("0"),
   });
-  expect(output.state.d2PostedTransactions?.[originalOperationId(published)]?.transaction.type).toBe("fsa_medical_expense_payment");
-  expect(output.state.d2PostedTransactions?.[depositOperationId(published)]).toBeUndefined();
+  const medicalId = accountingTransactionId(originalOperationId(published));
+  const reimbursementId = accountingTransactionId(depositOperationId(published));
+  expect(output.state.d2PostedTransactions?.[medicalId]?.transaction).toMatchObject({
+    id: medicalId, type: "fsa_medical_expense_payment", date: "2026-01-10T12:00:00.000Z",
+  });
+  expect(output.state.d2PostedTransactions?.[reimbursementId]).toBeUndefined();
   expect(Object.values(output.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement")).toEqual([]);
   expect(canonicalSerialize(reference(input).state)).toBe(canonicalSerialize(output.state));
 

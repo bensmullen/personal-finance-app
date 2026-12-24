@@ -153,10 +153,13 @@ it.each([
   expect(result.phases).toContain("projected");
 }, 30_000);
 
-it("withholds selected February FSA evidence when the clinic withdraws during the projected callback", () => {
+it.each([
+  ["clinic", "withdraw_after_projection"],
+  ["pension history publisher", "withdraw_pension_history_after_projection"],
+] as const)("withholds selected February evidence when the %s withdraws during the projected callback", (_publisher, mode) => {
   const forecast = releasedForecast(executeForecastWorkerRequest(health.message, { now: () => 0 }));
   const { message } = monthlyRequest(forecast, health.model, 1);
-  const result = fresh({ mode: "withdraw_after_projection", cohort: "health", request: message });
+  const result = fresh({ mode, cohort: "health", request: message });
   expect(result.phases).toContain("projected");
   expect(result.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
   expect(result.response).not.toHaveProperty("detail");
