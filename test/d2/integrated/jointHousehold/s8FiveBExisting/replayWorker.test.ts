@@ -1,8 +1,3 @@
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 import { restoreHouseholdForecastEvidence, type PersonalHouseholdForecastReadModel } from "../../../../../src/application/householdProjection.js";
 import { boundedEvidencePoints } from "../../../../../src/application/mortgageChartData.js";
@@ -13,35 +8,16 @@ import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRespo
 import { pensionEntitlement } from "./benefits.js";
 import { at, family } from "./household.js";
 import { scenario } from "./scenario.js";
-import { debtWorkerIdentity, workerIdentity, workerKey, type WorkerInput } from "./worker.js";
+import { currentEeWorkerKey, debtWorkerIdentity, fresh, workerIdentity, workerKey } from "./worker.js";
 import { debtIds } from "./debt.js";
 import { healthCase } from "./health.js";
 
 const f = scenario(workerKey, workerIdentity, { measure: true });
 const health = healthCase("elected", 2, "fresh");
+const noElection = healthCase("no_election", 2, "fresh");
 const pensionTransaction = (month: string) =>
   `pension:${JSON.stringify(["d2-quoted-benefit/v1", family.household, pensionEntitlement, family.retiree, `${month}-19`])}`;
 const januaryPension = pensionTransaction("2026-01");
-
-function fresh(input: WorkerInput) {
-  const directory = mkdtempSync(join(tmpdir(), "pfm-cedar-worker-"));
-  try {
-    const path = join(directory, "input.json");
-    const wire = JSON.stringify(input);
-    writeFileSync(path, wire, { mode: 0o600 });
-    const child = spawnSync(process.execPath, [
-      fileURLToPath(new URL("../../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
-      fileURLToPath(new URL("./worker.ts", import.meta.url)), path, input.mode, input.cohort ?? "benefits",
-    ], { encoding: "utf8", timeout: 8_000, maxBuffer: 2 * 1024 * 1024,
-      env: { ...process.env, PFM_CEDAR_TEST_WORKER: "1", PFM_MIXED_MEDICARE_PAYLOAD: "1" } });
-    expect(child.status, `${child.error?.message ?? ""}\n${child.stderr.slice(-4096)}`).toBe(0);
-    const output: { response: ForecastWorkerResponse | EvidenceWorkerResponse; phases: string[]; responseBytes: number;
-      observations: Record<string, { reads: number }> } = JSON.parse(child.stdout);
-    return { ...output, requestBytes: Buffer.byteLength(wire) };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
-}
 
 function releasedForecast(response: ForecastWorkerResponse | EvidenceWorkerResponse) {
   if (response.outcome !== "result" || !("result" in response) || !("points" in response.result))
@@ -163,6 +139,74 @@ it.each([
   expect(result.phases).toContain("projected");
   expect(result.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
   expect(result.response).not.toHaveProperty("detail");
+}, 30_000);
+
+it("releases two-member no-election baseline and selected evidence only while its independent inventory is active", () => {
+  const f = noElection;
+  const baseline = fresh({ mode: "available", cohort: "health_no_election", request: f.message });
+  expect(baseline.response).toMatchObject({ operation: "baseline_forecast", requestId: f.message.requestId,
+    fingerprint: f.message.fingerprint });
+  expect(baseline.healthReads?.inventory).toBeGreaterThan(0);
+  expect(baseline.healthReads?.frontier).toBeGreaterThan(0);
+  const forecast = releasedForecast(baseline.response);
+  expect(forecast).toMatchObject({ requiresHealthSourceObservation: true, reachedThrough: at("2026-03-01") });
+  expect(forecast.points.map(point => [point.periodStart, point.periodEnd, point.cash.amount])).toEqual([
+    [at("2026-01-01"), at("2026-02-01"), "1165.56"],
+    [at("2026-02-01"), at("2026-03-01"), "1867.87"],
+  ]);
+  const { message } = monthlyRequest(forecast, f.model, 1);
+  const boundary = { operation: message.operation, requestId: message.requestId, startIndex: 1, liabilityId: "",
+    fingerprint: message.fingerprint, ownership: "transported_source" };
+  const expectedProgress = { ...boundary, outcome: "progress", phase: "projected", sourceIdentityMatched: true };
+  const available = fresh({ mode: "available", cohort: "health_no_election", request: message });
+  expect(available.projected).toMatchObject(expectedProgress);
+  expect(available.response).toMatchObject({ ...boundary, outcome: "result", sourceIdentityMatched: true,
+    measurements: { restore: { cache: "cold" } }, detail: { cashChange: "702.31", benefits: [{
+      id: pensionTransaction("2026-02"), family: "pension", personId: family.retiree,
+      gross: "739.47", net: "702.31", withholding: "37.16", medicare: "0",
+    }] } });
+  expect(available.response).not.toHaveProperty("detail.health");
+  expect(available.healthReads?.inventory).toBeGreaterThan(0);
+  expect(available.healthReads?.frontier).toBeGreaterThan(0);
+
+  const revoked = fresh({ mode: "withdraw_after_projection", cohort: "health_no_election", request: message });
+  expect(revoked.projected).toMatchObject(expectedProgress);
+  expect(revoked.phases.at(-1)).toBe("projected");
+  expect(revoked.response).toMatchObject({ ...boundary, outcome: "error", sourceIdentityMatched: false });
+  expect(revoked.response).not.toHaveProperty("detail");
+  expect(revoked.response).not.toHaveProperty("window");
+}, 30_000);
+
+it("publishes no baseline financial detail when the no-election issuer has already withdrawn coverage", () => {
+  const output = fresh({ mode: "withdraw_before_request", cohort: "health_no_election",
+    request: noElection.message });
+  expect(output.response).toMatchObject({ operation: "baseline_forecast", requestId: noElection.message.requestId,
+    fingerprint: noElection.message.fingerprint, outcome: "result", result: { status: "unavailable",
+      diagnostics: [expect.objectContaining({ code: "source_not_qualified", entityType: "fsa_cash" })] } });
+  expect(output.healthReads?.inventory).toBeGreaterThan(0);
+  expect(output.response).not.toHaveProperty("result.points");
+}, 30_000);
+
+it("releases the current-accrual EE proceeds as an investing receipt in a fresh worker", () => {
+  const f = scenario(currentEeWorkerKey, workerIdentity, { currentElection: true });
+  const baseline = fresh({ mode: "available", cohort: "ee_current", request: f.message });
+  expect(baseline.response).toMatchObject({ operation: "baseline_forecast", requestId: f.message.requestId,
+    fingerprint: f.message.fingerprint });
+  const forecast = releasedForecast(baseline.response);
+  expect(forecast).toMatchObject({ requiresFixedIncomeSourceObservation: true, reachedThrough: at("2026-02-01"),
+    points: [{ cash: { amount: "2577.82" }, investmentValue: { amount: "1056" }, netWorth: { amount: "3699.12" } }] });
+  const { message } = monthlyRequest(forecast, f.model, 0);
+  const output = fresh({ mode: "available", cohort: "ee_current", request: message });
+  expect(output.observations.EE?.reads).toBeGreaterThan(0);
+  expect(output.phases.at(-1)).toBe("projected");
+  expect(output.response).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    ownership: "transported_source", fingerprint: message.fingerprint, requestId: message.requestId, startIndex: 0,
+    measurements: { restore: { cache: "cold" } }, detail: { cashChange: "2114.57", benefitWithholding: "65.3",
+      otherReceipts: "243.4", receipts: [{ label: "Series EE redemption proceeds", accountId: family.checking, amount: "243.4" }] } });
+  const revoked = fresh({ mode: "withdraw_after_projection", cohort: "ee_current", request: message });
+  expect(revoked.projected).toMatchObject({ sourceIdentityMatched: true, ownership: "transported_source", fingerprint: message.fingerprint });
+  expect(revoked.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false, fingerprint: message.fingerprint });
+  expect(revoked.response).not.toHaveProperty("detail");
 }, 30_000);
 
 it("reconstructs the archived end state and exact journal through independent warm and cold observations", () => {

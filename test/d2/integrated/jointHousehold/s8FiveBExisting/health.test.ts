@@ -140,15 +140,50 @@ it("keeps the literal unused entitlement through the forfeiture close without a 
 
 it("requires positive independent election coverage and accepts a complete two-member no-election inventory", () => {
   const f = healthCase("no_election");
+  const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = f.runContext;
+  expect(f.health.inventory).toMatchObject({
+    status: "complete", sources: [], stateEvents: [],
+    scope: { householdId: family.household, memberIds: [family.worker, family.retiree].sort(),
+      run: { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } },
+    memberSelections: [
+      { personId: family.worker, status: "no_election" },
+      { personId: family.retiree, status: "no_election" },
+    ],
+  });
   const selected = f.select();
   if (selected.status !== "compiled") throw new Error(JSON.stringify(selected.diagnostics));
-  const actual = runCompiledHouseholdProjection({ compiled: selected.value.executable, runContext: f.runContext });
+  const input = { compiled: selected.value.executable, runContext: f.runContext };
+  const actual = runCompiledHouseholdProjection(input);
   expect(actual.reachedThrough).toBe(f.runContext.simulationEnd);
   expect(actual.state.accounts[family.checking]?.cash).toEqual(money("1825.81"));
   expect(actual.state.fsaRestrictedEvents).toBeUndefined();
+  expect(authoritativeFsaRestrictedPlan(actual.state, f.health.scope)).toBeUndefined();
+  expect(Object.values(actual.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement"))
+    .toEqual([]);
+  expect(canonicalSerialize(reference(input).state)).toBe(canonicalSerialize(actual.state));
+  const worker = executeForecastWorkerRequest(f.message, { now: () => 0 });
+  if (worker.outcome !== "result" || !("points" in worker.result)) throw new Error(JSON.stringify(worker));
+  expect(worker.result).toMatchObject({ requiresHealthSourceObservation: true, reachedThrough: simulationEnd });
+  const basis = JSON.parse(JSON.stringify(householdEvidenceProof(worker.result.points)));
+  const cold = restoreHouseholdForecastEvidence(basis, f.model);
+  const warm = restoreHouseholdForecastEvidence(basis, f.model);
+  expect(warm).toBe(cold);
+  expect(cold.runMetadata).toMatchObject({ runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd });
+  for (const admitted of [cold, warm]) {
+    const replay = replayHouseholdForecastWindow(admitted, f.periods[1]!);
+    expect(canonicalSerialize(replay.state)).toBe(canonicalSerialize(actual.state));
+    expect(canonicalSerialize(replay.periods[0]!.transactions)).toBe(canonicalSerialize(actual.periods[1]!.transactions));
+  }
   f.health.control.inventoryWithdrawn = true;
-  expect(f.select().status).not.toBe("compiled");
-});
+  try {
+    expect(() => restoreHouseholdForecastEvidence(basis, f.model)).toThrow();
+    expect(() => restoreHouseholdForecastEvidence(JSON.parse(JSON.stringify(basis)), f.model)).toThrow();
+    expect(() => replayHouseholdForecastWindow(warm, f.periods[1]!)).toThrow();
+    expect(f.select().status).not.toBe("compiled");
+  } finally {
+    f.health.control.inventoryWithdrawn = false;
+  }
+}, 30_000);
 
 it("does not fund FSA or publish a positive medical claim without the plan law", () => {
   const f = healthCase("missing_law");

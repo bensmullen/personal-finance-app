@@ -27,9 +27,15 @@ retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
 | `growth.test.ts` and `legacyHeloc.test.ts` | Bounded 1/12/24 pension application/worker archive and separate legacy HELOC writer/archive | Count source calls, immutable books and bytes, envelopes, retained claims/identities/journal proofs, worker structured-clone size proxy and portable bytes. Measure issuer history rows actually touched separately from the 0/66/276 intrinsic rows in the independently authored legacy books. Verify historical windows and terminal state. |
 
 The common source fixture has several compatible cohorts. The B1 historical
-compiler excludes benefits, modeled operations and selected health, while the
-selected C3 historical cash cohort is cash-only. The ordinary compiler can
-compose explicitly addressed B1, A1 and B2 sources with an authored opening.
+compiler excludes benefits, modeled operations and selected health. The
+retrospective C3 cash cohort supplies a cash-only request.
+`combined.test.ts` uses the dated opening on an explicitly selected
+A1/B1/B2/C3 request. It asserts January and February household BANK totals of
+$2,453.18 and $3,102.22, the February $70.19 reimbursement against the
+$83.28 January payment, the remaining $228.38 restricted balance, and
+separate BANK, claim, lot and debt effects. The test exercises both evaluators,
+summary, warm and cold archive, and an independent child process for the
+baseline and February monthly result.
 The signed payroll and standalone premium tests attach their independent
 sources at the production kernel boundary. The latter has a warm replay
 witness, and its test-only overlay has no application model-basis export.
@@ -140,16 +146,14 @@ history each carry one row per month. A full book returned for each monthly
 preparation or posting therefore has quadratic total source-byte growth even
 when the admitted book and its digest are reused.
 
-The published reviewer section on #470 binds run `51627574970` and shard 2
-diagnostic artifact `17784349792` to head `bd34e571424f0d36c3a1117f5e4265ae2128471d`.
+The current reviewer section on #470 binds run `51633508240` and shard 2
+diagnostic artifact `17786134793` to head `859fc613e1258f78eb60fde34e6c402b4bf6c86d`.
 It records twelve soft failures in the growth case: both total-byte metrics,
 for both roles, in each of baseline, cold and warm. Its baseline measurements
-are below. The plan and shards 1, 3, 4, 5 and 6 passed at that head. Typecheck
-failed on the FSA transaction keys, which now use `accountingTransactionId`.
-The January journal, February absence, receipts, reference state and worker
-prefix still have exact assertions. The fresh February worker case now also
-withdraws the pension history publisher at the projected callback and checks
-that no selected detail is released.
+are below. The verification plan, typecheck and shards 1, 4, 5 and 6 passed.
+Shard 3 and all selected downstream stages awaited independent review.
+The fresh February worker case withdraws the pension history publisher during
+the projected notification and checks that the final result contains no detail.
 
 | Baseline publisher and metric | 12 months | 24 months | Growth |
 | --- | ---: | ---: | ---: |
@@ -167,13 +171,61 @@ requires full-horizon publication coverage, reconciles every required earlier
 installment from commencement and qualifies payments from the supplied BANK
 confirmations. A segment cannot carry that meaning under the existing API.
 
-Under #149, the owning pension source writer needs versioned, independently
-authenticated per-event BANK confirmations and installment-history segments
-with a complete since-commencement frontier. Require bounded fresh observations
-at commit and final outward release, with fail-closed amendment, withdrawal,
-missing-history and changed-last-installment cases. Reconcile exactly the
-existing legal ownership, gross/net/withholding cents, annual tax, claim and
-idempotency identities, zero-installment coverage, reference state, cold/warm
-replay and worker output. Keep both measured total byte metrics within 2.5×
-at 12→24 months, using actual publisher envelopes. The ordinary C2, A4, legacy
-HELOC reference, tax authority, #350 RMD publisher and #120 UAT gates remain open.
+Under #149, the pension production writer needs to version the
+`pensionOriginalBinding/types.ts` publisher contract and change the binder in
+`index.ts` and `household.ts` to consume it. BANK must offer independently
+authenticated, versioned per-occurrence confirmations. History must offer
+versioned, bounded installment ranges with a publisher-owned frontier proving
+complete coverage from commencement through the selected cutoff, including
+no-payment periods, competing originals, revisions and withdrawals. The
+frontier must bind each occurrence or range to its publisher, entitlement,
+member, version, date interval and full run observation scope. Distinct
+originals and economic occurrence identities remain addressable in replay.
+
+At initial admission, reconcile the complete chronological inventory once.
+At canonical posting, independently read the addressed occurrence and current
+frontiers before and after staging where required. At each outward release,
+observe fresh publisher frontiers that bind the complete committed history,
+including terminal-only occurrences. A changed frontier requires bounded
+authenticated reconciliation or a fail-closed result. A missing, late,
+amended or withdrawn original or a changed last installment must invalidate
+the affected candidate or outward evidence when observed at its publisher.
+Retain the actual gross/net/withholding, ownership, tax, claims and idempotency
+identities through optimized/reference execution, warm and cold replay and
+worker release. Verify both total source-byte metrics against the existing
+2.5× limit using actual publisher replies. The contract requires production
+publisher and consumer changes even if an in-process test can reuse one
+immutable object. Final observation follows ADR-023's separate publisher
+observations at their respective read instants.
+
+## #470 continuation evidence
+
+The current-accrual EE case asserts a balanced $243.40 BANK debit to the
+receiving account against the retired asset, a settled $243.40 receipt right,
+zero closing quantity and basis, and $2.41 of interest carried as previously
+recognized. Under the same synthetic federal rule, current-accrual redemption
+accrues $102.85 and applies $65.30 in withholding, leaving $37.55. The
+redemption-election case accrues $103.21. Canonical optimized/reference
+execution, the cold archive and fresh-worker selected evidence have distinct
+assertions. The worker has a second case for withholding the receipt when the
+EE issuer withdraws during the projected notification.
+
+The independent no-election publisher attests both members, the model and
+the run/cutoff with empty cash and restricted event inventories. The case
+checks zero FSA entitlement, cash and claims, authenticated warm and cold
+replay, a fresh baseline and a cold selected February result. A withdrawal
+after admission invalidates both replay paths. A withdrawal during fresh
+monthly worker progress produces an error with no financial detail, while
+withdrawal before baseline yields an unavailable forecast.
+
+| Original acceptance | Checkpoint disposition |
+| --- | --- |
+| 1–2 | The composed case and separate source cohorts assert actual postings with synthetic literal cents. Signed payroll, standalone premiums and required-before-extra remain separate supported routes. Unified ordinary authoring and a single worker route covering all of these remain open. |
+| 3 | Existing scarcity, order, one-cent rollback and source negatives remain, with new no-election and current-accrual release cases. |
+| 4 | Selected paths assert independent reference, cold/warm replay and worker outcomes. Ordinary C2 selection, physical A4 from #469 and the legacy HELOC reference gap remain open. |
+| 5 | The 1/12/24 pension and separate legacy HELOC measurements remain. Pension BANK/history proportionality is blocked by the production source contract above. |
+| 6–7 | The change is scoped to this test subtree on draft PR #473. The bounded verifier returned SKIP because Node 22 was unavailable. Exact-head CI and financial review are pending. |
+
+Unsupported tax law, recurring RMD issuer #350 and #120 UAT remain separate
+gates. The pension byte assertions and full original histories remain part of
+the draft's acceptance evidence.

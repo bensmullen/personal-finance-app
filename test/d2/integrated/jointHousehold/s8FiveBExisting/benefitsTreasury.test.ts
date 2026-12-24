@@ -1,15 +1,18 @@
 import { expect, it } from "vitest";
 import { assertBalanced } from "../../../../../src/accounting/index.js";
+import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
+import { householdEvidenceProof } from "../../../../../src/application/mortgageChartData.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../../src/funding/index.js";
 import { completeProvisionalIncomeAdjustmentsKey } from "../../../../../src/rules/tax/contracts.js";
 import { createHouseholdTaxParticipant, recognizeFixedIncomeTaxEconomics, taxBalanceIds } from "../../../../../src/simulation/tax/participant.js";
 import { qualifyFixedIncomeEvent } from "../../../../../src/simulation/d2/fixedIncome/settlementQualification.js";
-import { compileHouseholdKernel, equalHouseholdReplaySummaries, runCompiledHouseholdProjection,
+import { compileHouseholdKernel, equalHouseholdReplaySummaries, replayHouseholdForecastWindow, runCompiledHouseholdProjection,
   runHouseholdForecastSummary } from "../../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { summarizeHouseholdPeriod } from "../../../../../src/simulation/r3/forecastSummary.js";
 import { canonicalSerialize } from "../../../../../src/simulation/run.js";
 import { money, Ratio } from "../../../../../src/values/index.js";
+import { executeForecastWorkerRequest } from "../../../../../ui/forecast/execute.js";
 import { taxRule } from "../../../../fixtures/t1aTaxRules.js";
 import { uuid } from "../../medicareBank/scenario.js";
 import { at, family } from "./household.js";
@@ -88,8 +91,11 @@ it("rolls back the current period when policy cannot resolve a redeem-to-fund BA
   }
 }, 30_000);
 
-it("computes annual federal benefit and Treasury character with a literal covered law and actual paid credits", () => {
-  const f = scenario("benefit-treasury-tax", identity);
+it.each([
+  ["redemption", false, "103.21", "37.91"],
+  ["current-accrual", true, "102.85", "37.55"],
+] as const)("computes annual federal benefit and Treasury character under the %s election", (election, currentElection, taxDue, remaining) => {
+  const f = scenario(`benefit-treasury-tax:${election}`, identity, { currentElection });
   const { executable } = f.compile();
   const federal = taxBalanceIds("US:FEDERAL", "2026");
   const base = taxRule();
@@ -118,18 +124,69 @@ it("computes annual federal benefit and Treasury character with a literal covere
     f.runContext.simulationStart);
   const input = { compiled: kernel.executable, runContext: f.runContext };
   const actual = runCompiledHouseholdProjection(input), independent = reference(input);
+  const summary = runHouseholdForecastSummary({ kernel, runContext: f.runContext });
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(f.runContext.simulationEnd);
   expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(actual.state));
+  expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(actual.state));
+  expect(canonicalSerialize(independent.periods[0]!.transactions)).toBe(canonicalSerialize(actual.periods[0]!.transactions));
   const txs = actual.periods[0]!.transactions;
-  // $739.47 pension + $68.97 Treasury character + half of $1,277.81 SSA
-  // yields $1,447.345 provisional income. The first tier includes $223.67
-  // of SSA. The resulting $1,032.11 federal base accrues $103.21.
+  // Redemption election adds $2.41 to the $66.56 of TIPS character.
+  // Including $739.47 pension and half of $1,277.81 SSA gives provisional
+  // income of $1,447.345 or $1,444.935. The first tier includes $223.67
+  // or $222.47 of SSA, for federal bases of $1,032.11 and $1,028.50.
   expect(txs.find(tx => tx.type === "tax_liability" && tx.legs.some(leg =>
-    leg.type === "liability" && leg.entityId === federal.liabilityId))?.legs.find(leg => leg.type === "tax")?.amount).toEqual(money("103.21"));
+    leg.type === "liability" && leg.entityId === federal.liabilityId))?.legs.find(leg => leg.type === "tax")?.amount).toEqual(money(taxDue));
   expect(txs.find(tx => tx.type === "tax_credit_application" && tx.legs.some(leg =>
     leg.type === "asset" && leg.entityId === federal.creditPositionId))?.legs.find(leg => leg.type === "asset")?.amount).toEqual(money("65.30"));
-  expect(actual.state.liabilities[federal.liabilityId]?.balance).toEqual(money("37.91"));
+  expect(actual.state.liabilities[federal.liabilityId]?.balance).toEqual(money(remaining));
   expect(actual.periods[0]!.cash).toEqual(money("2577.82"));
+}, 30_000);
+
+it("posts and cold-replays the current-accrual EE redemption with its already recognized interest", () => {
+  const f = scenario("physical-ee-current-redemption", identity, { currentElection: true });
+  const { executable } = f.compile();
+  expect(executable.reconciledOpeningState.positions[family.ee]).toMatchObject({
+    carryingValue: money("243.40"), fixedIncome: { basis: money("240.99"), election: "current_accrual",
+      previouslyRecognizedFederalInterest: money("2.41") },
+  });
+  const input = { compiled: executable, runContext: f.runContext };
+  const actual = runCompiledHouseholdProjection(input);
+  const independent = reference(input);
+  expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(f.runContext.simulationEnd);
+  expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(actual.state));
+  expect(canonicalSerialize(independent.periods[0]!.transactions)).toBe(canonicalSerialize(actual.periods[0]!.transactions));
+
+  const lot = ["series_ee", family.household, family.retiree, family.brokerage, family.ee,
+    "cedar-ee-001", "cedar-ee-lot", "cedar-ee-basis", "redemption"];
+  const claimId = JSON.stringify(lot);
+  const transactionId = `fixed-income:${JSON.stringify([...lot, "2026-01-01", "2026-01-23"])}`;
+  const month = actual.periods[0]!;
+  const redemption = month.transactions.filter(tx => tx.type === "fixed_income_redemption");
+  expect(redemption).toMatchObject([{ id: transactionId, date: at("2026-01-23"),
+    legs: [
+      { type: "cash", accountId: family.checking, cashFlowClass: "investing", posting: "debit", amount: money("243.40") },
+      { type: "asset", entityId: family.ee, posting: "credit", amount: money("243.40") },
+    ],
+  }]);
+  assertBalanced(redemption[0]!);
+  expect(Object.values(actual.state.obligations).find(row => row.id === claimId)).toMatchObject({
+    economicOwnerId: family.retiree, originalAmount: money("243.40"), outstandingAmount: money("0"),
+    originatingRecognitionId: `fixed-income:${claimId}`, settlementIds: [`fixed-income:${claimId}`],
+  });
+  const terminal = actual.state.positions[family.ee]!;
+  expect(terminal).toMatchObject({ carryingValue: money("0"), fixedIncome: { basis: money("0"),
+    election: "current_accrual", previouslyRecognizedFederalInterest: money("2.41") } });
+  expect(terminal.quantity.amount.isZero()).toBe(true);
+  expect(actual.state.accounts[family.checking]?.cash).toEqual(money("1377.46"));
+  expect(month.netWorth).toEqual(money("3699.12"));
+
+  const response = executeForecastWorkerRequest(f.message, { now: () => 0 });
+  if (response.outcome !== "result" || !("points" in response.result)) throw new Error(JSON.stringify(response));
+  const basis = JSON.parse(JSON.stringify(householdEvidenceProof(response.result.points)));
+  const cold = restoreHouseholdForecastEvidence(basis, f.model);
+  const replayed = replayHouseholdForecastWindow(cold, f.periods[0]!);
+  expect(canonicalSerialize(replayed.state)).toBe(canonicalSerialize(actual.state));
+  expect(canonicalSerialize(replayed.periods[0]!.transactions)).toBe(canonicalSerialize(month.transactions));
 }, 30_000);
 
 it.each([

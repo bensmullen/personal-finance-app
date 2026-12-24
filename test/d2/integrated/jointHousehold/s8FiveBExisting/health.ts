@@ -25,7 +25,8 @@ const originals = new Map<string, FsaCashSource>();
 let registered = false;
 
 export function installHealth(key: string, context: RunContext, model: PersonalDraft,
-  bank: ReturnType<typeof installBank>, mode: "elected" | "no_election" | "missing_law" | "premature_grant", closeYear = false) {
+  bank: ReturnType<typeof installBank>, mode: "elected" | "no_election" | "missing_law" | "premature_grant",
+  closeYear = false, reimbursementOpening = closeYear ? "1053.31" : "1040.22") {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   const scope = { householdId: family.household, personId: family.worker,
     employerId: "cedar-employer", planId: "cedar-fsa", planYearId: "2026" };
@@ -116,7 +117,7 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
       historyEvidence: evidence("health_fsa_complete_history", planKey, closeAt) },
   };
   const publisherId = `cedar-fsa-plan:${key}`;
-  const control = { clinicWithdrawn: false, inventoryWithdrawn: false };
+  const control = { clinicWithdrawn: false, inventoryWithdrawn: false, inventoryReads: 0, frontierReads: 0 };
   registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
     const original = [open, employer, reimbursement, close].find(candidate => candidate.eventId === query.eventId);
     if (canonicalSerialize(query.scope) !== canonicalSerialize(scope)) return undefined;
@@ -135,7 +136,7 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
         issuerId: clinic, invoiceId: invoice.invoiceId, revision: invoice.revision, digest: fsaMedicalServiceDigest(invoice),
       } },
     deposit: { ...depositSeed, householdId: family.household, bankAccountId: family.checking, ownerId: family.household,
-      bankCashBefore: money(closeYear ? "1053.31" : "1040.22") },
+      bankCashBefore: money(reimbursementOpening) },
     restricted: { reference: ref(reimbursement), context: { runId, asOf, dataCutoff, eventAt: depositSeed.settledAt } },
   };
   const permissions = bank.route(`cedar-fsa-bank:${key}`, family.worker, family.checking, "both");
@@ -164,18 +165,26 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
   const runPublisher = `cedar-fsa-selection:${key}`;
   const digest = fsaCashInventoryDigest(inventory);
   registerFsaCashRunPublisher(runPublisher, {
-    readInventory: sourceId => !control.inventoryWithdrawn && sourceId === inventory.sourceId ? inventory : undefined,
-    readFrontier: sourceId => !control.inventoryWithdrawn && sourceId === inventory.sourceId
-      ? { sourceId, revision: inventory.revision, status: inventory.status, scope: inventory.scope, digest } : undefined,
+    readInventory: sourceId => {
+      control.inventoryReads++;
+      return !control.inventoryWithdrawn && sourceId === inventory.sourceId ? inventory : undefined;
+    },
+    readFrontier: sourceId => {
+      control.frontierReads++;
+      return !control.inventoryWithdrawn && sourceId === inventory.sourceId
+        ? { sourceId, revision: inventory.revision, status: inventory.status, scope: inventory.scope, digest } : undefined;
+    },
   });
   const selection: FsaCashRunReference = { version: "fsa-cash-run-reference/v2", publisherId: runPublisher,
     sourceId: inventory.sourceId, revision: inventory.revision, digest };
-  return { scope, selection, control, published };
+  return { scope, selection, control, published, inventory };
 }
 
-export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2, lane = "engine") {
+export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2, lane = "engine",
+  composition?: "benefits_debt_treasury") {
   const key = `${mode}:${months}:${lane}`;
-  const base = scenario(`health:${key}`, uuid(8900 + months), { months, treasury: false, ssa: false });
+  const base = scenario(`health:${key}`, uuid(8900 + months), composition === undefined
+    ? { months, treasury: false, ssa: false } : { months, debt: "funded" });
   const modelWithResidence: PersonalDraft = { ...base.model, objects: { ...base.model.objects,
     Person: objects(base.model, "Person").map(person => ({
       ...person,
@@ -188,9 +197,14 @@ export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2
       scope: { householdId: family.household, personId: family.household, taxYear },
       value: "married_joint", reconciledSources: [], provenance: "observed" }), modelWithResidence);
   const f = { ...base, model };
-  const health = installHealth(key, f.runContext, f.model, f.bank, mode, months > 15);
+  // The combined BANK publisher also observes the January Treasury credits
+  // and the lender debit. The February card payment uses the other BANK.
+  const health = installHealth(key, f.runContext, f.model, f.bank, mode, months > 15,
+    composition === undefined ? undefined : "1192.77");
   const { investments: _investments, liabilities: _liabilities, ...cash } = f.message.request.compiler;
-  const request = { ...f.message.request, compiler: { ...cash, fsaCashSource: health.selection } };
+  const request = { ...f.message.request, compiler: {
+    ...(composition === undefined ? cash : f.message.request.compiler), fsaCashSource: health.selection,
+  } };
   const message = { ...f.message, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) };
   return { ...f, health, message, select: () => compileHouseholdKernelForRun(f.model, message.request.compiler, f.runContext) };
 }
