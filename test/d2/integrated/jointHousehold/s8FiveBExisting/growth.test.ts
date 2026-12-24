@@ -70,8 +70,13 @@ it("bounds the worker and portable journal for 1, 12 and 24 independent benefit 
     expect(twentyFour![field], field).toBeLessThanOrEqual(twelve![field] * 2.5);
   for (const phase of ["baseline", "coldReads", "warmReads"] as const) {
     for (const [role, row] of Object.entries(twelve![phase])) {
-      expect(twentyFour![phase][role]!.reads, `${phase} ${role} reads`).toBeLessThanOrEqual(row.reads * 2.5);
-      expect(twentyFour![phase][role]!.uniqueBookBytes, `${phase} ${role} unique bytes`).toBeLessThanOrEqual(row.uniqueBookBytes * 2.5);
+      const larger = twentyFour![phase][role]!;
+      // Keep the existing 2.5x allowance for a doubled horizon. Evaluate
+      // both totals independently so one failure cannot mask other roles.
+      for (const metric of ["reads", "uniqueBookBytes", "returnedBytes", "immutableBytesRead"] as const) {
+        expect.soft(larger[metric], `${phase} ${role} ${metric} (12m ${row[metric]}, 24m ${larger[metric]})`)
+          .toBeLessThanOrEqual(row[metric] * 2.5);
+      }
     }
   }
 }, 45_000);

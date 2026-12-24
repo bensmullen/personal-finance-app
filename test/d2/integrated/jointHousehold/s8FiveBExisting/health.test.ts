@@ -2,6 +2,7 @@ import { expect, it } from "vitest";
 import { assertBalanced } from "../../../../../src/accounting/index.js";
 import { restoreHouseholdForecastEvidence } from "../../../../../src/application/householdProjection.js";
 import { householdEvidenceProof } from "../../../../../src/application/mortgageChartData.js";
+import { depositOperationId, originalOperationId } from "../../../../../src/simulation/d2/integration/fsaCash/source.js";
 import { authoritativeFsaRestrictedPlan } from "../../../../../src/state/index.js";
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../../src/simulation/r3/referenceHouseholdExecution.js";
@@ -9,7 +10,7 @@ import { canonicalSerialize } from "../../../../../src/simulation/run.js";
 import { money } from "../../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../../ui/forecast/execute.js";
 import { healthCase } from "./health.js";
-import { family } from "./household.js";
+import { at, family } from "./household.js";
 
 it("commits a restricted employer grant, medical expense and partial reimbursement beside an actual pension", () => {
   const f = healthCase("elected");
@@ -20,12 +21,19 @@ it("commits a restricted employer grant, medical expense and partial reimburseme
   const actual = runCompiledHouseholdProjection(input), frozen = reference(input);
   const summary = runHouseholdForecastSummary({ kernel, overlay: executable, runContext: f.runContext });
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(f.runContext.simulationEnd);
+  expect(actual.stoppedAt).toBeUndefined();
   expect(actual.status).toBe("incomplete");
   expect(actual.diagnostics.map(row => row.code)).toContain("FSA_PAYROLL_TAX_INCOMPLETE");
   expect(actual.outputCapabilities).toMatchObject({
     fsaCashSettlement: { dependency: "tax_independent", status: "incomplete" },
     fsaPayrollTax: { dependency: "tax_affected", status: "incomplete" },
+    cash: { dependency: "tax_affected", status: "incomplete" },
+    netWorth: { dependency: "tax_affected", status: "incomplete" },
   });
+  const cashTaxGaps = actual.outputCapabilities?.cash?.diagnostics;
+  for (const jurisdiction of ["US:FEDERAL", "US:NY", "US:NY:NYC"]) {
+    expect(cashTaxGaps).toEqual(expect.arrayContaining([expect.objectContaining({ code: "PFA-TAX-009", jurisdiction })]));
+  }
   expect(actual.diagnostics.map(row => row.code)).toContain("entitlement_installment_port_required");
   expect(actual.periods.map(p => p.cash)).toEqual([money("1082.28"), money("1854.78")]);
   expect(canonicalSerialize(frozen.state)).toBe(canonicalSerialize(actual.state));
@@ -40,12 +48,22 @@ it("commits a restricted employer grant, medical expense and partial reimburseme
   for (const tx of journal) assertBalanced(tx);
   const medical = journal.find(tx => tx.type === "fsa_medical_expense_payment");
   const reimbursement = journal.find(tx => tx.type === "fsa_expense_reimbursement");
-  expect(medical?.legs.filter(leg => leg.type === "expense").map(leg => leg.amount)).toEqual([money("83.28")]);
+  expect(medical).toMatchObject({ id: originalOperationId(f.health.published), date: "2026-01-10T12:00:00.000Z" });
+  expect(medical?.legs).toMatchObject([
+    { type: "expense", posting: "debit", amount: money("83.28") },
+    { type: "cash", posting: "credit", accountId: family.checking, amount: money("83.28") },
+  ]);
+  expect(reimbursement).toMatchObject({ id: depositOperationId(f.health.published), date: "2026-02-03T12:00:00.000Z" });
   expect(reimbursement?.legs).toMatchObject([
     { type: "cash", posting: "debit", accountId: family.checking, amount: money("70.19") },
     { type: "expense", posting: "credit", amount: money("70.19") },
   ]);
-  expect(Object.values(actual.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement")).toHaveLength(1);
+  const { published } = f.health;
+  expect(Object.values(actual.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement"))
+    .toMatchObject([{ operationId: depositOperationId(published), bankAccountId: family.checking,
+      effectiveAt: "2026-02-03T12:00:00.000Z", eligibleExpense: money("83.28"), entitlementConsumed: money("70.19"),
+      source: { sourceId: published.sourceId, memberId: family.worker, payeeId: published.original.payeeId,
+        medicalReceiptId: published.original.medicalReceiptId, expensePaymentId: published.original.expensePaymentId } }]);
 
   const worker = executeForecastWorkerRequest(f.message, { now: () => 0 });
   if (worker.outcome !== "result" || !("points" in worker.result)) throw new Error(JSON.stringify(worker));
@@ -56,11 +74,49 @@ it("commits a restricted employer grant, medical expense and partial reimburseme
   expect(worker.result.points.map(p => p.cash.amount)).toEqual(["1082.28", "1854.78"]);
   const basis = JSON.parse(JSON.stringify(householdEvidenceProof(worker.result.points)));
   const cold = restoreHouseholdForecastEvidence(basis, f.model);
+  const january = replayHouseholdForecastWindow(cold, f.periods[0]!);
+  expect(january.state.accounts[family.checking]?.cash).toEqual(money("1040.22"));
+  expect(authoritativeFsaRestrictedPlan(january.state, f.health.scope)?.balance).toMatchObject({
+    currentRemaining: money("298.57"), employerFunded: money("23.07"), employeeFunded: money("0"),
+  });
+  expect(canonicalSerialize(january.periods[0]?.transactions)).toBe(canonicalSerialize(actual.periods[0]?.transactions));
   expect(canonicalSerialize(replayHouseholdForecastWindow(cold, f.periods[1]!).state)).toBe(canonicalSerialize(actual.state));
   f.health.control.clinicWithdrawn = true;
   try { expect(() => restoreHouseholdForecastEvidence(basis, f.model)).toThrow(); }
   finally { f.health.control.clinicWithdrawn = false; }
 }, 30_000);
+
+it("rejects the grant history published one day before as-of and retains only January", () => {
+  const f = healthCase("premature_grant");
+  const { published } = f.health;
+  const grant = published.provenance.find(row => row.evidence.ruleFamily === "health_fsa_payroll");
+  expect(grant).toMatchObject({ evidence: { asOf: "2025-12-01" },
+    publishedAt: at("2025-11-30"), knownAt: at("2025-11-30") });
+  const selected = f.select();
+  if (selected.status !== "compiled") throw new Error(JSON.stringify(selected.diagnostics));
+  const input = { compiled: selected.value.executable, runContext: f.runContext };
+  const output = runCompiledHouseholdProjection(input);
+  expect(output.diagnostics).toEqual(expect.arrayContaining([expect.objectContaining({
+    code: "source_not_qualified", message: expect.stringContaining("Evidence predates its source as-of"),
+  })]));
+  expect(output).toMatchObject({ status: "incomplete", reachedThrough: at("2026-02-01"), stoppedAt: at("2026-02-01") });
+  expect(output.periods.map(period => period.cash)).toEqual([money("1082.28")]);
+  expect(output.state.accounts[family.checking]?.cash).toEqual(money("1040.22"));
+  expect(output.state.accounts[family.personal]?.cash).toEqual(money("42.06"));
+  expect(authoritativeFsaRestrictedPlan(output.state, f.health.scope)?.balance).toMatchObject({
+    currentRemaining: money("298.57"), employerFunded: money("23.07"), employeeFunded: money("0"),
+  });
+  expect(output.state.d2PostedTransactions?.[originalOperationId(published)]?.transaction.type).toBe("fsa_medical_expense_payment");
+  expect(output.state.d2PostedTransactions?.[depositOperationId(published)]).toBeUndefined();
+  expect(Object.values(output.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement")).toEqual([]);
+  expect(canonicalSerialize(reference(input).state)).toBe(canonicalSerialize(output.state));
+
+  const worker = executeForecastWorkerRequest(f.message, { now: () => 0 });
+  if (worker.outcome !== "result" || !("points" in worker.result))
+    throw new Error(JSON.stringify(worker));
+  expect(worker.result).toMatchObject({ status: "incomplete", reachedThrough: at("2026-02-01"), stoppedAt: at("2026-02-01") });
+  expect(worker.result.points.map(point => [point.periodStart, point.cash.amount])).toEqual([[at("2026-01-01"), "1082.28"]]);
+});
 
 it("keeps the literal unused entitlement through the forfeiture close without a BANK withdrawal", () => {
   const f = healthCase("elected", 16);
@@ -68,7 +124,10 @@ it("keeps the literal unused entitlement through the forfeiture close without a 
   if (selected.status !== "compiled") throw new Error(JSON.stringify(selected.diagnostics));
   const summary = runHouseholdForecastSummary({ kernel: selected.value.kernel, runContext: f.runContext });
   expect(summary.reachedThrough, canonicalSerialize(summary.diagnostics)).toBe(f.runContext.simulationEnd);
+  expect(summary.stoppedAt).toBeUndefined();
+  expect(summary.outputCapabilities?.fsaCashSettlement).toMatchObject({ dependency: "tax_independent", status: "complete" });
   expect(summary.outputCapabilities?.fsaPayrollTax?.status).toBe("incomplete");
+  expect(summary.outputCapabilities?.cash).toMatchObject({ dependency: "tax_affected", status: "incomplete" });
   expect(summary.state.accounts[family.checking]?.cash).toEqual(money("11658.15"));
   expect(authoritativeFsaRestrictedPlan(summary.state, f.health.scope)?.balance.currentRemaining).toEqual(money("0"));
   expect(Object.values(summary.state.fsaRestrictedEvents ?? {}).find(row => row.effect.kind === "close"))

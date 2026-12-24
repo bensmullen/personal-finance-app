@@ -20,10 +20,10 @@ retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
 | `maturity.test.ts` and EE branches | Treasury original qualifier, canonical lot writer and tax-character bridge | Negative $157.50 TIPS indexation, $9.43 coupon, $1,000 floor redemption and explicit incomplete floor tax. EE redemption and current-accrual elections, noncash accrual, missing law, a one-cent quote difference, and duplicate maturity. |
 | `debt.test.ts` and `requiredExtra.test.ts` | Production B1 compiler and issuer/BANK writers, plus the fixed-lender extra-principal route | Separate borrowers and accounts, $71.23 purchase, $11.15 linked refund, $3.04 interest, $22.05 actual card settlement against $30 due, $60.05 HELOC draw, $101.41 student installments, and $100 required before $0.37 extra. A BANK withdrawal, later cash, and a one-cent lender change preserve the appropriate posted prefix. |
 | `payroll.test.ts` | Signed employer, Section 125 and FSA original providers, canonical payroll and annual tax participants, reference and summary | $983.27 gross, $116.98 elected premium with $158.02 employer subsidy, $33.81 FSA salary reduction, $71.19 withholding. The composed deposit is $761.29. Separate zero, missing wage law and balanced one-cent false-final cases preserve the relevant cash and funding boundaries. |
-| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The elected cases failed their horizon checks at `da2aeeff`; see the WIP checkpoint below. |
+| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The premature-publication case retains January's $1,040.22 joint BANK balance and rejects February's deposit. The repaired cases await exact-head CI. |
 | `premiums.test.ts` | Explicit standalone Medicare and C1 after-tax attachments beside a sourced SSA payment, real scheduler and warm replay | Zero-net SSA still recognizes the $91.37 deduction. The other member's $41.23 BANK Medicare payment and the $37.83 after-tax health premium use distinct claims. Settlement consumes cash without recognizing expense again. |
 | `retirementCash.test.ts` | Readiness of the opt-in, cash-only IRA adapter | Optimized execution moves $131.27 between owned accounts without adding statement income or household net worth. The frozen reference leaves the transfer unselected. Retirement tax and RMD satisfaction remain incomplete. |
-| `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2. The C3 cases failed before child submission at `da2aeeff`. Unregistered originals, stale BANK permission in warm/cold archive, and EE withdrawal during the actual projected callback. |
+| `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2. The C3 repair covers both January and February selection. Unregistered originals, stale BANK permission in warm/cold archive, and EE or clinic withdrawal during the projected callback. |
 | `growth.test.ts` and `legacyHeloc.test.ts` | Bounded 1/12/24 pension application/worker archive and separate legacy HELOC writer/archive | Count source calls, immutable books and bytes, envelopes, retained claims/identities/journal proofs, worker structured-clone size proxy and portable bytes. Measure issuer history rows actually touched separately from the 0/66/276 intrinsic rows in the independently authored legacy books. Verify historical windows and terminal state. |
 
 The common source fixture has several compatible cohorts. The B1 historical
@@ -40,9 +40,8 @@ The growth assertions measure bounded representative work. The returned
 publisher envelopes include repeated immutable evidence and do not measure CPU
 time. The legacy HELOC meter separately counts history bytes touched by the
 consumer. Full multi-family recurring stress and application growth under a
-normal C2 session remain engineering-validation work. Local verification was
-attempted with the audited launcher and returned SKIP because Node 22 was
-unavailable. GitHub CI and independent financial review own executable results.
+normal C2 session remain engineering-validation work. GitHub CI and independent
+financial review own executable results.
 
 ## Reference readiness for #149
 
@@ -83,38 +82,27 @@ The other merged source APIs can be tested with an explicit caller selection
 at the production application/worker boundary. Such a test establishes only
 the entry point and release it actually invokes.
 
-## CI repair checkpoint
+## CI repair after run 51619631275
 
-The reviewer reported two TypeScript errors at PR #473 head `9fbb7ce`.
-The pension fixture now keeps the meter parameter distinct from its imported
-factory and checks the original identity against `PensionIdentity` while
-retaining the named beneficiary for the quoted award and election. The bounded
-verifier returned SKIP because Node 22 was unavailable.
+At `b8a2e9e7e5540f71b8505bba9093dc076ef86c3d`, the verification plan,
+typecheck and shards 1, 2, 3, 5 and 6 passed. Shard 4 failed the two elected
+health horizons and both selected-month worker cases. Reviewer artifact
+`17782617234` reported `Evidence predates its source as-of`. The February
+settlement qualifier received January 2025 publication stamps for a December
+2025 employer grant.
 
-The exact-head unit diagnostics from run `51522299813` were unavailable in the
-implementation session. Source inspection shows that `premiums.test.ts` passes
-the full two-member Medicare request to `attachMedicareBank`, with confirmations
-only for the standalone BANK bill. The composer emits the worker's SSA
-deduction obligation as well. The standalone adapter rejects a non-BANK intent
-or a confirmation count that differs from the positive obligation count. A
-repair needs to reconcile the request with the independently authored BANK
-member source and independently check the downstream journal and replay
-assertions against the unit diagnostics. The current assertions are preserved.
+The Cedar cash publisher now authors distinct publication records for the
+plan, covered member, plan limit, medical receipt, BANK destination,
+adjudication, reimbursement approval and complete history. It stamps the
+original employer grant with its December publication and availability
+instants. Opening, payment, deposit and closeout keep their actual economic
+dates. The negative pins a grant history stamp one day before its unchanged
+as-of and checks the retained January journal, restricted balance and BANK
+prefix. Fresh-worker selection checks both month indexes and rejects clinic
+withdrawal during the final projected callback.
 
-The pension growth test bounds source call counts, unique source bytes and
-serialized worker/archive and retained state sizes. Its repeated immutable
-publisher bytes remain measured separately and have no 12-to-24 growth
-assertion. The legacy HELOC test measures consumed historical rows separately
-from intrinsic issuer history. Neither fixture supplies ordinary C2 worker
-release or changes the final #149 and #120 gates.
-
-### WIP after run 51614851096
-
-The reviewer observed failed typecheck and unit shard 4/6 at
-`da2aeeff3097753ef0e1df5aff0a021a5028d876`. Shards 1, 2, 3, 5 and 6 passed at
-that head. The cash debit projection now discriminates `AccountingLeg` before
-reading `accountId`. It still checks the same three required-versus-extra funding
-cases and exact amounts.
+The audited local verifier returned SKIP for `health.test.ts` because Node 22
+was unavailable. No local tests ran. The new head requires independent CI.
 
 Both elected health cohorts author New York and NYC residence and annual
 married-joint filing. The verified 2026 federal catalog requires the
@@ -128,20 +116,35 @@ full-horizon annual law for these original facts in that catalog.
 
 `PFA-TAX-009` marks tax-affected outputs incomplete. The cash reimbursement
 writer separately emits `FSA_PAYROLL_TAX_INCOMPLETE` without inferring a wage
-base or deduction. These warnings can accompany committed periods. A validation
-failure in period execution retains the prior state and sets `stoppedAt`.
-The application read model copies the engine status, `reachedThrough` and
-`stoppedAt` into the worker result. The four unresolved assertions therefore
-need the actual termination boundary and committed journal before the $83.28
-medical payment, $70.19 deposit or $228.38 forfeiture can be claimed as posted
-in the respective cohorts. Those figures remain in the authored expectations.
+base or deduction. The cash and net-worth results retain tax-affected incomplete flags.
+In the partial reimbursement cohort, $13.09 of unreimbursed expense separately
+keeps FSA cash coverage incomplete. The fully reimbursed closeout cohort
+expects complete FSA cash coverage with tax-affected outputs still incomplete.
 
-The two selected-month tests failed on the baseline worker response before
-they could submit a transported selection to a fresh child. Their failure
-context now prints the released status and horizon, observation flags,
-committed point bounds and cash, and diagnostics. The fiscal assertions,
-selection and replay checks retain their original expectations. The audited
-launcher returned SKIP because Node 22 was unavailable. Review still needs the
-actual baseline release and the detail and summary stopping diagnostics for
-both horizons. Ordinary C2 integration, A4 after #469, legacy HELOC reference
-coverage and #120 UAT remain required follow-on evidence.
+## Pension source-byte blocker for final #149
+
+`growth.test.ts` now asserts the existing 2.5× limit for both `returnedBytes`
+and `immutableBytesRead`, per pension publisher role across baseline, cold archive
+restore and warm reobservation. The 1/12/24 cash oracles and journal, archive
+and worker transport bounds remain in the same test. A failure reports the
+12-month and 24-month measurements for each affected role and phase.
+
+The production observer at
+`src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.ts:71–88`
+asks all four publishers for the complete run-horizon inventories before it
+checks the existing capture. Period preparation calls `readSelection` again
+at lines 167–176 and 219–225. Each positive BANK posting goes through the
+registered original authority at lines 54–64 and 259–265, which calls the
+same full-book observer. The BANK confirmations and unpaid installment
+history each carry one row per month. A full book returned for each monthly
+preparation or posting therefore has quadratic total source-byte growth even
+when the admitted book and its digest are reused. The bounds retain the
+production contract and will report numeric ratios in CI.
+
+Final #149 needs a bounded production observation contract that can
+revalidate the active source revision and exact installment, payment and
+history identities without returning the same horizon-wide BANK and history
+books on each observation. It must retain failure on withdrawn or changed
+originals, zero-installment coverage, and final worker release checks on cold
+and warm paths. The C2, A4, legacy HELOC reference, tax authority and #120 UAT
+gates remain recorded above.

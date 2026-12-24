@@ -136,6 +136,7 @@ it.each([
   };
   expect(release, JSON.stringify(release)).toMatchObject({ status: "incomplete", reachedThrough: at("2026-03-01"),
     requiresHealthSourceObservation: true, requiresBenefitSourceObservation: true });
+  expect(release.stoppedAt).toBeUndefined();
   expect(forecast.points.map(point => [point.periodStart, point.cash.amount])).toEqual([
     [at("2026-01-01"), "1082.28"], [at("2026-02-01"), "1854.78"],
   ]);
@@ -144,11 +145,21 @@ it.each([
   const result = fresh({ mode: "available", cohort: "health", request: message });
   expect(result.response).toMatchObject({ outcome: "result", sourceIdentityMatched: true, ownership: "transported_source",
     fingerprint: message.fingerprint, startIndex: index,
+    measurements: { restore: { cache: "cold" } },
     detail: { cashChange: change, health: { medicalPaid: paid, medicalReimbursed: reimbursed },
       benefits: [{ id: pensionTransaction(start.slice(0, 7)), family: "pension", personId: family.retiree,
         gross: "739.47", net: "702.31", withholding: "37.16", medicare: "0" }] },
   });
   expect(result.phases).toContain("projected");
+}, 30_000);
+
+it("withholds selected February FSA evidence when the clinic withdraws during the projected callback", () => {
+  const forecast = releasedForecast(executeForecastWorkerRequest(health.message, { now: () => 0 }));
+  const { message } = monthlyRequest(forecast, health.model, 1);
+  const result = fresh({ mode: "withdraw_after_projection", cohort: "health", request: message });
+  expect(result.phases).toContain("projected");
+  expect(result.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+  expect(result.response).not.toHaveProperty("detail");
 }, 30_000);
 
 it("reconstructs the archived end state and exact journal through independent warm and cold observations", () => {
