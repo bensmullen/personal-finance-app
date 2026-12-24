@@ -2,6 +2,7 @@ import { failValidation } from "../../../../diagnostics/index.js";
 import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { registerHouseholdCallbackOwner, type AuthoritativeState } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
+import { Money } from "../../../../values/index.js";
 import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
 import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
@@ -91,12 +92,18 @@ export function qualifyIraCloseout(input: IraCloseoutSelection, context: RunCont
 
 function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutSelection, year: IraYearInput): void {
   const taxAccounts = year.accounts.filter(account => ["traditional_ira", "sep_ira", "simple_ira"].includes(account.family));
+  const eligible = new Set(taxAccounts.map(account => account.accountId));
+  const invested = new Map<string, Money>();
+  for (const position of Object.values(state.positions)) if (eligible.has(position.accountId)) {
+    const total = invested.get(position.accountId);
+    invested.set(position.accountId, total === undefined ? position.carryingValue : total.plus(position.carryingValue));
+  }
   for (const account of taxAccounts) {
     const owned = state.accounts[account.accountId], original = account.december31Value?.amount;
-    const positions = Object.values(state.positions).filter(row => row.accountId === account.accountId);
+    const positionValue = invested.get(account.accountId);
     if (!original || (owned ? owned.kind !== "retirement" || owned.ownerId !== selection.personId ||
-      !positions.reduce((value, position) => value.plus(position.carryingValue), owned.cash).equals(original) :
-      !original.isZero() || positions.length !== 0))
+      !(positionValue === undefined ? owned.cash : owned.cash.plus(positionValue)).equals(original) :
+      !original.isZero() || positionValue !== undefined))
       fail("IRA_CLOSEOUT_VALUE_INCOMPLETE", "Every eligible IRA must match its independently sourced year-end value, including closed and zero accounts.");
   }
   const basisAdditions = new Map(year.basisAdditions.map(addition => [addition.operationId, addition]));
@@ -106,8 +113,10 @@ function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutS
     if (r.personId !== selection.personId || r.householdId !== selection.householdId || proof.transaction.date.slice(0, 4) !== String(selection.taxYear)) return [];
     if (r.kind === "ira_conversion_original" && r.conversion.characterization === "nondeductible_basis_addition") {
       const addition = basisAdditions.get(r.operationId), { conversion } = r;
+      const deductible = conversion.regularCapacity?.deductibleAmount ?? Money.zero(conversion.gross.currency);
       if (!addition || addition.transactionId !== proof.transaction.id || addition.accountId !== conversion.selection.destinationAccountId ||
-          addition.effectiveAt !== conversion.selection.effectiveAt || !addition.amount.equals(conversion.gross))
+          addition.effectiveAt !== conversion.selection.effectiveAt || !addition.amount.equals(conversion.gross.minus(deductible)) ||
+          !state.contributions?.[r.operationId]?.eligibleDeduction?.equals(deductible))
         fail("IRA_CLOSEOUT_JOURNAL_INCOMPLETE", "A committed nondeductible contribution is missing or changed in the independent annual basis book.");
       postedBasisAdditions++;
       return [];

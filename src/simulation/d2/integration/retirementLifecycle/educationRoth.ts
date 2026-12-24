@@ -112,7 +112,7 @@ export function qualifyEducationRoth(input: EducationRothSelection, run: Educati
     planValueBefore: snapshot.currentValue, sourceCashBefore: snapshot.unencumberedCash,
     annual: capacity(annual.capacity), compensation: capacity(compensation.capacity) }),
   usage: annual.usage.entries,
-  priorDistributions: plan.plan.distributions.map(({ operationId, claimId, gross, basisRecovered }) => ({ operationId, claimId, gross, basisRecovered })),
+  priorDistributions: plan.plan.distributions.map(({ source: _source, ...distribution }) => distribution),
   };
 }
 

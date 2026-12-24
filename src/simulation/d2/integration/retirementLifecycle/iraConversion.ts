@@ -21,7 +21,8 @@ interface ConversionPayloads {
     readonly route: "direct_trustee" | "own_bank_to_traditional_ira"; readonly signedBy: string };
   readonly permission: { readonly permission: "permitted" | "denied"; readonly ruleId: string; readonly route: "direct_trustee" | "own_bank_to_traditional_ira";
     readonly rolloverTreatment?: "preserve_person_year_traditional_ira_basis";
-    readonly regularCapacity?: { readonly treatment: "nondeductible"; readonly maximum: Money } };
+    readonly regularCapacity?: { readonly treatment: "nondeductible"; readonly maximum: Money } |
+      { readonly treatment: "partially_deductible"; readonly maximum: Money; readonly deductibleAmount: Money } };
   readonly history: { readonly coverage: "complete_person_year_conversion_usage" | "complete_person_year_traditional_rollovers" | "complete_person_year_regular_ira_usage";
     readonly regularUsage?: IraConversionObservation["regularUsage"];
     readonly rows: IraConversionObservation["history"] };
@@ -112,17 +113,23 @@ export function qualifyIraConversion(input: IraConversionSelection, run: IraConv
   if (regular) {
     const { bankKind } = custody, law = permission.regularCapacity, usage = history.regularUsage;
     const compensation = readSafe("compensation", compensationOriginal)?.payload;
-    if ((bankKind !== "checking" && bankKind !== "savings") || law?.treatment !== "nondeductible" || !usage || usage.length > 10_000 ||
+    if ((bankKind !== "checking" && bankKind !== "savings") ||
+        (law?.treatment !== "nondeductible" && law?.treatment !== "partially_deductible") || !usage || usage.length > 10_000 ||
         history.rows.length !== 0 || compensation?.coverage !== "complete_person_year_eligible_compensation" ||
         !id(compensation.ruleSnapshotId) || ![law.maximum, compensation.maximum, compensation.used].every(exact) ||
         new Set(usage.map(row => row.operationId)).size !== usage.length || usage.some(row => !id(row.operationId) || row.operationId === event.operationId ||
           !id(row.accountId) || civilDate(row.effectiveAt).slice(0, 4) !== event.effectiveAt.slice(0, 4) || row.effectiveAt > event.effectiveAt ||
           !["traditional_ira", "roth_ira", "education_529_roth_transfer"].includes(row.character) || !exact(row.amount) || !row.amount.isPositive()))
       fail("IRA_REGULAR_CAPACITY_ORIGINAL_INCOMPLETE", "The contribution requires exact owned BANK funding, effective nondeductible law, complete person-year IRA use and independent eligible compensation and usage.");
+    const deductibleAmount = law.treatment === "partially_deductible" ? law.deductibleAmount : undefined;
+    if (law.treatment === "partially_deductible" && (!exact(law.deductibleAmount) || !law.deductibleAmount.isPositive() ||
+        law.deductibleAmount.compare(order.gross) >= 0))
+      fail("IRA_REGULAR_DEDUCTION_INVALID", "The signed deductible amount must be positive and less than the regular IRA contribution.");
     const used = usage.reduce((sum, row) => sum.plus(row.amount), Money.zero(order.gross.currency));
     if (!used.equals(compensation.used) || used.plus(order.gross).compare(law.maximum) > 0 || used.plus(order.gross).compare(compensation.maximum) > 0)
       fail("IRA_REGULAR_CAPACITY_INSUFFICIENT", "The signed contribution exceeds independently confirmed annual IRA or compensation room.");
-    regularCapacity = { bankKind, maximum: law.maximum, used, compensationMaximum: compensation.maximum, compensationRuleId: compensation.ruleSnapshotId };
+    regularCapacity = { bankKind, maximum: law.maximum, used, compensationMaximum: compensation.maximum, compensationRuleId: compensation.ruleSnapshotId,
+      ...(deductibleAmount === undefined ? {} : { deductibleAmount }) };
   } else if (custody.bankKind !== undefined || permission.regularCapacity !== undefined || history.regularUsage !== undefined) {
     fail("IRA_CONVERSION_AUTHORIZATION_INCOMPLETE", "Regular contribution capacity and BANK funding belong to a separately signed contribution.");
   }

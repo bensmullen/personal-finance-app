@@ -265,6 +265,13 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     ...(closeout === undefined ? [] : [closeout.personId])];
   const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
     .map(accountId => ({ ownerId: identity.ownerId, accountId, accountType: "529" as const })));
+  const closeoutAccounts = closeout === undefined ? [] : objects(model, "Account").flatMap(account => {
+    const accountType = account.account_type;
+    if (account.owner_id !== closeout.personId ||
+        (accountType !== "traditional_ira" && accountType !== "sep_ira" && accountType !== "simple_ira")) return [];
+    const accountId = canonicalId(account, "account_id");
+    return accountId === undefined ? [] : [{ ownerId: closeout.personId, accountId, accountType }];
+  });
   const selectedCash = hasSelectedLifecycleSource(request);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
@@ -322,7 +329,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     request.cashFlow === undefined ? undefined : compileHouseholdCashFlow(model, request.cashFlow),
     request.investments === undefined ? undefined : compileInvestments(model, { ...request.investments,
       fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource?.sourceAccountId,
-      [...educationAccounts, ...(educationRoth === undefined ? [] : [{ ownerId: educationRoth.beneficiaryId,
+      [...educationAccounts, ...closeoutAccounts, ...(educationRoth === undefined ? [] : [{ ownerId: educationRoth.beneficiaryId,
         accountId: educationRoth.destinationAccountId, accountType: "roth_ira" as const }]),
         ...(workplace === undefined ? [] : [{ ownerId: workplace.personId, accountId: workplace.destinationAccountId,
           accountType: workplaceAccountTypes[workplace.family], originalRetirement: true as const }]),

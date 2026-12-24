@@ -71,7 +71,7 @@ export function conversionModel(months = 1, publish = true) {
   return { run, book, selection, model, request };
 }
 
-export function backdoorModel(months = 1) {
+export function backdoorModel(months = 1, deductible?: string) {
   const base = conversionModel(months, false);
   const bank = "90000000-0000-4000-8000-000000000004";
   const { run, selection } = base;
@@ -89,7 +89,8 @@ export function backdoorModel(months = 1) {
     instruction: original("instruction", { authorizationId: "regular-order", claimId: "regular-deposit", gross: money("23.18"), withholding: money("0"),
       route: "own_bank_to_traditional_ira", signedBy: "regular-ira-instruction" }),
     permission: original("permission", { permission: "permitted", ruleId: "synthetic-ira-annual-rule", route: "own_bank_to_traditional_ira",
-      regularCapacity: { treatment: "nondeductible", maximum: money("100.04") } }),
+      regularCapacity: deductible === undefined ? { treatment: "nondeductible", maximum: money("100.04") } :
+        { treatment: "partially_deductible", maximum: money("100.04"), deductibleAmount: money(deductible) } }),
     history: original("history", { coverage: "complete_person_year_regular_ira_usage", rows: [], regularUsage: [] }),
     compensation: original("compensation", { coverage: "complete_person_year_eligible_compensation", maximum: money("70.02"), used: money("0"),
       ruleSnapshotId: "synthetic-ira-eligible-compensation-rule" }),

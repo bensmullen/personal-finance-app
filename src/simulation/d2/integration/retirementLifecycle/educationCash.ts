@@ -103,7 +103,7 @@ export function qualifyEducationCash(input: EducationCashSelection, run: Educati
       planValueBefore: snapshot.currentValue, sourceCashBefore: snapshot.unencumberedCash,
       ...destination,
       federalTaxableEarnings: economics.taxFacts.taxable, ruleSnapshotId: economics.taxFacts.ruleSnapshotId }),
-    priorDistributions: plan.plan.distributions.map(({ operationId, claimId, gross, basisRecovered }) => ({ operationId, claimId, gross, basisRecovered })),
+    priorDistributions: plan.plan.distributions.map(({ source: _source, ...distribution }) => distribution),
     priorRothTransfers: (plan.priorRothTransfers ?? []).map(({ source: _source, ...transfer }) => transfer),
     priorExpenseUses: usage.entries.map(({ economicExpenseId, usage: row }) => ({ economicExpenseId, operationId: row.operationId,
       claimId: row.claimId, paidExpenseId: row.paidExpenseId, amount: row.amount, state: row.state })),

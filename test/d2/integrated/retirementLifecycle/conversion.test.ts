@@ -21,8 +21,9 @@ import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerReque
 import { backdoorModel, conversionBooks, conversionModel, iraOriginalReads, regularIraBooks } from "./conversionFixture.js";
 
 describe("Original direct liquid IRA conversion", () => {
-  it("uses regular room only for the signed nondeductible BANK step of a two-step backdoor", () => {
-    const { model, request, run, contribution, selection } = backdoorModel();
+  it.each([{ deductible: undefined, expected: "0" }, { deductible: "7.19", expected: "7.19" }])(
+    "uses regular room only for the signed BANK step of a two-step backdoor with $expected deductible", ({ deductible, expected }) => {
+    const { model, request, run, contribution, selection } = backdoorModel(1, deductible);
     const context = createRunContext({ ...run, baseCurrency: USD });
     const book = regularIraBooks.get(run.runId)!;
     try {
@@ -38,7 +39,7 @@ describe("Original direct liquid IRA conversion", () => {
       expect(actual.state.accounts[selection.sourceAccountId]!.cash).toEqual(money("397.01"));
       expect(actual.state.accounts[selection.destinationAccountId]!.cash).toEqual(money("526.50"));
       expect(Object.values(actual.state.contributions ?? {})).toMatchObject([{ id: contribution.operationId, amount: money("23.18"),
-        eligibleDeduction: money("0"), buckets: [
+        eligibleDeduction: money(expected), buckets: [
           { identity: `person:${selection.personId}:ira_shared:2026`, annualLimit: money("70.02"), usedBefore: money("0") },
           { identity: `person:${selection.personId}:ira_compensation:2026`, amount: money("23.18") },
         ] }]);

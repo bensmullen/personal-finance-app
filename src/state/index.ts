@@ -689,8 +689,7 @@ export interface EducationCashPosting {
 
 export interface EducationCashObservation {
   readonly posting: EducationCashPosting;
-  readonly priorDistributions: readonly { readonly operationId: string; readonly claimId: string; readonly gross: Money;
-    readonly basisRecovered: Money }[];
+  readonly priorDistributions: readonly Omit<import("../simulation/d2/education/529/types.js").HistoricalDistribution, "source">[];
   readonly priorRothTransfers?: readonly Omit<import("../simulation/d2/education/529/types.js").Historical529RothTransfer, "source">[];
   readonly priorExpenseUses: readonly { readonly operationId: string; readonly claimId: string; readonly economicExpenseId: string;
     readonly paidExpenseId: string; readonly amount: Money; readonly state: "posted" | "pending_authorized" }[];
@@ -766,7 +765,7 @@ export interface IraConversionPosting {
   readonly permissionRuleId: string;
   readonly characterization: "annual_closeout_required" | "traditional_ira_basis_continuity" | "nondeductible_basis_addition";
   readonly regularCapacity?: { readonly bankKind: "checking" | "savings"; readonly maximum: Money; readonly used: Money;
-    readonly compensationMaximum: Money; readonly compensationRuleId: string };
+    readonly compensationMaximum: Money; readonly compensationRuleId: string; readonly deductibleAmount?: Money };
 }
 export interface IraConversionObservation {
   readonly posting: IraConversionPosting;
@@ -4749,7 +4748,8 @@ function checkEducationCashOpening(state: AuthoritativeState, observation: Educa
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
     if (proof.registration.kind === "education_529_roth") {
       const prior = proof.registration.education, { identity, event } = prior.selection.binding;
-      if (identity.householdId !== i.householdId || (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId)) continue;
+      if (identity.householdId !== i.householdId || (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId &&
+          identity.planAccountId !== i.planAccountId)) continue;
       const original = rothByOperation.get(event.operationId);
       if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId || identity.beneficiaryId !== i.beneficiaryId ||
           identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId || !original || original.claimId !== event.claimId ||
@@ -4761,11 +4761,13 @@ function checkEducationCashOpening(state: AuthoritativeState, observation: Educa
     if (proof.registration.kind !== "education_529_cash") continue;
     const prior = proof.registration.education, { identity, event } = prior.selection;
     if (identity.householdId !== i.householdId) continue;
-    if (identity.planId === i.planId || identity.sourceAccountId === i.sourceAccountId) {
+    if (identity.planId === i.planId || identity.sourceAccountId === i.sourceAccountId || identity.planAccountId === i.planAccountId) {
       const original = byOperation.get(event.operationId);
-      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId ||
+      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId || identity.beneficiaryId !== i.beneficiaryId ||
           identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId || !original ||
-          original.claimId !== event.claimId || !original.gross.equals(prior.gross) || !original.basisRecovered.equals(prior.basisRecovered))
+          original.claimId !== event.claimId || original.effectiveAt !== event.effectiveAt || original.kind !== event.kind ||
+          original.paidExpenseId !== (identity.tuition?.paidExpenseId ?? null) || !original.gross.equals(prior.gross) ||
+          !original.basisRecovered.equals(prior.basisRecovered))
         d2Invalid("Education distribution history omits or changes a committed plan use");
     }
     if (i.tuition && identity.tuition && (i.tuition.paidExpenseId === identity.tuition.paidExpenseId ||
@@ -4886,14 +4888,21 @@ function checkEducationRothOpening(state: AuthoritativeState, observation: Educa
   const distributions = new Map(priorDistributions.map(row => [row.operationId, row]));
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
     const r = proof.registration;
-    if (r.kind === "education_529_roth" && r.personId === i.beneficiaryId) {
-      const prior = r.education, original = committed.get(r.operationId);
-      if (!original || original.kind !== "529_roth_transfer" || original.state !== "posted" ||
-          original.claimId !== prior.selection.binding.event.claimId || !original.basis.equals(prior.basisRecovered) || !original.amount.equals(prior.gross))
+    if (r.kind === "education_529_roth" && r.personId === i.beneficiaryId && r.householdId === i.householdId) {
+      const prior = r.education, original = committed.get(r.operationId), { identity, event: priorEvent } = prior.selection.binding;
+      if (!original || original.kind !== "529_roth_transfer" || original.state !== "posted" || original.ownerId !== identity.ownerId ||
+          original.beneficiaryId !== identity.beneficiaryId || original.planId !== identity.planId || original.providerId !== identity.providerId ||
+          original.destinationAccountId !== identity.destinationAccountId || original.effectiveAt !== priorEvent.effectiveAt ||
+          original.claimId !== priorEvent.claimId || !original.basis.equals(prior.basisRecovered) || !original.amount.equals(prior.gross))
         d2Invalid("529 Roth beneficiary history omits or changes a committed transfer");
-    } else if (r.kind === "education_529_cash" && r.education.selection.identity.planId === i.planId) {
-      const prior = r.education, original = distributions.get(r.operationId);
-      if (!original || original.claimId !== prior.selection.event.claimId || !original.gross.equals(prior.gross) ||
+    } else if (r.kind === "education_529_cash" && r.householdId === i.householdId) {
+      const prior = r.education, { identity, event: priorEvent } = prior.selection;
+      if (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId && identity.planAccountId !== i.planAccountId) continue;
+      const original = distributions.get(r.operationId);
+      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId ||
+          identity.beneficiaryId !== i.beneficiaryId || identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId ||
+          !original || original.claimId !== priorEvent.claimId || original.effectiveAt !== priorEvent.effectiveAt || original.kind !== priorEvent.kind ||
+          original.paidExpenseId !== (identity.tuition?.paidExpenseId ?? null) || !original.gross.equals(prior.gross) ||
           !original.basisRecovered.equals(prior.basisRecovered)) d2Invalid("529 plan history omits or changes a committed distribution");
     }
   }
@@ -5045,7 +5054,7 @@ const iraNondeductibleContribution = ({ selection, regularCapacity, gross, permi
   const year = Number(effectiveAt.slice(0, 4)), { maximum, compensationMaximum, used, compensationRuleId } = regularCapacity;
   const sharedLimit = maximum.compare(compensationMaximum) <= 0 ? maximum : compensationMaximum;
   return { id: operationId, at: instant(`${effectiveAt}T00:00:00.000Z`), personId, accountId: destinationAccountId,
-    character: "traditional_ira", amount: gross, eligibleDeduction: Money.zero(gross.currency), buckets: [
+    character: "traditional_ira", amount: gross, eligibleDeduction: regularCapacity.deductibleAmount ?? Money.zero(gross.currency), buckets: [
       { identity: iraSharedBucket(personId, year), amount: gross, annualLimit: sharedLimit, usedBefore: used,
         remainingBefore: sharedLimit.minus(used), ruleIds: [permissionRuleId] },
       { identity: `person:${personId}:ira_compensation:${year}`, amount: gross, annualLimit: compensationMaximum,
@@ -5071,6 +5080,9 @@ function checkIraConversionOpening(state: AuthoritativeState, { posting, history
         entry.at.slice(0, 10) !== original.effectiveAt || entry.character !== original.character ||
         !entry.amount.equals(original.amount) || !bucket.amount.equals(original.amount) || !bucket.annualLimit.equals(expected.annualLimit);
     })) d2Invalid("Nondeductible contribution requires matching independent and canonical person-year IRA use");
+    // Regular IRA history has its own complete usage inventory. Conversion
+    // and rollover rows cannot supply or consume regular contribution room.
+    return;
   }
   const byOperation = new Map(history.map(row => [row.operationId, row]));
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
@@ -6340,7 +6352,8 @@ function validateD2PostingHistory(state: AuthoritativeState, source?: ReturnType
         else observeIraConversionPosting(registration.conversion, registration.conversion.run);
       }
       sourceProofs.set(proof.transaction.id, proof);
-      if (registration.kind !== "education_529_cash") {
+      // Only an owned-BANK 529 distribution has a BANK reference to index.
+      if (registration.kind !== "education_529_cash" || registration.education.institution !== undefined) {
         inventory.set(commitment, proof.transaction.id);
         continue;
       }

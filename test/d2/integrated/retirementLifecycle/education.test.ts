@@ -2,12 +2,12 @@ import { describe, expect, it } from "vitest";
 import { domainId } from "../../../../src/identity/index.js";
 import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically,
   observeAuthoritativeSourceHistory, type AuthoritativeState } from "../../../../src/state/index.js";
-import { instant } from "../../../../src/time/index.js";
+import { civilDate, instant } from "../../../../src/time/index.js";
 import { createObligation } from "../../../../src/semantics/index.js";
 import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
 import { registerEducationCashOriginals, createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
-import { registerEducationRothOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
+import { createEducationRothParticipant, registerEducationRothOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
@@ -73,6 +73,41 @@ function trusteeTransfer() {
   return { document, f, selection: { scenarioId: f.context.scenarioId, binding } };
 }
 
+function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false) {
+  const { document } = withdrawal("nonqualified_distribution");
+  const prior = transfer.selection.binding;
+  const later = civilDate("2026-01-20"), gross = money("101.03");
+  for (const role of allRoles) {
+    if (!document.binding.originals[role]) continue;
+    replace(document, role, raw => {
+      const original = replaceIds(raw, { "2026-01-15": later, "plan-cash": prior.identity.planId, "custodian-cash": prior.identity.providerId });
+      return { ...original, event: { ...original.event, gross } };
+    });
+  }
+  const provenance = document.originals.plan.payload.plan.source;
+  const contributions = transfer.document.originals.plan.payload.plan.contributions.map(lot => ({ ...lot,
+    source: { ...provenance, sourceId: lot.fundingOperationId, publishedAt: lot.fundedAt, start: lot.fundedAt, asOf: lot.fundedAt } }));
+  const use = { operationId: prior.event.operationId, claimId: prior.event.claimId, destinationAccountId: prior.identity.destinationAccountId,
+    effectiveAt: prior.event.effectiveAt, gross: money("350.01"), basisRecovered: money(oneCentOff ? "280.01" : "280.00"),
+    earnings: money(oneCentOff ? "70.00" : "70.01") };
+  replace(document, "plan", original => ({ ...original, payload: { ...original.payload, priorRothTransfers: [{ ...use,
+    source: { ...provenance, sourceId: "plan-history:trustee-transfer", asOf: prior.event.effectiveAt } }],
+    lots: [{ lotId: "old-physical", basisId: "old-basis-physical", basis: money(oneCentOff ? "320.02" : "320.03"),
+      earnings: money(oneCentOff ? "80.02" : "80.01") },
+    { lotId: "recent-physical", basisId: "recent-basis-physical", basis: money("200.02"), earnings: money("49.98") }],
+    plan: { ...original.payload.plan, contributions, snapshot: { ...original.payload.plan.snapshot, unencumberedCash: money("549.99"),
+      currentValue: money("650.04"), contributionBasis: money(oneCentOff ? "520.04" : "520.05"), earnings: money(oneCentOff ? "130.00" : "129.99") } },
+  } }));
+  replace(document, "funding", original => ({ ...original, payload: { ...original.payload, entries: contributions.map(lot => ({
+    ...original.payload.entries[0]!, lotId: lot.lotId, basisId: lot.basisId, operationId: lot.fundingOperationId, fundedAt: lot.fundedAt,
+    bankDebit: lot.principal, planCredit: lot.principal,
+  })) } }));
+  replace(document, "usage", original => ({ ...original, payload: { ...original.payload, priorRothTransfers: [use] } }));
+  replace(document, "trustee", original => ({ ...original, payload: { authorization: { ...original.payload.authorization, gross } } }));
+  const { event: { gross: _gross, ...event }, originals } = document.binding;
+  return { document, selection: { scenarioId: transfer.f.context.scenarioId, identity: document.originals.plan.identity, event, originals } };
+}
+
 describe("Independently sourced 529 physical lifecycle", () => {
   it.each([{ kind: "qualified_distribution", taxable: "0" }, { kind: "nonqualified_distribution", taxable: "400.01" }] as const)(
     "commits literal basis and cash for $kind in optimized and reference execution", ({ kind, taxable }) => {
@@ -125,7 +160,7 @@ describe("Independently sourced 529 physical lifecycle", () => {
         balanceEntityId: liability, originalAmount: money("2000.09"), recognizedAt }) },
       identities: { ...f.state.identities, recognitionIds: [recognized] } });
     replace(document, "payment", original => ({ ...original, payload: { ...original.payload, entries: original.payload.entries.map(row => ({
-      ...row, recognition: { ...row.recognition, status: "already_recognized" },
+      ...row, recognition: { ...row.recognition, status: "already_recognized" as const },
     })) } }));
     cashBooks.set(f.context.runId, document.ports);
     try {
@@ -141,6 +176,20 @@ describe("Independently sourced 529 physical lifecycle", () => {
       const staleBefore = canonicalSerialize(stale);
       expect(() => applyEducationCashAtomically(stale, configured(), f.context)).toThrow(/payable frontier/);
       expect(canonicalSerialize(stale)).toBe(staleBefore);
+      const short = createAuthoritativeState(state);
+      short.accounts[source]!.cash = money("2999.99");
+      const shortBefore = canonicalSerialize(short);
+      expect(() => applyEducationCashAtomically(short, configured(), f.context)).toThrow(/plan cash frontier/);
+      expect(canonicalSerialize(short)).toBe(shortBefore);
+      let routeReads = 0;
+      cashBooks.set(f.context.runId, { ...document.ports, route: (pin, cutoff) => {
+        const original = document.ports.route!(pin, cutoff);
+        return ++routeReads <= 2 || original === undefined ? original : { ...original, status: "withdrawn" };
+      } });
+      expect(() => applyEducationCashAtomically(state, configured(), f.context)).toThrow(/529 distribution original is incomplete/);
+      expect(routeReads).toBeGreaterThan(2);
+      expect(canonicalSerialize(state)).toBe(before);
+      cashBooks.set(f.context.runId, document.ports);
       const opening = createKernel(1, state, "2026-01");
       const kernel = applyHouseholdExecutionOverlay(opening.kernel, { participants: [createEducationCashParticipant(configured())] });
       const actual = runHouseholdKernel({ kernel, runContext: opening.context, resultTier: "detail" });
@@ -156,6 +205,10 @@ describe("Independently sourced 529 physical lifecycle", () => {
       expect(actual.periods[0]!.statements.expenses).toEqual(money("0"));
       expect(actual.state.identities.recognitionIds).toEqual([recognized]);
       expect(canonicalSerialize(createAuthoritativeState(actual.state))).toBe(canonicalSerialize(actual.state));
+      const committed = createAuthoritativeState(actual.state);
+      const prefix = canonicalSerialize(committed);
+      expect(() => applyEducationCashAtomically(committed, configured(), opening.context)).toThrow();
+      expect(canonicalSerialize(committed)).toBe(prefix);
       cashBooks.delete(f.context.runId);
       expect(() => observeAuthoritativeSourceHistory(actual.state, f.context)).toThrow(/trustee instruction/);
     } finally { cashBooks.delete(f.context.runId); }
@@ -190,5 +243,35 @@ describe("Independently sourced 529 physical lifecycle", () => {
         expect(() => observeAuthoritativeSourceHistory(committed, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
       }
     } finally { rothBooks.delete(f.context.runId); }
+  });
+
+  it("reconciles a trustee transfer before a later cash distribution from the same plan", () => {
+    const transfer = trusteeTransfer(), { f } = transfer;
+    const cash = cashAfterRoth(transfer), changed = cashAfterRoth(transfer, true);
+    rothBooks.set(f.context.runId, transfer.document.ports);
+    cashBooks.set(f.context.runId, cash.document.ports);
+    try {
+      const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createEducationRothParticipant(transfer.selection),
+        createEducationCashParticipant(cash.selection)] });
+      const actual = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+      const frozen = reference({ compiled: kernel.executable, runContext: f.context });
+      expect(actual.periods, JSON.stringify(actual.diagnostics)).toHaveLength(1);
+      expect(actual.state).toEqual(frozen.state);
+      expect(actual.periods[0]!.transactions).toEqual(frozen.periods[0]!.transactions);
+      expect(actual.periods[0]!.transactions.map(tx => tx.type)).toEqual(["education_529_roth_trustee_transfer", "education_529_cash_distribution"]);
+      expect(actual.state.accounts[source]!.cash).toEqual(money("448.96"));
+      expect(actual.state.accounts[bank]!.cash).toEqual(money("151.04"));
+      expect(actual.state.accounts[roth]!.cash).toEqual(money("450.03"));
+      expect(actual.state.d2PostedTransactions?.[actual.periods[0]!.transactions[1]!.id]?.registration).toMatchObject({
+        kind: "education_529_cash", education: { planBasisBefore: money("520.05"), basisRecovered: money("80.83"), federalTaxableEarnings: money("20.20") },
+      });
+      expect(canonicalSerialize(createAuthoritativeState(actual.state))).toBe(canonicalSerialize(actual.state));
+      const prefix = createAuthoritativeState(f.state);
+      applyEducationRothAtomically(prefix, transfer.selection, f.context);
+      const before = canonicalSerialize(prefix);
+      cashBooks.set(f.context.runId, changed.document.ports);
+      expect(() => applyEducationCashAtomically(prefix, changed.selection, f.context)).toThrow(/committed trustee Roth transfer/);
+      expect(canonicalSerialize(prefix)).toBe(before);
+    } finally { cashBooks.delete(f.context.runId); rothBooks.delete(f.context.runId); }
   });
 });
