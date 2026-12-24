@@ -71,7 +71,7 @@ describe("issue-backed roadmap traceability", () => {
     expect(nativeGoalCi.depends_on).toEqual([322]);
     expect(nativeGoalCi.depends_on).not.toContain(466);
     expect(nativeGoalCi.spec_requirement_ids).toEqual(["PFA-PERF-019", "PFA-PERF-021", "PFA-UX-024"]);
-    expect(registry.stage_gates.NATIVE_GOAL_CI.required_issue_numbers).toEqual([475]);
+    expect(registry.stage_gates.NATIVE_GOAL_CI?.required_issue_numbers).toEqual([475]);
     for (const gate of ["D2", "R11", "D1_U1", "GOAL_FRAMEWORK_P4"]) {
       expect(registry.stage_gates[gate]?.required_issue_numbers).not.toContain(475);
     }
