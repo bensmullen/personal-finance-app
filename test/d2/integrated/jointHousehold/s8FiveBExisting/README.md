@@ -20,10 +20,10 @@ retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
 | `maturity.test.ts` and EE branches | Treasury original qualifier, canonical lot writer and tax-character bridge | Negative $157.50 TIPS indexation, $9.43 coupon, $1,000 floor redemption and explicit incomplete floor tax. EE redemption and current-accrual elections, noncash accrual, missing law, a one-cent quote difference, and duplicate maturity. |
 | `debt.test.ts` and `requiredExtra.test.ts` | Production B1 compiler and issuer/BANK writers, plus the fixed-lender extra-principal route | Separate borrowers and accounts, $71.23 purchase, $11.15 linked refund, $3.04 interest, $22.05 actual card settlement against $30 due, $60.05 HELOC draw, $101.41 student installments, and $100 required before $0.37 extra. A BANK withdrawal, later cash, and a one-cent lender change preserve the appropriate posted prefix. |
 | `payroll.test.ts` | Signed employer, Section 125 and FSA original providers, canonical payroll and annual tax participants, reference and summary | $983.27 gross, $116.98 elected premium with $158.02 employer subsidy, $33.81 FSA salary reduction, $71.19 withholding. The composed deposit is $761.29. Separate zero, missing wage law and balanced one-cent false-final cases preserve the relevant cash and funding boundaries. |
-| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | Separate $23.07 restricted employer grant, $83.28 eligible and paid medical expense, and $70.19 reimbursement credited against expense. Unreimbursed cash, undetermined payroll tax and missing plan law retain explicit coverage limitations. The closeout cohort uses a fully reimbursed $70.19 eligible expense and checks $228.38 of forfeiture separately. |
+| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The elected cases failed their horizon checks at `da2aeeff`; see the WIP checkpoint below. |
 | `premiums.test.ts` | Explicit standalone Medicare and C1 after-tax attachments beside a sourced SSA payment, real scheduler and warm replay | Zero-net SSA still recognizes the $91.37 deduction. The other member's $41.23 BANK Medicare payment and the $37.83 after-tax health premium use distinct claims. Settlement consumes cash without recognizing expense again. |
 | `retirementCash.test.ts` | Readiness of the opt-in, cash-only IRA adapter | Optimized execution moves $131.27 between owned accounts without adding statement income or household net worth. The frozen reference leaves the transfer unselected. Retirement tax and RMD satisfaction remain incomplete. |
-| `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2 and C3. Unregistered originals, stale BANK permission in warm/cold archive, and EE withdrawal during the actual projected callback. |
+| `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2. The C3 cases failed before child submission at `da2aeeff`. Unregistered originals, stale BANK permission in warm/cold archive, and EE withdrawal during the actual projected callback. |
 | `growth.test.ts` and `legacyHeloc.test.ts` | Bounded 1/12/24 pension application/worker archive and separate legacy HELOC writer/archive | Count source calls, immutable books and bytes, envelopes, retained claims/identities/journal proofs, worker structured-clone size proxy and portable bytes. Measure issuer history rows actually touched separately from the 0/66/276 intrinsic rows in the independently authored legacy books. Verify historical windows and terminal state. |
 
 The common source fixture has several compatible cohorts. The B1 historical
@@ -107,3 +107,41 @@ publisher bytes remain measured separately and have no 12-to-24 growth
 assertion. The legacy HELOC test measures consumed historical rows separately
 from intrinsic issuer history. Neither fixture supplies ordinary C2 worker
 release or changes the final #149 and #120 gates.
+
+### WIP after run 51614851096
+
+The reviewer observed failed typecheck and unit shard 4/6 at
+`da2aeeff3097753ef0e1df5aff0a021a5028d876`. Shards 1, 2, 3, 5 and 6 passed at
+that head. The cash debit projection now discriminates `AccountingLeg` before
+reading `accountId`. It still checks the same three required-versus-extra funding
+cases and exact amounts.
+
+Both elected health cohorts author New York and NYC residence and annual
+married-joint filing. The verified 2026 federal catalog requires the
+`federal_base_deduction_only` fact and excludes uncovered senior and other
+deductions. One Cedar member was born in 1957. The fixture does not establish
+that eligibility, and the controlled catalog explicitly lacks final 2026 New
+York and NYC liability law. Its federal rules also end before the 2027 closeout.
+See `src/rules/tax/lawCatalog.ts:147–186` and
+`src/simulation/tax/participant.ts:417–461`. There is no supported exact
+full-horizon annual law for these original facts in that catalog.
+
+`PFA-TAX-009` marks tax-affected outputs incomplete. The cash reimbursement
+writer separately emits `FSA_PAYROLL_TAX_INCOMPLETE` without inferring a wage
+base or deduction. These warnings can accompany committed periods. A validation
+failure in period execution retains the prior state and sets `stoppedAt`.
+The application read model copies the engine status, `reachedThrough` and
+`stoppedAt` into the worker result. The four unresolved assertions therefore
+need the actual termination boundary and committed journal before the $83.28
+medical payment, $70.19 deposit or $228.38 forfeiture can be claimed as posted
+in the respective cohorts. Those figures remain in the authored expectations.
+
+The two selected-month tests failed on the baseline worker response before
+they could submit a transported selection to a fresh child. Their failure
+context now prints the released status and horizon, observation flags,
+committed point bounds and cash, and diagnostics. The fiscal assertions,
+selection and replay checks retain their original expectations. The audited
+launcher returned SKIP because Node 22 was unavailable. Review still needs the
+actual baseline release and the detail and summary stopping diagnostics for
+both horizons. Ordinary C2 integration, A4 after #469, legacy HELOC reference
+coverage and #120 UAT remain required follow-on evidence.

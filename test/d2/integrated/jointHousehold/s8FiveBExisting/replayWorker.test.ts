@@ -125,7 +125,16 @@ it.each([
 ] as const)("reobserves selected FSA month %i beside a pension in a fresh process", (index, start, change, paid, reimbursed) => {
   const response = executeForecastWorkerRequest(health.message, { now: () => 0 });
   const forecast = releasedForecast(response);
-  expect(forecast).toMatchObject({ status: "incomplete", reachedThrough: at("2026-03-01"),
+  const release = {
+    status: forecast.status,
+    reachedThrough: forecast.reachedThrough,
+    stoppedAt: forecast.stoppedAt,
+    requiresHealthSourceObservation: forecast.requiresHealthSourceObservation,
+    requiresBenefitSourceObservation: forecast.requiresBenefitSourceObservation,
+    points: forecast.points.map(point => ({ start: point.periodStart, end: point.periodEnd, cash: point.cash })),
+    diagnostics: forecast.diagnostics,
+  };
+  expect(release, JSON.stringify(release)).toMatchObject({ status: "incomplete", reachedThrough: at("2026-03-01"),
     requiresHealthSourceObservation: true, requiresBenefitSourceObservation: true });
   expect(forecast.points.map(point => [point.periodStart, point.cash.amount])).toEqual([
     [at("2026-01-01"), "1082.28"], [at("2026-02-01"), "1854.78"],

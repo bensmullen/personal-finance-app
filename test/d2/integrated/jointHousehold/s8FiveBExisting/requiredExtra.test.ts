@@ -78,8 +78,10 @@ it.each([
   expect(actual.state.liabilities[liabilityId]?.balance).toEqual(money(principal));
   expect(actual.state.accounts[account]?.cash).toEqual(money(final));
   expect(actual.state.accounts[family.personal]?.cash).toEqual(money("42.06"));
-  const debits = actual.periods[0]!.transactions.flatMap(tx => tx.legs.filter(leg => leg.type === "cash" && leg.posting === "credit")
-    .map(leg => ({ type: tx.type, date: tx.date, accountId: leg.accountId, amount: leg.amount })));
+  const debits = actual.periods[0]!.transactions.flatMap(tx => tx.legs.flatMap(leg =>
+    leg.type === "cash" && leg.posting === "credit"
+      ? [{ type: tx.type, date: tx.date, accountId: leg.accountId, amount: leg.amount }]
+      : []));
   const expected = [
     ...(required ? [{ type: "auto_loan_principal_payment", date: installmentAt, accountId: account, amount: money("100") }] : []),
     ...(extra ? [{ type: "auto_loan_extra_principal", date: installmentAt, accountId: account, amount: money("0.37") }] : []),
