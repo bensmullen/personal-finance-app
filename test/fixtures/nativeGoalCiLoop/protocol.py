@@ -63,17 +63,17 @@ class Protocol(unittest.TestCase):
         self.remote_error = None
         self.source_error = None
         self.unit_rows = []
-        task = TASK
+        self.task, self.issue = TASK, ISSUE
         if self._testMethodName == "test_unmarked_keeps_the_v3_context":
-            task = TASK.replace(policy["NATIVE_GOAL_CI_MARKER"] + "\n", "").replace("TASK_KIND: product", "TASK_KIND: framework")
+            self.task = TASK.replace(policy["NATIVE_GOAL_CI_MARKER"] + "\n", "").replace("TASK_KIND: product", "TASK_KIND: framework")
         (self.root / TEST_PATH).parent.mkdir()
         (self.root / TEST_PATH).write_text("old\n")
         patches = {
             "emit": self.output.append,
             "ADMISSION_ENTRY_ROOT": self.root,
             "time": SimpleNamespace(time=lambda: self.now, monotonic=lambda: self.now),
-            "find_task_prompt": lambda _: (task, {"issue": ISSUE}),
-            "read_task_issue": lambda *args, **kwargs: (task, ISSUE),
+            "find_task_prompt": lambda _: (self.task, {"issue": self.issue}),
+            "read_task_issue": lambda *args, **kwargs: (self.task, self.issue),
             "git_publication_config_error": lambda *args, **kwargs: None,
             "current_branch": lambda _: self.branch,
             "git_value": self.git_value,
@@ -82,6 +82,7 @@ class Protocol(unittest.TestCase):
             "prepared_checkpoint_error": lambda *args, **kwargs: None,
             "prepared_local_error": lambda *args, **kwargs: None,
             "tracking_configuration_matches": lambda *args: True,
+            "prepared_remote_refs": lambda *args: {f"refs/heads/{BRANCH}": self.remote},
             "routine_publication_error": lambda *args, **kwargs: self.remote_error or self.source_error,
             "safe_push": lambda *args: (True, BRANCH),
             "native_ci_merged_base": lambda *unused: self.base,
@@ -107,12 +108,14 @@ class Protocol(unittest.TestCase):
         entry_globals["time"] = policy["time"]
         accepted = self.hook("user_prompt", prompt="PFM_TASK_ISSUE: 1001")
         context = accepted["hookSpecificOutput"]["additionalContext"]
-        self.assertEqual(context.count("Native Goal CI is admitted"), int(task == TASK))
+        self.assertEqual(context.count("Native Goal CI is admitted"), int(self.task == TASK))
         self.assertIn("accepted from repository GitHub issue #1001", context)
-        self.assertTrue(context.endswith(task))
+        self.assertTrue(context.endswith(self.task))
         self.assertTrue(self.state()["PREPARED"])
 
     def git_value(self, args, _):
+        if args == ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]:
+            return f"origin/{BRANCH}"
         return (self.parent if args[-1] == "HEAD^" else self.remote if args[-1] == "@{u}" else
                 self.base if args[-1] == "refs/remotes/origin/main" else self.head)
 
@@ -387,9 +390,11 @@ class Protocol(unittest.TestCase):
     def test_same_turn_three_repairs_then_complete(self):
         self.publish()
         owner = self.state()["AUTHORIZATION_ID"]
-        # A complete mixed red run accounts for both unit and E2E failures.
-        self.red(failures=("unit (shard 3/6)", "e2e (shard 8/8)"))
-        self.assertEqual(len(self.ci()["history"][-1]["diagnostics"]), 2)
+        # Every red job contributes evidence, including both failed unit ZIPs.
+        self.red(failures=("unit (shard 3/6)", "unit (shard 4/6)", "e2e (shard 8/8)"))
+        first = self.ci()["history"][-1]
+        self.assertEqual(len(first["diagnostics"]), 3)
+        self.assertEqual(set(first["unit_artifacts"]), {"unit (shard 3/6)", "unit (shard 4/6)"})
         self.repair(HEADS[1])
         self.assertEqual(self.ci()["repairs"], 1)
         # A current managed finding can use the same budget while CI queues.
@@ -524,6 +529,50 @@ class Protocol(unittest.TestCase):
         self.red()
         self.pre("apply_patch", {"command": PATCH.replace(TEST_PATH, "src/foreign.ts")}, accepted=False)
         self.assertEqual(self.ci()["reason"], "REPAIR_SCOPE_VIOLATION")
+
+    def test_reviewer_amendment_after_closed_goal_gets_ordinary_grant(self):
+        self.publish()
+        self.red()
+        new_path = "test/related.test.ts"
+        outside = {"command": PATCH.replace(TEST_PATH, new_path)}
+        self.pre("apply_patch", outside, accepted=False)
+        self.assertEqual(self.ci()["reason"], "REPAIR_SCOPE_VIOLATION")
+        new = {**self.identity, "session_id": "reviewer-authorized", "turn_id": "fresh"}
+        self.task = TASK.replace(f"- {TEST_PATH}\n", f"- {TEST_PATH}\n- {new_path}\n")
+        self.issue = {**ISSUE, "sha256": hashlib.sha256(self.task.encode()).hexdigest()}
+        active = self.state()
+        for identity in (new, {**self.identity, "turn_id": "second"}):
+            result = self.hook("user_prompt", identity, prompt="PFM_TASK_ISSUE: 1001")
+            self.assertIn("NATIVE_GOAL_CI_ACTIVE", result["reason"])
+            self.assertEqual(self.state(), active)
+        self.goal("update_goal", status="blocked")
+        self.assertTrue(self.hook("stop", last_assistant_message=BLOCKED)["continue"])
+        closed = self.state()
+        old_turn = {**self.identity, "turn_id": "second"}
+        self.assertIn("start a NEW Codex conversation",
+                      self.hook("user_prompt", old_turn, prompt="PFM_TASK_ISSUE: 1001")["reason"])
+        self.dirty = True
+        self.assertEqual(self.hook("user_prompt", new, prompt="PFM_TASK_ISSUE: 1001")["reason"],
+                         "NATIVE_GOAL_CI_SCOPE_HANDOFF_REQUIRES_PUBLISHED_CHECKPOINT")
+        self.dirty = False
+        self.remote = HEADS[1]
+        self.assertIn("synchronized with the live origin branch",
+                      self.hook("user_prompt", new, prompt="PFM_TASK_ISSUE: 1001")["reason"])
+        self.assertEqual(self.state(), closed)
+        self.remote = self.head
+        accepted = self.hook("user_prompt", new, prompt="PFM_TASK_ISSUE: 1001")
+        self.assertIn("ordinary AL-003", accepted["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.state(), closed)
+        prepared = policy["load_state"](self.root, new)
+        self.assertTrue(prepared["PREPARED"])
+        self.assertEqual(prepared["TASK_IDENTITY"], closed["TASK_IDENTITY"])
+        self.assertNotEqual(prepared["AUTHORIZATION_ID"], closed["AUTHORIZATION_ID"])
+        self.assertEqual(prepared["TASK_ISSUE"], self.issue)
+        self.assertNotIn("GOAL_CI", prepared)
+        self.pre("apply_patch", outside, accepted=False)
+        self.pre("apply_patch", outside, identity=new)
+        self.pre("Bash", {"command": f"gh api --hostname github.com --method GET repos/{REPO}/pulls/77"},
+                 accepted=False, identity=new)
 
     def test_initial_green_costs_zero_repairs(self):
         self.publish()

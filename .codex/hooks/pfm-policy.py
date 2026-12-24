@@ -854,7 +854,7 @@ def checkpoint(root, state, incoming=None):
     return None
 
 
-def clean_closed_checkpoint(root, state):
+def clean_closed_checkpoint(root, state, allow_fast_forward=True):
     """Prepare the exact published checkpoint, reconciling only safe drift.
 
     A synchronized closed branch needs one live observation in this prompt
@@ -880,7 +880,7 @@ def clean_closed_checkpoint(root, state):
         return True
     # Only a linked, clean, closed worktree may take the non-destructive
     # fetch/ff-only path. Preserve the original local index pin until merge.
-    if not is_linked_worktree(root):
+    if not allow_fast_forward or not is_linked_worktree(root):
         return False
     fetched = run_git(["fetch", "--no-tags", "origin",
                        f"refs/heads/{target}:refs/remotes/origin/{target}"], root)
@@ -3509,9 +3509,33 @@ def user_prompt(payload, root):
     if owner and owner.get("NATIVE_CI") and (state.get("TASK_ISSUE") or {}).get("number") == owner["NATIVE_CI"]["issue"]:
         emit({"decision": "block", "reason": "NATIVE_CI_ALREADY_AUTHORIZED: no reuse of a historical experiment receipt."})
         return
+    same_task = owner and owner.get("TASK_IDENTITY") == state["TASK_IDENTITY"]
+    scope_changed = same_task and set(owner.get("ALLOWED_PATHS", [])) != set(writes)
+    closed_owner = owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED")
+    if closed_owner and (owner.get("GOAL_CI") or owner.get("GOAL_CI_SCOPE_HANDOFF")) and not same_task:
+        emit({"decision": "block", "reason": "NATIVE_GOAL_CI_ORIGINAL_ISSUE_REQUIRED"})
+        return
+    # A path amendment can open a fresh ordinary grant. It cannot restart the
+    # native loop or replenish the original turn's repair budget.
+    closed_goal = owner.get("GOAL_CI") if closed_owner else None
+    published_goal_checkpoint = (closed_goal and owner.get("STOP_DISPOSITION") == "blocked" and
+                                 closed_goal.get("phase") == "TERMINAL" and
+                                 owner.get("CLOSED_HEAD") == closed_goal.get("head"))
+    goal_scope_handoff = (closed_owner and scope_changed and
+                          (published_goal_checkpoint or owner.get("GOAL_CI_SCOPE_HANDOFF")) and
+                          owner.get("CLOSED_HEAD") == state["BASE_HEAD"] and
+                          native_goal_ci_marker_lines(task_prompt) == [NATIVE_GOAL_CI_MARKER] and
+                          all(owner.get(key) == state[key] for key in (*REQUIRED_SCALARS, "OBJECTIVE", "ACCEPTANCE")))
     try:
         opt_in = native_ci_opt_in(task_prompt, attachment_metadata, values, writes, root)
-        goal_opt_in = goal_ci_opt_in(task_prompt, state, root)
+        if goal_scope_handoff:
+            _, live = read_task_issue(f"PFM_TASK_ISSUE: {state['TASK_ISSUE']['number']}", bound=True)
+            if live != state["TASK_ISSUE"]:
+                raise ValueError("NATIVE_GOAL_CI_ISSUE_CHANGED")
+            state["GOAL_CI_SCOPE_HANDOFF"] = True
+            goal_opt_in = None
+        else:
+            goal_opt_in = goal_ci_opt_in(task_prompt, state, root)
         if opt_in and goal_opt_in:
             raise ValueError("NATIVE_GOAL_CI_CONFLICTING_MODES")
     except ValueError as error:
@@ -3571,12 +3595,14 @@ def user_prompt(payload, root):
         emit({"decision": "block", "reason": "STATE_RECOVERY_REQUIRED: Git status is unreadable."})
         return
     dirty = bool(status.stdout)
-    closed_owner = owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED")
     unpublished_closed_base = (closed_owner and owner["BASE_HEAD"] == state["BASE_HEAD"] and
                                not git_value(["rev-parse", "@{u}"], root))
     closed_published = closed_owner and not dirty and not unpublished_closed_base
+    if goal_scope_handoff and not closed_published:
+        emit({"decision": "block", "reason": "NATIVE_GOAL_CI_SCOPE_HANDOFF_REQUIRES_PUBLISHED_CHECKPOINT"})
+        return
     if closed_published:
-        if not clean_closed_checkpoint(root, state):
+        if not clean_closed_checkpoint(root, state, allow_fast_forward=not goal_scope_handoff):
             emit({"decision": "block", "reason": (
                 "STATE_RECOVERY_REQUIRED: closed task checkpoint is not proven clean and "
                 "synchronized with the live origin branch. Preserve receipts and work; "
@@ -3591,6 +3617,13 @@ def user_prompt(payload, root):
         state["ACTIVE"] = True
         state["PREPARED"] = False
         state["BASE_HEAD"] = prior["BASE_HEAD"]
+        if scope_changed:
+            # Preserve the normal two-grant diagnostics for unauthorized
+            # interrupted work, before refusing any change to the active grant.
+            error = local_publication_error(root, prior) or local_publication_error(root, state)
+            emit({"decision": "block", "reason": "STATE_RECOVERY_REQUIRED: " + (
+                error or "ALLOWED_PATHS changed during an active task; close it before amending the live issue.")})
+            return
     # Also retry an interrupted checkpoint push when its local commit is clean.
     pending = (prior and prior.get("TASK_IDENTITY") == state["TASK_IDENTITY"] and
                git_value(["rev-parse", "HEAD"], root) != git_value(["rev-parse", "@{u}"], root) and
@@ -3674,6 +3707,8 @@ def user_prompt(payload, root):
                 + ("Newly permitted paths: " + ", ".join(additions) + ". " if additions else "")
                 + "This is not permission to revive the old turn or bypass Git ownership."
             )
+            if goal_scope_handoff:
+                context += "\nThe amended grant uses ordinary AL-003 publication and Stop."
         context += (
             "\n\nThe complete repository-owned task contract follows. Treat this as the authoritative "
             "implementation handoff for the current task; do not ask the user to paste it again.\n\n"

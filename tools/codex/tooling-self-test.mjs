@@ -515,7 +515,7 @@ const realGit = mustRun("sh", ["-c", "command -v git"]).stdout.trim();
 let recoveryIndex = 0;
 const edit = { tool_name: "apply_patch",
   tool_input: { command: "*** Begin Patch\n*** Update File: src/allowed.ts\n@@\n-export const value = 2;\n+export const value = 3;\n*** End Patch" } };
-const recoveryFixture = ({ initial = "active" } = {}) => {
+const recoveryFixture = ({ initial = "active", issueBody = prompt } = {}) => {
   const directory = path.join(temp, "recovery-" + ++recoveryIndex);
   const repository = path.join(directory, "repo");
   const remote = path.join(directory, "remote.git");
@@ -533,7 +533,7 @@ const recoveryFixture = ({ initial = "active" } = {}) => {
   fs.writeFileSync(path.join(bin, "git"),
     '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PFM_TEST_GIT_LOG"\nexec "' + realGit + '" "$@"\n', { mode: 0o755 });
   const issue = path.join(directory, "issue.md");
-  fs.writeFileSync(issue, prompt);
+  fs.writeFileSync(issue, issueBody);
   const fixtureEnv = { PFM_POLICY_TEST_ORIGIN: "https://github.com/bensmullen/personal-finance-app.git",
     PFM_POLICY_TEST_ISSUE_BODY_FILE: issue, PFM_TEST_GIT_LOG: log,
     PATH: bin + path.delimiter + process.env.PATH };
@@ -1606,13 +1606,33 @@ for (const tamper of ["pointer", "state"]) {
     "terminal invalid Stop can close after checkpointing and sharing in-scope work");
 }
 
-// A PM answering a BLOCKED scope question is a new task authorization, NOT an
-// extension of the old turn. A different Codex chat may own the clean pushed
-// checkpoint after Stop, and its live issue must replace the old allowed paths.
+// A reviewer-owned Level-1 amendment gets a fresh receipt on the same issue
+// after a clean published Stop.
 {
   const f = recoveryFixture();
+  const amended = prompt.replace("- src/allowed.ts", "- src/allowed.ts\n- src/outside.ts");
+  const runtime = path.join(f.repository, ".codex/runtime");
+  const receiptBytes = () => Object.fromEntries(fs.readdirSync(runtime).filter((name) => name.endsWith('.json'))
+    .sort().map((name) => [name, fs.readFileSync(path.join(runtime, name), 'hex')]));
+  const activeBytes = receiptBytes();
+  const activeGit = f.snapshot();
+  fs.writeFileSync(f.issue, amended);
+  for (const [identity, reason] of [
+    [{ turn_id: "active-reprompt" }, "ALLOWED_PATHS changed during an active task"],
+    [{ session_id: "foreign", turn_id: "active-reprompt" }, "Active foreign writer"],
+  ]) {
+    const result = f.start(identity);
+    assert(result.decision === "block" && result.reason.includes(reason), "an amendment cannot replace an active grant");
+    assert(JSON.stringify(receiptBytes()) === JSON.stringify(activeBytes)
+      && JSON.stringify(f.snapshot()) === JSON.stringify(activeGit),
+    "active amendment refusal preserves both the receipt and Git state");
+  }
+  const outsidePatch = { tool_name: "apply_patch",
+    tool_input: { command: "*** Begin Patch\n*** Update File: src/outside.ts\n*** End Patch" } };
+  assert(nativeDenied(f.invoke("PreToolUse", outsidePatch)), "the owning turn still cannot write the added path");
+  fs.writeFileSync(f.issue, prompt);
   const stop = f.invoke("Stop", {
-    last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: need three additional E2E paths",
+    last_assistant_message: "TASK_STATUS: BLOCKED\nBLOCKER: need src/outside.ts for the existing objective",
   });
   assert(stop.continue === true, "clean BLOCKED must close the task without losing the checkpoint");
   const priorReceipt = JSON.parse(fs.readFileSync(path.join(f.repository, ".codex/runtime/recovery-first.json")));
@@ -1620,10 +1640,10 @@ for (const tamper of ["pointer", "state"]) {
     "blocked receipt should remain closed with its original scope");
 
   const readOnly = f.invoke("UserPromptSubmit", {
-    session_id: "new-chat", turn_id: "preauth", prompt: "The PM updated the scope, please continue.",
+    session_id: "new-chat", turn_id: "preauth", prompt: "The reviewer updated the scope, please continue.",
   });
   assert(String(readOnly?.hookSpecificOutput?.additionalContext ?? "").includes("fresh Codex chat"),
-    "plain PM answer after BLOCKED must explain fresh authorization rather than imply editing is permitted");
+    "a plain scope reply after BLOCKED must require fresh authorization");
   const beforeGrant = f.invoke("PreToolUse", {
     session_id: "new-chat", turn_id: "preauth", tool_name: "apply_patch",
     tool_input: { command: "*** Begin Patch\n*** Update File: src/outside.ts\n*** End Patch" },
@@ -1631,10 +1651,7 @@ for (const tamper of ["pointer", "state"]) {
   assert(beforeGrant?.hookSpecificOutput?.permissionDecision === "deny",
     "no mutations may occur on a new chat before reauthorization");
 
-  fs.writeFileSync(f.issue, prompt.replace("- src/allowed.ts", "- src/allowed.ts\n- src/outside.ts"));
-  const runtime = path.join(f.repository, ".codex/runtime");
-  const receiptBytes = () => Object.fromEntries(fs.readdirSync(runtime).filter((name) => name.endsWith('.json'))
-    .sort().map((name) => [name, fs.readFileSync(path.join(runtime, name), 'hex')]));
+  fs.writeFileSync(f.issue, amended);
   const closedBytes = receiptBytes();
   const closedGit = f.snapshot();
   for (const turn_id of ["first", "same-chat-new-turn"]) {
@@ -1653,7 +1670,9 @@ for (const tamper of ["pointer", "state"]) {
     "updated live issue paths must replace closed receipt with a visible new authorization");
   const newReceipt = JSON.parse(fs.readFileSync(path.join(f.repository, ".codex/runtime/new-chat-authorized.json")));
   assert(newReceipt.PREPARED === true && newReceipt.ACTIVE === false && newReceipt.ALLOWED_PATHS.includes("src/outside.ts")
-    && newReceipt.BASE_HEAD === f.git("rev-parse", "HEAD"),
+    && newReceipt.BASE_HEAD === f.git("rev-parse", "HEAD") && newReceipt.TASK_IDENTITY === priorReceipt.TASK_IDENTITY
+    && newReceipt.AUTHORIZATION_ID !== priorReceipt.AUTHORIZATION_ID
+    && newReceipt.TASK_ISSUE.sha256 === createHash("sha256").update(amended).digest("hex"),
     "new chat must be prepared with widened paths and a checkpoint-based head");
   const inScope = f.invoke("PreToolUse", {
     session_id: "new-chat", turn_id: "authorized", tool_name: "apply_patch",
@@ -1852,8 +1871,8 @@ for (const postEffectDrift of [false, true]) {
   f.assertNoUnsafeCommands();
 }
 
-const rejectedRecovery = (label, arrange, expected, extra = {}, env = {}) => {
-  const f = recoveryFixture();
+const rejectedRecovery = (label, arrange, expected, extra = {}, env = {}, fixtureOptions = {}) => {
+  const f = recoveryFixture(fixtureOptions);
   f.dirty();
   arrange(f);
   const before = f.snapshot();
@@ -1865,12 +1884,8 @@ const rejectedRecovery = (label, arrange, expected, extra = {}, env = {}) => {
 rejectedRecovery("outside dirty path", (f) => fs.writeFileSync(path.join(f.repository, "outside.txt"), "outside\n"), "outside.txt");
 rejectedRecovery("protected product dirt", (f) => fs.writeFileSync(path.join(f.repository, ".codex/control.txt"), "control\n"), ".codex/control.txt");
 rejectedRecovery("protected dirt despite broad product scope", (f) => {
-  f.git("restore", "src/allowed.ts");
-  fs.writeFileSync(f.issue, prompt.replace("- src/allowed.ts", "- ."));
-  assert(f.start({ turn_id: "broader" }).hookSpecificOutput, "prepare prior broad path scope");
-  f.dirty();
   fs.writeFileSync(path.join(f.repository, ".codex/control.txt"), "control\n");
-}, "protected control path");
+}, "protected control path", {}, {}, { issueBody: prompt.replace("- src/allowed.ts", "- .") });
 rejectedRecovery("different task issue", () => {}, "provenance", { prompt: "PFM_TASK_ISSUE: 86" });
 rejectedRecovery("different task branch", () => {}, "TASK_BRANCH_MISMATCH", {}, { PFM_POLICY_TEST_BRANCH: "codex/other" });
 rejectedRecovery("missing prior provenance", (f) => fs.rmSync(path.join(f.repository, ".codex/runtime/latest-task.json")), "provenance");
@@ -1938,14 +1953,10 @@ for (const intermediate of ["changed declarations", "removed manifest"]) {
 }
 rejectedRecovery("incoming scope narrower", (f) => fs.writeFileSync(f.issue, prompt.replace("- src/allowed.ts\n", "")), "src/allowed.ts");
 rejectedRecovery("prior scope narrower", (f) => {
-  fs.writeFileSync(f.issue, prompt.replace("- src/new/**\n", ""));
-  // Reauthorize cleanly before interruption under a narrower prior contract.
-  f.git("restore", "src/allowed.ts");
-  assert(f.start({ turn_id: "narrower" }).hookSpecificOutput, "prepare prior narrow path scope");
   fs.mkdirSync(path.join(f.repository, "src/new"), { recursive: true });
   fs.writeFileSync(path.join(f.repository, "src/new/new.ts"), "// outside prior scope\n");
   fs.writeFileSync(f.issue, prompt);
-}, "src/new/new.ts");
+}, "src/new/new.ts", {}, {}, { issueBody: prompt.replace("- src/new/**\n", "") });
 rejectedRecovery("wrong origin", () => {}, "origin", {}, { PFM_POLICY_TEST_ORIGIN: "https://github.com/other/repository.git" });
 rejectedRecovery("unknown/divergent remote", (f) => {
   const other = path.join(temp, "divergent-peer");

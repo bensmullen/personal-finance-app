@@ -58,6 +58,10 @@ inventory. CI and managed review share three
 repair pushes. Follow the native Goal CI contract for selected skips,
 incomplete evidence and uncertain review.
 
+For a Level-1 path gap, the reviewer amends the original issue after a clean
+published Stop and validates the saved V3 with the actual parser. A fresh
+session takes the amended grant under ordinary AL-003.
+
 Never change golden/financial expectations merely to make a gate pass.
 
 For multi-period or high-volume boundary changes, review a bounded test that

@@ -62,7 +62,7 @@ describe('native Goal CI qualification boundary', () => {
   });
 });
 
-it('retains one V3 writer through three repairs and rejects unsafe CI artifacts, reviews and receipts', () => {
+it('retains one writer through three repairs and requires a fresh ordinary grant for a closed scope amendment', () => {
   const result = spawnSync('python3', ['-I', protocol, policy, entry], { encoding: 'utf8', timeout: 10_000 });
   expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 }, 12_000);

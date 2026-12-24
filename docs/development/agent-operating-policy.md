@@ -26,8 +26,10 @@ issue register tracks stage ownership, first mandatory gate, dependencies and co
 the roadmap/canonical specs own delivery sequencing and product/financial
 decisions. A reviewer-approved task-local path or test expansion that changes
 none of those higher-level commitments requires **only an update to the
-original issue** and fresh V3/branch/receipt validation, not a scope-only
-register/roadmap PR. New required issues or changed milestone/dependency
+original issue** after the prior receipt closes. The reviewer verifies the
+clean published checkpoint and dispatches a fresh session with a new validated
+grant. See [Level 1](handoff-authoring-policy.md#change-control-boundary-task-delivery-graph-product-authority).
+New required issues or changed milestone/dependency
 relationships require register reconciliation during shadow. After separately
 approved cutover, validate live issue metadata within approved goal and stage
 boundaries under the milestone policy. A generated snapshot cannot establish
@@ -100,9 +102,8 @@ Retain all prior code/evidence and current V3 safety controls.
 
 When a native feature appears unavailable, check its official current behavior,
 the observed installed CLI and `.codex/config.toml` first. In particular, the
-repo currently sets `[features] goals = false`; earlier handoffs also launched
-Codex with `--disable goals`. Distinguish a native capability/config mismatch
-from a proven product limitation. Report a minimal configuration/permission
+repo sets `[features] goals = false`. The approved launch template uses
+`--enable goals` and preserves the pinned repo configuration. Report a minimal configuration/permission
 change only if necessary; seek separate PM approval **before modifying** any
 config, hook or framework code. Do not create a new custom implementation goal
 or a chain of qualification issues. Native Goals do not replace exact-head QA

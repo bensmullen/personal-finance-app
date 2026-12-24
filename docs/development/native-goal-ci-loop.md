@@ -89,6 +89,15 @@ reviewer as a blocker. Fix only the original issue's authorized paths and
 semantics. For financial work, trace the original source, canonical posting,
 tax, reference execution, archive and replay, and outward worker behavior.
 
+If a required path falls outside the grant, propose it for reviewer-owned
+Level-1 amendment and keep inspection read-only. Stop BLOCKED at a safe
+published checkpoint. The reviewer amends the same issue's paths, re-fetches
+and parser-validates the saved V3, and verifies the closed receipt and live
+branch before fresh dispatch. The new receipt uses ordinary AL-003 even if
+the issue retains its historical native marker. Only the original turn had
+the native CI and repair grant. Unpublished or ambiguous state requires
+operator recovery.
+
 Commit one changed repair on the last published head. Recheck the same PR and
 run after committing, and recheck managed findings when they helped authorize
 the repair. The push requires the same current source grant, base, scope and
@@ -126,10 +135,10 @@ financial QA, product UAT and PM merge still apply.
   permission requests. Managed Code Review is GitHub review evidence.
 - The #475 publication uses current AL-003. The current policy denied direct
   GitHub CLI evidence reads. The issue's reviewer tied the prior red run
-  `51622339870/1` to head `0a983a5c` and identified the common prompt-hook
-  exception. The bounded verifier skipped locally because Node 22 was
-  unavailable. Selected CI must run the protocol and tooling suites on the
-  new head. Live `gh` authentication, ZIP delivery, native hook envelopes,
+  `51628721201/1` to head `38761fcd`. Tooling passed. Architecture and the
+  unit 2 navigation case both reported the cumulative UI instruction budget
+  at 12,317 bytes against 12,288. Selected CI must rerun the protocol and
+  tooling suites on the amended head. Live `gh` authentication, ZIP delivery, native hook envelopes,
   queue waits, managed clean review and same-turn repair through terminal Stop
   require the post-merge probe.
 - The operator and PM first review exact-head selected CI and merge #477.

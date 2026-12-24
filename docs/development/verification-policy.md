@@ -463,6 +463,12 @@ preserves independent acceptance flows plus holistic integration coverage.
 
 **Paused custom CI pilot:** [The historical #466 experiment](native-ci-repair-continuation-pilot.md) remains dormant. The admitted native Goal exception uses the ordinary V3 writer and native GitHub CLI reads. CI and managed review share three verified repair pushes. The usual local preflight limits still apply.
 
+A repair requiring paths outside the pinned grant stops at a clean published
+checkpoint when safe. The reviewer applies the Level-1 procedure on the
+original issue and checks the saved V3, closed receipt and live head before
+fresh dispatch. The amended grant uses ordinary AL-003 verification and
+publication. The original native Goal's repair budget stays closed.
+
 **Receipt integrity:** `save_state()` publishes one hash-bound latest receipt;
 Stop compares that receipt's authorization with the current turn. Previously
 any activation could replace it. #181's clean synchronized `da610a3` does not

@@ -190,10 +190,12 @@ dirty paths and pushes them before permitting the stop. WIP checkpoints preserve
 work; they are not implementation acceptance, verified evidence, or merge-ready
 commits and cannot alone satisfy COMPLETE.
 
-**A normal BLOCKED response is terminal, not a paused interactive question.**
-Its Stop hook closes the task grant. When the PM answers a product or scope
-question and updates the same live issue, open a **fresh Codex chat** in the
-original clean, remote-synchronized feature worktree and submit
+**A normal BLOCKED response is terminal.** Its Stop hook closes the task grant.
+The reviewer owns Level-1 path-only amendments on the same live issue. PM
+owns product decisions, changes in authority and ownership conflicts.
+Propose exact missing paths and continue read-only inspection until closure.
+After the reviewer re-fetches and parser-validates the saved issue, open a
+**fresh Codex chat** in the original clean, remote-synchronized feature worktree and submit
 `PFM_TASK_ISSUE: N` to obtain a *new* issue-hash-bound authorization. A mere
 "please continue" in the closed chat is read-only; do not retry stale turns or
 change receipt files. No new branch or worktree is needed when the existing one
@@ -208,8 +210,8 @@ checks. If a hook blocks even the fresh issue submission, report its exact
 error plus read-only branch/HEAD/upstream/receipt evidence; do not bypass it.
 
 This differs from an **abnormal interruption without Stop**, where an
-existing *active* owning receipt may be recovered in the same session through
-the already guarded checkpoint continuation path.
+existing *active* ordinary receipt may be recovered with its existing paths in
+the same session through the guarded checkpoint continuation path.
 
 **Optional-preflight/hook failure preservation:** A rejected or crashed optional
 `limited-local-verification` request does **not** invalidate already authorized
