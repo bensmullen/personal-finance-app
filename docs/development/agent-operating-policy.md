@@ -92,7 +92,7 @@ files, so alternate write mechanisms cannot silently broaden the diff.
 
 Use native Codex CLI, native Goals when actually enabled and compatible with
 existing permissions, and managed Code Review. **Do not propose, create, dispatch,
-qualify, or extend custom GitHub CI polling, V3-continuation hooks, automated
+qualify, or extend custom GitHub CI polling, cross-turn writer transfer, automated
 supervisors, schedulers, host/mediator/signers or GF-06–09 as a substitute for
 native Codex.** The merged #467 prototype is dormant; its live synthetic
 qualification and original #466 are PAUSED and cannot block D2 delivery.
@@ -113,12 +113,12 @@ process.
 
 PM approved the bounded native-only target in #475. The
 [native Goal CI contract](native-goal-ci-loop.md) records its admission boundary,
-required runtime evidence and three-repair limit. The marker is reserved on
-original open V3 issues and rejected with `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`
-until the hook can authenticate a native turn handoff and the installed sandbox
-can read exact-head CI and managed review. Default V3 tasks publish once and Stop
-under AL-003. Previous receipts and live product grants are ineligible for
-conversion in place. #475 itself uses the ordinary publication rule.
+required runtime evidence and three-repair limit. Only a fresh original open
+V3 issue may opt in. Keep the same session, turn, writer and draft PR through
+publication, exact-head reads and terminal Stop. A changed turn or session
+has no continuation grant. Default V3 tasks publish once and Stop under AL-003.
+Previous receipts and live grants are ineligible for conversion in place.
+#475 itself uses the ordinary publication rule. PM controls which issues opt in.
 
 ## ChatGPT operator terminal instructions
 
@@ -281,7 +281,8 @@ FAIL requires BLOCKED and preserves WIP through the checkpoint path.
 
 All other local tests, builds, architecture/spec validators, Playwright,
 benchmarks, performance captures, stochastic convergence, onboarding dry runs,
-dev servers, installers, package-manager changes and CI polling are prohibited.
+dev servers, installers and package-manager changes are prohibited. CI reads
+and bounded waits require the issue-pinned native Goal exception.
 Codex does not install dependencies or switch package managers. GitHub Actions
 owns ordinary verification and remains authoritative. Separate manually
 triggered engineering-validation workflows own expensive evidence.
@@ -332,7 +333,9 @@ Feature-branch push is allowed only to the configured
 PR creation is auto-approved only for `gh pr create` against this repository
 with explicit `--base main` and the current authorized branch as `--head`.
 
-GitHub CLI is publication-only. If `gh` is unavailable after a successful
+GitHub CLI is publication-only under default AL-003. The issue-pinned exception
+permits only its next exact-subject read under the existing permission profile.
+If `gh` is unavailable after a successful
 feature-branch push, report `PUBLICATION_PENDING: GH_UNAVAILABLE`; ChatGPT may
 create the PR through the GitHub connector without rerunning implementation.
 

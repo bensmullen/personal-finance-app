@@ -6,7 +6,6 @@
     "remaining_tokens": 1000000
   },
   "issueCases": [
-    { "name": "exact header", "placement": "header", "markerValue": "native-goal-ci/v1", "reason": "NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED" },
     { "name": "unknown version", "placement": "header", "markerValue": "native-goal-ci/v2", "reason": "NATIVE_GOAL_CI_MARKER_INVALID" },
     { "name": "duplicate header", "placement": "duplicate", "markerValue": "native-goal-ci/v1", "reason": "NATIVE_GOAL_CI_MARKER_INVALID" },
     { "name": "semantic section", "placement": "end", "markerValue": "native-goal-ci/v1", "reason": "NATIVE_GOAL_CI_MARKER_INVALID" }

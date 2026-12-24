@@ -95,11 +95,11 @@
         ]
       },
       "required_markers": [],
-      "rule": "By default, finish the Codex turn after the authorized implementation or repair is committed, pushed and published. Hand off commit and PR identifiers for independent exact-head CI review. The exception requires an original open V3 issue marked NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1 and a qualified native Goal runtime. It permits one draft PR and at most three shared CI or managed-review repair pushes by the same writer. Runtime qualification is unavailable, so admission currently refuses the exception.",
-      "do_not_generalize_to": "One-time safe PR publication and separately scoped ChatGPT or human review remain allowed. The future native exception depends on meaningful bounded progress, authenticated lifecycle and complete selected evidence. Pending CI cannot establish acceptance.",
+      "rule": "Under default AL-003, end after the authorized publication and hand off the exact head and PR for independent review. An admitted original open V3 issue carrying NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1 may keep its original writer and turn active for exact-head evidence and up to three CI or managed-review repair pushes to its sole draft PR. Use merged hooks and PM-controlled opt-ins.",
+      "do_not_generalize_to": "One-time publication and separate independent review remain allowed. The native exception neither transfers authority across turns nor grants CI reads to ordinary Goals. Pending CI or absent review cannot establish acceptance.",
       "promotion_reason": "The resource failure was severe, directly measured by the product owner, broadly applicable, deterministic to prevent, and not yet fully encoded in the base Codex completion contract.",
-      "counterevidence": "One lightweight publication check can return the PR identifier. The #475 native Goal create/get result establishes a thread-local Goal and token budget. No safe automatic turn transfer, sandbox CI access, managed review provenance or resource-bounded live loop has been measured for the exception.",
-      "review_criteria": "Retire as codified when AGENTS/task-skill policy and tooling make post-publication CI supervision explicitly out of scope for Codex implementation turns and cover the pending-CI handoff path.",
+      "counterevidence": "A lightweight publication check can return the PR identifier. #475 observed native Goal creation and retrieval at 1000000 tokens. The exception is confined to one owning turn. The live probe must establish sandbox GitHub reads, managed review provenance and bounded same-turn behavior before product use.",
+      "review_criteria": "Retain unless the default no-supervision rule and its bounded issue-pinned exception are both enforced and covered by independently verified evidence.",
       "superseded_by": null
     },
     {

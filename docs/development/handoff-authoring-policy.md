@@ -98,12 +98,11 @@ resolved contract to the task state, and injects the complete issue body into
 Codex context. The issue pointer is the machine transport; the issue body is the
 repository-owned handoff.
 
-The reserved `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` field belongs in the
-header of the original open V3 issue, above `ALLOWED_PATHS`. A prompt, attachment,
-automatic Goal turn or existing receipt cannot opt in. Admission is closed
-pending the runtime evidence in the [native Goal CI contract](native-goal-ci-loop.md).
-After qualification, use fresh authorization in the prepared worktree and leave
-the original issue unchanged while its receipt is active.
+The `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` opt-in belongs in the header of a
+fresh original open V3 issue, above `ALLOWED_PATHS`. A prompt, attachment,
+automatic Goal turn or existing receipt cannot opt in. Follow the PM-approved
+live probe in the [native Goal CI contract](native-goal-ci-loop.md). Leave the
+original issue unchanged while its receipt is active.
 
 Do not use candidate/learning issues as task authorization. A task issue is a
 purpose-built transport artifact and does not become normative product
@@ -777,6 +776,10 @@ in the same worktree/branch permits guarded recovery only with a persisted activ
 task receipt. Inline/attachment continuations require an identical contract hash.
 The most recent receipt is bound to the worktree and task state; missing, stale,
 closed, or ambiguous provenance does not authorize inherited dirty work.
+
+An opted-in native Goal stays in the original turn until terminal Stop. After
+interruption, preserve the receipt and all work for operator recovery. Its
+repair budget cannot be transferred to a different turn.
 
 All dirty and prior committed paths must satisfy both prior and incoming scope,
 TASK_KIND control-path rules, and dependency policy. Detached/drifted branches,

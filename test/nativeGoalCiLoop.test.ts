@@ -9,6 +9,8 @@ const fixture = JSON.parse(readFileSync(new URL('./fixtures/nativeGoalCiLoop/adm
 };
 
 const policy = fileURLToPath(new URL('../.codex/hooks/pfm-policy.py', import.meta.url));
+const entry = fileURLToPath(new URL('../.codex/hooks/pfm-hook-entry.py', import.meta.url));
+const protocol = fileURLToPath(new URL('./fixtures/nativeGoalCiLoop/protocol.py', import.meta.url));
 const issue = { issue: { number: 1001, state: 'open', sha256: 'a'.repeat(64) } };
 const pointer = 'PFM_TASK_ISSUE: 1001';
 const header = 'PFM_TASK_V3\nTASK_KIND: product\nTARGET_BRANCH: codex/probe\nDEPENDENCY_POLICY: locked\n';
@@ -42,6 +44,16 @@ describe('native Goal CI qualification boundary', () => {
     expect(admission('Use my attachment.', marked, { attachment: {} })).toMatch(/^NATIVE_GOAL_CI_ISSUE_ONLY:/);
   });
 
+  it('accepts the marker syntax only for the authenticated original open issue', () => {
+    const marked = header + fixture.marker + '\n' + sections;
+    expect(admission(pointer, marked, issue)).toBeNull();
+    expect(admission('PFM_TASK_ISSUE: 1002', marked, issue)).toMatch(/^NATIVE_GOAL_CI_ISSUE_UNVERIFIED:/);
+    expect(admission(pointer, marked, { issue: { ...issue.issue, state: 'closed' } }))
+      .toMatch(/^NATIVE_GOAL_CI_ISSUE_UNVERIFIED:/);
+    expect(admission(pointer, marked, { issue: { ...issue.issue, sha256: 'forged' } }))
+      .toMatch(/^NATIVE_GOAL_CI_ISSUE_UNVERIFIED:/);
+  });
+
   it.each(fixture.issueCases)('fails closed for $name', ({ placement, markerValue, reason }) => {
     const line = 'NATIVE_GOAL_CI_REPAIR: ' + markerValue + '\n';
     const task = placement === 'end' ? header + sections + line :
@@ -49,3 +61,8 @@ describe('native Goal CI qualification boundary', () => {
     expect(admission(pointer, task, issue)).toMatch(new RegExp('^' + reason + ':'));
   });
 });
+
+it('retains the same V3 writer through three mixed repairs and enforces hostile receipt and evidence cases', () => {
+  const result = spawnSync('python3', ['-I', protocol, policy, entry], { encoding: 'utf8', timeout: 10_000 });
+  expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+}, 12_000);

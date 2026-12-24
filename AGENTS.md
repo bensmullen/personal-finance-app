@@ -133,12 +133,12 @@ preserve WIP through the governed checkpoint path. Environment unavailability
 is SKIP, not PASS. Local verification is not a start/publication prerequisite.
 
 No other local tests, builds, validators, servers, benchmarks, installs,
-package-manager changes or CI polling/waiting. GitHub Actions owns ordinary
+package-manager changes. GitHub Actions owns ordinary
 verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot dormant. The [native Goal CI contract](docs/development/native-goal-ci-loop.md) reserves an issue-only opt-in that currently fails admission with `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`. AL-003 governs publication until native lifecycle and GitHub access are qualified.
+**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot dormant. AL-003 prohibits CI polling and waiting by default. The [native Goal CI contract](docs/development/native-goal-ci-loop.md) permits an original-issue opt-in with merged hooks, one owning turn and up to three shared repair pushes. PM controls live qualification and later opt-ins.
 
 ## Completion contract
 
@@ -147,15 +147,16 @@ End with `TASK_STATUS: COMPLETE` and `ACCEPTANCE_STATUS: SATISFIED`, or
 requires an implementation commit, authorized cumulative diff, clean worktree,
 preserved dependency policy and HEAD matching its correct origin upstream.
 BLOCKED preserves authorized partial work through the governed clean published
-checkpoint; never discard WIP or falsely report completion.
+checkpoint. If an opted-in native Goal cannot safely publish a repair,
+preserve the local work and receipt for operator recovery.
 
 ## Git publication
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the implementation turn after publication
-under current AL-003; reviewer owns independent CI review. The custom trial is
-paused and does not grant any continuation permission. If
+Under default AL-003, GitHub CLI is publication-only and the turn ends after
+publication. For an admitted native Goal issue, retain the owning turn through
+terminal evidence. The reviewer owns independent CI review. If
 `gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 

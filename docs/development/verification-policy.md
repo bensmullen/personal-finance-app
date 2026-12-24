@@ -101,14 +101,12 @@ GitHub Actions owns ordinary verification. The manually triggered
 `engineering-validation` workflow owns expensive evidence. User acceptance
 testing remains an explicit human milestone gate where the roadmap requires it.
 
-Under AL-003 the independent reviewer observes complete exact-head CI after
-the ordinary publication Stop. A future qualified
-[issue-pinned native Goal loop](native-goal-ci-loop.md) may observe its own PR
-using a bounded read-only GitHub CLI grant. It must prove the selected plan, all
-selected jobs and shards, workflow attempt and aggregate outcome before using
-CI evidence to authorize a repair or claim green. Managed Code Review has its
-own exact-head completion evidence. Runtime admission for this exception is
-currently closed.
+Under default AL-003 the independent reviewer observes complete exact-head CI
+after the ordinary publication Stop. An admitted [native Goal loop](native-goal-ci-loop.md)
+uses bounded, literal GitHub CLI reads of its own draft PR in the original
+turn. Terminal green requires the exact workflow attempt, selected plan and
+jobs, all selected shards, aggregate outcome and completed managed review.
+Independent review and PM approval remain separate.
 
 ## 2. Ordinary CI routing
 
@@ -458,10 +456,10 @@ This prevention implements the bounded static-check direction in candidate
 direction in [#217](https://github.com/bensmullen/personal-finance-app/issues/217).
 ChatGPT reviews #134's state after merged green evidence; candidate curation and
 the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies
-compact, AL-003 requires one push then end without CI supervision, and AL-004
+compact, default AL-003 requires one push then end without CI supervision, and AL-004
 preserves independent acceptance flows plus holistic integration coverage.
 
-**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. Existing local preflight limits and AL-003 for all other tasks, including #466, remain authoritative.
+**Paused custom CI pilot:** [The historical #466 experiment](native-ci-repair-continuation-pilot.md) remains dormant. The admitted native Goal exception uses the ordinary V3 writer and native GitHub CLI reads. CI and managed review share three verified repair pushes. The usual local preflight limits still apply.
 
 **Receipt integrity:** `save_state()` publishes one hash-bound latest receipt;
 Stop compares that receipt's authorization with the current turn. Previously

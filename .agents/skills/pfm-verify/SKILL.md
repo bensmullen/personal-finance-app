@@ -5,7 +5,8 @@ description: Interpret GitHub CI/heavy-validation evidence for the Personal Fina
 
 # PFM Verification
 
-Verification is external to Codex implementation turns.
+GitHub Actions runs ordinary verification. Under default AL-003, the independent
+reviewer observes the results.
 
 ## Ordinary verification
 
@@ -16,12 +17,12 @@ unit/property tests, web build, and Playwright E2E.
 
 The aggregate `test` gate is authoritative for ordinary pre-merge verification.
 
-The reviewer owns exact-head observation under AL-003. The reserved
+The reviewer owns exact-head observation under default AL-003. The issue-pinned
 [native Goal CI exception](../../../docs/development/native-goal-ci-loop.md)
 requires a verified same-PR head, the selected plan, every selected job and
 shard, the terminal workflow attempt, and a verified managed review disposition.
-Admission is closed pending runtime qualification. A native Goal alone confers
-no GitHub read grant.
+An admitted opt-in uses only the hook's literal reads in the original owning
+turn. Independent review remains required.
 
 ## Heavy engineering validation
 
@@ -49,6 +50,11 @@ When a gate fails:
    `tools/codex/bootstrap-pr.sh resume <branch>`;
 5. do not ask Codex to reproduce the failure locally unless repository policy is
    intentionally changed in a dedicated framework PR.
+
+An admitted native Goal collects every selected failure and its bounded
+diagnostics before an in-scope repair. CI and managed review share three
+repair pushes. Follow the native Goal CI contract for selected skips,
+incomplete evidence and uncertain review.
 
 Never change golden/financial expectations merely to make a gate pass.
 

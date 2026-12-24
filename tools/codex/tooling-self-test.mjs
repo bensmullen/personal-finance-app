@@ -174,6 +174,9 @@ const issueFixture = path.join(temp, "task-issue-49.md");
 const nativeGoalAdmission = JSON.parse(fs.readFileSync(
   path.join(root, "test/fixtures/nativeGoalCiLoop/admission.json"), "utf8",
 ));
+mustRun("python3", [
+  "-I", path.join(root, "test/fixtures/nativeGoalCiLoop/protocol.py"), policy, hookEntry,
+], { timeout: 15_000 });
 const goalIssueFixture = path.join(temp, "native-goal-issue.md");
 fs.writeFileSync(goalIssueFixture, prompt.replace("\nALLOWED_PATHS:",
   "\n" + nativeGoalAdmission.marker + "\nALLOWED_PATHS:"));
@@ -183,8 +186,8 @@ const goalIssueRefusal = hook("UserPromptSubmit", {
   ...nativeGoalAdmission.hostFieldsWithoutVerifiedProvenance,
 }, goalIssueEnv);
 assert(goalIssueRefusal.decision === "block" &&
-  goalIssueRefusal.reason.startsWith("NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED:"),
-  "native Goal opt-in must fail closed without a verified host transition");
+  goalIssueRefusal.reason.startsWith("NATIVE_GOAL_CI_SCOPE_UNVERIFIED"),
+  "a synthetic issue source cannot activate native Goal CI");
 assert(!fs.existsSync(path.join(hookRepo, ".codex/runtime/latest-task.json")),
   "unqualified native Goal opt-in must not prepare a receipt");
 
@@ -430,7 +433,7 @@ function assertGoalDoesNotInheritWriter() {
   for (const session_id of [sessionId, "foreign-goal-session"]) {
     const identity = { ...goalContinuation, session_id };
     const issue = hook("UserPromptSubmit", { ...identity, prompt: "PFM_TASK_ISSUE: 49" }, goalIssueEnv);
-    assert(issue.decision === "block" && issue.reason.startsWith("NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED:"),
+    assert(issue.decision === "block" && issue.reason.startsWith("NATIVE_GOAL_CI_SCOPE_UNVERIFIED"),
       "a marked issue must not upgrade an existing or historical receipt");
     const synthetic = hook("UserPromptSubmit", { ...identity, prompt: "Continue the active Goal." });
     assert(synthetic.hookSpecificOutput?.additionalContext.includes("read-only"),

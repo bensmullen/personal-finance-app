@@ -70,9 +70,10 @@ The policy hook validates and injects the issue body directly; do not paste the
 long handoff again.
 
 The [native Goal CI contract](../../../docs/development/native-goal-ci-loop.md)
-reserves `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for the original issue header.
-Admission currently reports `NATIVE_GOAL_CI_RUNTIME_UNQUALIFIED`. Ordinary Goal
-tools do not change the writer or post-publication Stop rules.
+defines `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for a fresh, original open
+issue. Merged admission keeps one writer and one CLI turn through one draft PR
+and at most three same-PR repairs. Verify the issue-bound Goal with `get_goal`
+before editing. Ordinary Goals retain default AL-003 behavior.
 
 The remainder of the handoff is normal semantic implementation guidance. For
 complex work, include resolved decisions, failure states, requirement/evidence
@@ -155,6 +156,10 @@ conditions when useful. Their exact headings are not parser requirements.
   change user-visible economic behavior. Use the PM-oriented block below.
 
 ## Interrupted task continuation
+
+For an opted-in native Goal, a new turn or session has no continuation grant.
+Preserve its receipt and local work for operator recovery. A premature Stop
+cannot complete or transfer the task.
 
 Resubmit the same task issue (or the identical inline/attachment contract) in the
 same worktree and branch after a usage-limit/manual interruption. UserPromptSubmit
@@ -321,10 +326,10 @@ GitHub connector.
 
 ## Completion
 
-Push once and end without watching, polling or waiting for CI (active AL-003).
-The issue-only native Goal exception requires independently qualified merged
-hooks and a successful live probe. Framework work on that exception uses the
-ordinary one-publication Stop rule.
+Under default AL-003, push once and end without watching, polling or waiting
+for CI. An admitted issue-pinned native Goal follows the bounded same-turn CI
+and review workflow. The first approved live probe uses merged hooks.
+Framework work on the exception uses ordinary one-publication Stop.
 AL-002 keeps live task authority compact; AL-004 preserves independently runnable
 acceptance flows and all four shards. Candidate #134 (bounded static preflight)
 and #217 (single-writer ownership) retain independent ChatGPT curation; Codex

@@ -128,6 +128,45 @@ def verify_ci_reservation(result, payload, root):
         raise Refusal("NATIVE_CI_ADMISSION_ACK_MISSING: preserve the receipt and worktree.") from None
 
 
+def verify_goal_ci_reservation(result, payload, root):
+    runtime = root / ".codex" / "runtime"
+    name = f"{payload['session_id']}-{payload['turn_id']}.json"
+    try:
+        if runtime.is_symlink() or runtime.parent.is_symlink():
+            raise ValueError("Receipt directory is aliased")
+        pointer = read_record(runtime / "latest-task.json", 2048)
+        raw = read_record(runtime / name, INPUT_BYTES)
+        state = json.loads(raw)
+        ci = state["GOAL_CI"]
+        pending = ci["pending"]
+        kind = pending["kind"]
+        tool = payload["tool_name"]
+        goal_tools = {"goal_create": "create_goal", "goal_get": "get_goal", "goal_stop": "update_goal"}
+        phases = {"read": {"OBSERVE", "REPAIR_RECHECK"}, "wait": {"OBSERVE"},
+                  "pr_create": {"CREATE_PR"}, "push": {"IMPLEMENT", "REPAIR_COMMITTED"},
+                  "commit": {"REPAIR"}, "repair": {"REPAIR"}, "implement": {"IMPLEMENT"}}
+        owns_writer = state.get("ACTIVE") is True and state.get("PREPARED") is False
+        prepared = state.get("ACTIVE") is False and state.get("PREPARED") is True
+        if (json.loads(pointer) != {"path": name, "sha256": hashlib.sha256(raw).hexdigest()} or
+                pointer != read_record(runtime / "latest-task.json", 2048) or
+                state["WORKTREE"] != str(root) or state["SESSION_ID"] != payload["session_id"] or
+                state["TURN_ID"] != payload["turn_id"] or not result["authorization"] or
+                state["AUTHORIZATION_ID"] != result["authorization"] or ci["mode"] != "native-goal-ci/v1" or
+                ci["issue"] != state["TASK_ISSUE"]["number"] or pending["tool_use_id"] != payload["tool_use_id"] or
+                pending["tool"] != tool or pending["input_digest"] != hashlib.sha256(json.dumps(payload["tool_input"],
+                    sort_keys=True, separators=(",", ":")).encode()).hexdigest() or
+                (kind != "goal_stop" and (time.time() * 1000 >= ci["deadline"] or
+                                         time.monotonic() >= ci["monotonic_deadline"]))):
+            raise ValueError("Receipt does not identify the native Goal CI operation")
+        if kind in goal_tools:
+            if tool != goal_tools[kind] or not (owns_writer or prepared):
+                raise ValueError("Goal operation lacks a current grant")
+        elif not owns_writer or ci["phase"] not in phases.get(kind, set()) or tool not in {"Bash", "apply_patch"}:
+            raise ValueError("Repository operation lacks a current writer and phase")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        raise Refusal("NATIVE_GOAL_CI_ADMISSION_ACK_MISSING: preserve the receipt and worktree.") from None
+
+
 def interpret(output, payload, root):
     try:
         result = json.loads(output)
@@ -142,6 +181,9 @@ def interpret(output, payload, root):
         return {}
     if isinstance(result, dict) and set(result) == {"pfm_policy_result", "authorization"} and result["pfm_policy_result"] == "ci":
         verify_ci_reservation(result, payload, root)
+        return {}
+    if isinstance(result, dict) and set(result) == {"pfm_policy_result", "authorization"} and result["pfm_policy_result"] == "goal_ci":
+        verify_goal_ci_reservation(result, payload, root)
         return {}
     if isinstance(result, dict) and set(result) == {"hookSpecificOutput"}:
         specific = result["hookSpecificOutput"]
