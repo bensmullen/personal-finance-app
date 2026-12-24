@@ -44,8 +44,11 @@ function signedPayroll(key: string, mode: "normal" | "zero" | "one_cent" | "miss
     jurisdiction, start: period.start, provenance: "Signed Cedar employer election",
     userConfirmed: true, calculation: { kind: "fixed", amount: money("71.19") },
   };
-  const original = employerWage(runContext, { ...planScope, bankAccountId: family.checking, incomeId: salaryId,
+  const signed = employerWage(runContext, { ...planScope, bankAccountId: family.checking, incomeId: salaryId,
     gross: "983.27", firstPayday: "2026-01-11", endDate: "2026-02-01", withholding }).originalAt(period);
+  // The household's federal credit belongs on the same account used by the
+  // pension and annual tax participant, irrespective of paycheck destination.
+  const original = { ...signed, stream: { ...signed.stream, payrollTaxCreditAccountId: family.checking } };
   const exact = mode === "zero" ? "0" : "33.81";
   const expectedCash = mode === "zero" ? "912.08" : mode === "one_cent" ? "878.26" : mode === "with_premium" ? "761.29" : "878.27";
   const seed = employee("cedar-fsa-election", "2026-01-11", exact).row;
@@ -236,5 +239,6 @@ it("retains factual paycheck cash and withholding when the independent FSA wage-
   expect(detail.reachedThrough, canonicalSerialize(detail.diagnostics)).toBe(f.runContext.simulationEnd);
   expect(detail.state.accounts[family.checking]?.cash).toEqual(money("2001.77"));
   expect(detail.state.positions[taxIds.creditPositionId]?.carryingValue).toEqual(money("108.35"));
+  expect(detail.state.positions[taxIds.creditPositionId]?.accountId).toBe(family.checking);
   expect(detail.outputCapabilities?.netWorth?.status).toBe("incomplete");
 });

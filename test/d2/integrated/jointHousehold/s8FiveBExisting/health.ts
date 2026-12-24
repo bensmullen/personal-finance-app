@@ -1,6 +1,9 @@
 import type { PersonalDraft } from "../../../../../src/application/personalMvp.js";
+import { objects } from "../../../../../src/application/compiler/shared.js";
+import { recordAnnualFinancialFact } from "../../../../../src/application/financialFacts.js";
 import { fsaScopeId, type FsaReceipt, type FsaRequest } from "../../../../../src/simulation/d2/health/fsa/index.js";
 import { compileHouseholdKernelForRun } from "../../../../../src/application/householdProjection.js";
+import { calculationFingerprint } from "../../../../../src/application/interactiveForecast.js";
 import { fsaCashInventoryDigest, fsaCashSourceFingerprint, fsaMedicalServiceDigest, registerFsaCashRunPublisher,
   registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer, type FsaCashInventory, type FsaCashRunReference,
   type FsaCashSource } from "../../../../../src/simulation/d2/integration/fsaCash/index.js";
@@ -46,12 +49,15 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
     payment: { ...row.payment, amount: medicalPaid },
     destination: { ...row.destination, accountId: family.checking, ownerId: family.household, householdId: family.household,
       householdBank: true, evidence: evidence("health_fsa_destination", family.checking) },
-    decision: { ...row.decision, eligibleAmount: money("70.19") },
+    // The cash route requires a fully eligible expense. The independently
+    // approved payment can still reimburse only part of that expense.
+    decision: { ...row.decision, eligibleAmount: medicalPaid },
   };
   const rawGrant = grant(`cedar-plan-credit:${key}`, "23.07");
   if (rawGrant.funding.kind !== "employer_grant") throw new Error("Expected a separate employer-funded plan original");
   const contribution = { ...rawGrant.contribution, ...scope, effectiveAt: date("2026-01-01") };
   const history: FsaRequest = { ...seed.request, plan, receipts: [receipt],
+    payroll: [{ ...contribution, status: "previously_posted", postingRef: rawGrant.funding.grantId }],
     historyEvidence: evidence("health_fsa_complete_history", planKey),
   };
   const opening = { ...history, receipts: [], payroll: [], evaluatedAt: date("2026-01-01"), historyThrough: date("2026-01-01") };
@@ -137,9 +143,22 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
 
 export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2, lane = "engine") {
   const key = `${mode}:${months}:${lane}`;
-  const f = scenario(`health:${key}`, uuid(8900 + months), { months, treasury: false, ssa: false });
+  const base = scenario(`health:${key}`, uuid(8900 + months), { months, treasury: false, ssa: false });
+  const modelWithResidence: PersonalDraft = { ...base.model, objects: { ...base.model.objects,
+    Person: objects(base.model, "Person").map(person => ({
+      ...person,
+      residence_jurisdiction_periods: [{ state_jurisdiction: "US:NY", local_jurisdiction: "US:NY:NYC",
+        effective_date: "2026-01-01" }],
+    })),
+  } };
+  const model = (months > 12 ? [2026, 2027] : [2026]).reduce((draft, taxYear) =>
+    recordAnnualFinancialFact(draft, { id: uuid(8960 + taxYear - 2026), field: "filingStatus",
+      scope: { householdId: family.household, personId: family.household, taxYear },
+      value: "married_joint", reconciledSources: [], provenance: "observed" }), modelWithResidence);
+  const f = { ...base, model };
   const health = installHealth(key, f.runContext, f.model, f.bank, mode, months > 15);
   const { investments: _investments, liabilities: _liabilities, ...cash } = f.message.request.compiler;
-  const message = f.withCompiler({ ...cash, fsaCashSource: health.selection });
+  const request = { ...f.message.request, compiler: { ...cash, fsaCashSource: health.selection } };
+  const message = { ...f.message, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) };
   return { ...f, health, message, select: () => compileHouseholdKernelForRun(f.model, message.request.compiler, f.runContext) };
 }

@@ -16,12 +16,16 @@ it("separates a zero-net SSA premium, another member's paid Medicare bill and th
   const f = scenario("paid-premiums", uuid(8940), { months: 2, treasury: false, zeroSsa: true });
   const { runContext } = f;
   const { kernel: base, executable } = f.compile();
-  const { book, month } = f.ssa!;
+  const { book, standaloneBank: month } = f.ssa!;
+  if (month === undefined) throw new Error("Expected a separately authored CMS BANK inventory");
   const standalone = month.input.bank.map(({ source }) => {
     const original = book.expectedExpenses.get(source.original.sourceId)!;
     return { ...original.confirmation, householdExpenseSource: source };
   });
   expect(standalone).toHaveLength(1);
+  expect(standalone[0]).toMatchObject({ obligation: { personId: family.retiree, payerId: family.retiree,
+    effectiveAt: date("2026-01-03"), memberObligation: money("41.23") },
+    bank: { householdId: family.household, payerId: family.retiree, accountId: family.personal } });
   const template = premiumTemplate();
   const coverage = template.coverages[0]!;
   const ownPlan = { ...template, householdId: family.household, memberIds: [family.worker], coverages: [{

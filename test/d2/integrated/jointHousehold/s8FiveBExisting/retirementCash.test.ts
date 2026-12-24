@@ -11,7 +11,7 @@ import { fixture as documentaryFixture, input as originalInput, ids as originalI
 import { family } from "./household.js";
 import { scenario } from "./scenario.js";
 
-it("moves a single independently documented pretax IRA amount to the member's own BANK without adding household income or net worth", () => {
+it("limits the opt-in IRA CASH writer to optimized execution pending A4 reference and application admission", () => {
   const f = scenario("ira-cash-only", uuid(8990), { treasury: false, ssa: false });
   const { kernel: base, executable } = f.compile();
   const ira = domainId("account", uuid(8991));
@@ -40,12 +40,26 @@ it("moves a single independently documented pretax IRA amount to the member's ow
   const detail = runHouseholdKernel({ kernel, runContext: f.runContext, resultTier: "detail" });
   const independent = reference({ compiled: kernel.executable, runContext: f.runContext });
   expect(detail.reachedThrough, canonicalSerialize(detail.diagnostics)).toBe(f.runContext.simulationEnd);
-  expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(detail.state));
+  // The non-mixed reference dispatch excludes the opt-in retirement callback.
+  // Compare its entire committed state with the executable without that
+  // attachment so this readiness test cannot hide a partial transfer.
+  expect(base.executable.participants?.some(p => p.portableCodec === "d2-retirement-cash/v1")).toBe(false);
+  expect(kernel.executable.participants).toContainEqual(expect.objectContaining({ portableCodec: "d2-retirement-cash/v1" }));
+  const unselected = reference({ compiled: { ...base.executable, reconciledOpeningState: state }, runContext: f.runContext });
+  expect(independent.reachedThrough).toBe(f.runContext.simulationEnd);
+  expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(unselected.state));
+  expect(independent.state.accounts[ira]?.cash).toEqual(money("1000"));
+  expect(independent.state.accounts[family.personal]?.cash).toEqual(money("42.06"));
+  expect(independent.periods.flatMap(period => period.transactions).map(tx => tx.id)).not.toContain(withdrawal.operationId);
+  expect(independent.state.identities.postedTransactionIds).not.toContain(withdrawal.operationId);
+  expect(independent.state.retirementDistributionAllocations).toBeUndefined();
+  expect(independent.outputCapabilities?.retirementCashTransfer).toBeUndefined();
   expect(detail.state.accounts[ira]?.cash).toEqual(money("868.73"));
   expect(detail.state.accounts[family.personal]?.cash).toEqual(money("173.33"));
   expect(detail.state.accounts[family.checking]?.cash).toEqual(money("1123.50"));
   expect(detail.periods[0]!.netWorth).toEqual(money("2202.72"));
   expect(detail.periods[0]!.statements.income).toEqual(money("739.47"));
+  expect(detail.state.identities.postedTransactionIds.filter(id => id === withdrawal.operationId)).toHaveLength(1);
   const tx = detail.periods[0]!.transactions.find(t => t.id === withdrawal.operationId);
   expect(tx?.legs.filter(leg => leg.type === "cash").map(leg => [leg.type, leg.posting, leg.accountId, leg.amount.amount.toString()])).toEqual([
     ["cash", "debit", family.personal, "131.27"], ["cash", "credit", ira, "131.27"],

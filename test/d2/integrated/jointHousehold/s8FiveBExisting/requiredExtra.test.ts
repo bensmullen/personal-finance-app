@@ -79,6 +79,22 @@ it.each([
   expect(actual.state.accounts[account]?.cash).toEqual(money(final));
   expect(actual.state.accounts[family.personal]?.cash).toEqual(money("42.06"));
   const debits = actual.periods[0]!.transactions.flatMap(tx => tx.legs.filter(leg => leg.type === "cash" && leg.posting === "credit")
-    .map(leg => [tx.date, leg.amount.amount.toString()]));
-  expect(debits).toEqual([...(required ? [[installmentAt, "100"]] : []), ...(extra ? [[installmentAt, "0.37"]] : [])]);
+    .map(leg => ({ type: tx.type, date: tx.date, accountId: leg.accountId, amount: leg.amount })));
+  const expected = [
+    ...(required ? [{ type: "auto_loan_principal_payment", date: installmentAt, accountId: account, amount: money("100") }] : []),
+    ...(extra ? [{ type: "auto_loan_extra_principal", date: installmentAt, accountId: account, amount: money("0.37") }] : []),
+  ];
+  expect(debits).toHaveLength(expected.length);
+  for (const row of expected) expect(debits).toContainEqual(row);
+
+  // With $100.36 at the debit instant either operation fits by itself, but
+  // funding the $0.37 extra first would leave the mandatory claim unpaid.
+  const dueId = `obligation:auto_loan-principal:${loan.id}:${installmentAt}`;
+  expect(actual.state.obligations[dueId]).toMatchObject({ economicOwnerId: family.worker, balanceEntityId: liabilityId,
+    originalAmount: money("100"), outstandingAmount: money(required ? "0" : "100"),
+    settlementIds: required ? [`settlement:${dueId}:${installmentAt}`] : [] });
+  const extraClaim = actual.state.obligations[`right:extra-principal:${extraId}:${installmentAt}`];
+  if (extra) expect(extraClaim).toMatchObject({ originalAmount: money("0.37"), outstandingAmount: money("0"),
+    settlementIds: [`settlement:right:extra-principal:${extraId}:${installmentAt}`] });
+  else expect(extraClaim).toBeUndefined();
 }, 30_000);

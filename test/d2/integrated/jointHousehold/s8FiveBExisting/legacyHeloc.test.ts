@@ -66,30 +66,56 @@ function scopedOriginal<T>(value: T, count: number): T {
   return visit(value) as T;
 }
 
+function legacyFixture(count: number) {
+  const { periods, end } = horizon(count + 1);
+  const runContext = createRunContext({ runId: runId(uuid(8950 + count)), scenarioId: scenarioId(family.scenario),
+    asOf: at(end), dataCutoff: at(end), simulationStart: at(start), simulationEnd: at(end), baseCurrency: USD });
+  const pairs = scopedOriginal(documents(count, true), count);
+  const sourceIds = pairs.map(({ issuer, bank }) => {
+    issuers.set(issuer.sourceId, issuer);
+    debits.set(bank.id, bank);
+    return issuer.sourceId;
+  });
+  const state = createAuthoritativeState({
+    accounts: {
+      [family.checking]: { id: family.checking, kind: "checking", ownerId: family.household, cash: money("421.19") },
+      [family.personal]: { id: family.personal, kind: "checking", ownerId: family.retiree, cash: money("500") },
+    },
+    liabilities: { [principalId]: { id: principalId, balance: money("1000") },
+      [chargeId]: { id: chargeId, balance: money("0") } },
+  });
+  const base = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: {},
+    executionMonths: count + 1, scenarioIdentity: family.scenario, scenarioBindings: {} }, runContext.simulationStart);
+  return { kernel: attachHelocServicing(base, { sourceIds }), pairs, periods, runContext, state };
+}
+
+it("posts the opted-in legacy HELOC originals through optimized execution and exposes the reference selection gap", () => {
+  const { kernel, runContext, state } = legacyFixture(1);
+  const independent = reference({ compiled: kernel.executable, runContext });
+  expect(kernel.executable.participants).toContainEqual(expect.objectContaining({ portableCodec: "d2-heloc-servicing/v1" }));
+  expect(independent.reachedThrough).toBe(runContext.simulationEnd);
+  expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(state));
+  expect(independent.periods.flatMap(period => period.transactions)).toEqual([]);
+  expect(independent.state.d2SettlementReceipts).toBeUndefined();
+  expect(independent.state.accounts[family.personal]?.cash).toEqual(money("500"));
+  expect(independent.state.liabilities[principalId]?.balance).toEqual(money("1000"));
+
+  const summary = runHouseholdKernel({ kernel, runContext });
+  const detail = runHouseholdKernel({ kernel, runContext, resultTier: "detail" });
+  expect(detail.reachedThrough, canonicalSerialize(detail.diagnostics)).toBe(runContext.simulationEnd);
+  expect(canonicalSerialize(detail.state)).toBe(canonicalSerialize(summary.state));
+  expect(detail.state.accounts[family.personal]?.cash).toEqual(money("489"));
+  expect(detail.state.liabilities[principalId]?.balance).toEqual(money("990"));
+  const paid = detail.periods.at(-1)!.transactions;
+  expect(paid.find(tx => tx.type === "heloc_service")?.legs.find(leg => leg.type === "cash")?.amount).toEqual(money("11"));
+  expect(paid.find(tx => tx.type === "heloc_interest")?.legs.find(leg => leg.type === "expense")?.amount).toEqual(money("1"));
+}, 30_000);
+
 it("accounts for legacy cumulative issuer history and bounds avoidable 1/12/24 service and archive work", () => {
   const measures = ([
     [1, 0, "489", "990", "1"], [12, 66, "368", "880", "12"], [24, 276, "236", "760", "24"],
   ] as const).map(([count, offeredRows, bank, principal, expense]) => {
-    const { periods, end } = horizon(count + 1);
-    const runContext = createRunContext({ runId: runId(uuid(8950 + count)), scenarioId: scenarioId(family.scenario),
-      asOf: at(end), dataCutoff: at(end), simulationStart: at(start), simulationEnd: at(end), baseCurrency: USD });
-    const pairs = scopedOriginal(documents(count, true), count);
-    const sourceIds = pairs.map(({ issuer, bank }) => {
-      issuers.set(issuer.sourceId, issuer);
-      debits.set(bank.id, bank);
-      return issuer.sourceId;
-    });
-    const state = createAuthoritativeState({
-      accounts: {
-        [family.checking]: { id: family.checking, kind: "checking", ownerId: family.household, cash: money("421.19") },
-        [family.personal]: { id: family.personal, kind: "checking", ownerId: family.retiree, cash: money("500") },
-      },
-      liabilities: { [principalId]: { id: principalId, balance: money("1000") },
-        [chargeId]: { id: chargeId, balance: money("0") } },
-    });
-    const base = compileHouseholdKernel({ reconciledOpeningState: state, reconciledPrimitiveState: {},
-      executionMonths: count + 1, scenarioIdentity: family.scenario, scenarioBindings: {} }, runContext.simulationStart);
-    const kernel = attachHelocServicing(base, { sourceIds });
+    const { kernel, pairs, periods, runContext } = legacyFixture(count);
     work.reset();
     historyRowsRead = 0;
     consumedRows = 0;
@@ -121,13 +147,6 @@ it("accounts for legacy cumulative issuer history and bounds avoidable 1/12/24 s
     const terminal = replayHouseholdForecastWindow(cold, periods.at(-1)!);
     expect(canonicalSerialize(terminal.state)).toBe(canonicalSerialize(summary.state));
     const coldWork = work.snapshot(), coldRowsRead = historyRowsRead;
-    if (count === 1) {
-      const independent = reference({ compiled: kernel.executable, runContext });
-      expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(summary.state));
-      const paid = independent.periods.at(-1)!.transactions;
-      expect(paid.find(tx => tx.type === "heloc_service")?.legs.find(leg => leg.type === "cash")?.amount).toEqual(money("11"));
-      expect(paid.find(tx => tx.type === "heloc_interest")?.legs.find(leg => leg.type === "expense")?.amount).toEqual(money("1"));
-    }
     const result = { count, intrinsicRows, baselineRowsRead, baselineRowsConsumed, baselineConsumedBytes, coldRowsRead,
       coldRowsConsumed: consumedRows, coldConsumedBytes: consumedRowBytes, baseline, coldWork, archiveBytes: bytes(archive),
       claimBytes: bytes(summary.state.obligations), receiptBytes: bytes(summary.state.d2SettlementReceipts),

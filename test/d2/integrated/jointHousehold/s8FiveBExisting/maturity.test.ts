@@ -29,7 +29,7 @@ it("posts deflation, coupon, and the original-par maturity floor once while reta
   if (posted.status !== "committed") throw new Error(posted.code);
   expect(posted.event.effects.map(row => [row.kind, row.cashDelta.amount.toString(), row.assetDelta.amount.toString(),
     row.netWorthDelta.amount.toString()])).toEqual([
-    ["indexation", "0", "-157.5", "-157.5"], ["coupon", "9.43", "0", "9.43"], ["maturity", "1000", "-942.5", "57.5"],
+    ["indexation", "0", "-157.5", "-157.5"], ["computed_coupon", "9.43", "0", "9.43"], ["maturity", "1000", "-942.5", "57.5"],
   ]);
   expect(posted.event.effects[2]!.taxCharacter).toEqual([]);
   expect(posted.event.coverage.some(row => row.affectedOutput.includes("tax") && row.coverage === "incomplete")).toBe(true);

@@ -102,10 +102,25 @@ function authorSocialSecurity(identity: string, months: number, zero: boolean) {
   const month = book.author("2026-01", [{
     elected: ["part_b"], ssaParts: ["part_b"], gross: zero ? "91.37" : "1277.81",
     base: { part_b: "91.37" }, surcharge: { b: "0", d: "0" }, taxWithholding: zero ? "0" : "28.14",
-  }, { award: false, elected: ["part_a"], base: { part_a: "41.23" } }], undefined, () => family.benefitBank);
+  }], undefined, () => family.benefitBank);
+  // Author the retiree's exclusive BANK request before deriving and signing
+  // its expense. The first slot supplies the roster index only.
+  const standaloneBank = zero ? book.author("2026-01", [
+    { award: false, elected: [] }, { award: false, elected: ["part_a"], base: { part_a: "41.23" } },
+  ], request => ({
+    ...request,
+    premiums: { ...request.premiums, memberIds: [family.retiree],
+      coverages: request.premiums.coverages.filter(row => row.memberIds.includes(family.retiree)),
+      coordination: request.premiums.coordination.filter(row => row.memberId === family.retiree) },
+    // Part A has an original base premium and no B/D IRMAA inputs to consume.
+    irmaa: { ...request.irmaa, personIds: [family.retiree],
+      enrollments: [], histories: [], rules: [], overrides: [] },
+    inventories: request.inventories.filter(row => row.personId === family.retiree),
+    banks: request.banks.filter(row => row.accountId === family.personal),
+  })) : undefined;
   book.install();
   const ssa = month.input.ssa.map(({ paymentClaimId, ...address }) => ({
     ...address, eventId: `ssa-medicare:${paymentClaimId}`, personId: family.worker, eventAt: at("2026-01-15"),
   }));
-  return { book, month, ssa, identity, months, zero };
+  return { book, month, standaloneBank, ssa, identity, months, zero };
 }
