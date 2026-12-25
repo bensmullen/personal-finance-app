@@ -460,8 +460,10 @@ permission, mandatory trace download, or additional CI job. Reuse available
 diagnostic artifacts and cite compact evidence in the existing implementation
 issue. If distinct independent work genuinely needs separate authorization,
 resolve that ownership with the PM **before** a partial handoff; never silently
-exclude a known failed gate. Codex still performs one scoped implementation
-push and stops without CI monitoring (AL-003).
+exclude a known failed gate. Codex follows its ORIGINAL V3's active continuation entitlement. Before a qualified,
+explicitly opted-in native CI loop, the existing hook closes the task after
+one scoped publication and reviewer-owned CI handoff; retired AL-003 is not
+an authority to poll CI or restart independently.
 
 The brief should be as short as the task allows. Complexity belongs in the
 semantic decisions themselves, not in mandatory envelope ceremony.
@@ -669,8 +671,11 @@ use a fresh operator-bootstrap worktree plus authorized task only after proving
 clean/synchronized Git state. This follows candidate #217; candidate #134's
 preflight review and both candidates' independent ChatGPT curation remain
 separate from #218's FRAMEWORK_RELIABILITY stage. No dependency on #218 is added
-to U1B #181 or D2. Keep AL-002 authority compact, end after one push without CI
-polling (AL-003), and retain independent E2E flows/all four shards (AL-004).
+to U1B #181 or D2. Keep AL-002 authority compact and retain independent E2E flows/all four
+shards (AL-004). AL-003 is retired as a blanket rule; until a task has an
+independently qualified native CI continuation opt-in, its current V3 Stop
+still ends its grant after the authorized publication, with CI handled by
+the independent reviewer.
 
 UserPromptSubmit, PreToolUse and Stop serialize through one per-worktree OS
 `flock` on `policy.lock`. A collision retries every 50ms for at most 1.5 seconds
@@ -810,6 +815,16 @@ never repair a closed-session refusal by editing receipts or reusing the old GUI
 folder merely because its name resembles the recovery folder.
 This keeps fail-closed scope/ownership enforcement; there is no implicit
 interactive task-grant widening or hidden PM approval within a Codex turn.
+
+**Temporary local-verification pause (PM, 2026-12-25):** Codex must
+not attempt the formerly optional local verifier, Node diagnostic, tests,
+typecheck, build or substitute runners until specifically reauthorized.
+Reviewer handoffs must not ask Codex to "try the bounded verifier" or
+discover Node; report `LOCAL_VERIFICATION=PAUSED_BY_PM` and rely on
+independent exact-head GitHub CI. This does NOT suspend actual operator
+read-only worktree/upstream/receipt/live-V3 `PREFLIGHT_OK` or source review.
+Existing historical optional-preflight failure handling below applies only
+to failures observed before this pause or after explicit reauthorization.
 
 **Preflight / hook fault handling (mandatory):** Treat optional preflight as
 non-essential to implementation authorization. A failed or unavailable

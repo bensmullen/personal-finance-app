@@ -14,10 +14,32 @@ failure classes, reports npm/TypeScript/Vitest presence, and never installs,
 runs tests, writes files or touches verification reservations. No environment
 paths, stdout/stderr contents, secret variables or receipt identifiers are
 reported. It is never a second local verification attempt or PASS evidence.
+## Temporary PM override — Codex local verification PAUSED (2026-12-25)
+
+**Effective immediately as PM direction, pending merge of governance PR #480:**
+Codex must NOT invoke or even attempt the formerly optional
+`limited-local-verification-launcher.py`, direct Node verifier,
+`node-environment-diagnostic.py`, local typecheck, test, build, validator,
+E2E, benchmark, server or package install, nor probe for Node 22 or use
+equivalent wrappers. No verification slot/reservation should be consumed.
+Report `LOCAL_VERIFICATION=PAUSED_BY_PM`, not PASS/SKIP. The existing detailed
+launcher/retry rules below are **dormant historical contracts** until explicit
+PM reauthorization; they do not grant permission despite their historical
+"may invoke" wording. If a previously observed authenticated FAIL exists,
+preserve and disclose it, never silently clear it.
+
+The actual operator's **read-only** Git/worktree/upstream/receipt/V3
+`PREFLIGHT_OK` remains mandatory and is NOT local test verification.
+Read-only source inspection is permitted. GitHub Actions remains the full
+selected exact-head test authority; independently accepted financial
+oracles/replay/worker and PM UAT are unchanged. This is a policy pause, not
+a safety-hook bypass or automatic CI continuation entitlement.
+
 ## 1. Responsibility boundary
 
-Codex implementation and repair turns may optionally use the sole audited
-bounded helper after #218 merges (PM approval 2026-10-21):
+**Historical verifier specification (currently suspended by PM):**
+Codex implementation and repair turns previously could use the sole audited
+bounded helper after #218 merged (PM approval 2026-10-21):
 `python3 tools/codex/limited-local-verification-launcher.py`, optionally
 followed by one directly affected tracked `test/name.test.ts`. The legacy
 exact `node tools/codex/limited-local-verification.mjs` invocation is still
@@ -448,11 +470,17 @@ This prevention implements the bounded static-check direction in candidate
 [#134](https://github.com/bensmullen/personal-finance-app/issues/134) and ownership
 direction in [#217](https://github.com/bensmullen/personal-finance-app/issues/217).
 ChatGPT reviews #134's state after merged green evidence; candidate curation and
-the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies
-compact, AL-003 requires one push then end without CI supervision, and AL-004
-preserves independent acceptance flows plus holistic integration coverage.
+the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies compact and AL-004 preserves independent
+acceptance flows plus holistic integration coverage. AL-003 is RETIRED as a
+universal prohibition on post-publication native continuation. Until a given
+ORIGINAL V3 has a qualified and explicitly opted-in native CI/review loop,
+existing Stop hooks still close its grant after publication and the independent
+reviewer owns exact-head CI and repair handoffs.
 
-**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. Existing local preflight limits and AL-003 for all other tasks, including #466, remain authoritative.
+**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. The PM's local-verification pause takes precedence over the older optional preflight. Non-opted-in tasks still
+use the current one-publication Stop and independent CI handoff; the retirement
+of AL-003 grants no default polling privilege. The custom #466 pilot remains
+paused under #362.
 
 **Receipt integrity:** `save_state()` publishes one hash-bound latest receipt;
 Stop compares that receipt's authorization with the current turn. Previously
