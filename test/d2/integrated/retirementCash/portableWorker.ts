@@ -26,11 +26,11 @@ if (ordinary !== undefined) {
       const fixture = family === "ira_backdoor" ? backdoorModel(months) : conversionModel(months);
       withdrawSource = () => { conversionBooks.delete(fixture.run.runId); };
     } else if (family === "education_cash_after_roth") {
-      const { cashAfterRoth, cashBooks, rothBooks, trusteeTransfer } = await import("../retirementLifecycle/educationFixture.js");
-      const transfer = trusteeTransfer();
+      const { cashBooks, educationCashAfterRothModel, rothBooks } = await import("../retirementLifecycle/educationFixture.js");
+      const { transfer, cash } = educationCashAfterRothModel(months);
       const runId = transfer.f.context.runId;
       rothBooks.set(runId, transfer.document.ports);
-      cashBooks.set(runId, cashAfterRoth(transfer).document.ports);
+      cashBooks.set(runId, cash.document.ports);
       withdrawSource = () => { cashBooks.delete(runId); };
     } else ordinaryHouseholdModel(months);
   }

@@ -1,4 +1,7 @@
 import { domainId } from "../../../../src/identity/index.js";
+import { createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
+import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import type { JsonValue, PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { createAuthoritativeState, type AuthoritativeState } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
@@ -51,10 +54,16 @@ export function withdrawal(kind: "qualified_distribution" | "nonqualified_distri
   return { document, f, selection: { scenarioId: f.context.scenarioId, identity, event, originals } };
 }
 
-export function trusteeTransfer() {
+export function trusteeTransfer(months = 1, priorRegularContribution = true) {
   const request = replaceIds(makeRothRequest("physical"), { "hh-physical": household, "parent-physical": parent, "child-physical": child,
     "container-physical": plan, "cash-physical": source, "holding-physical": holding, "roth-physical": roth });
-  const document = makeRoth(request);
+  // The ordinary model has a January 1 opening with no same-year IRA usage.
+  // The direct-state tests separately exercise reconciliation of prior usage.
+  const document = makeRoth(priorRegularContribution ? request : { ...request,
+    annualCapacity: { ...request.annualCapacity, used: money("0") },
+    compensationCapacity: { ...request.compensationCapacity, used: money("0") },
+    usage: { ...request.usage, entries: request.usage.entries.filter(entry => entry.kind !== "regular_ira_contribution") },
+  });
   document.originals.trustee = { ...document.originals.trustee, payload: { ...document.originals.trustee.payload,
     allocation: [{ lotId: "old-physical", basisId: "old-basis-physical", basis: money("280.00"), earnings: money("70.01") }] } };
   document.originals.law = { ...document.originals.law, payload: { ...document.originals.law.payload, allocation: "signed_eligible_lot_amounts" } };
@@ -62,11 +71,48 @@ export function trusteeTransfer() {
     trustee: { ...document.binding.originals.trustee, digest: rothOriginalDigest(document.originals.trustee) },
     law: { ...document.binding.originals.law, digest: rothOriginalDigest(document.originals.law) } } };
   const state = opening("900", "100.05");
-  state.contributions = { "regular-physical": { id: "regular-physical", source: "opening", personId: child,
+  if (priorRegularContribution) state.contributions = { "regular-physical": { id: "regular-physical", source: "opening", personId: child,
     at: instant("2026-01-05T00:00:00.000Z"), accountId: roth, character: "roth_ira", amount: money("100.02"),
     buckets: [{ identity: `person:${child}:ira_shared:2026`, amount: money("100.02"), annualLimit: money("450.03"), ruleIds: ["ira_annual"] }] } };
-  const f = createKernel(1, state, "2026-01");
+  const f = createKernel(months, state, "2026-01");
   return { document, f, selection: { scenarioId: f.context.scenarioId, binding } };
+}
+
+export function educationCashAfterRothModel(months = 1) {
+  const transfer = trusteeTransfer(months, false), cash = cashAfterRoth(transfer);
+  const { context } = transfer.f;
+  const draft = createSyntheticPersonalDraft();
+  const row = (collection: string) => (draft.objects[collection] as readonly Readonly<Record<string, JsonValue>>[])[0]!;
+  const account = (id: string, owner: string, accountType: string, balance: string, taxTreatment: string) => ({
+    ...row("Account"), account_id: id, owner_id: owner, account_type: accountType,
+    opening_date: "2026-01-01", opening_balance: balance, tax_treatment: taxTreatment,
+  });
+  const model: PortableModelEnvelope = { ...draft, objects: { ...draft.objects,
+    Household: [{ ...row("Household"), household_id: household, household_type: "family", members: [parent, child] }],
+    Person: [
+      { ...row("Person"), person_id: parent, household_id: household },
+      { ...row("Person"), person_id: child, household_id: household, date_of_birth: "2004-01-01" },
+    ],
+    Account: [
+      account(bank, parent, "checking", "50.01", "taxable"),
+      account(source, parent, "529", "900", "tax_free"),
+      account(plan, parent, "529", "0", "tax_free"),
+      account(roth, child, "roth_ira", "100.02", "tax_free"),
+    ],
+    Investment: [{ ...row("Investment"), investment_id: holding, account_id: plan, quantity: "1",
+      price: "100.05", market_value: "100.05", return_model_id: null }],
+    Scenario: [{ ...row("Scenario"), scenario_id: context.scenarioId, assumption_ids: [], event_ids: [] }],
+    Income: [], Expense: [], Asset: [], Liability: [], Insurance: [], Assumption: [], PrimitiveInstance: [],
+  } };
+  const request = createHouseholdForecastRequest({
+    baseCurrency: "USD", asOf: "2026-01-28", dataCutoff: "2026-01-28", simulationStart: "2026-01-01",
+    simulationEnd: context.simulationEnd.slice(0, 10), selectedRootScenarioId: context.scenarioId,
+    sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: bank,
+    investmentExecutionOwnerId: parent, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
+    liabilityExecutionOwnerId: parent, liabilityExecutionProfiles: [], retirementBindings: [],
+    educationCashSource: cash.selection, educationRothSource: transfer.selection,
+  }, context.runId);
+  return { model, request, transfer, cash };
 }
 
 export function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false) {

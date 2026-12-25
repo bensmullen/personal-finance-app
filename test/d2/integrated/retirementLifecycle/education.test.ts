@@ -4,25 +4,27 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
+import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { domainId } from "../../../../src/identity/index.js";
-import { calculationTraceId } from "../../../../src/lineage/index.js";
 import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically,
   observeAuthoritativeSourceHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { createObligation } from "../../../../src/semantics/index.js";
 import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
-import { money, type Money } from "../../../../src/values/index.js";
+import { money } from "../../../../src/values/index.js";
 import { createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
 import { createEducationRothParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { applyHouseholdExecutionOverlay, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
-import { createPortableHouseholdReplayArtifact, restorePortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
+import { createPortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import type { EvidenceWorkerRequest, EvidenceWorkerResponse } from "../../../../ui/forecast/protocol.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { replace } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
-import { bank, cashAfterRoth, cashBooks, child, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
+import { bank, cashAfterRoth, cashBooks, child, educationCashAfterRothModel, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
 
 describe("Independently sourced 529 physical lifecycle", () => {
   it.each([{ kind: "qualified_distribution", taxable: "0" }, { kind: "nonqualified_distribution", taxable: "400.01" }] as const)(
@@ -184,15 +186,7 @@ describe("Independently sourced 529 physical lifecycle", () => {
       expect(canonicalSerialize(createAuthoritativeState(actual.state))).toBe(canonicalSerialize(actual.state));
       const summary = runHouseholdKernel({ kernel, runContext: f.context });
       expect(summary.state).toEqual(actual.state);
-      const artifact = createPortableHouseholdReplayArtifact(summary);
-      const transported = JSON.parse(JSON.stringify(artifact));
-      expect(artifact.encoded).not.toContain("RAW_ORIGINAL_MARKER");
-      const restored = restorePortableHouseholdReplayArtifact(transported);
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const replay = replayHouseholdForecastWindow(restored, f.period);
-        expect(replay.state).toEqual(actual.state);
-        expect(replay.periods[0]!.transactions).toEqual(actual.periods[0]!.transactions);
-      }
+      expect(() => createPortableHouseholdReplayArtifact(summary)).toThrow(/independent authored model is required/);
       const prefix = createAuthoritativeState(f.state);
       const opening = canonicalSerialize(prefix);
       expect(() => applyEducationCashAtomically(prefix, cash.selection, f.context)).toThrow(/plan cash frontier/);
@@ -211,50 +205,57 @@ describe("Independently sourced 529 physical lifecycle", () => {
       expect(canonicalSerialize(prefix)).toBe(before);
       cashBooks.set(f.context.runId, { ...cash.document.ports, trustee: () => ({ ...cash.document.originals.trustee, status: "withdrawn" }) });
       expect(() => applyEducationCashAtomically(prefix, cash.selection, f.context)).toThrow(/ORIGINAL_UNAVAILABLE/);
-      expect(() => restorePortableHouseholdReplayArtifact(transported)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
-      expect(() => restorePortableHouseholdReplayArtifact({ ...transported })).toThrow(/portable checkpoint evidence is invalid or unavailable/);
       expect(canonicalSerialize(prefix)).toBe(before);
     } finally { cashBooks.delete(f.context.runId); rothBooks.delete(f.context.runId); }
   });
 
   it("releases both 529 movements from a freshly registered worker and detects withdrawal after projection", () => {
-    const transfer = trusteeTransfer(), { f } = transfer, cash = cashAfterRoth(transfer);
+    const { model, request, transfer, cash } = educationCashAfterRothModel();
+    const { f } = transfer;
     const directory = mkdtempSync(join(tmpdir(), "pfm-529-replay-"));
     rothBooks.set(f.context.runId, transfer.document.ports);
     cashBooks.set(f.context.runId, cash.document.ports);
     try {
-      const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createEducationRothParticipant(transfer.selection),
-        createEducationCashParticipant(cash.selection)] });
-      const forecast = runHouseholdKernel({ kernel, runContext: f.context });
-      expect(forecast.periods, JSON.stringify(forecast.diagnostics)).toHaveLength(1);
-      const basis = createPortableHouseholdReplayArtifact(forecast);
-      const period = forecast.periods[0]!;
-      const { start, end } = period.period;
-      const fingerprint = calculationTraceId(`household:replay:${forecast.runMetadata.inputFingerprint}:${start}:${end}`);
-      const dto = (value: Money) => ({ amount: value.amount.toString(), currency: value.currency.code });
-      const zero = dto(money("0"));
-      const model = createSyntheticPersonalDraft();
-      const request: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 1, fingerprint, startIndex: 0, liabilityId: "",
-        points: [{ periodStart: start, periodEnd: end, cash: dto(period.cash), netWorth: dto(period.netWorth),
-          investmentValue: dto(period.investmentValue), assets: dto(period.assets), totalAssets: dto(period.assets),
-          liabilities: dto(period.liabilities), totalLiabilities: dto(period.liabilities), debtPrincipalReduction: zero,
-          statementIncome: dto(period.statements.income), statementExpenses: dto(period.statements.expenses), gains: dto(period.statements.gains),
-          operatingCashFlow: dto(period.statements.operatingCashFlow), investingCashFlow: dto(period.statements.investingCashFlow),
-          financingCashFlow: dto(period.statements.financingCashFlow), investmentContributionPrincipal: zero, fees: zero, unrealizedGain: zero,
-          debtBalances: [], liquidityShortfalls: [], traceIds: [fingerprint], traceRefs: [{ traceId: fingerprint, replayArtifact: { start, end } }],
-        }],
-        source: { basis, model: { ...model, objects: { ...model.objects, Insurance: [] } } },
+      const baseline: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 3, model, request,
+        fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: {
+          runId: request.runIdentity, dataClassification: "synthetic", executionLocation: "browser_worker", cacheState: "miss", modelCounts: {},
+        },
       };
-      const { source: _source, ...repeat } = request;
+      const result = executeForecastWorkerRequest(baseline, { now: () => 0 });
+      if (result.outcome !== "result" || !("scope" in result.result) || result.result.status === "unavailable") throw new Error(JSON.stringify(result));
+      expect(result.result.points).toHaveLength(1);
+      const point = result.result.points[0]!, basis = householdEvidenceProof(result.result.points)!;
+      expect(point.netWorth.amount).toBe("1150.08");
+      expect(basis.encoded).not.toContain("RAW_ORIGINAL_MARKER");
+      const transported = structuredClone(basis);
+      expect(() => restoreHouseholdForecastEvidence(transported)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
+      const restored = restoreHouseholdForecastEvidence(transported, model);
+      const differentModel = { ...model, objects: { ...model.objects, Investment: [] } };
+      expect(() => restoreHouseholdForecastEvidence(transported, differentModel)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
+      const frozen = reference({ compiled: restored.replay.kernel.executable, runContext: restored.replay.runContext });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const replay = replayHouseholdForecastWindow(restoreHouseholdForecastEvidence(transported, model), f.period);
+        expect(replay.state).toEqual(frozen.state);
+        expect(replay.periods[0]!.transactions).toEqual(frozen.periods[0]!.transactions);
+        expect(replay.state.accounts[source]!.cash).toEqual(money("448.96"));
+        expect(replay.state.accounts[bank]!.cash).toEqual(money("151.04"));
+        expect(replay.state.accounts[roth]!.cash).toEqual(money("450.03"));
+      }
+      const fingerprint = point.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId;
+      const evidence: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 1, fingerprint, startIndex: 0, liabilityId: "",
+        points: [point], source: { basis, model,
+          ...(result.result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.result.diagnosticCatalogs }),
+        },
+      };
       const file = join(directory, "payload.json");
-      writeFileSync(file, JSON.stringify({ family: "education_cash_after_roth", revokeOnProjectedRequestId: 2,
-        requests: [request, { ...repeat, requestId: 2 }] }));
+      writeFileSync(file, JSON.stringify({ family: "education_cash_after_roth", months: 1, revokeOnProjectedRequestId: 2,
+        requests: [evidence, baseline, { ...evidence, requestId: 2 }] }));
       const processResult = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
         fileURLToPath(new URL("../retirementCash/portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
         env: { ...process.env, PFM_RETIREMENT_CASH_TEST_PAYLOAD: file, PFM_ORDINARY_RETIREMENT_WORKER: "present" } });
       expect(processResult.error).toBeUndefined();
       expect(processResult.status, processResult.stderr).toBe(0);
-      const replies: EvidenceWorkerResponse[] = JSON.parse(processResult.stdout);
+      const replies: (EvidenceWorkerResponse | ForecastWorkerResponse)[] = JSON.parse(processResult.stdout);
       const milestones = replies.flatMap(reply => reply.requestId === 1 && reply.outcome === "progress" &&
         ["received", "source_bound", "restored", "projected"].includes(reply.phase) ? [reply.phase] : []);
       expect(milestones).toEqual(["received", "source_bound", "restored", "projected"]);
@@ -263,9 +264,13 @@ describe("Independently sourced 529 physical lifecycle", () => {
           { kind: "roth_trustee_transfer", gross: "350.01", basisRecovered: "280" },
           { kind: "nonqualified_distribution", gross: "101.03", basisRecovered: "80.83", federalTaxableEarnings: "20.2" },
         ] } },
+        { requestId: 3, outcome: "result", result: { requiresRetirementCashSourceObservation: true } },
         { requestId: 2, outcome: "error", sourceIdentityMatched: false },
       ]);
       expect(replies.at(-2)).toMatchObject({ requestId: 2, outcome: "progress", phase: "projected", sourceIdentityMatched: true });
+      cashBooks.delete(f.context.runId);
+      expect(() => restoreHouseholdForecastEvidence(transported, model)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
+      expect(() => restoreHouseholdForecastEvidence({ ...transported }, model)).toThrow(/portable checkpoint evidence is invalid or unavailable/);
     } finally {
       cashBooks.delete(f.context.runId);
       rothBooks.delete(f.context.runId);
