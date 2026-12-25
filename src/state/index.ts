@@ -4636,6 +4636,16 @@ export const requalifyRetirementDistributionHistory = (state: AuthoritativeState
   validateRetirementDistributions(state);
   observeRetirementDistributionSources(state, context, requireObservedSource);
 };
+
+/** Admission for an ordinary raw-custodian movement alongside already posted
+ * native history. Only explicitly enrolled separate historical issuers qualify. */
+export function admitsSeparateRetirementIssuer(record: RetirementDistributionRecord, selectedPublisherId: string): boolean {
+  const publisherId = record.nativeHousehold?.originals[0]?.original.publisherId;
+  const authority = publisherId === undefined ? undefined : retirementPublisherAuthorities.get(publisherId);
+  return publisherId !== selectedPublisherId && authority !== undefined && authority.requiresNativeCashFrontier !== true &&
+    record.distributionKind === "ordinary_cash" && record.allocations.length === 0;
+}
+
 const observeRetirementDistributionSources = (state: AuthoritativeState, context: D2SettlementSourceContext,
   requireObservedSource: boolean): void => {
   if (state.retirementDistributionAllocations === undefined) return;
@@ -5029,6 +5039,8 @@ function checkWorkplaceCashOpening(state: AuthoritativeState, { posting, usages,
           ? (["traditional_401k", "roth_401k", "employer_401k", "after_tax_401k"].includes(entry.character) && original.family !== "401k")
           : original.family !== prior.selection.family || original.sponsorId !== prior.sponsorId ||
             original.claimId !== prior.claimId || original.sourceReferenceId !== prior.fundingSourceReferenceId ||
+            original.fundingPublisherId === undefined ||
+            !prior.selection.pins.some(pin => pin.role === "funding" && pin.publisherId === original.fundingPublisherId) ||
             !prior.scopes.some(used => used.sourceKey === scope.sourceKey && used.identity === scope.identity));
     }) ||
       !local.reduce((sum, { bucket }) => sum.plus(bucket.amount), Money.zero(posting.amount.currency)).equals(scope.prior))

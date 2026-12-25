@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { domainId } from "../../../../src/identity/index.js";
-import { applyIraConversionAtomically, createAuthoritativeState } from "../../../../src/state/index.js";
+import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
+import { applyIraConversionAtomically, createAuthoritativeState, taxBalanceIds } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { USD, money } from "../../../../src/values/index.js";
 import { createRunContext } from "../../../../src/simulation/run.js";
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
+import { createHouseholdTaxParticipant } from "../../../../src/simulation/tax/participant.js";
 import { compileHouseholdProjection } from "../../../../src/application/compiler/householdProjection.js";
 import { objects } from "../../../../src/application/compiler/shared.js";
 import { iraConversionDigest } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversion.js";
@@ -13,6 +15,7 @@ import { createIraCloseoutParticipant, iraCloseoutDigest, registerIraCloseoutOri
 import { annual, filing, fixture as filings, history, provider, source as annualEvidence } from "../../retirement/conversions/yearChain/fixtures.js";
 import { backdoorModel, conversionBooks, conversionModel, regularIraBooks } from "./conversionFixture.js";
 import { uuid } from "../retirementCash/scenario.js";
+import { taxRule } from "../../../fixtures/t1aTaxRules.js";
 
 function replaceFields<T>(value: T, replacements: Readonly<Record<string, string>>): T {
   if (typeof value === "string") return (replacements[value] ?? value) as T;
@@ -50,10 +53,10 @@ describe("Observed annual IRA basis at the canonical year end", () => {
   });
 
   it.each([
-    { partiallyDeductible: false, recovered: "20.00", taxable: "80.00", carryforward: "180.00" },
-    { partiallyDeductible: true, recovered: "21.60", taxable: "78.40", carryforward: "194.39" },
+    { partiallyDeductible: false, recovered: "20.00", taxable: "80.00", carryforward: "180.00", liability: "8.00" },
+    { partiallyDeductible: true, recovered: "21.60", taxable: "78.40", carryforward: "194.39", liability: "7.12" },
   ])("reconciles a $100 conversion, $taxable taxable and $carryforward carried forward, with closed SEP at zero", ({
-    partiallyDeductible, recovered, taxable, carryforward,
+    partiallyDeductible, recovered, taxable, carryforward, liability,
   }) => {
     const { selection, book } = base;
     const run = { ...base.run, asOf: instant("2040-06-01T00:00:00.000Z"), dataCutoff: instant("2040-06-01T00:00:00.000Z") };
@@ -111,17 +114,46 @@ describe("Observed annual IRA basis at the canonical year end", () => {
       const participant = createIraCloseoutParticipant({ scenarioId: selection.scenarioId, householdId: selection.householdId, personId: selection.personId,
         taxYear: 2026, publisherId: source.publisherId, sourceId: source.sourceId, revisionId: source.revisionId, digest: iraCloseoutDigest(source) });
       const opening = { state, primitiveState: createPrimitiveRuntimeStateStore() };
-      const operation = participant.prepare(context, { start: instant("2026-12-01T00:00:00.000Z"), end: run.simulationEnd }, opening).operations[0]!;
+      const period = { start: instant("2026-12-01T00:00:00.000Z"), end: run.simulationEnd };
+      const operation = participant.prepare(context, period, opening).operations[0]!;
       const actual = operation.execute(opening, new Map());
       const [tax] = actual.facts.taxEconomics!;
       expect(tax?.income.traditionalDistributions).toEqual(money("100"));
       expect(tax?.income.traditionalDistributionBasisRecovered).toEqual(money(recovered));
       expect(tax?.iraCloseout?.remainingBasis).toEqual(money(carryforward));
+      expect(tax?.iraCloseout?.conversionVintages).toEqual([{ transactionId: operationId, effectiveAt,
+        sourceAccountId: from, destinationAccountId: to, taxablePrincipal: money(taxable), nontaxablePrincipal: money(recovered),
+      }]);
       expect(tax?.income.traditionalDistributions.minus(tax.income.traditionalDistributionBasisRecovered)).toEqual(money(taxable));
+      const law = taxRule(19, { jurisdiction: "US:FEDERAL", effectiveFrom: instant("2026-01-01T00:00:00.000Z"), effectiveUntil: run.simulationEnd });
+      const taxOwner = createHouseholdTaxParticipant({ catalog: [{ ...law, income: { ...law.income!, standardDeduction: money("0") } }],
+        ownerId: domainId("household", selection.householdId), filingStatus: "single", incomes: [], eligibility: [], diagnostics: [], payments: [],
+        fundingPolicy: createFundingPolicy({ id: fundingPolicyId("ira-closeout-test"), orderedSources: [{ kind: "cash_account", accountId: bank }],
+          allowPartial: false, insufficientFundsBehavior: "unfunded" }), refundAccountId: bank,
+      });
+      const taxationInput = { ...opening, state: createAuthoritativeState(state), runtime: taxOwner.observe!(operation.descriptor, actual.facts, {}) };
+      const accrue = taxOwner.prepare(context, period, taxationInput, [operation.descriptor]).operations[0]!;
+      const accrued = accrue.execute(taxationInput, new Map());
+      expect(accrued.state.liabilities[taxBalanceIds("US:FEDERAL", "2026").liabilityId]?.balance).toEqual(money(liability));
+      expect(accrued.state.accounts[bank]!.cash).toEqual(state.accounts[bank]!.cash);
       const stale = createAuthoritativeState(state);
       stale.accounts[from]!.cash = money("899.99");
       expect(() => operation.execute({ ...opening, state: stale }, new Map())).toThrow(/year-end value/);
-      source = { ...source, status: "withdrawn" };
+      const original = source;
+      const otherRoth = domainId("account", "90000000-0000-4000-8000-000000000005");
+      const firstRoth = year.accounts.find(account => account.accountId === to)!;
+      source = { ...original, revisionId: "different-roth-original", year: { ...year,
+        accounts: [...year.accounts, { ...firstRoth, accountId: otherRoth,
+          source: { ...firstRoth.source, sourceId: "other-roth-custody", accountId: otherRoth },
+        }],
+        requests: year.requests.map(request => ({ ...request, destinationAccountId: otherRoth })),
+      } };
+      const wrongDestination = createIraCloseoutParticipant({ scenarioId: selection.scenarioId, householdId: selection.householdId,
+        personId: selection.personId, taxYear: 2026, publisherId: source.publisherId, sourceId: source.sourceId,
+        revisionId: source.revisionId, digest: iraCloseoutDigest(source) });
+      const altered = wrongDestination.prepare(context, period, opening).operations[0]!;
+      expect(() => altered.execute(opening, new Map())).toThrow(/Roth destination of the committed journal/);
+      source = { ...original, status: "withdrawn" };
       expect(() => operation.execute(opening, new Map())).toThrow(/authenticated closeout book/);
     } finally { source = undefined; regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
   });

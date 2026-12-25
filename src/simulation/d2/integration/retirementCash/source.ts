@@ -1,7 +1,8 @@
 import { accountingTransactionId } from "../../../../accounting/index.js";
 import { domainId } from "../../../../identity/index.js";
 import { calculationTraceId } from "../../../../lineage/index.js";
-import { registerHouseholdEconomicOriginalAuthority, registerRetirementDistributionSourceAuthority, retirementDistributionSourceFingerprint, retirementDistributionTransaction,
+import { admitsSeparateRetirementIssuer, registerHouseholdEconomicOriginalAuthority, registerRetirementDistributionSourceAuthority,
+  requalifyRetirementDistributionHistory, retirementDistributionSourceFingerprint, retirementDistributionTransaction,
   type AuthoritativeState, type D2SettlementSourceContext, type RetirementDistributionRecord, type RetirementSourceQualification } from "../../../../state/index.js";
 import { civilDate, instant, type Instant } from "../../../../time/index.js";
 import { DecimalAmount, Money, USD } from "../../../../values/index.js";
@@ -181,6 +182,18 @@ export function qualifyRetirementPriorHistory(raw: RetirementRawSource, state: A
     if (!planned.has(record.operationId) && original!.cash.withdrawals.requests.find(r => r.operationId === record.operationId)
       ?.withholding?.instructions.some(i => !raw.cash.withdrawals.usage.authorizationIds.includes(i.authorizationId))) return false;
   }
+  return true;
+}
+
+/** A one-off ordinary withdrawal can use a separately observed opening
+ * journal. It does not reserve capacity or attest recurrence at either issuer. */
+export function qualifySelectedRetirementPriorHistory(state: AuthoritativeState, selection: {
+  readonly householdId: string; readonly operationId: string; readonly eventAt: Instant;
+}, context: D2SettlementSourceContext): boolean {
+  const history = Object.values(state.retirementDistributionAllocations ?? {}).filter(row => row.householdId === selection.householdId);
+  if (history.some(row => row.operationId === selection.operationId || row.effectiveAt >= selection.eventAt ||
+      !admitsSeparateRetirementIssuer(row, rawPublisherId))) return false;
+  if (history.length > 0) requalifyRetirementDistributionHistory(state, context, true);
   return true;
 }
 

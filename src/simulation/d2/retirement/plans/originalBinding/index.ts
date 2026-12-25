@@ -46,8 +46,9 @@ function read(role: OriginalRole, request: BindingRequest, providers: readonly O
   const port = ports[0]!;
   need(["institution", "simulation"].includes(port.environment), "UNAUTHENTICATED_SOURCE");
   const observationCutoff = request.observationCutoff ?? request.dataCutoff;
+  const operationId = role === "funding" || role === "history" ? request.postingOperationId : undefined;
   const query = freeze({ role, householdId: request.householdId, taxYear: request.taxYear,
-    knownAt: observationCutoff, dataCutoff: observationCutoff });
+    knownAt: observationCutoff, dataCutoff: observationCutoff, ...(operationId === undefined ? {} : { operationId }) });
   let book: OriginalInventory;
   try {
     const fetched = port.readOriginals(query);
@@ -132,7 +133,7 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
   const operationsByCapacity = new Map<string, (typeof h.operations)[number][]>();
   for (const o of h.operations) {
     civilDate(o.effectiveAt); exact(o.amount);
-    need([o.operationId, o.claimId, o.sourceReferenceId].every(id) &&
+    need([o.operationId, o.claimId, o.sourceReferenceId].every(id) && (o.fundingPublisherId === undefined || id(o.fundingPublisherId)) &&
       Number(o.effectiveAt.slice(0, 4)) === request.taxYear && o.amount.isPositive() &&
       h.people.some(p => p.personId === o.personId && p.sponsorIds.includes(o.sponsorId)) && families.includes(o.family) &&
       o.capacityKeys.length > 0 && unique(o.capacityKeys) && o.capacityKeys.every(k => capacitiesById.get(k)?.personId === o.personId),
@@ -231,7 +232,9 @@ export function bindPlanContributionOriginals(input: BindingRequest,
   const diagnostics: BindingResult["diagnostics"][number][] = [];
   const fail = (code: BindingCode, role: OriginalRole | "batch"): void => { diagnostics.push({ code, role }); };
   const reads = new Map<OriginalRole, ReturnType<typeof read>>();
-  if (request.pins.length !== 4 || !unique(request.operationIds)) fail("INVALID_ORIGINAL", "batch");
+  if (request.pins.length !== 4 || !unique(request.operationIds) || (request.postingOperationId !== undefined &&
+      (request.qualification !== "observed" || request.operationIds.length !== 1 || request.operationIds[0] !== request.postingOperationId)))
+    fail("INVALID_ORIGINAL", "batch");
   for (const role of roles) {
     try { reads.set(role, read(role, request, providers)); }
     catch (e) { fail(e instanceof Refused ? e.code : "INVALID_ORIGINAL", role); }

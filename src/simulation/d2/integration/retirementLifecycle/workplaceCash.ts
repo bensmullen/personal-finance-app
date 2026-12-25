@@ -15,7 +15,8 @@ import { capacityKey } from "../../retirement/plans/index.js";
 import { bindPlanContributionOriginals } from "../../retirement/plans/originalBinding/index.js";
 import type { OriginalProvider, OriginalPublication } from "../../retirement/plans/originalBinding/types.js";
 import { observeWorkplacePaycheck } from "../householdWages/index.js";
-import { workplaceCashSelection, type WorkplaceCashSelection } from "./workplaceSelection.js";
+import { workplaceCashSelection, workplaceCashSelections, workplaceCashSource, type WorkplaceCashSelection,
+  type WorkplaceCashSource } from "./workplaceSelection.js";
 
 type WorkplaceProviders = (run: WorkplaceCashPosting["run"], observation: D2SettlementSourceContext) => readonly OriginalProvider[];
 let providers: WorkplaceProviders | undefined;
@@ -46,7 +47,9 @@ export function qualifyWorkplaceCash(input: WorkplaceCashSelection, run: Workpla
   const bindings = bindPlanContributionOriginals({ householdId: selection.householdId, taxYear,
     asOf: cutoff, dataCutoff: cutoff, observationCutoff: observedCutoff, qualification: "observed",
     period: { start: civilDate(`${taxYear}-01-01`), endExclusive: civilDate(`${taxYear + 1}-01-01`) },
-    operationIds: [selection.operationId], pins: selection.pins }, ports.map(port => ({
+    operationIds: [selection.operationId], pins: selection.pins,
+    ...(selection.publicationScope === "operation" ? { postingOperationId: selection.operationId } : {}),
+  }, ports.map(port => ({
     role: port.role, publisherId: port.publisherId, environment: port.environment,
     readOriginals: query => {
       const book = port.readOriginals(query);
@@ -133,43 +136,60 @@ export function qualifyWorkplaceCash(input: WorkplaceCashSelection, run: Workpla
     ...(payrollTransaction === undefined ? {} : { payrollTransaction }) };
 }
 
-const codec = "d2-workplace-cash/v1";
+const codec = "d2-workplace-cash/v1", scheduleCodec = "d2-workplace-cash/schedule-v1";
 const owners = new WeakSet<HouseholdKernelParticipant>();
 export const ownsWorkplaceCash = (participant: HouseholdKernelParticipant): boolean => owners.has(participant);
 export function observeWorkplaceCashSources(participants: readonly HouseholdKernelParticipant[] | undefined, run: RunContext): void {
-  for (const participant of participants ?? []) if (ownsWorkplaceCash(participant)) qualifyWorkplaceCash(participant.economicInputs as WorkplaceCashSelection, run);
+  for (const participant of participants ?? []) if (ownsWorkplaceCash(participant)) {
+    for (const selection of workplaceCashSelections(participant.economicInputs as WorkplaceCashSource)) qualifyWorkplaceCash(selection, run);
+  }
 }
 
-export function createWorkplaceCashParticipant(input: WorkplaceCashSelection): HouseholdKernelParticipant {
-  const selection = workplaceCashSelection(input), at = instant(`${selection.effectiveAt}T00:00:00.000Z`);
-  const id = "d2_workplace_cash", accountId = domainId("account", selection.destinationAccountId);
-  const bank = selection.payroll === undefined ? undefined : domainId("account", selection.payroll.bankAccountId);
-  const operationId = bank === undefined ? selection.operationId : accountingTransactionId(`tx:recognition:income:${selection.payroll!.incomeId}:${at}`);
-  const participant = Object.freeze({ id, version: codec, portableCodec: codec, economicInputs: selection,
+export function createWorkplaceCashParticipant(input: WorkplaceCashSource): HouseholdKernelParticipant {
+  const economicInputs = workplaceCashSource(input), id = "d2_workplace_cash";
+  const version = Array.isArray(economicInputs) ? scheduleCodec : codec;
+  const entries = workplaceCashSelections(economicInputs).map(selection => {
+    const at = instant(`${selection.effectiveAt}T00:00:00.000Z`);
+    const accountId = domainId("account", selection.destinationAccountId);
+    const bank = selection.payroll === undefined ? undefined : domainId("account", selection.payroll.bankAccountId);
+    const operationId = selection.payroll === undefined ? selection.operationId :
+      accountingTransactionId(`tx:recognition:income:${selection.payroll.incomeId}:${at}`);
+    return { selection, at, accountId, bank, operationId };
+  });
+  const participant = Object.freeze({ id, version, portableCodec: version, economicInputs,
     prepare: (context, period, _opening, work, tier) => {
-      if (at < period.start || at >= period.end) return { id, operations: [] };
-      const { posting } = qualifyWorkplaceCash(selection, context);
-      if (work?.some(descriptor => descriptor.sequencingInstant === at && workplaceCapacityWorkScopes(descriptor).some(scope =>
-        posting.scopes.some(own => own.identity === scope))))
-        fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant independently sourced contributions share a statutory scope without an authorized order.");
-      return { id, operations: [{
-      descriptor: { id: operationId, domain: "retirement", operationClass: "retirement:workplace_cash_deposit", sequencingInstant: at,
-        dependsOn: [], resourceAccesses: [{ kind: "account_cash", accountId, mode: "produce" },
-          ...(bank === undefined ? [] : [{ kind: "account_cash" as const, accountId: bank, mode: "produce" as const }])], traceRefs: [] },
-      execute: candidate => {
-        const transaction = applyWorkplaceCashAtomically(candidate.state, selection, context);
-        if (tier === "summary") {
-          const sink = new SummaryOperationSink(context.baseCurrency);
-          sink.transaction(transaction);
-          return { ...candidate, facts: { summary: { evidence: sink.snapshot() } } };
-        }
-        return { ...candidate, facts: { transactions: [transaction] } };
-      },
-      }] };
+      const active = entries.filter(({ at }) => at >= period.start && at < period.end);
+      const resources = new Map<string, Set<string>>();
+      const operations: ReturnType<HouseholdKernelParticipant["prepare"]>["operations"][number][] = [];
+      for (const { selection, at, accountId, bank, operationId } of active) {
+        const { posting } = qualifyWorkplaceCash(selection, context);
+        const used = resources.get(at) ?? new Set<string>();
+        const keys = [`cash:${accountId}`, ...(bank === undefined ? [] : [`cash:${bank}`]), ...posting.scopes.map(scope => `scope:${scope.identity}`)];
+        if (keys.some(key => used.has(key)) || work?.some(descriptor => descriptor.sequencingInstant === at && workplaceCapacityWorkScopes(descriptor).some(scope =>
+          posting.scopes.some(own => own.identity === scope))))
+          fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant independently sourced contributions share cash or statutory scope without an authorized order.");
+        keys.forEach(key => used.add(key));
+        resources.set(at, used);
+        operations.push({
+          descriptor: { id: operationId, domain: "retirement", operationClass: "retirement:workplace_cash_deposit", sequencingInstant: at,
+            dependsOn: [], resourceAccesses: [{ kind: "account_cash", accountId, mode: "produce" },
+              ...(bank === undefined ? [] : [{ kind: "account_cash" as const, accountId: bank, mode: "produce" as const }])], traceRefs: [] },
+          execute: candidate => {
+            const transaction = applyWorkplaceCashAtomically(candidate.state, selection, context);
+            if (tier === "summary") {
+              const sink = new SummaryOperationSink(context.baseCurrency);
+              sink.transaction(transaction);
+              return { ...candidate, facts: { summary: { evidence: sink.snapshot() } } };
+            }
+            return { ...candidate, facts: { transactions: [transaction] } };
+          },
+        });
+      }
+      return { id, operations };
     },
     observe: (descriptor, _facts, runtime) => {
-      if (descriptor.id !== operationId && descriptor.sequencingInstant === at &&
-          descriptor.resourceAccesses.some(access => access.accountId === accountId || access.accountId === bank))
+      if (entries.some(({ operationId, at, accountId, bank }) => descriptor.id !== operationId && descriptor.sequencingInstant === at &&
+          descriptor.resourceAccesses.some(access => access.accountId === accountId || (bank !== undefined && access.accountId === bank))))
         fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant workplace deposit and account work require an independently authorized order.");
       return runtime;
     },
@@ -178,4 +198,5 @@ export function createWorkplaceCashParticipant(input: WorkplaceCashSelection): H
   return participant;
 }
 registerHouseholdParticipantCodec({ codec, restore: selection => createWorkplaceCashParticipant(selection as WorkplaceCashSelection), owns: ownsWorkplaceCash });
+registerHouseholdParticipantCodec({ codec: scheduleCodec, restore: selections => createWorkplaceCashParticipant(selections as readonly WorkplaceCashSelection[]), owns: ownsWorkplaceCash });
 registerHouseholdCallbackOwner("workplace_cash", participant => owners.has(participant as HouseholdKernelParticipant));

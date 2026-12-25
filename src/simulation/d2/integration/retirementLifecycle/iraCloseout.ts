@@ -107,6 +107,7 @@ function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutS
       fail("IRA_CLOSEOUT_VALUE_INCOMPLETE", "Every eligible IRA must match its independently sourced year-end value, including closed and zero accounts.");
   }
   const basisAdditions = new Map(year.basisAdditions.map(addition => [addition.operationId, addition]));
+  const conversions = new Map(year.requests.map(request => [request.operationId, request]));
   let postedBasisAdditions = 0;
   const relevant = Object.values(state.d2PostedTransactions ?? {}).flatMap(proof => {
     const r = proof.registration;
@@ -121,8 +122,13 @@ function reconcileIraCloseout(state: AuthoritativeState, selection: IraCloseoutS
       postedBasisAdditions++;
       return [];
     }
-    if (r.kind === "ira_conversion_original" && r.conversion.characterization === "annual_closeout_required") return [{ id: r.operationId, txId: proof.transaction.id, at: r.conversion.selection.effectiveAt,
-      accountId: r.conversion.selection.sourceAccountId, gross: r.conversion.gross, kind: "ira_roth_conversion" }];
+    if (r.kind === "ira_conversion_original" && r.conversion.characterization === "annual_closeout_required") {
+      const conversion = conversions.get(r.operationId), { selection: movement, gross } = r.conversion;
+      if (!conversion || conversion.destinationAccountId !== movement.destinationAccountId)
+        fail("IRA_CLOSEOUT_JOURNAL_INCOMPLETE", "The annual conversion must preserve the Roth destination of the committed journal.");
+      return [{ id: r.operationId, txId: proof.transaction.id, at: movement.effectiveAt,
+        accountId: movement.sourceAccountId, gross, kind: "ira_roth_conversion" }];
+    }
     if (r.kind === "retirement_cash_distribution" && r.distribution.instrumentFamily !== "workplace_plan") {
       const d = r.distribution;
       return [{ id: r.operationId, txId: proof.transaction.id, at: civilDate(d.effectiveAt.slice(0, 10)), accountId: d.sourceAccountId,
@@ -155,12 +161,19 @@ export function createIraCloseoutParticipant(input: IraCloseoutSelection): House
       execute: candidate => {
         const { year, details } = qualifyIraCloseout(selection, context);
         reconcileIraCloseout(candidate.state, selection, year);
+        const requests = new Map(year.requests.map(request => [request.operationId, request]));
+        const conversionVintages = details.operations.flatMap(operation => {
+          const request = requests.get(operation.operationId);
+          return request === undefined ? [] : [{ transactionId: operation.transactionId, effectiveAt: request.effectiveAt,
+            sourceAccountId: request.sourceAccountId, destinationAccountId: request.destinationAccountId,
+            taxablePrincipal: operation.taxable, nontaxablePrincipal: operation.basisRecovered }];
+        });
         return { ...candidate, facts: {
           resolvedTaxDiagnosticSourceIds: details.operations.map(operation => operation.operationId),
           taxEconomics: [{ sourceId: operationId, at, allocation: "1", traceRefs: [],
             income: { ...emptyTaxIncome(), traditionalDistributions: details.gross, traditionalDistributionBasisRecovered: details.basisRecovered },
             federalOnly: true, iraCloseout: { personId: selection.personId, taxYear: selection.taxYear, sourceId: selection.sourceId,
-              remainingBasis: details.remainingBasis }, facts: { residenceJurisdictions: [], workJurisdictions: [], eligibility: {} } }],
+              remainingBasis: details.remainingBasis, conversionVintages }, facts: { residenceJurisdictions: [], workJurisdictions: [], eligibility: {} } }],
           taxDiagnostics: [taxDiagnostic("ira_post_closeout_additional_tax",
             "Federal ordinary character is reconciled. Additional distribution tax and state and local characterization require their own effective law.", undefined, operationId)],
         } };

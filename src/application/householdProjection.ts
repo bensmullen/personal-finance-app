@@ -47,7 +47,7 @@ import { createHouseholdEducationCashParticipant, createHouseholdEducationRothPa
   createHouseholdIraCloseoutParticipant, createHouseholdIraConversionParticipant, createHouseholdWorkplaceCashParticipant,
   hasSelectedLifecycleSource, retirementCashSelection } from "./compiler/retirementSources.js";
 import { educationCashSelection, educationRothSelection } from "../simulation/d2/integration/retirementLifecycle/educationSelection.js";
-import { workplaceCashSelection } from "../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import { workplaceCashSelections, workplaceCashSource } from "../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import { iraConversionSelection } from "../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import { iraCloseoutSelection } from "../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
@@ -163,7 +163,7 @@ export const createHouseholdForecastRequest = (
       ...(configuration.retirementCashSource === undefined ? {} : { retirementCashSource: retirementCashSelection(configuration.retirementCashSource) }),
       ...(configuration.educationCashSource === undefined ? {} : { educationCashSource: educationCashSelection(configuration.educationCashSource) }),
       ...(configuration.educationRothSource === undefined ? {} : { educationRothSource: educationRothSelection(configuration.educationRothSource) }),
-      ...(configuration.workplaceCashSource === undefined ? {} : { workplaceCashSource: workplaceCashSelection(configuration.workplaceCashSource) }),
+      ...(configuration.workplaceCashSource === undefined ? {} : { workplaceCashSource: workplaceCashSource(configuration.workplaceCashSource) }),
       ...(configuration.iraConversionSource === undefined ? {} : { iraConversionSource: iraConversionSelection(configuration.iraConversionSource) }),
       ...(configuration.iraContributionSource === undefined ? {} : { iraContributionSource: iraConversionSelection(configuration.iraContributionSource) }),
       ...(configuration.iraCloseoutSource === undefined ? {} : { iraCloseoutSource: iraCloseoutSelection(configuration.iraCloseoutSource) }),
@@ -311,8 +311,8 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     executable = { ...executable, participants: [...(executable.participants ?? []), participant] };
   }
   if (compiler.workplaceCashSource !== undefined) {
-    const paycheck = compiler.workplaceCashSource.payroll;
-    if (paycheck && executable.cashFlowInput?.incomes.some(stream => stream.id === paycheck.incomeId))
+    const incomeIds = new Set(executable.cashFlowInput?.incomes.map(stream => stream.id));
+    if (workplaceCashSelections(compiler.workplaceCashSource).some(selection => selection.payroll !== undefined && incomeIds.has(selection.payroll.incomeId)))
       throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_DUPLICATE_INCOME", entityType: "household_projection",
         message: "The selected signed paycheck already owns its income occurrence." });
     const { participant, creditPositions } = createHouseholdWorkplaceCashParticipant(model, executable.reconciledOpeningState, compiler.workplaceCashSource,

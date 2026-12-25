@@ -13,7 +13,8 @@ import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { evaluateWithdrawals, type WithdrawalInput, type WithdrawalSource } from "../../retirement/withdrawals/index.js";
 import { evaluateWithdrawalRmd, type AuthorizationBundle, type WithdrawalRmdInput } from "../../retirement/withdrawalRmd/index.js";
-import { readRetirementRawSource, retirementRawSourceDigest, qualifyRetirementRawSource, qualifyRetirementRecordedSource, qualifyRetirementPriorHistory, type RetirementSourceReference } from "./source.js";
+import { readRetirementRawSource, retirementRawSourceDigest, qualifyRetirementRawSource, qualifyRetirementRecordedSource,
+  qualifyRetirementPriorHistory, qualifySelectedRetirementPriorHistory, type RetirementSourceReference } from "./source.js";
 import { evaluateRmdObligations, type RmdDistribution } from "../../retirement/distributions/index.js";
 import { evaluateFundedRmdSatisfaction as evaluatePersonFundedRmdSatisfaction, type FundedRmdResult } from "./satisfaction.js";
 export { registerRetirementRawSourcePort, type RetirementRawSourcePort, type RetirementRawSource } from "./source.js";
@@ -174,7 +175,8 @@ export function createRetirementCashParticipant(configuration: RetirementCashInp
 }
 
 /** Historical v1/v2 readers only retain inline funded inputs and raw receipt keys. */
-function createInlineRetirementCashParticipant(configuration: RetirementCashInput, compact = false): HouseholdKernelParticipant {
+function createInlineRetirementCashParticipant(configuration: RetirementCashInput, compact = false,
+  selected?: SelectedRetirementCashOriginal): HouseholdKernelParticipant {
   const input = snapshot(configuration);
   const participant = Object.freeze({ id: participantId, version: input.fundedRmd ? "funded-account-rmd/v1" : "cash-zero-withholding/v1", portableCodec: "d2-retirement-cash/v1", economicInputs: input,
     prepare: (context, period, opening, work = [], tier = "detail") => {
@@ -328,7 +330,10 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             const qualification = qualifyRetirementRawSource(currentSource, c.operationId, context, !compact && !householdDestination);
             if (qualification.status !== "qualified")
               fail("RETIREMENT_AUTHORIZATION_INCOMPLETE", "Independent raw A4 source does not qualify this distribution");
-            if (!qualifyRetirementPriorHistory(currentSource, candidate.state, context))
+            if (selected !== undefined) {
+              if (!qualifySelectedRetirementPriorHistory(candidate.state, selected, context))
+                fail("RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED", "An ordinary raw withdrawal can follow only separately authenticated earlier native ordinary history.");
+            } else if (!qualifyRetirementPriorHistory(currentSource, candidate.state, context))
               fail("RETIREMENT_RMD_HISTORY_UNAVAILABLE", "Exhaustive qualified prior archive and usage are required for a new RMD allocation");
             const result = applyRetirementDistributionAtomically(candidate.state, qualification.distribution, context);
             if (result.status !== "qualified") fail("RETIREMENT_SOURCE_UNAVAILABLE", "Publisher withdrew authorization before atomic commit");
@@ -596,9 +601,7 @@ export function createSelectedRetirementCashParticipant(selection: SelectedRetir
         execute: candidate => ({ ...candidate, facts: coverageFacts() }),
       }] };
       const { raw } = admitSelectedRetirementCash(input, context);
-      if (Object.values(opening.state.retirementDistributionAllocations ?? {}).some(row => row.householdId === input.householdId && row.operationId !== operationId))
-        fail("RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED", "Repeating independently revocable funded distributions requires publisher history authority");
-      return createInlineRetirementCashParticipant({ ...raw.cash, originalSource: input }, true).prepare(context, period, opening, work, tier);
+      return createInlineRetirementCashParticipant({ ...raw.cash, originalSource: input }, true, input).prepare(context, period, opening, work, tier);
     },
     observe: (descriptor, _facts, runtime) => {
       if (descriptor.id !== operationId && descriptor.sequencingInstant === eventAt &&

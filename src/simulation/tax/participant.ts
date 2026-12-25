@@ -591,7 +591,15 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               }
               if (group.jurisdiction === "US:FEDERAL") {
                 const people = new Set(group.entries.map(entry => sources.get(entry.sourceId)?.ownerId));
-                const applicable = contributions.filter(entry => people.has(entry.personId));
+                const applicable = contributions.filter(entry => {
+                  if (people.has(entry.personId)) return true;
+                  if (entry.character !== "traditional_ira") return false;
+                  const registration = state.d2PostedTransactions?.[accountingTransactionId(entry.id)]?.registration;
+                  // A separately certified IRA deduction belongs to its filing
+                  // household even if federal income today is only a closeout.
+                  return registration?.kind === "ira_conversion_original" && registration.householdId === input.ownerId &&
+                    registration.conversion.characterization === "nondeductible_basis_addition";
+                });
                 const hsa = applicable.filter(entry => entry.character === "employee_hsa" && !healthContributionIds.has(entry.id)).reduce((sum, entry) => sum.plus(entry.amount), zero());
                 if (hsa.compare(income.wages) > 0) throw new ValidationError({ severity: "error", code: "PAYROLL_HSA_WAGE_BASE_INVALID", message: "Employee HSA exclusions exceed recognized wages.", entityType: "tax_execution" });
                 income = Object.freeze({ ...income, wages: income.wages.minus(hsa),

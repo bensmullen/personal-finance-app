@@ -15,7 +15,7 @@ import { civilDate, instant } from "../../../../src/time/index.js";
 import { createObligation } from "../../../../src/semantics/index.js";
 import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
 import { money } from "../../../../src/values/index.js";
-import { createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
+import { createEducationCashParticipant, qualifyEducationCash } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
 import { createEducationRothParticipant, qualifyEducationRoth } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { applyHouseholdExecutionOverlay, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
@@ -252,6 +252,14 @@ describe("Independently sourced 529 physical lifecycle", () => {
       expect(canonicalSerialize(prefix)).toBe(opening);
       applyEducationRothAtomically(prefix, transfer.selection, f.context);
       const before = canonicalSerialize(prefix);
+      for (const change of [{ beneficiaryId: sibling }, { planId: "renamed-529-plan" }, { providerId: "replacement-529-provider" }]) {
+        const relabeled = cashAfterRoth(transfer, false, change);
+        cashBooks.set(f.context.runId, relabeled.document.ports);
+        expect(qualifyEducationCash(relabeled.selection, f.context).posting.gross).toEqual(money("101.03"));
+        expect(() => applyEducationCashAtomically(prefix, relabeled.selection, f.context)).toThrow(/authenticated continuity/);
+        expect(canonicalSerialize(prefix)).toBe(before);
+      }
+      cashBooks.set(f.context.runId, cash.document.ports);
       const staleDate = civilDate("2026-01-15");
       expect(() => applyEducationCashAtomically(prefix, { ...cash.selection,
         event: { ...cash.selection.event, effectiveAt: staleDate, cutoff: staleDate } }, f.context)).toThrow(/ORIGINAL_SCOPE_MISMATCH/);

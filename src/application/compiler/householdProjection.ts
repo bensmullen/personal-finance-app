@@ -25,7 +25,7 @@ import type { HouseholdPensionSelection } from "../../simulation/d2/retirement/b
 import type { FixedIncomeSelection } from "../../simulation/d2/fixedIncome/settlementQualification.js";
 import type { SelectedRetirementCashOriginal } from "../../simulation/d2/integration/retirementCash/index.js";
 import type { EducationCashSelection, EducationRothSelection } from "../../simulation/d2/integration/retirementLifecycle/educationSelection.js";
-import type { WorkplaceCashSelection } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import { workplaceCashSelections, type WorkplaceCashSource } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import type { IraConversionSelection } from "../../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import type { IraCloseoutSelection } from "../../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import { hasSelectedLifecycleSource, workplaceAccountTypes } from "./retirementSources.js";
@@ -42,7 +42,7 @@ export interface HouseholdProjectionCompilerRequest {
   readonly retirementCashSource?: SelectedRetirementCashOriginal;
   readonly educationCashSource?: EducationCashSelection;
   readonly educationRothSource?: EducationRothSelection;
-  readonly workplaceCashSource?: WorkplaceCashSelection;
+  readonly workplaceCashSource?: WorkplaceCashSource;
   readonly iraConversionSource?: IraConversionSelection;
   readonly iraContributionSource?: IraConversionSelection;
   readonly iraCloseoutSource?: IraCloseoutSelection;
@@ -253,14 +253,16 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const educationRoth = request.educationRothSource?.binding.identity;
   const education = [request.educationCashSource?.identity, educationRoth].filter(identity => identity !== undefined);
   const educationMembers = education.flatMap(identity => [identity.ownerId, identity.beneficiaryId]);
-  const workplace = request.workplaceCashSource;
+  let workplace: ReturnType<typeof workplaceCashSelections>;
+  try { workplace = workplaceCashSelections(request.workplaceCashSource); }
+  catch { return invalid("WORKPLACE_CASH_INVALID_SELECTION", "Workplace deposits require a bounded set of distinct dated original selections."); }
   const conversion = request.iraConversionSource;
   const regularIra = request.iraContributionSource;
   const closeout = request.iraCloseoutSource;
   if (conversion?.movement === "nondeductible_regular_contribution" ||
       (regularIra !== undefined && regularIra.movement !== "nondeductible_regular_contribution"))
     return invalid("IRA_MOVEMENT_SELECTION_MISMATCH", "A nondeductible regular contribution requires its own selection, separate from the conversion or rollover.");
-  const lifecycleMembers = [...educationMembers, ...(workplace === undefined ? [] : [workplace.personId]),
+  const lifecycleMembers = [...educationMembers, ...workplace.map(selection => selection.personId),
     ...(conversion === undefined ? [] : [conversion.personId]), ...(regularIra === undefined ? [] : [regularIra.personId]),
     ...(closeout === undefined ? [] : [closeout.personId])];
   const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
@@ -320,7 +322,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       })))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
   const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [
-    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined || request.educationCashSource !== undefined || workplace?.payroll !== undefined || regularIra !== undefined],
+    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined || request.educationCashSource !== undefined || workplace.some(selection => selection.payroll !== undefined) || regularIra !== undefined],
     ["investments", "investments", inScope("Investment") || selectedCash],
     ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
@@ -331,8 +333,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource?.sourceAccountId,
       [...educationAccounts, ...closeoutAccounts, ...(educationRoth === undefined ? [] : [{ ownerId: educationRoth.beneficiaryId,
         accountId: educationRoth.destinationAccountId, accountType: "roth_ira" as const }]),
-        ...(workplace === undefined ? [] : [{ ownerId: workplace.personId, accountId: workplace.destinationAccountId,
-          accountType: workplaceAccountTypes[workplace.family], originalRetirement: true as const }]),
+        ...workplace.map(selection => ({ ownerId: selection.personId, accountId: selection.destinationAccountId,
+          accountType: workplaceAccountTypes[selection.family], originalRetirement: true as const })),
         ...(conversion === undefined ? [] : [{ ownerId: conversion.personId, accountId: conversion.sourceAccountId, accountType: conversion.sourceFamily },
           { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: conversion.movement === "direct_traditional_rollover" ? "traditional_ira" : "roth_ira" }]),
         ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])]),

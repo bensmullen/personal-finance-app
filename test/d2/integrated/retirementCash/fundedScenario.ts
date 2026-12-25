@@ -29,6 +29,7 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
     readonly ira: typeof ids.ira; readonly bank: typeof ids.bank };
   readonly sourceCashBefore?: string;
   readonly bankCashBefore?: string;
+  readonly bankEffectiveAt?: ReturnType<typeof instant>;
   readonly withholding?: string;
   readonly confirmedWithholding?: string;
 }) {
@@ -68,7 +69,8 @@ export function publishOrdinaryWithdrawal(f: ReturnType<typeof fixture>, label: 
   };
   const rmd = rmdInput(cash);
   const eventAt = instant(`${date}T00:00:00.000Z`);
-  const publication = { revisionId: "v1", publishedAt: eventAt, knownAt: eventAt, effectiveFrom: eventAt,
+  const bankEffectiveAt = options?.bankEffectiveAt ?? eventAt;
+  const publication = { revisionId: "v1", publishedAt: bankEffectiveAt, knownAt: bankEffectiveAt, effectiveFrom: bankEffectiveAt,
     effectiveUntil: instant("2030-01-01T00:00:00.000Z"), status: "active" as const };
   bankBooks.set(label, [
     { ...publication, sourceId: `${label}:account`, kind: "account", bankAccountId: bank, owner: { kind: "household", id: household }, accountKind: "checking" },

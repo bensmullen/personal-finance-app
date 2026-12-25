@@ -10,7 +10,7 @@ import { createEducationCashParticipant, qualifyEducationCash } from "../../simu
 import { createEducationRothParticipant, qualifyEducationRoth } from "../../simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { educationCashSelection, educationRothSelection, type EducationCashSelection, type EducationRothSelection } from "../../simulation/d2/integration/retirementLifecycle/educationSelection.js";
 import { createWorkplaceCashParticipant, qualifyWorkplaceCash } from "../../simulation/d2/integration/retirementLifecycle/workplaceCash.js";
-import { workplaceCashSelection, type WorkplaceCashSelection } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import { workplaceCashSelections, type WorkplaceCashSource } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import { createIraConversionParticipant, qualifyIraConversion } from "../../simulation/d2/integration/retirementLifecycle/iraConversion.js";
 import { iraConversionSelection, type IraConversionSelection } from "../../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import { createIraCloseoutParticipant, iraCloseoutSelection, qualifyIraCloseout, type IraCloseoutSelection } from "../../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
@@ -93,22 +93,25 @@ export function createHouseholdEducationRothParticipant(model: PortableModelEnve
 }
 
 export function createHouseholdWorkplaceCashParticipant(model: PortableModelEnvelope, opening: AuthoritativeState,
-  input: WorkplaceCashSelection, context: RunContext) {
-  const selection = workplaceCashSelection(input), scope = resolveHouseholdScope(model);
-  const account = objects(model, "Account").find(row => row.account_id === selection.destinationAccountId);
-  const { posting } = qualifyWorkplaceCash(selection, context);
-  if (scope.status !== "compiled" || scope.value.householdId !== selection.householdId || !scope.value.memberIds.includes(selection.personId) ||
-      !account || account.account_type !== workplaceAccountTypes[selection.family] ||
-      account.tax_treatment !== (posting.taxBucket === "roth" ? "tax_free" : posting.taxBucket === "non_roth_after_tax" ? "mixed" : "tax_deferred") ||
-      opening.accounts[selection.destinationAccountId]?.ownerId !== selection.personId)
-    throw new ValidationError({ severity: "error", code: "WORKPLACE_CASH_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
-      message: "The independently confirmed plan family, contribution bucket and participant must match the canonical owned account." });
-  if (posting.payroll !== undefined && (opening.positions[posting.payroll.positionId]?.accountId !== selection.destinationAccountId ||
-      opening.accounts[posting.payroll.bankAccountId]?.ownerId !== posting.payroll.bankOwnerId))
-    throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
-      message: "The signed workplace allocation must match the canonical owned position and BANK account." });
-  return { participant: createWorkplaceCashParticipant(selection), creditPositions: (posting.payroll?.withholding ?? [])
-    .map(credit => taxBalanceIds(credit.jurisdiction, selection.effectiveAt.slice(0, 4)).creditPositionId) };
+  input: WorkplaceCashSource, context: RunContext) {
+  const scope = resolveHouseholdScope(model);
+  const accounts = new Map(objects(model, "Account").map(account => [account.account_id, account]));
+  const creditPositions = workplaceCashSelections(input).flatMap(selection => {
+    const account = accounts.get(selection.destinationAccountId);
+    const { posting } = qualifyWorkplaceCash(selection, context);
+    if (scope.status !== "compiled" || scope.value.householdId !== selection.householdId || !scope.value.memberIds.includes(selection.personId) ||
+        !account || account.account_type !== workplaceAccountTypes[selection.family] ||
+        account.tax_treatment !== (posting.taxBucket === "roth" ? "tax_free" : posting.taxBucket === "non_roth_after_tax" ? "mixed" : "tax_deferred") ||
+        opening.accounts[selection.destinationAccountId]?.ownerId !== selection.personId)
+      throw new ValidationError({ severity: "error", code: "WORKPLACE_CASH_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
+        message: "The independently confirmed plan family, contribution bucket and participant must match the canonical owned account." });
+    if (posting.payroll !== undefined && (opening.positions[posting.payroll.positionId]?.accountId !== selection.destinationAccountId ||
+        opening.accounts[posting.payroll.bankAccountId]?.ownerId !== posting.payroll.bankOwnerId))
+      throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
+        message: "The signed workplace allocation must match the canonical owned position and BANK account." });
+    return (posting.payroll?.withholding ?? []).map(credit => taxBalanceIds(credit.jurisdiction, selection.effectiveAt.slice(0, 4)).creditPositionId);
+  });
+  return { participant: createWorkplaceCashParticipant(input), creditPositions };
 }
 
 export function createHouseholdIraConversionParticipant(model: PortableModelEnvelope, opening: AuthoritativeState,

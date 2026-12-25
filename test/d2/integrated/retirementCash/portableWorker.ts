@@ -32,11 +32,15 @@ if (ordinary !== undefined) {
       rothBooks.set(runId, transfer.document.ports);
       cashBooks.set(runId, cash.document.ports);
       withdrawSource = () => { cashBooks.delete(runId); };
-    } else if (family === "workplace_cash") {
+    } else if (family === "workplace_cash" || family === "workplace_schedule") {
       const { books, workplaceModel } = await import("../retirementLifecycle/workplaceFixture.js");
-      const { f, source } = workplaceModel(months);
+      const { f, source, selection } = workplaceModel(months, family === "workplace_schedule");
       books.set(f.context.runId, source.providers);
-      withdrawSource = () => { books.delete(f.context.runId); };
+      if (family === "workplace_schedule") {
+        const fundingBook = source.sourceChanges.get("funding")!;
+        withdrawSource = () => source.sourceChanges.set("funding", (book, read) => book.query.operationId === selection.operationId
+          ? { ...book, coverage: "partial" } : fundingBook(book, read));
+      } else withdrawSource = () => { books.delete(f.context.runId); };
     } else ordinaryHouseholdModel(months);
   }
   const responses: unknown[] = [];

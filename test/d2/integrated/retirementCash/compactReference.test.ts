@@ -33,15 +33,17 @@ describe("Single independently sourced ordinary retirement distribution", () => 
     const opening = fixture().state;
     const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
       [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
-    const { selection, raw } = publishOrdinaryWithdrawal(f, "mixed-native-issuers");
+    const effectiveAt = instant("2026-06-10T00:00:00.000Z"), operationId = "historical-native-v2-withdrawal";
+    const { selection, raw } = publishOrdinaryWithdrawal(f, "mixed-native-issuers", {
+      sourceCashBefore: "976.83", bankCashBefore: "223.17", bankEffectiveAt: effectiveAt,
+    });
     const state = createAuthoritativeState(f.state);
     const admitted = qualifyRetirementRecordedSource(raw, selection.operationId, f.context, selection.contentDigest);
     if (admitted.status !== "qualified" || !admitted.distribution.nativeHousehold) throw new Error("Missing raw fixture source");
     const route = admitted.distribution.nativeHousehold.route!;
-    const effectiveAt = instant("2026-06-20T00:00:00.000Z"), operationId = "historical-native-v2-withdrawal";
     const transactionId = accountingTransactionId(operationId), publisherId = "synthetic-historical-retirement-v2";
     const source = { sourceId: "historical-custody", sourceVersion: "1", ruleVersion: "historical-liquid-cash-v1",
-      publishedAt: selection.eventAt, knownAt: selection.eventAt, sourceApprovalId: "historical-ownership",
+      publishedAt: effectiveAt, knownAt: effectiveAt, sourceApprovalId: "historical-ownership",
       paymentApprovalId: "historical-authorized-amount", householdId: ids.household, personId: ids.person };
     const context = { ...admitted.distribution.nativeHousehold.context, eventAt: effectiveAt, eventId: operationId };
     const witness = { original: { version: "household-economic-original/v1", family: "retirement", publisherId,
@@ -66,21 +68,29 @@ describe("Single independently sourced ordinary retirement distribution", () => 
       historicalActive && canonicalSerialize(ref) === canonicalSerialize(witness.original) && canonicalSerialize(observed) === canonicalSerialize(context)
         ? { witness, context, transaction: journal, requiredFamilies: ["retirement"] } : undefined });
     try {
-      const stale = createAuthoritativeState(f.state);
-      stale.accounts[ids.ira]!.cash = money("999.99");
+      expect(() => applyRetirementDistributionAtomically(state, { ...historical, gross: money("23.18"), netBank: money("23.18") }, f.context))
+        .toThrow(/journal changed/);
+      expect(canonicalSerialize(state)).toBe(canonicalSerialize(f.state));
+      expect(applyRetirementDistributionAtomically(state, historical, f.context).status).toBe("qualified");
+      const priorProof = state.d2PostedTransactions![transactionId];
+      const stale = createAuthoritativeState(state);
+      stale.accounts[ids.ira]!.cash = money("976.82");
       const staleBefore = canonicalSerialize(stale);
       expect(() => applyRetirementDistributionAtomically(stale, admitted.distribution, f.context)).toThrow(/independently confirmed/);
       expect(canonicalSerialize(stale)).toBe(staleBefore);
-      expect(applyRetirementDistributionAtomically(state, admitted.distribution, f.context).status).toBe("qualified");
-      const afterRaw = canonicalSerialize(state);
-      expect(() => applyRetirementDistributionAtomically(state, { ...historical, gross: money("23.18"), netBank: money("23.18") }, f.context))
-        .toThrow(/journal changed/);
-      expect(canonicalSerialize(state)).toBe(afterRaw);
-      expect(applyRetirementDistributionAtomically(state, historical, f.context).status).toBe("qualified");
-      expect(state.accounts[ids.ira]!.cash).toEqual(money("479.20"));
-      expect(state.accounts[ids.bank]!.cash).toEqual(money("700.99"));
-      expect(Object.values(state.retirementDistributionAllocations ?? {})).toHaveLength(2);
-      const cold = createAuthoritativeState(state);
+      const kernel = applyHouseholdExecutionOverlay(fixture(1, state).kernel, { participants: [createSelectedRetirementCashParticipant(selection)] });
+      const result = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+      const frozen = runReference({ compiled: kernel.executable, runContext: f.context });
+      expect(result.periods, JSON.stringify(result.diagnostics)).toHaveLength(1);
+      expect(result.periods[0]!.transactions.map(tx => tx.id)).toEqual([selection.operationId]);
+      expect(result.periods[0]!.transactions).toEqual(frozen.periods[0]!.transactions);
+      expect(result.state).toEqual(frozen.state);
+      expect(result.state.accounts[ids.ira]!.cash).toEqual(money("479.20"));
+      expect(result.state.accounts[ids.bank]!.cash).toEqual(money("700.99"));
+      expect(result.state.positions[taxBalanceIds("US:FEDERAL", "2026").creditPositionId]!.carryingValue).toEqual(money("19.81"));
+      expect(result.state.d2PostedTransactions?.[transactionId]).toEqual(priorProof);
+      expect(Object.values(result.state.retirementDistributionAllocations ?? {})).toHaveLength(2);
+      const cold = createAuthoritativeState(result.state);
       requalifyRetirementDistributionHistory(cold, f.context, true);
       const prefix = canonicalSerialize(cold);
       historicalActive = false;

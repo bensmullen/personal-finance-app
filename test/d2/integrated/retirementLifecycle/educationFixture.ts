@@ -41,9 +41,9 @@ function opening(planCash: string, investedValue: string): AuthoritativeState {
 }
 
 export function withdrawal(kind: "qualified_distribution" | "nonqualified_distribution", institution = false,
-  terms?: Parameters<typeof makeWithdrawal>[3], planIdentity?: { planId: string; providerId: string }) {
+  terms?: Parameters<typeof makeWithdrawal>[3], planIdentity?: { planId: string; providerId: string; beneficiaryId?: string }) {
   const document = makeWithdrawal("cash", kind, institution, terms);
-  const mapping = { household, parent, child, "container-cash": plan, "plan-cash-cash": source, "owned-bank": bank,
+  const mapping = { household, parent, child: planIdentity?.beneficiaryId ?? child, "container-cash": plan, "plan-cash-cash": source, "owned-bank": bank,
     ...(planIdentity === undefined ? {} : { "plan-cash": planIdentity.planId, "custodian-cash": planIdentity.providerId }) };
   document.binding = { ...document.binding, identity: replaceIds(document.binding.identity, mapping) };
   for (const role of allRoles) {
@@ -184,10 +184,11 @@ export function educationCashAfterRothModel(months = 1) {
   return { model, request, transfer, cash };
 }
 
-export function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false) {
+export function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false,
+  identityChange: Partial<Pick<ReturnType<typeof trusteeTransfer>["selection"]["binding"]["identity"], "beneficiaryId" | "planId" | "providerId">> = {}) {
   const prior = transfer.selection.binding;
   const { document, selection } = withdrawal("nonqualified_distribution", false,
-    { effectiveAt: civilDate("2026-01-20"), gross: money("101.03") }, prior.identity);
+    { effectiveAt: civilDate("2026-01-20"), gross: money("101.03") }, { ...prior.identity, ...identityChange });
   const provenance = document.originals.plan.payload.plan.source;
   const contributions = transfer.document.originals.plan.payload.plan.contributions.map(lot => ({ ...lot,
     source: { ...provenance, sourceId: lot.fundingOperationId, publishedAt: lot.fundedAt, start: lot.fundedAt, asOf: lot.fundedAt } }));

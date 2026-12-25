@@ -61,6 +61,8 @@ export interface HistoricalOperation {
   readonly operationId: string;
   readonly claimId: string;
   readonly sourceReferenceId: string;
+  /** Identifies the funding issuer for a source-qualified workplace posting. */
+  readonly fundingPublisherId?: string;
   readonly personId: string;
   readonly sponsorId: string;
   readonly family: HistoricalFamily;
@@ -123,6 +125,9 @@ export interface OriginalQuery {
   readonly taxYear: number;
   readonly knownAt: CivilDate;
   readonly dataCutoff: CivilDate;
+  /** Funding and history inventories may be scoped to the original posting.
+   * Completeness still includes disputed funding and all applicable annual usage. */
+  readonly operationId?: string;
 }
 export interface OriginalInventory {
   readonly query: OriginalQuery;
@@ -165,6 +170,8 @@ export interface BindingRequest {
   readonly operationIds: readonly string[];
   readonly pins: readonly OriginalPin[];
   readonly qualification?: "observed";
+  /** Optional address of an observed posting's separate funding/history books. */
+  readonly postingOperationId?: string;
 }
 export type BindingCode = "INVALID_ORIGINAL" | "MISSING_PROVIDER" | "UNAUTHENTICATED_SOURCE"
   | "INCOMPLETE_INVENTORY" | "COMPETING_ORIGINALS" | "KNOWN_REVISION" | "ORIGINAL_CHANGED"
