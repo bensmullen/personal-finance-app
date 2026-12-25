@@ -316,7 +316,12 @@ GitHub connector.
 
 ## Completion
 
-Push once and end without watching, polling or waiting for CI (active AL-003).
+AL-003 is retired as a universal lesson. For the current non-opted-in task,
+publish the authorized branch once, then allow the existing Stop to close the
+receipt; do not poll, watch or wait for CI. After separately verified #475
+qualification, a specifically opted-in ORIGINAL V3 may instead continue
+within the same session/PR under its bounded CI and review contract.
+Do not infer opt-in from this document, green CI, or a large Goal token budget.
 AL-002 keeps live task authority compact; AL-004 preserves independently runnable
 acceptance flows and all four shards. Candidate #134 (bounded static preflight)
 and #217 (single-writer ownership) retain independent ChatGPT curation; Codex
