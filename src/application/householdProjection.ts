@@ -47,7 +47,7 @@ import { createHouseholdEducationCashParticipant, createHouseholdEducationRothPa
   createHouseholdIraCloseoutParticipant, createHouseholdIraConversionParticipant, createHouseholdWorkplaceCashParticipant,
   hasSelectedLifecycleSource, retirementCashSelection } from "./compiler/retirementSources.js";
 import { educationCashSelection, educationRothSelection } from "../simulation/d2/integration/retirementLifecycle/educationSelection.js";
-import { workplaceCashSelections, workplaceCashSource } from "../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import { workplaceCashSource } from "../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import { iraConversionSelection } from "../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import { iraCloseoutSelection } from "../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, type SelectedFsaRunBinding } from "./compiler/healthSources.js";
@@ -311,12 +311,9 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     executable = { ...executable, participants: [...(executable.participants ?? []), participant] };
   }
   if (compiler.workplaceCashSource !== undefined) {
-    const incomeIds = new Set(executable.cashFlowInput?.incomes.map(stream => stream.id));
-    if (workplaceCashSelections(compiler.workplaceCashSource).some(selection => selection.payroll !== undefined && incomeIds.has(selection.payroll.incomeId)))
-      throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_DUPLICATE_INCOME", entityType: "household_projection",
-        message: "The selected signed paycheck already owns its income occurrence." });
+    const incomeIds = new Set<string>(executable.cashFlowInput?.incomes.map(stream => stream.id));
     const { participant, creditPositions } = createHouseholdWorkplaceCashParticipant(model, executable.reconciledOpeningState, compiler.workplaceCashSource,
-      createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }));
+      createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }), incomeIds);
     executable = { ...executable, participants: [...(executable.participants ?? []), participant],
       nonInvestmentPositionIds: [...new Set([...(executable.nonInvestmentPositionIds ?? []), ...creditPositions])].sort() };
   }

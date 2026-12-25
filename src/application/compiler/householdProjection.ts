@@ -272,7 +272,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     if (account.owner_id !== closeout.personId ||
         (accountType !== "traditional_ira" && accountType !== "sep_ira" && accountType !== "simple_ira")) return [];
     const accountId = canonicalId(account, "account_id");
-    return accountId === undefined ? [] : [{ ownerId: closeout.personId, accountId, accountType }];
+    return accountId === undefined ? [] : [{ ownerId: closeout.personId, accountId, accountType, iraCloseoutInventory: true as const }];
   });
   const selectedCash = hasSelectedLifecycleSource(request);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {

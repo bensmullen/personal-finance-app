@@ -93,7 +93,7 @@ export function createHouseholdEducationRothParticipant(model: PortableModelEnve
 }
 
 export function createHouseholdWorkplaceCashParticipant(model: PortableModelEnvelope, opening: AuthoritativeState,
-  input: WorkplaceCashSource, context: RunContext) {
+  input: WorkplaceCashSource, context: RunContext, incomeIds: ReadonlySet<string>) {
   const scope = resolveHouseholdScope(model);
   const accounts = new Map(objects(model, "Account").map(account => [account.account_id, account]));
   const creditPositions = workplaceCashSelections(input).flatMap(selection => {
@@ -109,6 +109,9 @@ export function createHouseholdWorkplaceCashParticipant(model: PortableModelEnve
         opening.accounts[posting.payroll.bankAccountId]?.ownerId !== posting.payroll.bankOwnerId))
       throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_MODEL_IDENTITY_MISMATCH", entityType: "household_projection",
         message: "The signed workplace allocation must match the canonical owned position and BANK account." });
+    if (posting.selection.payroll !== undefined && incomeIds.has(posting.selection.payroll.incomeId.toLowerCase()))
+      throw new ValidationError({ severity: "error", code: "WORKPLACE_PAYCHECK_DUPLICATE_INCOME", entityType: "household_projection",
+        message: "The selected signed paycheck already owns its income occurrence." });
     return (posting.payroll?.withholding ?? []).map(credit => taxBalanceIds(credit.jurisdiction, selection.effectiveAt.slice(0, 4)).creditPositionId);
   });
   return { participant: createWorkplaceCashParticipant(input), creditPositions };
