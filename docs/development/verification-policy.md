@@ -448,11 +448,17 @@ This prevention implements the bounded static-check direction in candidate
 [#134](https://github.com/bensmullen/personal-finance-app/issues/134) and ownership
 direction in [#217](https://github.com/bensmullen/personal-finance-app/issues/217).
 ChatGPT reviews #134's state after merged green evidence; candidate curation and
-the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies
-compact, AL-003 requires one push then end without CI supervision, and AL-004
-preserves independent acceptance flows plus holistic integration coverage.
+the lesson ledger remain unchanged by Codex. Active AL-002 keeps task bodies compact and AL-004 preserves independent
+acceptance flows plus holistic integration coverage. AL-003 is RETIRED as a
+universal prohibition on post-publication native continuation. Until a given
+ORIGINAL V3 has a qualified and explicitly opted-in native CI/review loop,
+existing Stop hooks still close its grant after publication and the independent
+reviewer owns exact-head CI and repair handoffs.
 
-**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. Existing local preflight limits and AL-003 for all other tasks, including #466, remain authoritative.
+**Native CI continuation pilot:** The PM-approved finite experiment in [`native-ci-repair-continuation-pilot.md`](native-ci-repair-continuation-pilot.md) requires independent review and merge before activation. After the exact merged V3 hook admits one named synthetic task, only `node tools/codex/native-ci-continuation.mjs` may observe its own draft PR while the original turn holds the active receipt. A fresh host-confirmed native Goal usage result is required for each probe or repair mutation. The read-only observer checks the selected ordinary plan, all selected jobs and six/eight shard inventories, exact run attempt and tested integration parents. Green CI ends the turn and still requires independent review. Existing local preflight limits remain authoritative. Non-opted-in tasks still
+use the current one-publication Stop and independent CI handoff; the retirement
+of AL-003 grants no default polling privilege. The custom #466 pilot remains
+paused under #362.
 
 **Receipt integrity:** `save_state()` publishes one hash-bound latest receipt;
 Stop compares that receipt's authorization with the current turn. Previously
