@@ -71,7 +71,7 @@
     {
       "id": "AL-003",
       "title": "End Codex turns after publication instead of supervising CI",
-      "status": "active",
+      "status": "retired",
       "severity": "high",
       "source_evidence": [
         "Agent candidate #119: on 2026-10-14 the product owner reported roughly 10% of a five-hour Codex allowance was consumed repeatedly checking external GitHub CI rather than implementing.",
@@ -100,7 +100,8 @@
       "promotion_reason": "The resource failure was severe, directly measured by the product owner, broadly applicable, deterministic to prevent, and not yet fully encoded in the base Codex completion contract.",
       "counterevidence": "A single lightweight publication/status check may be appropriate when needed to return the PR identifier; the lesson targets repeated waiting and supervision, not ordinary publication.",
       "review_criteria": "Retire as codified when AGENTS/task-skill policy and tooling make post-publication CI supervision explicitly out of scope for Codex implementation turns and cover the pending-CI handoff path.",
-      "superseded_by": null
+      "superseded_by": "Native-first bounded same-task CI/review continuation policy; #475 qualification and opt-in gate",
+      "retirement_reason": "PM explicitly retired the blanket one-push/Stop lesson on 2026-12-25 after repeated #469 native Goal turns. Native-first bounded CI/review continuation replaces it as a strategic direction; activation still requires independently qualified, merged #475 and a per-original-V3 opt-in. Until that qualification, current hook receipts and independent reviewer-owned CI handoff remain mandatory. Retirement does not authorize unbounded polling, privilege expansion, invented financial sources, or auto-merge."
     },
     {
       "id": "AL-004",
