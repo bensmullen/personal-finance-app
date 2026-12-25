@@ -3,7 +3,7 @@ import type { FundingPolicy } from "../../funding/index.js";
 import type { DomainId } from "../../identity/index.js";
 import type { CalculationTraceRef } from "../../lineage/index.js";
 import type { FilingStatus, TaxCoreRule, TaxIncomeFacts, TaxJurisdictionFacts } from "../../rules/tax/contracts.js";
-import type { Instant } from "../../time/index.js";
+import type { CivilDate, Instant } from "../../time/index.js";
 import type { Money } from "../../values/index.js";
 import { canonicalSerialize } from "../run.js";
 import { immutableConfiguration } from "../r3/compiledHousehold.js";
@@ -213,6 +213,14 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  readonly federalOnly?: true;
+  readonly iraCloseout?: { readonly personId: string; readonly taxYear: number; readonly sourceId: string; readonly remainingBasis: Money;
+    /** Annual principal allocations of committed conversions. Separate original law and
+     * pool history are required to apply Roth distribution ordering or recapture. */
+    readonly conversionVintages?: readonly { readonly transactionId: string; readonly effectiveAt: CivilDate;
+      readonly sourceAccountId: string; readonly destinationAccountId: string;
+      readonly taxablePrincipal: Money; readonly nontaxablePrincipal: Money }[];
+  };
   /** Compact independently qualified instrument identity for annual signed OID reconciliation. */
   readonly fixedIncome?: { readonly family: "tips" | "series_ee"; readonly personId: string; readonly lotId: string;
     readonly basisId: string; readonly character: string };

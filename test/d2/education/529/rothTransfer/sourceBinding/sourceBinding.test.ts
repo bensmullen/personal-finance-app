@@ -67,6 +67,28 @@ describe("#147 conditional ORIGINAL 529→beneficiary Roth binding", () => {
     }
   });
 
+  it("reobserves the earlier event after admitting a sibling whose publisher withdraws it", () => {
+    const first = fixture(request("001")), sibling = fixture(request("002"));
+    let firstWithdrawn = false;
+    const select = <K extends RothOriginalRole>(role: K, sourceId: string) =>
+      sourceId === first.originals[role].sourceId ? first.originals[role] : sibling.originals[role];
+    const ports: RothOriginalPorts = {
+      plan: p => {
+        if (p.sourceId === sibling.originals.plan.sourceId) firstWithdrawn = true;
+        return select("plan", p.sourceId);
+      },
+      trustee: p => firstWithdrawn && p.sourceId === first.originals.trustee.sourceId
+        ? { ...first.originals.trustee, status: "withdrawn" } : select("trustee", p.sourceId),
+      law: p => select("law", p.sourceId),
+      annual: p => select("annual", p.sourceId),
+      compensation: p => select("compensation", p.sourceId),
+    };
+    const result = bind529RothSources([sibling.binding, first.binding], ports);
+    expect(result.occurrences.map(o => o.event.eventId)).toEqual([sibling.binding.event.eventId]);
+    expect(result.diagnostics).toMatchObject([{ eventId: first.binding.event.eventId,
+      code: "ORIGINAL_UNAVAILABLE", missingPort: "trustee" }]);
+  });
+
   it("detects one-cent full-record amendments, original account mismatches, late envelopes and conflicting current use", () => {
     const f = fixture();
     const amended = { ...f.originals.plan, payload: { ...f.originals.plan.payload, plan: { ...f.originals.plan.payload.plan,
@@ -173,6 +195,7 @@ describe("#147 conditional ORIGINAL 529→beneficiary Roth binding", () => {
     for (const other of [a.binding, { ...independent.binding, event: { ...independent.binding.event, claimId: a.binding.event.claimId } },
       { ...independent.binding, identity: { ...independent.binding.identity, householdId: a.binding.identity.householdId,
         beneficiaryId: a.binding.identity.beneficiaryId } },
+      { ...independent.binding, identity: { ...independent.binding.identity, beneficiaryId: a.binding.identity.beneficiaryId } },
       { ...independent.binding, originals: { ...independent.binding.originals, annual: a.binding.originals.annual } },
     ]) {
       const contested = bind529RothSources([a.binding, other], ports);

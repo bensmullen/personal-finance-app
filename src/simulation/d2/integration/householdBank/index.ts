@@ -44,6 +44,18 @@ export interface HouseholdBankOriginalProvider {
   readonly readOriginals: (query: HouseholdBankOriginalQuery) => HouseholdBankOriginalInventory | undefined;
 }
 const providers = new Map<string, HouseholdBankOriginalProvider>();
+// Keep only the last applicable four facts from each host registration.
+// Admission always rereads and resolves all revisions before reusing a pin.
+const selectedBankFacts = new WeakMap<HouseholdBankOriginalProvider, {
+  readonly facts: readonly HouseholdBankOriginal[]; readonly pin: HouseholdBankRoutePin;
+}>();
+const sameBankData = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object" || Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left) && left.length !== (right as readonly unknown[]).length) return false;
+  const entries = Object.entries(left), other = right as Record<string, unknown>;
+  return entries.length === Object.keys(other).length && entries.every(([key, value]) => Object.hasOwn(other, key) && sameBankData(value, other[key]));
+};
 const snapshot = <T>(value: T): T => {
   if (Array.isArray(value)) return Object.freeze(value.map(snapshot)) as T;
   if (value !== null && typeof value === "object")
@@ -104,7 +116,7 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   const h = snapshot(fetched);
   need(h.version === "household-bank-original-inventory/v1" && h.publisherId === publisherId &&
     h.completeness === "complete" && h.checkedAt === context.asOf && h.completeThrough === context.dataCutoff &&
-    canonical(h.query) === canonical(query) && Array.isArray(h.originals) && h.originals.length <= 1200);
+    sameBankData(h.query, query) && Array.isArray(h.originals) && h.originals.length <= 1200);
   const admitsAbsence = checkedDebit && h.permissionInventory === "complete_for_exact_query";
   need(h.originals.length >= (admitsAbsence ? 3 : 4));
   if (checkedDebit) need(h.originals.every(o => (o.status === "active" || o.status === "revoked") &&
@@ -146,9 +158,13 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   if (checkedDebit && (permission === undefined || permission.kind === "permission" && permission.direction === "credit"))
     return Object.freeze({ kind: "debit_permission_denied", inventoryDigest, accountKind: account.accountKind });
   need(permission?.kind === "permission" && permission.direction === context.direction);
+  const prior = selectedBankFacts.get(provider);
+  if (prior?.pin.sourceId === sourceId && sameBankData(prior.facts, selected))
+    return Object.freeze({ kind: "qualified", pin: prior.pin, inventoryDigest });
   const pin: HouseholdBankRoutePin = Object.freeze({ version: "household-bank-route/v1", accountKind: account.accountKind, publisherId, sourceId, revisionId: permission.revisionId,
     digest: `sha256:${sha256(canonical(selected))}`,
     ...(account.owner.kind === "person" ? { personOwnerId: context.personId } : {}) });
+  selectedBankFacts.set(provider, { facts: Object.freeze(selected), pin });
   return Object.freeze({ kind: "qualified", pin, inventoryDigest });
 }
 
@@ -164,7 +180,7 @@ function read(publisherId: string, sourceId: string, context: HouseholdBankEvent
 export function registerHouseholdBankOriginalProvider(provider: HouseholdBankOriginalProvider): void {
   need(token(provider.publisherId) && !providers.has(provider.publisherId));
   if (providers.size === 0) registerHouseholdBankRouteAuthority({ qualify: (pin, context, family) => {
-    try { return canonical(read(pin.publisherId, pin.sourceId, context, family)) === canonical(pin); } catch { return false; }
+    try { return sameBankData(read(pin.publisherId, pin.sourceId, context, family), snapshot(pin)); } catch { return false; }
   } });
   providers.set(provider.publisherId, Object.freeze({ publisherId: provider.publisherId, readOriginals: provider.readOriginals.bind(provider) }));
 }

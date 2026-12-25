@@ -45,9 +45,16 @@ IRS law, payroll execution or an actual institution.
 Each pin binds role/publisher/source/original/version and SHA-256 of the entire
 canonical original, including household/year, identities, dated effectiveness,
 known-at/publication and payload. Array ordering is part of the signed original.
-The query never filters by pin, operation ID or display horizon. Multiple IDs,
-revisions, withdrawals, role/identity conflicts, unqualified books, missing
-history and future-known sources fail closed. Before returning, the adapter
+The conditional batch query retrieves the whole year book. An observed workplace
+posting can explicitly address a separate funding and history inventory by
+operation ID. Those inventories must include disputed and withdrawn originals
+for that posting and the complete applicable person-year history. The issuer
+retains the earlier posting's original funding and history while publishing the
+next posting's history, and reobserves both at the current cutoff. Plan and legal
+inventories remain year-scoped. A pin or display horizon never filters either
+inventory. Competing IDs, known revisions and withdrawals, role/identity
+conflicts, unqualified books, missing history and future-known sources fail
+closed. Before returning, the adapter
 re-reads and re-authenticates **all four** mandatory books, even after a failed
 first read or evaluation. Full inventory witnesses must remain identical.
 There are two reads/authentications per available role, independent of event

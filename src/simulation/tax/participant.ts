@@ -72,7 +72,11 @@ export function recognizeFixedIncomeTaxEconomics(event: QualifiedFixedIncomeEven
   }
   return { taxEconomics, taxDiagnostics };
 }
-const sumIncome = (inputs: readonly TaxIncomeFacts[]): TaxIncomeFacts => Object.freeze(Object.fromEntries(Object.keys(emptyTaxIncome()).map(key => [key, inputs.reduce((sum, input) => sum.plus(input[key as keyof TaxIncomeFacts]), zero())])) as unknown as TaxIncomeFacts);
+const sumIncome = (inputs: readonly TaxIncomeFacts[]): TaxIncomeFacts => {
+  const totals = Object.fromEntries(Object.keys(emptyTaxIncome()).map(key => [key, inputs.reduce((sum, input) => sum.plus(input[key as keyof TaxIncomeFacts] ?? zero()), zero())])) as unknown as TaxIncomeFacts;
+  const education = inputs.reduce((sum, input) => sum.plus(input.taxableEducationEarnings ?? zero()), zero());
+  return Object.freeze(education.isZero() ? totals : { ...totals, taxableEducationEarnings: education });
+};
 
 function niitBases(rule: TaxCoreRule, income: TaxIncomeFacts) {
   // Cross-character offsets preserve the signed total. Ordinary tax still
@@ -89,7 +93,7 @@ function niitBases(rule: TaxCoreRule, income: TaxIncomeFacts) {
   const investment = income.taxableInterest.plus(income.ordinaryDividends).plus(income.qualifiedDividends).plus(capital);
   const magi = investment.plus(income.wages).plus(income.traditionalDistributions)
     .minus(income.traditionalDistributionBasisRecovered).plus(income.taxableRothDistributions)
-    .minus(income.eligibleTraditionalDeduction);
+    .plus(income.taxableEducationEarnings ?? zero()).minus(income.eligibleTraditionalDeduction);
   return { modifiedAdjustedGrossIncome: magi.isNegative() ? zero() : magi, netInvestmentIncome: investment.isNegative() ? zero() : investment };
 }
 
@@ -269,6 +273,53 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
     id: "tax", version: input.benefitPeople !== undefined ? "t1a-household-v3" : input.filingStatuses === undefined ? "t1a-household-v1" : "t1a-household-v2",
     portableCodec: input.benefitPeople !== undefined ? "household-tax/v3" : input.filingStatuses === undefined ? "household-tax/v1" : "household-tax/v2", economicInputs: Object.freeze({ ...input, catalogFingerprint: fingerprint }),
     observe: (descriptor, facts, runtime, observation) => {
+      if (descriptor.operationClass === "retirement:ira_conversion") {
+        const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
+        if (proof?.registration.kind !== "ira_conversion_original" || proof.registration.conversion.characterization !== "annual_closeout_required") return runtime;
+        const year = proof.transaction.date.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
+        return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([taxDiagnostic("ira_conversion_annual_closeout",
+          "Effective Form 8606 law, prior basis and the full year-end Traditional, SEP and SIMPLE inventory are required to characterize this conversion and its Roth vintage.",
+          "US:FEDERAL", descriptor.id)]) });
+      }
+      if (descriptor.operationClass === "retirement:workplace_cash_deposit" || descriptor.operationClass === "education:529_roth_transfer") {
+        const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
+        if (proof?.registration.kind !== "workplace_cash_original" && proof?.registration.kind !== "education_529_roth") return runtime;
+        const year = proof.transaction.date.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
+        const diagnostic = proof.registration.kind === "workplace_cash_original"
+          ? taxDiagnostic("workplace_contribution_legal_base", "Workplace contributions require applicable income and wage-base law before tax liability can be finalized.", undefined, descriptor.id)
+          : taxDiagnostic("education_roth_state_local", "529 direct trustee transfers require applicable state and local tax and recapture law.", undefined, descriptor.id);
+        return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([diagnostic]) });
+      }
+      if (descriptor.operationClass === "education:529_cash_distribution") {
+        const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
+        if (proof?.registration.kind !== "education_529_cash") return runtime;
+        const { education, personId } = proof.registration, at = proof.transaction.date;
+        const date = at.slice(0, 10), year = date.slice(0, 4), prior = yearRuntime(taxRuntime(runtime), year);
+        const person = input.benefitPeople?.find(row => row.personId === personId);
+        const residence = person?.residence.find(row => activeTaxFact(row, date));
+        const sourceId = education.selection.event.operationId;
+        const diagnostics = [taxDiagnostic("education_state_local_character", "529 earnings, deductions and recapture require applicable state and local law.", undefined, sourceId)];
+        if (education.federalTaxableEarnings.isPositive()) diagnostics.push(taxDiagnostic("education_additional_tax",
+          "Nonqualified 529 earnings require applicable additional-tax and exception law.", "US:FEDERAL", sourceId));
+        const economics = education.federalTaxableEarnings.isZero() ? prior.economics : prior.economics.with([{
+          sourceId, at, allocation: "1", traceRefs: [], income: { ...emptyTaxIncome(), taxableEducationEarnings: education.federalTaxableEarnings },
+          facts: { residenceJurisdictions: residence === undefined ? [] : [jurisdictionKey(residence.state_jurisdiction)], workJurisdictions: [],
+            eligibility: resolveTaxEligibility([...input.eligibility, ...(person?.eligibility ?? [])], date) },
+        }]);
+        return withYear(runtime, year, { ...prior, economics, diagnostics: prior.diagnostics.with(diagnostics) });
+      }
+      if (descriptor.operationClass === "retirement:ordinary_distribution") {
+        const proof = observation?.postingProofs?.[accountingTransactionId(descriptor.id)];
+        if (proof?.registration.kind !== "retirement_cash_distribution") return runtime;
+        const { distribution } = proof.registration;
+        const year = String(distribution.taxYear), prior = yearRuntime(taxRuntime(runtime), year);
+        // The custodial gross and remittance establish physical cash and tax
+        // credits. They do not establish year-closeout basis or penalty law.
+        return withYear(runtime, year, { ...prior, diagnostics: prior.diagnostics.with([
+          taxDiagnostic("retirement_distribution_character", "Complete original annual retirement basis and effective law are required to recognize taxable distribution income.", undefined, distribution.operationId),
+          taxDiagnostic("retirement_distribution_penalty", "Effective early-distribution law and eligibility evidence are required to calculate any additional tax.", undefined, distribution.operationId),
+        ]) });
+      }
       if (input.benefitPeople !== undefined && observation && ["pension:payment", "cash_flow:ssa_medicare", "medicare_routes:ssa"].includes(descriptor.operationClass ?? "")) {
         const proof = observation.postingProofs?.[accountingTransactionId(descriptor.id)];
         const r = proof?.registration;
@@ -310,7 +361,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
             ...(residence?.municipality === undefined ? {} : { residenceMunicipality: residence.municipality }),
             ...(residence?.psd_code === undefined ? {} : { residencePsdCode: residence.psd_code }) } };
         });
-        for (const economic of economics) if (economic.facts.residenceJurisdictions.length === 0 &&
+        for (const economic of economics) if (!economic.federalOnly && economic.facts.residenceJurisdictions.length === 0 &&
           Object.values(economic.income).some(value => !value.isZero())) diagnostics.push(taxDiagnostic("residence_jurisdiction_periods", "Supply effective residence tax facts for this operation.", undefined, economic.sourceId));
         runtime = withYear(runtime, year, { ...prior, economics: prior.economics.with(economics), diagnostics: prior.diagnostics.withoutSources(facts.resolvedTaxDiagnosticSourceIds ?? []).with(diagnostics) });
       }
@@ -367,7 +418,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
         finalSettlement !== undefined && other.settlement !== undefined && (other.settlement.priority ?? 0) < (finalSettlement.priority ?? 0)
       )).map(other => other.id);
       return { descriptor: { id, domain: "tax", operationClass: instruction === undefined ? "tax:close" : "tax:payment", sequencingInstant: at,
-        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence")).map(item => item.id),
+        dependsOn: [...work.filter(item => item.sequencingInstant <= at && (item.operationClass === "cash_income_settlement" || item.operationClass === "investment_purchase" || item.operationClass === "pension:payment" || item.operationClass === "cash_flow:ssa_medicare" || item.operationClass === "medicare_routes:ssa" || item.operationClass === "fixed_income:occurrence" || item.operationClass === "retirement:ordinary_distribution" || item.operationClass === "education:529_cash_distribution" || item.operationClass === "education:529_roth_transfer" || item.operationClass === "retirement:workplace_cash_deposit" || item.operationClass === "retirement:ira_conversion" || item.operationClass === "retirement:ira_regular_contribution" || item.operationClass === "retirement:ira_annual_closeout")).map(item => item.id),
           ...(input.domainOperations ?? []).filter(item => period.start <= item.at && item.at <= at).map(item => "domain:" + item.id), ...sameInstantBefore],
         resourceAccesses: instruction === undefined && finalSettlement === undefined ? [] : [
           ...(input.fundingPolicy?.orderedSources ?? []).map(source => ({ kind: "account_cash" as const, accountId: source.accountId, mode: "consume" as const })),
@@ -420,7 +471,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               (reference.jurisdiction === "US" || residence.includes(jurisdictionKey(reference.jurisdiction)) || economic.facts.workJurisdictions.includes(jurisdictionKey(reference.jurisdiction))) &&
               (reference.embeddedDefinition || !input.catalog.some(rule => rule.id === reference.id))) diagnostics.push(taxDiagnostic("canonical_rule_reference", "An authored TaxRule cannot be silently substituted with an unrelated shared definition; its reference/embedded semantics need an authoritative catalog binding.", reference.jurisdiction, reference.id));
             const syntheticFederal = input.catalog.some(rule => rule.jurisdiction === "US:FEDERAL" && rule.provenance.type === "synthetic_test_only");
-            const targets = new Set([...(residence.some(value => /^US:[A-Z]{2}$/.test(value)) || syntheticFederal ? ["US:FEDERAL"] : []), ...residence.filter(value => /^US:[A-Z]{2}$/.test(value))]);
+            const targets = new Set([...(economic.federalOnly || residence.some(value => /^US:[A-Z]{2}$/.test(value)) || syntheticFederal ? ["US:FEDERAL"] : []), ...residence.filter(value => /^US:[A-Z]{2}$/.test(value))]);
             if (!targets.has("US:FEDERAL")) diagnostics.push(taxDiagnostic("federal_filer_scope", "Common US federal household applicability is unknown or unsupported; foreign/nonresident status is not inferred."));
             for (const workState of economic.facts.workJurisdictions.filter(value => /^US:[A-Z]{2}$/.test(value))) if (!residence.includes(workState)) diagnostics.push(taxDiagnostic("nonresident_state_source", "Cross-state employment requires nonresident sourcing/credit semantics absent from the full-year-resident catalog.", workState));
             const wages = economic.income.wages.isPositive();
@@ -437,6 +488,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
             if (wages && economic.facts.workJurisdictions.some(value => ["US:PA", "US:CO"].includes(value)) && economic.facts.workJurisdictions.length === 1) diagnostics.push(taxDiagnostic("local_work_jurisdiction", "Local service-tax applicability is unknown.", economic.facts.workJurisdictions[0]));
             if (residence.some(value => ["US:PA", "US:NY"].includes(value)) && residence.length === 1) diagnostics.push(taxDiagnostic("local_residence_jurisdiction", "Local residence-tax applicability is unknown.", residence[0]));
             for (const jurisdiction of targets) {
+              if (economic.income.taxableEducationEarnings !== undefined && jurisdiction !== "US:FEDERAL") continue;
               if (!annualStatus(year)) continue;
               try {
                 const resolved = binding(jurisdiction, economic.at, economic.facts);
@@ -539,7 +591,15 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               }
               if (group.jurisdiction === "US:FEDERAL") {
                 const people = new Set(group.entries.map(entry => sources.get(entry.sourceId)?.ownerId));
-                const applicable = contributions.filter(entry => people.has(entry.personId));
+                const applicable = contributions.filter(entry => {
+                  if (people.has(entry.personId)) return true;
+                  if (entry.character !== "traditional_ira") return false;
+                  const registration = state.d2PostedTransactions?.[accountingTransactionId(entry.id)]?.registration;
+                  // A separately certified IRA deduction belongs to its filing
+                  // household even if federal income today is only a closeout.
+                  return registration?.kind === "ira_conversion_original" && registration.householdId === input.ownerId &&
+                    registration.conversion.characterization === "nondeductible_basis_addition";
+                });
                 const hsa = applicable.filter(entry => entry.character === "employee_hsa" && !healthContributionIds.has(entry.id)).reduce((sum, entry) => sum.plus(entry.amount), zero());
                 if (hsa.compare(income.wages) > 0) throw new ValidationError({ severity: "error", code: "PAYROLL_HSA_WAGE_BASE_INVALID", message: "Employee HSA exclusions exceed recognized wages.", entityType: "tax_execution" });
                 income = Object.freeze({ ...income, wages: income.wages.minus(hsa),
@@ -582,6 +642,8 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                   ? { pensionBasisRecovered: pension.reduce((sum, row) => sum.plus(row.basisRecovered!), zero()) } : {}) };
               if (retirementBenefits !== undefined && resolved.rule.niit !== undefined && (socialSecurityGross.isPositive() || pensionGross.isPositive()) && niitBases(resolved.rule, income).netInvestmentIncome.isPositive())
                 throw new ValidationError({ severity: "error", code: "RETIREMENT_MAGI_INCOMPLETE", message: "Complete benefit-adjusted NIIT MAGI requires supported annual legal characterization.", entityType: "tax_execution" });
+              if (income.taxableEducationEarnings?.isPositive() && resolved.rule.niit !== undefined)
+                throw new ValidationError({ severity: "error", code: "EDUCATION_NIIT_INCOMPLETE", message: "Applicable 529 earnings treatment for net investment income tax is required.", entityType: "tax_execution" });
               const application = applyTaxCoreRule(resolved, { income, ...legalBases, ...(retirementBenefits === undefined ? {} : { retirementBenefits }), withholding: zero(), estimatedPayments: zero(), priorPaymentCredit: zero(),
                 ...(resolved.rule.payroll === undefined ? {} : { employeeWages: [...wages].map(([employeeKey, amount]) => ({ employeeKey, wages: amount })) }),
                 ...(resolved.rule.niit === undefined ? {} : niitBases(resolved.rule, income)),
@@ -590,7 +652,13 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                     ? group.entries.reduce((sum, entry, index) => sum.plus((healthBase(index, "periodic") ?? entry.income.wages).times(decimal(entry.allocation))), zero())
                     : income.wages } }) });
               totals.set(group.jurisdiction, (totals.get(group.jurisdiction) ?? zero()).plus(application.result.totalLiability));
-              const contributionTraces = contributions.map(entry => calculationTraceRef(calculationTraceId(`tax:contribution:${entry.id}`), entry.buckets.flatMap(bucket => bucket.ruleIds.map(ruleId => domainId("tax-rule", ruleId)))));
+              const contributionTraces = contributions.map(entry => {
+                const proof = state.d2PostedTransactions?.[accountingTransactionId(entry.id)];
+                const usesOriginalRule = entry.character === "education_529_roth_transfer" || entry.character.startsWith("workplace_original_") ||
+                  proof?.registration.kind === "ira_conversion_original" && proof.registration.conversion.characterization === "nondeductible_basis_addition";
+                return calculationTraceRef(calculationTraceId(`tax:contribution:${entry.id}`), usesOriginalRule ? [] :
+                  entry.buckets.flatMap(bucket => bucket.ruleIds.map(ruleId => domainId("tax-rule", ruleId))));
+              });
               const filingTraces = filing?.sources.map(source => calculationTraceRef(calculationTraceId(`tax:filing:${filing.householdId}:${year}:${source.id}:${source.ruleVersion}:${source.value}`))) ?? [];
               appliedTraces.set(group.jurisdiction, mergeTraceRefs(appliedTraces.get(group.jurisdiction), application.traceRefs, group.entries.flatMap(entry => entry.traceRefs), contributionTraces, filingTraces) ?? []);
               ruleTraces.push(...application.traceRefs, ...group.entries.flatMap(entry => entry.traceRefs), ...filingTraces);

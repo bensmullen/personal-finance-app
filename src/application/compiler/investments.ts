@@ -351,6 +351,10 @@ const occurrences = (
 export const compileInvestments = (
   model: PortableModelEnvelope,
   request: InvestmentCompilerRequest,
+  /** An explicitly selected liquid retirement source may hold no positions. */
+  retirementCashAccountId?: string,
+  selectedOriginalAccounts: readonly { readonly ownerId: string; readonly accountId: string; readonly accountType: string;
+    readonly originalRetirement?: true; readonly iraCloseoutInventory?: true }[] = [],
 ): CompileResult<CompiledInvestments> => {
   const preflight = preflightCanonicalCollections(model, [
     "Household",
@@ -1079,6 +1083,15 @@ export const compileInvestments = (
 
   const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
   const fixedIncomeAccounts = new Set<string>();
+  const originalAccounts = new Map(selectedOriginalAccounts.map(selection => [selection.accountId, selection]));
+  const iraCloseoutAccounts = new Set<string>();
+  for (const { accountId: id, ownerId: originalOwner, accountType, iraCloseoutInventory } of selectedOriginalAccounts) {
+    const account = accounts.get(id);
+    if (!account || account.account_type !== accountType || account.owner_id !== originalOwner ||
+        !household.value.memberIds.includes(String(account.owner_id)))
+      return invalidResult("ORIGINAL_LIFECYCLE_OPENING_INVALID", "Selected lifecycle cash must address the canonical plan's owned accounts.", "Account", id);
+    (iraCloseoutInventory === true ? iraCloseoutAccounts : referencedAccountIds).add(id);
+  }
   const inScopeInvestmentIds = new Set<string>();
   for (const [id, investment] of investments) {
     const account = accounts.get(String(investment.account_id).toLowerCase())!;
@@ -1086,7 +1099,7 @@ export const compileInvestments = (
     if (selectedFixedIncome.has(id) && household.value.memberIds.includes(accountOwner)) {
       inScopeInvestmentIds.add(id);
       fixedIncomeAccounts.add(String(investment.account_id).toLowerCase());
-    } else if (accountOwner === ownerId || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
+    } else if (accountOwner === ownerId || originalAccounts.has(String(investment.account_id).toLowerCase()) || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
     else if (accountOwner === household.value.householdId)
       return unsupportedResult(
         "HOUSEHOLD_OWNED_INVESTMENT_ACCOUNT_UNSUPPORTED",
@@ -1102,9 +1115,17 @@ export const compileInvestments = (
     );
 
   const accountStates: AuthoritativeState["accounts"] = {};
-  for (const id of [...referencedAccountIds].sort()) {
+  if (retirementCashAccountId !== undefined) {
+    const id = retirementCashAccountId;
+    const account = accounts.get(id);
+    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
+        String(account.owner_id).toLowerCase() !== ownerId)
+      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
+    referencedAccountIds.add(id);
+  }
+  for (const id of [...new Set([...referencedAccountIds, ...iraCloseoutAccounts])].sort()) {
     const account = accounts.get(id)!;
-    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
+    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !originalAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
         `Participating Account ${id} must be owned by executionOwnerId.`,
@@ -1112,7 +1133,7 @@ export const compileInvestments = (
         id,
         "owner_id",
       );
-    const kind = EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)];
+    const kind = originalAccounts.get(id)?.originalRetirement === true ? "retirement" : EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)];
     if (!kind)
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_TYPE_UNSUPPORTED",
@@ -1134,7 +1155,11 @@ export const compileInvestments = (
       account.closing_date === undefined || account.closing_date === null
         ? undefined
         : utcDate(account.closing_date)!;
-    if (opening > start || (closing !== undefined && closing < end))
+    const balance = exactMoney(account.opening_balance, currency)!;
+    // The annual original still has to name the account and prove its zero year-end value.
+    const closedIraInventory = iraCloseoutAccounts.has(id) && !referencedAccountIds.has(id) &&
+      closing !== undefined && closing < start && balance.isZero();
+    if (opening > start || (closing !== undefined && closing < end && !closedIraInventory))
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_HORIZON_UNSUPPORTED",
         `Participating Account ${id} is not open for the full forecast horizon.`,
@@ -1164,11 +1189,12 @@ export const compileInvestments = (
         id,
         "fee_rule_id",
       );
+    if (closedIraInventory) continue;
     accountStates[id] = {
       id: domainId("account", id),
       ownerId: domainId("person", String(account.owner_id).toLowerCase()),
       kind,
-      cash: exactMoney(account.opening_balance, currency)!,
+      cash: balance,
     };
   }
 

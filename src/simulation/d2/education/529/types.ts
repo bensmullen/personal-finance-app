@@ -40,6 +40,16 @@ export interface HistoricalDistribution {
   readonly earnings: Money;
   readonly source: EducationSource;
 }
+export interface Historical529RothTransfer {
+  readonly operationId: string;
+  readonly claimId: string;
+  readonly destinationAccountId: string;
+  readonly effectiveAt: CivilDate;
+  readonly gross: Money;
+  readonly basisRecovered: Money;
+  readonly earnings: Money;
+  readonly source: EducationSource;
+}
 export interface EducationPlan {
   readonly householdId: string;
   readonly ownerId: string;
@@ -149,6 +159,7 @@ export interface EducationRequest {
   readonly currency: Currency;
   readonly gross: Money;
   readonly plan: EducationPlan;
+  readonly priorRothTransfers?: readonly Historical529RothTransfer[];
   readonly rules?: EducationRules;
   readonly qualification: {
     readonly at: CivilDate;

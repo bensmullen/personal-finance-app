@@ -1,5 +1,8 @@
 import { civilDate, type CivilDate } from "../../../../../time/index.js";
 import { type Money, USD } from "../../../../../values/index.js";
+import { sha256 } from "../../../../../rules/tax/t1b/contentIdentity.js";
+import { canonicalSerialize } from "../../../../run.js";
+import { immutableConfiguration } from "../../../../r3/compiledHousehold.js";
 import { evaluateIraConversionYear, type IraOriginalReturnProvenance, type IraRules, type IraSource,
   type IraYearInput } from "../index.js";
 
@@ -62,7 +65,7 @@ export type IraChainReason = "INVALID_CHAIN_CONTEXT" | "NONCONSECUTIVE_OR_DUPLIC
   "DEPENDENT_YEAR_INCOMPLETE" | "DUPLICATE_CROSS_YEAR_OPERATION" | "DUPLICATE_CROSS_YEAR_FILING" | "MISSING_ORIGINAL_PROVENANCE" |
   "MISSING_HISTORY_PROVIDER" | "HISTORY_LOOKUP_FAILED" | "UNQUALIFIED_HISTORY_AUTHORITY" |
   "INCOMPLETE_OR_STALE_REVISION_HISTORY" | "KNOWN_RETURN_REVISION" | "UNQUALIFIED_ORIGINAL_FILING" |
-  "ORIGINAL_FILING_MISMATCH" | "BASIS_CONTINUITY_MISMATCH" | "ANNUAL_INCOMPLETE";
+  "ORIGINAL_FILING_MISMATCH" | "ORIGINAL_HISTORY_CHANGED" | "BASIS_CONTINUITY_MISMATCH" | "ANNUAL_INCOMPLETE";
 export interface IraChainYear {
   readonly personId: string;
   readonly taxYear: number;
@@ -130,10 +133,10 @@ class ChainIncomplete extends Error {
 const need = (ok: boolean, reason: IraChainReason): void => { if (!ok) throw new ChainIncomplete(reason); };
 
 function qualify(q: IraHistoryQuery, authored: IraOriginalReturnProvenance,
-  provider: IraOriginalReturnProvider | undefined): IraOriginalReturnProvenance {
+  provider: IraOriginalReturnProvider | undefined) {
   need(Boolean(provider), "MISSING_HISTORY_PROVIDER");
   let h: IraOriginalReturnHistory | undefined;
-  try { h = provider!.lookupOriginalReturn(Object.freeze({ ...q })); }
+  try { h = immutableConfiguration(provider!.lookupOriginalReturn(Object.freeze({ ...q }))); }
   catch { throw new ChainIncomplete("HISTORY_LOOKUP_FAILED"); }
   need(Boolean(h), "HISTORY_LOOKUP_FAILED");
   const history = h!;
@@ -172,7 +175,10 @@ function qualify(q: IraHistoryQuery, authored: IraOriginalReturnProvenance,
     original.carryForwardBasis.amount.fitsScale(USD.minorUnitScale), "UNQUALIFIED_ORIGINAL_FILING");
   need(Boolean(authored.legalSnapshot) && filingKey(original) === filingKey(authored) &&
     original.carryForwardBasis.equals(authored.carryForwardBasis), "ORIGINAL_FILING_MISMATCH");
-  return original;
+  // Future-known revisions do not change an earlier as-of result. The
+  // qualified inventory at this cutoff still has to be current on re-read.
+  const historyDigest = sha256(canonicalSerialize({ ...history, revisionInventory: { ...inventory, revisions: [] } }));
+  return { original, historyDigest };
 }
 
 /** One person, consecutive annual inputs, independent original-only evidence.
@@ -180,6 +186,7 @@ function qualify(q: IraHistoryQuery, authored: IraOriginalReturnProvenance,
  * carryforward is injected into any annual input or promoted into filing evidence. */
 export function evaluateIraBasisYearChain(input: IraYearChainInput,
   provider?: IraOriginalReturnProvider): IraYearChainEvaluation {
+  input = immutableConfiguration(input);
   const years: IraChainYear[] = [];
   const contextOK = text(input.personId) && validDate(input.knownAt) && validDate(input.asOf) && input.asOf <= input.knownAt;
   const sorted = [...input.years].sort((a, b) => {
@@ -191,18 +198,22 @@ export function evaluateIraBasisYearChain(input: IraYearChainInput,
   for (const y of sorted) counts.set(y.taxYear, (counts.get(y.taxYear) ?? 0) + 1);
   const operations = new Set<string>(), transactions = new Set<string>();
   const closeoutSourceIds = new Set<string>(), originalFilingIds = new Set<string>();
-  // Cache one independent lookup per person/year/cutoff; never copy documents to output.
-  const filings = new Map<number, IraOriginalReturnProvenance>();
+  // Share opening/closing reads of the same filing within a pass. A separate
+  // pass observes the latest inventory again before releasing any details.
+  const filings = new Map<number, ReturnType<typeof qualify>>();
+  const attempted = new Map<number, IraOriginalReturnProvenance>();
+  const query = (taxYear: number): IraHistoryQuery => ({ personId: input.personId, taxYear, knownAt: input.knownAt, asOf: input.asOf });
   const original = (year: number, p: IraOriginalReturnProvenance): IraOriginalReturnProvenance => {
     const cached = filings.get(year);
     if (cached) {
-      need(Boolean(p.legalSnapshot) && filingKey(cached) === filingKey(p) && cached.carryForwardBasis.equals(p.carryForwardBasis),
+      need(Boolean(p.legalSnapshot) && filingKey(cached.original) === filingKey(p) && cached.original.carryForwardBasis.equals(p.carryForwardBasis),
         "ORIGINAL_FILING_MISMATCH");
-      return cached;
+      return cached.original;
     }
-    const fact = qualify({ personId: input.personId, taxYear: year, knownAt: input.knownAt, asOf: input.asOf }, p, provider);
+    attempted.set(year, p);
+    const fact = qualify(query(year), p, provider);
     filings.set(year, fact);
-    return fact;
+    return fact.original;
   };
   let previous: IraChainYear | undefined;
   for (const annual of sorted) {
@@ -259,9 +270,28 @@ export function evaluateIraBasisYearChain(input: IraYearChainInput,
       ruleSnapshotId: annual.rules?.source.ruleSnapshotId ?? null, details });
     years.push(row); previous = row;
   }
+  const changed = new Set<number>();
+  for (const [year, authored] of attempted) {
+    try {
+      if (qualify(query(year), authored, provider).historyDigest !== filings.get(year)?.historyDigest) changed.add(year);
+    } catch {
+      if (filings.has(year)) changed.add(year);
+    }
+  }
+  let earlierSourceChanged = false;
+  const released = years.map(year => {
+    const ownSourceChanged = changed.has(year.taxYear - 1) || changed.has(year.taxYear);
+    if (!earlierSourceChanged && !ownSourceChanged) return year;
+    const reason: IraChainReason = earlierSourceChanged ? "DEPENDENT_YEAR_INCOMPLETE" : "ORIGINAL_HISTORY_CHANGED";
+    earlierSourceChanged = true;
+    const reasons = year.reasons.includes(reason) ? year.reasons : Object.freeze([...year.reasons, reason]);
+    return Object.freeze({ ...year, coverage: "incomplete" as const, reasons,
+      priorFilingId: null, priorFilingVersion: null, priorSourceId: null, originalFilingId: null,
+      originalFilingVersion: null, originalSourceId: null, details: null });
+  });
   return Object.freeze({ contract: "ira-original-year-chain/v1", personId: input.personId,
     knownAt: input.knownAt, asOf: input.asOf, committed: false, postable: false,
-    coverage: contextOK && years.length > 0 && years.every(y => y.coverage === "conditional") ? "conditional" : "incomplete",
+    coverage: contextOK && released.length > 0 && released.every(y => y.coverage === "conditional") ? "conditional" : "incomplete",
     reasons: Object.freeze(!contextOK || !years.length ? ["INVALID_CHAIN_CONTEXT" as const] : []),
-    taxLiability: "incomplete", funding: "incomplete", basisPersistence: "incomplete", years: Object.freeze(years) });
+    taxLiability: "incomplete", funding: "incomplete", basisPersistence: "incomplete", years: Object.freeze(released) });
 }

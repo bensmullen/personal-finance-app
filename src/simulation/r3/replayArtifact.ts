@@ -38,6 +38,7 @@ import { ownsFsaCashParticipant, ownsRunBoundFsaCash, selectedHealthPremiumInven
 import { observeFsaCashRunSources } from "../d2/integration/healthShared/fsaCashAuthority.js";
 import { observeHouseholdPensionSources, ownsHouseholdPension } from "../d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { observeHouseholdFixedIncomeSources, ownsHouseholdFixedIncome } from "../d2/fixedIncome/household.js";
+import { observeLifecycleCashSources, ownsLifecycleCash } from "../d2/integration/retirementLifecycle/observation.js";
 import { planPremiumGuardDispatch } from "../d2/integration/aftertaxPremiums/index.js";
 import { ownsCardBankParticipant } from "../d2/integration/cardBank/index.js";
 import { ownsHelocServicingParticipant } from "../d2/integration/helocServicing/index.js";
@@ -48,7 +49,7 @@ export { hasBoundConsumerDebt } from "../d2/integration/b1Shared/references.js";
 
 /** One bounded application proposal per run. Its encoded digest is not trust. */
 export interface ModeledPayrollReplayBasis {
-  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1" | "health-household-model-replay/v1" | "benefit-household-model-replay/v1" | "fixed-income-household-model-replay/v1";
+  readonly version: "modeled-payroll-replay/v1" | "b1-household-model-replay/v1" | "health-household-model-replay/v1" | "benefit-household-model-replay/v1" | "fixed-income-household-model-replay/v1" | "retirement-cash-household-model-replay/v1";
   readonly issuer: string;
   readonly payload: unknown;
 }
@@ -71,6 +72,8 @@ export const hasBoundRetirementBenefits = (executable: ExecutableHouseholdProjec
   (participant.economicInputs as { readonly requiresModelSource?: true }).requiresModelSource === true) === true;
 export const hasBoundFixedIncome = (executable: ExecutableHouseholdProjection): boolean =>
   executable.participants?.some(ownsHouseholdFixedIncome) === true;
+export const hasBoundRetirementCash = (executable: ExecutableHouseholdProjection): boolean =>
+  executable.participants?.some(ownsLifecycleCash) === true;
 function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executable: ExecutableHouseholdProjection,
   context: RunContext, independentSource: unknown, taxReference?: ModelTaxReference): ExecutableHouseholdProjection {
   const modeled = executable.cashFlowInput?.incomes.some(stream => stream.modeledPayroll !== undefined);
@@ -78,11 +81,13 @@ function qualifyModelBasis(basis: ModeledPayrollReplayBasis | undefined, executa
   const boundHealth = executable.participants?.some(ownsRunBoundFsaCash) === true;
   const boundBenefits = hasBoundRetirementBenefits(executable);
   const boundFixedIncome = hasBoundFixedIncome(executable);
-  if (!basis && !modeled && !boundDebt && !boundHealth && !boundBenefits && !boundFixedIncome && taxReference === undefined) return executable;
+  const boundRetirementCash = hasBoundRetirementCash(executable);
+  const requiresSource = modeled || boundDebt || boundHealth || boundBenefits || boundFixedIncome || boundRetirementCash;
+  if (!basis && !requiresSource && taxReference === undefined) return executable;
   const expected = boundDebt ? "b1-household-model-replay/v1" : boundHealth ? "health-household-model-replay/v1" : boundBenefits ? "benefit-household-model-replay/v1"
-    : boundFixedIncome ? "fixed-income-household-model-replay/v1" : "modeled-payroll-replay/v1";
+    : boundFixedIncome ? "fixed-income-household-model-replay/v1" : boundRetirementCash ? "retirement-cash-household-model-replay/v1" : "modeled-payroll-replay/v1";
   const authority = basis?.version === expected ? modelRequalifiers.get(basis.issuer) : undefined;
-  if (!basis || (!modeled && !boundDebt && !boundHealth && !boundBenefits && !boundFixedIncome) || !authority || independentSource === undefined)
+  if (!basis || !requiresSource || !authority || independentSource === undefined)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: independent authored model is required");
   if (canonicalSerialize(basis).length > 262144)
     throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: model proposal exceeds bounded replay extension");
@@ -413,6 +418,8 @@ export interface ReplayRestoreObserver {
   readonly record: (measurement: ReplayRestoreMeasurement) => void;
   /** Extra serialization is for independent/manual engineering validation only. */
   readonly includeCheckpointBytes?: boolean;
+  /** A private worker collector holds restore phases through source admission. */
+  readonly buffersRestorePhases?: true;
   /** Bounded progress survives a later failure; never receives source contents. */
   readonly phase?: (phase: "restore_started" | "decoded" | "integrity_validated" | "participants_restored" | "source_requalified" | "kernel_compiled" | "checkpoints_validated" | "restore_warm") => void;
 }
@@ -473,7 +480,7 @@ export const createPortableHouseholdReplayArtifact = (forecast: HouseholdForecas
   const sourcedDebt = usesConsumerDebtOriginals(forecast.replay.kernel.executable);
   const currentRevolving = hasCurrentRevolvingDebt(forecast.replay.kernel.executable);
   const boundFixedIncome = hasBoundFixedIncome(kernel.executable);
-  const retainTerminalExecution = b1Graph || mixed || currentRevolving || hasBoundRetirementBenefits(kernel.executable) || boundFixedIncome ||
+  const retainTerminalExecution = b1Graph || mixed || currentRevolving || hasBoundRetirementBenefits(kernel.executable) || boundFixedIncome || hasBoundRetirementCash(kernel.executable) ||
     participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   const inheritedAddresses = mixed ? inheritedMedicareOpeningAddresses(base.reconciledOpeningState) : [];
   const wire = encode({ executable, runContext: forecast.replay.runContext,
@@ -641,7 +648,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
   const currentRevolving = hasCurrentRevolvingDebt(executable);
   const boundBenefits = hasBoundRetirementBenefits(admittedExecutable);
   const boundFixedIncome = hasBoundFixedIncome(admittedExecutable);
-  const verifyTerminalExecution = b1Graph || mixed || currentRevolving || boundBenefits || boundFixedIncome ||
+  const boundRetirementCash = hasBoundRetirementCash(admittedExecutable);
+  const verifyTerminalExecution = b1Graph || mixed || currentRevolving || boundBenefits || boundFixedIncome || boundRetirementCash ||
     admittedExecutable.participants?.some(participant => selectedHealthPremiumInventory(participant) !== undefined) === true;
   if (verifyTerminalExecution && (restored.committedThrough !== terminalAt || restored.terminalExecution === undefined))
     throw new Error(`HOUSEHOLD_REPLAY_BASIS_MISMATCH: ${mixed ? "mixed Medicare " : "consumer debt "}committed boundary differs from the period prefix`);
@@ -697,7 +705,7 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
       return terminal;
     });
   }
-  const verifyFullInventory = mixed || boundBenefits || boundFixedIncome || hasDeltas && (
+  const verifyFullInventory = mixed || boundBenefits || boundFixedIncome || boundRetirementCash || hasDeltas && (
     admittedExecutable.cashFlowInput?.incomes.some(stream => stream.householdWageSource?.fsa !== undefined ||
       stream.householdWageSource?.version === "household-wage-source/v2" &&
         Object.values(stream.householdWageSource.installments).some(occurrence => occurrence.fsa !== undefined)) === true ||
@@ -708,7 +716,8 @@ const restorePortableArtifact = (supplied: PortableHouseholdReplayArtifact | und
     const { verifyCommitted } = planPremiumGuardDispatch(kernel.executable.participants ?? [], kernel.cash?.input.expenses ?? [],
       kernel.cash?.input.householdId, () => {}, false);
     for (const period of restored.periods) verifyCommitted(sourceHistoryState, period.period, true);
-    if (!mixed && observer?.phase !== undefined) observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
+    if (!mixed && observer?.phase !== undefined && observer.buffersRestorePhases !== true)
+      observeAuthoritativeSourceHistory(sourceHistoryState, restored.runContext);
     return { recheckSsa, recheckFixedLoans: admitConfiguredReplayHistory(forecast, sourceHistoryState, checkpoints, verifyFullInventory,
       verifyTerminalExecution ? restored.terminalExecution : undefined) };
   });
@@ -836,6 +845,7 @@ export const restorePortableHouseholdReplayArtifact = (artifact: unknown, observ
       bindReplayAdmission(cached.forecast, cached.modeledPayroll, cached.sourceHistoryState, independentSource, recheckSsa, cached.recheckFixedLoans);
       if (mixed) observeHouseholdForecastSources(cached.forecast);
       else qualifyHouseholdMedicareRunScope(runContext, [], kernel.cash?.input.householdId).verify();
+      observeLifecycleCashSources(kernel.executable.participants, runContext);
       assertMixedWire();
       return cached.forecast;
     }

@@ -23,6 +23,12 @@ import { createHouseholdTaxParticipant, taxCreditPositionIds } from "../../simul
 import type { HouseholdKernelParticipant } from "../../simulation/householdExecution.js";
 import type { HouseholdPensionSelection } from "../../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
 import type { FixedIncomeSelection } from "../../simulation/d2/fixedIncome/settlementQualification.js";
+import type { SelectedRetirementCashOriginal } from "../../simulation/d2/integration/retirementCash/index.js";
+import type { EducationCashSelection, EducationRothSelection } from "../../simulation/d2/integration/retirementLifecycle/educationSelection.js";
+import { workplaceCashSelections, type WorkplaceCashSource } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import type { IraConversionSelection } from "../../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
+import type { IraCloseoutSelection } from "../../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
+import { hasSelectedLifecycleSource, workplaceAccountTypes } from "./retirementSources.js";
 import type { NativeSsaMedicareOccurrence } from "../../simulation/d2/integration/ssaMedicare/index.js";
 import type { SsaOriginalPin } from "../../simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
 import type { MixedMedicareRouteConfiguration } from "../../simulation/d2/integration/medicareRoutes/index.js";
@@ -33,6 +39,13 @@ import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canoni
 export interface HouseholdProjectionCompilerRequest {
   readonly fsaCashSource?: FsaCashRunReference;
   readonly fixedIncomeSources?: readonly FixedIncomeSelection[];
+  readonly retirementCashSource?: SelectedRetirementCashOriginal;
+  readonly educationCashSource?: EducationCashSelection;
+  readonly educationRothSource?: EducationRothSelection;
+  readonly workplaceCashSource?: WorkplaceCashSource;
+  readonly iraConversionSource?: IraConversionSelection;
+  readonly iraContributionSource?: IraConversionSelection;
+  readonly iraCloseoutSource?: IraCloseoutSelection;
   readonly benefitSources?: {
     readonly pension?: HouseholdPensionSelection["claims"];
     readonly ssa?: readonly NativeSsaMedicareOccurrence[];
@@ -237,6 +250,31 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       (request.benefitSources.mixedMedicare?.descriptors ?? []).some(month => month.reference.query.householdId !== scope.value.householdId)))
     return invalid("BENEFIT_HOUSEHOLD_MISMATCH", "Selected benefits require independently addressed sources for the canonical household.");
   const healthParticipant = selectedFsaRunParticipant(selectedFsaRun);
+  const educationRoth = request.educationRothSource?.binding.identity;
+  const education = [request.educationCashSource?.identity, educationRoth].filter(identity => identity !== undefined);
+  const educationMembers = education.flatMap(identity => [identity.ownerId, identity.beneficiaryId]);
+  let workplace: ReturnType<typeof workplaceCashSelections>;
+  try { workplace = workplaceCashSelections(request.workplaceCashSource); }
+  catch { return invalid("WORKPLACE_CASH_INVALID_SELECTION", "Workplace deposits require a bounded set of distinct dated original selections."); }
+  const conversion = request.iraConversionSource;
+  const regularIra = request.iraContributionSource;
+  const closeout = request.iraCloseoutSource;
+  if (conversion?.movement === "nondeductible_regular_contribution" ||
+      (regularIra !== undefined && regularIra.movement !== "nondeductible_regular_contribution"))
+    return invalid("IRA_MOVEMENT_SELECTION_MISMATCH", "A nondeductible regular contribution requires its own selection, separate from the conversion or rollover.");
+  const lifecycleMembers = [...educationMembers, ...workplace.map(selection => selection.personId),
+    ...(conversion === undefined ? [] : [conversion.personId]), ...(regularIra === undefined ? [] : [regularIra.personId]),
+    ...(closeout === undefined ? [] : [closeout.personId])];
+  const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
+    .map(accountId => ({ ownerId: identity.ownerId, accountId, accountType: "529" as const })));
+  const closeoutAccounts = closeout === undefined ? [] : objects(model, "Account").flatMap(account => {
+    const accountType = account.account_type;
+    if (account.owner_id !== closeout.personId ||
+        (accountType !== "traditional_ira" && accountType !== "sep_ira" && accountType !== "simple_ira")) return [];
+    const accountId = canonicalId(account, "account_id");
+    return accountId === undefined ? [] : [{ ownerId: closeout.personId, accountId, accountType, iraCloseoutInventory: true as const }];
+  });
+  const selectedCash = hasSelectedLifecycleSource(request);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
     if (id === undefined) continue;
@@ -250,7 +288,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&
-      request.benefitSources?.mixedMedicare === undefined && !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member) || fixedIncomeMembers.includes(member)))
+      request.benefitSources?.mixedMedicare === undefined && !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member) || fixedIncomeMembers.includes(member) || lifecycleMembers.includes(member)))
     return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported spouse-family HSA contract or independently selected member source scope.", "household_projection", "Household", scope.value.householdId, "members")]);
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
@@ -275,7 +313,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   if (request.openingMode === "b1-historical-opening/v1" && (
       inScope("Income") || inScope("Expense") || inScope("Investment") || hasDomainMechanics(model) ||
       request.tax !== undefined || request.forecastLawPolicy !== undefined ||
-      request.fsaCashSource !== undefined || request.benefitSources !== undefined || fixedIncomeSelections.length > 0 ||
+      request.fsaCashSource !== undefined || request.benefitSources !== undefined || selectedCash || fixedIncomeSelections.length > 0 ||
       request.cashFlow?.retirementBindings?.length || request.investments?.transferInstructions?.length ||
       request.investments?.purchaseInstructions?.length || objects(model, "Event").some(row => row.enabled === true) ||
       objects(model, "Asset").some(row => {
@@ -283,13 +321,23 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         return id !== undefined && activeOwner(model, row, scope.value, "Asset", id);
       })))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires debt and associated opening cash without modeled household operations.");
-  const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [["cashFlow", "cash flow", inScope("Income") || inScope("Expense")], ["investments", "investments", inScope("Investment")], ["liabilities", "liabilities", inScope("Liability")]];
+  const required: readonly [keyof HouseholdProjectionCompilerRequest, string, boolean][] = [
+    ["cashFlow", "cash flow", inScope("Income") || inScope("Expense") || request.retirementCashSource !== undefined || request.educationCashSource !== undefined || workplace.some(selection => selection.payroll !== undefined) || regularIra !== undefined],
+    ["investments", "investments", inScope("Investment") || selectedCash],
+    ["liabilities", "liabilities", inScope("Liability")]];
   const missing = required.filter(([key, , applicable]) => applicable && request[key] === undefined).map(([, domain]) => domainDiagnostic(domain));
   if (missing.length) return unsupported(missing);
   const results = [
     request.cashFlow === undefined ? undefined : compileHouseholdCashFlow(model, request.cashFlow),
     request.investments === undefined ? undefined : compileInvestments(model, { ...request.investments,
-      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }),
+      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource?.sourceAccountId,
+      [...educationAccounts, ...closeoutAccounts, ...(educationRoth === undefined ? [] : [{ ownerId: educationRoth.beneficiaryId,
+        accountId: educationRoth.destinationAccountId, accountType: "roth_ira" as const }]),
+        ...workplace.map(selection => ({ ownerId: selection.personId, accountId: selection.destinationAccountId,
+          accountType: workplaceAccountTypes[selection.family], originalRetirement: true as const })),
+        ...(conversion === undefined ? [] : [{ ownerId: conversion.personId, accountId: conversion.sourceAccountId, accountType: conversion.sourceFamily },
+          { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: conversion.movement === "direct_traditional_rollover" ? "traditional_ira" : "roth_ira" }]),
+        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])]),
     request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");
@@ -306,7 +354,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const owners = new Set(compiled.map((value) => String(value.input.ownerId)));
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope) {
     const scenario = compiled[0]!.scenarioIdentity;
-    const participants = new Set([...healthMembers, ...benefitMembers, ...fixedIncomeMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
+    const participants = new Set([...healthMembers, ...benefitMembers, ...fixedIncomeMembers, ...lifecycleMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
       .map(binding => binding.personId)]);
     const owner = String(compiled[0]!.input.ownerId);
     if (scope.value.memberIds.some(member => member !== owner && !participants.has(member)))
@@ -326,7 +374,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
         source.scenarioId === liabilities.value.scenarioIdentity && liabilities.value.openingState.liabilities[source.liabilityId] !== undefined)))
     return invalid("B1_HISTORICAL_SCOPE_INVALID", "B1 historical mode requires independently addressed B1 liabilities and associated opening cash.");
   const tax = compileHouseholdTax(model, { ...request.tax, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
-    ...(request.benefitSources === undefined && fixedIncomeSelections.length === 0 ? {} : { benefitSources: true as const }),
+    ...(request.benefitSources === undefined && fixedIncomeSelections.length === 0 && !selectedCash ? {} : { benefitSources: true as const }),
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     ...(request.forecastLawPolicy === "projected_current_law" ? { projectedCurrentLawThrough: firstBoundary.simulationEnd } : {}) });
   if (tax.status !== "compiled") return tax;

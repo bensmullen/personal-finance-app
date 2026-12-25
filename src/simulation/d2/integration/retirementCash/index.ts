@@ -1,19 +1,20 @@
 import { accountingTransactionId, createAccountingLeg, createAccountingTransaction } from "../../../../accounting/index.js";
 import { ValidationError } from "../../../../diagnostics/index.js";
-import { domainId, idempotencyKey } from "../../../../identity/index.js";
+import { domainId, idempotencyKey, type DomainId } from "../../../../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../../../../lineage/index.js";
-import { applyAccountingTransactionAtomically, applyRetirementDistributionAtomically, registerAuthoritativeIdentity, requalifyRetirementDistributionHistory, registerHouseholdCallbackOwner } from "../../../../state/index.js";
+import { applyAccountingTransactionAtomically, applyRetirementDistributionAtomically, registerAuthoritativeIdentity, requalifyRetirementDistributionHistory, registerHouseholdCallbackOwner, type RetirementDistributionRecord } from "../../../../state/index.js";
 import { civilDate, instant, type Period } from "../../../../time/index.js";
 import { Money, USD } from "../../../../values/index.js";
-import { applyHouseholdExecutionOverlay, type CompiledHouseholdKernel, type HouseholdKernelParticipant } from "../../../householdExecution.js";
-import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
+import type { HouseholdKernelParticipant } from "../../../householdExecution.js";
+import { applyHouseholdExecutionOverlay, immutableConfiguration, type CompiledHouseholdKernel } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import type { HouseholdWorkDescriptor } from "../../../intraperiodScheduler.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
 import { evaluateWithdrawals, type WithdrawalInput, type WithdrawalSource } from "../../retirement/withdrawals/index.js";
 import { evaluateWithdrawalRmd, type AuthorizationBundle, type WithdrawalRmdInput } from "../../retirement/withdrawalRmd/index.js";
-import { readRetirementRawSource, retirementRawSourceDigest, qualifyRetirementRawSource, qualifyRetirementRecordedSource, qualifyRetirementPriorHistory, type RetirementSourceReference } from "./source.js";
+import { readRetirementRawSource, retirementRawSourceDigest, qualifyRetirementRawSource, qualifyRetirementRecordedSource,
+  qualifyRetirementPriorHistory, qualifySelectedRetirementPriorHistory, type RetirementSourceReference } from "./source.js";
 import { evaluateRmdObligations, type RmdDistribution } from "../../retirement/distributions/index.js";
 import { evaluateFundedRmdSatisfaction as evaluatePersonFundedRmdSatisfaction, type FundedRmdResult } from "./satisfaction.js";
 export { registerRetirementRawSourcePort, type RetirementRawSourcePort, type RetirementRawSource } from "./source.js";
@@ -92,6 +93,8 @@ export interface RetirementCashConfirmation {
   readonly bankCashBefore: Money;
   readonly source: WithdrawalSource;
   readonly bankSource: WithdrawalSource;
+  /** Exact positive remittances confirmed in the independently published event. */
+  readonly withholdingRemittances?: RetirementDistributionRecord["withholdingCredits"];
   readonly reservations: readonly { readonly id: string; readonly amount: Money; readonly source: WithdrawalSource }[];
   readonly ordering: { readonly after: readonly string[]; readonly source: WithdrawalSource };
 }
@@ -129,6 +132,7 @@ function snapshot(configuration: RetirementCashInput): RetirementCashInput {
     requests: ordered(raw.requests.map(r => ({ ...r, targetObligationIds: ordered(r.targetObligationIds),
       ...(r.withholding ? { withholding: { ...r.withholding, instructions: ordered(r.withholding.instructions) } } : {}) }))) },
     members: ordered(configuration.members), confirmations: ordered(configuration.confirmations.map(q => ({ ...q,
+      ...(q.withholdingRemittances === undefined ? {} : { withholdingRemittances: ordered(q.withholdingRemittances) }),
       reservations: ordered(q.reservations), ordering: { ...q.ordering, after: ordered(q.ordering.after) } }))) });
 }
 const at = (date: string) => instant(`${date}T00:00:00.000Z`);
@@ -171,7 +175,8 @@ export function createRetirementCashParticipant(configuration: RetirementCashInp
 }
 
 /** Historical v1/v2 readers only retain inline funded inputs and raw receipt keys. */
-function createInlineRetirementCashParticipant(configuration: RetirementCashInput, compact = false): HouseholdKernelParticipant {
+function createInlineRetirementCashParticipant(configuration: RetirementCashInput, compact = false,
+  selected?: SelectedRetirementCashOriginal): HouseholdKernelParticipant {
   const input = snapshot(configuration);
   const participant = Object.freeze({ id: participantId, version: input.fundedRmd ? "funded-account-rmd/v1" : "cash-zero-withholding/v1", portableCodec: "d2-retirement-cash/v1", economicInputs: input,
     prepare: (context, period, opening, work = [], tier = "detail") => {
@@ -232,8 +237,8 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
         stamp(q.ordering.source, raw.householdId, c.actorId, c.operationId, c.effectiveAt, context);
         if (q.runId !== context.runId || !same(q.period, period) || q.source.asOf !== c.effectiveAt || q.bankSource.asOf !== c.effectiveAt)
           fail("RETIREMENT_SOURCE_UNAVAILABLE", "Exact original run, period and event cash confirmations required");
-        if (!c.withholdingAmount.isZero() || !c.netAmount.equals(c.grossAmount) || r.withholding!.instructions.some(i => !i.amount.isZero()))
-          fail("RETIREMENT_WITHHOLDING_UNSUPPORTED", "Only explicitly complete jurisdictional zero withholding can physically post");
+        if (!c.withholdingAmount.isZero() && (!compact || !householdDestination || reference !== undefined))
+          fail("RETIREMENT_WITHHOLDING_UNSUPPORTED", "Positive withholding requires a single original household withdrawal");
         if (!unique(q.reservations.map(p => p.id)) || !unique(q.ordering.after)
           || ![q.sourceCashBefore, q.bankCashBefore, ...q.reservations.map(p => p.amount)].every(exact))
           fail("RETIREMENT_LIQUIDITY_INVALID", "Exact nonnegative cash and independent unique reservations required");
@@ -281,7 +286,7 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
           // Check the final posted prefix frontier for each touched account.
           // IDs alone never license a changed event balance as an identical replay.
           for (const [account, expected] of [[source, q.sourceCashBefore.minus(c.grossAmount)],
-            [bank, q.bankCashBefore.plus(c.grossAmount)]] as const) {
+            [bank, q.bankCashBefore.plus(c.netAmount)]] as const) {
             const laterPosted = active.some(other => postedIds.has(other.operationId) && other !== c
               && [other.sourceAccountId, other.destinationAccountId].includes(account.id)
               && (other.effectiveAt > c.effectiveAt || reaches(other.operationId, c.operationId)));
@@ -292,7 +297,10 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
         }
         const traceRefs = [...new Set([...c.traceRefs, q.source.id, q.bankSource.id, q.ordering.source.id, member.source.id,
           ...q.reservations.map(p => p.source.id), c.operationId, c.authorizationId])].sort().map(id => calculationTraceRef(calculationTraceId(id)));
-        operations.push({ descriptor: { id: c.operationId, domain: "investments", operationClass: "investment_transfer",
+        const classification = compact && householdDestination && reference === undefined
+          ? { domain: "retirement", operationClass: "retirement:ordinary_distribution" } as const
+          : { domain: "investments", operationClass: "investment_transfer" } as const;
+        operations.push({ descriptor: { id: c.operationId, ...classification,
           sequencingInstant: at(c.effectiveAt), dependsOn: q.ordering.after.filter(id => !postedIds.has(id)),
           resourceAccesses: [{ kind: "account_cash", accountId: source.id, mode: "consume" }, { kind: "account_cash", accountId: bank.id, mode: "produce" }], traceRefs },
         execute: candidate => {
@@ -304,9 +312,7 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             fail("RETIREMENT_STALE_BALANCE", "Execution cash must equal event confirmations and preserve pending reservations");
           if (candidate.state.identities.postedTransactionIds.includes(txId) || keys.some(key => candidate.state.identities.externalIdempotencyKeys.includes(key)))
             fail("RETIREMENT_STALE_OR_DUPLICATE", "Withdrawal identity or authorization already consumed");
-          let transaction = createAccountingTransaction({ id: txId, type: "retirement_cash_transfer", date: at(c.effectiveAt), traceRefs,
-            legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: c.grossAmount, accountId: bank.id, cashFlowClass: "investing" }),
-              createAccountingLeg({ type: "cash", posting: "credit", amount: c.grossAmount, accountId: source.id, cashFlowClass: "investing" })] });
+          let transaction: ReturnType<typeof createAccountingTransaction>;
           if (postingReference) {
             // Publisher availability is live admission authority, not immutable
             // descriptor identity. Replay fingerprints opening-period work before
@@ -324,7 +330,10 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             const qualification = qualifyRetirementRawSource(currentSource, c.operationId, context, !compact && !householdDestination);
             if (qualification.status !== "qualified")
               fail("RETIREMENT_AUTHORIZATION_INCOMPLETE", "Independent raw A4 source does not qualify this distribution");
-            if (!qualifyRetirementPriorHistory(currentSource, candidate.state, context))
+            if (selected !== undefined) {
+              if (!qualifySelectedRetirementPriorHistory(candidate.state, selected, context))
+                fail("RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED", "An ordinary raw withdrawal can follow only separately authenticated earlier native ordinary history.");
+            } else if (!qualifyRetirementPriorHistory(currentSource, candidate.state, context))
               fail("RETIREMENT_RMD_HISTORY_UNAVAILABLE", "Exhaustive qualified prior archive and usage are required for a new RMD allocation");
             const result = applyRetirementDistributionAtomically(candidate.state, qualification.distribution, context);
             if (result.status !== "qualified") fail("RETIREMENT_SOURCE_UNAVAILABLE", "Publisher withdrew authorization before atomic commit");
@@ -332,7 +341,12 @@ function createInlineRetirementCashParticipant(configuration: RetirementCashInpu
             const reconciliation = reference ? evaluateFundedRmdSatisfaction(reference, candidate.state, context, period.end) : undefined;
             if (reconciliation?.annual?.diagnostics.some(d => ["obligation_overallocated", "transaction_overallocated"].includes(d.sourceEntityPath)))
               fail("RETIREMENT_RMD_OVERALLOCATED", "Actual historical plus new allocations exceed authenticated RMD capacity");
-          } else applyAccountingTransactionAtomically(candidate.state, transaction);
+          } else {
+            transaction = createAccountingTransaction({ id: txId, type: "retirement_cash_transfer", date: at(c.effectiveAt), traceRefs,
+              legs: [createAccountingLeg({ type: "cash", posting: "debit", amount: c.netAmount, accountId: bank.id, cashFlowClass: "investing" }),
+                createAccountingLeg({ type: "cash", posting: "credit", amount: c.grossAmount, accountId: source.id, cashFlowClass: "investing" })] });
+            applyAccountingTransactionAtomically(candidate.state, transaction);
+          }
           for (const key of keys) registerAuthoritativeIdentity(candidate.state.identities, "externalIdempotencyKeys", key);
           if (tier === "summary") {
             const sink = new SummaryOperationSink(USD); sink.transaction(transaction);
@@ -521,6 +535,87 @@ export function createReferencedRetirementCashParticipant(configuration: FundedR
   return participant;
 }
 registerHouseholdParticipantCodec({ codec: "d2-retirement-cash/v3", restore: value => createReferencedRetirementCashParticipant(value as FundedRetirementCashReferences) });
+
+export interface SelectedRetirementCashOriginal extends PinnedRetirementSource {
+  readonly operationId: string;
+  readonly eventAt: RunContext["asOf"];
+  readonly householdId: DomainId<"household">;
+  readonly personId: DomainId<"person">;
+  readonly sourceAccountId: DomainId<"account">;
+  readonly destinationAccountId: DomainId<"account">;
+  readonly scenarioId: RunContext["scenarioId"];
+}
+
+const singleOriginalCodec = "d2-retirement-cash/single-original-v1";
+const singleOriginalParticipants = new WeakSet<HouseholdKernelParticipant>();
+export const ownsSelectedRetirementCash = (participant: HouseholdKernelParticipant): boolean => singleOriginalParticipants.has(participant);
+
+export function admitSelectedRetirementCash(input: SelectedRetirementCashOriginal, context: RunContext) {
+  if (input.scenarioId !== context.scenarioId || input.eventAt < context.simulationStart || input.eventAt >= context.simulationEnd ||
+      input.eventAt > context.asOf || input.eventAt > context.dataCutoff)
+    fail("RETIREMENT_SCOPE_MISMATCH", "The selected distribution must belong to the actual scenario and forecast horizon");
+  const raw = readRetirementRawSource(input, context);
+  if (!raw) fail("RETIREMENT_SOURCE_UNAVAILABLE", "The selected distribution requires a registered independent retirement custodian original");
+  const [request] = raw.cash.withdrawals.requests;
+  const [confirmation] = raw.cash.confirmations;
+  if (!request || !confirmation || raw.cash.withdrawals.requests.length !== 1 || raw.cash.confirmations.length !== 1 ||
+      raw.availability.length !== 1 ||
+      !request.bank.householdDestination || !raw.cash.householdBank || raw.priorOperationIds.length !== 0 ||
+      raw.binding.allocations.length !== 0 || raw.binding.rmd.requests.length !== 0 ||
+      raw.cash.fundedRmd !== undefined || raw.cash.rmd !== undefined || confirmation.ordering.after.length !== 0)
+    fail("RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED", "This route requires one ordinary household BANK withdrawal with no RMD or prior funded distribution history");
+  if (request.operationId !== input.operationId || confirmation.operationId !== input.operationId ||
+      confirmation.runId !== context.runId || at(request.effectiveAt) !== input.eventAt ||
+      request.personId !== input.personId || request.sourceAccountId !== input.sourceAccountId ||
+      request.bank.id !== input.destinationAccountId || raw.cash.withdrawals.householdId !== input.householdId)
+    fail("RETIREMENT_SCOPE_MISMATCH", "The original must match the selected withdrawal, owner, accounts, run and date");
+  const qualified = qualifyRetirementRawSource(raw, input.operationId, context);
+  if (qualified.status !== "qualified")
+    fail("RETIREMENT_AUTHORIZATION_INCOMPLETE", "The original must qualify for the supported ordinary liquid cash distribution");
+  return { raw, distribution: qualified.distribution };
+}
+
+export function observeSelectedRetirementCashSources(participants: readonly HouseholdKernelParticipant[] | undefined, context: RunContext): void {
+  for (const participant of participants ?? []) {
+    if (ownsSelectedRetirementCash(participant))
+      admitSelectedRetirementCash(participant.economicInputs as SelectedRetirementCashOriginal, context);
+  }
+}
+
+/** Only references cross the codec. The selected operation still goes through
+ * the A4 evaluator, the existing cash candidate and the sole state writer. */
+export function createSelectedRetirementCashParticipant(selection: SelectedRetirementCashOriginal): HouseholdKernelParticipant {
+  const { operationId, eventAt, householdId, personId, sourceAccountId, destinationAccountId, scenarioId, sourceId, sourceVersion, contentDigest } = selection;
+  if (!unique([operationId]) || !unique([sourceId]) || !unique([sourceVersion]) || !scenarioId ||
+      !/^retirement-raw\/v2:sha256:[a-f0-9]{64}$/.test(contentDigest) || sourceAccountId === destinationAccountId)
+    fail("RETIREMENT_IDENTITY_INVALID", "An exact independently issued source pin and distinct owned accounts are required");
+  instant(eventAt);
+  const input = immutableConfiguration({ operationId, eventAt, householdId, personId, sourceAccountId, destinationAccountId, scenarioId,
+    sourceId, sourceVersion, contentDigest });
+  const participant = Object.freeze({ id: participantId, version: singleOriginalCodec, portableCodec: singleOriginalCodec, economicInputs: input,
+    prepare: (context, period, opening, work, tier) => {
+      if (eventAt >= period.end) return { id: participantId, operations: [] };
+      if (eventAt < period.start) return { id: participantId, operations: [{
+        descriptor: { id: `d2:retirement-coverage:${period.start}`, domain: "retirement", operationClass: "retirement:coverage",
+          sequencingInstant: period.start, dependsOn: [], resourceAccesses: [], traceRefs: [] },
+        execute: candidate => ({ ...candidate, facts: coverageFacts() }),
+      }] };
+      const { raw } = admitSelectedRetirementCash(input, context);
+      return createInlineRetirementCashParticipant({ ...raw.cash, originalSource: input }, true, input).prepare(context, period, opening, work, tier);
+    },
+    observe: (descriptor, _facts, runtime) => {
+      if (descriptor.id !== operationId && descriptor.sequencingInstant === eventAt &&
+          descriptor.resourceAccesses.some(access => access.accountId === sourceAccountId || access.accountId === destinationAccountId))
+        fail("HOUSEHOLD_CONTENTION_UNRESOLVED", "Same-instant shared cash requires an independently authorized cross-source order");
+      return runtime;
+    },
+  } satisfies HouseholdKernelParticipant);
+  ownedParticipants.add(participant);
+  singleOriginalParticipants.add(participant);
+  return participant;
+}
+registerHouseholdParticipantCodec({ codec: singleOriginalCodec,
+  restore: value => createSelectedRetirementCashParticipant(value as SelectedRetirementCashOriginal), owns: ownsSelectedRetirementCash });
 
 export function attachFundedRetirementCashSchedule(kernel: CompiledHouseholdKernel, input: FundedRetirementCashSchedule): CompiledHouseholdKernel {
   if (!same(input.horizon, { start: kernel.horizon.start, end: kernel.horizon.periods.at(-1)!.end }))
