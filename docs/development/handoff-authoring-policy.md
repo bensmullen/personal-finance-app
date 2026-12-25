@@ -816,6 +816,16 @@ folder merely because its name resembles the recovery folder.
 This keeps fail-closed scope/ownership enforcement; there is no implicit
 interactive task-grant widening or hidden PM approval within a Codex turn.
 
+**Temporary local-verification pause (PM, 2026-12-25):** Codex must
+not attempt the formerly optional local verifier, Node diagnostic, tests,
+typecheck, build or substitute runners until specifically reauthorized.
+Reviewer handoffs must not ask Codex to "try the bounded verifier" or
+discover Node; report `LOCAL_VERIFICATION=PAUSED_BY_PM` and rely on
+independent exact-head GitHub CI. This does NOT suspend actual operator
+read-only worktree/upstream/receipt/live-V3 `PREFLIGHT_OK` or source review.
+Existing historical optional-preflight failure handling below applies only
+to failures observed before this pause or after explicit reauthorization.
+
 **Preflight / hook fault handling (mandatory):** Treat optional preflight as
 non-essential to implementation authorization. A failed or unavailable
 preflight never authorizes a bypass of path/single-writer safeguards, but it
