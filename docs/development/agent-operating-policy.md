@@ -74,7 +74,7 @@ Hard guarantees:
 - Codex may edit only `ALLOWED_PATHS`.
 - Product/repair tasks may not authorize framework-control paths.
 - Locked dependency declarations may not change.
-- Only the audited, optional bounded verifier may run locally; all other verification and package installation remain prohibited.
+- During the temporary PM pause, NO Codex local verifier or Node probe may run; local builds, tests, installs and alternates remain prohibited. Mandatory operator identity/receipt preflight remains.
 - The current branch must already equal `TARGET_BRANCH` before implementation.
 
 An accepted prompt prepares a hash-bound, non-owning receipt. The first
@@ -233,47 +233,24 @@ report `LOOKUP_REQUIRED: <exact missing fact>` rather than inventing it.
 Subagents are disabled by default.
 
 
-**Environment-only diagnosis:** A worktree with the merged guard may run
-`python3 tools/codex/node-environment-diagnostic.py` as an exact, read-only
-command even with no current task grant. This prints bounded, secret-free
-Node probe classifications and dependency-presence booleans; it does not run
-TypeScript/Vitest, mutate receipts, install packages, or grant local reruns.
-Use it to identify genuine Node/sandbox failures, not to circumvent a known
-SKIP, TIMEOUT or prior assertion failure.
-## Optional bounded local verification (no execution prerequisite)
+## Temporary PM pause: Codex local verification disabled
 
-Codex implementation/repair turns may invoke the audited optional launcher
-`python3 tools/codex/limited-local-verification-launcher.py [test/affected.test.ts]`
-on a directly affected tracked test. The original exact `node tools/codex/limited-local-verification.mjs [test/affected.test.ts]` command remains allowed only when Node is already visible on Codex's `PATH`. The launcher finds an already installed Node 22 in supported host locations without running installers or changing the repository. It runs complete typecheck (60 seconds
-maximum) and at most one selected unit file (30 seconds maximum), with at most
-one correction retry after a hook-observed FAIL on a changed patch.
-A process-level or individual Vitest-case TIMEOUT, SKIP, missing result or interrupted invocation may NEVER cause a
-local retry, even if some test cases already completed. Tests run only once per
-approved attempt. Node/dependencies unavailable is SKIP; bounded timeout is
-TIMEOUT/INCOMPLETE, not a PASS or a test assertion FAIL. No attempted local
-verification is required to publish. The sandboxed helper writes only ignored
-`.pfm-preflight/` diagnostic logs and per-case progress; the PostToolUse hook
-records the actual result in protected hash-bound task state. The hook authenticates
-launcher, verifier and reporter as one complete merged tool version from the branch's
-unique main ancestor **or** the current merged main tip; a feature-only edit or
-mixed version remains prohibited. Older worktrees lacking this mechanism need
-an operator-owned, reviewed framework-only update including the hook (or a safe
-main integration) before new task authorization.
-Partial progress
-is retained as diagnostic evidence but never upgrades an incomplete file to PASS.
-If a corrected FAIL attempt times out or lacks a host result, the earlier
-observed failure remains actionable; no additional local retry is permitted.
-A real observed FAIL from executed typecheck/unit tests blocks ordinary
-push/COMPLETE until a corrected patch has a permitted PASS or genuine environment
-SKIP; never deliberately circumvent a known test failure. Unfixable/out-of-scope
-FAIL requires BLOCKED and preserves WIP through the checkpoint path.
+**PM direction 2026-12-25 — effective until expressly lifted:** No Codex
+local verification *attempts*. Neither the bounded
+`limited-local-verification-launcher.py` nor direct Node verifier nor
+`node-environment-diagnostic.py` may run; do not discover Node, run
+typecheck, unit/E2E, build, validators, benchmarks, servers, npm, or
+alternative wrappers. Do not consume a local attempt or retry a previous
+SKIP. Historical optional-verifier rules are suspended. Report
+`LOCAL_VERIFICATION=PAUSED_BY_PM`, not an evidence PASS or environment SKIP.
+Preserve any genuine previous authenticated FAIL for reviewer handling.
+GitHub Actions owns complete selected exact-head CI; separate
+engineering-validation/reviewer and financial QA are not waived.
 
-All other local tests, builds, architecture/spec validators, Playwright,
-benchmarks, performance captures, stochastic convergence, onboarding dry runs,
-dev servers, installers, package-manager changes and CI polling are prohibited.
-Codex does not install dependencies or switch package managers. GitHub Actions
-owns ordinary verification and remains authoritative. Separate manually
-triggered engineering-validation workflows own expensive evidence.
+Read-only **operator** worktree/Git/upstream/receipt/live-issue preflight and
+printed `PREFLIGHT_OK` still govern writer admission. Codex may inspect
+sources/read types without executing validation. No hook bypass, receipt
+reset, test weakening, new financial/legal source or merge authority follows.
 
 **Retired AL-003 / native continuation transition:** AL-003 is retired as the blanket rule that every Codex implementation must terminate after its first publication. The strategic default is native Codex continuation, not a custom #466 supervisor. This retirement alone does NOT authorize polling CI, unlimited repairs, new sessions, broad writes, permission bypass or merged-PR claims. Until the #475 native mechanism is independently accepted, merged and qualified by a bounded nonfinancial live probe, existing V3 hooks still close non-opted-in task receipts after publication; ChatGPT independently inspects CI and issues same-original-task repair handoffs. After qualification, an ORIGINAL V3 may specifically opt in to same-session, same-PR native CI/review repair with fail-closed limits, exact selected CI evidence and authenticated reviews; no other task acquires permission by default. No auto-merge, no relaxation of financial provenance or PM decisions. **Paused custom continuation:** PR #467 code remains dormant; the #466 pilot and GF-06–09 host/scheduler under #362 remain PAUSED. Keep receipts, original V3 scope and PM-only merges.
 
