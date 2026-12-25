@@ -14,8 +14,10 @@ import { applyWorkplaceCashAtomically, createAuthoritativeState, observeAuthorit
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { createWorkplaceCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceCash.js";
+import { createWorkplaceCashParticipant, qualifyWorkplaceCash } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceCash.js";
 import type { WorkplaceCashSelection } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
+import { capacityKey } from "../../../../src/simulation/d2/retirement/plans/index.js";
+import type { HistoricalOperation } from "../../../../src/simulation/d2/retirement/plans/originalBinding/types.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { five, scenario } from "../../retirement/plans/originalBinding/fixtures.js";
@@ -62,14 +64,60 @@ describe("Workplace original employer cash and annual capacity", () => {
     } finally { books.delete(unsigned.f.context.runId); }
   });
 
-  it("reobserves the original year books through the release cutoff and rejects a newly known withdrawal", () => {
+  it("requires the complete signed history of a previously posted workplace addition", () => {
+    const { source, f, selection } = publishedEmployer("403b");
+    const first = source.originals.find(row => row.role === "funding")!.payload.authorizations[0]!;
+    const nextAt = civilDate("2026-02-20");
+    const later = publishedEmployer("403b").source;
+    const next = { ...first, operationId: "second-operation", claimId: "second-claim", sourceReferenceId: "second-funding-item",
+      authorizationId: "second-authorization", effectiveAt: nextAt, amount: money("2.03"),
+      employerCashSettlement: { settledAt: nextAt, deposited: money("2.03"), destinationCashBefore: money("151.28") },
+    };
+    later.edit("funding", original => ({ ...original, payload: { authorizations: [next] } }));
+    const emptyHistory = later.originals.find(row => row.role === "history")!.payload;
+    const prior: HistoricalOperation = { operationId: first.operationId, claimId: first.claimId, sourceReferenceId: first.sourceReferenceId,
+      personId: ids.person, sponsorId: first.sponsorId, family: "403b", effectiveAt: civilDate("2026-02-15"), amount: money("1.01"),
+      capacityKeys: emptyHistory.capacities.map(scope => capacityKey(ids.person, 2026, scope)),
+    };
+    const publishHistory = (row: HistoricalOperation | undefined) => later.edit("history", original => ({ ...original,
+      payload: row === undefined ? emptyHistory : { ...emptyHistory, operations: [row],
+        capacities: emptyHistory.capacities.map(scope => ({ ...scope, evidence: "itemized_consumption", used: row.amount, operationIds: [row.operationId] })),
+      },
+    }));
+    const selectNext = () => ({ ...selection, operationId: next.operationId, effectiveAt: nextAt, pins: later.request().pins });
+    books.set(f.context.runId, source.providers);
+    try {
+      const state = createAuthoritativeState(f.state);
+      applyWorkplaceCashAtomically(state, selection, f.context);
+      const prefix = canonicalSerialize(state);
+      books.set(f.context.runId, later.providers);
+      for (const row of [undefined, { ...prior, effectiveAt: civilDate("2026-02-14") }, { ...prior, family: "federal_tsp" as const },
+        { ...prior, sponsorId: "previous-employer" }, { ...prior, claimId: "different-claim" },
+        { ...prior, sourceReferenceId: "different-funding-item" }, { ...prior, amount: money("1.02") }]) {
+        publishHistory(row);
+        const nextSelection = selectNext();
+        expect(qualifyWorkplaceCash(nextSelection, f.context).posting.amount).toEqual(money("2.03"));
+        expect(() => applyWorkplaceCashAtomically(state, nextSelection, f.context)).toThrow(/complete matching original and canonical annual scope usage/);
+        expect(canonicalSerialize(state)).toBe(prefix);
+      }
+      publishHistory(prior);
+      applyWorkplaceCashAtomically(state, selectNext(), f.context);
+      expect(state.accounts[accountId]!.cash).toEqual(money("153.31"));
+      expect(state.accounts[ids.bank]!.cash).toEqual(money("19.82"));
+      const usage = state.contributions?.[next.operationId];
+      expect(usage?.buckets).toHaveLength(prior.capacityKeys.length);
+      for (const scope of usage?.buckets ?? []) expect(scope).toMatchObject({ amount: money("2.03"), usedBefore: money("1.01") });
+    } finally { books.delete(f.context.runId); }
+  });
+
+  it.each(["withdrawal", "amendment"] as const)("rejects a year-book %s newly known at the release cutoff", kind => {
     const { source, f, selection } = publishedEmployer("403b");
     const knownAt = civilDate("2026-03-01");
     const later = { asOf: instant("2026-03-02T00:00:00.000Z"), dataCutoff: instant("2026-03-02T00:00:00.000Z") };
     let withdrawn = false;
     source.sourceChanges.set("funding", book => !withdrawn || book.query.dataCutoff < knownAt ? book : ({ ...book,
       revisions: [{ originalId: book.originals[0]!.originalId, revisionId: "funding-withdrawal", knownAt,
-        effective: book.originals[0]!.effective, kind: "withdrawal" }],
+        effective: book.originals[0]!.effective, kind }],
     }));
     books.set(f.context.runId, source.providers);
     try {
@@ -87,7 +135,12 @@ describe("Workplace original employer cash and annual capacity", () => {
   it("keeps the source-qualified contribution compact across 1, 12 and 24 months", () => {
     const sizes = [1, 12, 24].map(months => {
       const { f, source, model, request } = workplaceModel(months);
-      books.set(f.context.runId, source.providers);
+      let publisherBytes = 0;
+      books.set(f.context.runId, source.providers.map(provider => ({ ...provider, readOriginals: query => {
+        const book = provider.readOriginals(query);
+        if (book !== undefined) publisherBytes += Buffer.byteLength(canonicalSerialize(book));
+        return book;
+      } })));
       try {
         const { response } = workplaceForecast(model, request, months);
         const { points } = response.result;
@@ -96,10 +149,11 @@ describe("Workplace original employer cash and annual capacity", () => {
         const basis = householdEvidenceProof(points)!;
         for (const marker of ["authorizations", "confirmed_zero"]) expect(basis.encoded).not.toContain(marker);
         expect(source.readCounts).toEqual(source.authCounts);
-        return { replayBytes: Buffer.byteLength(basis.encoded), workerBytes: serialize(response).byteLength, planReads: source.readCounts.plan };
+        return { replayBytes: Buffer.byteLength(basis.encoded), workerBytes: serialize(response).byteLength,
+          planReads: source.readCounts.plan, publisherBytes };
       } finally { books.delete(f.context.runId); }
     });
-    for (const metric of ["replayBytes", "workerBytes", "planReads"] as const) {
+    for (const metric of ["replayBytes", "workerBytes", "planReads", "publisherBytes"] as const) {
       const first = sizes[0]![metric], next = sizes[1]![metric], last = sizes[2]![metric];
       expect(first).toBeGreaterThan(0);
       expect(last).toBeLessThanOrEqual(first + 3 * Math.max(first, next - first));

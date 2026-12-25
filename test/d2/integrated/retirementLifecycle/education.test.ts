@@ -16,7 +16,7 @@ import { createObligation } from "../../../../src/semantics/index.js";
 import { claimId, recognitionId } from "../../../../src/semantics/identity.js";
 import { money } from "../../../../src/values/index.js";
 import { createEducationCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationCash.js";
-import { createEducationRothParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
+import { createEducationRothParticipant, qualifyEducationRoth } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { applyHouseholdExecutionOverlay, replayHouseholdForecastWindow, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { createPortableHouseholdReplayArtifact } from "../../../../src/simulation/r3/replayArtifact.js";
@@ -25,7 +25,8 @@ import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { replace } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
-import { bank, cashAfterRoth, cashBeforeRoth, cashBooks, child, educationCashAfterRothModel, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
+import { bank, cashAfterRoth, cashBeforeRoth, cashBooks, child, educationCashAfterRothModel, holding, laterTrusteeTransfer, parent,
+  roth, rothBooks, sibling, siblingRoth, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
 
 describe("Independently sourced 529 physical lifecycle", () => {
   it.each([{ kind: "qualified_distribution", taxable: "0" }, { kind: "nonqualified_distribution", taxable: "400.01" }] as const)(
@@ -161,6 +162,63 @@ describe("Independently sourced 529 physical lifecycle", () => {
         expect(() => applyEducationRothAtomically(createAuthoritativeState(f.state), selection, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
         expect(() => observeAuthoritativeSourceHistory(committed, f.context)).toThrow(/INDEPENDENT_CAPACITY_REQUIRED/);
       }
+    } finally { rothBooks.delete(f.context.runId); }
+  });
+
+  it("requires continuity of the committed 529 plan before applying beneficiary IRA capacity", () => {
+    const first = trusteeTransfer(1, false), { f } = first;
+    const state = createAuthoritativeState({ ...f.state, accounts: { ...f.state.accounts,
+      [siblingRoth]: { id: siblingRoth, ownerId: sibling, kind: "retirement", cash: money("11.22") },
+    } });
+    rothBooks.set(f.context.runId, first.document.ports);
+    try {
+      applyEducationRothAtomically(state, first.selection, f.context);
+      const prefix = canonicalSerialize(state);
+      for (const [change, failure] of [
+        ["beneficiary", /authenticated continuity/], ["plan", /authenticated continuity/],
+        ["provider", /authenticated continuity/], ["owner", /original owned plan/], ["basis", /changes a committed transfer/],
+      ] as const) {
+        const later = laterTrusteeTransfer(first, change);
+        rothBooks.set(f.context.runId, later.ports);
+        expect(qualifyEducationRoth(later.selection, f.context).posting.gross, change).toEqual(money("49.95"));
+        expect(() => applyEducationRothAtomically(state, later.selection, f.context), change).toThrow(failure);
+        expect(canonicalSerialize(state), change).toBe(prefix);
+      }
+
+      const later = laterTrusteeTransfer(first);
+      rothBooks.set(f.context.runId, later.ports);
+      const late = { ...later.selection, binding: { ...later.selection.binding,
+        event: { ...later.selection.binding.event, knownAt: civilDate("2026-02-01") },
+      } };
+      expect(() => applyEducationRothAtomically(state, late, f.context)).toThrow(/admitted run, cutoff and horizon/);
+      expect(canonicalSerialize(state)).toBe(prefix);
+
+      let planReads = 0;
+      rothBooks.set(f.context.runId, { ...later.ports, plan: pin => {
+        if (pin.sourceId === later.originals.plan.sourceId && ++planReads > 2)
+          return { ...later.originals.plan, status: "withdrawn" };
+        return later.ports.plan(pin);
+      } });
+      expect(() => applyEducationRothAtomically(state, later.selection, f.context)).toThrow(/ORIGINAL_UNAVAILABLE/);
+      expect(planReads).toBeGreaterThan(2);
+      expect(canonicalSerialize(state)).toBe(prefix);
+
+      rothBooks.set(f.context.runId, later.ports);
+      const uncommitted = createAuthoritativeState(state);
+      uncommitted.accounts[source]!.cash = money("549.98");
+      const stale = canonicalSerialize(uncommitted);
+      expect(() => applyEducationRothAtomically(uncommitted, later.selection, f.context)).toThrow(/original owned plan/);
+      expect(canonicalSerialize(uncommitted)).toBe(stale);
+      const tx = applyEducationRothAtomically(state, later.selection, f.context);
+      expect(state.accounts[source]!.cash).toEqual(money("500.04"));
+      expect(state.accounts[roth]!.cash).toEqual(money("499.98"));
+      expect(state.accounts[siblingRoth]!.cash).toEqual(money("11.22"));
+      expect(state.d2PostedTransactions?.[tx.id]?.registration).toMatchObject({ kind: "education_529_roth",
+        education: { basisRecovered: money("40.00"), gross: money("49.95") } });
+      expect(state.contributions?.[later.selection.binding.event.operationId]?.buckets[0]).toMatchObject({
+        identity: `person:${child}:ira_shared:2026`, usedBefore: money("350.01"), amount: money("49.95"),
+      });
+      expect(() => observeAuthoritativeSourceHistory(state, f.context)).not.toThrow();
     } finally { rothBooks.delete(f.context.runId); }
   });
 

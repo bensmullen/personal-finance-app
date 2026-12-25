@@ -9,13 +9,14 @@ import { registerEducationCashOriginals } from "../../../../src/simulation/d2/in
 import { registerEducationRothOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { fixture as makeWithdrawal, replace, allRoles } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as makeRoth, request as makeRothRequest } from "../../education/529/rothTransfer/sourceBinding/fixtures.js";
-import { rothOriginalDigest, type RothOriginalPorts } from "../../../../src/simulation/d2/education/529/rothTransfer/sourceBinding/index.js";
+import { rothOriginalDigest, type RothOriginal, type RothOriginalPorts, type RothOriginalRole } from "../../../../src/simulation/d2/education/529/rothTransfer/sourceBinding/index.js";
 import type { DistributionOriginalPorts } from "../../../../src/simulation/d2/education/529/distributionOriginalBinding/types.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
 
 export const parent = domainId("person", uuid(282)), child = domainId("person", uuid(283)), household = domainId("household", uuid(284));
 export const source = domainId("account", uuid(285)), plan = domainId("account", uuid(286)), bank = domainId("account", uuid(287));
 export const roth = domainId("account", uuid(288)), holding = domainId("position", uuid(289));
+export const sibling = domainId("person", uuid(291)), siblingRoth = domainId("account", uuid(292));
 export const cashBooks = new Map<string, DistributionOriginalPorts>();
 export const rothBooks = new Map<string, RothOriginalPorts>();
 registerEducationCashOriginals(run => cashBooks.get(run.runId) ?? {});
@@ -76,6 +77,74 @@ export function trusteeTransfer(months = 1, priorRegularContribution = true) {
     buckets: [{ identity: `person:${child}:ira_shared:2026`, amount: money("100.02"), annualLimit: money("450.03"), ruleIds: ["ira_annual"] }] } };
   const f = createKernel(months, state, "2026-01");
   return { document, f, selection: { scenarioId: f.context.scenarioId, binding } };
+}
+
+/** The second publisher book is internally consistent even in the variants
+ * that disagree with the canonical identity or use of the first movement. */
+export function laterTrusteeTransfer(first: ReturnType<typeof trusteeTransfer>,
+  change: "none" | "beneficiary" | "plan" | "provider" | "owner" | "basis" = "none") {
+  const at = civilDate("2026-01-21");
+  const request = replaceIds(makeRothRequest("physical"), {
+    "2026-01-15": at,
+    "hh-physical": household, "parent-physical": change === "owner" ? sibling : parent,
+    "child-physical": change === "beneficiary" ? sibling : child,
+    "container-physical": plan, "cash-physical": source, "holding-physical": holding,
+    "roth-physical": change === "beneficiary" ? siblingRoth : roth,
+    ...(change === "plan" ? { "plan-physical": "renamed-plan" } : {}),
+    ...(change === "provider" ? { "529-provider": "replacement-trustee" } : {}),
+  });
+  const earlier = first.selection.binding;
+  const wrongBasis = change === "basis";
+  const samePlan = change === "none" || wrongBasis;
+  const includePrior = change !== "beneficiary" && change !== "provider" && change !== "owner";
+  const initialLifetime = request.usage.entries[0]!;
+  const priorUse = {
+    ...initialLifetime, operationId: earlier.event.operationId, claimId: earlier.event.claimId,
+    taxYear: 2026, effectiveAt: earlier.event.effectiveAt, destinationAccountId: earlier.identity.destinationAccountId,
+    ownerId: earlier.identity.ownerId, beneficiaryId: earlier.identity.beneficiaryId, planId: earlier.identity.planId,
+    providerId: earlier.identity.providerId, amount: money("350.01"), basis: money(wrongBasis ? "280.01" : "280.00"),
+    earnings: money(wrongBasis ? "70.00" : "70.01"), source: { ...first.document.originals.plan.payload.plan.source,
+      sourceId: "plan-history:first-transfer", asOf: earlier.event.effectiveAt },
+  };
+  const amount = money("49.95"), oldBasis = money(wrongBasis ? "320.02" : "320.03");
+  const published = makeRoth({ ...request, operationId: "transfer-later", claimId: "claim-later", effectiveAt: at, knownAt: at, amount,
+    authorization: { ...request.authorization, operationId: "transfer-later", claimId: "claim-later", amount },
+    plan: { ...request.plan,
+      contributions: request.plan.contributions.map((lot, index) => index === 0 && !samePlan ? { ...lot, principal: oldBasis } : lot),
+      snapshot: { ...request.plan.snapshot, at, currentValue: money("650.04"), unencumberedCash: money("549.99"),
+        contributionBasis: money(wrongBasis ? "520.04" : "520.05"), earnings: money(wrongBasis ? "130.00" : "129.99") },
+    },
+    holdings: { ...request.holdings, lots: request.holdings.lots.map((lot, index) => index === 0 ? {
+      ...lot, basis: oldBasis, earnings: money(wrongBasis ? "80.02" : "80.01"),
+    } : lot) },
+    usage: { ...request.usage, at, entries: includePrior ? [initialLifetime, priorUse] : [] },
+    annualCapacity: { ...request.annualCapacity, asOf: at, used: money(includePrior ? "350.01" : "0") },
+    compensationCapacity: { ...request.compensationCapacity, asOf: at, used: money(includePrior ? "350.01" : "0") },
+  });
+  const atEvent = <K extends RothOriginalRole>(original: RothOriginal<K>): RothOriginal<K> => ({ ...original, cutoff: at, publishedAt: at });
+  const originals = {
+    plan: atEvent(published.originals.plan),
+    trustee: atEvent({ ...published.originals.trustee, payload: { ...published.originals.trustee.payload,
+      allocation: [{ lotId: "old-physical", basisId: "old-basis-physical", basis: money("40.00"), earnings: money("9.95") }] } }),
+    law: atEvent({ ...published.originals.law, payload: { ...published.originals.law.payload, allocation: "signed_eligible_lot_amounts" } }),
+    annual: atEvent(published.originals.annual),
+    compensation: atEvent(published.originals.compensation),
+  };
+  const pin = <K extends RothOriginalRole>(original: RothOriginal<K>) => ({ providerId: original.providerId, sourceId: original.sourceId,
+    version: original.version, digest: rothOriginalDigest(original) });
+  const { identity, event } = published.binding;
+  const selection = { scenarioId: first.f.context.scenarioId, binding: { identity, event, originals: {
+    plan: pin(originals.plan), trustee: pin(originals.trustee), law: pin(originals.law),
+    annual: pin(originals.annual), compensation: pin(originals.compensation),
+  } } };
+  const ports = {
+    plan: pin => pin.sourceId === originals.plan.sourceId ? originals.plan : first.document.ports.plan!(pin, earlier.event.effectiveAt),
+    trustee: pin => pin.sourceId === originals.trustee.sourceId ? originals.trustee : first.document.ports.trustee!(pin, earlier.event.effectiveAt),
+    law: pin => pin.sourceId === originals.law.sourceId ? originals.law : first.document.ports.law!(pin, earlier.event.effectiveAt),
+    annual: pin => pin.sourceId === originals.annual.sourceId ? originals.annual : first.document.ports.annual!(pin, earlier.event.effectiveAt),
+    compensation: pin => pin.sourceId === originals.compensation.sourceId ? originals.compensation : first.document.ports.compensation!(pin, earlier.event.effectiveAt),
+  } satisfies RothOriginalPorts;
+  return { selection, ports, originals };
 }
 
 export function educationCashAfterRothModel(months = 1) {

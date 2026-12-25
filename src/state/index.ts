@@ -29,6 +29,7 @@ import type { RunContext } from "../simulation/run.js";
 import type { FsaEventContext, FsaEventReference, FsaRestrictedBalance, FsaRestrictedEffect, FsaRestrictedProof,
   QualifyFsaEvent, QualifiedFsaEvent } from "../simulation/d2/integration/healthShared/contracts.js";
 import type { FixedIncomeSelection, FixedIncomeRunScope, FixedIncomeQualification, QualifiedFixedIncomeEvent } from "../simulation/d2/fixedIncome/settlementQualification.js";
+import type { HistoricalOperation } from "../simulation/d2/retirement/plans/originalBinding/types.js";
 
 /** Source-owner lookup addresses; neither these values nor their fingerprint
  * authenticate the external source. Domain owners must independently qualify. */
@@ -746,7 +747,7 @@ export interface WorkplaceCashPosting {
 export interface WorkplaceCashObservation {
   readonly posting: WorkplaceCashPosting;
   readonly payrollTransaction?: AccountingTransaction;
-  readonly usages: readonly { readonly operationId: string; readonly amount: Money; readonly capacityKeys: readonly string[] }[];
+  readonly usages: readonly HistoricalOperation[];
 }
 type WorkplaceCashAuthority = (selection: WorkplaceCashPosting["selection"], run: WorkplaceCashPosting["run"],
   observation: D2SettlementSourceContext) => WorkplaceCashObservation;
@@ -4726,6 +4727,29 @@ const observeEducationCashPosting = (posting: EducationCashPosting, context: D2S
   return fresh;
 };
 
+type EducationPlanIdentity = Pick<EducationCashPosting["selection"]["identity"],
+  "householdId" | "ownerId" | "beneficiaryId" | "planId" | "providerId" | "sourceAccountId" | "planAccountId"> & {
+    readonly holdingId?: string;
+  };
+
+function sharesEducationPlan(prior: EducationPlanIdentity, current: EducationPlanIdentity): boolean {
+  // An original may rename the plan or switch the reported account role. The
+  // canonical accounts and holding still identify an already used plan.
+  return prior.sourceAccountId === current.sourceAccountId || prior.planAccountId === current.planAccountId ||
+    prior.sourceAccountId === current.planAccountId || prior.planAccountId === current.sourceAccountId ||
+    (prior.holdingId !== undefined && prior.holdingId === current.holdingId) ||
+    (prior.householdId === current.householdId && prior.planId === current.planId);
+}
+
+function assertEducationPlanContinuity(prior: EducationPlanIdentity, current: EducationPlanIdentity): void {
+  if (prior.householdId !== current.householdId || prior.ownerId !== current.ownerId || prior.beneficiaryId !== current.beneficiaryId ||
+      prior.planId !== current.planId || prior.providerId !== current.providerId || prior.sourceAccountId !== current.sourceAccountId ||
+      prior.planAccountId !== current.planAccountId ||
+      (prior.holdingId !== undefined && current.holdingId !== undefined && prior.holdingId !== current.holdingId))
+    failValidation({ severity: "error", code: "EDUCATION_PLAN_CONTINUITY_UNSUPPORTED", entityType: "education_529",
+      entityId: current.planAccountId, message: "The movement requires authenticated continuity for the committed plan, accounts, holding and beneficiary." });
+}
+
 function checkEducationCashOpening(state: AuthoritativeState, observation: EducationCashObservation): void {
   const { posting, priorDistributions, priorExpenseUses, priorRothTransfers } = observation;
   const { selection: { identity: i }, gross } = posting;
@@ -4752,11 +4776,10 @@ function checkEducationCashOpening(state: AuthoritativeState, observation: Educa
   for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
     if (proof.registration.kind === "education_529_roth") {
       const prior = proof.registration.education, { identity, event } = prior.selection.binding;
-      if (identity.householdId !== i.householdId || (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId &&
-          identity.planAccountId !== i.planAccountId)) continue;
+      if (!sharesEducationPlan(identity, i)) continue;
+      assertEducationPlanContinuity(identity, i);
       const original = rothByOperation.get(event.operationId);
-      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId || identity.beneficiaryId !== i.beneficiaryId ||
-          identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId || !original || original.claimId !== event.claimId ||
+      if (!original || original.claimId !== event.claimId ||
           original.destinationAccountId !== identity.destinationAccountId || original.effectiveAt !== event.effectiveAt ||
           !original.gross.equals(prior.gross) || !original.basisRecovered.equals(prior.basisRecovered))
         d2Invalid("Education plan history omits or changes a committed trustee Roth transfer");
@@ -4764,17 +4787,15 @@ function checkEducationCashOpening(state: AuthoritativeState, observation: Educa
     }
     if (proof.registration.kind !== "education_529_cash") continue;
     const prior = proof.registration.education, { identity, event } = prior.selection;
-    if (identity.householdId !== i.householdId) continue;
-    if (identity.planId === i.planId || identity.sourceAccountId === i.sourceAccountId || identity.planAccountId === i.planAccountId) {
+    if (sharesEducationPlan(identity, i)) {
+      assertEducationPlanContinuity(identity, i);
       const original = byOperation.get(event.operationId);
-      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId || identity.beneficiaryId !== i.beneficiaryId ||
-          identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId || !original ||
-          original.claimId !== event.claimId || original.effectiveAt !== event.effectiveAt || original.kind !== event.kind ||
+      if (!original || original.claimId !== event.claimId || original.effectiveAt !== event.effectiveAt || original.kind !== event.kind ||
           original.paidExpenseId !== (identity.tuition?.paidExpenseId ?? null) || !original.gross.equals(prior.gross) ||
           !original.basisRecovered.equals(prior.basisRecovered))
         d2Invalid("Education distribution history omits or changes a committed plan use");
     }
-    if (i.tuition && identity.tuition && (i.tuition.paidExpenseId === identity.tuition.paidExpenseId ||
+    if (identity.householdId === i.householdId && i.tuition && identity.tuition && (i.tuition.paidExpenseId === identity.tuition.paidExpenseId ||
         i.tuition.economicExpenseId === identity.tuition.economicExpenseId)) {
       const original = expenseUses.get(event.operationId);
       if (!original || original.claimId !== event.claimId || original.state !== "posted" || !original.amount.equals(prior.gross) ||
@@ -4876,6 +4897,32 @@ function checkEducationRothOpening(state: AuthoritativeState, observation: Educa
   const planValue = Object.values(state.positions).filter(position => position.accountId === source.id || position.accountId === plan.id)
     .reduce((total, position) => total.plus(position.carryingValue), cash);
   if (!planValue.equals(posting.planValueBefore)) d2Invalid("529 Roth transfer plan value differs from the original");
+  const committed = new Map(usage.map(row => [row.operationId, row]));
+  const distributions = new Map(priorDistributions.map(row => [row.operationId, row]));
+  for (const { registration: r } of Object.values(state.d2PostedTransactions ?? {})) {
+    if (r.kind === "education_529_roth") {
+      const prior = r.education, { identity, event: priorEvent } = prior.selection.binding;
+      const sharedPlan = sharesEducationPlan(identity, i);
+      if (sharedPlan) assertEducationPlanContinuity(identity, i);
+      if (!sharedPlan && (r.personId !== i.beneficiaryId || r.householdId !== i.householdId)) continue;
+      const original = committed.get(r.operationId);
+      if (!original || original.kind !== "529_roth_transfer" || original.state !== "posted" || original.ownerId !== identity.ownerId ||
+          original.beneficiaryId !== identity.beneficiaryId || original.planId !== identity.planId || original.providerId !== identity.providerId ||
+          original.destinationAccountId !== identity.destinationAccountId || original.effectiveAt !== priorEvent.effectiveAt ||
+          original.taxYear !== priorEvent.taxYear || original.claimId !== priorEvent.claimId ||
+          !original.basis.equals(prior.basisRecovered) || !original.amount.equals(prior.gross))
+        d2Invalid("529 Roth beneficiary history omits or changes a committed transfer");
+    } else if (r.kind === "education_529_cash") {
+      const prior = r.education, { identity, event: priorEvent } = prior.selection;
+      if (!sharesEducationPlan(identity, i)) continue;
+      assertEducationPlanContinuity(identity, i);
+      const original = distributions.get(r.operationId);
+      if (!original || original.claimId !== priorEvent.claimId ||
+          original.effectiveAt !== priorEvent.effectiveAt || original.kind !== priorEvent.kind ||
+          original.paidExpenseId !== (identity.tuition?.paidExpenseId ?? null) || !original.gross.equals(prior.gross) ||
+          !original.basisRecovered.equals(prior.basisRecovered)) d2Invalid("529 plan history omits or changes a committed distribution");
+    }
+  }
   const scope = iraSharedBucket(i.beneficiaryId, event.taxYear);
   const canonical = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === scope));
   const current = usage.filter(row => row.beneficiaryId === i.beneficiaryId && row.taxYear === event.taxYear);
@@ -4889,28 +4936,6 @@ function checkEducationRothOpening(state: AuthoritativeState, observation: Educa
       entry.at.slice(0, 10) !== actual.effectiveAt || !bucket.amount.equals(actual.amount) ||
       (actual.kind === "529_roth_transfer" ? entry.character !== "education_529_roth_transfer" : !["traditional_ira", "roth_ira"].includes(entry.character));
   })) d2Invalid("529 Roth transfer requires complete matching original and canonical person/year IRA usage");
-  const committed = new Map(usage.map(row => [row.operationId, row]));
-  const distributions = new Map(priorDistributions.map(row => [row.operationId, row]));
-  for (const proof of Object.values(state.d2PostedTransactions ?? {})) {
-    const r = proof.registration;
-    if (r.kind === "education_529_roth" && r.personId === i.beneficiaryId && r.householdId === i.householdId) {
-      const prior = r.education, original = committed.get(r.operationId), { identity, event: priorEvent } = prior.selection.binding;
-      if (!original || original.kind !== "529_roth_transfer" || original.state !== "posted" || original.ownerId !== identity.ownerId ||
-          original.beneficiaryId !== identity.beneficiaryId || original.planId !== identity.planId || original.providerId !== identity.providerId ||
-          original.destinationAccountId !== identity.destinationAccountId || original.effectiveAt !== priorEvent.effectiveAt ||
-          original.claimId !== priorEvent.claimId || !original.basis.equals(prior.basisRecovered) || !original.amount.equals(prior.gross))
-        d2Invalid("529 Roth beneficiary history omits or changes a committed transfer");
-    } else if (r.kind === "education_529_cash" && r.householdId === i.householdId) {
-      const prior = r.education, { identity, event: priorEvent } = prior.selection;
-      if (identity.planId !== i.planId && identity.sourceAccountId !== i.sourceAccountId && identity.planAccountId !== i.planAccountId) continue;
-      const original = distributions.get(r.operationId);
-      if (identity.planId !== i.planId || identity.providerId !== i.providerId || identity.ownerId !== i.ownerId ||
-          identity.beneficiaryId !== i.beneficiaryId || identity.sourceAccountId !== i.sourceAccountId || identity.planAccountId !== i.planAccountId ||
-          !original || original.claimId !== priorEvent.claimId || original.effectiveAt !== priorEvent.effectiveAt || original.kind !== priorEvent.kind ||
-          original.paidExpenseId !== (identity.tuition?.paidExpenseId ?? null) || !original.gross.equals(prior.gross) ||
-          !original.basisRecovered.equals(prior.basisRecovered)) d2Invalid("529 plan history omits or changes a committed distribution");
-    }
-  }
 }
 
 export function applyEducationRothAtomically(state: AuthoritativeState, selection: EducationRothPosting["selection"], context: RunContext): AccountingTransaction {
@@ -4997,7 +5022,7 @@ function checkWorkplaceCashOpening(state: AuthoritativeState, { posting, usages,
     if (scoped.some(({ bucket }) => !bucket.annualLimit.equals(scope.limit)) || local.length !== known.size || local.some(({ entry, bucket }) => {
       const original = known.get(entry.id), prior = workplaceByOperation.get(entry.id);
       const entryDate = entry.at.slice(0, 10);
-      return !original || entry.personId !== selection.personId ||
+      return !original || entry.personId !== selection.personId || original.personId !== entry.personId ||
         (entry.source === "opening" ? original.effectiveAt > entryDate : original.effectiveAt !== entryDate) ||
         !original.amount.equals(bucket.amount) ||
         (prior === undefined
