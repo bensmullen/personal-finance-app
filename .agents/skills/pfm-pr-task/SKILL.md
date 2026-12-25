@@ -73,7 +73,7 @@ The [native Goal CI contract](../../../docs/development/native-goal-ci-loop.md)
 defines `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for a fresh, original open
 issue. Merged admission keeps one writer and one CLI turn through one draft PR
 and at most three same-PR repairs. Verify the issue-bound Goal with `get_goal`
-before editing. Ordinary Goals retain default AL-003 behavior.
+before editing. Non-opted-in Goals retain the current hook Stop until #475 qualification.
 The merged exception requires exact-head CI evidence, including bounded
 artifacts for failed unit shards, and a verified managed review disposition
 before successful Stop.
@@ -109,45 +109,20 @@ conditions when useful. Their exact headings are not parser requirements.
   allowed for a new subtree.
 - Do not edit framework-control files from a product/repair task.
 - Do not install packages or switch package managers.
-- A separately approved read-only Node probe is available as the exact
-  `python3 tools/codex/node-environment-diagnostic.py` command on worktrees
-  containing the merged diagnostic guard. It does not require an active task,
-  perform verification, install packages, mutate task receipts or consume a
-  preflight attempt. Never use it as a substitute for CI or to rerun SKIP.
-- Optional bounded local verification: invoke exactly
-  `python3 tools/codex/limited-local-verification-launcher.py` or append one
-  directly affected tracked `test/name.test.ts`. This audited launcher finds
-  existing Node 22 (including `/usr/local/bin/node` and common macOS managers)
-  without installing it, and runs the same bounded helper. The original direct
-  `node tools/codex/limited-local-verification.mjs` command is still supported
-  only when Node is already visible in Codex's PATH. Never work around the
-  hook's exact-command guard using shell aliases, PATH wrappers or chaining.
-  Use one simple tool call. The audited helper runs the complete typecheck (60s total), then the named unit
-  (30s); no flags, chaining, wrappers, installs or prerequisites. A missing
-  environment yields SKIP. The sandboxed helper writes bounded logs and
-  per-case progress only to ignored `.pfm-preflight/`; protected hook state
-  records the actual PostToolUse outcome. Process and individual test-case
-  timeouts are TIMEOUT/INCOMPLETE (mixed assertion failure retains FAIL and
-  timeout evidence), with Vitest's own retries disabled, and
-  must never cause a local retry, even after other tests completed. Missing
-  results, interrupted execution, SKIP and PASS also never permit a local
-  retry. Only one changed-patch correction retry after an observed FAIL with
-  the same test is allowed. A known FAIL blocks ordinary push/COMPLETE until
-  corrected and followed by a PASS or genuine unavailable-environment SKIP.
-  A timed-out/unobserved correction does not clear the original FAIL: report
-  BLOCKED and preserve WIP; do not rerun locally. Do not deliberately skip failing tests or
-  weaken expectations. FAIL outside authorized scope requires BLOCKED
-  disclosure and WIP preservation, not arbitrary file edits. PASS never grants
-  acceptance.
-- All other local tests, builds, validators, E2E, benchmarks, dev servers and
-  performance captures remain prohibited. Do not run the helper during its own framework implementation turn; the hook
-  requires launcher, helper and reporter to match a complete, identical version from
-  either the branch's unique merged-main ancestor or current merged main tip.
-  Mixed versions and unmerged task edits are denied. An older worktree may
-  receive the complete latest merged hook/helper/reporter as a separately
-  reviewed operator-owned framework-only synchronization, before fresh task
-  authorization; ordinary `resume` does not update main's tooling.
-- GitHub CI owns ordinary verification.
+- **Temporary PM pause (2026-12-25): NO local verification attempts.**
+  Do not run or attempt the bounded launcher, direct Node helper, read-only
+  Node-environment diagnostic, typecheck, tests, builds, validators, E2E,
+  benchmarks, npm/npm-install, servers, or substitute commands. Do not probe
+  Node availability or rerun an earlier SKIP; do not reserve a verifier
+  attempt. This instruction supersedes the historical optional-verifier
+  allowance until the PM explicitly reauthorizes it. Report
+  `LOCAL_VERIFICATION=PAUSED_BY_PM`, neither PASS nor SKIP.
+- Continue mandatory read-only operator worktree/Git/receipt/V3
+  `PREFLIGHT_OK` and permitted source inspection; these are safety/identity
+  checks, not local software verification. Preserve genuine observed FAIL
+  evidence. GitHub Actions and independent reviewer own selected exact-head
+  verification; do not treat the pause as permission to weaken tests or
+  source-to-posting financial acceptance.
 - Resolve implementation questions from repository authority: canonical financial
   specification, executable financial semantics, capability/slice specifications,
   ADRs, then implementation. Choose the smallest architecture-consistent option
@@ -331,10 +306,12 @@ GitHub connector.
 
 ## Completion
 
-Under default AL-003, push once and end without watching, polling or waiting
-for CI. An admitted issue-pinned native Goal follows the bounded same-turn CI
-and review workflow. The first approved live probe uses merged hooks.
-Framework work on the exception uses ordinary one-publication Stop.
+AL-003 is retired as a universal lesson. For the current non-opted-in task,
+publish the authorized branch once, then allow the existing Stop to close the
+receipt; do not poll, watch or wait for CI. After separately verified #475
+qualification, a specifically opted-in ORIGINAL V3 may instead continue
+within the same session/PR under its bounded CI and review contract.
+Do not infer opt-in from this document, green CI, or a large Goal token budget.
 AL-002 keeps live task authority compact; AL-004 preserves independently runnable
 acceptance flows and all four shards. Candidate #134 (bounded static preflight)
 and #217 (single-writer ownership) retain independent ChatGPT curation; Codex

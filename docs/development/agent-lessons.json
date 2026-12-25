@@ -71,7 +71,7 @@
     {
       "id": "AL-003",
       "title": "End Codex turns after publication instead of supervising CI",
-      "status": "active",
+      "status": "retired",
       "severity": "high",
       "source_evidence": [
         "Agent candidate #119: on 2026-10-14 the product owner reported roughly 10% of a five-hour Codex allowance was consumed repeatedly checking external GitHub CI rather than implementing.",
@@ -95,12 +95,13 @@
         ]
       },
       "required_markers": [],
-      "rule": "Under default AL-003, end after the authorized publication and hand off the exact head and PR for independent review. An admitted original open V3 issue carrying NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1 may keep its original writer and turn active for exact-head evidence and up to three CI or managed-review repair pushes to its sole draft PR. Use merged hooks and PM-controlled opt-ins.",
-      "do_not_generalize_to": "One-time publication and separate independent review remain allowed. The native exception stays with its original turn. A reviewer-owned Level-1 scope amendment after a clean published Stop starts a fresh ordinary grant under AL-003. Pending CI or absent review cannot establish acceptance.",
+      "rule": "After an authorized implementation or repair is committed and pushed, Codex should finish the turn without polling, watching, repeatedly querying, or waiting for GitHub Actions. Hand off the commit/PR identifiers; completed CI evidence is reviewed externally by ChatGPT or the product owner.",
+      "do_not_generalize_to": "Do not block the one-time safe PR publication action, or a separately scoped ChatGPT/human audit that inspects CI after the relevant jobs have completed. Pending CI is not acceptance.",
       "promotion_reason": "The resource failure was severe, directly measured by the product owner, broadly applicable, deterministic to prevent, and not yet fully encoded in the base Codex completion contract.",
-      "counterevidence": "A lightweight publication check can return the PR identifier. #475 observed native Goal creation and retrieval at 1000000 tokens. The exception is confined to one owning turn. Before product use, the live probe must establish sandbox GitHub reads, exact-run unit ZIP delivery, head-bound managed review disposition and bounded same-turn behavior.",
-      "review_criteria": "Retain unless the default no-supervision rule and its bounded issue-pinned exception are both enforced and covered by independently verified evidence.",
-      "superseded_by": null
+      "counterevidence": "A single lightweight publication/status check may be appropriate when needed to return the PR identifier; the lesson targets repeated waiting and supervision, not ordinary publication.",
+      "review_criteria": "Retire as codified when AGENTS/task-skill policy and tooling make post-publication CI supervision explicitly out of scope for Codex implementation turns and cover the pending-CI handoff path.",
+      "superseded_by": "Native-first bounded same-task CI/review continuation policy; #475 qualification and opt-in gate",
+      "retirement_reason": "PM explicitly retired the blanket one-push/Stop lesson on 2026-12-25 after repeated #469 native Goal turns. Native-first bounded CI/review continuation replaces it as a strategic direction; activation still requires independently qualified, merged #475 and a per-original-V3 opt-in. Until that qualification, current hook receipts and independent reviewer-owned CI handoff remain mandatory. Retirement does not authorize unbounded polling, privilege expansion, invented financial sources, or auto-merge."
     },
     {
       "id": "AL-004",

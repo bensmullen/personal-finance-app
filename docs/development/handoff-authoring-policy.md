@@ -109,7 +109,7 @@ live probe in the [native Goal CI contract](native-goal-ci-loop.md). Leave the
 original issue unchanged while its receipt is active. The probe verifies
 installed GitHub CLI access to the exact-run unit diagnostic ZIP and the
 managed connector's head-bound review disposition. Framework publication
-itself follows default AL-003.
+itself follows the existing non-opted-in Stop hook.
 
 Do not use candidate/learning issues as task authorization. A task issue is a
 purpose-built transport artifact and does not become normative product
@@ -476,8 +476,10 @@ permission, mandatory trace download, or additional CI job. Reuse available
 diagnostic artifacts and cite compact evidence in the existing implementation
 issue. If distinct independent work genuinely needs separate authorization,
 resolve that ownership with the PM **before** a partial handoff; never silently
-exclude a known failed gate. Codex still performs one scoped implementation
-push and stops without CI monitoring (AL-003).
+exclude a known failed gate. Codex follows its ORIGINAL V3's active continuation entitlement. Before a qualified,
+explicitly opted-in native CI loop, the existing hook closes the task after
+one scoped publication and reviewer-owned CI handoff; retired AL-003 is not
+an authority to poll CI or restart independently.
 
 The brief should be as short as the task allows. Complexity belongs in the
 semantic decisions themselves, not in mandatory envelope ceremony.
@@ -642,7 +644,7 @@ from the previous V2 framework, but as prose rather than parser requirements:
 
 These sections are planning aids. Hooks do not require their names or syntax.
 
-**Type-contract preflight:** Read signatures and strict TypeScript configuration before handing off typed fixtures, adapters, overloads or optional-field overrides. Check literal dispatch, exact optional properties, required fields, replay tiers and assertion provenance. Record likely risks. After #218 merges, Codex may optionally invoke only `node tools/codex/limited-local-verification.mjs` with at most one directly affected tracked `test/name.test.ts` in one simple tool call: full typecheck 60s, then named unit 30s, one correction retry after FAIL. Missing environment skips; no installs, flags, wrappers or shell chaining. The merged-helper and per-turn hook guards enforce this exception; all other local verification remains prohibited. PASS is not acceptance. Independent CI checks remain parallel; only expensive E2E waits for selected typecheck/build/feasibility success. See verification-policy.md for exact boundaries.
+**Type-contract preflight:** Read signatures and strict TypeScript configuration before handing off typed fixtures, adapters, overloads or optional-field overrides. Check literal dispatch, exact optional properties, required fields, replay tiers and assertion provenance. Record likely risks. The PM has paused all Codex local verification attempts, including the previously optional bounded launcher and Node diagnostic. Do not probe Node or attempt a local runner until explicitly reauthorized. GitHub CI remains authoritative; local PASS is never independent acceptance. Independent CI checks remain parallel; only expensive E2E waits for selected typecheck/build/feasibility success. See verification-policy.md for exact boundaries.
 
 ## 5. Edit-scope design
 
@@ -685,8 +687,11 @@ use a fresh operator-bootstrap worktree plus authorized task only after proving
 clean/synchronized Git state. This follows candidate #217; candidate #134's
 preflight review and both candidates' independent ChatGPT curation remain
 separate from #218's FRAMEWORK_RELIABILITY stage. No dependency on #218 is added
-to U1B #181 or D2. Keep AL-002 authority compact, end after one push without CI
-polling (AL-003), and retain independent E2E flows/all four shards (AL-004).
+to U1B #181 or D2. Keep AL-002 authority compact and retain independent E2E flows/all four
+shards (AL-004). AL-003 is retired as a blanket rule; until a task has an
+independently qualified native CI continuation opt-in, its current V3 Stop
+still ends its grant after the authorized publication, with CI handled by
+the independent reviewer.
 
 UserPromptSubmit, PreToolUse and Stop serialize through one per-worktree OS
 `flock` on `policy.lock`. A collision retries every 50ms for at most 1.5 seconds
@@ -830,6 +835,16 @@ never repair a closed-session refusal by editing receipts or reusing the old GUI
 folder merely because its name resembles the recovery folder.
 This keeps fail-closed scope/ownership enforcement; there is no implicit
 interactive task-grant widening or hidden PM approval within a Codex turn.
+
+**Temporary local-verification pause (PM, 2026-12-25):** Codex must
+not attempt the formerly optional local verifier, Node diagnostic, tests,
+typecheck, build or substitute runners until specifically reauthorized.
+Reviewer handoffs must not ask Codex to "try the bounded verifier" or
+discover Node; report `LOCAL_VERIFICATION=PAUSED_BY_PM` and rely on
+independent exact-head GitHub CI. This does NOT suspend actual operator
+read-only worktree/upstream/receipt/live-V3 `PREFLIGHT_OK` or source review.
+Existing historical optional-preflight failure handling below applies only
+to failures observed before this pause or after explicit reauthorization.
 
 **Preflight / hook fault handling (mandatory):** Treat optional preflight as
 non-essential to implementation authorization. A failed or unavailable

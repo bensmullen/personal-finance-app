@@ -118,30 +118,20 @@ resolves all confirmed sibling contract gaps together on the original issue
 before retry. Follow the detailed handoff policy; no blanket census for small
 tasks or relaxation of source/permission boundaries.
 
-## Optional bounded local verification (no execution prerequisite)
+## PM pause — no Codex local verification (2026-12-25)
 
-Only the audited optional launcher may run in a Codex implementation turn:
-`python3 tools/codex/limited-local-verification-launcher.py [test/affected.test.ts]`.
-The exact legacy Node helper remains allowed when Node is already on PATH.
-Read the verification policy first: full typecheck ≤60s, at most one directly
-affected tracked unit file ≤30s; one changed-patch corrective retry only after
-authenticated ordinary FAIL. Never retry PASS, SKIP, TIMEOUT, missing/interrupted
-results or quarantine. Unresolved observed FAIL blocks ordinary push/COMPLETE;
-preserve WIP through the governed checkpoint path. Environment unavailability
-is SKIP, not PASS. Local verification is not a start/publication prerequisite.
+**PAUSED until PM reauthorizes:** Codex must not attempt local verification
+or Node discovery, including the bounded launcher, Node diagnostic, typecheck,
+tests, builds, validators, E2E, benchmarks, servers, installs or wrappers.
+No retries of earlier SKIP or consumption of verifier slots. Disclose existing
+FAIL evidence; report `LOCAL_VERIFICATION=PAUSED_BY_PM`, never PASS/SKIP.
+GitHub Actions and independent financial QA retain verification authority.
 
-No other local tests, builds, validators, servers, benchmarks, installs,
-package-manager changes. GitHub Actions owns ordinary
-verification; manual engineering-validation owns expensive evidence. The exact
-trusted read-only Node diagnostic remains available under operating procedures,
-without granting a verification retry.
+**Read-only operator Git/worktree/receipt/live-V3 `PREFLIGHT_OK` is still
+mandatory**, not a local software test. Static source inspection is allowed.
+No test, original-source, hook/receipt, CI or merge safeguards are waived.
 
-**Custom CI continuation is PAUSED.** Preserve #467 and keep #466's pilot
-dormant. AL-003 prohibits CI polling and waiting by default. The
-[native Goal CI contract](docs/development/native-goal-ci-loop.md) defines the
-original-issue exception with merged hooks, one owning turn, exact-head CI and
-managed review evidence, and up to three shared repair pushes. PM controls the
-post-merge live qualification and later production opt-ins.
+**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. AL-003 is retired as a universal process lesson; do not interpret that retirement as an autonomous CI-loop grant. Until #475 native qualification is accepted, merged, and live-probed and an ORIGINAL V3 explicitly opts in, the existing hook's one-publication Stop and ChatGPT-owned exact-head CI repair handoff still apply. Do not rebuild Goals.
 
 ## Completion contract
 
@@ -157,9 +147,11 @@ preserve the local work and receipt for operator recovery.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-Under default AL-003, GitHub CLI is publication-only and the turn ends after
-publication. For an admitted native Goal issue, retain the owning turn through
-terminal evidence. The reviewer owns independent CI review. If
+GitHub CLI is publication-only for non-opted-in tasks. The existing Stop closes
+that grant after publication; the reviewer owns exact-head CI and same-issue
+repair handoff. This is an interim mechanical safety boundary, NOT active AL-003.
+Only independently qualified, original-V3-opted-in native continuation may
+observe CI and repair within its existing session; the custom trial stays paused. If
 `gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
