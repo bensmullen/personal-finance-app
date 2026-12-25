@@ -32,6 +32,11 @@ if (ordinary !== undefined) {
       rothBooks.set(runId, transfer.document.ports);
       cashBooks.set(runId, cash.document.ports);
       withdrawSource = () => { cashBooks.delete(runId); };
+    } else if (family === "workplace_cash") {
+      const { books, workplaceModel } = await import("../retirementLifecycle/workplaceFixture.js");
+      const { f, source } = workplaceModel(months);
+      books.set(f.context.runId, source.providers);
+      withdrawSource = () => { books.delete(f.context.runId); };
     } else ordinaryHouseholdModel(months);
   }
   const responses: unknown[] = [];

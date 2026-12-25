@@ -140,3 +140,39 @@ export function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneC
   replace(document, "usage", original => ({ ...original, payload: { ...original.payload, priorRothTransfers: [use] } }));
   return { document, selection: { ...selection, scenarioId: transfer.f.context.scenarioId, originals: document.binding.originals } };
 }
+
+export function cashBeforeRoth(transfer: ReturnType<typeof trusteeTransfer>, oneCentOff = false) {
+  const { identity } = transfer.selection.binding;
+  const { document, selection } = withdrawal("nonqualified_distribution", false,
+    { effectiveAt: civilDate("2026-01-10"), gross: money("101.03") }, identity);
+  const { plan, holdings } = transfer.document.originals.plan.payload;
+  const provenance = document.originals.plan.payload.plan.source;
+  const contributions = plan.contributions.map(lot => ({ ...lot,
+    source: { ...provenance, sourceId: lot.fundingOperationId, publishedAt: lot.fundedAt, start: lot.fundedAt, asOf: lot.fundedAt } }));
+  replace(document, "plan", original => ({ ...original, payload: {
+    ...original.payload, lots: holdings.lots.map(({ source: _source, ...lot }) => lot),
+    plan: { ...original.payload.plan, contributions, snapshot: { ...original.payload.plan.snapshot,
+      unencumberedCash: money("900"), currentValue: money("1000.05"), contributionBasis: money("800.05"), earnings: money("200") } },
+  } }));
+  replace(document, "funding", original => ({ ...original, payload: { ...original.payload, entries: contributions.map(lot => ({
+    ...original.payload.entries[0]!, lotId: lot.lotId, basisId: lot.basisId, operationId: lot.fundingOperationId, fundedAt: lot.fundedAt,
+    bankDebit: lot.principal, planCredit: lot.principal,
+  })) } }));
+
+  const prior = document.binding.event;
+  const postDistributionPlan = { ...plan, distributions: [{ operationId: prior.operationId, claimId: prior.claimId,
+    kind: "nonqualified_distribution" as const, paidExpenseId: null, effectiveAt: prior.effectiveAt, gross: money("101.03"),
+    basisRecovered: money(oneCentOff ? "80.84" : "80.83"), earnings: money(oneCentOff ? "20.19" : "20.20"),
+    source: { ...plan.source, sourceId: "plan-history:cash-withdrawal", asOf: prior.effectiveAt } }],
+  snapshot: { ...plan.snapshot, unencumberedCash: money("798.97"), currentValue: money("899.02"),
+    contributionBasis: money(oneCentOff ? "719.21" : "719.22"), earnings: money(oneCentOff ? "179.81" : "179.80") } };
+  const original = { ...transfer.document.originals.plan, payload: { ...transfer.document.originals.plan.payload,
+    plan: postDistributionPlan, holdings: { ...holdings, lots: holdings.lots.map((lot, index) => index !== 0 ? lot : {
+      ...lot, basis: money(oneCentOff ? "519.19" : "519.20"), earnings: money(oneCentOff ? "129.83" : "129.82"),
+    }) },
+  } };
+  const binding = transfer.selection.binding;
+  return { cashPorts: document.ports, cashSelection: { ...selection, scenarioId: transfer.f.context.scenarioId, originals: document.binding.originals },
+    rothPorts: { ...transfer.document.ports, plan: () => original }, rothSelection: { ...transfer.selection, binding: { ...binding,
+      originals: { ...binding.originals, plan: { ...binding.originals.plan, digest: rothOriginalDigest(original) } } } } };
+}

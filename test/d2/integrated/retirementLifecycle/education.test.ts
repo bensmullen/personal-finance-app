@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { serialize } from "node:v8";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
@@ -24,7 +25,7 @@ import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { replace } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
-import { bank, cashAfterRoth, cashBooks, child, educationCashAfterRothModel, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
+import { bank, cashAfterRoth, cashBeforeRoth, cashBooks, child, educationCashAfterRothModel, holding, parent, roth, rothBooks, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
 
 describe("Independently sourced 529 physical lifecycle", () => {
   it.each([{ kind: "qualified_distribution", taxable: "0" }, { kind: "nonqualified_distribution", taxable: "400.01" }] as const)(
@@ -277,4 +278,72 @@ describe("Independently sourced 529 physical lifecycle", () => {
       rmSync(directory, { recursive: true, force: true });
     }
   }, 40_000);
+
+  it("reconciles a cash distribution before a later trustee transfer, down to the prior basis cent", () => {
+    const transfer = trusteeTransfer(1, false), { f } = transfer;
+    const correct = cashBeforeRoth(transfer), changed = cashBeforeRoth(transfer, true);
+    cashBooks.set(f.context.runId, correct.cashPorts);
+    rothBooks.set(f.context.runId, correct.rothPorts);
+    try {
+      const kernel = applyHouseholdExecutionOverlay(f.kernel, { participants: [createEducationRothParticipant(correct.rothSelection),
+        createEducationCashParticipant(correct.cashSelection)] });
+      const actual = runHouseholdKernel({ kernel, runContext: f.context, resultTier: "detail" });
+      const frozen = reference({ compiled: kernel.executable, runContext: f.context });
+      expect(actual.periods, JSON.stringify(actual.diagnostics)).toHaveLength(1);
+      expect(actual.state).toEqual(frozen.state);
+      expect(actual.periods[0]!.transactions).toEqual(frozen.periods[0]!.transactions);
+      expect(actual.periods[0]!.transactions.map(tx => tx.type)).toEqual(["education_529_cash_distribution", "education_529_roth_trustee_transfer"]);
+      expect(actual.state.accounts[source]!.cash).toEqual(money("448.96"));
+      expect(actual.state.accounts[bank]!.cash).toEqual(money("151.04"));
+      expect(actual.state.accounts[roth]!.cash).toEqual(money("450.03"));
+      const prefix = createAuthoritativeState(f.state);
+      const cash = applyEducationCashAtomically(prefix, correct.cashSelection, f.context);
+      expect(prefix.d2PostedTransactions?.[cash.id]?.registration).toMatchObject({ kind: "education_529_cash", education: {
+        gross: money("101.03"), basisRecovered: money("80.83"), federalTaxableEarnings: money("20.20"),
+      } });
+      const committed = canonicalSerialize(prefix);
+      rothBooks.set(f.context.runId, changed.rothPorts);
+      expect(() => applyEducationRothAtomically(prefix, changed.rothSelection, f.context)).toThrow(/committed distribution/);
+      expect(canonicalSerialize(prefix)).toBe(committed);
+    } finally { cashBooks.delete(f.context.runId); rothBooks.delete(f.context.runId); }
+  });
+
+  it("keeps original 529 books outside the 1, 12 and 24 month forecast and replay payloads", () => {
+    const sizes = [1, 12, 24].map(months => {
+      const { model, request, transfer, cash } = educationCashAfterRothModel(months);
+      const { runId } = transfer.f.context;
+      let planReads = 0, returnedPlanBytes = 0;
+      const count = <T>(original: T): T => {
+        planReads++;
+        returnedPlanBytes += Buffer.byteLength(canonicalSerialize(original));
+        return original;
+      };
+      rothBooks.set(runId, { ...transfer.document.ports, plan: (pin, cutoff) => count(transfer.document.ports.plan!(pin, cutoff)) });
+      cashBooks.set(runId, { ...cash.document.ports, plan: (pin, cutoff) => count(cash.document.ports.plan!(pin, cutoff)) });
+      try {
+        const response = executeForecastWorkerRequest({ operation: "baseline_forecast", requestId: months, model, request,
+          fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: {
+            runId: request.runIdentity, dataClassification: "synthetic", executionLocation: "browser_worker", cacheState: "miss", modelCounts: {},
+          } }, { now: () => 0 });
+        if (response.outcome !== "result" || !("scope" in response.result) || response.result.status === "unavailable")
+          throw new Error(JSON.stringify(response));
+        const { points } = response.result;
+        expect(points).toHaveLength(months);
+        expect(points.at(-1)!.netWorth.amount).toBe("1150.08");
+        const basis = householdEvidenceProof(points)!;
+        const workerPayload = serialize(response);
+        expect(basis.encoded).not.toContain("RAW_ORIGINAL_MARKER");
+        expect(workerPayload.includes(Buffer.from("RAW_ORIGINAL_MARKER"))).toBe(false);
+        expect(planReads).toBeGreaterThan(0);
+        expect(returnedPlanBytes).toBeGreaterThan(0);
+        return { planReads, returnedPlanBytes, replayBytes: Buffer.byteLength(basis.encoded), workerBytes: workerPayload.byteLength };
+      } finally { cashBooks.delete(runId); rothBooks.delete(runId); }
+    });
+    // Source-book payload is measured separately from structured-clone-equivalent
+    // transport, which preserves the single shared replay basis across points.
+    for (const metric of ["planReads", "returnedPlanBytes", "replayBytes", "workerBytes"] as const) {
+      const first = sizes[0]![metric], next = sizes[1]![metric], last = sizes[2]![metric];
+      expect(last).toBeLessThanOrEqual(first + 3 * Math.max(first, next - first));
+    }
+  });
 });

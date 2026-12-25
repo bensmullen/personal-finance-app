@@ -122,6 +122,27 @@ describe("Single independently sourced ordinary retirement distribution", () => 
     } finally { sources.delete(raw.sourceId); }
   });
 
+  it("reobserves a raw custodian posting at a later cutoff without rewriting its journal clock", () => {
+    const opening = fixture().state;
+    const f = fixture(1, { ...opening, accounts: { ...opening.accounts,
+      [ids.bank]: { ...opening.accounts[ids.bank]!, ownerId: ids.household } } });
+    const { selection, raw } = publishOrdinaryWithdrawal(f, "raw-custodian-later-observation");
+    const later = { asOf: instant("2026-07-02T00:00:00.000Z"), dataCutoff: instant("2026-07-01T00:00:00.000Z") };
+    try {
+      const state = createAuthoritativeState(f.state);
+      const original = qualifyRetirementRecordedSource(raw, selection.operationId, f.context, selection.contentDigest);
+      if (original.status !== "qualified") throw new Error("Expected a liquid original");
+      expect(applyRetirementDistributionAtomically(state, original.distribution, f.context).status).toBe("qualified");
+      const restored = createAuthoritativeState(state), prefix = canonicalSerialize(restored);
+      requalifyRetirementDistributionHistory(restored, later, true);
+      expect(restored.accounts[ids.ira]!.cash).toEqual(money("502.37"));
+      expect(restored.accounts[ids.bank]!.cash).toEqual(money("677.82"));
+      sources.delete(raw.sourceId);
+      expect(() => requalifyRetirementDistributionHistory(restored, later, true)).toThrow(/original unavailable/);
+      expect(canonicalSerialize(restored)).toBe(prefix);
+    } finally { sources.delete(raw.sourceId); }
+  });
+
   it.each([
     { account: "retirement", sourceCashBefore: "999.99" },
     { account: "BANK", bankCashBefore: "200.01" },

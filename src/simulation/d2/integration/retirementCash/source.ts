@@ -114,11 +114,14 @@ export function qualifyRetirementRecordedSource(raw: RetirementRawSource, operat
  * Portable configuration contains addresses, never the publisher callback. */
 export function registerRetirementRawSourcePort(port: RetirementRawSourcePort): void {
   if (provider) throw new Error("RETIREMENT_RAW_SOURCE_PORT_DUPLICATE");
-  registerRetirementDistributionSourceAuthority({ requiresNativeCashFrontier: true, qualify: (source, context) => {
+  registerRetirementDistributionSourceAuthority({ requiresNativeCashFrontier: true, qualify: (source, context, postingContext) => {
     try {
       const raw = readRetirementRawSource(source, context);
       const confirmation = raw?.cash.confirmations.find(q => q.source.id === source.sourceApprovalId);
-      const qualification = raw && confirmation && qualifyRetirementRecordedSource(raw, confirmation.operationId, context, source.ruleVersion);
+      // Read the custodian at the current cutoff and rebuild the receipt at
+      // its original clock. State separately observes BANK and journal at release.
+      const qualification = raw && confirmation && qualifyRetirementRecordedSource(raw, confirmation.operationId,
+        postingContext ?? context, source.ruleVersion);
       if (!confirmation || qualification?.status !== "qualified" || !same(qualification.distribution.source, source))
         return { status: "incomplete", reason: "source_not_qualified" };
       const { sourceCashBefore, bankCashBefore } = confirmation;

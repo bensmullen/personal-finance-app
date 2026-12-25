@@ -159,6 +159,8 @@ export interface BindingRequest {
   readonly taxYear: number;
   readonly asOf: CivilDate;
   readonly dataCutoff: CivilDate;
+  /** Current authenticated inventory cutoff when reobserving an older posting. */
+  readonly observationCutoff?: CivilDate;
   readonly period: PlanPeriod;
   readonly operationIds: readonly string[];
   readonly pins: readonly OriginalPin[];

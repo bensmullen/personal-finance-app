@@ -647,7 +647,8 @@ export interface RetirementDistributionSourceAuthority {
   readonly requiresNativeCashFrontier?: true;
   /** Independently re-evaluate A4 ownership, ordinary cash permission, approvals,
    * available cash/reservations and dates. Never echo the caller's record. */
-  readonly qualify: (source: D2SourceBinding, context: D2SettlementSourceContext) => RetirementSourceObservation;
+  readonly qualify: (source: D2SourceBinding, context: D2SettlementSourceContext,
+    postingContext?: D2SettlementSourceContext) => RetirementSourceObservation;
 }
 const retirementPublisherAuthorities = new Map<string, RetirementDistributionSourceAuthority>();
 let legacyRetirementSourceAuthority: RetirementDistributionSourceAuthority | undefined;
@@ -4610,12 +4611,15 @@ const validateRetirementDistributions = (state: AuthoritativeState): void => {
 };
 const qualifyRetirement = (d: RetirementDistributionRecord, context: D2SettlementSourceContext): RetirementSourceObservation => {
   instant(context.asOf); instant(context.dataCutoff);
-  if (d.source.knownAt > context.dataCutoff) return { status: "incomplete", reason: "source_not_qualified" };
+  const posted = d.nativeHousehold?.context;
+  if (d.source.knownAt > context.dataCutoff || (posted !== undefined &&
+      (posted.asOf > context.asOf || posted.dataCutoff > context.dataCutoff)))
+    return { status: "incomplete", reason: "source_not_qualified" };
   const publisherId = d.nativeHousehold?.originals[0]?.original.publisherId;
   const authority = publisherId !== undefined ? retirementPublisherAuthorities.get(publisherId) ?? legacyRetirementSourceAuthority
     : historicalRawRetirementRoute?.matches(d.source) ? historicalRawRetirementRoute.authority : legacyRetirementSourceAuthority;
   if (!authority) return { status: "incomplete", reason: "source_unavailable" };
-  const result = authority.qualify(d.source, context);
+  const result = authority.qualify(d.source, context, posted);
   if (result.status === "qualified") {
     if (!samePaymentValue(result.distribution, d)) d2Invalid("Retirement evidence differs from independently qualified original source");
     if (d.nativeHousehold && authority.requiresNativeCashFrontier && result.cashFrontier === undefined)
@@ -4877,11 +4881,12 @@ function checkEducationRothOpening(state: AuthoritativeState, observation: Educa
   const current = usage.filter(row => row.beneficiaryId === i.beneficiaryId && row.taxYear === event.taxYear);
   const byOperation = new Map(current.map(row => [row.operationId, row]));
   const annualLimit = educationRothContribution(posting).buckets[0]!.annualLimit;
-  if (canonical.length !== current.length || current.length !== byOperation.size || canonical.some(entry => {
+  const consuming = canonical.filter(entry => entry.buckets.some(bucket => bucket.identity === scope && bucket.amount.isPositive()));
+  if (canonical.some(entry => entry.buckets.some(bucket => bucket.identity === scope && !bucket.annualLimit.equals(annualLimit))) ||
+      consuming.length !== current.length || current.length !== byOperation.size || consuming.some(entry => {
     const actual = byOperation.get(entry.id), bucket = entry.buckets.find(row => row.identity === scope)!;
     return !actual || actual.state !== "posted" || entry.personId !== i.beneficiaryId || entry.accountId !== actual.destinationAccountId ||
       entry.at.slice(0, 10) !== actual.effectiveAt || !bucket.amount.equals(actual.amount) ||
-      !bucket.annualLimit.equals(annualLimit) ||
       (actual.kind === "529_roth_transfer" ? entry.character !== "education_529_roth_transfer" : !["traditional_ira", "roth_ira"].includes(entry.character));
   })) d2Invalid("529 Roth transfer requires complete matching original and canonical person/year IRA usage");
   const committed = new Map(usage.map(row => [row.operationId, row]));
@@ -4982,12 +4987,25 @@ function checkWorkplaceCashOpening(state: AuthoritativeState, { posting, usages,
       d2Invalid("Signed paycheck allocation must match its exact BANK and owned position frontier");
   }
   const committed = Object.values(state.contributions ?? {});
+  const workplaceByOperation = new Map(Object.values(state.d2PostedTransactions ?? {}).flatMap(({ registration }) =>
+    registration.kind === "workplace_cash_original" ? [[registration.operationId, registration.workplace] as const] : []));
   for (const scope of scopes) {
     const independent = usages.filter(row => row.capacityKeys.includes(scope.sourceKey));
     const known = new Map(independent.map(row => [row.operationId, row]));
-    const local = committed.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === scope.identity).map(bucket => ({ entry, bucket })));
-    if (local.length !== known.size || local.some(({ entry, bucket }) => entry.personId !== selection.personId ||
-      !bucket.annualLimit.equals(scope.limit) || !known.get(entry.id)?.amount.equals(bucket.amount)) ||
+    const scoped = committed.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === scope.identity).map(bucket => ({ entry, bucket })));
+    const local = scoped.filter(({ bucket }) => bucket.amount.isPositive());
+    if (scoped.some(({ bucket }) => !bucket.annualLimit.equals(scope.limit)) || local.length !== known.size || local.some(({ entry, bucket }) => {
+      const original = known.get(entry.id), prior = workplaceByOperation.get(entry.id);
+      const entryDate = entry.at.slice(0, 10);
+      return !original || entry.personId !== selection.personId ||
+        (entry.source === "opening" ? original.effectiveAt > entryDate : original.effectiveAt !== entryDate) ||
+        !original.amount.equals(bucket.amount) ||
+        (prior === undefined
+          ? (["traditional_401k", "roth_401k", "employer_401k", "after_tax_401k"].includes(entry.character) && original.family !== "401k")
+          : original.family !== prior.selection.family || original.sponsorId !== prior.sponsorId ||
+            original.claimId !== prior.claimId || original.sourceReferenceId !== prior.fundingSourceReferenceId ||
+            !prior.scopes.some(used => used.sourceKey === scope.sourceKey && used.identity === scope.identity));
+    }) ||
       !local.reduce((sum, { bucket }) => sum.plus(bucket.amount), Money.zero(posting.amount.currency)).equals(scope.prior))
       d2Invalid("Workplace contribution requires complete matching original and canonical annual scope usage");
   }
@@ -5073,12 +5091,14 @@ function checkIraConversionOpening(state: AuthoritativeState, { posting, history
   if (contribution !== undefined) {
     const expected = contribution.buckets[0]!;
     const byOperation = new Map(regularUsage?.map(row => [row.operationId, row]));
-    const matching = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === expected.identity));
-    if (matching.length !== byOperation.size || matching.some(entry => {
+    const scoped = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === expected.identity));
+    const matching = scoped.filter(entry => entry.buckets.some(bucket => bucket.identity === expected.identity && bucket.amount.isPositive()));
+    if (scoped.some(entry => entry.buckets.some(bucket => bucket.identity === expected.identity && !bucket.annualLimit.equals(expected.annualLimit))) ||
+        matching.length !== byOperation.size || matching.some(entry => {
       const original = byOperation.get(entry.id), bucket = entry.buckets.find(row => row.identity === expected.identity)!;
       return !original || entry.personId !== selection.personId || entry.accountId !== original.accountId ||
         entry.at.slice(0, 10) !== original.effectiveAt || entry.character !== original.character ||
-        !entry.amount.equals(original.amount) || !bucket.amount.equals(original.amount) || !bucket.annualLimit.equals(expected.annualLimit);
+        !entry.amount.equals(original.amount) || !bucket.amount.equals(original.amount);
     })) d2Invalid("Nondeductible contribution requires matching independent and canonical person-year IRA use");
     // Regular IRA history has its own complete usage inventory. Conversion
     // and rollover rows cannot supply or consume regular contribution room.

@@ -44,7 +44,8 @@ export function qualifyWorkplaceCash(input: WorkplaceCashSelection, run: Workpla
   let history: OriginalPublication<"history"> | undefined;
   const observedCutoff = civilDate(observation.dataCutoff.slice(0, 10));
   const bindings = bindPlanContributionOriginals({ householdId: selection.householdId, taxYear,
-    asOf: cutoff, dataCutoff: cutoff, qualification: "observed", period: { start: civilDate(`${taxYear}-01-01`), endExclusive: civilDate(`${taxYear + 1}-01-01`) },
+    asOf: cutoff, dataCutoff: cutoff, observationCutoff: observedCutoff, qualification: "observed",
+    period: { start: civilDate(`${taxYear}-01-01`), endExclusive: civilDate(`${taxYear + 1}-01-01`) },
     operationIds: [selection.operationId], pins: selection.pins }, ports.map(port => ({
     role: port.role, publisherId: port.publisherId, environment: port.environment,
     readOriginals: query => {
@@ -54,11 +55,12 @@ export function qualifyWorkplaceCash(input: WorkplaceCashSelection, run: Workpla
       if (original?.role === "history") history = immutableConfiguration(original);
       return book;
     },
-    authenticate: inventory => port.authenticate(inventory) && inventory.revisions.every(revision => revision.knownAt > observedCutoff),
+    authenticate: inventory => port.authenticate(inventory),
   })));
   const candidate = bindings.candidates[0];
   if (!candidate || !funding || !history) {
-    const reason = bindings.diagnostics[0]?.code ?? bindings.coverage[0]?.diagnosticCodes.join(", ") ?? "missing original";
+    const reason = bindings.diagnostics.length > 0 ? bindings.diagnostics.map(({ role, code }) => `${role} ${code}`).join(", ")
+      : bindings.coverage[0]?.diagnosticCodes.join(", ") ?? "missing original";
     fail("WORKPLACE_CASH_ORIGINAL_INCOMPLETE", `Workplace cash requires complete independently authenticated plan, funding, legal and history originals (${reason}).`);
   }
   const authorization = funding.payload.authorizations.find(row => row.operationId === selection.operationId);

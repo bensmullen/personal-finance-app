@@ -45,8 +45,9 @@ function read(role: OriginalRole, request: BindingRequest, providers: readonly O
   need(ports.length === 1, "MISSING_PROVIDER");
   const port = ports[0]!;
   need(["institution", "simulation"].includes(port.environment), "UNAUTHENTICATED_SOURCE");
+  const observationCutoff = request.observationCutoff ?? request.dataCutoff;
   const query = freeze({ role, householdId: request.householdId, taxYear: request.taxYear,
-    knownAt: request.asOf, dataCutoff: request.dataCutoff });
+    knownAt: observationCutoff, dataCutoff: observationCutoff });
   let book: OriginalInventory;
   try {
     const fetched = port.readOriginals(query);
@@ -55,12 +56,12 @@ function read(role: OriginalRole, request: BindingRequest, providers: readonly O
     need(port.authenticate(book) === true, "UNAUTHENTICATED_SOURCE");
   } catch (e) { throw e instanceof Refused ? e : new Refused("UNAUTHENTICATED_SOURCE"); }
   need(same(book.query, query) && book.publisherId === pin.publisherId &&
-    book.completeThrough === request.dataCutoff && book.coverage === "complete_year_book" &&
+    book.completeThrough === observationCutoff && book.coverage === "complete_year_book" &&
     book.originals.length <= 64 && book.revisions.length <= 2048, "INCOMPLETE_INVENTORY");
   for (const r of book.revisions) {
     civilDate(r.knownAt); period(r.effective);
     need(id(r.originalId) && id(r.revisionId), "INVALID_ORIGINAL");
-    need(r.knownAt > request.dataCutoff, "KNOWN_REVISION");
+    need(r.knownAt > observationCutoff, "KNOWN_REVISION");
   }
   // Never select a winner from competing IDs, versions or withdrawals.
   need(book.originals.length === 1, "COMPETING_ORIGINALS");
@@ -221,7 +222,9 @@ export function bindPlanContributionOriginals(input: BindingRequest,
   providers: readonly OriginalProvider[] = []): BindingResult {
   const request = freeze(input);
   civilDate(request.asOf); civilDate(request.dataCutoff); period(request.period);
+  const observationCutoff = civilDate(request.observationCutoff ?? request.dataCutoff);
   need(id(request.householdId) && Number.isSafeInteger(request.taxYear) && request.dataCutoff === request.asOf &&
+    observationCutoff >= request.dataCutoff &&
     Number(request.period.start.slice(0, 4)) === request.taxYear &&
     request.period.endExclusive <= `${request.taxYear + 1}-01-01` && request.operationIds.length > 0 &&
     request.operationIds.length <= 256 && request.operationIds.every(id), "INVALID_ORIGINAL");

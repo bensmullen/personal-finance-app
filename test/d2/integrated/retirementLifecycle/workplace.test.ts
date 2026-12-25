@@ -1,41 +1,27 @@
 import { describe, expect, it } from "vitest";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { serialize } from "node:v8";
+import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
+import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import type { EvidenceWorkerRequest, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 import { domainId } from "../../../../src/identity/index.js";
 import { applyWorkplaceCashAtomically, createAuthoritativeState, observeAuthoritativeSourceHistory, taxBalanceIds } from "../../../../src/state/index.js";
-import { instant } from "../../../../src/time/index.js";
+import { civilDate, instant } from "../../../../src/time/index.js";
 import { money, Quantity, SHARE } from "../../../../src/values/index.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { createWorkplaceCashParticipant, registerWorkplaceCashOriginals } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceCash.js";
+import { createWorkplaceCashParticipant } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceCash.js";
 import type { WorkplaceCashSelection } from "../../../../src/simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import { applyHouseholdExecutionOverlay, runHouseholdKernel } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
-import type { OriginalProvider } from "../../../../src/simulation/d2/retirement/plans/originalBinding/types.js";
-import { five, scenario, type Route } from "../../retirement/plans/originalBinding/fixtures.js";
+import { five, scenario } from "../../retirement/plans/originalBinding/fixtures.js";
 import { fixture, ids, uuid } from "../retirementCash/scenario.js";
 import { employerWage, type EmployerWageSourceMode } from "../../../fixtures/employerWage.js";
-
-const books = new Map<string, readonly OriginalProvider[]>();
-registerWorkplaceCashOriginals(run => books.get(run.runId) ?? []);
-const accountId = domainId("account", uuid(301));
-
-function publishedEmployer(family: Route["family"], signed = true) {
-  const source = scenario([{ family, payer: "employer", person: ids.person }]);
-  source.edit("plan", o => ({ ...o, householdId: ids.household, payload: { members: o.payload.members.map(m => ({ ...m, destinationAccountId: accountId })) } }));
-  source.edit("funding", o => ({ ...o, householdId: ids.household, payload: { authorizations: o.payload.authorizations.map(a => ({
-    ...a, destinationAccountId: accountId, ...(signed ? { employerCashSettlement: { deposited: money("1.01"),
-      destinationCashBefore: money("150.27"), settledAt: a.effectiveAt } } : {}),
-  })) } }));
-  source.edit("legal", o => ({ ...o, householdId: ids.household, payload: { ...o.payload,
-    permissions: o.payload.permissions.map(p => ({ ...p, destinationAccountId: accountId })) } }));
-  source.edit("history", o => ({ ...o, householdId: ids.household }));
-  const state = createAuthoritativeState({ accounts: {
-    [accountId]: { id: accountId, ownerId: ids.person, kind: "retirement", cash: money("150.27") },
-    [ids.bank]: { id: ids.bank, ownerId: ids.person, kind: "checking", cash: money("19.82") },
-  } });
-  const f = fixture(1, state, "2026-02"), funding = source.originals.find(o => o.role === "funding")!;
-  const event = funding.payload.authorizations[0]!;
-  return { source, f, selection: { scenarioId: f.context.scenarioId, householdId: ids.household, personId: ids.person,
-    destinationAccountId: accountId, family, effectiveAt: event.effectiveAt, operationId: event.operationId, pins: source.request().pins } };
-}
+import { accountId, books, publishedEmployer, workplaceModel } from "./workplaceFixture.js";
 
 describe("Workplace original employer cash and annual capacity", () => {
   it.each(five.map(route => route.family))("commits exact %s employer cash without using household funding", family => {
@@ -75,6 +61,87 @@ describe("Workplace original employer cash and annual capacity", () => {
       expect(canonicalSerialize(held)).toBe(stale);
     } finally { books.delete(unsigned.f.context.runId); }
   });
+
+  it("reobserves the original year books through the release cutoff and rejects a newly known withdrawal", () => {
+    const { source, f, selection } = publishedEmployer("403b");
+    const knownAt = civilDate("2026-03-01");
+    const later = { asOf: instant("2026-03-02T00:00:00.000Z"), dataCutoff: instant("2026-03-02T00:00:00.000Z") };
+    let withdrawn = false;
+    source.sourceChanges.set("funding", book => !withdrawn || book.query.dataCutoff < knownAt ? book : ({ ...book,
+      revisions: [{ originalId: book.originals[0]!.originalId, revisionId: "funding-withdrawal", knownAt,
+        effective: book.originals[0]!.effective, kind: "withdrawal" }],
+    }));
+    books.set(f.context.runId, source.providers);
+    try {
+      const state = createAuthoritativeState(f.state);
+      applyWorkplaceCashAtomically(state, selection, f.context);
+      const prefix = canonicalSerialize(state);
+      expect(() => observeAuthoritativeSourceHistory(state, later)).not.toThrow();
+      withdrawn = true;
+      expect(() => observeAuthoritativeSourceHistory(state, f.context)).not.toThrow();
+      expect(() => observeAuthoritativeSourceHistory(state, later)).toThrow(/KNOWN_REVISION/);
+      expect(canonicalSerialize(state)).toBe(prefix);
+    } finally { books.delete(f.context.runId); }
+  });
+
+  it("keeps the source-qualified contribution compact across 1, 12 and 24 months", () => {
+    const sizes = [1, 12, 24].map(months => {
+      const { f, source, model, request } = workplaceModel(months);
+      books.set(f.context.runId, source.providers);
+      try {
+        const { response } = workplaceForecast(model, request, months);
+        const { points } = response.result;
+        expect(points).toHaveLength(months);
+        expect(money(points.at(-1)!.netWorth.amount)).toEqual(money("171.10"));
+        const basis = householdEvidenceProof(points)!;
+        for (const marker of ["authorizations", "confirmed_zero"]) expect(basis.encoded).not.toContain(marker);
+        expect(source.readCounts).toEqual(source.authCounts);
+        return { replayBytes: Buffer.byteLength(basis.encoded), workerBytes: serialize(response).byteLength, planReads: source.readCounts.plan };
+      } finally { books.delete(f.context.runId); }
+    });
+    for (const metric of ["replayBytes", "workerBytes", "planReads"] as const) {
+      const first = sizes[0]![metric], next = sizes[1]![metric], last = sizes[2]![metric];
+      expect(first).toBeGreaterThan(0);
+      expect(last).toBeLessThanOrEqual(first + 3 * Math.max(first, next - first));
+    }
+  });
+
+  it("requires host registration in a fresh workplace worker and rechecks release after progress", () => {
+    const { f, source, model, request } = workplaceModel(1);
+    const directory = mkdtempSync(join(tmpdir(), "pfm-workplace-replay-"));
+    books.set(f.context.runId, source.providers);
+    try {
+      const { baseline, response } = workplaceForecast(model, request, 3);
+      const { points, diagnosticCatalogs } = response.result;
+      const point = points[0]!, basis = householdEvidenceProof(points)!;
+      const evidence: EvidenceWorkerRequest = { operation: "monthly_evidence", requestId: 1,
+        fingerprint: point.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, startIndex: 0, liabilityId: "", points: [point],
+        source: { model, basis, ...(diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs }) } };
+      const path = join(directory, "payload.json");
+      for (const mode of ["present", "absent"]) {
+        writeFileSync(path, JSON.stringify({ family: "workplace_cash", months: 1, revokeOnProjectedRequestId: 2,
+          requests: mode === "present" ? [evidence, baseline, { ...evidence, requestId: 2 }] : [evidence, baseline] }));
+        const child = spawnSync(process.execPath, [fileURLToPath(new URL("../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
+          fileURLToPath(new URL("../retirementCash/portableWorker.ts", import.meta.url))], { encoding: "utf8", timeout: 30_000, maxBuffer: 32 * 1024 * 1024,
+          env: { ...process.env, PFM_RETIREMENT_CASH_TEST_PAYLOAD: path, PFM_ORDINARY_RETIREMENT_WORKER: mode } });
+        expect(child.error).toBeUndefined();
+        expect(child.status, child.stderr).toBe(0);
+        const replies = JSON.parse(child.stdout);
+        if (mode === "present") {
+          expect(replies).toContainEqual(expect.objectContaining({ requestId: 2, outcome: "progress", phase: "projected" }));
+          expect(replies.filter((event: { outcome: string }) => event.outcome !== "progress")).toMatchObject([
+            { requestId: 1, outcome: "result", detail: { workplaceDeposits: [{ amount: "1.01", family: "federal_tsp", payer: "employer" }] } },
+            { requestId: 3, outcome: "result", result: { requiresRetirementCashSourceObservation: true } },
+            { requestId: 2, outcome: "error", sourceIdentityMatched: false },
+          ]);
+        } else expect(replies).toMatchObject([{ outcome: "error" }, { outcome: "result", result: { status: "unavailable",
+          diagnostics: [expect.objectContaining({ code: "WORKPLACE_CASH_ORIGINAL_INCOMPLETE" })] } }]);
+      }
+    } finally {
+      books.delete(f.context.runId);
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }, 40_000);
 
   it.each([false, true])("commits the signed 403(b) paycheck and federal credit with after-tax election %s", afterTax => {
     const family = "403b", source = scenario([{ family, payer: "employee", person: ids.person }]);
@@ -133,6 +200,21 @@ describe("Workplace original employer cash and annual capacity", () => {
           .toMatchObject({ amount: money("1.01"), usedBefore: money("0"), remainingBefore: money("1000") });
       } else expect(elective).toMatchObject({ amount: money("1.01"), usedBefore: money("17.25"), remainingBefore: money("982.75") });
       expect(canonicalSerialize(createAuthoritativeState(candidate))).toBe(canonicalSerialize(candidate));
+      if (!afterTax) {
+        const prior = state.contributions![`prior-401k:${ids.person}`]!;
+        const zero = createAuthoritativeState({ ...state, contributions: { ...state.contributions,
+          "zero-election": { ...prior, id: "zero-election", amount: money("0"),
+            buckets: prior.buckets.map(scope => ({ ...scope, amount: money("0") })) },
+        } });
+        applyWorkplaceCashAtomically(zero, selection, f.context);
+        expect(zero.contributions?.[event.operationId]?.buckets.find(scope => scope.identity === `person:${ids.person}:401k_elective:2026`))
+          .toMatchObject({ amount: money("1.01"), usedBefore: money("17.25"), remainingBefore: money("982.75") });
+        const { source: _opening, ...journalEntry } = prior;
+        const wrongDate = createAuthoritativeState({ ...state, contributions: { [prior.id]: { ...journalEntry, at: instant("2026-01-16T00:00:00.000Z") } } });
+        const before = canonicalSerialize(wrongDate);
+        expect(() => applyWorkplaceCashAtomically(wrongDate, selection, f.context)).toThrow(/complete matching original and canonical annual scope usage/);
+        expect(canonicalSerialize(wrongDate)).toBe(before);
+      }
       const invalidModes: readonly EmployerWageSourceMode[] = ["missing", "withdrawn", "changed", "duplicate", "late", "bank_owner", "bank_other_person", "bank_permission"];
       for (const mode of invalidModes) {
         paycheck.source.mode = mode;
@@ -153,3 +235,14 @@ describe("Workplace original employer cash and annual capacity", () => {
     } finally { books.delete(f.context.runId); }
   });
 });
+
+function workplaceForecast(model: ForecastWorkerRequest["model"], request: ReturnType<typeof workplaceModel>["request"], requestId: number) {
+  const baseline: ForecastWorkerRequest = { operation: "baseline_forecast", requestId, model, request,
+    fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: {
+      runId: request.runIdentity, dataClassification: "synthetic", executionLocation: "browser_worker", cacheState: "miss", modelCounts: {},
+    } };
+  const response = executeForecastWorkerRequest(baseline, { now: () => 0 });
+  if (response.outcome !== "result" || !("scope" in response.result) || response.result.status === "unavailable")
+    throw new Error(JSON.stringify(response));
+  return { baseline, response: { ...response, result: response.result } };
+}
