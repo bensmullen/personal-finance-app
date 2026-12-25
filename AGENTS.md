@@ -138,7 +138,7 @@ verification; manual engineering-validation owns expensive evidence. The exact
 trusted read-only Node diagnostic remains available under operating procedures,
 without granting a verification retry.
 
-**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. Ordinary AL-003 remains active until an independently approved native-only change. Do not rebuild Goals.
+**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. AL-003 is retired as a universal process lesson; do not interpret that retirement as an autonomous CI-loop grant. Until #475 native qualification is accepted, merged, and live-probed and an ORIGINAL V3 explicitly opts in, the existing hook's one-publication Stop and ChatGPT-owned exact-head CI repair handoff still apply. Do not rebuild Goals.
 
 ## Completion contract
 
@@ -153,9 +153,11 @@ checkpoint; never discard WIP or falsely report completion.
 
 Push only the authorized feature branch to the approved repository, never main
 or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only. End the implementation turn after publication
-under current AL-003; reviewer owns independent CI review. The custom trial is
-paused and does not grant any continuation permission. If
+GitHub CLI is publication-only for non-opted-in tasks. The existing Stop closes
+that grant after publication; the reviewer owns exact-head CI and same-issue
+repair handoff. This is an interim mechanical safety boundary, NOT active AL-003.
+Only independently qualified, original-V3-opted-in native continuation may
+observe CI and repair within its existing session; the custom trial stays paused. If
 `gh` is unavailable after push, report
 `PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
 
