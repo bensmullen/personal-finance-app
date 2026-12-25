@@ -120,25 +120,18 @@ resolves all confirmed sibling contract gaps together on the original issue
 before retry. Follow the detailed handoff policy; no blanket census for small
 tasks or relaxation of source/permission boundaries.
 
-## Temporary PM pause — no Codex local verification attempts
+## PM pause — no Codex local verification (2026-12-25)
 
-**PM direction (2026-12-25): PAUSED until explicitly reauthorized.**
-During Codex implementation and repair, **do not attempt** the bounded local
-verifier/launcher, legacy Node verifier, read-only Node-environment diagnostic,
-or local typechecks, unit tests, builds, architecture/spec validators, E2E,
-benchmarks, test-server startup, package installs or alternative wrappers.
-Do not search for Node 22 or retry a previously skipped verifier. No command,
-reservation, probe or test should be used to establish local verification.
-A former local FAIL remains disclosed; do not silently call it PASS.
+**PAUSED until PM reauthorizes:** Codex must not attempt local verification
+or Node discovery, including the bounded launcher, Node diagnostic, typecheck,
+tests, builds, validators, E2E, benchmarks, servers, installs or wrappers.
+No retries of earlier SKIP or consumption of verifier slots. Disclose existing
+FAIL evidence; report `LOCAL_VERIFICATION=PAUSED_BY_PM`, never PASS/SKIP.
+GitHub Actions and independent financial QA retain verification authority.
 
-**Retain mandatory read-only operator Git/worktree/receipt/V3 PREFLIGHT_OK:**
-that admission identity check is not a software verification attempt and must
-not be skipped. Static read-only source/API inspection remains permitted.
-GitHub Actions owns ordinary exact-head verification; engineering-validation
-and independent reviewer/financial QA remain mandatory where applicable.
-Report `LOCAL_VERIFICATION=PAUSED_BY_PM` (not PASS or SKIP) and publish only
-through the existing authorized Stop/receipt protocol. This pause changes no
-financial original, test expectation, safety hook or CI acceptance.
+**Read-only operator Git/worktree/receipt/live-V3 `PREFLIGHT_OK` is still
+mandatory**, not a local software test. Static source inspection is allowed.
+No test, original-source, hook/receipt, CI or merge safeguards are waived.
 
 **Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. AL-003 is retired as a universal process lesson; do not interpret that retirement as an autonomous CI-loop grant. Until #475 native qualification is accepted, merged, and live-probed and an ORIGINAL V3 explicitly opts in, the existing hook's one-publication Stop and ChatGPT-owned exact-head CI repair handoff still apply. Do not rebuild Goals.
 
