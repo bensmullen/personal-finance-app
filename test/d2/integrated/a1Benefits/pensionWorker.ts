@@ -2,6 +2,7 @@ import { readFileSync, writeSync } from "node:fs";
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest } from "../../../../ui/forecast/protocol.js";
 
 let readCounts: (() => Record<string, number>) | undefined;
+let frontierCounts: (() => unknown) | undefined;
 // Emit only fixed phase names, timings and synthetic publisher counts, even
 // if the parent must kill the process before the final response is available.
 const phase = (name: string, bytes?: number) => writeSync(2, `A1_WORKER_PHASE ${JSON.stringify({ name,
@@ -11,8 +12,8 @@ phase("entry");
 const path = process.env.PFM_A1_TEST_REQUEST_PATH;
 if (path === undefined) throw new Error("Expected an A1 synthetic worker request");
 const input = readFileSync(path, "utf8");
-const { request, install, fixtureMonths, coldBasis }: { request: ForecastWorkerRequest | EvidenceWorkerRequest; install: boolean;
-  fixtureMonths: 1 | 2; coldBasis?: unknown } = JSON.parse(input);
+const { request, install, fixtureMonths, coldBasis, proportional }: { request: ForecastWorkerRequest | EvidenceWorkerRequest; install: boolean;
+  fixtureMonths: number; coldBasis?: unknown; proportional?: boolean } = JSON.parse(input);
 phase("request_parsed", Buffer.byteLength(input));
 if (install) {
   const { installPensionPublishers } = await import("./pensionScenario.js");
@@ -22,7 +23,9 @@ if (install) {
   // Exact full-book byte metering belongs to the separate growth witness.
   // Keep read counts here without serializing the original inventory again
   // inside every publisher callback on this latency-sensitive worker path.
-  readCounts = installPensionPublishers({ months: [fixtureMonths], measurePayloadBytes: false }).readCounts;
+  const publishers = installPensionPublishers({ months: [fixtureMonths], measurePayloadBytes: proportional === true, proportional: proportional === true });
+  readCounts = publishers.readCounts;
+  frontierCounts = publishers.indexed?.snapshot;
   phase("publishers_installed");
 }
 const port = globalThis as unknown as { onmessage: (event: { data: ForecastWorkerRequest | EvidenceWorkerRequest }) => void; postMessage: (data: unknown) => void };
@@ -49,7 +52,8 @@ if (coldBasis === undefined) {
     const replay = replayHouseholdForecastWindow(restored, period);
     const last = replay.periods[0]!;
     port.postMessage({ cash: last.cash.amount.toString(), income: last.statements.income.amount.toString(),
-      pensionTransactions: last.transactions.filter(tx => tx.type === "pension_income").length });
+      pensionTransactions: last.transactions.filter(tx => tx.type === "pension_income").length,
+      ...(frontierCounts === undefined ? {} : { frontierCounts: frontierCounts() }) });
   } catch { port.postMessage({ rejected: true }); }
 }
 phase("finished");

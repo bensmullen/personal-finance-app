@@ -15,12 +15,15 @@ import { registerHouseholdParticipantCodec } from "../../../../r3/participantCod
 import { SummaryOperationSink } from "../../../../r3/summarySink.js";
 import { canonicalSerialize, type RunContext } from "../../../../run.js";
 import { taxDiagnostic, taxOutputCapabilities } from "../../../../tax/contracts.js";
+import { readPensionFrontier, verifyPensionFrontierSeed, verifyPensionInstallment, type PensionFrontierBook } from "./frontier.js";
 import { bindPensionOriginals, pensionOriginalDigest } from "./index.js";
-import type { PensionBindingRequest, PensionBindingResult, PensionOriginalClaim, PensionOriginalInventory,
-  PensionOriginalProvider, PensionOriginalQuery, PensionOriginalRole } from "./types.js";
+import { pensionPublisherFrontierVersion, type PensionBindingRequest, type PensionBindingResult, type PensionFrontierProvider, type PensionFrontierProviders,
+  type PensionOriginalClaim, type PensionOriginalInventory, type PensionOriginalProvider, type PensionOriginalQuery, type PensionOriginalRole } from "./types.js";
 
 const roles: readonly PensionOriginalRole[] = ["plan", "bank", "legal", "history"];
 const fingerprint = (value: unknown) => `sha256:${sha256(canonicalSerialize(value))}`;
+const frontierRevisionPrefix = `${pensionPublisherFrontierVersion}:`;
+export const pensionFrontierUnavailable = "PENSION_PUBLISHER_FRONTIER_UNSUPPORTED";
 function requireOriginal(ok: unknown): asserts ok {
   if (!ok) throw new ValidationError({ severity: "error", code: "PENSION_ORIGINAL_NOT_ADMITTED",
     entityType: "pension_payment", message: "Exact independently authenticated pension originals and BANK route required" });
@@ -37,30 +40,41 @@ interface Book {
   readonly byEventId: ReadonlyMap<string, Intent>;
   readonly incompleteMonths: ReadonlySet<string>;
   readonly incompleteBook: boolean;
+  readonly frontier?: PensionFrontierBook;
 }
 interface PublisherGroup {
   readonly providers: readonly PensionOriginalProvider[];
   readonly books: Map<string, Book>;
+  readonly frontiers?: PensionFrontierProviders;
 }
 const publishers = new Map<string, PublisherGroup>();
 
 /** The same original plan/BANK/legal/history readers, installed outside portable requests. */
-export function registerHouseholdPensionOriginals(providers: readonly PensionOriginalProvider[]): void {
+export function registerHouseholdPensionOriginals(providers: readonly PensionOriginalProvider[], frontiers?: PensionFrontierProviders): void {
   requireOriginal(providers.length === roles.length && roles.every(role => providers.filter(p => p.role === role).length === 1));
   const id = providers.find(p => p.role === "plan")!.publisherId;
   requireOriginal(!publishers.has(id));
+  const capturePort = <R extends "bank" | "history">(role: R, port: PensionFrontierProvider<R>): PensionFrontierProvider<R> => {
+    requireOriginal(port.role === role && providers.find(provider => provider.role === role)!.publisherId === port.publisherId);
+    return Object.freeze({ role: port.role, publisherId: port.publisherId, readOriginals: port.readOriginals.bind(port),
+      readFrontier: port.readFrontier.bind(port), readInstallment: port.readInstallment.bind(port) });
+  };
+  if (frontiers !== undefined) requireOriginal(frontiers.bank.publisherId !== frontiers.history.publisherId);
   const group: PublisherGroup = { providers: Object.freeze([...providers].sort((a, b) => roles.indexOf(a.role) - roles.indexOf(b.role)).map(p => Object.freeze({ role: p.role,
-    publisherId: p.publisherId, readOriginals: p.readOriginals.bind(p) }))), books: new Map() };
+    publisherId: p.publisherId, readOriginals: p.readOriginals.bind(p) }))), books: new Map(),
+    ...(frontiers === undefined ? {} : { frontiers: { bank: capturePort("bank", frontiers.bank), history: capturePort("history", frontiers.history) } }) };
   registerHouseholdEconomicOriginalAuthority("pension", id, { qualify: (reference, context) => {
     try {
       const run = context.pensionRun;
       requireOriginal(run !== undefined);
       const book = observeBook(id, context.householdId, reference.sourceId, { runId: context.runId, scenarioId: run.scenarioId,
-        asOf: context.asOf, dataCutoff: context.dataCutoff, horizon: { start: civilDate(run.start.slice(0, 10)), endExclusive: civilDate(run.end.slice(0, 10)) } });
+        asOf: context.asOf, dataCutoff: context.dataCutoff, horizon: { start: civilDate(run.start.slice(0, 10)), endExclusive: civilDate(run.end.slice(0, 10)) } },
+      reference.revisionId.startsWith(frontierRevisionPrefix));
       const intent = book.byEventId.get(context.eventId);
       requireOriginal(intent !== undefined);
       const qualified = payment(book, intent, context);
       requireOriginal(same(reference, qualified.witness.original));
+      observeInstallment(book, intent);
       return { ...qualified, context, requiredFamilies: ["pension"] };
     } catch { return undefined; }
   } });
@@ -68,15 +82,28 @@ export function registerHouseholdPensionOriginals(providers: readonly PensionOri
 }
 
 type RunScope = NonNullable<PensionOriginalQuery["run"]>;
-function observeBook(publisherId: string, householdId: string, entitlementId: string, run: RunScope): Book {
+function observeBook(publisherId: string, householdId: string, entitlementId: string, run: RunScope, proportional = false): Book {
   const group = publishers.get(publisherId);
+  const frontierPorts = proportional ? group?.frontiers : undefined;
+  if (proportional && frontierPorts === undefined) throw new ValidationError({ severity: "error", code: pensionFrontierUnavailable,
+    entityType: "pension_payment", message: "Proportional pension requires authenticated BANK and history publishers for the installment and complete since-commencement frontier contract." });
   requireOriginal(group !== undefined);
   const knownAt = civilDate(run.asOf.slice(0, 10)), dataCutoff = civilDate(run.dataCutoff.slice(0, 10));
   const query = (role: PensionOriginalRole): PensionOriginalQuery => ({ role, householdId, entitlementId, knownAt, dataCutoff, run });
-  const key = canonicalSerialize({ householdId, entitlementId, run });
+  const key = canonicalSerialize({ householdId, entitlementId, run, proportional });
   const cached = group.books.get(key);
+  const frontierQuery = { householdId, entitlementId, knownAt, dataCutoff, run };
+  const readFrontiers = () => frontierPorts === undefined ? undefined : {
+    bank: readPensionFrontier(frontierPorts.bank, { ...frontierQuery, role: "bank" }, requireOriginal),
+    history: readPensionFrontier(frontierPorts.history, { ...frontierQuery, role: "history" }, requireOriginal),
+  };
+  const observed = readFrontiers();
+  if (cached?.frontier !== undefined) requireOriginal(observed !== undefined &&
+    matchesCapturedSourceData(cached.frontier.bank, observed.bank) && matchesCapturedSourceData(cached.frontier.history, observed.history));
   const captures = group.providers.map((provider, index) => {
-    const original = provider.readOriginals(query(provider.role));
+    const port = provider.role === "bank" ? frontierPorts?.bank : provider.role === "history" ? frontierPorts?.history : undefined;
+    if (port !== undefined && cached?.frontier !== undefined) return cached.inventories[index]!;
+    const original = (port ?? provider).readOriginals(immutableConfiguration(query(provider.role)));
     requireOriginal(original !== undefined);
     // Compare the actual fresh reply before copying it. Each role must still
     // respond, and its data must match the previously admitted immutable book.
@@ -92,6 +119,17 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
   });
   const identity = originals[0]!.identity;
   requireOriginal(identity.householdId === householdId && identity.entitlementId === entitlementId);
+  const plan = originals.find(row => row.role === "plan");
+  const bank = originals.find(row => row.role === "bank");
+  const history = originals.find(row => row.role === "history");
+  let frontier: PensionFrontierBook | undefined;
+  if (observed !== undefined) {
+    requireOriginal(plan !== undefined && bank !== undefined && history !== undefined);
+    verifyPensionFrontierSeed(observed.bank, captures[roles.indexOf("bank")]!, identity, plan.payload.award.commencement, requireOriginal);
+    verifyPensionFrontierSeed(observed.history, captures[roles.indexOf("history")]!, identity, plan.payload.award.commencement, requireOriginal);
+    frontier = { ...observed, planPublisherId: publisherId, bankByDate: new Map(bank.payload.confirmations.map(row => [row.effectiveAt, row])),
+      historyByDate: new Map(history.payload.installments.map(row => [row.effectiveAt, row])) };
+  }
   const claim = immutableConfiguration({ identity, pins: originals.map(original => ({ role: original.role,
     publisherId: original.publisherId, sourceId: original.sourceId, sourceVersion: original.version,
     originalId: original.originalId, digest: pensionOriginalDigest(original) })) });
@@ -100,6 +138,8 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
     return { ...provider, readOriginals: (requested: PensionOriginalQuery) => {
       requireOriginal(same(requested, query(provider.role)));
       if (first) { first = false; return captures[i]; }
+      // The compact ports reattest the complete seed after binding below.
+      if (frontier !== undefined && (provider.role === "bank" || provider.role === "history")) return captures[i];
       const fresh = provider.readOriginals(requested);
       requireOriginal(matchesCapturedSourceData(captures[i], fresh));
       return captures[i];
@@ -108,6 +148,11 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
   const request: PensionBindingRequest = { householdId, knownAt, dataCutoff, horizon: run.horizon, claims: [claim], run };
   const result = bindPensionOriginals(request, readers);
   requireOriginal(result.originals.length === 4);
+  if (frontier !== undefined) {
+    const after = readFrontiers();
+    requireOriginal(after !== undefined && matchesCapturedSourceData(frontier.bank, after.bank) &&
+      matchesCapturedSourceData(frontier.history, after.history));
+  }
   const byMonth = new Map<string, Intent[]>();
   for (const intent of result.intents) {
     const key = intent.effectiveAt.slice(0, 7), rows = byMonth.get(key) ?? [];
@@ -120,7 +165,9 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
   // The binder returns immutable intents. Their compact identities and credit
   // positions are properties of this admitted book, not of an observation.
   // A changed original creates a new book and necessarily recomputes them.
-  const book = Object.freeze({ claim, inventories: captures, result, revisionId: fingerprint(claim.pins),
+  const book = Object.freeze({ claim, inventories: captures, result, revisionId: frontier === undefined ? fingerprint(claim.pins)
+    : `${frontierRevisionPrefix}${fingerprint({ pins: claim.pins, bank: frontier.bank, history: frontier.history })}`,
+    ...(frontier === undefined ? {} : { frontier }),
     intentDigests: new Map(result.intents.filter(intent => intent.grossAmount.isPositive()).map(intent => [intent, fingerprint(intent)])),
     creditPositions: Object.freeze([...creditPositions]), byMonth,
     byEventId: new Map(result.intents.map(row => [`pension:${row.claimId}`, row])), incompleteMonths,
@@ -131,6 +178,16 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
 }
 
 type Intent = PensionBindingResult["intents"][number];
+function observeInstallment(book: Book, intent: Intent): void {
+  const frontier = book.frontier;
+  if (frontier === undefined) return;
+  const ports = publishers.get(frontier.planPublisherId)?.frontiers;
+  const confirmation = frontier.bankByDate.get(intent.effectiveAt);
+  requireOriginal(ports !== undefined && confirmation !== undefined);
+  const occurrence = { effectiveAt: intent.effectiveAt, recipientPersonId: intent.actorId, claimId: intent.claimId };
+  verifyPensionInstallment(ports.bank, frontier.bank, occurrence, confirmation, requireOriginal);
+  verifyPensionInstallment(ports.history, frontier.history, occurrence, frontier.historyByDate.get(intent.effectiveAt) ?? null, requireOriginal);
+}
 function payment(book: Book, intent: Intent, context: HouseholdBankEventContext) {
   const { identity, pins } = book.claim;
   const digest = book.intentDigests.get(intent);
@@ -158,7 +215,8 @@ function payment(book: Book, intent: Intent, context: HouseholdBankEventContext)
 export interface HouseholdPensionSelection {
   readonly householdId: string;
   readonly canonicalTax?: true;
-  readonly claims: readonly { readonly claim: PensionOriginalClaim; readonly bankPublisherId: string; readonly bankSourceId: string }[];
+  readonly claims: readonly { readonly claim: PensionOriginalClaim; readonly bankPublisherId: string; readonly bankSourceId: string;
+    readonly sourceProtocol?: typeof pensionPublisherFrontierVersion }[];
   readonly run: RunScope;
 }
 const owned = new WeakSet<object>();
@@ -169,7 +227,8 @@ function readSelection(input: HouseholdPensionSelection): readonly Book[] {
   const books = input.claims.map((selected, index) => {
     const plan = selected.claim.pins.find(pin => pin.role === "plan");
     requireOriginal(plan !== undefined && selected.claim.identity.householdId === input.householdId);
-    const book = observeBook(plan.publisherId, input.householdId, selected.claim.identity.entitlementId, input.run);
+    const book = observeBook(plan.publisherId, input.householdId, selected.claim.identity.entitlementId, input.run,
+      selected.sourceProtocol === pensionPublisherFrontierVersion);
     // Re-read every role above. Only the comparison against this same frozen
     // selection can be reused when the independently observed book is unchanged.
     if (prior?.[index] !== book) requireOriginal(same(book.claim.identity, selected.claim.identity) &&
@@ -213,9 +272,12 @@ export function observeHouseholdPensionSources(participants: readonly HouseholdK
 }
 export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection): HouseholdKernelParticipant {
   const input = immutableConfiguration(raw);
-  requireOriginal(input.claims.length > 0 && new Set(input.claims.map(row => row.claim.identity.entitlementId)).size === input.claims.length);
+  requireOriginal(input.claims.length > 0 && new Set(input.claims.map(row => row.claim.identity.entitlementId)).size === input.claims.length &&
+    input.claims.every(row => row.sourceProtocol === undefined || row.sourceProtocol === pensionPublisherFrontierVersion));
+  const proportional = input.claims.some(row => row.sourceProtocol === pensionPublisherFrontierVersion);
   const id = "d2_pension";
-  const participant = Object.freeze({ id, version: "pension-household/v1", portableCodec: "d2-pension/v1", economicInputs: input,
+  const participant = Object.freeze({ id, version: proportional ? "pension-household/v2" : "pension-household/v1",
+    portableCodec: proportional ? "d2-pension/v2" : "d2-pension/v1", economicInputs: input,
     prepare: (context: RunContext, period, _opening, _work, tier) => {
       requireOriginal(context.runId === input.run.runId && context.scenarioId === input.run.scenarioId &&
         context.asOf === input.run.asOf && context.dataCutoff === input.run.dataCutoff &&
@@ -243,6 +305,7 @@ export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection
           execute: opening => {
             const observed = readSelection(input)[index]!;
             requireOriginal(observed === book || same(observed.result, book.result));
+            for (const installment of installments) observeInstallment(observed, installment);
             return { ...opening, facts: { outputCapabilities: { pensionGrossSchedule: { dependency: "tax_independent", status: "complete", diagnostics: [] } } } };
           } });
         }
@@ -286,3 +349,4 @@ export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection
 }
 registerHouseholdCallbackOwner("pension", ownsHouseholdPension);
 registerHouseholdParticipantCodec({ codec: "d2-pension/v1", restore: value => createHouseholdPensionParticipant(value as HouseholdPensionSelection), owns: ownsHouseholdPension });
+registerHouseholdParticipantCodec({ codec: "d2-pension/v2", restore: value => createHouseholdPensionParticipant(value as HouseholdPensionSelection), owns: ownsHouseholdPension });

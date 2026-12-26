@@ -105,6 +105,58 @@ export interface PensionOriginalProvider {
   readonly publisherId: string;
   readOriginals(query: PensionOriginalQuery): PensionOriginalInventory | undefined;
 }
+
+export const pensionPublisherFrontierVersion = "pension-publisher-frontier/v2";
+export type PensionFrontierRole = "bank" | "history";
+export type PensionFrontierQuery<R extends PensionFrontierRole = PensionFrontierRole> =
+  Omit<PensionOriginalQuery, "role" | "run"> & { readonly role: R; readonly run: NonNullable<PensionOriginalQuery["run"]> };
+
+/** Publisher attestation over the complete original inventory, including
+ * absences, supersessions and withdrawals. Epochs are never reused for changed
+ * inventory, even when the publisher restores earlier contents. */
+export interface PensionPublisherFrontier<R extends PensionFrontierRole = PensionFrontierRole> {
+  readonly version: typeof pensionPublisherFrontierVersion;
+  readonly query: PensionFrontierQuery<R>;
+  readonly publisherId: string;
+  readonly identity: PensionIdentity;
+  readonly authentication: "authenticated_publisher";
+  readonly completeness: "complete_since_commencement";
+  readonly commencement: CivilDate;
+  readonly completeThrough: CivilDate;
+  readonly checkedAt: CivilDate;
+  readonly epoch: string;
+  /** Binds the entire authenticated original and revision inventory. */
+  readonly inventoryDigest: string;
+}
+export type PensionInstallmentQuery<R extends PensionFrontierRole> = PensionFrontierQuery<R> & {
+  readonly effectiveAt: CivilDate;
+  readonly recipientPersonId: string;
+  readonly claimId: string;
+};
+type PensionInstallmentRow = {
+  bank: PensionOriginalPayloads["bank"]["confirmations"][number];
+  history: PensionOriginalPayloads["history"]["installments"][number];
+};
+export interface PensionInstallmentObservation<R extends PensionFrontierRole> {
+  readonly frontier: PensionPublisherFrontier<R>;
+  readonly query: PensionInstallmentQuery<R>;
+  /** The publisher confirms completeness for this exact occurrence. BANK
+   * adapters verify the signature over every field before returning a row. */
+  readonly record: PensionInstallmentRow[R] | null;
+}
+
+/** Host-installed authenticated port. readOriginals supplies a complete seed
+ * for independent cold evaluation. The other reads use publisher indexes and
+ * never fetch the whole book internally for a frontier or installment query. */
+export interface PensionFrontierProvider<R extends PensionFrontierRole> extends PensionOriginalProvider {
+  readonly role: R;
+  readFrontier(query: PensionFrontierQuery<R>): PensionPublisherFrontier<R> | undefined;
+  readInstallment(query: PensionInstallmentQuery<R>): PensionInstallmentObservation<R> | undefined;
+}
+export interface PensionFrontierProviders {
+  readonly bank: PensionFrontierProvider<"bank">;
+  readonly history: PensionFrontierProvider<"history">;
+}
 export interface PensionOriginalClaim {
   readonly identity: PensionIdentity;
   readonly pins: readonly PensionOriginalPin[];
