@@ -94,7 +94,7 @@ import {
   type VerticalSlice2PeriodResult,
   type VerticalSlice2RunInput,
 } from "./verticalSlice2.js";
-import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
+import { markIraCapacityWork, type HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
 import { decideContribution, recordContribution, type ContributionPolicy } from "./contributions.js";
 import { projectedContributionDiagnostics } from "./contributionProjection.js";
 import type { TaxCapabilityDiagnostic } from "./tax/contracts.js";
@@ -1181,6 +1181,8 @@ export const prepareVerticalSlice3Period = (
         economicTargetId: (target ?? String(item.id)) as DomainId<string>,
       }),
     });
+    const contribution = kind === "purchase" ? (item as InvestmentPurchase).contribution : undefined;
+    if (contribution?.character.endsWith("_ira")) markIraCapacityWork(descriptor, contribution.personId);
     operationDescriptors.push(descriptor);
     if (kind === "transfer")
       operationsPrepared.push({

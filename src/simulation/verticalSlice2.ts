@@ -68,7 +68,7 @@ import {
   type PeriodWork,
   type PrimitiveRuntimeStateStore,
 } from "./period.js";
-import type { HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
+import { markWorkplaceCapacityWork, type HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
 import { payrollContributionCandidate, type PayrollContributionAllocation } from "./payrollContributions.js";
 import type { PayrollWithholdingElection, PayrollWithholdingEvidence } from "./tax/contracts.js";
 import { qualifyHouseholdExpense, type HouseholdExpenseSourceRef } from "./d2/integration/householdBank/expenses.js";
@@ -482,6 +482,7 @@ const occurrenceDescriptor = (
 const localOrderingIndexes = new WeakMap<VerticalSlice2Input, {
   readonly incomeIds: ReadonlySet<string>;
   readonly expenseById: ReadonlyMap<string, RecurringExpenseStream>;
+  readonly retirementScopes: ReadonlyMap<string, readonly string[]>;
 }>();
 const payrollPriority = (stream: RecurringIncomeStream): number | undefined => stream.payrollContributions?.length ? Math.min(...stream.payrollContributions.map(item => item.priority)) : undefined;
 
@@ -494,10 +495,15 @@ const withLocalOrdering = (
   let indexes = Object.isFrozen(input) ? localOrderingIndexes.get(input) : undefined;
   if (indexes === undefined) {
     indexes = { incomeIds: new Set(input.incomes.map(stream => String(stream.id))),
-      expenseById: new Map(input.expenses.map(stream => [String(stream.id), stream])) };
+      expenseById: new Map(input.expenses.map(stream => [String(stream.id), stream])),
+      retirementScopes: new Map(input.incomes.flatMap(stream => {
+        const scopes = stream.payrollContributions?.flatMap(({ policy }) => policy.limits.filter(binding =>
+          binding.kind === "401k_elective" || binding.kind === "401k_additions").map(binding => `person:${policy.personId}:${binding.bucketKey}`));
+        return scopes?.length ? [[String(stream.id), scopes] as const] : [];
+      })) };
     if (Object.isFrozen(input)) localOrderingIndexes.set(input, indexes);
   }
-  const { incomeIds, expenseById } = indexes;
+  const { incomeIds, expenseById, retirementScopes } = indexes;
   const groups = new Map<Instant, PreparedVerticalSlice2Occurrence[]>();
   for (const occurrence of occurrences) {
     const group = groups.get(occurrence.scheduledAt) ?? [];
@@ -541,7 +547,12 @@ const withLocalOrdering = (
       descriptors.set(current.descriptor.id, householdDescriptor({ ...currentDescriptor, dependsOn: [...currentDescriptor.dependsOn, previous.descriptor.id] }));
     }
   }
-  return Object.freeze([...byId.values()].map((item) => Object.freeze({ ...item, descriptor: descriptors.get(item.descriptor.id)! })));
+  return Object.freeze([...byId.values()].map(item => {
+    const descriptor = descriptors.get(item.descriptor.id)!;
+    const scopes = retirementScopes.get(item.streamId);
+    if (scopes) markWorkplaceCapacityWork(descriptor, scopes.map(scope => `${scope}:${item.scheduledAt.slice(0, 4)}`));
+    return Object.freeze({ ...item, descriptor });
+  }));
 };
 
 /** Prepares only currently eligible VS2 occurrence work for one candidate period. */

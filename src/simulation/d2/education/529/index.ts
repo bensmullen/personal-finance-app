@@ -47,6 +47,7 @@ export function propose529Distribution(r: EducationRequest): EducationResult {
     sources.push(s);
   };
   try {
+    const priorRothTransfers = r.priorRothTransfers ?? [];
     date(r.effectiveAt, "effectiveAt"); date(r.knownAt, "knownAt");
     need(r.effectiveAt <= r.knownAt && Number.isSafeInteger(r.taxYear) && r.taxYear >= 1000 && r.taxYear < 9999 &&
       year(r.effectiveAt) === r.taxYear, "EVENT_YEAR_REQUIRED", "taxYear");
@@ -54,7 +55,7 @@ export function propose529Distribution(r: EducationRequest): EducationResult {
       p.accountId, p.cashAccountId, p.stateJurisdiction, p.localJurisdiction].every(present), "IDENTITY_REQUIRED", "plan");
     need(r.kind === "qualified_distribution" || r.kind === "nonqualified_distribution", "UNSUPPORTED_OPERATION", "kind");
     need(p.treatment === "ordinary_original_owner" && p.taxBucket === "education_529", "UNSUPPORTED_PLAN_TREATMENT", "plan");
-    need(p.contributions.length <= 10000 && p.distributions.length <= 10000 && r.usage.entries.length <= 10000,
+    need(p.contributions.length <= 10000 && p.distributions.length <= 10000 && r.usage.entries.length <= 10000 && priorRothTransfers.length <= 10000,
       "INPUT_LIMIT", "plan.history");
     const rules = r.rules;
     if (!rules) throw new Incomplete("SOURCED_LAW_REQUIRED", "rules");
@@ -74,8 +75,9 @@ export function propose529Distribution(r: EducationRequest): EducationResult {
       snapshot.unencumberedCash.compare(snapshot.currentValue) <= 0, "PLAN_VALUE_NOT_RECONCILED", "plan.snapshot");
     unique(p.contributions.map(c => c.lotId), "plan.contributions.lotId");
     unique(p.contributions.map(c => c.basisId), "plan.contributions.basisId");
-    unique([...p.contributions.map(c => c.fundingOperationId), ...p.distributions.map(d => d.operationId)], "plan.history.operationId");
-    unique(p.distributions.map(d => d.claimId), "plan.distributions.claimId");
+    const historicalUses = [...p.distributions, ...priorRothTransfers];
+    unique([...p.contributions.map(c => c.fundingOperationId), ...historicalUses.map(d => d.operationId)], "plan.history.operationId");
+    unique(historicalUses.map(d => d.claimId), "plan.history.claimId");
     let contributed = Money.zero(r.currency), recovered = Money.zero(r.currency);
     for (const c of p.contributions) {
       date(c.fundedAt, "plan.contributions"); source(c.source, "plan.contributions", c.fundedAt); exact(c.principal, "plan.contributions");
@@ -91,6 +93,14 @@ export function propose529Distribution(r: EducationRequest): EducationResult {
           d.kind === "nonqualified_distribution" && d.paidExpenseId === null), "DISTRIBUTION_HISTORY_INVALID", "plan.distributions");
       recovered = recovered.plus(d.basisRecovered);
     }
+    for (const transfer of priorRothTransfers) {
+      date(transfer.effectiveAt, "plan.rothTransfers"); source(transfer.source, "plan.rothTransfers", transfer.effectiveAt);
+      for (const amount of [transfer.gross, transfer.basisRecovered, transfer.earnings]) exact(amount, "plan.rothTransfers");
+      need(transfer.effectiveAt <= snapshot.at && transfer.source.asOf >= transfer.effectiveAt && transfer.gross.isPositive() &&
+        present(transfer.destinationAccountId) && ![p.accountId, p.cashAccountId].includes(transfer.destinationAccountId) &&
+        transfer.basisRecovered.plus(transfer.earnings).equals(transfer.gross), "ROTH_TRANSFER_HISTORY_INVALID", "plan.rothTransfers");
+      recovered = recovered.plus(transfer.basisRecovered);
+    }
     need(contributed.minus(recovered).equals(snapshot.contributionBasis), "BASIS_HISTORY_NOT_RECONCILED", "plan.snapshot.contributionBasis");
     source(r.usage.source, "usage"); date(r.usage.at, "usage.at");
     need(r.usage.at === r.effectiveAt && r.usage.source.asOf === r.usage.at && r.usage.complete === "verified_complete",
@@ -102,7 +112,7 @@ export function propose529Distribution(r: EducationRequest): EducationResult {
         u.effectiveAt <= r.effectiveAt && u.source.asOf >= u.effectiveAt && u.amount.isPositive() &&
         ["posted", "pending_authorized"].includes(u.state), "USAGE_SCOPE_OR_DATE_INVALID", "usage.entries");
     }
-    need(!p.distributions.some(d => d.operationId === r.operationId || d.claimId === r.claimId) &&
+    need(!historicalUses.some(d => d.operationId === r.operationId || d.claimId === r.claimId) &&
       !p.contributions.some(c => c.fundingOperationId === r.operationId) &&
       !r.usage.entries.some(u => u.operationId === r.operationId || u.claimId === r.claimId), "DUPLICATE_OPERATION_OR_CLAIM", "operationId");
     for (const d of p.distributions) if (d.kind === "qualified_distribution") {

@@ -26,7 +26,9 @@ export function operatorHost(parent) {
   cpSync(join(repo, 'tools/codex/bootstrap-pr.sh'), join(f.checkout, 'tools/codex/bootstrap-pr.sh'));
   cpSync(join(repo, '.codex/hooks/pfm-policy.py'), join(f.checkout, '.codex/hooks/pfm-policy.py'));
   cpSync(join(repo, '.codex/hooks/pfm-hook-entry.py'), join(f.checkout, '.codex/hooks/pfm-hook-entry.py'));
-  cpSync(join(repo, '.codex/config.toml'), join(f.checkout, '.codex/config.toml'));
+  // The dormant adapter pins the reviewed V3 profile. Keep that profile in
+  // the disposable checkout only, independent of the live native config.
+  cpSync(fileURLToPath(new URL('./legacy-config.toml', import.meta.url)), join(f.checkout, '.codex/config.toml'));
   f.run(f.checkout, 'add', '.');
   f.run(f.checkout, 'commit', '-m', 'reviewed operator fixture source');
   f.run(f.checkout, 'push', f.remote, 'HEAD:main');

@@ -32,6 +32,11 @@ export interface FundingAuthorization extends MemberIdentity {
   /** The funding provider authenticates the complete signed authorization. */
   readonly signedBy: string;
   readonly authorizationId: string;
+  /** Explicit employer-only settled deposit confirmation. The plan election
+   * and signed amount on their own do not establish a physical deposit. */
+  readonly employerCashSettlement?: { readonly destinationCashBefore: Money; readonly deposited: Money; readonly settledAt: CivilDate };
+  readonly employeePayrollSettlement?: { readonly wageSourceId: string; readonly wageRevisionId: string; readonly positionId: string;
+    readonly bankCashBefore: Money; readonly destinationCashBefore: Money; readonly withholding: Money };
   readonly compensation: {
     readonly personId: string;
     readonly sponsorId: string;
@@ -56,6 +61,8 @@ export interface HistoricalOperation {
   readonly operationId: string;
   readonly claimId: string;
   readonly sourceReferenceId: string;
+  /** Identifies the funding issuer for a source-qualified workplace posting. */
+  readonly fundingPublisherId?: string;
   readonly personId: string;
   readonly sponsorId: string;
   readonly family: HistoricalFamily;
@@ -118,6 +125,9 @@ export interface OriginalQuery {
   readonly taxYear: number;
   readonly knownAt: CivilDate;
   readonly dataCutoff: CivilDate;
+  /** Funding and history inventories may be scoped to the original posting.
+   * Completeness still includes disputed funding and all applicable annual usage. */
+  readonly operationId?: string;
 }
 export interface OriginalInventory {
   readonly query: OriginalQuery;
@@ -154,9 +164,14 @@ export interface BindingRequest {
   readonly taxYear: number;
   readonly asOf: CivilDate;
   readonly dataCutoff: CivilDate;
+  /** Current authenticated inventory cutoff when reobserving an older posting. */
+  readonly observationCutoff?: CivilDate;
   readonly period: PlanPeriod;
   readonly operationIds: readonly string[];
   readonly pins: readonly OriginalPin[];
+  readonly qualification?: "observed";
+  /** Optional address of an observed posting's separate funding/history books. */
+  readonly postingOperationId?: string;
 }
 export type BindingCode = "INVALID_ORIGINAL" | "MISSING_PROVIDER" | "UNAUTHENTICATED_SOURCE"
   | "INCOMPLETE_INVENTORY" | "COMPETING_ORIGINALS" | "KNOWN_REVISION" | "ORIGINAL_CHANGED"
@@ -174,7 +189,11 @@ export interface BindingResult {
   readonly tax: "incomplete";
   readonly settlement: "incomplete";
   readonly originals: readonly OriginalReference[];
-  readonly candidates: readonly (ContributionCandidate & { readonly sourceRefs: readonly string[] })[];
+  readonly candidates: readonly (ContributionCandidate & {
+    readonly claimId: string;
+    readonly authorizationId: string;
+    readonly sourceRefs: readonly string[];
+  })[];
   readonly capacityProposals: readonly CapacityProposal[];
   readonly coverage: readonly {
     readonly operationId: string;

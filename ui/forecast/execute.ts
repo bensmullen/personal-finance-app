@@ -31,7 +31,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     if (message.operation === "baseline_forecast" && response.outcome === "result" && "points" in response.result) {
       generatedBasis = householdEvidenceProof(response.result.points);
       if (response.result.requiresConsumerDebtObservation || response.result.requiresHealthSourceObservation || response.result.requiresBenefitSourceObservation ||
-          response.result.requiresFixedIncomeSourceObservation) generatedSourceBasis = generatedBasis;
+          response.result.requiresFixedIncomeSourceObservation || response.result.requiresRetirementCashSourceObservation) generatedSourceBasis = generatedBasis;
     }
     return response;
   }
@@ -129,7 +129,7 @@ export function executeForecastWorkerRequest(message: ForecastWorkerRequest | Ev
     // and replay phases begin after sourceAdmitted and are delivered live.
     const pendingPhases: { phase: Phase; counts?: EvidenceWorkerResponse["verification"] }[] = [];
     let awaitingAdmission = deferReceipt;
-    const observation = { now: () => clock.now(), phase: (phase: Phase,
+    const observation = { now: () => clock.now(), ...(deferReceipt ? { buffersRestorePhases: true as const } : {}), phase: (phase: Phase,
       counts?: EvidenceWorkerResponse["verification"]) => {
         if (awaitingAdmission) {
           if (progress) pendingPhases.push({ phase, ...(counts === undefined ? {} : { counts }) });

@@ -23,6 +23,11 @@ inventory. The inventory's `completeThrough` and `checkedAt` must equal the run'
 inclusive `knownAt` cutoff. Its query must match `knownAt` and `asOf` exactly.
 Original documents/publications and observed sources must be available by `asOf`
 and known by `knownAt`; the history observation itself must equal `asOf`.
+For a caller with an instant cutoff, both civil dates are the UTC date of that
+cutoff. The returned query must attest the exact instant. The provider must
+authenticate the original, its status and the complete revision inventory at
+that instant, including filtering out changes known later on the same day.
+Later-dated revision entries may appear in the response and are ignored.
 Later-known revisions do not affect an earlier run; any
 known revision, including a withdrawn/corrected/superseding record, gates this
 original-only model. A missing or stale inventory cannot attest absence of
