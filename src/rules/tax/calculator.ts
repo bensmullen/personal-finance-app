@@ -37,6 +37,7 @@ const validateInput = (input: TaxCalculationInput): void => {
   for (const key of ["wages", "taxableInterest", "ordinaryDividends", "qualifiedDividends", "shortTermGains", "longTermGains", "traditionalContributions", "eligibleTraditionalDeduction", "traditionalDistributions", "traditionalDistributionBasisRecovered", "rothContributions", "rothDistributions", "taxableRothDistributions"] as const) {
     assertTaxMoney(input.income[key], signed.has(key));
   }
+  if (input.income.taxableEducationEarnings !== undefined) assertTaxMoney(input.income.taxableEducationEarnings);
   for (const amount of [input.withholding, input.estimatedPayments, input.priorPaymentCredit]) {
     assertTaxMoney(amount);
     if (!amount.amount.fitsScale(2)) throw new Error("Supplied payments/credits must be posted USD cents");
@@ -85,6 +86,8 @@ export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxC
   const additionalDefinitions = rule.income?.additionalTaxes ?? [];
   for (const key of Object.keys(input.additionalTaxBases ?? {})) if (!additionalDefinitions.some((component) => component.inputBase === key)) unsupported(`unconfigured additional tax base ${key}`);
   const facts = input.income;
+  if (facts.taxableEducationEarnings?.isPositive() && (rule.jurisdiction !== "US:FEDERAL" || rule.income?.basis !== "recognized_income"))
+    unsupported("Federal 529 earnings require an applicable recognized-income rule");
   const taxableTraditionalDistributions = facts.traditionalDistributions.minus(facts.traditionalDistributionBasisRecovered);
   let ordinaryTaxableBase = zero();
   let preferentialTaxableBase = zero();
@@ -120,7 +123,7 @@ export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxC
       capitalLossDeduction = min(loss, income.capitalLossDeductionLimit);
       unusedCapitalLoss = loss.minus(capitalLossDeduction);
       traditionalDeductionApplied = income.traditionalContributionDeduction ? facts.eligibleTraditionalDeduction : zero();
-      let ordinaryGross = sumMoney([facts.wages, facts.taxableInterest, facts.ordinaryDividends, positive(short), taxableTraditionalDistributions, facts.taxableRothDistributions]);
+      let ordinaryGross = sumMoney([facts.wages, facts.taxableInterest, facts.ordinaryDividends, positive(short), taxableTraditionalDistributions, facts.taxableRothDistributions, facts.taxableEducationEarnings ?? zero()]);
       if (benefits?.pensionGross.isPositive()) {
         if (income.retirementBenefits?.pension !== "gross_less_qualified_basis" || benefits.pensionBasisRecovered === undefined)
           unsupported("independently qualified pension contract basis and applicable tax law required");

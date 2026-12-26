@@ -201,15 +201,34 @@ describe("#149 S8-4 same-household original-source readiness (conditional only)"
     expect(reads).toEqual(["publisher:000", "publisher:000"]);
     expect(result.occurrences).toEqual([]); expect(result.diagnostics[0]!.code).toBe("ORIGINAL_UNAVAILABLE");
     const years: number[] = [], p = provider(s.ira.facts);
-    evaluateIraBasisYearChain(s.ira.input, { ...p, lookupOriginalReturn(q) {
+    const ira = evaluateIraBasisYearChain(s.ira.input, { ...p, lookupOriginalReturn(q) {
       expect(q).toMatchObject({ personId, asOf: cutoff, knownAt: cutoff }); years.push(q.taxYear); return p.lookupOriginalReturn(q);
     } });
-    expect(years).toEqual([2025, 2026, 2027, 2028]);
+    expect(years).toEqual([2025, 2026, 2027, 2028, 2025, 2026, 2027, 2028]);
+    expect(ira.coverage).toBe("conditional");
     const journals: string[] = [], originals = s.fsa.input.originals;
     proposeFsaPayrollBindings({ ...s.fsa.input, originals: { ...originals, journal(ref) {
       journals.push(ref.sourceId); return originals.journal(ref);
     } } });
     expect(journals).toEqual(["journal:employee-1", "journal:employee-2"]);
+  });
+
+  it("withholds dependent IRA details when the original disappears on the second pass", () => {
+    const { ira } = household(), original = provider(ira.facts);
+    const reads: number[] = [];
+    const result = evaluateIraBasisYearChain(ira.input, { ...original, lookupOriginalReturn(query) {
+      expect(query).toMatchObject({ personId, asOf: cutoff, knownAt: cutoff });
+      const withdraw = query.taxYear === 2026 && reads.includes(2026);
+      reads.push(query.taxYear);
+      return withdraw ? undefined : original.lookupOriginalReturn(query);
+    } });
+    expect(reads).toEqual([2025, 2026, 2027, 2028, 2025, 2026, 2027, 2028]);
+    expect(result).toMatchObject({ coverage: "incomplete", committed: false, postable: false });
+    expect(result.years).toMatchObject([
+      { coverage: "incomplete", details: null, originalSourceId: null, reasons: ["ORIGINAL_HISTORY_CHANGED"] },
+      { coverage: "incomplete", details: null, priorSourceId: null, reasons: ["DEPENDENT_YEAR_INCOMPLETE"] },
+      { coverage: "incomplete", details: null, priorSourceId: null, reasons: ["DEPENDENT_YEAR_INCOMPLETE"] },
+    ]);
   });
 
   it("replays deterministically under independent source and contribution permutations", () => {

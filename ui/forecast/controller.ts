@@ -167,7 +167,7 @@ export class EvidenceController {
     const forecast = this.source.forecast;
     const cacheable = forecast.status !== "unavailable" && forecast.requiresConsumerDebtObservation !== true &&
       forecast.requiresHealthSourceObservation !== true && forecast.requiresBenefitSourceObservation !== true &&
-      forecast.requiresFixedIncomeSourceObservation !== true;
+      forecast.requiresFixedIncomeSourceObservation !== true && forecast.requiresRetirementCashSourceObservation !== true;
     if (refresh) this.#cache.delete(key);
     const cached = cacheable ? this.#cache.get(key) : undefined;
     if (cached) { changed(cached); return () => {}; }
@@ -300,6 +300,7 @@ export class ForecastController {
   #now(): number | undefined { try { const value = this.now(); return Number.isFinite(value) ? value : undefined; } catch { return undefined; } }
   submit(input: ForecastSubmission, immediate = false): void {
     const cacheable = input.operation === "baseline_forecast" && input.request.compiler.fsaCashSource === undefined && input.request.compiler.benefitSources === undefined &&
+      input.request.compiler.retirementCashSource === undefined &&
       (input.request.compiler.liabilities?.consumerDebtSources?.length ?? 0) === 0;
     const cached = cacheable ? this.#cache.get(input.fingerprint) : undefined;
     // Only the current immutable result and its original model may keep the
@@ -378,7 +379,8 @@ export class ForecastController {
           if (cacheable && good && !("requiresConsumerDebtObservation" in result && result.requiresConsumerDebtObservation === true) &&
               !("requiresHealthSourceObservation" in result && result.requiresHealthSourceObservation === true) &&
               !("requiresBenefitSourceObservation" in result && result.requiresBenefitSourceObservation === true) &&
-              !("requiresFixedIncomeSourceObservation" in result && result.requiresFixedIncomeSourceObservation === true))
+              !("requiresFixedIncomeSourceObservation" in result && result.requiresFixedIncomeSourceObservation === true) &&
+              !("requiresRetirementCashSourceObservation" in result && result.requiresRetirementCashSourceObservation === true))
             this.#cache.put(input.fingerprint, result);
           this.#publish({ ...settledForecastState(this.#state, isCacheableBaseline(result.status) ? result.status : "unsupported", result,
             result.status === "unavailable" ? result.message : undefined),

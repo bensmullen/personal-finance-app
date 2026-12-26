@@ -218,6 +218,7 @@ export function evaluatePlanContributions(input: {
   readonly requests: readonly ContributionRequest[];
   readonly priorCapacities: readonly PriorCapacity[];
   readonly observedOperationIds: readonly string[];
+  readonly qualification?: "observed";
 }): PlanEvaluation {
   period(input.period); civilDate(input.asOf);
   need(input.requests.length <= 256 && input.priorCapacities.length <= 2048 && input.observedOperationIds.length <= 10000, "REQUEST_LIMIT");
@@ -247,7 +248,7 @@ export function evaluatePlanContributions(input: {
       need(["ordinary_deferral", "employer_addition", "employee_after_tax"].includes(r.contributionType), "UNSUPPORTED_CONTRIBUTION_TYPE", "unsupported");
       civilDate(r.effectiveAt); period(r.enrollment);
       need(Number.isSafeInteger(r.taxYear) && r.taxYear === Number(r.effectiveAt.slice(0, 4)), "PRIOR_OR_WRONG_TAX_YEAR");
-      need(inside(r.effectiveAt, input.period) && r.effectiveAt >= input.asOf, "OUTSIDE_EVALUATION_PERIOD");
+      need(inside(r.effectiveAt, input.period) && (input.qualification === "observed" ? r.effectiveAt <= input.asOf : r.effectiveAt >= input.asOf), "OUTSIDE_EVALUATION_PERIOD");
       need(inside(r.effectiveAt, r.enrollment), "OUTSIDE_ENROLLMENT");
       exact(r.amount, r.currency); need(r.amount.isPositive(), "NONPOSITIVE_CONTRIBUTION");
       qualify(r.enrollmentSource, r.taxYear, r.effectiveAt, input.asOf);

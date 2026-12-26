@@ -14,6 +14,19 @@ interface Publication {
   readonly effectiveUntil: Instant;
   readonly status: "active" | "revoked";
 }
+
+/** Exact debit authorized by the BANK for a separately signed IRA instruction. */
+export interface RegularIraBankDebit {
+  readonly purpose: "regular_ira_contribution";
+  readonly runId: string;
+  readonly scenarioId: string;
+  readonly eventId: string;
+  readonly eventAt: Instant;
+  readonly destinationAccountId: string;
+  readonly authorizationId: string;
+  readonly claimId: string;
+  readonly gross: { readonly amount: string; readonly currency: string };
+}
 /** Four independently sourced facts. Neither a household name/roster nor a
  * BANK's owner field establishes membership or permission. */
 export type HouseholdBankOriginal = Publication & (
@@ -22,10 +35,10 @@ export type HouseholdBankOriginal = Publication & (
   | { readonly kind: "household"; readonly householdId: string }
   | { readonly kind: "membership"; readonly householdId: string; readonly personId: string }
   | { readonly kind: "permission"; readonly householdId: string; readonly personId: string; readonly bankAccountId: string;
-    readonly direction: "credit" | "debit" });
+    readonly direction: "credit" | "debit"; readonly regularIraDebit?: RegularIraBankDebit });
 export interface HouseholdBankOriginalQuery {
   readonly sourceId: string;
-  readonly context: HouseholdBankEventContext;
+  readonly context: HouseholdBankEventContext & { readonly regularIraDebit?: RegularIraBankDebit };
 }
 export interface HouseholdBankOriginalInventory {
   readonly version: "household-bank-original-inventory/v1";
@@ -44,6 +57,18 @@ export interface HouseholdBankOriginalProvider {
   readonly readOriginals: (query: HouseholdBankOriginalQuery) => HouseholdBankOriginalInventory | undefined;
 }
 const providers = new Map<string, HouseholdBankOriginalProvider>();
+// Keep only the last applicable four facts from each host registration.
+// Admission always rereads and resolves all revisions before reusing a pin.
+const selectedBankFacts = new WeakMap<HouseholdBankOriginalProvider, {
+  readonly facts: readonly HouseholdBankOriginal[]; readonly pin: HouseholdBankRoutePin;
+}>();
+const sameBankData = (left: unknown, right: unknown): boolean => {
+  if (Object.is(left, right)) return true;
+  if (left === null || right === null || typeof left !== "object" || typeof right !== "object" || Array.isArray(left) !== Array.isArray(right)) return false;
+  if (Array.isArray(left) && left.length !== (right as readonly unknown[]).length) return false;
+  const entries = Object.entries(left), other = right as Record<string, unknown>;
+  return entries.length === Object.keys(other).length && entries.every(([key, value]) => Object.hasOwn(other, key) && sameBankData(value, other[key]));
+};
 const snapshot = <T>(value: T): T => {
   if (Array.isArray(value)) return Object.freeze(value.map(snapshot)) as T;
   if (value !== null && typeof value === "object")
@@ -87,24 +112,24 @@ function assertDebitHistoryIdentity(original: HouseholdBankOriginal, context: Ho
 }
 
 function readAdmission(publisherId: string, sourceId: string, context: HouseholdBankEventContext,
-  checkedDebit: boolean, healthPremiumDebit = false): HouseholdBankRouteAdmission {
+  checkedDebit: boolean, healthPremiumDebit = false, regularIraDebit?: RegularIraBankDebit): HouseholdBankRouteAdmission {
   instant(context.asOf); instant(context.dataCutoff); instant(context.eventAt);
   need(token(publisherId) && token(sourceId) && context.dataCutoff <= context.asOf);
   const provider = providers.get(publisherId);
   need(provider !== undefined);
-  const query = snapshot({ sourceId, context });
+  const query = snapshot({ sourceId, context: { ...context, ...(regularIraDebit === undefined ? {} : { regularIraDebit }) } });
   let fetched: HouseholdBankOriginalInventory | undefined;
   try {
     fetched = provider.readOriginals(query);
   } catch (error) {
-    if (!checkedDebit) throw error;
+    if (!checkedDebit && regularIraDebit === undefined) throw error;
     need(false);
   }
   need(fetched !== undefined);
   const h = snapshot(fetched);
   need(h.version === "household-bank-original-inventory/v1" && h.publisherId === publisherId &&
     h.completeness === "complete" && h.checkedAt === context.asOf && h.completeThrough === context.dataCutoff &&
-    canonical(h.query) === canonical(query) && Array.isArray(h.originals) && h.originals.length <= 1200);
+    sameBankData(h.query, query) && Array.isArray(h.originals) && h.originals.length <= 1200);
   const admitsAbsence = checkedDebit && h.permissionInventory === "complete_for_exact_query";
   need(h.originals.length >= (admitsAbsence ? 3 : 4));
   if (checkedDebit) need(h.originals.every(o => (o.status === "active" || o.status === "revoked") &&
@@ -134,21 +159,26 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   need(h.originals.every(o => kinds.includes(o.kind)));
   const account = selected[0]!, household = selected[1]!, member = selected[2]!, permission = selected[3];
   need(account.kind === "account" && account.bankAccountId === context.bankAccountId &&
-    (account.owner.kind === "household" && account.owner.id === context.householdId ||
+    (regularIraDebit === undefined && account.owner.kind === "household" && account.owner.id === context.householdId ||
       account.owner.kind === "person" && account.owner.id === context.personId &&
-        (context.direction === "credit" || healthPremiumDebit && context.direction === "debit")) &&
+        (context.direction === "credit" || (healthPremiumDebit || regularIraDebit !== undefined) && context.direction === "debit")) &&
     (account.accountKind === "checking" || account.accountKind === "savings"));
   need(household.kind === "household" && household.householdId === context.householdId);
   need(member.kind === "membership" && member.householdId === context.householdId && member.personId === context.personId);
   if (permission !== undefined) need(permission.kind === "permission" && permission.householdId === context.householdId &&
-    permission.personId === context.personId && permission.bankAccountId === context.bankAccountId);
+    permission.personId === context.personId && permission.bankAccountId === context.bankAccountId &&
+    sameBankData(permission.regularIraDebit, regularIraDebit));
   const inventoryDigest = checkedDebit ? `sha256:${sha256(canonical({ ...h, originals: h.originals.map(canonical).sort() }))}` : "";
   if (checkedDebit && (permission === undefined || permission.kind === "permission" && permission.direction === "credit"))
     return Object.freeze({ kind: "debit_permission_denied", inventoryDigest, accountKind: account.accountKind });
   need(permission?.kind === "permission" && permission.direction === context.direction);
+  const prior = selectedBankFacts.get(provider);
+  if (prior?.pin.sourceId === sourceId && sameBankData(prior.facts, selected))
+    return Object.freeze({ kind: "qualified", pin: prior.pin, inventoryDigest });
   const pin: HouseholdBankRoutePin = Object.freeze({ version: "household-bank-route/v1", accountKind: account.accountKind, publisherId, sourceId, revisionId: permission.revisionId,
     digest: `sha256:${sha256(canonical(selected))}`,
     ...(account.owner.kind === "person" ? { personOwnerId: context.personId } : {}) });
+  selectedBankFacts.set(provider, { facts: Object.freeze(selected), pin });
   return Object.freeze({ kind: "qualified", pin, inventoryDigest });
 }
 
@@ -164,7 +194,7 @@ function read(publisherId: string, sourceId: string, context: HouseholdBankEvent
 export function registerHouseholdBankOriginalProvider(provider: HouseholdBankOriginalProvider): void {
   need(token(provider.publisherId) && !providers.has(provider.publisherId));
   if (providers.size === 0) registerHouseholdBankRouteAuthority({ qualify: (pin, context, family) => {
-    try { return canonical(read(pin.publisherId, pin.sourceId, context, family)) === canonical(pin); } catch { return false; }
+    try { return sameBankData(read(pin.publisherId, pin.sourceId, context, family), snapshot(pin)); } catch { return false; }
   } });
   providers.set(provider.publisherId, Object.freeze({ publisherId: provider.publisherId, readOriginals: provider.readOriginals.bind(provider) }));
 }
@@ -181,6 +211,15 @@ export const qualifyHealthPremiumBankRoute = (publisherId: string, sourceId: str
   need(context.direction === "debit");
   return read(publisherId, sourceId, context, "health_premium");
 };
+
+export function qualifyRegularIraBankRoute(publisherId: string, sourceId: string, context: HouseholdBankEventContext,
+  debit: RegularIraBankDebit): HouseholdBankRoutePin {
+  need(context.direction === "debit" && debit.purpose === "regular_ira_contribution" &&
+    debit.runId === context.runId && debit.eventId === context.eventId && debit.eventAt === context.eventAt);
+  const admission = readAdmission(publisherId, sourceId, context, false, false, debit);
+  need(admission.kind === "qualified");
+  return admission.pin;
+}
 
 /** Invalid or indeterminate originals throw. A denial carries no posting pin. */
 export function checkHouseholdBankDebitAdmission(publisherId: string, sourceId: string,

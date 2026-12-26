@@ -45,8 +45,10 @@ function read(role: OriginalRole, request: BindingRequest, providers: readonly O
   need(ports.length === 1, "MISSING_PROVIDER");
   const port = ports[0]!;
   need(["institution", "simulation"].includes(port.environment), "UNAUTHENTICATED_SOURCE");
+  const observationCutoff = request.observationCutoff ?? request.dataCutoff;
+  const operationId = role === "funding" || role === "history" ? request.postingOperationId : undefined;
   const query = freeze({ role, householdId: request.householdId, taxYear: request.taxYear,
-    knownAt: request.asOf, dataCutoff: request.dataCutoff });
+    knownAt: observationCutoff, dataCutoff: observationCutoff, ...(operationId === undefined ? {} : { operationId }) });
   let book: OriginalInventory;
   try {
     const fetched = port.readOriginals(query);
@@ -55,12 +57,12 @@ function read(role: OriginalRole, request: BindingRequest, providers: readonly O
     need(port.authenticate(book) === true, "UNAUTHENTICATED_SOURCE");
   } catch (e) { throw e instanceof Refused ? e : new Refused("UNAUTHENTICATED_SOURCE"); }
   need(same(book.query, query) && book.publisherId === pin.publisherId &&
-    book.completeThrough === request.dataCutoff && book.coverage === "complete_year_book" &&
+    book.completeThrough === observationCutoff && book.coverage === "complete_year_book" &&
     book.originals.length <= 64 && book.revisions.length <= 2048, "INCOMPLETE_INVENTORY");
   for (const r of book.revisions) {
     civilDate(r.knownAt); period(r.effective);
     need(id(r.originalId) && id(r.revisionId), "INVALID_ORIGINAL");
-    need(r.knownAt > request.dataCutoff, "KNOWN_REVISION");
+    need(r.knownAt > observationCutoff, "KNOWN_REVISION");
   }
   // Never select a winner from competing IDs, versions or withdrawals.
   need(book.originals.length === 1, "COMPETING_ORIGINALS");
@@ -90,6 +92,7 @@ function exact(m: Money): void {
 }
 function derive(request: BindingRequest, originals: readonly OriginalPublication[]): {
   requests: ContributionRequest[]; priorCapacities: PriorCapacity[]; observedOperationIds: string[];
+  authorizations: ReadonlyMap<string, { readonly claimId: string; readonly authorizationId: string }>;
 } {
   const plan = originals.find(o => o.role === "plan")!;
   const funding = originals.find(o => o.role === "funding")!;
@@ -100,6 +103,7 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     unique(originals.map(o => o.sourceId)) && new Set(originals.map(o => o.jurisdiction)).size === 1, "IDENTITY_CONFLICT");
   const members = plan.payload.members, auths = funding.payload.authorizations, laws = legal.payload;
   const h = history.payload;
+  need(auths.every(a => [a.operationId, a.claimId, a.sourceReferenceId, a.authorizationId].every(id)), "IDENTITY_CONFLICT");
   need(unique(members.map(identity)) && unique(auths.map(a => a.operationId)) &&
     unique(auths.map(a => a.claimId)) && unique(auths.map(a => a.sourceReferenceId)) &&
     unique(auths.map(a => a.authorizationId)), "REPLAYED_CLAIM");
@@ -125,13 +129,20 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     for (const ref of l.capacities) need(laws.capacities.some(c => c.personId === l.personId && same(c.limitScope, ref.limitScope) &&
       c.ruleSnapshotId === ref.ruleSnapshotId), "INCOMPLETE_INVENTORY");
   }
-  const capacityIds = new Set(laws.capacities.map(c => capacityKey(c.personId, request.taxYear, c)));
+  const capacitiesById = new Map(laws.capacities.map(c => [capacityKey(c.personId, request.taxYear, c), c]));
+  const operationsByCapacity = new Map<string, (typeof h.operations)[number][]>();
   for (const o of h.operations) {
     civilDate(o.effectiveAt); exact(o.amount);
-    need(Number(o.effectiveAt.slice(0, 4)) === request.taxYear && o.amount.isPositive() &&
+    need([o.operationId, o.claimId, o.sourceReferenceId].every(id) && (o.fundingPublisherId === undefined || id(o.fundingPublisherId)) &&
+      Number(o.effectiveAt.slice(0, 4)) === request.taxYear && o.amount.isPositive() &&
       h.people.some(p => p.personId === o.personId && p.sponsorIds.includes(o.sponsorId)) && families.includes(o.family) &&
-      o.capacityKeys.length > 0 && unique(o.capacityKeys) && o.capacityKeys.every(k => capacityIds.has(k) &&
-        laws.capacities.some(c => c.personId === o.personId && capacityKey(c.personId, request.taxYear, c) === k)), "INCOMPLETE_HISTORY");
+      o.capacityKeys.length > 0 && unique(o.capacityKeys) && o.capacityKeys.every(k => capacitiesById.get(k)?.personId === o.personId),
+    "INCOMPLETE_HISTORY");
+    for (const k of o.capacityKeys) {
+      const scoped = operationsByCapacity.get(k);
+      if (scoped) scoped.push(o);
+      else operationsByCapacity.set(k, [o]);
+    }
   }
   const priorCapacities: PriorCapacity[] = [];
   for (const c of laws.capacities) {
@@ -141,15 +152,20 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
     need(rows.length === 1, "INCOMPLETE_HISTORY");
     const row = rows[0]!, k = capacityKey(c.personId, request.taxYear, c);
     exact(row.used);
-    const operations = h.operations.filter(o => o.effectiveAt < request.asOf && o.capacityKeys.includes(k));
+    const committed = operationsByCapacity.get(k) ?? [];
+    const operations = committed.filter(o => o.effectiveAt < request.asOf);
     need(unique(row.operationIds) && same([...row.operationIds].sort(compare), operations.map(o => o.operationId).sort(compare)), "INCOMPLETE_HISTORY");
-    need(operations.every(o => o.personId === c.personId && o.amount.currency.equals(c.maximum.currency)) &&
+    need(committed.every(o => o.amount.currency.equals(c.maximum.currency)) &&
       row.used.currency.equals(c.maximum.currency), "INCOMPLETE_HISTORY");
     // Reconcile the authoritative itemization, not contribution/cap arithmetic.
     const total = operations.reduce((sum, o) => sum.plus(o.amount), Money.zero(c.maximum.currency));
     need(total.equals(row.used) && (operations.length === 0 ? row.evidence === "confirmed_zero" : row.evidence === "itemized_consumption"), "INCOMPLETE_HISTORY");
+    // A committed, future-dated original still occupies this year's room.
+    // The publisher's before-cutoff subtotal stays reconciled independently.
+    const reserved = committed.filter(o => o.effectiveAt >= request.asOf)
+      .reduce((sum, o) => sum.plus(o.amount), Money.zero(c.maximum.currency));
     priorCapacities.push({ personId: c.personId, taxYear: request.taxYear, limitScope: c.limitScope,
-      ruleSnapshotId: c.ruleSnapshotId, maximum: c.maximum, used: row.used,
+      ruleSnapshotId: c.ruleSnapshotId, maximum: c.maximum, used: row.used.plus(reserved),
       source: source(legal, c.ruleSnapshotId, c.effective), usageSource: source(history),
       asOf: request.asOf, completeness: "complete" });
   }
@@ -161,11 +177,25 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
       id(a.sourceAccountId) && a.compensation.personId === a.personId && a.compensation.sponsorId === a.sponsorId &&
       id(a.compensation.sourceAccountId), "IDENTITY_CONFLICT");
     need([plan, funding, legal, history].every(o => inside(a.effectiveAt, o.effective)), "UNAVAILABLE_SOURCE");
+    if (a.employerCashSettlement !== undefined) {
+      const settlement = a.employerCashSettlement;
+      civilDate(settlement.settledAt);
+      exact(settlement.destinationCashBefore); exact(settlement.deposited);
+      need(a.kind === "employer" && a.payer === "employer" && settlement.settledAt === a.effectiveAt &&
+        settlement.destinationCashBefore.currency.equals(a.amount.currency) && settlement.deposited.equals(a.amount), "INVALID_ORIGINAL");
+    }
+    if (a.employeePayrollSettlement !== undefined) {
+      const settlement = a.employeePayrollSettlement;
+      for (const amount of [settlement.bankCashBefore, settlement.destinationCashBefore, settlement.withholding]) exact(amount);
+      need(a.kind === "payroll" && a.payer === "employee" && [settlement.wageSourceId, settlement.wageRevisionId, settlement.positionId].every(id) &&
+        [settlement.bankCashBefore, settlement.destinationCashBefore, settlement.withholding].every(amount => amount.currency.equals(a.amount.currency)), "INVALID_ORIGINAL");
+    }
     need(!h.operations.some(o => o.operationId === a.operationId || o.claimId === a.claimId ||
       o.sourceReferenceId === a.sourceReferenceId), "REPLAYED_CLAIM");
   }
+  const authorizations = new Map(auths.map(a => [a.operationId, a]));
   const requests = request.operationIds.map(operationId => {
-    const a = auths.find(row => row.operationId === operationId);
+    const a = authorizations.get(operationId);
     need(Boolean(a), "UNAVAILABLE_SOURCE");
     const f = a!, m = members.find(row => identity(row) === identity(f))!;
     const permissions = m.permissions.filter(p => permissionKey(p) === permissionKey(f));
@@ -184,7 +214,7 @@ function derive(request: BindingRequest, originals: readonly OriginalPublication
         participation: m.participation, source: source(legal), permissions: [{ ...pp, compensationTypes,
           scopeCompleteness: "complete" as const, capacities: lp.capacities }] } };
   });
-  return { requests, priorCapacities, observedOperationIds: h.operations.map(o => o.operationId) };
+  return { requests, priorCapacities, observedOperationIds: h.operations.map(o => o.operationId), authorizations };
 }
 
 /** Atomic source-only batch. The unchanged owner is invoked at most once;
@@ -193,23 +223,28 @@ export function bindPlanContributionOriginals(input: BindingRequest,
   providers: readonly OriginalProvider[] = []): BindingResult {
   const request = freeze(input);
   civilDate(request.asOf); civilDate(request.dataCutoff); period(request.period);
+  const observationCutoff = civilDate(request.observationCutoff ?? request.dataCutoff);
   need(id(request.householdId) && Number.isSafeInteger(request.taxYear) && request.dataCutoff === request.asOf &&
+    observationCutoff >= request.dataCutoff &&
     Number(request.period.start.slice(0, 4)) === request.taxYear &&
     request.period.endExclusive <= `${request.taxYear + 1}-01-01` && request.operationIds.length > 0 &&
     request.operationIds.length <= 256 && request.operationIds.every(id), "INVALID_ORIGINAL");
   const diagnostics: BindingResult["diagnostics"][number][] = [];
   const fail = (code: BindingCode, role: OriginalRole | "batch"): void => { diagnostics.push({ code, role }); };
   const reads = new Map<OriginalRole, ReturnType<typeof read>>();
-  if (request.pins.length !== 4 || !unique(request.operationIds)) fail("INVALID_ORIGINAL", "batch");
+  if (request.pins.length !== 4 || !unique(request.operationIds) || (request.postingOperationId !== undefined &&
+      (request.qualification !== "observed" || request.operationIds.length !== 1 || request.operationIds[0] !== request.postingOperationId)))
+    fail("INVALID_ORIGINAL", "batch");
   for (const role of roles) {
     try { reads.set(role, read(role, request, providers)); }
     catch (e) { fail(e instanceof Refused ? e.code : "INVALID_ORIGINAL", role); }
   }
-  let evaluation: PlanEvaluation | undefined;
+  let evaluated: { readonly evaluation: PlanEvaluation; readonly authorizations: ReturnType<typeof derive>["authorizations"] } | undefined;
   if (!diagnostics.length) {
     try {
-      const qualified = derive(request, roles.map(r => reads.get(r)!.original));
-      evaluation = evaluatePlanContributions({ asOf: request.asOf, period: request.period, ...qualified });
+      const { authorizations, ...qualified } = derive(request, roles.map(r => reads.get(r)!.original));
+      evaluated = { authorizations, evaluation: evaluatePlanContributions({ asOf: request.asOf, period: request.period, ...qualified,
+        ...(request.qualification === undefined ? {} : { qualification: request.qualification }) }) };
     } catch (e) { fail(e instanceof Refused ? e.code : "INVALID_ORIGINAL", "batch"); }
   }
   for (const role of roles) {
@@ -224,10 +259,14 @@ export function bindPlanContributionOriginals(input: BindingRequest,
     return { ...pin, referenceId: `plan-original-ref/v1:${sha256(key(pin))}`, environment: r.environment };
   }).sort((a, b) => compare(a.referenceId, b.referenceId));
   const sourceRefs = originals.map(o => o.referenceId);
+  const evaluation = evaluated?.evaluation;
   const admitted = diagnostics.length === 0 && evaluation?.diagnostics.length === 0;
   return freeze({ contract: "plan-original-binding/v1", committed: false, postable: false,
     funding: "incomplete", tax: "incomplete", settlement: "incomplete", originals,
-    candidates: admitted ? evaluation!.candidates.map(c => ({ ...c, sourceRefs })) : [],
+    candidates: admitted ? evaluation!.candidates.map(c => {
+      const { claimId, authorizationId } = evaluated!.authorizations.get(c.operationId)!;
+      return { ...c, claimId, authorizationId, sourceRefs };
+    }) : [],
     capacityProposals: admitted ? evaluation!.capacityProposals : [],
     coverage: [...request.operationIds].sort(compare).map(operationId => ({ operationId, period: request.period,
       sourceEntityPath: key(["plan-contributions", operationId]), affectedOutput: "contribution_capacity",
