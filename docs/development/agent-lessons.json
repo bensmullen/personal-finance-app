@@ -37,7 +37,7 @@
     {
       "id": "AL-002",
       "title": "Keep Codex task authority compact",
-      "status": "active",
+      "status": "retired",
       "severity": "high",
       "source_evidence": [
         "Agent candidate #118: U1 Issue #94 grew to roughly 125k characters / 736 lines, while comparable implementation issues remained near 13–16k characters.",
@@ -66,7 +66,8 @@
       "promotion_reason": "The failure mode is a high-cost, generalizable context-management problem and the current handoff policy requires self-contained issues without yet bounding historical accumulation.",
       "counterevidence": "Large hook payloads may spill to disk instead of being ingested verbatim; the concern is avoidable retrieval/parsing cost and loss of signal, not a claim that every historical character always consumes model context.",
       "review_criteria": "Retire as codified when repository handoff/issue-maintenance policy provides a tested history-preserving compaction mechanism and prevents unbounded task-body growth without losing active authority.",
-      "superseded_by": null
+      "superseded_by": null,
+      "retirement_reason": "PM superseded V3 scope/receipt-gated implementation and repeated operator readiness ceremonies with native outcome-owned Codex development on 2026-12-26. Preserve reviewable PRs, branch ownership, financial authority and exact-head CI; no longer require a narrowly scoped issue parser or repeated preflight permission escalation."
     },
     {
       "id": "AL-003",
@@ -140,7 +141,7 @@
     {
       "id": "AL-005",
       "title": "Resolve reviewer-owned readiness once before Codex dispatch",
-      "status": "active",
+      "status": "retired",
       "severity": "high",
       "source_evidence": [
         "Candidate #342 (ALC-b8b1c1a4a511), three observed no-edit readiness-blocker recurrences: https://github.com/bensmullen/personal-finance-app/issues/342",
@@ -171,7 +172,8 @@
       "promotion_reason": "Three distinct no-edit recurrences across product and framework tasks wasted operator attention and Codex turns despite already completed readiness work. The successful #368 corrected dispatch demonstrates a practical low-risk prevention; the PM explicitly approved promotion on 2026-12-08. The rule is reviewer-side semantic hygiene, not additional runtime enforcement.",
       "counterevidence": "A fresh or materially changed dependency, branch, candidate, authority, or receipt may require renewed independent verification. Some preflight or lookup failures are real; this lesson eliminates duplication, not necessary current evidence. #369 was restarted by the PM; its implementation/publication outcome remains unobserved.",
       "review_criteria": "Review if the same no-edit blocker recurs despite application or actual contradictory evidence is ignored. Retire as codified only when reviewed base handoff policy and appropriate regression evidence reliably separate reviewer-owned satisfied gates from worker-owned prerequisites without adding operator friction.",
-      "superseded_by": null
+      "superseded_by": null,
+      "retirement_reason": "PM superseded V3 scope/receipt-gated implementation and repeated operator readiness ceremonies with native outcome-owned Codex development on 2026-12-26. Preserve reviewable PRs, branch ownership, financial authority and exact-head CI; no longer require a narrowly scoped issue parser or repeated preflight permission escalation."
     }
   ]
 }
