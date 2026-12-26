@@ -8,6 +8,7 @@ import type { PensionBindingCode, PensionBindingRequest, PensionBindingResult, P
   PensionOriginalInventory, PensionOriginalPin, PensionOriginalProvider, PensionOriginalPublication,
   PensionOriginalReference, PensionOriginalRole } from "./types.js";
 export type * from "./types.js";
+export { pensionPublisherFrontierVersion } from "./types.js";
 
 const roles: readonly PensionOriginalRole[] = ["plan", "bank", "legal", "history"];
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;
@@ -29,6 +30,11 @@ function normalized(v: unknown): unknown {
 }
 export const pensionOriginalDigest = (p: PensionOriginalPublication): string =>
   `pension-original/v1:sha256:${sha256(key(normalized(p)))}`;
+
+/** Shared encoding for publishers and cold consumers. A digest is a witness
+ * only and has no authority outside the independently registered port. */
+export const pensionInventoryDigest = (inventory: PensionOriginalInventory): string =>
+  `sha256:${sha256(key(normalized(inventory)))}`;
 
 function read(pin: PensionOriginalPin, claim: PensionOriginalClaim, request: PensionBindingRequest,
   providers: readonly PensionOriginalProvider[]): PensionOriginalPublication {
