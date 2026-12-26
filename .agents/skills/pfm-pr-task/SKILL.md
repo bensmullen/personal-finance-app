@@ -77,6 +77,11 @@ before editing. Non-opted-in Goals retain the current hook Stop until #475 quali
 The merged exception requires exact-head CI evidence, including bounded
 artifacts for failed unit shards, and a verified managed review disposition
 before successful Stop.
+Finish feasible original-scope work in the same turn, including work found
+after provisional publication or green CI. Follow the native contract for
+external authority, receipt recovery and independent review dispositions.
+A Stop closes the local receipt. The GitHub issue stays open for independent
+acceptance.
 
 The remainder of the handoff is normal semantic implementation guidance. For
 complex work, include resolved decisions, failure states, requirement/evidence

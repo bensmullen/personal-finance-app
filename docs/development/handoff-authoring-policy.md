@@ -795,6 +795,13 @@ closed, or ambiguous provenance does not authorize inherited dirty work.
 An opted-in native Goal stays in the original turn until terminal Stop. After
 interruption, preserve the receipt and all work for operator recovery. Its
 repair budget cannot be transferred to a different turn.
+Use `CONTINUE_IN_SCOPE` for feasible in-grant work, including defects found
+after provisional publication or green CI. Finish reachable original-scope
+branches before handoff. An applied patch still needs authenticated repair
+evidence before publication. Route external source or PM decisions and
+mechanical recovery according to the [native Goal contract](native-goal-ci-loop.md).
+The Stop receipt records local closure. The GitHub issue stays open for
+independent acceptance.
 
 All dirty and prior committed paths must satisfy both prior and incoming scope,
 TASK_KIND control-path rules, and dependency policy. Detached/drifted branches,

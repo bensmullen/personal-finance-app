@@ -29,6 +29,7 @@ TASK = (f"PFM_TASK_V3\nTASK_KIND: product\nTARGET_BRANCH: {BRANCH}\nDEPENDENCY_P
 PATCH = f"*** Begin Patch\n*** Update File: {TEST_PATH}\n@@\n-old\n+new\n*** End Patch"
 COMPLETE = "TASK_STATUS: COMPLETE\nACCEPTANCE_STATUS: SATISFIED"
 BLOCKED = "TASK_STATUS: BLOCKED\nBLOCKER: fixture blocker"
+ISSUER_SOURCE = "BANK issuer-signed account permission schedule for the original account"
 BOT = {"login": policy["GOAL_CI_BOT"], "type": "Bot", "id": 910,
        "url": "https://api.github.com/users/chatgpt-codex-connector%5Bbot%5D"}
 HOSTED_ROOT = "/home/runner/work/personal-finance-app/personal-finance-app/"
@@ -66,6 +67,9 @@ class Protocol(unittest.TestCase):
         self.task, self.issue = TASK, ISSUE
         if self._testMethodName == "test_unmarked_keeps_the_v3_context":
             self.task = TASK.replace(policy["NATIVE_GOAL_CI_MARKER"] + "\n", "").replace("TASK_KIND: product", "TASK_KIND: framework")
+        elif self._testMethodName == "test_missing_original_issuer_stops_without_writes":
+            self.task = TASK.replace("\nALLOWED_PATHS:", f"\nNATIVE_GOAL_CI_REQUIRED_AUTHORITY: {ISSUER_SOURCE}\n\nALLOWED_PATHS:")
+            self.issue = {**ISSUE, "sha256": hashlib.sha256(self.task.encode()).hexdigest()}
         (self.root / TEST_PATH).parent.mkdir()
         (self.root / TEST_PATH).write_text("old\n")
         patches = {
@@ -108,7 +112,7 @@ class Protocol(unittest.TestCase):
         entry_globals["time"] = policy["time"]
         accepted = self.hook("user_prompt", prompt="PFM_TASK_ISSUE: 1001")
         context = accepted["hookSpecificOutput"]["additionalContext"]
-        self.assertEqual(context.count("Native Goal CI is admitted"), int(self.task == TASK))
+        self.assertEqual(context.count("Native Goal CI is admitted"), int(policy["NATIVE_GOAL_CI_MARKER"] in self.task))
         self.assertIn("accepted from repository GitHub issue #1001", context)
         self.assertTrue(context.endswith(self.task))
         self.assertTrue(self.state()["PREPARED"])
@@ -182,6 +186,7 @@ class Protocol(unittest.TestCase):
     def put_commit(self, head):
         commit, _ = self.command("git commit -m fixture")
         self.parent, self.head = self.head, head
+        self.dirty = False
         self.post(commit)
 
     def push(self):
@@ -378,13 +383,13 @@ class Protocol(unittest.TestCase):
         self.post(event, {"exit_code": 0, "stdout": ""})
         self.assertEqual(self.ci()["repairs"], value)
 
-    def green(self):
+    def green(self, finding=False):
         self.subject("success")
         self.read(self.jobs(()))
         self.read(self.plan())
         self.prepare_review()
-        self.read([self.review()])
-        self.read([])
+        self.read([self.review("COMMENTED" if finding else "APPROVED")])
+        self.read([self.finding()] if finding else [])
         self.confirm("success")
 
     def test_same_turn_three_repairs_then_complete(self):
@@ -412,12 +417,79 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.state()["AUTHORIZATION_ID"], owner)
         self.assertEqual(self.hook("stop", last_assistant_message=COMPLETE)["decision"], "block")
         self.goal("update_goal", status="complete")
+        goal_stop = self.ci()["goal_stop_receipt"]
+        self.assertEqual(goal_stop, {"tool_use_id": f"tool-{self.sequence}", "status": "complete", "head": HEADS[3]})
+        self.assertNotIn("GOAL_CI_STOP_DISPOSITION", self.state())
         self.assertTrue(self.hook("stop", last_assistant_message=COMPLETE)["continue"])
+        self.assertEqual(self.state()["GOAL_CI_STOP_DISPOSITION"], "IMPLEMENTED_PENDING_REVIEW")
+        self.assertEqual(self.ci()["goal_stop_receipt"], goal_stop)
         self.assertFalse(self.state()["ACTIVE"])
         self.command(f"git push origin {BRANCH}", accepted=False)
         new = {**self.identity, "session_id": "new-session", "turn_id": "new-turn"}
         denied = self.hook("user_prompt", new, prompt="PFM_TASK_ISSUE: 1001")
         self.assertEqual(denied["reason"], "NATIVE_GOAL_CI_PRIOR_GRANT")
+
+    def test_in_scope_bank_admission_continues_after_publication_and_green_ci(self):
+        self.publish()
+        owner = self.state()["AUTHORIZATION_ID"]
+        patch = PATCH.replace("+new", "+BANK permission validated before admission")
+        self.pre("update_goal", {"status": "blocked"}, accepted=False)
+        self.assertIn("CONTINUE_IN_SCOPE", self.hook("stop", last_assistant_message=BLOCKED)["reason"])
+        event, _ = self.pre("apply_patch", {"command": patch})
+        self.dirty = True
+        self.post(event)
+        self.assertEqual(self.ci()["phase"], "OBSERVE")
+        self.assertTrue(self.ci()["local_continuation"])
+        self.green(finding=True)
+        self.assertEqual(self.ci()["phase"], "REPAIR")
+        self.assertEqual(self.ci()["history"][-1]["conclusion"], "success")
+        self.pre("update_goal", {"status": "blocked"}, accepted=False)
+        self.repair(HEADS[1], conclusion="success", finding=True)
+        self.assertEqual(self.ci()["repairs"], 1)
+        self.assertEqual(self.state()["AUTHORIZATION_ID"], owner)
+        self.assertEqual(self.state()["TURN_ID"], self.identity["turn_id"])
+        self.assertTrue(self.state()["ACTIVE"])
+        self.assertEqual(self.ci()["checklist"]["original_issue_sha256"], ISSUE["sha256"])
+        self.assertEqual(self.ci()["checklist"]["published_implementation_head"], HEADS[1])
+
+    def test_new_local_work_invalidates_clean_handoff_without_granting_a_push(self):
+        self.publish()
+        self.green()
+        event, _ = self.pre("apply_patch", {"command": PATCH})
+        self.dirty = True
+        result = self.post(event)
+        self.assertIn("CONTINUE_IN_SCOPE", result["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self.ci()["phase"], "CONTINUE_LOCAL")
+        self.assertEqual(self.ci()["checklist"]["changed_paths_count"], 1)
+        self.pre("update_goal", {"status": "complete"}, accepted=False)
+        self.pre("update_goal", {"status": "blocked"}, accepted=False)
+        self.command(f"git push origin {BRANCH}", accepted=False)
+        self.assertEqual(self.ci()["phase"], "CONTINUE_LOCAL")
+        self.assertEqual(self.ci()["repairs"], 0)
+        self.assertEqual(self.remote, HEADS[0])
+        self.assertEqual(self.hook("stop", last_assistant_message=COMPLETE)["decision"], "block")
+        self.assertTrue(self.state()["ACTIVE"])
+        self.now += policy["GOAL_CI_SECONDS"]
+        self.goal("update_goal", status="blocked")
+        recovery = self.hook("stop", last_assistant_message=BLOCKED)
+        self.assertIn("preserve unpublished native Goal CI work and receipt", recovery["reason"])
+        self.assertEqual(policy["goal_ci_disposition"](self.ci()), "RECOVERY_REQUIRED")
+        self.assertTrue(self.state()["ACTIVE"])
+
+    def test_missing_original_issuer_stops_without_writes(self):
+        self.goal("create_goal")
+        self.goal("get_goal")
+        self.assertEqual(policy["goal_ci_disposition"](self.ci()), "EXTERNAL_AUTHORITY_OR_PM_DECISION")
+        self.pre("apply_patch", {"command": PATCH}, accepted=False)
+        self.pre("update_goal", {"status": "complete"}, accepted=False)
+        self.goal("update_goal", status="blocked")
+        self.assertEqual(self.hook("stop", last_assistant_message=BLOCKED)["decision"], "block")
+        report = f"TASK_STATUS: BLOCKED\nLOOKUP_REQUIRED: {ISSUER_SOURCE}"
+        self.assertTrue(self.hook("stop", last_assistant_message=report)["continue"])
+        self.assertEqual(self.state()["GOAL_CI_STOP_DISPOSITION"], "EXTERNAL_AUTHORITY_OR_PM_DECISION")
+        self.assertEqual(self.head, BASE)
+        self.assertEqual(self.remote, BASE)
+        self.assertEqual((self.root / TEST_PATH).read_text(), "old\n")
 
     def test_stale_or_foreign_events_cannot_move_receipt(self):
         self.publish()
@@ -431,6 +503,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.state(), initial)
         self.assertEqual(self.hook("stop", last_assistant_message=BLOCKED)["decision"], "block")
         self.command("gh pr merge 77 --auto", accepted=False)
+        self.command("gh issue close 1001", accepted=False)
         self.command(f"gh api --hostname github.com --method POST repos/{REPO}/pulls/77", accepted=False)
         self.command(f"gh api --hostname github.com --method GET repos/{REPO}/pulls/77 && gh pr merge 77", accepted=False)
         event, _ = self.command(f"gh api --hostname github.com --method GET repos/{REPO}/pulls/77")
@@ -546,6 +619,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.ci()["phase"], "TERMINAL")
         self.assertEqual(self.ci()["reason"], "REVIEW_UNAVAILABLE")
         self.assertFalse(policy["goal_ci_terminal_green"](self.ci()))
+        self.assertEqual(policy["goal_ci_disposition"](self.ci()), "RECOVERY_REQUIRED")
 
     def test_ambiguous_ci_and_review_inputs(self):
         self.publish()

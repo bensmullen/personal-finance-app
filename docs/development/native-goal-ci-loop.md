@@ -1,7 +1,7 @@
 # Native Goal CI continuation
 
 Issue [#475](https://github.com/bensmullen/personal-finance-app/issues/475)
-adds a same-turn exception to AL-003. One original V3 writer publishes one
+adds a same-turn exception to the ordinary publication Stop. One original V3 writer publishes one
 draft PR and can push up to three repairs on its branch. GitHub Actions runs
 verification. Codex reads only the evidence needed for that PR through the
 native shell and GitHub CLI. PM controls opt-ins and merges.
@@ -100,19 +100,49 @@ existing branch push and draft creation.
 
 ## Repairs and terminal handoff
 
-A complete red selected run with diagnostics can authorize a repair. A
-verified actionable managed review can authorize a repair while CI is pending,
-or be addressed with fixes from a complete red run. Green CI ends autonomous
-repair eligibility. Carry unresolved findings at green to the independent
-reviewer as a blocker. Fix only the original issue's authorized paths and
-semantics. For financial work, trace the original source, canonical posting,
-tax, reference execution, archive and replay, and outward worker behavior.
+A complete red selected run with diagnostics or a verified actionable same-head
+managed finding can authorize one repair, including when the selected CI is
+green. Inspect all feasible branches of the original issue before terminal
+handoff. For financial work, trace the original publisher or legal source,
+canonical posting, tax, reference execution, archive and replay, and the
+outward worker. During observation or after a provisional clean result,
+authorized local patches can proceed under the same writer. Evidence from the
+published head continues to describe that head. If a new local patch has no
+verified red CI or actionable same-head finding to authorize publication,
+preserve it locally for operator recovery. A clean result for the earlier
+published head cannot finish or publish the revised work.
+
+The hash-bound receipt ties the original V3 scope and acceptance to the issue
+hash, phase, observed changed-path inventory digest and count, published
+implementation head and selected CI evidence. The matched history entry
+identifies the exact run, attempt, jobs and review. The receipt leaves outward
+worker acceptance to independent review. Cite the actual source and worker
+evidence in the handoff when applicable.
+
+- `CONTINUE_IN_SCOPE` keeps the Goal and receipt active for feasible work under
+  the original grant. A model-declared `blocked` status cannot end this phase.
+- `EXTERNAL_AUTHORITY_OR_PM_DECISION` identifies a genuine source or decision
+  required from outside the task. For an already established original issue
+  hard stop that precludes implementation, the issue owner can place
+  `NATIVE_GOAL_CI_REQUIRED_AUTHORITY: <exact missing source or decision>` in
+  the native V3 header. The hook binds it to the issue, prevents the first
+  write and requires the same text on the final `LOOKUP_REQUIRED:` line.
+  Use it only when implementing any remaining branch would require that
+  authority. For a newly discovered gap, finish feasible siblings and give the
+  reviewer the exact source or decision needed. The hook cannot authenticate
+  missing legal or provider authority from assistant text.
+- `RECOVERY_REQUIRED` covers missing CI or managed review, stale or foreign
+  state, an unsafe publication boundary, interruption and exhausted limits.
+  Preserve work under the existing receipt and report the verified reason.
+- `IMPLEMENTED_PENDING_REVIEW` hands off the exact published implementation
+  after green selected CI and verified managed clean review. Independent
+  source, financial and PM acceptance still apply.
 
 If a required path falls outside the grant, propose it for reviewer-owned
 Level-1 amendment and keep inspection read-only. Stop BLOCKED at a safe
 published checkpoint. The reviewer amends the same issue's paths, re-fetches
 and parser-validates the saved V3, and verifies the closed receipt and live
-branch before fresh dispatch. The new receipt uses ordinary AL-003 even if
+branch before fresh dispatch. The new receipt uses the ordinary publication Stop even if
 the issue retains its historical native marker. Only the original turn had
 the native CI and repair grant. Unpublished or ambiguous state requires
 operator recovery.
@@ -139,8 +169,10 @@ owning receipt. If a blocked repair is unpublished and cannot safely push,
 preserve it and the receipt for operator recovery. An automatic blocked
 checkpoint cannot bypass the repair push gate.
 
-Leave the PR draft and the issue open. Independent exact-head review,
-financial QA, product UAT and PM merge still apply.
+The matched native Goal tool result and the Stop disposition are recorded
+separately. Stop closes the local receipt. Leave the PR draft and the GitHub
+issue open for independent exact-head review, financial QA, product UAT and
+PM merge.
 
 ## Qualification and rollout
 
@@ -157,7 +189,7 @@ financial QA, product UAT and PM merge still apply.
   The eight E2E shards were outside that verification plan. Run the full
   selected plan again at the repaired head and obtain fresh independent
   managed review evidence there.
-- The #475 publication uses AL-003. Its active grant denied the bounded
+- The #475 publication uses the ordinary one-publication Stop. Its grant denied the bounded
   GitHub CLI review and artifact ZIP evidence reads before execution. The
   offline protocol exercises synthetic tool results and one session and turn
   through three repairs and Stop. Live sandbox access, ZIP delivery, native
@@ -175,6 +207,11 @@ financial QA, product UAT and PM merge still apply.
   trigger nor recovery after process exit. If the connector supplies only a
   PR-level reaction on the otherwise green probe, record `REVIEW_UNAVAILABLE`
   and withhold production opt-ins pending a verified head-bound signal.
+- The reviewer recorded unit shard 3 red in run `51854020387/1` at `afc8b8ff`
+  for the legacy foreground pilot. The failing test and its goal-framework
+  source paths match the pinned main revision `6492801a`. The historical
+  failure still needs independent exact-head CI evidence. Its test is outside
+  #475's write scope. Local verification is paused by the PM.
 - Only a successful probe and PM acceptance permit later changes to the
   original #469 or #470 issue bodies between sessions. GF-06–09, #466 and
   #467 remain dormant. #475 itself publishes only one update to draft #477.

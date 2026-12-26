@@ -104,8 +104,8 @@ When a native feature appears unavailable, check its official current behavior,
 the observed installed CLI and `.codex/config.toml` first. In particular, the
 repo sets `[features] goals = false`. The approved launch template uses
 `--enable goals` and preserves the pinned repo configuration. Report a minimal configuration/permission
-change only if necessary; seek separate PM approval **before modifying** any
-config, hook or framework code. Do not create a new custom implementation goal
+change only if necessary. A config, hook or framework edit requires an
+applicable PM-approved framework V3 grant. Do not create a new custom implementation goal
 or a chain of qualification issues. Native Goals do not replace exact-head QA
 or PM-only merges, nor automatically start dependent tasks or revive a dead
 process.
@@ -122,6 +122,10 @@ Previous receipts and live grants are ineligible for conversion in place.
 #475 itself uses the ordinary publication rule. PM controls which issues opt in.
 The post-merge live probe must verify exact-run ZIP access for failed unit
 shards and a head-bound managed review disposition before production opt-ins.
+Finish feasible original-scope work in the same turn before terminal disposition.
+Use the native contract to distinguish work that can continue, an external
+authority gap, recovery and an implementation handoff. Terminal Stop closes
+the local receipt. Authorized human issue closure follows independent acceptance.
 
 ## ChatGPT operator terminal instructions
 
