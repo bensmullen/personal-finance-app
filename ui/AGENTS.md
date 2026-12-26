@@ -22,7 +22,7 @@ These rules apply under `ui/`.
 
 ## User-experience design and review
 
-- For substantial changes to whole journeys, financial forms, navigation or forecast comprehension, use `.agents/skills/pfm-ux-review/SKILL.md` and an approved task/visual reference **before** Codex implementation. Preserve the canonical single-writer financial ownership contract.
+- For substantial journeys, financial forms, navigation or forecast comprehension, use `.agents/skills/pfm-ux-review/SKILL.md` to derive and implement a coherent task-first design from the approved product goals. Codex owns ordinary UX choices and necessary caller/test changes; require PM approval only for consequential new product scope, navigation ownership or financial meaning. Preserve the canonical single-writer financial ownership contract.
 - Apply short labels, contextual accessible help and task-first progressive disclosure; do not hide blocking errors or invent unmodeled financial results. A passing field metadata check is not a usability finding.
 - Screen/interaction screenshots are captured outside Codex implementation turns in the bounded UX evidence workflow. Compare changed views to the approved target and require uncoached owner UAT when specified. No local browser/server exception is granted to Codex.
 - Minor local copy/spacing corrections do not need a new prototype. Repeated cross-workflow failures require a single journey-level root-cause/design review, not a series of uncoordinated field patches.
