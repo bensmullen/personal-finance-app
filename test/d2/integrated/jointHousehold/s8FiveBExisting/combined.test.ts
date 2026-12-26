@@ -80,6 +80,42 @@ it("composes selected pension, SSA, debt, Treasury and FSA originals in the same
       bankAccountId: family.checking, source: { sourceId: f.health.published.sourceId, memberId: family.worker } }]);
 }, 30_000);
 
+it("admits a complete two-member no-election original alongside the selected Treasury and debt writers", () => {
+  const noElection = healthCase("no_election", 2, "combined-no-election", "benefits_debt_treasury");
+  const selected = noElection.select();
+  if (selected.status !== "compiled") throw new Error(JSON.stringify(selected.diagnostics));
+  const input = { compiled: selected.value.executable, runContext: noElection.runContext };
+  const actual = runCompiledHouseholdProjection(input);
+  expect(actual.reachedThrough).toBe(at("2026-03-01"));
+  // With neither the $83.28 medical payment nor the $70.19 reimbursement,
+  // the other BANK and Treasury effects are unchanged.
+  expect(actual.periods.map(row => row.cash)).toEqual([money("2536.46"), money("3115.31")]);
+  expect(actual.state.fsaRestrictedEvents).toBeUndefined();
+  expect(authoritativeFsaRestrictedPlan(actual.state, noElection.health.scope)).toBeUndefined();
+  expect(Object.values(actual.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement"))
+    .toEqual([]);
+  expect(actual.periods.flatMap(row => row.transactions).filter(tx => tx.type === "fixed_income_redemption"))
+    .toHaveLength(1);
+  expect(canonicalSerialize(reference(input).state)).toBe(canonicalSerialize(actual.state));
+});
+
+it("rolls back the composed February candidate and keeps the valid January BANK, lot and claim prefix", () => {
+  const invalid = healthCase("premature_grant", 2, "combined-invalid", "benefits_debt_treasury");
+  const selected = invalid.select();
+  if (selected.status !== "compiled") throw new Error(JSON.stringify(selected.diagnostics));
+  const input = { compiled: selected.value.executable, runContext: invalid.runContext };
+  const actual = runCompiledHouseholdProjection(input);
+  expect(actual.diagnostics).toContainEqual(expect.objectContaining({ code: "source_not_qualified",
+    message: expect.stringContaining("Evidence predates its source as-of") }));
+  expect(actual).toMatchObject({ status: "incomplete", reachedThrough: at("2026-02-01"), stoppedAt: at("2026-02-01") });
+  expect(actual.periods.map(row => row.cash)).toEqual([money("2453.18")]);
+  expect(actual.state.positions[family.tips]).toMatchObject({ carryingValue: money("1056"), fixedIncome: { basis: money("1056") } });
+  expect(actual.state.positions[family.ee]).toMatchObject({ carryingValue: money("0"), fixedIncome: { basis: money("0") } });
+  expect(authoritativeFsaRestrictedPlan(actual.state, invalid.health.scope)?.balance.currentRemaining).toEqual(money("298.57"));
+  expect(Object.values(actual.state.d2SettlementReceipts ?? {}).filter(row => row.kind === "fsa_paid_reimbursement")).toEqual([]);
+  expect(canonicalSerialize(reference(input).state)).toBe(canonicalSerialize(actual.state));
+});
+
 it("restores the composed February journal and reobserves the FSA inventory on warm and cold replay", () => {
   const response = executeForecastWorkerRequest(f.message, { now: () => 0 });
   if (response.outcome !== "result" || !("points" in response.result)) throw new Error(JSON.stringify(response));

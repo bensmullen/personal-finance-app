@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { uuid } from "../../medicareBank/scenario.js";
 import { scenario } from "./scenario.js";
 import { healthCase } from "./health.js";
+import type { SourceWork } from "./household.js";
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../../ui/forecast/protocol.js";
 
 // Only the synthetic cohort name and observation mode enter the source root.
@@ -17,7 +18,7 @@ export const debtWorkerIdentity = uuid(8781);
 export const currentEeWorkerKey = "fresh-cedar-ee-current";
 export interface WorkerInput {
   readonly mode: "available" | "unregistered" | "withdraw_after_projection" | "withdraw_pension_history_after_projection" | "withdraw_before_request";
-  readonly cohort?: "debt" | "health" | "health_no_election" | "ee_current" | "combined";
+  readonly cohort?: "debt" | "health" | "health_no_election" | "ee_current" | "combined" | `growth-${1 | 12 | 24}`;
   readonly request: ForecastWorkerRequest | EvidenceWorkerRequest;
 }
 
@@ -35,7 +36,7 @@ export function fresh(input: WorkerInput) {
     if (child.status !== 0)
       throw new Error(`Cedar worker exit ${child.status}: ${child.error?.message ?? ""}\n${child.stderr.slice(-4096)}`);
     const output: { response: ForecastWorkerResponse | EvidenceWorkerResponse; phases: string[]; responseBytes: number;
-      observations: Record<string, { reads: number }>;
+      observations: Record<string, SourceWork>;
       projected?: Extract<EvidenceWorkerResponse, { outcome: "progress" }>;
       healthReads?: { inventory: number; frontier: number } } = JSON.parse(child.stdout);
     return { ...output, requestBytes: Buffer.byteLength(wire) };
@@ -47,11 +48,14 @@ export function fresh(input: WorkerInput) {
 if (process.argv[2] && process.env.PFM_CEDAR_TEST_WORKER === "1") {
   const install = process.argv[3] !== "unregistered";
   const cohort = process.argv[4];
+  const growthMonths = Number(cohort?.match(/^growth-(1|12|24)$/)?.[1]);
   const health = !install ? undefined : cohort === "combined"
     ? healthCase("elected", 2, "combined", "benefits_debt_treasury")
     : cohort === "health" || cohort === "health_no_election"
       ? healthCase(cohort === "health" ? "elected" : "no_election", 2, "fresh") : undefined;
-  const fixture = !install ? undefined : health ?? (cohort === "debt"
+  const fixture = !install ? undefined : health ?? (growthMonths > 0
+    ? scenario(`growth-${growthMonths}`, uuid(8790 + growthMonths), { months: growthMonths, ssa: false, treasury: false, measure: true })
+    : cohort === "debt"
     ? scenario("fresh-cedar-debt", debtWorkerIdentity, { measure: true, months: 2, debt: "funded", ssa: false })
     : cohort === "ee_current" ? scenario(currentEeWorkerKey, workerIdentity, { measure: true, currentElection: true })
       : scenario(workerKey, workerIdentity, { measure: true }));
@@ -73,7 +77,7 @@ if (process.argv[2] && process.env.PFM_CEDAR_TEST_WORKER === "1") {
         else fixture!.treasury!.control.eeWithdrawn = true;
       }
       if (response.phase === "projected" && mode === "withdraw_pension_history_after_projection") {
-        fixture!.pension.control.missing = "history";
+        fixture!.pension.reviseHistory("withdrawn");
       }
       return;
     }

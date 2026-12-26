@@ -74,16 +74,29 @@ export function request(model: ReturnType<typeof draft>, months: number, runIden
       executionLocation: "browser_worker", cacheState: "miss" } };
 }
 
+export interface SourceWork {
+  reads: number;
+  returnedBytes: number;
+  immutableBytesRead: number;
+  uniqueBooks: number;
+  uniqueBookBytes: number;
+  seeds: number;
+  frontiers: number;
+  installments: number;
+}
+
 export function meter(enabled: boolean) {
-  const work = new Map<string, { reads: number; returnedBytes: number; immutableBytesRead: number; uniqueBooks: number; uniqueBookBytes: number }>();
+  const work = new Map<string, SourceWork>();
   const measuredBooks = new WeakMap<object, number>();
   const seenByFamily = new Map<string, Set<object>>();
   return {
-    read<T>(role: string, value: T, books: readonly object[]): T {
+    read<T>(role: string, value: T, books: readonly object[], kind?: "seeds" | "frontiers" | "installments"): T {
       if (!enabled) return value;
-      const row = work.get(role) ?? { reads: 0, returnedBytes: 0, immutableBytesRead: 0, uniqueBooks: 0, uniqueBookBytes: 0 };
+      const row = work.get(role) ?? { reads: 0, returnedBytes: 0, immutableBytesRead: 0, uniqueBooks: 0,
+        uniqueBookBytes: 0, seeds: 0, frontiers: 0, installments: 0 };
       const seen = seenByFamily.get(role) ?? new Set<object>();
       row.reads++;
+      if (kind !== undefined) row[kind]++;
       row.returnedBytes += value === undefined ? 0 : bytes(value);
       for (const book of books) {
         const size = measuredBooks.get(book) ?? bytes(book);

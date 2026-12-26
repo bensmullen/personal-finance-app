@@ -1,6 +1,8 @@
-import { runId } from "../../../../../src/simulation/run.js";
+import { canonicalSerialize, runId } from "../../../../../src/simulation/run.js";
 import { registerHouseholdPensionOriginals } from "../../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
-import { pensionOriginalDigest, type PensionIdentity, type PensionOriginalPayloads, type PensionOriginalPublication,
+import { pensionInventoryDigest, pensionOriginalDigest, pensionPublisherFrontierVersion, type PensionFrontierProvider,
+  type PensionFrontierQuery, type PensionFrontierRole, type PensionIdentity, type PensionOriginalInventory,
+  type PensionOriginalPayloads, type PensionOriginalPublication, type PensionOriginalQuery, type PensionPublisherFrontier,
   type PensionOriginalRole } from "../../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/index.js";
 import type { BenefitSource } from "../../../../../src/simulation/d2/retirement/benefits/index.js";
 import { captureSourceData } from "../../../../../src/simulation/r3/compiledHousehold.js";
@@ -11,7 +13,7 @@ import { at, date, family, horizon, start, type installBank, type meter } from "
 export const pensionEntitlement = "cedar-foundry-earned-pension";
 const roles = ["plan", "bank", "legal", "history"] as const;
 export function installPension(key: string, run: string, months: number,
-  bank: ReturnType<typeof installBank>, counter: ReturnType<typeof meter>) {
+  bank: ReturnType<typeof installBank>, counter: ReturnType<typeof meter>, installFrontiers = true) {
   const { periods, end } = horizon(months);
   const eventPeriod = { start: date(start), endExclusive: date(end) };
   const published = date("2025-12-05");
@@ -26,7 +28,11 @@ export function installPension(key: string, run: string, months: number,
   const instructionId = "cedar-foundry-direct-deposit";
   const institutionId = "cedar-credit-union";
   const form = "whole life";
+  // This award commences in January. The original inventory includes every
+  // installment from commencement through the publisher's observed cutoff.
   const paymentDates = periods.map(period => date(`${period.start.slice(0, 7)}-19`));
+  const claimId = (day: string) =>
+    JSON.stringify(["d2-quoted-benefit/v1", family.household, identity.entitlementId, family.retiree, day]);
   const plan = source("plan");
   const gross = money("739.47"), withheld = money("37.16"), net = money("702.31");
   const payloads: PensionOriginalPayloads = {
@@ -56,7 +62,7 @@ export function installPension(key: string, run: string, months: number,
       accountKind: "checking", ownerPersonIds: [family.retiree] }] },
     history: { entitlementId: identity.entitlementId, covered: eventPeriod, installments: paymentDates.map(effectiveAt => ({
       effectiveAt, recipientPersonId: family.retiree, status: "unpaid",
-      claimId: JSON.stringify(["d2-quoted-benefit/v1", family.household, identity.entitlementId, family.retiree, effectiveAt]),
+      claimId: claimId(effectiveAt),
     })) },
   };
   const publications = roles.map(role => {
@@ -69,19 +75,69 @@ export function installPension(key: string, run: string, months: number,
       payload: payloads[role] } as PensionOriginalPublication);
   });
   const control: { missing?: PensionOriginalRole } = {};
-  registerHouseholdPensionOriginals(publications.map(original => ({
-    role: original.role, publisherId: original.publisherId, readOriginals(query) {
-      if (control.missing === original.role || query.householdId !== family.household ||
-          query.entitlementId !== pensionEntitlement || query.run?.runId !== run || query.run.scenarioId !== family.scenario ||
-          query.run.asOf !== at(end) || query.run.dataCutoff !== at(end) || query.dataCutoff < original.knownAt)
-        return counter.read(`pension:${original.role}`, undefined, []);
-      return counter.read(`pension:${original.role}`, { query, publisherId: original.publisherId,
-        authentication: "authenticated_publisher", completeness: "complete_since_commencement",
-        completeThrough: query.dataCutoff, checkedAt: query.knownAt, originals: [original], revisions: [] }, [original]);
-    },
-  })));
+  const runScope = { runId: run, scenarioId: family.scenario, asOf: at(end), dataCutoff: at(end), horizon: eventPeriod };
+  const inventory = (original: PensionOriginalPublication): PensionOriginalInventory => ({
+    query: { role: original.role, householdId: family.household, entitlementId: pensionEntitlement,
+      knownAt: date(end), dataCutoff: date(end), run: runScope },
+    publisherId: original.publisherId, authentication: "authenticated_publisher", completeness: "complete_since_commencement",
+    completeThrough: date(end), checkedAt: date(end), originals: [original], revisions: [],
+  });
+  const providers = publications.map(original => {
+    const book = inventory(original);
+    const scope = canonicalSerialize(book.query);
+    return { role: original.role, publisherId: original.publisherId, readOriginals(query: PensionOriginalQuery) {
+      const valid = control.missing !== original.role && canonicalSerialize(query) === scope;
+      return counter.read(`pension:${original.role}`, valid ? book : undefined, valid ? [original] : []);
+    } };
+  });
+  type Installment<R extends PensionFrontierRole> = NonNullable<ReturnType<PensionFrontierProvider<R>["readInstallment"]>>["record"];
+  function indexed<R extends PensionFrontierRole>(role: R, records: readonly NonNullable<Installment<R>>[]) {
+    const original = publications.find(row => row.role === role)!;
+    const initial = inventory(original);
+    const scope = canonicalSerialize(initial.query);
+    const byDay = new Map(records.map(record => [record.effectiveAt, record]));
+    let current = initial;
+    const makeFrontier = (): PensionPublisherFrontier<R> => ({
+      version: pensionPublisherFrontierVersion, query: current.query as PensionFrontierQuery<R>, publisherId: original.publisherId,
+      identity, checkedAt: current.checkedAt, completeThrough: current.completeThrough, authentication: "authenticated_publisher",
+      completeness: "complete_since_commencement", commencement: paymentDates[0]!,
+      epoch: `cedar-${1 + current.revisions.length}`, inventoryDigest: pensionInventoryDigest(current),
+    });
+    let frontier = makeFrontier();
+    const valid = (query: PensionOriginalQuery) => control.missing !== role && canonicalSerialize(query) === scope;
+    const port: PensionFrontierProvider<R> = {
+      role, publisherId: original.publisherId,
+      readOriginals(query) {
+        const reply = valid(query) ? current : undefined;
+        return counter.read(`pension:${role}`, reply, reply ? [...reply.originals, ...reply.revisions] : [], "seeds");
+      },
+      readFrontier(query) {
+        const reply = valid(query) ? frontier : undefined;
+        return counter.read(`pension:${role}`, reply, reply ? [reply] : [], "frontiers");
+      },
+      readInstallment(query) {
+        const { effectiveAt, recipientPersonId, claimId: requestedClaim, ...scopeQuery } = query;
+        if (!valid(scopeQuery) || recipientPersonId !== family.retiree || requestedClaim !== claimId(effectiveAt))
+          return counter.read(`pension:${role}`, undefined, [], "installments");
+        const record = byDay.get(effectiveAt) ?? null;
+        const reply = { query, frontier, record };
+        return counter.read(`pension:${role}`, reply, record === null ? [frontier] : [frontier, record], "installments");
+      },
+    };
+    return { port, revise(kind: "withdrawn" | "superseding") {
+      current = { ...current, revisions: [...current.revisions, {
+        originalId: original.originalId, revisionId: `cedar-${role}-revision-${1 + current.revisions.length}`,
+        publishedAt: date(end), knownAt: date(end), kind,
+      }] };
+      frontier = makeFrontier();
+    } };
+  }
+  const credit = indexed("bank", payloads.bank.confirmations);
+  const history = indexed("history", payloads.history.installments);
+  registerHouseholdPensionOriginals(providers, installFrontiers ? { bank: credit.port, history: history.port } : undefined);
   const address = bank.route("pension-credits", family.retiree, family.checking, "credit");
-  return { control, selection: { bankPublisherId: address.publisherId, bankSourceId: address.sourceId,
+  return { control, reviseBank: credit.revise, reviseHistory: history.revise,
+    selection: { sourceProtocol: pensionPublisherFrontierVersion, bankPublisherId: address.publisherId, bankSourceId: address.sourceId,
     claim: { identity, pins: publications.map(original => ({ role: original.role, publisherId: original.publisherId,
       sourceId: original.sourceId, sourceVersion: original.version, originalId: original.originalId,
       digest: pensionOriginalDigest(original) })) } } };

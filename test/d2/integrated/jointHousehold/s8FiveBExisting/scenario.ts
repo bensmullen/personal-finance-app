@@ -17,6 +17,7 @@ export type ScenarioOptions = NonNullable<Parameters<typeof installTreasury>[3]>
   readonly zeroSsa?: boolean;
   readonly expense?: "same_day" | "before" | "unordered";
   readonly measure?: boolean;
+  readonly pensionFrontiers?: boolean;
   readonly debt?: Parameters<typeof installDebt>[4];
 };
 
@@ -27,7 +28,7 @@ export function scenario(key: string, identity: string, options: ScenarioOptions
     asOf: at(end), dataCutoff: at(end), simulationStart: at(start), simulationEnd: at(end), baseCurrency: USD });
   const work = meter(options.measure ?? false);
   const bank = installBank(key, identity, work);
-  const pension = installPension(key, identity, months, bank, work);
+  const pension = installPension(key, identity, months, bank, work, options.pensionFrontiers);
   const ssa = options.ssa === false ? undefined : installSocialSecurity(identity, months, options.zeroSsa);
   const treasury = options.treasury === false ? undefined : installTreasury(key, bank, work, options);
   let model = draft("421.19", options.debt === "low_cash" ? "12.06" : "42.06");
