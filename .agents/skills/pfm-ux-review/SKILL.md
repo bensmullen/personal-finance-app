@@ -1,41 +1,50 @@
 ---
 name: pfm-ux-review
-description: Scope and review PFM user journeys, interaction contracts, visual evidence and usability acceptance without adding open-ended Codex implementation work.
+description: Design, implement and independently evaluate PFM user journeys and interaction contracts within an approved product outcome.
 ---
 
-# PFM UX design and review
+# PFM UX and task-first development
 
-Use for substantial normal-user navigation, onboarding, authoring, diagnostic, or forecast-presentation changes. Read only the affected UX sections of `docs/specs/capabilities/application-ux.md` (especially PFA-UX-015–023), the 62-family ownership registry when financial inputs are affected, and the relevant journeys. This skill complements, never overrides, canonical financial semantics, V3 authorization, and the existing CI/UAT gates.
+Use this skill for significant everyday/advanced financial authoring, planning,
+forecast and navigation journeys. Read only relevant UX capability specs
+(PFA-UX-015–023), ownership registry and existing UI. The PM controls
+consequential product vision, financial input authority, UAT and merges;
+**Codex owns ordinary interface design, implementation and architectural
+decisions**. Historical narrow `PFM_TASK_V3` grants, a required approved
+pixel-perfect visual before each edit and one-publication Stop are retired.
 
-## PM-approved substantial-UI design and review gate
+## One coherent journey at a time
 
-Before major UI implementation apply [five-stage U1B design protocol](../../../docs/alpha/u1b-five-stage-design-gate.md): (1) comprehensive everyday/occasional/advanced lifetime journeys, supported capability and prerequisite mapping; (2) one coherent PM-reviewed page/journey design at a time addressing visual hierarchy, information density, typography, layout, language, navigation, lifecycle states and responsive behavior, with 1440×900 and 390×844 targets; (3) bounded decision-closed Codex V3 implementation; (4) independent exact-head *running-app* visual/semantic review, including 200% text, touch, keyboard and financial provenance; (5) uncoached PM outcome UAT. Preserve the approved seven-page navigation and one fact-write owner unless a separate PM design decision changes them. #187/PR #269 is only a technical checkpoint; #120 owns integrated D1/supported D2 UI approval, #149 owns D2 source integration. A small isolated fix does not require new whole-page designs.
+1. Establish user intent, visible existing state, expected outcome and genuine
+   unsupported/missing-source limitations. Reuse approved navigation and one
+   financial fact-write owner. Do not invent calculations, issuer authority or
+   a better forecast than the engine actually supports.
+2. Design a usable workflow with clear status, accessible labels/help, keyboard/
+   touch and responsive behavior at 390 and 1440 pixels, including stale,
+   incomplete, no-election, error, cancel and replay states. Codex may choose
+   ordinary hierarchy, copy, spacing, interaction and related component paths
+   without PM micro-approvals.
+3. Implement the full affected journey, shared callers, tests and direct repair
+   paths together. No arbitrary filename permission or separate scope ticket.
+   Coordinate concurrent owners before changing shared authoring registries.
+4. Inspect current exact-head GitHub CI, relevant test artifacts and actionable
+   managed review; fix technical/UX defects and republish as needed. Independent
+   running-app visual evidence and uncoached PM UAT remain acceptance gates
+   where appropriate; JSX or green CI alone is not proof of usability.
+5. Escalate only materially new journeys/strategic navigation, changed financial
+   fact ownership, consequential user-facing financial/legal semantics, privacy/
+   accessibility risk or incompatible concurrent writers. Don't stop for a
+   missing screenshot, ordinary interface choice, type error or test repair.
 
-## Review modes
+## Evidence, safety and parallelism
 
-**Before implementation (design-ready):**
-1. Name the user's goal, initial knowledge, available evidence, desired insight, task completion state and capability limitations. Use realistic synthetic households (Issue #108) as discovery lenses; they are not evidence of empirical user behavior.
-2. Inspect the actual current journey using independent browser/screenshots where available (see `docs/development/verification-policy.md` UX evidence). Record only reproducible root-cause findings; never infer visual quality from JSX or a green test.
-3. Resolve navigation, single financial write-owner, read-only mirrors, common/advanced/technical disclosure, required/derived/unsupported states, source/period/provenance, focused editing, recovery and help patterns. A design may never invent legal facts or financial calculation rules.
-   - Favor safe visible defaults for ordinary interface choices, and reuse previously confirmed, same-scope long-lived facts without repeated entry. Labeled planning suggestions need explicit acceptance; no silent economic/legal facts or unsupported year-to-year assumptions.
-4. For a new plan, check visible editable age-90 horizon and retirement-age-65 proposals (PFA-UX-019); age 90 is a projection cutoff, never assumed death, and age 65 is not automatic retirement income termination. Test multi-person and long-horizon coverage instead of silently truncating at the existing 40-year limit.
-5. Supply a compact approved target: affected screens and task boundaries, annotated before/after screenshots or small interactive reference, important interaction/empty/error states, 390px and 1440px expectations, and an objective task-acceptance checklist. Ask the PM only about consequential vision/product tradeoffs; record approval before large visual changes.
-6. Hand Codex that resolved target and narrow `PFM_TASK_V3` issue scope. It implements; it must not design an entirely new flow, reinterpret accounting, run browsers/dev servers, or supervise CI.
+Synthetic household examples help exercise states but are not empirical user
+research. Preserve current/stale/unsupported/error distinctions and last valid
+results, plus the application debounce/request-identity contract. Never hide
+missing product capability or allow UI to author false posted transactions.
+Separate user preference hypotheses from observed failure evidence.
 
-**After implementation (independent review):**
-1. Compare the current PR against the approved target and same synthetic task/viewport evidence. Check task discoverability, comprehension, input ownership, direct repair, clarity of unsupported/partial results, interaction, responsive layout and accessibility.
-2. Separate verified functional/financial failures from subjective usability hypotheses; do not claim an AI role-play is real user evidence.
-3. Report `merge-ready`, `needs patch`, or `blocked`; list only actionable defects, impacted journeys, exact evidence, and narrow corrections. Synchronize the original task issue per handoff policy. PM uncoached goal-based UAT remains mandatory when specified.
-
-## Minimal cost and stop rules
-
-- **Small isolated fixes** (copy, alignment, clearly bounded help or spacing with unchanged task/ownership) use existing tests/review; no prototype or entire journey redesign.
-- For substantial UX, review **one coherent user journey and its shared components at a time**, not all app screens or every financial field. Use existing tests, screenshots and field contracts before adding new tools.
-- One targeted visual evidence capture per target/head is the default. Reuse it across ChatGPT and Codex work. Recapture only for a changed UI head, missing state, failed capture, or a materially affected viewport.
-- Use a bounded diagnostic pass, a design decision, then a bounded implementation and review pass. No repeated speculative browsing, no open-ended agent debate, no redundant screenshot suites, no CI polling inside Codex. If the same root UX failure survives two repairs, or scope expands across unrelated journeys, stop and return to PM/design review.
-- Browser screenshot/interaction runs execute **outside Codex implementation turns**; visual artifacts don't grant financial authority or bypass CI. Synthetic data only; redact/remove secrets and personal models from artifacts.
-- Preserve distinct `current`, `stale`, `incomplete`, `unsupported`, `cancelled` and `error` outcomes in design and review.
-
-## Parallelism and ownership
-
-UX planning, synthetic-household journey research, isolated D2 pure helpers/fixtures, and independent backend work can proceed concurrently when financial semantics and owner interfaces are stable. Assign exclusive ownership of shared UI components, financial field registry/resolver and cross-screen routes; use one integration/merge owner for shared seams. Never parallelize two agents editing the same authoring surface or enable a UI whose backend behavior is still unsupported. Identify prerequisite merges, impacted paths, conflict surfaces and explicit deferred integration before sending independent Codex tasks.
+Codex local browser/server/test attempts remain PAUSED_BY_PM. Use GitHub CI,
+read-only source evidence and independent reviewer or product UX evaluation;
+do not introduce local web-server exceptions or unbounded screenshot suites.
+Keep parallel writers on separate branches/shared-component ownership.
