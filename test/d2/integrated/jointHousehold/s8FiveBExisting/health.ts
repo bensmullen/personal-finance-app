@@ -19,6 +19,7 @@ import { date, family, type installBank } from "./household.js";
 import { instant, type Instant } from "../../../../../src/time/index.js";
 import { uuid } from "../../medicareBank/scenario.js";
 import { scenario } from "./scenario.js";
+import { installCedarPremium } from "./premium.js";
 
 const medicalPublisher = "cedar-medical-cash";
 const originals = new Map<string, FsaCashSource>();
@@ -26,7 +27,8 @@ let registered = false;
 
 export function installHealth(key: string, context: RunContext, model: PersonalDraft,
   bank: ReturnType<typeof installBank>, mode: "elected" | "no_election" | "missing_law" | "premature_grant",
-  closeYear = false, reimbursementOpening = closeYear ? "1053.31" : "1040.22") {
+  closeYear = false, reimbursementOpening = closeYear ? "1053.31" : "1040.22",
+  healthPremiums?: FsaCashInventory["healthPremiums"]) {
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
   const scope = { householdId: family.household, personId: family.worker,
     employerId: "cedar-employer", planId: "cedar-fsa", planYearId: "2026" };
@@ -159,6 +161,7 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
     sources: mode === "no_election" ? [] : [{ sourceId: published.sourceId, expectedSource: fsaCashSourceFingerprint(published) }],
     stateEvents: mode === "no_election" ? [] : [open, employer, ...(closeYear ? [close] : [])].map(original =>
       ({ at: original.effectiveAt, reference: ref(original) })),
+    ...(healthPremiums === undefined ? {} : { healthPremiums }),
     memberSelections: [
       mode === "no_election" ? { personId: family.worker, status: "no_election" } : { personId: family.worker, status: "elected", plans: [scope] },
       { personId: family.retiree, status: "no_election" },
@@ -179,13 +182,13 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
         ? { sourceId, revision: inventory.revision, status: inventory.status, scope: inventory.scope, digest } : undefined;
     },
   });
-  const selection: FsaCashRunReference = { version: "fsa-cash-run-reference/v2", publisherId: runPublisher,
+  const selection: FsaCashRunReference = { version: healthPremiums === undefined ? "fsa-cash-run-reference/v2" : "health-cash-run-reference/v3", publisherId: runPublisher,
     sourceId: inventory.sourceId, revision: inventory.revision, digest };
   return { scope, selection, control, published, inventory };
 }
 
 export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2, lane = "engine",
-  composition?: "benefits_debt_treasury") {
+  composition?: "benefits_debt_treasury" | "benefits_debt_treasury_premium") {
   const key = `${mode}:${months}:${lane}`;
   const base = scenario(`health:${key}`, uuid(8900 + months), composition === undefined
     ? { months, treasury: false, ssa: false } : { months, debt: "funded" });
@@ -196,19 +199,21 @@ export function healthCase(mode: Parameters<typeof installHealth>[4], months = 2
         effective_date: "2026-01-01" }],
     })),
   } };
-  const model = (months > 12 ? [2026, 2027] : [2026]).reduce((draft, taxYear) =>
+  const taxModel = (months > 12 ? [2026, 2027] : [2026]).reduce((draft, taxYear) =>
     recordAnnualFinancialFact(draft, { id: uuid(8960 + taxYear - 2026), field: "filingStatus",
       scope: { householdId: family.household, personId: family.household, taxYear },
       value: "married_joint", reconciledSources: [], provenance: "observed" }), modelWithResidence);
+  const premium = composition === "benefits_debt_treasury_premium" ? installCedarPremium(key, base, taxModel) : undefined;
+  const model = premium?.model ?? taxModel;
   const f = { ...base, model };
   // The combined BANK publisher also observes the January Treasury credits
   // and the lender debit. The February card payment uses the other BANK.
   const health = installHealth(key, f.runContext, f.model, f.bank, mode, months > 15,
-    composition === undefined ? undefined : "1192.77");
+    composition === undefined ? undefined : premium === undefined ? "1192.77" : "1154.94", premium?.inventory);
   const { investments: _investments, liabilities: _liabilities, ...cash } = f.message.request.compiler;
   const request = { ...f.message.request, compiler: {
     ...(composition === undefined ? cash : f.message.request.compiler), fsaCashSource: health.selection,
   } };
   const message = { ...f.message, model, request, fingerprint: calculationFingerprint("baseline_forecast", model, request) };
-  return { ...f, health, message, select: () => compileHouseholdKernelForRun(f.model, message.request.compiler, f.runContext) };
+  return { ...f, health, premium, message, select: () => compileHouseholdKernelForRun(f.model, message.request.compiler, f.runContext) };
 }

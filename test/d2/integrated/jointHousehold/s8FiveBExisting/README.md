@@ -23,6 +23,7 @@ retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
 | `payroll.test.ts` | Signed employer, Section 125 and FSA original providers, canonical payroll and annual tax participants, reference and summary | $983.27 gross, $116.98 elected premium with $158.02 employer subsidy, $33.81 FSA salary reduction, $71.19 withholding. The composed deposit is $761.29. Separate zero, missing wage law and balanced one-cent false-final cases preserve the relevant cash and funding boundaries. |
 | `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The premature-publication case retains January's $1,040.22 joint BANK balance and rejects February's deposit. |
 | `premiums.test.ts` | Explicit standalone Medicare and C1 after-tax attachments beside a sourced SSA payment, real scheduler and warm replay | Zero-net SSA still recognizes the $91.37 deduction. The other member's $41.23 BANK Medicare payment and the $37.83 after-tax health premium use distinct claims. Settlement consumes cash without recognizing expense again. |
+| `combinedPremium.test.ts` | Full-model C1 selection alongside A1, B1, B2 and C3, with independent private insurer and BANK publishers | One $37.83 January premium recognition and settlement, no legacy premium, selected BANK totals of $2,415.35 and $3,064.39, unchanged FSA entitlement, independent reference and cold worker release. Observed issuer withdrawal bars final detail. |
 | `retirementCash.test.ts` | Readiness of the opt-in, cash-only IRA adapter | Optimized execution moves $131.27 between owned accounts without adding statement income or household net worth. The frozen reference leaves the transfer unselected. Retirement tax and RMD satisfaction remain incomplete. |
 | `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2. The C3 repair covers both January and February selection. Unregistered originals, stale BANK permission in warm/cold archive, and EE or clinic withdrawal during the projected callback. |
 | `growth.test.ts` and `legacyHeloc.test.ts` | Bounded 1/12/24 pension application/worker archive and separate legacy HELOC writer/archive | Count source calls, immutable books and bytes, envelopes, retained claims/identities/journal proofs, worker structured-clone size proxy and portable bytes. Measure issuer history rows actually touched separately from the 0/66/276 intrinsic rows in the independently authored legacy books. Verify historical windows and terminal state. |
@@ -37,9 +38,10 @@ $83.28 January payment, the remaining $228.38 restricted balance, and
 separate BANK, claim, lot and debt effects. The test exercises both evaluators,
 summary, warm and cold archive, and an independent child process for the
 baseline and February monthly result.
-The signed payroll and standalone premium tests attach their independent
-sources at the production kernel boundary. The latter has a warm replay
-witness, and its test-only overlay has no application model-basis export.
+The signed payroll and standalone Medicare BANK tests attach their
+independent sources at the production kernel boundary. The latter has a
+warm replay witness, and its test-only overlay has no application
+model-basis export.
 The worker cohort uses explicit request selection and independent registration,
 including cases where the response carries a capability limitation.
 
@@ -179,10 +181,10 @@ withdrawal before baseline yields an unavailable forecast.
 
 Ordinary C2 selection and worker registration, real institutional pension
 and BANK authority, recurring funded RMD #350, and PM UAT #120 remain open.
-C1 signed payroll and private premiums, and the explicit standalone
-Medicare BANK route, have separate production-kernel witnesses. They still
-need a common ordinary-session producer and complete annual law for this
-household. The conditional lifecycle routes merged in #469 have separate
+C1 signed payroll and the explicit standalone Medicare BANK route have
+separate production-kernel witnesses. They still need a common
+ordinary-session producer and complete annual law for this household.
+The conditional lifecycle routes merged in #469 have separate
 fixtures and external authority requirements. The legacy HELOC reference
 limit applies to the legacy attachment described above.
 

@@ -17,8 +17,9 @@ export const workerIdentity = uuid(8780);
 export const debtWorkerIdentity = uuid(8781);
 export const currentEeWorkerKey = "fresh-cedar-ee-current";
 export interface WorkerInput {
-  readonly mode: "available" | "unregistered" | "withdraw_after_projection" | "withdraw_pension_history_after_projection" | "withdraw_before_request";
-  readonly cohort?: "debt" | "health" | "health_no_election" | "ee_current" | "combined" | `growth-${1 | 12 | 24}`;
+  readonly mode: "available" | "unregistered" | "withdraw_after_projection" | "withdraw_pension_history_after_projection" |
+    "withdraw_premium_after_projection" | "withdraw_before_request";
+  readonly cohort?: "debt" | "health" | "health_no_election" | "ee_current" | "combined" | "combined_premium" | `growth-${1 | 12 | 24}`;
   readonly request: ForecastWorkerRequest | EvidenceWorkerRequest;
 }
 
@@ -51,7 +52,8 @@ if (process.argv[2] && process.env.PFM_CEDAR_TEST_WORKER === "1") {
   const growthMonths = Number(cohort?.match(/^growth-(1|12|24)$/)?.[1]);
   const health = !install ? undefined : cohort === "combined"
     ? healthCase("elected", 2, "combined", "benefits_debt_treasury")
-    : cohort === "health" || cohort === "health_no_election"
+    : cohort === "combined_premium" ? healthCase("elected", 2, "combined-premium", "benefits_debt_treasury_premium")
+      : cohort === "health" || cohort === "health_no_election"
       ? healthCase(cohort === "health" ? "elected" : "no_election", 2, "fresh") : undefined;
   const fixture = !install ? undefined : health ?? (growthMonths > 0
     ? scenario(`growth-${growthMonths}`, uuid(8790 + growthMonths), { months: growthMonths, ssa: false, treasury: false, measure: true })
@@ -78,6 +80,9 @@ if (process.argv[2] && process.env.PFM_CEDAR_TEST_WORKER === "1") {
       }
       if (response.phase === "projected" && mode === "withdraw_pension_history_after_projection") {
         fixture!.pension.reviseHistory("withdrawn");
+      }
+      if (response.phase === "projected" && mode === "withdraw_premium_after_projection") {
+        health!.premium!.control.withdrawn = true;
       }
       return;
     }
