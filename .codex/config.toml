@@ -1,12 +1,10 @@
 #:schema https://developers.openai.com/codex/config-schema.json
 
-# Default first-pass implementation model. Surgical repairs should explicitly
-# select a cheaper model when appropriate.
+# Native Codex workflow. PM approved removal of repository lifecycle/scope hooks
+# (2026-12-26). Historical hook code remains for forensic use and must not be
+# re-enabled without a separate, reviewable PM decision.
 model = "gpt-6.2-sol"
 model_reasoning_effort = "medium"
-
-# Route eligible native approval requests to Codex automatic review instead
-# of interrupting the PM. PFM hooks, sandbox and scope limits remain in force.
 approvals_reviewer = "auto_review"
 plan_mode_reasoning_effort = "low"
 model_reasoning_summary = "none"
@@ -18,8 +16,6 @@ project_doc_max_bytes = 12288
 use_memories = false
 generate_memories = false
 
-# PFM tasks stay in one bounded main thread. Subagent fan-out is disabled by
-# default because it adds context/usage and complicates scope enforcement.
 [agents]
 enabled = false
 max_concurrent_threads_per_session = 1
@@ -28,66 +24,11 @@ default_subagent_reasoning_effort = "low"
 interrupt_message = false
 
 [features]
-hooks = true
+# No stop-on-publication, V3 parser, path allowlist, receipt gate or local
+# verification hooks. Native sandbox/approvals and GitHub still apply.
+hooks = false
 apps = false
-goals = false
+goals = true
 fast_mode = false
 multi_agent = false
 remote_plugin = false
-
-[[hooks.SessionStart]]
-matcher = "^(startup|resume|clear|compact)$"
-[[hooks.SessionStart.hooks]]
-type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
-timeout = 10
-statusMessage = "Checking Personal Finance App environment"
-additionalContextLimit = 600
-
-[[hooks.UserPromptSubmit]]
-[[hooks.UserPromptSubmit.hooks]]
-type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
-timeout = 10
-statusMessage = "Activating PFM task scope"
-additionalContextLimit = 800
-
-[[hooks.PreToolUse]]
-matcher = "*"
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = '''
-root=$PWD
-while [ "$root" != / ] && [ ! -e "$root/.git" ]; do root=${root%/*}; root=${root:-/}; done
-if [ "$root" = / ] || [ ! -f "$root/.codex/hooks/pfm-hook-entry.py" ] || ! command -v python3 >/dev/null; then
-  echo 'HOOK_ENTRY_UNAVAILABLE: run in the prepared PFM worktree with Python 3.' >&2
-  exit 2
-fi
-exec python3 -I "$root/.codex/hooks/pfm-hook-entry.py"
-'''
-timeout = 10
-statusMessage = "Enforcing PFM edit and execution policy"
-
-[[hooks.PermissionRequest]]
-matcher = "^Bash$"
-[[hooks.PermissionRequest.hooks]]
-type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
-timeout = 10
-statusMessage = "Checking safe feature-branch push"
-
-[[hooks.PostToolUse]]
-matcher = "*"
-[[hooks.PostToolUse.hooks]]
-type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
-timeout = 10
-statusMessage = "Checking PFM repository scope"
-
-
-[[hooks.Stop]]
-[[hooks.Stop.hooks]]
-type = "command"
-command = 'python3 "$(git rev-parse --show-toplevel)/.codex/hooks/pfm-policy.py"'
-timeout = 10
-statusMessage = "Enforcing PFM completion state"
