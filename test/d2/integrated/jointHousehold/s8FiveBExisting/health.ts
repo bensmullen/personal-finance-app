@@ -118,18 +118,12 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
   };
   const publisherId = `cedar-fsa-plan:${key}`;
   const control = { clinicWithdrawn: false, inventoryWithdrawn: false, inventoryReads: 0, frontierReads: 0 };
-  registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
-    const original = [open, employer, reimbursement, close].find(candidate => candidate.eventId === query.eventId);
-    if (canonicalSerialize(query.scope) !== canonicalSerialize(scope)) return undefined;
-    return original && { original, completeThrough: dataCutoff };
-  } });
   const ref = (document: FsaRestrictedOriginal) => ({ version: "fsa-restricted-original/v1" as const,
     scope, publisherId, eventId: document.eventId, digest: fsaRestrictedOriginalDigest(document) });
   const invoice = { kind: "rendered_medical_service" as const, revision: "1", invoiceId: `cedar-invoice:${key}`,
     issuerId: clinic, memberId: family.worker, payeeId: clinic, receiptId: originalSeed.medicalReceiptId,
     paymentId: originalSeed.expensePaymentId, incurredAt: originalSeed.incurredAt, amount: medicalPaid,
     publishedAt: originalSeed.paidAt, knownAt: originalSeed.paidAt };
-  registerFsaMedicalServiceIssuer(clinic, id => !control.clinicWithdrawn && id === invoice.invoiceId ? invoice : undefined);
   const medical: FsaCashSource = { ...seed, request: history, provenance: [...publications.values()],
     original: { ...originalSeed, ...scope, memberId: family.worker, payeeId: clinic, bankAccountId: family.checking,
       amount: medicalPaid, bankCashBefore: money("421.19"), medicalService: {
@@ -146,10 +140,18 @@ export function installHealth(key: string, context: RunContext, model: PersonalD
     originalContext: { ...c, direction: "debit", eventId: originalOperationId(medical), eventAt: originalSeed.paidAt },
     settlementContext: { ...c, direction: "credit", eventId: depositOperationId(medical), eventAt: depositSeed.settledAt },
   } };
-  originals.set(published.sourceId, published);
-  if (!registered) {
-    registerFsaCashSourceProvider({ lookup: id => originals.get(id) }, medicalPublisher);
-    registered = true;
+  if (mode !== "no_election") {
+    registerFsaRestrictedOriginalPublisher({ publisherId, readActive: query => {
+      const original = [open, employer, reimbursement, close].find(candidate => candidate.eventId === query.eventId);
+      if (canonicalSerialize(query.scope) !== canonicalSerialize(scope)) return undefined;
+      return original && { original, completeThrough: dataCutoff };
+    } });
+    registerFsaMedicalServiceIssuer(clinic, id => !control.clinicWithdrawn && id === invoice.invoiceId ? invoice : undefined);
+    originals.set(published.sourceId, published);
+    if (!registered) {
+      registerFsaCashSourceProvider({ lookup: id => originals.get(id) }, medicalPublisher);
+      registered = true;
+    }
   }
   const inventory: FsaCashInventory = { sourceId: `cedar-health-inventory:${key}`, revision: "1", status: "complete",
     scope: { householdId: family.household, memberIds: [family.worker, family.retiree].sort(),

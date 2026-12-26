@@ -47,7 +47,7 @@ it("bounds the worker and portable journal for 1, 12 and 24 independent benefit 
     } });
     expect(child.response).toMatchObject({ outcome: "result", fingerprint, sourceIdentityMatched: true,
       ownership: "transported_source", measurements: { restore: { cache: "cold" } },
-      detail: { benefitWithholding: "37.16", benefits: [expect.objectContaining({ deposited: "702.31" })] } });
+      detail: { benefitWithholding: "37.16", benefits: [expect.objectContaining({ net: "702.31" })] } });
     const freshColdReads = child.observations;
     const terminal = replayHouseholdForecastWindow(cold, f.periods.at(-1)!);
     expect(terminal.periods[0]?.cash).toEqual(money(closing));

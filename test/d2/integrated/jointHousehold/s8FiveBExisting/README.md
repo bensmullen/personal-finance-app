@@ -1,7 +1,8 @@
 # S8-5B evidence on merged capabilities
 
-This directory is scoped to #470. The baseline for the source audit is
-`647c320527433ab764d42e9139a05533beb29ed6`.
+This directory holds the test-only evidence for #470 on draft PR #473. It
+uses the compiler and pension publisher contract merged in PR #482
+(`c933609c21547ac4511450cbbb20a9a53425ec9b`).
 
 ## Financial evidence
 
@@ -20,7 +21,7 @@ retains C1–C3 delivery coordination. The controlled oracles are PFA-DET-016,
 | `maturity.test.ts` and EE branches | Treasury original qualifier, canonical lot writer and tax-character bridge | Negative $157.50 TIPS indexation, $9.43 coupon, $1,000 floor redemption and explicit incomplete floor tax. EE redemption and current-accrual elections, noncash accrual, missing law, a one-cent quote difference, and duplicate maturity. |
 | `debt.test.ts` and `requiredExtra.test.ts` | Production B1 compiler and issuer/BANK writers, plus the fixed-lender extra-principal route | Separate borrowers and accounts, $71.23 purchase, $11.15 linked refund, $3.04 interest, $22.05 actual card settlement against $30 due, $60.05 HELOC draw, $101.41 student installments, and $100 required before $0.37 extra. A BANK withdrawal, later cash, and a one-cent lender change preserve the appropriate posted prefix. |
 | `payroll.test.ts` | Signed employer, Section 125 and FSA original providers, canonical payroll and annual tax participants, reference and summary | $983.27 gross, $116.98 elected premium with $158.02 employer subsidy, $33.81 FSA salary reduction, $71.19 withholding. The composed deposit is $761.29. Separate zero, missing wage law and balanced one-cent false-final cases preserve the relevant cash and funding boundaries. |
-| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The premature-publication case retains January's $1,040.22 joint BANK balance and rejects February's deposit. The repaired cases await exact-head CI. |
+| `health.test.ts` | Selected C3 application cash route, independent plan, invoice and BANK, reference, summary, selected worker and archive | The elected-case oracles specify a $23.07 restricted employer grant, $83.28 medical payment and $70.19 reimbursement credited against expense. The closeout cohort authors a fully reimbursed $70.19 expense and an expected $228.38 forfeiture. The premature-publication case retains January's $1,040.22 joint BANK balance and rejects February's deposit. |
 | `premiums.test.ts` | Explicit standalone Medicare and C1 after-tax attachments beside a sourced SSA payment, real scheduler and warm replay | Zero-net SSA still recognizes the $91.37 deduction. The other member's $41.23 BANK Medicare payment and the $37.83 after-tax health premium use distinct claims. Settlement consumes cash without recognizing expense again. |
 | `retirementCash.test.ts` | Readiness of the opt-in, cash-only IRA adapter | Optimized execution moves $131.27 between owned accounts without adding statement income or household net worth. The frozen reference leaves the transfer unselected. Retirement tax and RMD satisfaction remain incomplete. |
 | `replayWorker.test.ts` | Production worker message handler in fresh child processes, independently installed synthetic publishers | Baseline benefits, Treasury and debt results. Transported selected-month evidence for A1/B2. The C3 repair covers both January and February selection. Unregistered originals, stale BANK permission in warm/cold archive, and EE or clinic withdrawal during the projected callback. |
@@ -58,7 +59,7 @@ the reference state and journal at the same opening and horizon.
 
 | Route | Source and dispatch evidence | Exact readiness result |
 | --- | --- | --- |
-| Opt-in IRA CASH | `retirementCash/index.ts:166–176, 320–341, 535–557` admits a v1 inline cash-only attachment. The #470 fixture supplies inline cash and approval terms with no funded RMD or raw original allocation source. The ordinary forecast compiler has no corresponding attachment. `referenceHouseholdExecution.ts:485–506, 586–604` restricts non-mixed preparation to selected B1, health, benefit and tax owners, excluding this retirement callback. | Optimized IRA $1,000 → $868.73 and member BANK $42.06 → $173.33 with one transaction and incomplete retirement tax and RMD coverage. The reference agrees with the no-attachment run in canonical state, leaving IRA $1,000 and member BANK $42.06 with no transfer or allocation. #469 and final #149 must establish supported physical A4 selection through independent reference, archive and ordinary worker release. |
+| Opt-in IRA CASH | `retirementCash/index.ts:166–176, 320–341, 535–557` admits a v1 inline cash-only attachment. The #470 fixture supplies inline cash and approval terms with no funded RMD or raw original allocation source. The ordinary forecast compiler has no corresponding attachment. `referenceHouseholdExecution.ts:485–506, 586–604` restricts non-mixed preparation to selected B1, health, benefit and tax owners, excluding this retirement callback. | Optimized IRA $1,000 → $868.73 and member BANK $42.06 → $173.33 with one transaction and incomplete retirement tax and RMD coverage. The reference agrees with the no-attachment run in canonical state, leaving IRA $1,000 and member BANK $42.06 with no transfer or allocation. The merged #469 physical A4 selection is a separate contract. Final #149 still requires real authority and ordinary worker integration for it. |
 | Legacy HELOC servicing | `helocServicing/index.ts:19–23, 211–255, 267–273` attaches the legacy source-ID participant. It derives the interest and settlement journals from issuer and BANK originals and uses the canonical D2 writers. Its registered callback owner is excluded by the same non-mixed reference filter. The merged #426 compiler instead selects `createConsumerHelocDrawParticipant` in `src/application/householdProjection.ts:258–267`, which dispatches `prepareConsumerHelocService` in `b1Shared/helocDraw.ts:132–137`. `test/d2/integrated/b1Shared/helocCompact.test.ts:228–241` independently checks the compiled route's exact reference journal and state. | One legacy issuer/BANK pair posts $11.00 service from $500.00 and $1.00 expense, reducing $1,000.00 principal to $990.00 and retaining a settlement receipt. The non-mixed reference leaves BANK $500.00 and principal $1,000.00 with zero journals and receipts. Legacy optimized detail, summary and cold terminal replay remain covered. Final #149 must resolve independent-reference coverage for any combined route that still consumes this legacy attachment. |
 
 The paired results establish reference selection limits for these fixtures.
@@ -68,11 +69,11 @@ publisher gate and #120 UAT remain open dependencies of final S8-5B.
 
 ## C2 session readiness
 
-| Boundary | Reproducible source location at the audit baseline | Result |
+| Boundary | Reproducible source location on the #482 integration base | Result |
 | --- | --- | --- |
 | Ordinary setup | `ui/PersonalFinanceApp.tsx:1104–1124`, the `setHouseholdExecution` callback for forecast setup | The session stores dated settings, cash and investment owners, profiles, retirement bindings and optional contention policy. It supplies no `benefitSources.mixedMedicare`. |
 | Request producer | `ui/forecast/useInteractiveForecast.ts:60–76`, `effectiveConfiguration` and the baseline submission | The hook combines that configuration with session settings, calls `createHouseholdForecastRequest`, and forwards the resulting request. Neither the descriptor inventory nor a route-scope reference is constructed here. |
-| Compiler and selection | `src/application/householdProjection.ts:146–148, 315–335`, `createHouseholdForecastRequest` and `forecastExecutable` | Explicit `benefitSources` passes through to the compiler. `createMixedMedicareRouteParticipant` is reached only for an explicit `mixedMedicare` selection. |
+| Compiler and selection | `src/application/householdProjection.ts:170,395`, `createHouseholdForecastRequest` and `forecastExecutable` | Explicit `benefitSources` passes through to the compiler. `createMixedMedicareRouteParticipant` is reached only for an explicit `mixedMedicare` selection. |
 | Opt-in cold worker | `test/d2/integrated/medicareRoutes/mixedPortableWorker.ts:22–74, 103–120` | A separate test process authors originals, installs the publishers and publishes the run's month inventory before restoring the transported evidence. This is an opt-in composition test. |
 
 `medicareReadiness.test.ts` installs a matching source inventory and compares
@@ -88,27 +89,7 @@ The other merged source APIs can be tested with an explicit caller selection
 at the production application/worker boundary. Such a test establishes only
 the entry point and release it actually invokes.
 
-## CI repair after run 51619631275
-
-At `b8a2e9e7e5540f71b8505bba9093dc076ef86c3d`, the verification plan,
-typecheck and shards 1, 2, 3, 5 and 6 passed. Shard 4 failed the two elected
-health horizons and both selected-month worker cases. Reviewer artifact
-`17782617234` reported `Evidence predates its source as-of`. The February
-settlement qualifier received January 2025 publication stamps for a December
-2025 employer grant.
-
-The Cedar cash publisher now authors distinct publication records for the
-plan, covered member, plan limit, medical receipt, BANK destination,
-adjudication, reimbursement approval and complete history. It stamps the
-original employer grant with its December publication and availability
-instants. Opening, payment, deposit and closeout keep their actual economic
-dates. The negative pins a grant history stamp one day before its unchanged
-as-of and checks the retained January journal, restricted balance and BANK
-prefix. Fresh-worker selection checks both month indexes and rejects clinic
-withdrawal during the final projected callback.
-
-The audited local verifier returned SKIP for `health.test.ts` because Node 22
-was unavailable. No local tests ran. The new head requires independent CI.
+## Tax coverage and source chronology
 
 Both elected health cohorts author New York and NYC residence and annual
 married-joint filing. The verified 2026 federal catalog requires the
@@ -127,32 +108,12 @@ In the partial reimbursement cohort, $13.09 of unreimbursed expense separately
 keeps FSA cash coverage incomplete. The fully reimbursed closeout cohort
 expects complete FSA cash coverage with tax-affected outputs still incomplete.
 
-## Pension source-byte blocker for final #149
+## Pension publisher frontier and source growth
 
-`growth.test.ts` asserts the existing 2.5× limit for both `returnedBytes`
-and `immutableBytesRead`, per pension publisher role across baseline, cold archive
-restore and warm reobservation. The 1/12/24 cash oracles and journal, archive
-and worker transport bounds remain in the same test. A failure reports the
-12-month and 24-month measurements for each affected role and phase.
-
-The production observer at
-`src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.ts:71–88`
-asks all four publishers for the complete run-horizon inventories before it
-checks the existing capture. Period preparation calls `readSelection` again
-at lines 167–176 and 219–225. Each positive BANK posting goes through the
-registered original authority at lines 54–64 and 259–265, which calls the
-same full-book observer. The BANK confirmations and unpaid installment
-history each carry one row per month. A full book returned for each monthly
-preparation or posting therefore has quadratic total source-byte growth even
-when the admitted book and its digest are reused.
-
-Run `51637870703` at `35c8e582205e6464ee470b9387c30a2ff626cea4`
-completed with unit shards 1 and 4 failing. Verification plan, typecheck and
-unit shards 2, 3, 5 and 6 passed. Artifact `17789577304` records all twelve
-growth failures across both byte metrics and both publishers in baseline,
-cold and warm paths. The baseline measurements are below.
-The fresh February worker case withdraws the pension history publisher during
-the projected notification and checks that the final result contains no detail.
+The historical full-book contract returned every BANK confirmation and
+history installment on each read. In run `51637870703`, all twelve
+BANK/history byte assertions across baseline, cold and warm phases failed.
+Artifact `17789577304` records these baseline measurements.
 
 | Baseline publisher and metric | 12 months | 24 months | Growth |
 | --- | ---: | ---: | ---: |
@@ -161,80 +122,38 @@ the projected notification and checks that the final result contains no detail.
 | History `returnedBytes` | 702,039 | 2,260,167 | 3.219× |
 | History `immutableBytesRead` | 611,658 | 2,085,174 | 3.410× |
 
-`PENSION_SOURCE_BOOK_AMPLIFICATION` requires a production contract change.
-`pensionOriginalBinding/types.ts` queries by role, entitlement and full run
-scope. It provides no occurrence, segment or frontier query. `observeBook`
-requires exactly one original in each returned inventory and rechecks the
-run-wide pins against fresh replies. `pensionOriginalBinding/index.ts:117–168`
-requires full-horizon publication coverage, reconciles every required earlier
-installment from commencement and qualifies payments from the supplied BANK
-confirmations. A segment cannot carry that meaning under the existing API.
+The Cedar publishers now opt into `pension-publisher-frontier/v2`. The
+BANK and installment-history ports retain their complete original books
+from commencement through the observed cutoff. Each supplies a complete
+cold seed, an indexed reply for the addressed installment, and a frontier
+binding its current inventory and revision ledger to the run. The fixture
+counts complete seeds, returned envelopes and immutable evidence on every
+call, including repeated frontiers and installment rows. A fresh child
+process tests genuine publisher-cold admission separately from the
+archive-cache miss in the same process. Warm and in-process cold restore
+still exercise the original measurement paths. All original 2.5× bounds
+continue to apply, including archive, retained proofs and worker transport.
 
-Under #149, the pension production writer needs to version the
-`pensionOriginalBinding/types.ts` publisher contract and change the binder in
-`index.ts` and `household.ts` to consume it. BANK must offer independently
-authenticated, versioned per-occurrence confirmations. History must offer
-versioned, bounded installment ranges with a publisher-owned frontier proving
-complete coverage from commencement through the selected cutoff, including
-no-payment periods, competing originals, revisions and withdrawals. The
-frontier must bind each occurrence or range to its publisher, entitlement,
-member, version, date interval and full run observation scope. Distinct
-originals and economic occurrence identities remain addressable in replay.
+The negative cases exercise unavailable frontier ports, BANK supersession
+and history withdrawal after admission, observed history withdrawal at
+fresh-worker final release, and a one-cent, wrong-owner or missing
+installment observation after a valid January posting. Real institutional
+pension and BANK publishers still need independent authentication,
+complete histories, and live revision and withdrawal support for final
+#149. ADR-023 governs validity at each publisher observation.
 
-At initial admission, reconcile the complete chronological inventory once.
-At canonical posting, independently read the addressed occurrence and current
-frontiers before and after staging where required. At each outward release,
-observe fresh publisher frontiers that bind the complete committed history,
-including terminal-only occurrences. A changed frontier requires bounded
-authenticated reconciliation or a fail-closed result. A missing, late,
-amended or withdrawn original or a changed last installment must invalidate
-the affected candidate or outward evidence when observed at its publisher.
-Retain the actual gross/net/withholding, ownership, tax, claims and idempotency
-identities through optimized/reference execution, warm and cold replay and
-worker release. Verify both total source-byte metrics against the existing
-2.5× limit using actual publisher replies. The contract requires production
-publisher and consumer changes even if an in-process test can reuse one
-immutable object. Final observation follows ADR-023's separate publisher
-observations at their respective read instants.
+## Composed FSA and Treasury admission
 
-## Combined FSA and Treasury admission blocker for #149
-
-Shard 1 artifact `17789508355` from the same run records
-`FSA_CASH_RUN_SCOPE_INVALID` for direct and fresh-worker combined admission.
-The Cedar FSA publisher binds both inventory and frontier replies to the
-original household, two-member roster, full authored model and exact run
-scope. The source qualification test checks the coordinates on the forecast
-request, qualifies that exact inventory, and rejects the same source address
-on an unrelated run.
-
-Both `compileHouseholdKernelForRun` and the baseline worker first qualify
-FSA against the full model in `src/application/householdProjection.ts:849–850,
-1253–1257`. The shared compiler then removes the selected TIPS and EE
-Investments from its legacy-domain view
-(`src/application/compiler/householdProjection.ts:344–348`). The unmodified
-FSA binding reaches `hasDomainMechanics`, which calls
-`selectedHealthPolicyOwnership` on that filtered model
-(`src/application/compiler/domainMechanics.ts:39–43`). The ownership lookup
-checks the complete model fingerprint
-(`src/application/compiler/healthSources.ts:245–249`) and rejects the different
-view before any writer posts. Reissuing the inventory for the filtered view
-would fail the earlier full-model qualification. Removing the Treasury
-selection also changes the dated opening route. The ordinary liability
-compiler rejects the resulting retrospective balances, and B1 historical
-mode rejects selected FSA.
-
-The production owner needs to carry full-model-validated health policy
-ownership into the legacy-domain view while preserving B2's exclusive
-ownership of selected lots. The same compiler is used during cold model
-requalification (`src/application/householdProjection.ts:407–411`). The worker
-reobserves admitted sources on both sides of the projected callback and before
-releasing monthly detail (`ui/forecast/execute.ts:68–82,179–186`). The full
-combined financial test retains its literal BANK, liability, position and
-settlement oracles. Replay and the two fresh-worker months are independently
-runnable and still require an admitted full baseline. After production repair,
-the replay test checks that later FSA inventory withdrawal invalidates warm and
-cold access. The separate health and pension cohort retains its fresh-worker
-withdrawal evidence.
+The former `FSA_CASH_RUN_SCOPE_INVALID` failure arose when the legacy
+domain compiler used the Treasury-filtered model to requalify a source
+bound to the complete model. #482 hands the validated health ownership
+into that compiler view and preserves the Treasury writer's exclusive
+ownership of selected lots. The Cedar publisher still binds the exact
+two-member roster, complete model, run and cutoff. Elected and no-election
+cases assert actual combined closing BANK and restricted state. The invalid
+grant-history case checks February rollback with the January BANK, Treasury
+and FSA prefix. Replay and separately registered workers exercise both
+months and observed source withdrawal.
 
 ## #470 continuation evidence
 
@@ -256,14 +175,16 @@ after admission invalidates both replay paths. A withdrawal during fresh
 monthly worker progress produces an error with no financial detail, while
 withdrawal before baseline yields an unavailable forecast.
 
-| Original acceptance | Checkpoint disposition |
-| --- | --- |
-| 1–2 | The composed case and separate source cohorts assert actual postings with synthetic literal cents. Signed payroll, standalone premiums and required-before-extra remain separate supported routes. Unified ordinary authoring and a single worker route covering all of these remain open. |
-| 3 | Existing scarcity, order, one-cent rollback and source negatives remain, with new no-election and current-accrual release cases. |
-| 4 | Selected paths assert independent reference, cold/warm replay and worker outcomes. Ordinary C2 selection, physical A4 from #469 and the legacy HELOC reference gap remain open. |
-| 5 | The 1/12/24 pension and separate legacy HELOC measurements remain. Pension BANK/history proportionality is blocked by the production source contract above. |
-| 6–7 | The change is scoped to this test subtree on draft PR #473. The bounded verifier returned SKIP because Node 22 was unavailable. Exact-head CI and financial review are pending. |
+## Final #149 gates
 
-Unsupported tax law, recurring RMD issuer #350 and #120 UAT remain separate
-gates. The pension byte assertions and full original histories remain part of
-the draft's acceptance evidence.
+Ordinary C2 selection and worker registration, real institutional pension
+and BANK authority, recurring funded RMD #350, and PM UAT #120 remain open.
+C1 signed payroll and private premiums, and the explicit standalone
+Medicare BANK route, have separate production-kernel witnesses. They still
+need a common ordinary-session producer and complete annual law for this
+household. The conditional lifecycle routes merged in #469 have separate
+fixtures and external authority requirements. The legacy HELOC reference
+limit applies to the legacy attachment described above.
+
+LOCAL_VERIFICATION=PAUSED_BY_PM. GitHub Actions supplies software verification.
+Independent financial review and PM acceptance remain required.

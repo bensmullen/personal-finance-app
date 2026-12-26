@@ -1,5 +1,6 @@
 import { canonicalSerialize, runId } from "../../../../../src/simulation/run.js";
-import { registerHouseholdPensionOriginals } from "../../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { registerHouseholdPensionOriginals,
+  type HouseholdPensionSelection } from "../../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { pensionInventoryDigest, pensionOriginalDigest, pensionPublisherFrontierVersion, type PensionFrontierProvider,
   type PensionFrontierQuery, type PensionFrontierRole, type PensionIdentity, type PensionOriginalInventory,
   type PensionOriginalPayloads, type PensionOriginalPublication, type PensionOriginalQuery, type PensionPublisherFrontier,
@@ -74,7 +75,7 @@ export function installPension(key: string, run: string, months: number,
       status: "active", publishedAt: observed, knownAt: observed, eventPeriod, source: source(role),
       payload: payloads[role] } as PensionOriginalPublication);
   });
-  const control: { missing?: PensionOriginalRole } = {};
+  const control: { missing?: PensionOriginalRole; secondInstallment?: "bank_cent" | "bank_owner" | "history_missing" } = {};
   const runScope = { runId: run, scenarioId: family.scenario, asOf: at(end), dataCutoff: at(end), horizon: eventPeriod };
   const inventory = (original: PensionOriginalPublication): PensionOriginalInventory => ({
     query: { role: original.role, householdId: family.household, entitlementId: pensionEntitlement,
@@ -91,7 +92,8 @@ export function installPension(key: string, run: string, months: number,
     } };
   });
   type Installment<R extends PensionFrontierRole> = NonNullable<ReturnType<PensionFrontierProvider<R>["readInstallment"]>>["record"];
-  function indexed<R extends PensionFrontierRole>(role: R, records: readonly NonNullable<Installment<R>>[]) {
+  function indexed<R extends PensionFrontierRole>(role: R, records: readonly NonNullable<Installment<R>>[],
+    observe: (record: NonNullable<Installment<R>>) => Installment<R> | undefined) {
     const original = publications.find(row => row.role === role)!;
     const initial = inventory(original);
     const scope = canonicalSerialize(initial.query);
@@ -117,9 +119,12 @@ export function installPension(key: string, run: string, months: number,
       },
       readInstallment(query) {
         const { effectiveAt, recipientPersonId, claimId: requestedClaim, ...scopeQuery } = query;
-        if (!valid(scopeQuery) || recipientPersonId !== family.retiree || requestedClaim !== claimId(effectiveAt))
+        if (!valid(scopeQuery) || current.revisions.length > 0 ||
+            recipientPersonId !== family.retiree || requestedClaim !== claimId(effectiveAt))
           return counter.read(`pension:${role}`, undefined, [], "installments");
-        const record = byDay.get(effectiveAt) ?? null;
+        const originalRecord = byDay.get(effectiveAt);
+        const record = originalRecord === undefined ? null : observe(originalRecord);
+        if (record === undefined) return counter.read(`pension:${role}`, undefined, [], "installments");
         const reply = { query, frontier, record };
         return counter.read(`pension:${role}`, reply, record === null ? [frontier] : [frontier, record], "installments");
       },
@@ -132,15 +137,24 @@ export function installPension(key: string, run: string, months: number,
       frontier = makeFrontier();
     } };
   }
-  const credit = indexed("bank", payloads.bank.confirmations);
-  const history = indexed("history", payloads.history.installments);
+  // Fault injection changes only the live observation at the addressed
+  // occurrence. Complete seed books retain their independently authored rows.
+  const credit = indexed("bank", payloads.bank.confirmations, record => {
+    if (record.effectiveAt === paymentDates[1]) {
+      if (control.secondInstallment === "bank_cent") return { ...record, net: record.net.plus(money("0.01")) };
+      if (control.secondInstallment === "bank_owner") return { ...record, recipientPersonId: family.worker };
+    }
+    return record;
+  });
+  const history = indexed("history", payloads.history.installments, record =>
+    control.secondInstallment === "history_missing" && record.effectiveAt === paymentDates[1] ? undefined : record);
   registerHouseholdPensionOriginals(providers, installFrontiers ? { bank: credit.port, history: history.port } : undefined);
   const address = bank.route("pension-credits", family.retiree, family.checking, "credit");
   return { control, reviseBank: credit.revise, reviseHistory: history.revise,
     selection: { sourceProtocol: pensionPublisherFrontierVersion, bankPublisherId: address.publisherId, bankSourceId: address.sourceId,
     claim: { identity, pins: publications.map(original => ({ role: original.role, publisherId: original.publisherId,
       sourceId: original.sourceId, sourceVersion: original.version, originalId: original.originalId,
-      digest: pensionOriginalDigest(original) })) } } };
+      digest: pensionOriginalDigest(original) })) } } satisfies HouseholdPensionSelection["claims"][number] };
 }
 
 /** Reuse the existing original-book API with new amounts and route elections.
