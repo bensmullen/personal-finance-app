@@ -122,7 +122,7 @@ function readAdmission(publisherId: string, sourceId: string, context: Household
   try {
     fetched = provider.readOriginals(query);
   } catch (error) {
-    if (!checkedDebit) throw error;
+    if (!checkedDebit && regularIraDebit === undefined) throw error;
     need(false);
   }
   need(fetched !== undefined);

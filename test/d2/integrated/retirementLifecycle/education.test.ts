@@ -9,7 +9,7 @@ import { calculationFingerprint } from "../../../../src/application/interactiveF
 import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { domainId } from "../../../../src/identity/index.js";
-import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically,
+import { createAuthoritativeState, applyEducationCashAtomically, applyEducationRothAtomically, applyIraConversionAtomically,
   observeAuthoritativeSourceHistory } from "../../../../src/state/index.js";
 import { civilDate, instant } from "../../../../src/time/index.js";
 import { createObligation } from "../../../../src/semantics/index.js";
@@ -25,6 +25,7 @@ import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { replace } from "../../education/529/distributionOriginalBinding/fixtures.js";
 import { fixture as createKernel, uuid } from "../retirementCash/scenario.js";
+import { publishRegularIra, regularIraBankBooks, regularIraBooks } from "./conversionFixture.js";
 import { bank, cashAfterRoth, cashBeforeRoth, cashBooks, child, educationCashAfterRothModel, holding, laterTrusteeTransfer, parent,
   roth, rothBooks, sibling, siblingRoth, source, trusteeTransfer, withdrawal } from "./educationFixture.js";
 
@@ -220,6 +221,55 @@ describe("Independently sourced 529 physical lifecycle", () => {
       });
       expect(() => observeAuthoritativeSourceHistory(state, f.context)).not.toThrow();
     } finally { rothBooks.delete(f.context.runId); }
+  });
+
+  it.each([
+    { name: "exact remaining room", gross: "100.02", annualMaximum: "500.07", compensationMaximum: "450.03" },
+    { name: "one cent over compensation room", gross: "100.03", annualMaximum: "500.07", compensationMaximum: "450.03",
+      failure: /IRA_REGULAR_CAPACITY_INSUFFICIENT/ },
+    { name: "one cent over annual room", gross: "100.03", annualMaximum: "450.03", compensationMaximum: "500.07",
+      failure: /IRA_REGULAR_CAPACITY_INSUFFICIENT/ },
+    { name: "omitted canonical 529 use", gross: "100.02", annualMaximum: "500.07", compensationMaximum: "450.03",
+      omitHistory: true, failure: /canonical person-year IRA use/ },
+  ])("reconciles a posted 529 transfer before regular BANK funding with $name", ({ gross, annualMaximum, compensationMaximum, omitHistory, failure }) => {
+    const { document, f, selection } = trusteeTransfer(1, false);
+    const { context } = f, { identity, event } = selection.binding;
+    const childBank = domainId("account", uuid(370)), traditional = domainId("account", uuid(371));
+    const opening = createAuthoritativeState({ ...f.state, accounts: { ...f.state.accounts,
+      [childBank]: { id: childBank, ownerId: child, kind: "checking", cash: money("150.03") },
+      [traditional]: { id: traditional, ownerId: child, kind: "retirement", cash: money("0") },
+    } });
+    rothBooks.set(context.runId, document.ports);
+    try {
+      applyEducationRothAtomically(opening, selection, context);
+      const committed = canonicalSerialize(opening);
+      const { contribution } = publishRegularIra(context, {
+        householdId: identity.householdId, personId: child, bank: childBank, destinationAccountId: traditional,
+        effectiveAt: "2026-01-20", sourceCashBefore: "150.03", destinationCashBefore: "0",
+        gross, annualMaximum, compensationMaximum, usage: omitHistory ? [] : [{
+          operationId: event.operationId, accountId: roth, effectiveAt: event.effectiveAt,
+          character: "education_529_roth_transfer", amount: money("350.01"),
+        }],
+      });
+      if (failure !== undefined) {
+        expect(() => applyIraConversionAtomically(opening, contribution, context)).toThrow(failure);
+        expect(canonicalSerialize(opening)).toBe(committed);
+        return;
+      }
+      applyIraConversionAtomically(opening, contribution, context);
+      expect(opening.accounts[childBank]!.cash).toEqual(money("50.01"));
+      expect(opening.accounts[traditional]!.cash).toEqual(money("100.02"));
+      expect(opening.accounts[roth]!.cash).toEqual(money("450.03"));
+      expect(opening.contributions?.[contribution.operationId]?.buckets).toMatchObject([
+        { identity: `person:${child}:ira_shared:2026`, amount: money("100.02"), remainingBefore: money("100.02") },
+        { identity: `person:${child}:ira_compensation:2026`, amount: money("100.02"), remainingBefore: money("100.02") },
+      ]);
+      expect(() => observeAuthoritativeSourceHistory(opening, context)).not.toThrow();
+    } finally {
+      rothBooks.delete(context.runId);
+      regularIraBankBooks.delete(context.runId);
+      regularIraBooks.delete(context.runId);
+    }
   });
 
   it("reconciles a trustee transfer before a later cash distribution from the same plan", () => {

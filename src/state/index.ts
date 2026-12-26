@@ -5161,7 +5161,7 @@ export function applyIraConversionAtomically(state: AuthoritativeState, selectio
   checkIraConversionOpening(state, observation);
   const r: D2PostingRegistration = { kind: "ira_conversion_original", role: "original", operationId: selection.operationId,
     householdId: domainId("household", selection.householdId), personId: domainId("person", selection.personId),
-    bankAccountId: domainId("account", selection.destinationAccountId), conversion };
+    bankAccountId: domainId("account", conversion.regularCapacity === undefined ? selection.destinationAccountId : selection.sourceAccountId), conversion };
   const tx = iraConversionTransaction(conversion), opening = cloneAuthoritativeState(state);
   const contribution = iraNondeductibleContribution(conversion);
   if (contribution !== undefined) {
@@ -5180,7 +5180,9 @@ function validateIraConversionPosting(state: AuthoritativeState, proof: D2Posted
   r: Extract<D2PostingRegistration, { readonly kind: "ira_conversion_original" }>): void {
   const { selection } = r.conversion, source = state.accounts[selection.sourceAccountId], destination = state.accounts[selection.destinationAccountId];
   if (r.nativeHousehold !== undefined || r.role !== "original" || r.operationId !== selection.operationId || r.householdId !== selection.householdId ||
-      r.personId !== selection.personId || r.bankAccountId !== selection.destinationAccountId || source?.ownerId !== selection.personId ||
+      r.personId !== selection.personId ||
+      r.bankAccountId !== (r.conversion.regularCapacity === undefined ? selection.destinationAccountId : selection.sourceAccountId) ||
+      source?.ownerId !== selection.personId ||
       source.kind !== (r.conversion.regularCapacity?.bankKind ?? "retirement") || destination?.ownerId !== selection.personId || destination.kind !== "retirement" ||
       !samePaymentValue(iraConversionTransaction(r.conversion), proof.transaction) ||
       !samePaymentValue(iraNondeductibleContribution(r.conversion), state.contributions?.[r.operationId]))

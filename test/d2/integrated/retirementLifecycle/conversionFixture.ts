@@ -91,38 +91,46 @@ export function conversionModel(months = 1, publish = true) {
   return { run, book, selection, model, request };
 }
 
-export function backdoorModel(months = 1, deductible?: string) {
-  const base = conversionModel(months, false);
-  const bank = "90000000-0000-4000-8000-000000000004";
-  const { run, selection } = base;
-  const { scenarioId, householdId, personId } = selection;
+export function publishRegularIra(context: Pick<ReturnType<typeof conversionModel>["run"], "runId" | "scenarioId" |
+  "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd">,
+  { householdId, personId, bank, destinationAccountId, effectiveAt, sourceCashBefore, destinationCashBefore, gross,
+    annualMaximum, compensationMaximum, deductible, usage }: {
+    householdId: string; personId: string; bank: string; destinationAccountId: string; effectiveAt: string;
+    sourceCashBefore: string; destinationCashBefore: string; gross: string;
+    annualMaximum: string; compensationMaximum: string; deductible?: string | undefined;
+    usage: NonNullable<RegularBook["history"]["payload"]["regularUsage"]>;
+  }) {
+  const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;
+  const run = { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd };
   const operationId = "synthetic-regular-ira:contribution";
-  const event = { scenarioId, householdId, personId, sourceAccountId: bank, destinationAccountId: selection.sourceAccountId,
-    sourceFamily: "bank_cash", movement: "nondeductible_regular_contribution", effectiveAt: civilDate("2026-01-10"), operationId } as const;
+  const event = { scenarioId, householdId, personId, sourceAccountId: bank, destinationAccountId,
+    sourceFamily: "bank_cash", movement: "nondeductible_regular_contribution", effectiveAt: civilDate(effectiveAt), operationId } as const;
+  const eventAt = instant(`${effectiveAt}T00:00:00.000Z`);
   const original = <K extends ConversionRole | "compensation">(role: K, payload: IraConversionOriginal<K>["payload"]): IraConversionOriginal<K> => ({
     role, publisherId: `regular-ira-${role}`, sourceId: `${operationId}:${role}`, revisionId: "1", scope: { ...event, ...run },
-    publishedAt: instant("2026-01-10T00:00:00.000Z"), knownAt: instant("2026-01-10T00:00:00.000Z"), status: "active", payload,
+    publishedAt: eventAt, knownAt: eventAt, status: "active", payload,
   });
   const regular: RegularBook = {
     custody: original("custody", { sourceOwnerId: personId, destinationOwnerId: personId, sourceFamily: "bank_cash", bankKind: "checking",
-      destinationFamily: "traditional_ira", sourceCashBefore: money("50.01"), destinationCashBefore: money("800.20"), cash: "settled_unencumbered" }),
-    instruction: original("instruction", { authorizationId: "regular-order", claimId: "regular-deposit", gross: money("23.18"), withholding: money("0"),
+      destinationFamily: "traditional_ira", sourceCashBefore: money(sourceCashBefore), destinationCashBefore: money(destinationCashBefore), cash: "settled_unencumbered" }),
+    instruction: original("instruction", { authorizationId: "regular-order", claimId: "regular-deposit", gross: money(gross), withholding: money("0"),
       route: "own_bank_to_traditional_ira", signedBy: "regular-ira-instruction" }),
     permission: original("permission", { permission: "permitted", ruleId: "synthetic-ira-annual-rule", route: "own_bank_to_traditional_ira",
-      regularCapacity: deductible === undefined ? { treatment: "nondeductible", maximum: money("100.04") } :
-        { treatment: "partially_deductible", maximum: money("100.04"), deductibleAmount: money(deductible) } }),
-    history: original("history", { coverage: "complete_person_year_regular_ira_usage", rows: [], regularUsage: [] }),
-    compensation: original("compensation", { coverage: "complete_person_year_eligible_compensation", maximum: money("70.02"), used: money("0"),
+      regularCapacity: deductible === undefined ? { treatment: "nondeductible", maximum: money(annualMaximum) } :
+        { treatment: "partially_deductible", maximum: money(annualMaximum), deductibleAmount: money(deductible) } }),
+    history: original("history", { coverage: "complete_person_year_regular_ira_usage", rows: [], regularUsage: usage }),
+    compensation: original("compensation", { coverage: "complete_person_year_eligible_compensation", maximum: money(compensationMaximum),
+      used: usage.reduce((sum, row) => sum.plus(row.amount), money("0")),
       ruleSnapshotId: "synthetic-ira-eligible-compensation-rule" }),
   };
-  const eventAt = instant("2026-01-10T00:00:00.000Z"), bankSourceId = `${operationId}:bank`;
+  const bankSourceId = `${operationId}:bank`;
   const bankContext = { runId: run.runId, asOf: run.asOf, dataCutoff: run.dataCutoff, eventId: operationId, eventAt,
     householdId: domainId("household", householdId), personId: domainId("person", personId),
     bankAccountId: domainId("account", bank), direction: "debit" } as const;
   const debit: RegularIraBankDebit = {
     purpose: "regular_ira_contribution", runId: run.runId, scenarioId, eventId: operationId, eventAt,
-    destinationAccountId: selection.sourceAccountId, authorizationId: "regular-order", claimId: "regular-deposit",
-    gross: { amount: "23.18", currency: "USD" },
+    destinationAccountId, authorizationId: "regular-order", claimId: "regular-deposit",
+    gross: { amount: gross, currency: "USD" },
   };
   const published = { revisionId: "1", effectiveFrom: run.simulationStart, effectiveUntil: run.simulationEnd,
     publishedAt: eventAt, knownAt: eventAt, status: "active" } as const;
@@ -136,10 +144,21 @@ export function backdoorModel(months = 1, deductible?: string) {
   const bankFunding = qualifyRegularIraBankRoute(bankPublisherId, bankSourceId, bankContext, debit);
   const contribution = { ...event, originals: { custody: pin(regular.custody), instruction: pin(regular.instruction), permission: pin(regular.permission),
     history: pin(regular.history) }, compensationOriginal: pin(regular.compensation), bankFunding };
+  regularIraBooks.set(run.runId, regular);
+  return { contribution, bankContext };
+}
+
+export function backdoorModel(months = 1, deductible?: string) {
+  const base = conversionModel(months, false);
+  const { run, selection } = base;
+  const { contribution, bankContext } = publishRegularIra(run, {
+    householdId: selection.householdId, personId: selection.personId, bank: "90000000-0000-4000-8000-000000000004",
+    destinationAccountId: selection.sourceAccountId, effectiveAt: "2026-01-10", sourceCashBefore: "50.01",
+    destinationCashBefore: "800.20", gross: "23.18", annualMaximum: "100.04", compensationMaximum: "70.02", deductible, usage: [],
+  });
   const { book } = base;
   const custody: Book["custody"] = { ...book.custody, payload: { ...book.custody.payload, sourceCashBefore: money("823.38") } };
   conversionBooks.set(run.runId, { ...book, custody });
-  regularIraBooks.set(run.runId, regular);
   const conversion = { ...selection, originals: { ...selection.originals, custody: pin(custody) } };
   const request = { ...base.request, compiler: { ...base.request.compiler, iraConversionSource: conversion, iraContributionSource: contribution } };
   return { ...base, request, selection: conversion, contribution, bankContext };

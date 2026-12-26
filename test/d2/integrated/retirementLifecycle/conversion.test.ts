@@ -126,7 +126,9 @@ describe("Original direct liquid IRA conversion", () => {
       }));
       expect(() => applyIraConversionAtomically(state, contribution, context)).toThrow(/HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED/);
       regularIraBankBooks.set(run.runId, originals);
-      applyIraConversionAtomically(state, contribution, context);
+      const posted = applyIraConversionAtomically(state, contribution, context);
+      expect(state.d2PostedTransactions?.[posted.id]?.registration)
+        .toMatchObject({ bankAccountId: contribution.sourceAccountId, conversion: { selection: { bankFunding } } });
       const committed = canonicalSerialize(state);
       expect(() => applyIraConversionAtomically(state, contribution, context)).toThrow();
       expect(canonicalSerialize(state)).toBe(committed);
