@@ -87,7 +87,7 @@ describe("issue-backed roadmap traceability", () => {
     for (const id of [100, 101, 102, 105, 120, 146, 147, 148, 149]) expect(ids).toContain(id);
     for (const id of [94, 99, 103, 104]) expect(ids).not.toContain(id);
     expect(registry.stage_gates.D1_U1?.required_issue_numbers).toEqual([120]);
-    expect(registry.stage_gates.D2?.required_issue_numbers).toEqual([114, 146, 147, 148, 149, 202, 203, 204, 276, 277, 278, 279, 280, 285, 286, 331, 332, 336, 340, 348, 350, 426, 439, 453, 460, 469, 470, 478]);
+    expect(registry.stage_gates.D2?.required_issue_numbers).toEqual([114, 146, 147, 148, 149, 202, 203, 204, 276, 277, 278, 279, 280, 285, 286, 331, 332, 336, 340, 348, 350, 426, 439, 453, 460, 469, 470, 478, 483]);
     const lifecycle = registry.issues.find(row => row.issue_number === 469)!;
     expect(lifecycle.owner_stage).toBe("D2-D-retirement-IRA-529-lifecycle");
     expect(lifecycle.blocking_gate).toBe("D2");
@@ -103,6 +103,12 @@ describe("issue-backed roadmap traceability", () => {
     expect(productionSource.blocking_gate).toBe("D2");
     expect(productionSource.depends_on).toEqual([439, 453, 460, 469]);
     expect(productionSource.spec_requirement_ids).toEqual(["PFA-DET-016", "PFA-DET-019", "PFA-DET-020", "PFA-DET-021", "PFA-DET-023", "PFA-TAX-015"]);
+    const normalIntegration = registry.issues.find(row => row.issue_number === 483)!;
+    expect(normalIntegration.owner_stage).toBe("D2-D-ordinary-household-normal-worker-preUAT-integration");
+    expect(normalIntegration.blocking_gate).toBe("D2");
+    expect(normalIntegration.depends_on).toEqual([439, 453, 460, 469, 470, 478]);
+    expect(normalIntegration.spec_requirement_ids).toEqual(["PFA-DET-016", "PFA-DET-017", "PFA-DET-018", "PFA-DET-019", "PFA-DET-020", "PFA-DET-021", "PFA-DET-022", "PFA-DET-023", "PFA-TAX-015", "PFA-INS-013"]);
+    expect(registry.issues.find(row => row.issue_number === 149)?.depends_on).toContain(483);
     expect(mergedProof.depends_on).not.toContain(469);
     expect(lifecycle.depends_on).not.toContain(470);
     expect(registry.issues.find(row => row.issue_number === 149)?.depends_on).toEqual(expect.arrayContaining([469, 470]));

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-24",
+  "as_of": "2026-12-26",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -42,7 +42,8 @@
         460,
         469,
         470,
-        478
+        478,
+        483
       ]
     },
     "R11": {
@@ -445,7 +446,8 @@
         426,
         439,
         469,
-        470
+        470,
+        483
       ],
       "spec_requirement_ids": [
         "PFA-DET-015",
@@ -1503,6 +1505,32 @@
         "PFA-TAX-015"
       ],
       "scope": "After accepted #469, one production original-source integration goal: preserve full canonical household identity for FSA + B2 Treasury without double posting and provide authenticated bounded per-installment pension BANK/history with revision/withdrawal completeness through replay and final worker. Protect #470 test-only invariant, distinct #350 real RMD producer and #120 UAT; missing external issuer authority remains explicitly incomplete."
+    },
+    {
+      "issue_number": 483,
+      "owner_stage": "D2-D-ordinary-household-normal-worker-preUAT-integration",
+      "blocking_gate": "D2",
+      "depends_on": [
+        439,
+        453,
+        460,
+        469,
+        470,
+        478
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-016",
+        "PFA-DET-017",
+        "PFA-DET-018",
+        "PFA-DET-019",
+        "PFA-DET-020",
+        "PFA-DET-021",
+        "PFA-DET-022",
+        "PFA-DET-023",
+        "PFA-TAX-015",
+        "PFA-INS-013"
+      ],
+      "scope": "After independently accepted and PM-merged #470, deliver genuinely user-session authored or selected D2 household source composition, normal C2 Medicare descriptor and trusted worker release, all feasible original-backed A/B/C source-to-canonical-cash/tax/reference/replay, negative readiness, proportional source work and explicit missing real issuer/law diagnostics; final #149 acceptance, #350 real recurring funded RMD publisher and #120 PM UAT remain independent."
     }
   ],
   "legacy_open_task_reconciliation": {
