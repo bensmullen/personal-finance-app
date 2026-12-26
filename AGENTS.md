@@ -1,169 +1,92 @@
-# Personal Finance App — Agent Rules
+# Personal Finance App — Codex engineering agreement
 
-## Native-only development (PM, 2026-12-23)
+**PM decision, 2026-12-26: Native, outcome-owned implementation.** Codex owns
+ordinary engineering and architectural decisions needed to deliver the selected
+product capability. **No repo V3 hook authorization, per-file ALLOWED_PATHS,
+one-publication Stop or automatic BLOCKED for technical discoveries.**
+Historical `.codex/hooks/` and V3 issue fields are inactive and advisory
+only; the original issue's product goals, approved financial semantics,
+dependencies and explicit exclusions still matter. The active config disables
+repository hooks. Do not revive custom GF-06–09/#466, #475's native supervisor
+or a new daemon. See [operating policy](docs/development/agent-operating-policy.md).
 
-**NO CUSTOM AUTOMATION.** Use built-in Codex CLI/Goals and Code Review. GF-06–09 and #466 are PAUSED; #467 remains dormant. Check actual native config/permissions before proposing a minimal PM-approved fix; never invent a custom framework. Preserve V3, QA, receipts and PM merges. Details: operating policy.
+## Product authority and non-negotiable correctness
 
-## Authority and invariants
+Authority: [canonical financial specs](docs/spec-manifest.json), executable
+semantics, controlled capability/milestone specs, ADRs, then implementation.
+Missing real provider/issuer/legal or financial-product authority means
+**truthful INCOMPLETE or explicit PM/source-owner escalation**, never invented
+financial transactions or permissive defaults.
 
-Financial correctness, specification conformance, determinism, explainability,
-and privacy outrank implementation convenience.
+- Use exact Money, explicit units/rates/rounding and deterministic economic order.
+  Internal periods are half-open `[start,end)`; accounting postings balance
+  by currency. No double income/expense recognition, household-owned transfer
+  gains, overlapping holdings/containers or uncommitted-state mutations.
+- Verify source owners, current authorization, withdrawals/revisions, BANK
+  settlement, annual capacity, tax characterization, optimized/reference
+  agreement, cold replay, registered workers and final outward release.
+  Test real positive and negative branches, including zero/no-election, one
+  cent, failed commit and invalid source. Never treat modeled forecast entries
+  as authenticated posted transactions.
+- Preserve privacy, accessibility, security, idempotency, provenance and
+  bounded 1/12/24-period source/serialization growth. Do not duplicate large
+  original books or leak sensitive financial data.
+- No test/golden weakening, source/law fabrication, new secrets or broad
+  production privilege to make CI green.
 
-Authority order:
-1. Canonical financial specification
-2. Executable financial semantics
-3. Relevant capability specification
-4. Relevant milestone/vertical-slice specification
-5. ADRs
-6. Executable implementation
-7. Generated artifacts
+## Ownership and autonomy
 
-Dependencies point inward:
+Take one **open original GitHub issue or approved product objective** and its
+existing feature branch/PR. Treat previously listed `ALLOWED_PATHS` as
+orientation, not a hard write gate. Make required changes to callers, types,
+tests, architecture and documentation across the affected codebase without
+requesting another per-file grant. Search relevant [navigation](docs/development/repository-navigation.md)
+and applicable nested `AGENTS.md`, not the entire policy/archive history.
 
-UI → application/slice → simulation → engine modules → values/time/identity
+Codex handles ordinary defects, refactoring, CI failures, integration
+adjustments and technically resolvable questions **without PM intervention**.
+Keep working through the capability, including material sibling branches and
+review feedback; a published checkpoint is NOT task completion. Request PM
+input only for a new consequential product/financial/tax/legal decision,
+unavailable authenticated outside authority, security/privacy risk, or a
+genuine competing writer/ownership conflict. Technical uncertainty is research
+and implementation work, not a PM-level blocker.
 
-Universal financial constraints:
-- never use JavaScript floating point for authoritative money;
-- keep rates, units, bases, periods, and rounding explicit;
-- internal periods are half-open `[start, end)`;
-- identical deterministic inputs produce identical observable results;
-- primitives must not invent funding, borrowing, transfers, sales, or overdrafts;
-- failed/uncommitted execution cannot mutate committed state;
-- economic precedence cannot come from incidental iteration/module/call order;
-- every posted transaction balances by currency;
-- settlement cannot re-recognize underlying income/expense;
-- internal owned-account transfers preserve consolidated net worth;
-- do not double-count account containers and their underlying holdings;
-- do not replicate large identical immutable catalogs, proofs, snapshots, or
-  diagnostic content across periods/entities/transport records or storage;
-  instead use canonical content plus scoped, validated references or safe
-  aggregation while preserving every distinct occurrence and source identity;
-- preserve stable identity, idempotency, provenance, and observed-vs-modeled boundaries;
-- never commit real personal financial data, secrets, or diagnostic artifacts containing them.
+**One active writer per Git branch/worktree.** Parallel tasks use distinct
+branches; coordinate shared interfaces and do not change another active
+writer's work without coordination. Preserve existing worktrees and commits.
+Never reset/clean around ambiguous state, force-push, modify `main` directly,
+merge PRs, delete branches, alter protections or run unapproved deployments.
+The PM owns priorities, UAT, consequential financial decisions and ALL merges.
 
-## Read applicable guidance only
+## Work, GitHub CI and finish condition
 
-Read the applicable [operating procedures](docs/development/agent-operating-policy.md).
+1. Establish the actual existing branch/worktree and clean or preserved
+   starting state; do not silently switch or overwrite an active writer.
+2. Implement the complete capability with reasonable technical judgment.
+   Commit/push to its authorized PR branch and continue, **not Stop**.
+3. Observe **the new exact-head GitHub Actions selected CI** (including
+   verification plan, all selected unit/E2E shards and aggregate), retrieve
+   diagnostics for every failure, repair within the same task and recheck new
+   heads. Use bounded 1–2 minute checks rather than expensive continuous
+   reasoning/polling. Managed Code Review can supplement independent QA.
+4. Finish when all feasible authorized implementation is present, full
+   selected exact-head CI is green and remaining external limitations are
+   accurately documented. Green CI alone does not imply financial acceptance.
+   Return exact PR head/run and independent QA gaps. Do not merge.
 
-- Implementation: operating procedures' authorization, discipline, completion
-  and publication sections, current task issue and ancestor `AGENTS.md` files.
-- Discovery: [repository navigation](docs/development/repository-navigation.md),
-  then [spec manifest](docs/spec-manifest.json) and the relevant capability row.
-- Handoff/blocker/audit: [handoff policy](docs/development/handoff-authoring-policy.md),
-  [learning policy](docs/development/agent-learning-policy.md) and applicable
-  [active lessons](docs/development/agent-lessons.json).
-- Verification: [verification policy](docs/development/verification-policy.md).
-- Allocation: [milestone policy](docs/development/milestone-issue-policy.md).
-- Bootstrap/recovery: operating procedures' Git and operator sections plus
-  actual operator evidence.
+**PM pause on Codex local verification remains active.** No local Node probe,
+typecheck, tests, builds, validators, benchmarks, E2E, servers, installers or
+alternative runners until PM expressly reauthorizes. Read-only source/Git
+checks are allowed; GitHub CI owns software verification.
 
-Read subtree guidance before editing even from a root-launched session; do not
-assume it was auto-loaded. It cannot expand scope or override safety. Navigation
-and graphs are advice, not authority or completeness. The offline navigation
-check measures checked-in bytes/links, not effective native configuration or
-sandbox delivery; it creates no model-turn or operator-preflight requirement.
+Read [learning policy](docs/development/agent-learning-policy.md) and
+[milestone policy](docs/development/milestone-issue-policy.md) for
+reviewed process learning and accepted milestone dependencies.
 
-## PFM task authorization
-
-Codex mutation requires `PFM_TASK_V3`; read-only questions do not. Prefer
-`PFM_TASK_ISSUE: <issue-number>` for the complete current open issue. Required
-fields are `TASK_KIND`, `TARGET_BRANCH`, `DEPENDENCY_POLICY`, `ALLOWED_PATHS`,
-`OBJECTIVE`, `ACCEPTANCE`; semantic guidance needs no extra machine markers.
-
-Before implementation the branch already equals `TARGET_BRANCH`. Use
-`apply_patch`, change only allowed paths (including untracked/cumulative diff),
-and preserve locked dependencies. Product/repair grants cannot authorize
-`AGENTS.md`, `.agents/`, `.codex/`, `.github/workflows/`, `tools/codex/`,
-`tools/ci/`, `docs/development/handoff-authoring-policy.md`,
-`docs/development/verification-policy.md` or `docs/development/agent-*`.
-These require framework ownership. Subagents remain disabled by default.
-
-An accepted prompt prepares a non-owning receipt; first admitted mutation claims
-the exclusive writer. Preserve receipts and local work. Never bypass hooks,
-delete receipts, reset/clean or force-push around a blocker.
-
-ChatGPT may make explicitly requested narrow docs/spec/governance/bounded-CI
-changes in reviewable `agent/` PRs; substantial application/engine work belongs
-to Codex. PM controls priorities, scope, financial/product decisions and merges.
-The live issue owns the grant; the register owns delivery allocation; canonical
-specs/roadmap own meaning and commitments. Reviewers amend Level-1 paths on
-the same issue between closed sessions. Re-fetch and parser-validate before
-fresh dispatch. Preserve the active grant.
-
-## Git bootstrap and shared state
-
-Bootstrap and branch switching are operator-owned, before Codex's turn. Use the
-merged bootstrap helper's `new` or `resume` procedure, preserving divergent or
-unpublished work. GitHub-ready is not worktree-ready: require actual operator
-`PR_WORKTREE_READY` and receipt evidence, never infer readiness from a fetch.
-Active/foreign/ambiguous receipts need governed diagnosis, not another writer.
-
-## Implementation discipline
-
-Use the smallest change fully satisfying acceptance. Equivalent in-grant
-technical choices need no new approval when meaning, trust, observable
-contracts, resource/order and negative/replay guarantees remain intact. Record
-material tradeoffs. Escalate real contradictions, missing paths, ownership or
-independent evidence; missing implementation alone is not an external decision.
-Never invent financial semantics or weaken financial/golden/negative tests.
-
-## First-blocker prevention and reviewer handoff
-
-Cross-cutting changes require original evaluator/source → every material branch
-→ selected writer/posting → state/archive/replay → final application/worker/
-callback release review, including reference execution, zero/no-election,
-warm/cold, negative and fixture/manual callers. Check serialized growth, not
-only object sharing. After the first BLOCKED/LOOKUP_REQUIRED, the reviewer
-resolves all confirmed sibling contract gaps together on the original issue
-before retry. Follow the detailed handoff policy; no blanket census for small
-tasks or relaxation of source/permission boundaries.
-
-## PM pause — no Codex local verification (2026-12-25)
-
-**PAUSED until PM reauthorizes:** Codex must not attempt local verification
-or Node discovery, including the bounded launcher, Node diagnostic, typecheck,
-tests, builds, validators, E2E, benchmarks, servers, installs or wrappers.
-No retries of earlier SKIP or consumption of verifier slots. Disclose existing
-FAIL evidence; report `LOCAL_VERIFICATION=PAUSED_BY_PM`, never PASS/SKIP.
-GitHub Actions and independent financial QA retain verification authority.
-
-**Read-only operator Git/worktree/receipt/live-V3 `PREFLIGHT_OK` is still
-mandatory**, not a local software test. Static source inspection is allowed.
-No test, original-source, hook/receipt, CI or merge safeguards are waived.
-
-**Custom CI continuation is PAUSED.** Preserve #467 but do not opt in tasks or run #466's pilot. AL-003 is retired as a universal process lesson; do not interpret that retirement as an autonomous CI-loop grant. Until #475 native qualification is accepted, merged, and live-probed and an ORIGINAL V3 explicitly opts in, the existing hook's one-publication Stop and ChatGPT-owned exact-head CI repair handoff still apply. Do not rebuild Goals.
-
-## Completion contract
-
-End with `TASK_STATUS: COMPLETE` and `ACCEPTANCE_STATUS: SATISFIED`, or
-`TASK_STATUS: BLOCKED` plus specific `BLOCKER`/`LOOKUP_REQUIRED`. COMPLETE
-requires an implementation commit, authorized cumulative diff, clean worktree,
-preserved dependency policy and HEAD matching its correct origin upstream.
-BLOCKED preserves authorized partial work through the governed clean published
-checkpoint. If an opted-in native Goal cannot safely publish a repair,
-preserve the local work and receipt for operator recovery.
-
-## Git publication
-
-Push only the authorized feature branch to the approved repository, never main
-or with force/delete semantics. PR creation names that branch and base main.
-GitHub CLI is publication-only for non-opted-in tasks. The existing Stop closes
-that grant after publication; the reviewer owns exact-head CI and same-issue
-repair handoff. This is an interim mechanical safety boundary, NOT active AL-003.
-Only independently qualified, original-V3-opted-in native continuation may
-observe CI and repair within its existing session; the custom trial stays paused. If
-`gh` is unavailable after push, report
-`PUBLICATION_PENDING: GH_UNAVAILABLE` for reviewer-created PR publication.
-
-## ChatGPT operator terminal instructions
-
-Every user-facing shell block starts with `cd` to a verified absolute worktree path
-(or the verified owning source to discover that path). Bootstrap/recovery commands
-must be complete copy-and-paste commands for every affected branch in the SAME response.
-Include exact branch, preflight, worktree and issue selection; start/restart Codex with
-the exact task prompt automatically submitted. Never infer readiness or omit commands.
-
-Independent review binds exact head and complete relevant CI, including all
-failures/shards. Green CI and Codex COMPLETE are not merge readiness or PM UAT.
-After substantive review update the original issue with accepted work, defects,
-evidence and next steps. Use the learning policy's exact Process learning line.
+If Codex runs out of its actual session, tool, usage or access capability,
+report the concrete limit and preserve all work. Do not promise automatic
+resumption after process exit or falsely claim continuous CI monitoring.
+Read [verification policy](docs/development/verification-policy.md) and
+[handoff policy](docs/development/handoff-authoring-policy.md) for evidence
+handoff; only [active learning](docs/development/agent-lessons.json) applies.

@@ -1,328 +1,67 @@
-# Agent operating procedures
-
-These are the detailed operating rules extracted from root `AGENTS.md`.
-They remain mandatory for the corresponding action; they are not historical
-or optional guidance. Financial authority and universal invariants remain in
-[root AGENTS.md](../../AGENTS.md). Read only applicable sections before acting.
-Repository paths in prose and command examples are relative to the repository
-root. This extraction changes instruction delivery, not authorization, financial
-semantics, verification budgets, receipt ownership or PM merge authority.
-
-## PFM task authorization
-
-Codex implementation/repair mutation requires a compact `PFM_TASK_V3`
-authorization. Read-only questions do not.
-
-ChatGPT may make explicitly requested, narrowly scoped GitHub documentation,
-specification, roadmap, or small governance/CI corrections directly through a
-reviewable `agent/` pull request. Such PRs must preserve financial/specification
-authority, relevant traceability, selected CI checks, and product-manager merge
-approval. This path does not relax Codex task hooks or authorize unscoped code
-implementation; substantial feature/engine work should use a Codex V3 issue.
-
-Governance authorities are distinct: the live `PFM_TASK_V3` issue alone grants
-`ALLOWED_PATHS` and task acceptance; in the metadata shadow phase the milestone
-issue register tracks stage ownership, first mandatory gate, dependencies and controlled requirement IDs;
-the roadmap/canonical specs own delivery sequencing and product/financial
-decisions. A reviewer-approved task-local path or test expansion that changes
-none of those higher-level commitments requires **only an update to the
-original issue** after the prior receipt closes. The reviewer verifies the
-clean published checkpoint and dispatches a fresh session with a new validated
-grant. See [Level 1](handoff-authoring-policy.md#change-control-boundary-task-delivery-graph-product-authority).
-New required issues or changed milestone/dependency
-relationships require register reconciliation during shadow. After separately
-approved cutover, validate live issue metadata within approved goal and stage
-boundaries under the milestone policy. A generated snapshot cannot establish
-dispatch readiness. Changed supported financial
-semantics, source authority or milestones require the applicable PM-approved
-specification/roadmap decision. Never confuse a green traceability check with
-permission to edit code or proof of financial/UAT completion.
-
-The machine-enforced V3 contract is intentionally small:
-
-```
-PFM_TASK_V3
-TASK_KIND: product|framework|repair
-TARGET_BRANCH: codex/...|agent/...
-DEPENDENCY_POLICY: locked|manifest_edit
-
-ALLOWED_PATHS:
-- <one or more authorized paths>
-
-OBJECTIVE:
-<what must be accomplished>
-
-ACCEPTANCE:
-<what must be true before COMPLETE>
-```
-
-The semantic handoff may contain as much additional product/architecture detail
-as the task needs. Hooks do not require that detail to follow a rigid schema.
-
-For long or cross-cutting Codex Desktop tasks, prefer a repository-owned GitHub
-Issue whose body begins with the complete PFM_TASK_V3 authorization and then
-contains the semantic contract. Submit only:
-
-```
-PFM_TASK_ISSUE: <issue-number>
-```
-
-The hook fetches the open issue directly from this repository, validates its V3
-authorization, and injects the complete issue body into Codex context. This is
-the preferred transport when Desktop may rewrite or attach pasted text. The
-user does not need to paste the long contract into Codex.
-
-Hard guarantees:
-- Codex may edit only `ALLOWED_PATHS`.
-- Product/repair tasks may not authorize framework-control paths.
-- Locked dependency declarations may not change.
-- During the temporary PM pause, NO Codex local verifier or Node probe may run; local builds, tests, installs and alternates remain prohibited. Mandatory operator identity/receipt preflight remains.
-- The current branch must already equal `TARGET_BRANCH` before implementation.
-
-An accepted prompt prepares a hash-bound, non-owning receipt. The first
-permitted repository mutation claims exclusive writer ownership under the
-worktree policy lock. A fresh authenticated turn may supersede a prepared
-receipt at a proven clean checkpoint. Superseded turns cannot claim ownership
-or replace the latest receipt. Once a write is admitted, treat the receipt as
-active until a valid Stop closes it or the operator uses isolated recovery.
-
-Use `apply_patch` for repository content edits so the hook can reject an
-out-of-scope path before mutation. Post-tool scope checks also include untracked
-files, so alternate write mechanisms cannot silently broaden the diff.
-
-## Native-only routing rule (latest PM directive, 2026-12-23)
-
-Use native Codex CLI, native Goals when actually enabled and compatible with
-existing permissions, and managed Code Review. **Do not propose, create, dispatch,
-qualify, or extend custom GitHub CI polling, cross-turn writer transfer, automated
-supervisors, schedulers, host/mediator/signers or GF-06–09 as a substitute for
-native Codex.** The merged #467 prototype is dormant; its live synthetic
-qualification and original #466 are PAUSED and cannot block D2 delivery.
-Retain all prior code/evidence and current V3 safety controls.
-
-When a native feature appears unavailable, check its official current behavior,
-the observed installed CLI and `.codex/config.toml` first. In particular, the
-repo sets `[features] goals = false`. The approved launch template uses
-`--enable goals` and preserves the pinned repo configuration. Report a minimal configuration/permission
-change only if necessary. A config, hook or framework edit requires an
-applicable PM-approved framework V3 grant. Do not create a new custom implementation goal
-or a chain of qualification issues. Native Goals do not replace exact-head QA
-or PM-only merges, nor automatically start dependent tasks or revive a dead
-process.
-
-### Issue-pinned native Goal CI exception
-
-PM approved the bounded native-only target in #475. The
-[native Goal CI contract](native-goal-ci-loop.md) records its admission boundary,
-required runtime evidence and three-repair limit. Only a fresh original open
-V3 issue may opt in. Keep the same session, turn, writer and draft PR through
-publication, exact-head reads and terminal Stop. A changed turn or session
-has no continuation grant. Non-opted-in V3 tasks retain one-publication Stop until #475 qualification.
-Previous receipts and live grants are ineligible for conversion in place.
-#475 itself uses the ordinary publication rule. PM controls which issues opt in.
-The post-merge live probe must verify exact-run ZIP access for failed unit
-shards and a head-bound managed review disposition before production opt-ins.
-Finish feasible original-scope work in the same turn before terminal disposition.
-Use the native contract to distinguish work that can continue, an external
-authority gap, recovery and an implementation handoff. Terminal Stop closes
-the local receipt. Authorized human issue closure follows independent acceptance.
-
-## ChatGPT operator terminal instructions
-
-For **every user-facing Bash/shell command block**, ChatGPT must put an
-explicit `cd` to the intended directory first, even when the previous block
-used the same directory. Use a verified absolute worktree path; never assume
-the user's terminal is in the right one. When the path is unknown, first
-`cd` to the established canonical repository checkout, discover the owning
-worktree for the **exact target branch** via `git worktree list --porcelain`,
-then `cd` to the unique resolved path. Before mutations, check the worktree
-root, exact branch, and task-relevant Git state. Bootstrap/recovery commands
-must likewise begin by `cd` to the canonical checkout. **When a user needs
-bootstrap, resume, or recovery, ChatGPT SHALL include a complete copy-and-paste
-Bash command block for every affected branch in the SAME response**, not
-merely reference the helper. Supply exact existing branch names, ordered
-commands, the printed worktree selection instruction and issue pointers.
-Never defer commands to a later turn or invent an unverified path. Do not use an
-unanchored `git rev-parse --show-toplevel` as a substitute: with concurrent
-worktrees it may resolve the wrong checkout. See
-`docs/development/handoff-authoring-policy.md` for the detailed rule.
-
-## First-blocker prevention and reviewer handoff
-
-After the first `TASK_STATUS: BLOCKED` or `LOOKUP_REQUIRED` on a task,
-ChatGPT SHALL audit the complete reachable implementation contract before
-reauthorizing Codex, not just patch the reported `ALLOWED_PATHS` omission.
-Trace original evaluators and source authorities through adapters, state
-validation, archived receipts, cold replay, tests, versioning, and sibling
-routes. For source-qualified financial tasks, audit **all behavioral branches**
-(including no-option/no-election paths and direct-vs-adapter writes), not merely
-the first call site. Prove every required branch has authentic context,
-precommit authority, posted proof, replay coverage and allowed-file ownership;
-preemptively resolve all **confirmed** blockers in the **same** GitHub issue. Re-fetch and parser-validate the saved contract and check
-branch/receipt readiness before recommending another turn. Keep unrelated
-capabilities outside scope and report remaining unknowns; static review is
-not a promise of zero runtime or external-provider blockers. Follow
-`docs/development/handoff-authoring-policy.md`, “First implementation
-blocker: reachable-contract closure audit.” Never bypass Codex's stop hooks.
-
-**Source-qualified change scope census (reviewer-owned):** Before claiming a
-cross-cutting salary/source authentication handoff complete, review reverse
-producer/caller paths in application, production AND independent reference
-evaluators, tests, E2E, manual `tools/ci/` probes, benchmarks, worker delegation,
-and warm/cold replay. Verify where the real run/as-of/cutoff and independent
-source are first known, then classify every directly reachable write as
-authorized product, conditional/test migration, separate framework dependency,
-or read-only with a reason. After repeated no-code BLOCKED, attach the
-path-by-path second-pass disposition to the original issue/PR before another
-Codex restart. Protected tooling changes require a distinct framework-owned
-PR; do not widen product V3 to bypass hooks. See the handoff-authoring policy's
-source-qualified caller inventory gate.
-
-## Git bootstrap and shared state
-
-GitHub remote state is authoritative for task initialization.
-
-For every new PR, prepare the local task branch/worktree with:
-
-```
-bash tools/codex/bootstrap-pr.sh new codex/<branch> [worktree-path]
-```
-
-The helper fetches/prunes `origin`, resolves the current `origin/main` SHA,
-creates the feature branch directly at that commit in a clean linked worktree,
-and reports the exact path/head to open in Codex. Local `main` does not need to
-be current.
-
-For an existing PR:
-
-```
-bash tools/codex/bootstrap-pr.sh resume codex/<branch> [worktree-path]
-```
-
-(or `agent/<branch>` when Codex is taking over a ChatGPT-created PR).
-
-Resume uses the fetched remote feature branch as the shared source of truth. It
-may fast-forward a clean local branch, but it never discards unpushed or
-divergent local commits. Dirty worktrees fail clearly instead of being replaced.
-A fresh Codex task authorization may also automatically reconcile an existing
-hash-verified **closed** checkpoint in a clean linked worktree with the correct
-branch/upstream by fetching and fast-forwarding a proven descendant origin
-branch. Active writers, dirty or diverged branches and ambiguous receipts must
-still use operator-owned diagnosis/bootstrap; no automatic reset or force push.
-
-Do not create/switch branches inside an active implementation turn. Branch and
-worktree lifecycle belongs to bootstrap; hooks enforce that the task remains on
-the authorized branch.
-
-## Implementation discipline
-
-Implement only the requested scope. Prefer the smallest defensible diff that
-fully satisfies acceptance. Do not mix cleanup or redesign into a milestone.
-Never weaken a financial/golden expectation merely to pass verification.
-
-Ordinary V3 authorization delegates bounded technical discretion repository-wide.
-Choose the simplest correct in-grant implementation and continue in the same
-turn when it preserves controlled financial, tax, legal and product meaning,
-the designated source and trust boundaries, observable contracts, resource and
-merge ordering, and verification, replay and negative guarantees. This covers
-equivalent exact bounded reads, indexing, caching, private adapters, focused
-tests and resolving compatible wording. Record material tradeoffs and evidence
-in the PR. A routine choice needs no new marker, reviewer round trip or model call.
-
-Route actual binding contradictions, missing paths, shared ownership ambiguity,
-and missing independent technical evidence to the reviewer. Publish one bounded
-blocker at a clean stopped checkpoint with the original issue/body/head, root,
-affected calls and authorities, sibling alternatives, proposed paths/tests and
-residual risks. The reviewer can batch contained corrections on the original
-issue. Reserve PM decisions for controlled commitments or genuinely irreconcilable
-approved constraints. Hold uncertain ownership or safety for operator diagnosis.
-See [decision boundaries](handoff-authoring-policy.md#bounded-technical-decisions).
-
-Product and repair tasks may not edit:
-`AGENTS.md`, `.agents/`, `.codex/`, `.github/workflows/`,
-`tools/codex/`, `tools/ci/`, `docs/development/handoff-authoring-policy.md`,
-`docs/development/verification-policy.md`, or `docs/development/agent-*`.
-Those require `TASK_KIND: framework`.
-
-Codex may read implementation resources needed to complete the authorized
-objective. If a missing semantic decision prevents correct implementation,
-report `LOOKUP_REQUIRED: <exact missing fact>` rather than inventing it.
-
-Subagents are disabled by default.
-
-
-## Temporary PM pause: Codex local verification disabled
-
-**PM direction 2026-12-25 — effective until expressly lifted:** No Codex
-local verification *attempts*. Neither the bounded
-`limited-local-verification-launcher.py` nor direct Node verifier nor
-`node-environment-diagnostic.py` may run; do not discover Node, run
-typecheck, unit/E2E, build, validators, benchmarks, servers, npm, or
-alternative wrappers. Do not consume a local attempt or retry a previous
-SKIP. Historical optional-verifier rules are suspended. Report
-`LOCAL_VERIFICATION=PAUSED_BY_PM`, not an evidence PASS or environment SKIP.
-Preserve any genuine previous authenticated FAIL for reviewer handling.
-GitHub Actions owns complete selected exact-head CI; separate
-engineering-validation/reviewer and financial QA are not waived.
-
-Read-only **operator** worktree/Git/upstream/receipt/live-issue preflight and
-printed `PREFLIGHT_OK` still govern writer admission. Codex may inspect
-sources/read types without executing validation. No hook bypass, receipt
-reset, test weakening, new financial/legal source or merge authority follows.
-
-**Retired AL-003 / native continuation transition:** AL-003 is retired as the blanket rule that every Codex implementation must terminate after its first publication. The strategic default is native Codex continuation, not a custom #466 supervisor. This retirement alone does NOT authorize polling CI, unlimited repairs, new sessions, broad writes, permission bypass or merged-PR claims. Until the #475 native mechanism is independently accepted, merged and qualified by a bounded nonfinancial live probe, existing V3 hooks still close non-opted-in task receipts after publication; ChatGPT independently inspects CI and issues same-original-task repair handoffs. After qualification, an ORIGINAL V3 may specifically opt in to same-session, same-PR native CI/review repair with fail-closed limits, exact selected CI evidence and authenticated reviews; no other task acquires permission by default. No auto-merge, no relaxation of financial provenance or PM decisions. **Paused custom continuation:** PR #467 code remains dormant; the #466 pilot and GF-06–09 host/scheduler under #362 remain PAUSED. Keep receipts, original V3 scope and PM-only merges.
-
-## Completion contract
-
-Codex must end an authorized implementation turn with one explicit status.
-
-Successful completion:
-
-```
-TASK_STATUS: COMPLETE
-ACCEPTANCE_STATUS: SATISFIED
-```
-
-The Stop hook accepts COMPLETE only when:
-- the current branch still equals `TARGET_BRANCH`;
-- the working tree is clean;
-- at least one implementation commit exists after the task-start commit;
-- all committed/uncommitted/untracked changed paths are authorized;
-- locked dependency policy still holds;
-- the branch tracks `origin/TARGET_BRANCH`;
-- local HEAD equals the tracking branch, so implementation work is pushed.
-
-If implementation cannot safely finish, use:
-
-```
-TASK_STATUS: BLOCKED
-BLOCKER: <specific external/scope/technical blocker>
-```
-
-or `LOOKUP_REQUIRED: <exact missing fact>`.
-
-A blocked task must still leave the working tree clean. If partial work was
-committed, it must be pushed so the shared Git state remains understandable.
-The completion hook gives Codex one continuation opportunity to finish or clean
-up before it fails closed rather than allowing a false COMPLETE report.
-
-## Git publication
-
-Feature-branch push is allowed only to the configured
-`bensmullen/personal-finance-app` origin, from the authorized `codex/` or
-`agent/` branch, without force/delete semantics and without targeting
-`main`.
-
-PR creation is auto-approved only for `gh pr create` against this repository
-with explicit `--base main` and the current authorized branch as `--head`.
-
-GitHub CLI is publication-only for non-opted-in tasks. The issue-pinned exception
-permits only its next exact-subject read under the existing permission profile.
-If `gh` is unavailable after a successful
-feature-branch push, report `PUBLICATION_PENDING: GH_UNAVAILABLE`; ChatGPT may
-create the PR through the GitHub connector without rerunning implementation.
-
-## Scoped guidance
-
-Nested `AGENTS.md` files may add implementation guidance for their subtree.
-They cannot broaden `ALLOWED_PATHS` or override these repository safety rules.
+# Native Codex operating policy (effective 2026-12-26)
+
+This replaces the former V3 issue-pointer, path allowlist, prepared/active/
+closed receipt, one-publication Stop, approval-at-every-file and bespoke
+CI-observer workflow. The historical implementation is kept in Git history and
+dormant `.codex/hooks/` only. `.codex/config.toml` has `hooks = false`;
+do not ask the PM to restart solely to bypass an old hook or expand a path.
+
+## Start and responsibility
+
+- Identify the live original issue, goal, existing PR, branch, dependencies and
+  relevant financial/capability specs. Use one coherent product outcome. Reuse
+  work and accepted tests; do not create a duplicate repair issue.
+- Use the existing task worktree when safely identified; otherwise prepare a
+  separate branch/worktree after checking Git identity, upstream and uncommitted
+  work. Do not reset or discard work. No two writers on the same branch, shared
+  scheduler, capacity, tax, canonical state or replay interface.
+- Read only relevant root/nested AGENTS, navigation, specs, caller paths and
+  current exact-head CI. Prior V3 `ALLOWED_PATHS` are not a hard gate;
+  discovering another caller/test/file is not a reason to stop.
+- Codex owns ordinary architecture, implementations, fixes, tests,
+  documentation, technical choices and safe local branch publication.
+  Reason across dependency boundaries; coordinate parallel ownership.
+- Escalate PM-only decisions: product priority, changed financial/legal/tax
+  meaning, unavailable authentic source/publisher or material security/privacy
+  authority, incompatible shared writer, UAT or merge. For missing external
+  evidence use truthful supported/INCOMPLETE branches and a precise handoff.
+  Do not invent signed originals, silently widen tax law or accept modeled money
+  as posted.
+
+## Continue through CI feedback
+
+While the supported Codex session remains active, implement → publish to the
+same PR → inspect current exact-head GitHub Actions → diagnose ALL failing
+selected jobs/shards → patch → republish → repeat to green. Model exploration,
+source discoveries, changes to permitted architecture and review comments
+are normal work, not a Stop condition. Favor fewer substantial coherent
+commits; don't consume usage on unbounded polling. One relevant run at a time,
+poll only every 1–2 minutes and apply a reasonable bounded time/usage limit.
+A completed prior-head run is not evidence for a new commit. If CI or GitHub
+permissions are unavailable, disclose the real access blocker; no invented
+success, automatic process-exit restart or script/daemon.
+
+For completion, verify supported source-to-ledger-to-tax-to-reference-to-replay-
+to-final-worker behavior and independent literal financial oracles where
+applicable, record nonposting negative cases and measured proportional growth.
+Exact-head CI and independent reviewer acceptance remain necessary. Codex never
+merges, deploys production or closes the original issue on its own.
+
+## Safety and local-verification pause
+
+Maintain standard native workspace-write sandbox/auto-approval; no force push,
+reset/clean on ambiguous state, branch deletion, writes to `main`, hidden
+credential access or security/control-plane changes without PM approval.
+The repository's obsolete hook code and receipts are not workflow authority.
+Do not edit historic receipt files; leave them intact.
+
+**Local Codex software verification remains PAUSED_BY_PM** until expressly
+reauthorized. No Node discovery, local tests/typecheck/build/benchmark,
+installers, test servers or alternate verifier. Read-only Git/source checks
+remain available. GitHub Actions owns ordinary verification. The PM owns
+financial decisions, all merges and UAT.
+
+Long-running Goal features help keep an objective visible, but do not
+themselves prove automatic continuation after process exit or GitHub polling.
+If the installed model/tool ends a turn, report actual state, not a fabricated
+24/7 process. See [verification](verification-policy.md).
