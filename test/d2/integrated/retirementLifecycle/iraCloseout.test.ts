@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { domainId } from "../../../../src/identity/index.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
 import { applyIraConversionAtomically, createAuthoritativeState, taxBalanceIds } from "../../../../src/state/index.js";
-import { civilDate, instant } from "../../../../src/time/index.js";
+import { civilDate, instant, type Instant } from "../../../../src/time/index.js";
 import { USD, money } from "../../../../src/values/index.js";
 import { createRunContext } from "../../../../src/simulation/run.js";
 import { createPrimitiveRuntimeStateStore } from "../../../../src/simulation/period.js";
@@ -12,7 +12,10 @@ import { createHouseholdIraCloseoutParticipant } from "../../../../src/applicati
 import { objects } from "../../../../src/application/compiler/shared.js";
 import { iraConversionDigest } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversion.js";
 import type { ConversionRole } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
-import { createIraCloseoutParticipant, iraCloseoutDigest, registerIraCloseoutOriginals, type IraCloseoutOriginal } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraCloseout.js";
+import { createIraCloseoutParticipant, iraCloseoutDigest, qualifyIraCloseout, registerIraCloseoutOriginals, type IraCloseoutOriginal } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraCloseout.js";
+import { observeLifecycleCashSources } from "../../../../src/simulation/d2/integration/retirementLifecycle/observation.js";
+import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
+import type { IraOriginalReturnHistory } from "../../../../src/simulation/d2/retirement/conversions/yearChain/index.js";
 import { annual, filing, fixture as filings, history, provider, source as annualEvidence } from "../../retirement/conversions/yearChain/fixtures.js";
 import { backdoorModel, conversionBooks, conversionModel, regularIraBankBooks, regularIraBooks } from "./conversionFixture.js";
 import { uuid } from "../retirementCash/scenario.js";
@@ -32,10 +35,125 @@ const closedSepId = uuid(398);
 const closedSep = { ...objects(base.model, "Account").find(row => row.account_id === base.selection.sourceAccountId)!,
   account_id: closedSepId, account_type: "sep_ira", opening_date: "2025-01-01", closing_date: "2025-12-31", opening_balance: "0.00" };
 let filingHistory = replaceFields(filings().facts, { person: base.selection.personId, "US:synthetic": "US" });
+let readFiling = (taxYear: number) => filingHistory.find(row => row.query.taxYear === taxYear);
 registerIraCloseoutOriginals({ read: () => source, returns: { ...provider(filingHistory),
-  lookupOriginalReturn: query => filingHistory.find(row => row.query.taxYear === query.taxYear) } });
+  lookupOriginalReturn: query => readFiling(query.taxYear) } });
+
+const equalCutoff = instant("2040-06-01T00:00:00.000Z");
+const historicalCutoff = instant("2040-05-31T12:00:00.000Z");
+const laterAsOf = instant("2040-06-02T00:00:00.000Z");
+const cutoffDate = (cutoff: Instant) => civilDate(cutoff.slice(0, 10));
+function filingBook(dataCutoff: Instant, carryforward: string): IraOriginalReturnHistory[] {
+  const date = cutoffDate(dataCutoff);
+  return [history(filing(2025, "200")), history(filing(2026, carryforward))].map(row => ({
+    ...row, query: { ...row.query, asOf: date, knownAt: date, dataCutoff },
+    source: { ...row.source, asOf: date },
+    revisionInventory: { ...row.revisionInventory, completeThrough: date, checkedAt: date },
+  }));
+}
+
+function withdrawnAmendment(book: IraOriginalReturnHistory, knownAt: ReturnType<typeof civilDate>): IraOriginalReturnHistory {
+  const filing = book.original!;
+  return { ...book, revisionInventory: { ...book.revisionInventory, revisions: [{
+    personId: filing.personId, taxYear: filing.taxYear, filingId: "synthetic-amendment", filingVersion: "2",
+    filingStatus: filing.filingStatus, filingKind: "amended", revisesFilingId: filing.filingId, status: "withdrawn",
+    filedAt: civilDate("2040-05-30"), publishedAt: civilDate("2040-05-30"), knownAt, source: filing.source,
+  }] } };
+}
+
+function historicalCloseout() {
+  const { selection } = base;
+  const run = { ...base.run, asOf: laterAsOf, dataCutoff: historicalCutoff };
+  const date = cutoffDate(historicalCutoff);
+  const identities = { person: selection.personId, "US:synthetic": "US" };
+  const original: IraCloseoutOriginal = {
+    publisherId: "synthetic-verified-custody-closeout", sourceId: "2026-closeout", revisionId: "v1",
+    householdId: selection.householdId, run, publishedAt: instant("2027-04-01T00:00:00.000Z"),
+    knownAt: instant("2027-04-01T00:00:00.000Z"), status: "active",
+    year: replaceFields({ ...annual(2026, "200", "180"), asOf: date, knownAt: date }, identities),
+  };
+  const pin = (book: IraCloseoutOriginal) => ({
+    scenarioId: selection.scenarioId, householdId: selection.householdId, personId: selection.personId,
+    taxYear: 2026, publisherId: book.publisherId, sourceId: book.sourceId, revisionId: book.revisionId, digest: iraCloseoutDigest(book),
+  });
+  return { original, pin, context: createRunContext({ ...run, baseCurrency: USD }),
+    facts: replaceFields(filingBook(historicalCutoff, "180"), identities) };
+}
 
 describe("Observed annual IRA basis at the canonical year end", () => {
+  it.each([
+    ["same-day later custody revision", /authenticated closeout book/],
+    ["withdrawn custody book", /authenticated closeout book/],
+    ["wrong annual year", /authenticated closeout book/],
+    ["annual clocks after cutoff", /INVALID_CHAIN_CONTEXT/],
+    ["same-day later filing inventory", /UNQUALIFIED_HISTORY_AUTHORITY/],
+    ["filing known after cutoff", /UNQUALIFIED_ORIGINAL_FILING/],
+    ["known amended and withdrawn return", /KNOWN_RETURN_REVISION/],
+    ["withdrawn original return", /UNQUALIFIED_ORIGINAL_FILING/],
+    ["wrong filing year", /UNQUALIFIED_ORIGINAL_FILING/],
+    ["changed filing inventory", /ORIGINAL_HISTORY_CHANGED/],
+  ] as const)("rejects %s at a historical cutoff", (variant, message) => {
+    const { original, pin, context, facts: [prior, current] } = historicalCloseout();
+    const initialRead = readFiling;
+    const filing = current!.original!;
+    const afterCutoff = instant("2040-05-31T12:00:00.001Z");
+    source = original;
+    let book = current!;
+    try {
+      switch (variant) {
+        case "same-day later custody revision":
+          source = { ...original, revisionId: "v2", publishedAt: afterCutoff, knownAt: afterCutoff };
+          break;
+        case "withdrawn custody book":
+          source = { ...original, status: "withdrawn" };
+          break;
+        case "wrong annual year":
+          source = { ...original, year: { ...original.year, taxYear: 2025 } };
+          break;
+        case "annual clocks after cutoff":
+          source = { ...original, year: { ...original.year, asOf: cutoffDate(laterAsOf), knownAt: cutoffDate(laterAsOf) } };
+          break;
+        case "same-day later filing inventory":
+          book = { ...book, query: { ...book.query, dataCutoff: afterCutoff } };
+          break;
+        case "filing known after cutoff":
+          book = { ...book, original: { ...filing, knownAt: civilDate("2040-06-01") } };
+          break;
+        case "known amended and withdrawn return":
+          book = withdrawnAmendment(book, cutoffDate(historicalCutoff));
+          break;
+        case "withdrawn original return":
+          book = { ...book, originalStatus: "withdrawn" };
+          break;
+        case "wrong filing year":
+          book = { ...book, original: { ...filing, taxYear: 2025 } };
+          break;
+        case "changed filing inventory":
+          break;
+      }
+      let reads = 0;
+      readFiling = year => year === 2025 ? prior : variant === "changed filing inventory" && ++reads === 2
+        ? { ...book, revisionInventory: { ...book.revisionInventory, completeness: "unknown" } } : book;
+      expect(() => qualifyIraCloseout(pin(source!), context)).toThrow(message);
+    } finally { source = undefined; readFiling = initialRead; }
+  });
+
+  it("restores the closeout pin and reobserves both publishers before release", () => {
+    const { original, pin, context, facts } = historicalCloseout();
+    source = original;
+    filingHistory = facts;
+    try {
+      const portable = portableHouseholdParticipant(createIraCloseoutParticipant(pin(original)));
+      const restored = restoreHouseholdParticipant(structuredClone(portable));
+      expect(() => observeLifecycleCashSources([restored], context)).not.toThrow();
+      filingHistory = facts.map(row => row.query.taxYear === 2026 ? { ...row, originalStatus: "withdrawn" } : row);
+      expect(() => observeLifecycleCashSources([restored], context)).toThrow(/UNQUALIFIED_ORIGINAL_FILING/);
+      filingHistory = facts;
+      source = { ...original, revisionId: "v2" };
+      expect(() => observeLifecycleCashSources([restored], context)).toThrow(/authenticated closeout book/);
+    } finally { source = undefined; }
+  });
+
   it("retains open IRA balances while keeping a closed zero IRA out of the executable opening", () => {
     const { model, request, selection } = base;
     const accounts = objects(model, "Account");
@@ -68,13 +186,14 @@ describe("Observed annual IRA basis at the canonical year end", () => {
   });
 
   it.each([
-    { partiallyDeductible: false, recovered: "20.00", taxable: "80.00", carryforward: "180.00", liability: "8.00" },
-    { partiallyDeductible: true, recovered: "21.60", taxable: "78.40", carryforward: "194.39", liability: "7.12" },
-  ])("reconciles a $100 conversion, $taxable taxable and $carryforward carried forward, with closed SEP at zero", ({
-    partiallyDeductible, recovered, taxable, carryforward, liability,
+    { asOf: equalCutoff, dataCutoff: equalCutoff, partiallyDeductible: false, recovered: "20.00", taxable: "80.00", carryforward: "180.00", liability: "8.00" },
+    { asOf: equalCutoff, dataCutoff: equalCutoff, partiallyDeductible: true, recovered: "21.60", taxable: "78.40", carryforward: "194.39", liability: "7.12" },
+    { asOf: laterAsOf, dataCutoff: historicalCutoff, partiallyDeductible: false, recovered: "20.00", taxable: "80.00", carryforward: "180.00", liability: "8.00" },
+  ])("reconciles a $100 conversion, $taxable taxable and $carryforward carried forward at $dataCutoff", ({
+    asOf, dataCutoff, partiallyDeductible, recovered, taxable, carryforward, liability,
   }) => {
     const { selection, book } = base;
-    const run = { ...base.run, asOf: instant("2040-06-01T00:00:00.000Z"), dataCutoff: instant("2040-06-01T00:00:00.000Z") };
+    const run = { ...base.run, asOf, dataCutoff };
     const context = createRunContext({ ...run, baseCurrency: USD });
     const effectiveAt = civilDate("2026-06-01"), operationId = "convert:2026";
     const makeOriginal = <K extends ConversionRole>(role: K) => ({ ...book[role], scope: { ...book[role].scope, ...run, effectiveAt, operationId } });
@@ -95,7 +214,7 @@ describe("Observed annual IRA basis at the canonical year end", () => {
       [bank]: { id: bank, ownerId, kind: "checking", cash: money("50.01") },
     } });
     try {
-      const yearInput = annual(2026, "200", carryforward);
+      const yearInput = { ...annual(2026, "200", carryforward), asOf: cutoffDate(dataCutoff), knownAt: cutoffDate(dataCutoff) };
       let basisAdditions = yearInput.basisAdditions;
       if (partiallyDeductible) {
         const { contribution } = backdoorModel(12, "7.19");
@@ -123,7 +242,10 @@ describe("Observed annual IRA basis at the canonical year end", () => {
       const replacements = { person: selection.personId, traditional: from, roth: to, "closed-sep": closedSepId, "tx:2026": operationId, "US:synthetic": "US" };
       const year = replaceFields({ ...yearInput, basisAdditions, closeout: { ...yearInput.closeout!,
         basisAdditionOperationIds: basisAdditions.map(addition => addition.operationId) } }, replacements);
-      filingHistory = replaceFields([history(filing(2025, "200")), history(filing(2026, carryforward))], replacements);
+      const bookAtCutoff = filingBook(dataCutoff, carryforward);
+      filingHistory = replaceFields(dataCutoff === historicalCutoff
+        ? [bookAtCutoff[0]!, withdrawnAmendment(bookAtCutoff[1]!, civilDate("2040-06-01"))]
+        : bookAtCutoff, replacements);
       source = { publisherId: "synthetic-verified-custody-closeout", sourceId: "2026-ira-closeout", revisionId: "v1",
         householdId: selection.householdId, run, publishedAt: instant("2027-04-01T00:00:00.000Z"), knownAt: instant("2027-04-01T00:00:00.000Z"), status: "active", year };
       const closeout = { scenarioId: selection.scenarioId, householdId: selection.householdId, personId: selection.personId,

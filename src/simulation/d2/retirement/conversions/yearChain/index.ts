@@ -1,4 +1,4 @@
-import { civilDate, type CivilDate } from "../../../../../time/index.js";
+import { civilDate, instant, type CivilDate, type Instant } from "../../../../../time/index.js";
 import { type Money, USD } from "../../../../../values/index.js";
 import { sha256 } from "../../../../../rules/tax/t1b/contentIdentity.js";
 import { canonicalSerialize } from "../../../../run.js";
@@ -11,6 +11,8 @@ export interface IraHistoryQuery {
   readonly taxYear: number;
   readonly knownAt: CivilDate;
   readonly asOf: CivilDate;
+  /** When present, authenticate the observation and complete inventory at this exact instant. */
+  readonly dataCutoff?: Instant;
 }
 export interface IraReturnRevision {
   readonly personId: string;
@@ -59,6 +61,7 @@ export interface IraYearChainInput {
   readonly personId: string;
   readonly knownAt: CivilDate;
   readonly asOf: CivilDate;
+  readonly dataCutoff?: Instant;
   readonly years: readonly IraYearInput[];
 }
 export type IraChainReason = "INVALID_CHAIN_CONTEXT" | "NONCONSECUTIVE_OR_DUPLICATE_YEAR" |
@@ -115,6 +118,13 @@ export interface IraYearChainEvaluation {
 
 const text = (s: string): boolean => typeof s === "string" && s.trim().length > 0;
 const validDate = (d: CivilDate): boolean => { try { civilDate(d); return true; } catch { return false; } };
+const validCutoff = (input: IraYearChainInput): boolean => {
+  if (input.dataCutoff === undefined) return true;
+  try {
+    const date = civilDate(instant(input.dataCutoff).slice(0, 10));
+    return input.asOf === date && input.knownAt === date;
+  } catch { return false; }
+};
 const sourceKey = (s: IraSource): string => JSON.stringify([s.sourceId, s.sourcePublication, s.personId, s.accountId,
   s.taxYear, s.asOf, s.ruleSnapshotId, s.verification, s.projectionStatus]);
 const ruleKey = (r: IraRules): string => JSON.stringify([sourceKey(r.source), r.jurisdiction, r.version, r.ruleFamily,
@@ -146,7 +156,8 @@ function qualify(q: IraHistoryQuery, authored: IraOriginalReturnProvenance,
     history.authority === "verified_filing_history" && history.status === "active" && observed(history.source, q) && history.source.asOf === q.asOf &&
     Boolean(history.query) &&
     history.query.personId === q.personId && history.query.taxYear === q.taxYear &&
-    history.query.knownAt === q.knownAt && history.query.asOf === q.asOf, "UNQUALIFIED_HISTORY_AUTHORITY");
+    history.query.knownAt === q.knownAt && history.query.asOf === q.asOf &&
+    history.query.dataCutoff === q.dataCutoff, "UNQUALIFIED_HISTORY_AUTHORITY");
   const inventory = history.revisionInventory;
   need(Boolean(inventory) && inventory.completeness === "complete" && inventory.completeThrough === q.knownAt &&
     inventory.checkedAt === q.knownAt && validDate(inventory.checkedAt) && Array.isArray(inventory.revisions), "INCOMPLETE_OR_STALE_REVISION_HISTORY");
@@ -188,7 +199,7 @@ export function evaluateIraBasisYearChain(input: IraYearChainInput,
   provider?: IraOriginalReturnProvider): IraYearChainEvaluation {
   input = immutableConfiguration(input);
   const years: IraChainYear[] = [];
-  const contextOK = text(input.personId) && validDate(input.knownAt) && validDate(input.asOf) && input.asOf <= input.knownAt;
+  const contextOK = text(input.personId) && validDate(input.knownAt) && validDate(input.asOf) && input.asOf <= input.knownAt && validCutoff(input);
   const sorted = [...input.years].sort((a, b) => {
     const byYear = a.taxYear - b.taxYear;
     const aRule = a.rules?.source.ruleSnapshotId ?? "", bRule = b.rules?.source.ruleSnapshotId ?? "";
@@ -202,7 +213,8 @@ export function evaluateIraBasisYearChain(input: IraYearChainInput,
   // pass observes the latest inventory again before releasing any details.
   const filings = new Map<number, ReturnType<typeof qualify>>();
   const attempted = new Map<number, IraOriginalReturnProvenance>();
-  const query = (taxYear: number): IraHistoryQuery => ({ personId: input.personId, taxYear, knownAt: input.knownAt, asOf: input.asOf });
+  const query = (taxYear: number): IraHistoryQuery => ({ personId: input.personId, taxYear, knownAt: input.knownAt, asOf: input.asOf,
+    ...(input.dataCutoff === undefined ? {} : { dataCutoff: input.dataCutoff }) });
   const original = (year: number, p: IraOriginalReturnProvenance): IraOriginalReturnProvenance => {
     const cached = filings.get(year);
     if (cached) {

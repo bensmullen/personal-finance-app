@@ -35,7 +35,7 @@ export interface IraCloseoutOriginal {
   readonly year: IraYearInput;
 }
 export interface IraCloseoutOriginals {
-  /** Host-owned authenticated complete annual account, distribution, addition and law book. */
+  /** Host-owned complete annual book observed at run.dataCutoff. The full run binds the selection. */
   readonly read: (selection: IraCloseoutSelection, run: CloseoutRun) => IraCloseoutOriginal | undefined;
   readonly returns: IraOriginalReturnProvider;
 }
@@ -79,7 +79,9 @@ export function qualifyIraCloseout(input: IraCloseoutSelection, context: RunCont
       iraCloseoutDigest(original) !== selection.digest)
     fail("IRA_CLOSEOUT_ORIGINAL_INCOMPLETE", "Annual IRA characterization requires an authenticated closeout book and separate original filing history.");
   const year = original.year;
-  const chain = evaluateIraBasisYearChain({ personId: selection.personId, asOf: civilDate(asOf.slice(0, 10)), knownAt: civilDate(dataCutoff.slice(0, 10)),
+  const cutoffDate = civilDate(dataCutoff.slice(0, 10));
+  // The annual book and independent filings describe what was observable at the source cutoff.
+  const chain = evaluateIraBasisYearChain({ personId: selection.personId, asOf: cutoffDate, knownAt: cutoffDate, dataCutoff,
     years: [year] }, originals.returns);
   const result = chain.years[0];
   if (result?.coverage !== "conditional" || !result.details)
