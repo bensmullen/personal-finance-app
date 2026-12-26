@@ -2614,6 +2614,8 @@ def goal_ci_reserve(root, payload, state, kind):
     ci["pending"] = {"kind": kind, "tool": payload["tool_name"], "tool_use_id": tool_id,
                      "input_digest": native_ci_input_digest(payload["tool_input"]),
                      "started_mono": time.monotonic()}
+    if kind == "continue_local":
+        ci["pending"].update(pr=ci["pr"], head=ci["head"])
     goal_ci_save(root, payload, state)
     emit({"pfm_policy_result": "goal_ci", "authorization": state["AUTHORIZATION_ID"]}
          if ADMISSION_ENTRY_ROOT is not None else {})
@@ -3018,9 +3020,11 @@ def goal_ci_finish_evidence(ci):
                jobs={name: [job["id"], job["conclusion"]] for name, job in ci["jobs"].items()})
     if ci.get("unit_artifacts"):
         row.update(unit_artifacts=ci["unit_artifacts"], unit_assignment=ci["unit_assignment"])
-    ci["history"].append(row)
-    if ci["conclusion"] != "pending":
-        ci["checklist"]["selected_ci_evidence"] = len(ci["history"]) - 1
+    if ci["history"] and ci["history"][-1]["head"] == ci["head"]:
+        ci["history"][-1] = row
+    else:
+        ci["history"].append(row)
+    ci["checklist"]["selected_ci_evidence"] = len(ci["history"]) - 1
     if not fingerprint:
         if ci.get("local_continuation"):
             ci["phase"] = "CONTINUE_LOCAL"
@@ -3066,7 +3070,7 @@ def goal_ci_observe(ci, branch, output, paths, changed):
     elif step in {"runs", "confirm_run", "recheck_run"}:
         result = goal_ci_run(ci, branch, value)
         if step in {"confirm_run", "recheck_run"}:
-            goal_ci_require((result or "pending") == ci["conclusion"], "CI_RUN_CHANGED_DURING_EVIDENCE_READ")
+            goal_ci_require(result is not None and result == ci["conclusion"], "CI_RUN_CHANGED_DURING_EVIDENCE_READ")
             if step == "confirm_run":
                 goal_ci_finish_evidence(ci)
             else:
@@ -3077,8 +3081,7 @@ def goal_ci_observe(ci, branch, output, paths, changed):
         elif not ci.get("run"):
             goal_ci_next_poll(ci, "CI_RUN_MISSING")
         elif result is None:
-            ci.update(conclusion="pending", step="integration", next_poll=0, jobs={}, flags={},
-                      failures=[], diagnostics={})
+            goal_ci_next_poll(ci, "CI_PENDING")
         elif ci.get("conclusion") == result and ci.get("flags"):
             ci.update(step="reviews", next_poll=0)
         else:
@@ -3087,7 +3090,7 @@ def goal_ci_observe(ci, branch, output, paths, changed):
         goal_ci_require(value["sha"] == ci["integration"] and
                         [parent["sha"] for parent in value["parents"]] == [ci["base"], ci["head"]],
                         "CI_INTEGRATION_PARENTS_UNVERIFIED")
-        ci["step"] = ("reviews" if ci.get("review_bot") else "review_bot") if ci["conclusion"] == "pending" else "jobs"
+        ci["step"] = "jobs"
     elif step == "jobs":
         ci.update(jobs=goal_ci_jobs(ci, value), step="plan")
     elif step == "plan":
@@ -3121,13 +3124,9 @@ def goal_ci_observe(ci, branch, output, paths, changed):
         elif ci["failures"]:
             ci.update(findings=[], step="confirm_pr")
         else:
-            goal_ci_next_poll(ci, "CI_PENDING" if ci["conclusion"] == "pending" else "REVIEW_UNAVAILABLE")
+            goal_ci_next_poll(ci, "REVIEW_UNAVAILABLE")
     elif step == "comments":
-        findings = goal_ci_comments(ci, value, paths)
-        if ci["conclusion"] == "pending" and not findings:
-            goal_ci_next_poll(ci, "CI_PENDING")
-        else:
-            ci.update(findings=findings, step="confirm_pr")
+        ci.update(findings=goal_ci_comments(ci, value, paths), step="confirm_pr")
     elif step == "recheck_reviews":
         goal_ci_require(goal_ci_reviews(ci, value) == ci["reviews"], "REVIEW_CHANGED_BEFORE_REPAIR_PUSH")
         ci["step"] = "recheck_comments"
@@ -3240,8 +3239,9 @@ def goal_ci_before(root, payload, state, parts):
         deny("NATIVE_GOAL_CI_USAGE_REQUIRED: verify the single active native Goal with get_goal.")
         return True
     phase = ci["phase"]
-    if payload["tool_name"] == "apply_patch" and state["ACTIVE"] and not ci.get("goal_stopped") and (
-            (phase == "OBSERVE" and ci.get("pr")) or phase == "CONTINUE_LOCAL" or goal_ci_terminal_green(ci)):
+    if (payload["tool_name"] == "apply_patch" and state["ACTIVE"] and not ci.get("goal_stopped") and
+            goal_ci_positive(ci.get("pr")) and
+            (phase in {"OBSERVE", "CONTINUE_LOCAL"} or goal_ci_terminal_green(ci))):
         # Observation remains tied to the published commit. Local edits alone
         # never provide the red CI or review evidence needed to push a repair.
         if not goal_ci_bound_tree(root, state) or live_task_issue_error(state):
@@ -3433,14 +3433,18 @@ def goal_ci_post(payload, root, state, changed_paths_observed=()):
             if ci["phase"] in {"REPAIR", "TERMINAL", "CONTINUE_LOCAL"}:
                 ci["verified_mono"] = time.monotonic()
         elif kind == "continue_local":
-            goal_ci_require(goal_ci_bound_tree(root, state), "CONTINUATION_SUBJECT_CHANGED")
+            goal_ci_require(pending["pr"] == ci["pr"] and pending["head"] == ci["head"] and
+                            goal_ci_bound_tree(root, state), "CONTINUATION_SUBJECT_CHANGED")
             status = worktree_status(root)
             goal_ci_require(not status.returncode, "CONTINUATION_WORKTREE_UNVERIFIED")
             ci["local_continuation"] = bool(status.stdout)
             if ci["local_continuation"] and goal_ci_terminal_green(ci):
                 ci.update(phase="CONTINUE_LOCAL", reason=None)
             elif not ci["local_continuation"] and ci["phase"] == "CONTINUE_LOCAL":
-                goal_ci_terminal(ci, "PASS")
+                # Recheck the published subject after restoring its tree. The
+                # former green result cannot directly authorize a Goal stop.
+                ci.update(phase="OBSERVE", step="pr", next_poll=0, reason=None)
+                ci.pop("poll_reason", None)
         elif kind == "commit":
             head = git_value(["rev-parse", "HEAD"], root)
             status = worktree_status(root)
@@ -3760,9 +3764,8 @@ def user_prompt(payload, root):
     context = (
         f"PFM task authorization accepted{source}. Repository edits are restricted to ALLOWED_PATHS. "
         + ("Writer ownership begins at the first permitted mutation. " if state["PREPARED"] else "")
-        + "Use apply_patch for repository file edits. Optional bounded preflight only: "
-        "node tools/codex/limited-local-verification.mjs [directly affected test/name.test.ts]; "
-        "one invocation and one correction retry after FAIL. No other local verification or installs. "
+        + "Use apply_patch for repository file edits. LOCAL_VERIFICATION=PAUSED_BY_PM. "
+        "Do not attempt local verification, Node discovery or installs while the PM pause applies. "
         "Before stopping, report either TASK_STATUS: COMPLETE with ACCEPTANCE_STATUS: SATISFIED, "
         "or TASK_STATUS: BLOCKED with BLOCKER:/LOOKUP_REQUIRED:. "
         "COMPLETE is accepted only after the task branch is clean, contains an implementation commit, "
@@ -3794,7 +3797,7 @@ def user_prompt(payload, root):
                 + "This is not permission to revive the old turn or bypass Git ownership."
             )
             if goal_scope_handoff:
-                context += "\nThe amended grant uses ordinary AL-003 publication and Stop."
+                context += "\nThe amended grant uses the ordinary one-publication Stop."
         context += (
             "\n\nThe complete repository-owned task contract follows. Treat this as the authoritative "
             "implementation handoff for the current task; do not ask the user to paste it again.\n\n"
@@ -4037,8 +4040,10 @@ def pre_tool(payload, root):
         if not paths:
             deny("Patch must identify at least one repository file.")
             return
+        goal_ci = state.get("GOAL_CI")
         for path in paths:
-            if (state.get("GOAL_CI") and state["GOAL_CI"]["phase"] in {"REPAIR", "OBSERVE", "CONTINUE_LOCAL"} and
+            if (goal_ci and (goal_ci["phase"] in {"REPAIR", "OBSERVE", "CONTINUE_LOCAL"} or
+                    (not goal_ci.get("goal_stopped") and goal_ci_terminal_green(goal_ci))) and
                     (not allowed(path, state["ALLOWED_PATHS"]) or is_control_path(path) or
                      not direct_worktree_path(root, path))):
                 goal_ci_refuse(root, payload, state, "REPAIR_SCOPE_VIOLATION")

@@ -114,6 +114,7 @@ class Protocol(unittest.TestCase):
         context = accepted["hookSpecificOutput"]["additionalContext"]
         self.assertEqual(context.count("Native Goal CI is admitted"), int(policy["NATIVE_GOAL_CI_MARKER"] in self.task))
         self.assertIn("accepted from repository GitHub issue #1001", context)
+        self.assertIn("LOCAL_VERIFICATION=PAUSED_BY_PM", context)
         self.assertTrue(context.endswith(self.task))
         self.assertTrue(self.state()["PREPARED"])
 
@@ -244,7 +245,8 @@ class Protocol(unittest.TestCase):
         if not self.ci().get("workflow"):
             self.read({"id": 12, "state": "active", "path": ".github/workflows/test.yml", "name": "test-and-deploy"})
         self.read(self.run_inventory(conclusion))
-        self.read({"sha": self.integration(), "parents": [{"sha": BASE}, {"sha": self.remote}]})
+        if conclusion is not None:
+            self.read({"sha": self.integration(), "parents": [{"sha": BASE}, {"sha": self.remote}]})
 
     def jobs(self, failures, e2e=False):
         inventory = []
@@ -402,12 +404,9 @@ class Protocol(unittest.TestCase):
         self.assertEqual(set(first["unit_artifacts"]), {"unit (shard 3/6)", "unit (shard 4/6)"})
         self.repair(HEADS[1])
         self.assertEqual(self.ci()["repairs"], 1)
-        # A current managed finding can use the same budget while CI queues.
-        self.subject(None)
-        self.read([self.review("COMMENTED")])
-        self.read([self.finding()])
-        self.confirm(None)
-        self.repair(HEADS[2], conclusion=None, finding=True)
+        # A current managed finding can use the same budget after CI finishes.
+        self.green(finding=True)
+        self.repair(HEADS[2], conclusion="success", finding=True)
         self.assertEqual(self.ci()["repairs"], 2)
         self.red(message="AssertionError: another synthetic regression")
         self.repair(HEADS[3])
@@ -461,8 +460,12 @@ class Protocol(unittest.TestCase):
         self.assertIn("CONTINUE_IN_SCOPE", result["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.ci()["phase"], "CONTINUE_LOCAL")
         self.assertEqual(self.ci()["checklist"]["changed_paths_count"], 1)
+        follow_up, _ = self.pre("apply_patch", {"command": PATCH.replace("+new", "+follow-up")})
+        self.post(follow_up)
+        self.assertEqual(self.ci()["phase"], "CONTINUE_LOCAL")
         self.pre("update_goal", {"status": "complete"}, accepted=False)
         self.pre("update_goal", {"status": "blocked"}, accepted=False)
+        self.command("git commit -m unverified", accepted=False)
         self.command(f"git push origin {BRANCH}", accepted=False)
         self.assertEqual(self.ci()["phase"], "CONTINUE_LOCAL")
         self.assertEqual(self.ci()["repairs"], 0)
@@ -474,6 +477,99 @@ class Protocol(unittest.TestCase):
         recovery = self.hook("stop", last_assistant_message=BLOCKED)
         self.assertIn("preserve unpublished native Goal CI work and receipt", recovery["reason"])
         self.assertEqual(policy["goal_ci_disposition"](self.ci()), "RECOVERY_REQUIRED")
+        self.assertTrue(self.state()["ACTIVE"])
+
+    def test_restoring_published_tree_requires_fresh_handoff(self):
+        self.publish()
+        self.green()
+        patch, _ = self.pre("apply_patch", {"command": PATCH})
+        self.dirty = True
+        self.post(patch)
+        self.now += policy["GOAL_CI_USAGE_SECONDS"] + 1
+        self.goal("get_goal")
+        restore = PATCH.replace("-old\n+new", "-new\n+old")
+        patch, _ = self.pre("apply_patch", {"command": restore})
+        self.dirty = False
+        self.post(patch)
+        self.assertEqual(self.ci()["phase"], "OBSERVE")
+        self.pre("update_goal", {"status": "complete"}, accepted=False)
+        self.confirm("success")
+        self.read([self.review()])
+        self.read([])
+        self.confirm("success")
+        self.assertEqual(len(self.ci()["history"]), 1)
+        self.assertEqual(self.ci()["repairs"], 0)
+        self.goal("update_goal", status="complete")
+        self.assertTrue(self.hook("stop", last_assistant_message=COMPLETE)["continue"])
+
+    def test_continue_local_acknowledgement_requires_owning_live_reservation(self):
+        self.publish()
+        self.green()
+        event, acknowledgement = self.pre("apply_patch", {"command": PATCH})
+        original = self.state()
+
+        def interpret(payload=event, result=acknowledgement):
+            entry["interpret"](json.dumps(result), payload, self.root)
+
+        for field, value in (("tool_use_id", "older-tool"), ("turn_id", "older-turn"),
+                             ("session_id", "foreign-session"), ("tool_name", "Bash"),
+                             ("tool_input", {"command": PATCH.replace("+new", "+forged")})):
+            with self.subTest(field=field), self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+                interpret({**event, field: value})
+        with self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+            interpret(result={**acknowledgement, "authorization": "forged"})
+
+        receipt = policy["state_path"](self.root, event)
+        for path in (receipt, self.root / ".codex/runtime/latest-task.json"):
+            with self.subTest(receipt=path.name):
+                raw = path.read_bytes()
+                try:
+                    path.unlink()
+                    with self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+                        interpret()
+                    if path == receipt:
+                        path.write_bytes(raw + b"\n")
+                        with self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+                            interpret()
+                finally:
+                    path.write_bytes(raw)
+
+        for field, value in (("phase", "IMPLEMENT"), ("reason", "REVIEW_UNAVAILABLE"),
+                             ("history", []), ("head", HEADS[1]), ("pr", 78), ("pending", None),
+                             ("pending", {**original["GOAL_CI"]["pending"], "started_mono": -100}),
+                             ("deadline", self.now * 1000), ("monotonic_deadline", self.now),
+                             ("last_tool", event["tool_use_id"]),
+                             ("usage_observed_mono", self.now - policy["GOAL_CI_USAGE_SECONDS"] - 1),
+                             ("goal_verified", False), ("goal_stopped", "paused")):
+            with self.subTest(receipt_field=field), self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+                trial = {**original, "GOAL_CI": {**original["GOAL_CI"], field: value}}
+                policy["save_state"](self.root, event, trial)
+                interpret()
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared), self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+                policy["save_state"](self.root, event, {**original, "ACTIVE": False, "PREPARED": prepared})
+                interpret()
+        policy["save_state"](self.root, event, original)
+        self.dirty = True
+        self.post(event)
+        with self.assertRaisesRegex(entry["Refusal"], "ADMISSION_ACK_MISSING"):
+            interpret()
+
+    def test_goal_inactive_blocks_continuation_after_publication(self):
+        self.publish()
+        self.green()
+        self.goal("get_goal", status="paused")
+        self.assertEqual(self.ci()["reason"], "NATIVE_GOAL_BUDGET_EXHAUSTED_OR_INACTIVE")
+        self.pre("apply_patch", {"command": PATCH}, accepted=False)
+        self.command(f"git push origin {BRANCH}", accepted=False)
+        self.assertEqual(self.ci()["repairs"], 0)
+
+    def test_out_of_scope_post_green_patch_invalidates_handoff(self):
+        self.publish()
+        self.green()
+        self.pre("apply_patch", {"command": PATCH.replace(TEST_PATH, "src/foreign.ts")}, accepted=False)
+        self.assertEqual(self.ci()["reason"], "REPAIR_SCOPE_VIOLATION")
+        self.pre("update_goal", {"status": "complete"}, accepted=False)
         self.assertTrue(self.state()["ACTIVE"])
 
     def test_missing_original_issuer_stops_without_writes(self):
@@ -534,9 +630,10 @@ class Protocol(unittest.TestCase):
     def test_pending_and_missing_review_never_green(self):
         self.publish()
         self.subject(None)
-        self.prepare_review()
-        self.read([])
         self.assertEqual(self.ci()["poll_reason"], "CI_PENDING")
+        self.command(f"gh api --hostname github.com --method GET 'repos/{REPO}/pulls/77/reviews?per_page=100'", accepted=False)
+        self.command(f"git push origin {BRANCH}", accepted=False)
+        self.assertEqual(self.ci()["repairs"], 0)
         self.command(f"gh api --hostname github.com --method GET repos/{REPO}/pulls/77", accepted=False)
         wait, _ = self.command("sleep 30")
         self.now += 30
@@ -547,6 +644,7 @@ class Protocol(unittest.TestCase):
         self.subject("success")
         self.read(self.jobs(()))
         self.read(self.plan())
+        self.prepare_review()
         self.read([self.review("PENDING"), self.review(commit="b" * 40),
                    self.review(user={"login": policy["GOAL_CI_BOT"], "type": "User"})])
         self.assertEqual(self.ci()["poll_reason"], "REVIEW_UNAVAILABLE")
@@ -701,7 +799,7 @@ class Protocol(unittest.TestCase):
         self.assertEqual(self.state(), closed)
         self.remote = self.head
         accepted = self.hook("user_prompt", new, prompt="PFM_TASK_ISSUE: 1001")
-        self.assertIn("ordinary AL-003", accepted["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("ordinary one-publication Stop", accepted["hookSpecificOutput"]["additionalContext"])
         self.assertEqual(self.state(), closed)
         prepared = policy["load_state"](self.root, new)
         self.assertTrue(prepared["PREPARED"])

@@ -68,8 +68,9 @@ gh api --hostname github.com --method GET 'repos/bensmullen/personal-finance-app
   submitted approval establishes a clean disposition. A submitted review with
   verified inline findings establishes the findings disposition.
 - Confirm PR and workflow run again before using the assembled evidence.
-  Keep one run under observation. A not-yet-discovered run or pending review
-  on green stays pending up to the time limit. Recheck at most once every
+  Keep one run under observation. Wait for that run to finish before reading
+  managed review or authorizing another push. A queued run and pending review
+  on green stay pending up to the time limit. Recheck at most once every
   two minutes while queued. The same turn can use the admitted literal
   `sleep 30` between checks. The receipt allows four such waits per polling
   window, 260 CLI reads and 120 minutes total from admission.
@@ -110,7 +111,19 @@ authorized local patches can proceed under the same writer. Evidence from the
 published head continues to describe that head. If a new local patch has no
 verified red CI or actionable same-head finding to authorize publication,
 preserve it locally for operator recovery. A clean result for the earlier
-published head cannot finish or publish the revised work.
+published head cannot finish or publish the revised work. If the working tree
+returns to the published commit, recheck that PR, run and review before handoff.
+An out-of-scope patch request after green puts the receipt into recovery just
+as it does during observation or repair.
+
+A completion correction remains open under #475. Finish the full known original
+acceptance before the initial push. Any future correction path needs independent
+evidence tied to the unchanged original V3, the published commit, and a specific
+source and regression or replay case. Verify that evidence against the actual
+diff and recheck the live issue, draft PR, base, head, terminal run and managed
+review before allowing one scoped commit and push. Count it against the same
+three-push limit and require a full new selected run and managed review on the
+new head. Keep the existing publication gate when this evidence is missing.
 
 The hash-bound receipt ties the original V3 scope and acceptance to the issue
 hash, phase, observed changed-path inventory digest and count, published
@@ -212,6 +225,31 @@ PM merge.
   source paths match the pinned main revision `6492801a`. The historical
   failure still needs independent exact-head CI evidence. Its test is outside
   #475's write scope. Local verification is paused by the PM.
+- At `2b816e5`, selected CI run `51886013378/1` failed Codex tooling and unit
+  shard 3 on the same two `continue_local` admission acknowledgement errors.
+  The verification plan, architecture, typecheck and the other five unit
+  shards passed. The aggregate test failed. Build, feasibility, spec, E2E
+  and deploy were plan-skipped. Goal plan integrity run `51886013377` passed.
+  The reviewer independently inspected unit diagnostic artifact `17887832576`.
+  Re-run the selected plan on the repaired head and verify the installed
+  continuation and managed review separately.
 - Only a successful probe and PM acceptance permit later changes to the
   original #469 or #470 issue bodies between sessions. GF-06–09, #466 and
   #467 remain dormant. #475 itself publishes only one update to draft #477.
+
+### Conditional local verifier qualification
+
+Local verification and Node discovery remain paused. If PM explicitly approves
+a separate operator qualification, first record whether the actual constrained
+host has Node 22, existing locked dependencies, and enough CPU and memory for
+the smallest useful run. Missing capability yields a qualification skip.
+
+Use a single 120–180 second foreground budget for the qualification. Time the
+typed build under a strict sub-budget and measure only directly affected unit
+files. Run disjoint unit shards in parallel only where measured CPU and memory
+allow it. Confirm timeout handling kills and reaps the whole process group, and
+capture the exact failure fingerprint, elapsed time and peak memory. Avoid
+repeating large suites. If the host exceeds the cap or teardown cannot be
+verified, end the trial and retain native GitHub CI. The selected six unit and
+eight E2E shards, heavy financial growth checks and independent exact-head
+review stay on GitHub CI and the existing QA workflows.

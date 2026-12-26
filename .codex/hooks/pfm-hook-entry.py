@@ -19,6 +19,7 @@ REAP_SECONDS = 0.5
 INPUT_BYTES = 1024 * 1024
 OUTPUT_BYTES = 8192
 IDENTITY = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+GOAL_CI_USAGE_SECONDS = 120
 
 
 class Refusal(Exception):
@@ -161,6 +162,25 @@ def verify_goal_ci_reservation(result, payload, root):
         if kind in goal_tools:
             if tool != goal_tools[kind] or not (owns_writer or prepared):
                 raise ValueError("Goal operation lacks a current grant")
+        elif kind == "continue_local":
+            history = ci["history"]
+            last = history[-1] if history else {}
+            green = (last.get("head") == ci.get("head") and last.get("conclusion") == "success" and
+                     last.get("fingerprint") is None and bool(last.get("reviews")) and
+                     all(review["clean"] is True for review in last["reviews"].values()))
+            phase = ci["phase"]
+            continuing = (phase == "OBSERVE" or (green and (
+                (phase == "CONTINUE_LOCAL" and ci.get("local_continuation") is True) or
+                (phase == "TERMINAL" and ci.get("reason") == "PASS"))))
+            now = time.monotonic()
+            current_goal = (ci.get("goal_verified") is True and not ci.get("goal_stopped") and
+                            0 <= now - ci["usage_observed_mono"] <= GOAL_CI_USAGE_SECONDS)
+            current_subject = (type(ci.get("pr")) is int and 0 < ci["pr"] < 2**53 and pending["pr"] == ci["pr"] and
+                               re.fullmatch(r"[a-f0-9]{40}", ci.get("head", "")) and pending["head"] == ci["head"])
+            if (not owns_writer or tool != "apply_patch" or not current_goal or not current_subject or
+                    not continuing or pending["tool_use_id"] == ci.get("last_tool") or
+                    not 0 <= now - pending["started_mono"] <= GOAL_CI_USAGE_SECONDS):
+                raise ValueError("Continuation lacks a current writer, Goal and published subject")
         elif not owns_writer or ci["phase"] not in phases.get(kind, set()) or tool not in {"Bash", "apply_patch"}:
             raise ValueError("Repository operation lacks a current writer and phase")
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
