@@ -14,11 +14,12 @@ export function readPensionFrontier<R extends PensionFrontierRole>(provider: Pen
   const observed = provider.readFrontier(immutableConfiguration(query));
   requireOriginal(observed !== undefined);
   const frontier = captureSourceData(observed);
+  civilDate(frontier.commencement);
   requireOriginal(frontier.version === pensionPublisherFrontierVersion && frontier.authentication === "authenticated_publisher" &&
     frontier.completeness === "complete_since_commencement" && frontier.publisherId === provider.publisherId &&
     same(frontier.query, query) && frontier.identity.householdId === query.householdId &&
     frontier.identity.entitlementId === query.entitlementId && frontier.checkedAt === query.knownAt &&
-    frontier.completeThrough === query.dataCutoff && civilDate(frontier.commencement) <= query.dataCutoff &&
+    frontier.completeThrough === query.dataCutoff &&
     typeof frontier.epoch === "string" && frontier.epoch.trim().length > 0 && frontier.epoch.length <= 256 &&
     /^sha256:[a-f0-9]{64}$/.test(frontier.inventoryDigest));
   return frontier;
@@ -34,6 +35,7 @@ export function verifyPensionFrontierSeed(frontier: PensionPublisherFrontier, in
 type BankRow = PensionOriginalPayloads["bank"]["confirmations"][number];
 type HistoryRow = PensionOriginalPayloads["history"]["installments"][number];
 export interface PensionFrontierBook {
+  readonly planPublisherId: string;
   readonly bank: PensionPublisherFrontier<"bank">;
   readonly history: PensionPublisherFrontier<"history">;
   readonly bankByDate: ReadonlyMap<CivilDate, BankRow>;

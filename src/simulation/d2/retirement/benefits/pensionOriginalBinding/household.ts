@@ -74,12 +74,7 @@ export function registerHouseholdPensionOriginals(providers: readonly PensionOri
       requireOriginal(intent !== undefined);
       const qualified = payment(book, intent, context);
       requireOriginal(same(reference, qualified.witness.original));
-      if (book.frontier !== undefined) {
-        const { bank, history } = publishers.get(id)!.frontiers!;
-        const occurrence = { effectiveAt: intent.effectiveAt, recipientPersonId: intent.actorId, claimId: intent.claimId };
-        verifyPensionInstallment(bank, book.frontier.bank, occurrence, book.frontier.bankByDate.get(intent.effectiveAt) ?? null, requireOriginal);
-        verifyPensionInstallment(history, book.frontier.history, occurrence, book.frontier.historyByDate.get(intent.effectiveAt) ?? null, requireOriginal);
-      }
+      observeInstallment(book, intent);
       return { ...qualified, context, requiredFamilies: ["pension"] };
     } catch { return undefined; }
   } });
@@ -132,7 +127,7 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
     requireOriginal(plan !== undefined && bank !== undefined && history !== undefined);
     verifyPensionFrontierSeed(observed.bank, captures[roles.indexOf("bank")]!, identity, plan.payload.award.commencement, requireOriginal);
     verifyPensionFrontierSeed(observed.history, captures[roles.indexOf("history")]!, identity, plan.payload.award.commencement, requireOriginal);
-    frontier = { ...observed, bankByDate: new Map(bank.payload.confirmations.map(row => [row.effectiveAt, row])),
+    frontier = { ...observed, planPublisherId: publisherId, bankByDate: new Map(bank.payload.confirmations.map(row => [row.effectiveAt, row])),
       historyByDate: new Map(history.payload.installments.map(row => [row.effectiveAt, row])) };
   }
   const claim = immutableConfiguration({ identity, pins: originals.map(original => ({ role: original.role,
@@ -183,6 +178,15 @@ function observeBook(publisherId: string, householdId: string, entitlementId: st
 }
 
 type Intent = PensionBindingResult["intents"][number];
+function observeInstallment(book: Book, intent: Intent): void {
+  const frontier = book.frontier;
+  if (frontier === undefined) return;
+  const ports = publishers.get(frontier.planPublisherId)?.frontiers;
+  requireOriginal(ports !== undefined);
+  const occurrence = { effectiveAt: intent.effectiveAt, recipientPersonId: intent.actorId, claimId: intent.claimId };
+  verifyPensionInstallment(ports.bank, frontier.bank, occurrence, frontier.bankByDate.get(intent.effectiveAt) ?? null, requireOriginal);
+  verifyPensionInstallment(ports.history, frontier.history, occurrence, frontier.historyByDate.get(intent.effectiveAt) ?? null, requireOriginal);
+}
 function payment(book: Book, intent: Intent, context: HouseholdBankEventContext) {
   const { identity, pins } = book.claim;
   const digest = book.intentDigests.get(intent);
@@ -298,6 +302,7 @@ export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection
           execute: opening => {
             const observed = readSelection(input)[index]!;
             requireOriginal(observed === book || same(observed.result, book.result));
+            for (const installment of installments) observeInstallment(observed, installment);
             return { ...opening, facts: { outputCapabilities: { pensionGrossSchedule: { dependency: "tax_independent", status: "complete", diagnostics: [] } } } };
           } });
         }

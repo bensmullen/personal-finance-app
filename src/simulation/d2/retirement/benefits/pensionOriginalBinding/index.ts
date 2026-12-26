@@ -8,6 +8,7 @@ import type { PensionBindingCode, PensionBindingRequest, PensionBindingResult, P
   PensionOriginalInventory, PensionOriginalPin, PensionOriginalProvider, PensionOriginalPublication,
   PensionOriginalReference, PensionOriginalRole } from "./types.js";
 export type * from "./types.js";
+export { pensionPublisherFrontierVersion } from "./types.js";
 
 const roles: readonly PensionOriginalRole[] = ["plan", "bank", "legal", "history"];
 const compare = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0;

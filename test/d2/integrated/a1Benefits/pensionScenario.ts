@@ -7,7 +7,7 @@ import { pensionPublisherFrontierVersion } from "../../../../src/simulation/d2/r
 import { captureSourceData } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { instant } from "../../../../src/time/index.js";
 import { runId } from "../../../../src/simulation/run.js";
-import { money } from "../../../../src/values/index.js";
+import { money, Ratio } from "../../../../src/values/index.js";
 import { book, ports, requestFor } from "../../retirement/benefits/pensionOriginalBinding/fixtures.js";
 import { nativeMonthBook } from "../medicareRoutes/nativeMonthScenario.js";
 import { bank, household, person, uuid } from "../medicareBank/scenario.js";
@@ -44,7 +44,14 @@ function pensionOriginal(months: number) {
   const withCredit = months !== 1 ? original : { ...original, bank: { ...original.bank, payload: { ...original.bank.payload,
     confirmations: original.bank.payload.confirmations.map(row => ({ ...row, net: money("1184.56"),
       withholding: [{ jurisdiction: "US:FEDERAL", taxYear: "2026", payeeId: "synthetic-tax-authority", amount: money("50") }] })) } } };
-  const captured = captureSourceData(withCredit);
+  const award = original.plan.payload.award;
+  // A separate synthetic cohort with a paid first occurrence and an explicitly
+  // elected zero survivor share. The BANK independently reports zero thereafter.
+  const sparse = months !== 3 ? withCredit : { ...original, plan: { ...original.plan, payload: { ...original.plan.payload,
+    award: { ...award, election: { ...award.election!, continuation: { ...award.election!.continuation!, factor: Ratio.parse("0") } } } } },
+    bank: { ...original.bank, payload: { ...original.bank.payload, confirmations: original.bank.payload.confirmations.map((row, index) =>
+      index === 0 ? row : { ...row, gross: money("0"), net: money("0") }) } } };
+  const captured = captureSourceData(sparse);
   originals.set(months, captured);
   return captured;
 }
@@ -53,10 +60,12 @@ export function installPensionPublishers(options: { readonly months?: readonly n
   const controls = { revoked: false };
   // A cold one-run witness needs only its independently authored source book.
   // The parent keeps all four books for the separate growth checks.
-  const books = (options.months ?? [1, 2, 12, 24]).map(pensionOriginal);
+  const horizons = options.months ?? [1, 2, 12, 24];
+  const books = horizons.map(pensionOriginal);
   const source = ports(books, inventory => controls.revoked && inventory.query.role === "bank"
     ? { ...inventory, completeness: "unknown" } : inventory, options.measurePayloadBytes);
-  const indexed = options.proportional ? indexedPensionFixture(books, options.measurePayloadBytes ?? true) : undefined;
+  const indexed = options.proportional ? indexedPensionFixture(books.map((book, index) => ({ book,
+    runId: runIdentityFor(horizons[index]!), scenarioId: scenario })), options.measurePayloadBytes ?? true) : undefined;
   registerHouseholdPensionOriginals(source.providers, indexed?.ports);
   ssaBook.install();
   registerHouseholdBankOriginalProvider({ publisherId: "a1-test-household-bank", readOriginals: query => {

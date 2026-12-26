@@ -7,8 +7,8 @@ type Metrics = { seeds: number; frontierReads: number; installments: number; ret
 const empty = (): Metrics => ({ seeds: 0, frontierReads: 0, installments: 0, returnedBytes: 0, immutableBytesRead: 0 });
 
 /** Synthetic publisher index over the existing complete independent originals. */
-export function indexedPensionFixture(books: readonly Book[], measure: boolean) {
-  const controls = { revoked: false, revised: false, changeSecondBank: false, omitSecondHistory: false };
+export function indexedPensionFixture(books: readonly { readonly book: Book; readonly runId: string; readonly scenarioId: string }[], measure: boolean) {
+  const controls = { revoked: false, revised: false, changeSecondBank: false, wrongSecondOwner: false, omitSecondHistory: false };
   const counts = { bank: empty(), history: empty() };
   const meter = (role: PensionFrontierRole, kind: "seeds" | "frontierReads" | "installments", reply: unknown, original: unknown) => {
     counts[role][kind]++;
@@ -18,15 +18,18 @@ export function indexedPensionFixture(books: readonly Book[], measure: boolean) 
     }
   };
   function index<R extends PensionFrontierRole>(role: R) {
-    const source = new Map(books.map(book => [book.plan.identity.entitlementId, {
-      book, bank: new Map(book.bank.payload.confirmations.map(row => [row.effectiveAt, row])),
+    const source = new Map(books.map(({ book, runId, scenarioId }) => [book.plan.identity.entitlementId, {
+      book, runId, scenarioId, bank: new Map(book.bank.payload.confirmations.map(row => [row.effectiveAt, row])),
       history: new Map(book.history.payload.installments.map(row => [row.effectiveAt, row])),
     }]));
     const inventories = new Map<string, { inventory: PensionOriginalInventory; frontier: PensionPublisherFrontier<R> }>();
     const lookup = (query: PensionFrontierQuery<R>) => {
       const row = source.get(query.entitlementId);
-      if (!row || query.householdId !== row.book.plan.identity.householdId || query.role !== role) return undefined;
-      const key = JSON.stringify(query.run);
+      if (!row || query.householdId !== row.book.plan.identity.householdId || query.role !== role ||
+          query.run.runId !== row.runId || query.run.scenarioId !== row.scenarioId ||
+          query.run.asOf !== `${row.book.plan.eventPeriod.endExclusive}T00:00:00.000Z` || query.run.asOf !== query.run.dataCutoff ||
+          query.run.horizon.start !== row.book.plan.eventPeriod.start || query.run.horizon.endExclusive !== row.book.plan.eventPeriod.endExclusive) return undefined;
+      const key = row.runId;
       let indexed = inventories.get(key);
       if (!indexed) {
         const publisherId = row.book[role].publisherId;
@@ -63,8 +66,11 @@ export function indexedPensionFixture(books: readonly Book[], measure: boolean) 
     const entry = bank.lookup(query);
     if (!entry) return undefined;
     const original = entry.row.bank.get(query.effectiveAt) ?? null;
-    const record = original && controls.changeSecondBank && query.effectiveAt === "2026-02-15"
-      ? { ...original, net: original.net.plus(money("0.01")) } : original;
+    let record = original;
+    if (original && query.effectiveAt === "2026-02-15") {
+      if (controls.changeSecondBank) record = { ...original, net: original.net.plus(money("0.01")) };
+      if (controls.wrongSecondOwner) record = { ...original, recipientPersonId: entry.row.book.plan.identity.participantPersonId };
+    }
     const reply = { query, frontier: entry.frontier, record };
     meter("bank", "installments", reply, record);
     return reply;

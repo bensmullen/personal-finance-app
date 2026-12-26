@@ -17,7 +17,7 @@ import { money } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import type { EvidenceWorkerRequest } from "../../../../ui/forecast/protocol.js";
 import { ids } from "./scenario.js";
-import { installTreasuryFsaPublishers, treasuryFsaScenario, treasuryHolding } from "./treasuryScenario.js";
+import { eeHolding, installTreasuryFsaPublishers, treasuryFsaScenario, treasuryHolding } from "./treasuryScenario.js";
 
 let elected: ReturnType<typeof treasuryFsaScenario>, none: typeof elected, sale: typeof elected, cashOnly: typeof elected;
 beforeAll(() => {
@@ -62,17 +62,23 @@ it("runs both owners from the full two-person model through posting, tax and rep
   expect(canonicalSerialize(frozen.periods.map(period => period.transactions))).toBe(canonicalSerialize(detail.periods.map(period => period.transactions)));
   expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(detail.state));
   expect(detail.state.accounts[ids.bank]?.cash).toEqual(money("1500"));
-  expect(detail.state.accounts[elected.bankAccountId]?.cash).toEqual(money("10.40"));
+  expect(detail.state.accounts[elected.bankAccountId]?.cash).toEqual(money("113.43"));
   expect(detail.state.positions[treasuryHolding]).toMatchObject({ carryingValue: money("1040"), fixedIncome: { basis: money("1040") } });
+  expect(detail.state.positions[eeHolding]?.quantity.amount.isZero()).toBe(true);
+  expect(detail.state.positions[eeHolding]?.fixedIncome?.basis).toEqual(money("0"));
   const actual = detail.periods.flatMap(period => period.transactions);
   expect(actual.filter(tx => tx.type === "fsa_medical_expense_payment")).toHaveLength(1);
   expect(actual.filter(tx => tx.type === "fsa_expense_reimbursement")).toHaveLength(1);
-  expect(actual.flatMap(tx => tx.legs).filter(leg => leg.type === "cash" && leg.accountId === elected.bankAccountId)).toHaveLength(1);
-  const tax = qualifyFixedIncomeEvent(elected.message.request.compiler.fixedIncomeSources![0]!, runContext);
-  if (tax.status !== "qualified") throw new Error(JSON.stringify(tax));
-  expect(recognizeFixedIncomeTaxEconomics(tax.event).taxEconomics.map(row => row.income.taxableInterest.amount.toString()).sort()).toEqual(["10.4", "40"].sort());
+  expect(actual.flatMap(tx => tx.legs).filter(leg => leg.type === "cash" && leg.accountId === elected.bankAccountId)
+    .map(leg => leg.amount.amount.toString()).sort()).toEqual(["10.4", "103.03"]);
+  const interest = elected.message.request.compiler.fixedIncomeSources!.flatMap(selection => {
+    const tax = qualifyFixedIncomeEvent(selection, runContext);
+    if (tax.status !== "qualified") throw new Error(JSON.stringify(tax));
+    return recognizeFixedIncomeTaxEconomics(tax.event).taxEconomics.map(row => row.income.taxableInterest.amount.toString());
+  });
+  expect(interest.sort()).toEqual(["10.4", "3.03", "40"]);
   const forecast = baseline();
-  expect(forecast.points.map(point => point.cash.amount)).toEqual(["1310.4", "1510.4"]);
+  expect(forecast.points.map(point => point.cash.amount)).toEqual(["1413.43", "1613.43"]);
   const { basis, points } = boundedEvidencePoints(forecast, { operation: "monthly_evidence", startIndex: 1, liabilityId: "" });
   const transported = JSON.parse(JSON.stringify(basis));
   const restored = restoreHouseholdForecastEvidence(transported, elected.message.model);
@@ -87,7 +93,7 @@ it("runs both owners from the full two-person model through posting, tax and rep
 it("keeps two genuine no-election members and preserves the Treasury-only cash movement", () => {
   const forecast = baseline(none);
   expect(forecast.requiresHealthSourceObservation).toBe(true);
-  expect(forecast.points.map(point => point.cash.amount)).toEqual(["1510.4", "1510.4"]);
+  expect(forecast.points.map(point => point.cash.amount)).toEqual(["1613.43", "1613.43"]);
 });
 
 it("keeps the existing cash-only FSA route when no Treasury issuer is selected", () => {

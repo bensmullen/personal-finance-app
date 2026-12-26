@@ -7,7 +7,7 @@ import { serialize } from "node:v8";
 import { beforeAll, expect, it } from "vitest";
 import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
 import { boundedEvidencePoints, householdEvidenceProof, type HouseholdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
-import { runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
+import { replayHouseholdForecastWindow, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { instant } from "../../../../src/time/index.js";
@@ -17,7 +17,7 @@ import { bank, uuid } from "../medicareBank/scenario.js";
 import { installPensionPublishers, pensionForecastRequest } from "./pensionScenario.js";
 
 let indexed: NonNullable<ReturnType<typeof installPensionPublishers>["indexed"]>;
-beforeAll(() => { indexed = installPensionPublishers({ proportional: true }).indexed!; });
+beforeAll(() => { indexed = installPensionPublishers({ proportional: true, months: [1, 2, 3, 12, 24] }).indexed!; });
 
 function baseline(months: number) {
   const message = pensionForecastRequest(months, false, true);
@@ -66,7 +66,7 @@ it("posts exact gross and withheld cents and agrees with the reference and summa
     .map(position => position.carryingValue)).toEqual([money("50")]);
 });
 
-it.each(["changeSecondBank", "omitSecondHistory"] as const)("preserves the valid earlier journal when the second installment has %s", fault => {
+it.each(["changeSecondBank", "wrongSecondOwner", "omitSecondHistory"] as const)("preserves the valid earlier journal when the second installment has %s", fault => {
   const { executable, runContext } = compiled(2);
   indexed.controls[fault] = true;
   try {
@@ -78,6 +78,16 @@ it.each(["changeSecondBank", "omitSecondHistory"] as const)("preserves the valid
   } finally { indexed.controls[fault] = false; }
 });
 
+it("observes zero survivor installments without posting cash or inventing withholding", () => {
+  const { result } = baseline(3);
+  expect(result.points.map(point => point.cash.amount)).toEqual(["6234.56", "6234.56", "6234.56"]);
+  expect(result.points.map(point => point.benefitIncome?.length ?? 0)).toEqual([1, 0, 0]);
+  const { runContext, executable } = compiled(3);
+  const oracle = reference({ compiled: executable, runContext });
+  expect(oracle.reachedThrough).toBe(runContext.simulationEnd);
+  expect(Object.values(oracle.state.d2PostedTransactions ?? {})).toHaveLength(1);
+});
+
 it("requires both independent publishers in the fresh worker and observes withdrawal after progress", () => {
   const { message, result } = baseline(2);
   expect(fresh(2, message, undefined, false)).toMatchObject({ outcome: "result", result: { status: "unavailable",
@@ -85,7 +95,7 @@ it("requires both independent publishers in the fresh worker and observes withdr
   const selection = { operation: "monthly_evidence" as const, startIndex: 1, liabilityId: "" };
   const { points, basis } = boundedEvidencePoints(result, selection);
   const request = { ...selection, requestId: 2, points, fingerprint: points[0]!.traceRefs.find(row => row.replayArtifact !== undefined)!.traceId,
-    source: { basis, model: message.model, diagnosticCatalogs: result.diagnosticCatalogs } };
+    source: { basis, model: message.model, ...(result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.diagnosticCatalogs }) } };
   expect(fresh(2, request)).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail: {
     income: "617.28", deposited: "617.28", benefitWithholding: "0" } });
   try {
@@ -119,6 +129,11 @@ it("bounds original BANK/history bytes and worker transport across 1, 12 and 24 
     indexed.reset();
     expect(restoreHouseholdForecastEvidence(transported, message.model)).toBe(warmArtifact);
     const warm = indexed.snapshot();
+    if (months === 24) {
+      const sparse = replayHouseholdForecastWindow(warmArtifact, warmArtifact.periods[12]!.period);
+      expect(sparse.periods[0]?.cash).toEqual(money("13641.92"));
+      expect(Object.values(sparse.state.d2PostedTransactions ?? {})).toHaveLength(13);
+    }
     for (const role of ["bank", "history"] as const) {
       expect(baselineReads[role].installments).toBeGreaterThanOrEqual(months);
       expect(cold[role].seeds).toBe(1);
