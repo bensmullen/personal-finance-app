@@ -3124,33 +3124,47 @@ ${interruption ? "process.kill(process.pid, 'SIGTERM');" : "process.exit(1);"}
     "preflight-blocked work must not be discarded");
   f.assertNoUnsafeCommands();
 }
-const agentsPolicy = fs.readFileSync(path.join(root, 'AGENTS.md'), 'utf8');
-assert(agentsPolicy.includes('copy-and-paste') &&
-  agentsPolicy.includes('in the SAME response') &&
-  agentsPolicy.includes('Bootstrap/recovery commands') &&
-  agentsPolicy.includes('verified absolute worktree path'),
-  'ChatGPT operator contract must require immediate fully executable bootstrap commands');
+// Native Codex policy replaces the old V3 permission/bootstrap ceremony.
+// Keep the historical hook/receipt fixtures above as security regressions;
+// they do not define the active launch and completion contract.
+const agentsPolicy = fs.readFileSync(path.join(root, "AGENTS.md"), "utf8");
 const handoffPolicy = fs.readFileSync(path.join(root, "docs/development/handoff-authoring-policy.md"), "utf8");
-assert(handoffPolicy.includes('Copy-and-paste bootstrap and recovery output (mandatory)') &&
-  handoffPolicy.includes('PFM_TASK_ISSUE: <number>') &&
-  handoffPolicy.includes('Each shell command block begins with') &&
-  handoffPolicy.includes('Bash commands for **every** affected task.'),
-  'handoff policy must preserve mandatory bootstrap deliverables');
-const refinanceEscalation = [
-  "DECISION_NEEDED: For the private-alpha refinance floor, should users be able to refinance only on a scheduled monthly mortgage payment date, or on any calendar date?",
-  "PRODUCT_IMPACT: Payment-date-only refinancing is narrower but deterministic with the existing mortgage model; arbitrary dates are more realistic but require new partial-month interest semantics.",
-  "OPTIONS: (A) scheduled payment dates only; (B) arbitrary dates with new stub/per-diem interest support.",
-  "RECOMMENDATION: A for D1-B; defer arbitrary-date refinance to a later mortgage capability.",
-  "TECHNICAL_REASON: the current authoritative mortgage engine models whole contractual months only.",
-].join("\n");
-assert(taskSkill.includes(refinanceEscalation), "refinance escalation must state product decision before technical constraints");
-for (const text of [taskSkill, handoffPolicy]) {
-  for (const field of ["DECISION_NEEDED:", "PRODUCT_IMPACT:", "OPTIONS:", "RECOMMENDATION:", "TECHNICAL_REASON:"]) {
-    assert(text.includes(field), "PM escalation contract must include " + field);
-  }
-  assert(text.includes("user-visible financial meaning") && text.includes("ALLOWED_PATHS"),
-    "implementation autonomy must preserve financial meaning and authorization");
-}
+const operatingPolicy = fs.readFileSync(path.join(root, "docs/development/agent-operating-policy.md"), "utf8");
+const verificationPolicy = fs.readFileSync(path.join(root, "docs/development/verification-policy.md"), "utf8");
+const uxSkill = fs.readFileSync(path.join(root, ".agents/skills/pfm-ux-review/SKILL.md"), "utf8");
+const nativeConfig = fs.readFileSync(path.join(root, ".codex/config.toml"), "utf8");
+const lessons = JSON.parse(fs.readFileSync(path.join(root, "docs/development/agent-lessons.json"), "utf8"));
+
+assert(nativeConfig.includes("hooks = false") &&
+  nativeConfig.includes("goals = true") &&
+  !nativeConfig.includes("[[hooks."),
+  "retired V3 hooks must not remain configured in native Codex");
+assert(agentsPolicy.includes("No repo V3 hook authorization") &&
+  agentsPolicy.includes("not a hard write gate") &&
+  agentsPolicy.includes("a published checkpoint is NOT task completion"),
+  "native agents must own ordinary implementation and related file changes");
+assert(handoffPolicy.includes("not an escalation/Stop reason") &&
+  handoffPolicy.includes("No more one-publication Stop") &&
+  handoffPolicy.includes("No replacement issue") &&
+  operatingPolicy.includes("not a reason to stop") &&
+  taskSkill.includes("former scope-guarded V3 runner is retired"),
+  "task, operating and handoff guidance must not revive file or publication stops");
+assert(agentsPolicy.includes("The PM owns priorities") &&
+  agentsPolicy.includes("Never reset/clean") &&
+  agentsPolicy.includes("No test/golden weakening") &&
+  handoffPolicy.includes("financial-source trust") &&
+  handoffPolicy.includes("PM alone merges") &&
+  uxSkill.includes("Codex owns ordinary interface design"),
+  "agent autonomy must preserve PM authority, safety and correct financial semantics");
+assert(verificationPolicy.includes("Selected exact-head checks") &&
+  verificationPolicy.includes("all selected unit") &&
+  verificationPolicy.includes("Local Codex software verification attempts remain prohibited") &&
+  taskSkill.includes("no local Codex verification attempts"),
+  "GitHub selected CI remains authoritative while PM pauses local software tests");
+assert(lessons.lessons.some(row => row.id === "AL-004" && row.status === "active") &&
+  ["AL-002", "AL-003", "AL-005"].every(id =>
+    lessons.lessons.some(row => row.id === id && row.status === "retired")),
+  "task ceremony lessons must be retired without weakening E2E learning");
 
 const codexHome = path.join(temp, "codex-home");
 const attachmentDir = path.join(codexHome, "attachments", "generated");
