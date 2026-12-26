@@ -3143,7 +3143,7 @@ assert(agentsPolicy.includes("No repo V3 hook authorization") &&
   agentsPolicy.includes("not a hard write gate") &&
   agentsPolicy.includes("a published checkpoint is NOT task completion"),
   "native agents must own ordinary implementation and related file changes");
-assert(handoffPolicy.includes("not an escalation/Stop reason") &&
+assert(handoffPolicy.includes("**not** an escalation/Stop reason") &&
   handoffPolicy.includes("No more one-publication Stop") &&
   handoffPolicy.includes("No replacement issue") &&
   operatingPolicy.includes("not a reason to stop") &&
