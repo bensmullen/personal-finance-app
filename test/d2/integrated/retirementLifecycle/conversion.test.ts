@@ -16,9 +16,12 @@ import { runCompiledHouseholdProjection as reference } from "../../../../src/sim
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { iraConversionDigest } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversion.js";
+import { qualifyHealthPremiumBankRoute, qualifyHouseholdBankRoute } from "../../../../src/simulation/d2/integration/householdBank/index.js";
+import { instant } from "../../../../src/time/index.js";
 import type { ConversionRole } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
-import { backdoorModel, conversionBooks, conversionModel, iraOriginalReads, regularIraBooks } from "./conversionFixture.js";
+import { backdoorModel, conversionBooks, conversionModel, iraOriginalReads, regularIraBankBooks, regularIraBankReads,
+  regularIraBankWithdrawalAtRead, regularIraBooks } from "./conversionFixture.js";
 
 describe("Original direct liquid IRA conversion", () => {
   it.each([{ deductible: undefined, expected: "0" }, { deductible: "7.19", expected: "7.19" }])(
@@ -52,7 +55,84 @@ describe("Original direct liquid IRA conversion", () => {
       regularIraBooks.set(run.runId, { ...book, compensation: { ...book.compensation, status: "withdrawn" } });
       expect(() => applyIraConversionAtomically(failed, contribution, context)).toThrow(/independent eligible compensation/);
       expect(canonicalSerialize(failed)).toBe(before);
-    } finally { regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
+    } finally { regularIraBankBooks.delete(run.runId); regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
+  });
+
+  it.each(["missing BANK", "wrong direction", "wrong owner", "wrong event", "one cent short", "revoked",
+    "revised", "withdrawn during commit"] as const)("rejects regular IRA funding with %s", variant => {
+    const { model, request, run, contribution } = backdoorModel();
+    const context = createRunContext({ ...run, baseCurrency: USD });
+    try {
+      const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
+      if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled));
+      const state = createAuthoritativeState(compiled.value.executable.reconciledOpeningState);
+      const before = canonicalSerialize(state);
+      const originals = regularIraBankBooks.get(run.runId)!;
+      const permission = originals.find(o => o.kind === "permission")!;
+      const changedAt = instant("2026-01-20T00:00:00.000Z");
+      switch (variant) {
+        case "missing BANK": regularIraBankBooks.delete(run.runId); break;
+        case "wrong direction":
+          regularIraBankBooks.set(run.runId, originals.map(o => o.kind === "permission" ? { ...o, direction: "credit" } : o));
+          break;
+        case "wrong owner":
+          regularIraBankBooks.set(run.runId, originals.map(o => o.kind === "account" ? { ...o, owner: { kind: "person", id: "other" } } : o));
+          break;
+        case "wrong event":
+        case "one cent short": {
+          const debit = permission.regularIraDebit!;
+          const regularIraDebit = variant === "wrong event" ? { ...debit, eventId: "other" } :
+            { ...debit, gross: { ...debit.gross, amount: "23.17" } };
+          regularIraBankBooks.set(run.runId, originals.map(o => o.kind === "permission" ? { ...o, regularIraDebit } : o));
+          break;
+        }
+        case "revoked":
+        case "revised":
+          regularIraBankBooks.set(run.runId, [...originals, { ...permission, revisionId: "2",
+            publishedAt: changedAt, knownAt: changedAt, status: variant === "revoked" ? "revoked" : "active" }]);
+          break;
+        case "withdrawn during commit":
+          regularIraBankWithdrawalAtRead.set(run.runId, regularIraBankReads.get(run.runId)! + 2);
+          break;
+      }
+      expect(() => applyIraConversionAtomically(state, contribution, context))
+        .toThrow(/(?:IRA_REGULAR_BANK_FUNDING|HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED)/);
+      expect(canonicalSerialize(state)).toBe(before);
+    } finally {
+      regularIraBankWithdrawalAtRead.delete(run.runId);
+      regularIraBankBooks.delete(run.runId);
+      regularIraBooks.delete(run.runId);
+      conversionBooks.delete(run.runId);
+    }
+  });
+
+  it("confines the BANK permission to the signed IRA debit and prevents a second posting", () => {
+    const { model, request, run, contribution, bankContext } = backdoorModel();
+    const context = createRunContext({ ...run, baseCurrency: USD });
+    const { bankFunding, ...unpinned } = contribution;
+    const { publisherId, sourceId } = bankFunding;
+    try {
+      expect(() => qualifyHouseholdBankRoute(publisherId, sourceId, bankContext)).toThrow(/HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED/);
+      expect(() => qualifyHealthPremiumBankRoute(publisherId, sourceId, bankContext)).toThrow(/HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED/);
+      const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
+      if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled));
+      const state = createAuthoritativeState(compiled.value.executable.reconciledOpeningState);
+      expect(() => applyIraConversionAtomically(state, unpinned, context)).toThrow(/IRA_REGULAR_BANK_FUNDING_INCOMPLETE/);
+      const originals = regularIraBankBooks.get(run.runId)!;
+      regularIraBankBooks.set(run.runId, originals.map(o => {
+        if (o.kind !== "permission") return o;
+        const { regularIraDebit: _scope, ...generic } = o;
+        return generic;
+      }));
+      expect(() => applyIraConversionAtomically(state, contribution, context)).toThrow(/HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED/);
+      regularIraBankBooks.set(run.runId, originals);
+      applyIraConversionAtomically(state, contribution, context);
+      const committed = canonicalSerialize(state);
+      expect(() => applyIraConversionAtomically(state, contribution, context)).toThrow();
+      expect(canonicalSerialize(state)).toBe(committed);
+      regularIraBankBooks.delete(run.runId);
+      expect(() => createAuthoritativeState(state)).toThrow(/HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED/);
+    } finally { regularIraBankBooks.delete(run.runId); regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
   });
 
   it("moves the signed gross, leaves regular IRA room alone and blocks stale custody", () => {
@@ -174,6 +254,7 @@ describe("Original direct liquid IRA conversion", () => {
     } finally {
       conversionBooks.delete(run.runId);
       regularIraBooks.delete(run.runId);
+      regularIraBankBooks.delete(run.runId);
       rmSync(directory, { recursive: true, force: true });
     }
   }, 40_000);
@@ -182,6 +263,7 @@ describe("Original direct liquid IRA conversion", () => {
     const measured = [1, 12, 24].map(months => {
       const { model, request, run } = backdoorModel(months);
       iraOriginalReads.delete(run.runId);
+      regularIraBankReads.delete(run.runId);
       try {
         const message: ForecastWorkerRequest = { operation: "baseline_forecast", requestId: 1, model, request,
           fingerprint: calculationFingerprint("baseline_forecast", model, request), performanceContext: {
@@ -194,17 +276,21 @@ describe("Original direct liquid IRA conversion", () => {
         expect(proof).toBeDefined();
         expect(points).toHaveLength(months);
         expect(points.every(point => householdEvidenceProof([point]) === proof && point.netWorth.amount === "950.34")).toBe(true);
-        const originalBooks = [regularIraBooks.get(run.runId), conversionBooks.get(run.runId)];
+        const originalBooks = [regularIraBooks.get(run.runId), conversionBooks.get(run.runId), regularIraBankBooks.get(run.runId)];
         return { proof: Buffer.byteLength(proof!.encoded), wire: serialize(response.result).byteLength,
-          publisherReads: iraOriginalReads.get(run.runId) ?? 0, publisherBooks: Buffer.byteLength(canonicalSerialize(originalBooks)) };
+          publisherReads: iraOriginalReads.get(run.runId) ?? 0, bankReads: regularIraBankReads.get(run.runId) ?? 0,
+          publisherBooks: Buffer.byteLength(canonicalSerialize(originalBooks)) };
       } finally {
         regularIraBooks.delete(run.runId);
         conversionBooks.delete(run.runId);
         iraOriginalReads.delete(run.runId);
+        regularIraBankBooks.delete(run.runId);
+        regularIraBankReads.delete(run.runId);
       }
     });
     expect(measured[0]!.publisherReads).toBeGreaterThan(0);
-    for (const cost of ["proof", "wire", "publisherReads", "publisherBooks"] as const) {
+    expect(measured[0]!.bankReads).toBeGreaterThan(0);
+    for (const cost of ["proof", "wire", "publisherReads", "bankReads", "publisherBooks"] as const) {
       expect(measured[1]![cost]).toBeLessThanOrEqual(measured[0]![cost] * 12.5);
       expect(measured[2]![cost]).toBeLessThanOrEqual(measured[1]![cost] * 2.5);
     }

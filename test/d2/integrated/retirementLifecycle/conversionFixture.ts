@@ -1,6 +1,9 @@
 import { createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { domainId } from "../../../../src/identity/index.js";
 import { scenarioId, runId } from "../../../../src/simulation/run.js";
+import { qualifyRegularIraBankRoute, registerHouseholdBankOriginalProvider,
+  type HouseholdBankOriginal, type RegularIraBankDebit } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { iraConversionDigest, registerIraConversionOriginals, type IraConversionOriginal } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversion.js";
 import type { ConversionRole, IraConversionSelection } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import { civilDate, instant, utcMonthlyPeriods } from "../../../../src/time/index.js";
@@ -12,7 +15,24 @@ export const conversionBooks = new Map<string, Book>();
 type RegularBook = Book & { readonly compensation: IraConversionOriginal<"compensation"> };
 type FixtureBook = { readonly [K in ConversionRole | "compensation"]?: IraConversionOriginal<K> };
 export const regularIraBooks = new Map<string, RegularBook>();
+export const regularIraBankBooks = new Map<string, readonly HouseholdBankOriginal[]>();
+export const regularIraBankReads = new Map<string, number>();
+export const regularIraBankWithdrawalAtRead = new Map<string, number>();
 export const iraOriginalReads = new Map<string, number>();
+const bankPublisherId = "synthetic-regular-ira-bank";
+registerHouseholdBankOriginalProvider({
+  publisherId: bankPublisherId,
+  readOriginals: query => {
+    const { runId, eventId, asOf, dataCutoff } = query.context;
+    const readCount = (regularIraBankReads.get(runId) ?? 0) + 1;
+    regularIraBankReads.set(runId, readCount);
+    if (readCount >= (regularIraBankWithdrawalAtRead.get(runId) ?? Infinity)) return undefined;
+    const originals = regularIraBankBooks.get(runId);
+    if (originals === undefined || query.sourceId !== `${eventId}:bank`) return undefined;
+    return { version: "household-bank-original-inventory/v1", publisherId: bankPublisherId, query,
+      checkedAt: asOf, completeThrough: dataCutoff, completeness: "complete", originals };
+  },
+});
 registerIraConversionOriginals({
   custody: (pin, scope, observation) => read("custody", scope.runId, pin.sourceId, observation),
   instruction: (pin, scope, observation) => read("instruction", scope.runId, pin.sourceId, observation),
@@ -95,13 +115,32 @@ export function backdoorModel(months = 1, deductible?: string) {
     compensation: original("compensation", { coverage: "complete_person_year_eligible_compensation", maximum: money("70.02"), used: money("0"),
       ruleSnapshotId: "synthetic-ira-eligible-compensation-rule" }),
   };
+  const eventAt = instant("2026-01-10T00:00:00.000Z"), bankSourceId = `${operationId}:bank`;
+  const bankContext = { runId: run.runId, asOf: run.asOf, dataCutoff: run.dataCutoff, eventId: operationId, eventAt,
+    householdId: domainId("household", householdId), personId: domainId("person", personId),
+    bankAccountId: domainId("account", bank), direction: "debit" } as const;
+  const debit: RegularIraBankDebit = {
+    purpose: "regular_ira_contribution", runId: run.runId, scenarioId, eventId: operationId, eventAt,
+    destinationAccountId: selection.sourceAccountId, authorizationId: "regular-order", claimId: "regular-deposit",
+    gross: { amount: "23.18", currency: "USD" },
+  };
+  const published = { revisionId: "1", effectiveFrom: run.simulationStart, effectiveUntil: run.simulationEnd,
+    publishedAt: eventAt, knownAt: eventAt, status: "active" } as const;
+  regularIraBankBooks.set(run.runId, [
+    { ...published, kind: "account", sourceId: "ira-checking", bankAccountId: bank, owner: { kind: "person", id: personId }, accountKind: "checking" },
+    { ...published, kind: "household", sourceId: "ira-household", householdId },
+    { ...published, kind: "membership", sourceId: "ira-membership", householdId, personId },
+    { ...published, kind: "permission", sourceId: "ira-bank-permission", householdId, personId, bankAccountId: bank,
+      direction: "debit", regularIraDebit: debit },
+  ]);
+  const bankFunding = qualifyRegularIraBankRoute(bankPublisherId, bankSourceId, bankContext, debit);
   const contribution = { ...event, originals: { custody: pin(regular.custody), instruction: pin(regular.instruction), permission: pin(regular.permission),
-    history: pin(regular.history) }, compensationOriginal: pin(regular.compensation) };
+    history: pin(regular.history) }, compensationOriginal: pin(regular.compensation), bankFunding };
   const { book } = base;
   const custody: Book["custody"] = { ...book.custody, payload: { ...book.custody.payload, sourceCashBefore: money("823.38") } };
   conversionBooks.set(run.runId, { ...book, custody });
   regularIraBooks.set(run.runId, regular);
   const conversion = { ...selection, originals: { ...selection.originals, custody: pin(custody) } };
   const request = { ...base.request, compiler: { ...base.request.compiler, iraConversionSource: conversion, iraContributionSource: contribution } };
-  return { ...base, request, selection: conversion, contribution };
+  return { ...base, request, selection: conversion, contribution, bankContext };
 }

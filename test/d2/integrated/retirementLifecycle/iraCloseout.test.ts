@@ -14,7 +14,7 @@ import { iraConversionDigest } from "../../../../src/simulation/d2/integration/r
 import type { ConversionRole } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import { createIraCloseoutParticipant, iraCloseoutDigest, registerIraCloseoutOriginals, type IraCloseoutOriginal } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import { annual, filing, fixture as filings, history, provider, source as annualEvidence } from "../../retirement/conversions/yearChain/fixtures.js";
-import { backdoorModel, conversionBooks, conversionModel, regularIraBooks } from "./conversionFixture.js";
+import { backdoorModel, conversionBooks, conversionModel, regularIraBankBooks, regularIraBooks } from "./conversionFixture.js";
 import { uuid } from "../retirementCash/scenario.js";
 import { taxRule } from "../../../fixtures/t1aTaxRules.js";
 
@@ -178,6 +178,6 @@ describe("Observed annual IRA basis at the canonical year end", () => {
       expect(() => altered.execute(opening, new Map())).toThrow(/Roth destination of the committed journal/);
       source = { ...original, status: "withdrawn" };
       expect(() => operation.execute(opening, new Map())).toThrow(/authenticated closeout book/);
-    } finally { source = undefined; regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
+    } finally { source = undefined; regularIraBankBooks.delete(run.runId); regularIraBooks.delete(run.runId); conversionBooks.delete(run.runId); }
   });
 });

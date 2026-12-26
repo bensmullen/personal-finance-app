@@ -22,9 +22,11 @@ if (ordinary !== undefined) {
   let withdrawSource: (() => void) | undefined;
   if (ordinary === "present") {
     if (family === "ira_conversion" || family === "ira_backdoor") {
-      const { backdoorModel, conversionBooks, conversionModel } = await import("../retirementLifecycle/conversionFixture.js");
+      const { backdoorModel, conversionBooks, conversionModel, regularIraBankBooks } = await import("../retirementLifecycle/conversionFixture.js");
       const fixture = family === "ira_backdoor" ? backdoorModel(months) : conversionModel(months);
-      withdrawSource = () => { conversionBooks.delete(fixture.run.runId); };
+      withdrawSource = () => {
+        (family === "ira_backdoor" ? regularIraBankBooks : conversionBooks).delete(fixture.run.runId);
+      };
     } else if (family === "education_cash_after_roth") {
       const { cashBooks, educationCashAfterRothModel, rothBooks } = await import("../retirementLifecycle/educationFixture.js");
       const { transfer, cash } = educationCashAfterRothModel(months);

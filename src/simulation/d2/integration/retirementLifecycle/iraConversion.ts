@@ -11,6 +11,7 @@ import { immutableConfiguration } from "../../../r3/compiledHousehold.js";
 import { registerHouseholdParticipantCodec } from "../../../r3/participantCodec.js";
 import { SummaryOperationSink } from "../../../r3/summarySink.js";
 import { canonicalSerialize, type RunContext } from "../../../run.js";
+import { qualifyRegularIraBankRoute } from "../householdBank/index.js";
 import { conversionRoles, iraConversionSelection, type ConversionOriginalPin, type ConversionRole, type IraConversionSelection } from "./iraConversionSelection.js";
 
 interface ConversionPayloads {
@@ -30,7 +31,7 @@ interface ConversionPayloads {
     readonly used: Money; readonly ruleSnapshotId: string };
 }
 type OriginalRole = ConversionRole | "compensation";
-type ConversionScope = Omit<IraConversionSelection, "originals" | "compensationOriginal"> & IraConversionPosting["run"];
+type ConversionScope = Omit<IraConversionSelection, "originals" | "compensationOriginal" | "bankFunding"> & IraConversionPosting["run"];
 export interface IraConversionOriginal<K extends OriginalRole> {
   readonly role: K;
   readonly publisherId: string;
@@ -64,7 +65,7 @@ const id = (value: string): boolean => typeof value === "string" && value.trim()
 
 export function qualifyIraConversion(input: IraConversionSelection, run: IraConversionPosting["run"],
   observation: D2SettlementSourceContext = run): IraConversionObservation {
-  const selection = iraConversionSelection(input), { originals, compensationOriginal, ...event } = selection;
+  const selection = iraConversionSelection(input), { originals, compensationOriginal, bankFunding, ...event } = selection;
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = run;
   const receiptRun = { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd };
   const scope = immutableConfiguration({ ...event, ...receiptRun });
@@ -128,6 +129,19 @@ export function qualifyIraConversion(input: IraConversionSelection, run: IraConv
     const used = usage.reduce((sum, row) => sum.plus(row.amount), Money.zero(order.gross.currency));
     if (!used.equals(compensation.used) || used.plus(order.gross).compare(law.maximum) > 0 || used.plus(order.gross).compare(compensation.maximum) > 0)
       fail("IRA_REGULAR_CAPACITY_INSUFFICIENT", "The signed contribution exceeds independently confirmed annual IRA or compensation room.");
+    if (bankFunding === undefined) fail("IRA_REGULAR_BANK_FUNDING_INCOMPLETE", "The regular contribution requires separately authenticated BANK debit permission.");
+    const qualified = qualifyRegularIraBankRoute(bankFunding.publisherId, bankFunding.sourceId, {
+      asOf: observation.asOf, dataCutoff: observation.dataCutoff,
+      runId, eventId: event.operationId, eventAt: at, direction: "debit",
+      householdId: domainId("household", event.householdId), personId: domainId("person", event.personId),
+      bankAccountId: domainId("account", event.sourceAccountId),
+    }, {
+      purpose: "regular_ira_contribution", runId, scenarioId, eventId: event.operationId, eventAt: at,
+      destinationAccountId: event.destinationAccountId, authorizationId: order.authorizationId, claimId: order.claimId,
+      gross: order.gross.toJSON(),
+    });
+    if (qualified.accountKind !== bankKind || canonicalSerialize(qualified) !== canonicalSerialize(bankFunding))
+      fail("IRA_REGULAR_BANK_FUNDING_CHANGED", "The current BANK authorization must match the selected original and signed custody account.");
     regularCapacity = { bankKind, maximum: law.maximum, used, compensationMaximum: compensation.maximum, compensationRuleId: compensation.ruleSnapshotId,
       ...(deductibleAmount === undefined ? {} : { deductibleAmount }) };
   } else if (custody.bankKind !== undefined || permission.regularCapacity !== undefined || history.regularUsage !== undefined) {
