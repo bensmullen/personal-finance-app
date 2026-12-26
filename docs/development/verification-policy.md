@@ -123,6 +123,15 @@ GitHub Actions owns ordinary verification. The manually triggered
 `engineering-validation` workflow owns expensive evidence. User acceptance
 testing remains an explicit human milestone gate where the roadmap requires it.
 
+For non-opted-in V3 tasks the independent reviewer observes complete exact-head CI
+after the ordinary publication Stop. An admitted [native Goal loop](native-goal-ci-loop.md)
+uses bounded, literal GitHub CLI reads of its own draft PR in the original
+turn. Terminal green requires the exact workflow attempt, selected plan and
+jobs, all selected shards, aggregate outcome and verified managed clean
+review. Each failed unit shard needs its authenticated diagnostic ZIP and
+complete assertion inventory before a repair can use that evidence.
+Independent review and PM approval remain separate.
+
 ## 2. Ordinary CI routing
 
 `tools/ci/verification-plan.mjs` conservatively maps changed files to gates.

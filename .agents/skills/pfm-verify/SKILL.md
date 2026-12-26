@@ -5,7 +5,8 @@ description: Interpret GitHub CI/heavy-validation evidence for the Personal Fina
 
 # PFM Verification
 
-Verification is external to Codex implementation turns.
+GitHub Actions runs ordinary verification. Under the ordinary one-publication Stop, the independent
+reviewer observes the results.
 
 ## Ordinary verification
 
@@ -15,6 +16,13 @@ architecture validation, Codex-tooling policy tests, TypeScript typecheck,
 unit/property tests, web build, and Playwright E2E.
 
 The aggregate `test` gate is authoritative for ordinary pre-merge verification.
+
+The reviewer owns exact-head observation after ordinary publication. The issue-pinned
+[native Goal CI exception](../../../docs/development/native-goal-ci-loop.md)
+requires a verified same-PR head, the selected plan, every selected job and
+shard, the terminal workflow attempt, and a verified managed review disposition.
+An admitted opt-in uses only the hook's literal reads in the original owning
+turn. Independent review remains required.
 
 ## Heavy engineering validation
 
@@ -42,6 +50,19 @@ When a gate fails:
    `tools/codex/bootstrap-pr.sh resume <branch>`;
 5. do not ask Codex to reproduce the failure locally unless repository policy is
    intentionally changed in a dedicated framework PR.
+
+An admitted native Goal collects every selected failure and its bounded
+diagnostics before an in-scope repair. A failed unit shard requires the
+same-run, same-attempt diagnostic artifact and its complete assertion
+inventory. CI and managed review share three
+repair pushes. Follow the native Goal CI contract for selected skips,
+incomplete evidence and uncertain review. Feasible original-scope work remains
+in the owning turn. Green CI can coexist with a verified actionable review
+finding. Further publication still requires exact-head repair evidence.
+
+For a Level-1 path gap, the reviewer amends the original issue after a clean
+published Stop and validates the saved V3 with the actual parser. A fresh
+session takes the amended grant under the ordinary one-publication Stop.
 
 Never change golden/financial expectations merely to make a gate pass.
 

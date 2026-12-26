@@ -69,6 +69,20 @@ PFM_TASK_ISSUE: <issue-number>
 The policy hook validates and injects the issue body directly; do not paste the
 long handoff again.
 
+The [native Goal CI contract](../../../docs/development/native-goal-ci-loop.md)
+defines `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` for a fresh, original open
+issue. Merged admission keeps one writer and one CLI turn through one draft PR
+and at most three same-PR repairs. Verify the issue-bound Goal with `get_goal`
+before editing. Non-opted-in Goals retain the current hook Stop until #475 qualification.
+The merged exception requires exact-head CI evidence, including bounded
+artifacts for failed unit shards, and a verified managed review disposition
+before successful Stop.
+Finish feasible original-scope work in the same turn, including work found
+after provisional publication or green CI. Follow the native contract for
+external authority, receipt recovery and independent review dispositions.
+A Stop closes the local receipt. The GitHub issue stays open for independent
+acceptance.
+
 The remainder of the handoff is normal semantic implementation guidance. For
 complex work, include resolved decisions, failure states, requirement/evidence
 mapping, performance or concurrency boundaries, UAT, exclusions, and lookup
@@ -126,6 +140,10 @@ conditions when useful. Their exact headings are not parser requirements.
 
 ## Interrupted task continuation
 
+For an opted-in native Goal, a new turn or session has no continuation grant.
+Preserve its receipt and local work for operator recovery. A premature Stop
+cannot complete or transfer the task.
+
 Resubmit the same task issue (or the identical inline/attachment contract) in the
 same worktree and branch after a usage-limit/manual interruption. UserPromptSubmit
 uses a durable active-task receipt to prove provenance, checks both prior and
@@ -152,10 +170,12 @@ dirty paths and pushes them before permitting the stop. WIP checkpoints preserve
 work; they are not implementation acceptance, verified evidence, or merge-ready
 commits and cannot alone satisfy COMPLETE.
 
-**A normal BLOCKED response is terminal, not a paused interactive question.**
-Its Stop hook closes the task grant. When the PM answers a product or scope
-question and updates the same live issue, open a **fresh Codex chat** in the
-original clean, remote-synchronized feature worktree and submit
+**A normal BLOCKED response is terminal.** Its Stop hook closes the task grant.
+The reviewer owns Level-1 path-only amendments on the same live issue. PM
+owns product decisions, changes in authority and ownership conflicts.
+Propose exact missing paths and continue read-only inspection until closure.
+After the reviewer re-fetches and parser-validates the saved issue, open a
+**fresh Codex chat** in the original clean, remote-synchronized feature worktree and submit
 `PFM_TASK_ISSUE: N` to obtain a *new* issue-hash-bound authorization. A mere
 "please continue" in the closed chat is read-only; do not retry stale turns or
 change receipt files. No new branch or worktree is needed when the existing one
@@ -170,8 +190,8 @@ checks. If a hook blocks even the fresh issue submission, report its exact
 error plus read-only branch/HEAD/upstream/receipt evidence; do not bypass it.
 
 This differs from an **abnormal interruption without Stop**, where an
-existing *active* owning receipt may be recovered in the same session through
-the already guarded checkpoint continuation path.
+existing *active* ordinary receipt may be recovered with its existing paths in
+the same session through the guarded checkpoint continuation path.
 
 **Optional-preflight/hook failure preservation:** A rejected or crashed optional
 `limited-local-verification` request does **not** invalidate already authorized

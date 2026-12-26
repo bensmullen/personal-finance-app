@@ -28,11 +28,15 @@ number of files needed to implement it. Consult
    paths, a correction of reachable callers, and sharper negative acceptance
    tests for an **already approved** objective, without changing financial
    semantics, original-source authority, shared interfaces, stage/owner/gate,
-   dependencies or controlled requirement allocation. Update the SAME live V3
-   issue between turns, preserve scope provenance, re-fetch and parser-check its
-   exact `ALLOWED_PATHS`, and verify real branch/receipt readiness. Do **not**
-   require a scope-only register, roadmap or milestone-test PR, create a new
-   implementation issue, or add a second PM decision gate.
+   dependencies or controlled requirement allocation. The reviewer owns this
+   amendment. Codex proposes exact paths and can inspect read-only while the
+   grant stays fixed. After terminal Stop, verify the closed receipt and clean
+   worktree at live origin HEAD. Update the SAME original open V3 issue, then
+   re-fetch and validate the saved body with the actual V3 parser. Start a fresh
+   session on the same worktree using the issue pointer for a new hash-bound
+   receipt. Keep the issue identity, objective and ownership. This requires
+   only an original-issue edit. PM owns changes to source, legal or tax
+   authority, ownership conflicts, control paths and delivery gates.
 2. **Level 2 — delivery allocation:** During metadata shadow, a new non-learning issue, mandatory
    dependency/owner/gate change, consolidation or controlled requirement
    allocation must be reconciled in the register. Update the roadmap too **if
@@ -98,6 +102,15 @@ resolved contract to the task state, and injects the complete issue body into
 Codex context. The issue pointer is the machine transport; the issue body is the
 repository-owned handoff.
 
+The `NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1` opt-in belongs in the header of a
+fresh original open V3 issue, above `ALLOWED_PATHS`. A prompt, attachment,
+automatic Goal turn or existing receipt cannot opt in. Follow the PM-approved
+live probe in the [native Goal CI contract](native-goal-ci-loop.md). Leave the
+original issue unchanged while its receipt is active. The probe verifies
+installed GitHub CLI access to the exact-run unit diagnostic ZIP and the
+managed connector's head-bound review disposition. Framework publication
+itself follows the existing non-opted-in Stop hook.
+
 Do not use candidate/learning issues as task authorization. A task issue is a
 purpose-built transport artifact and does not become normative product
 documentation.
@@ -124,7 +137,10 @@ Before emitting an implementation/repair handoff, ChatGPT SHALL:
 3. verify the task's owner stage, dependencies, mandatory closeout gate and requirement allocation using the milestone policy. During shadow use the register and current GitHub evidence. After approved cutover require a complete, fresh live metadata projection against authenticated control and admissions. Re-fetch the exact saved body and run the actual V3 parser at dispatch in both modes. Missing live state, a generated snapshot, an issue label or issue closure cannot establish readiness or acceptance;
 4. resolve material semantic/architectural decisions rather than delegating
    those decisions to Codex;
-5. identify the smallest defensible `ALLOWED_PATHS`;
+5. grant complete, cohesive ownership-root scopes in `ALLOWED_PATHS` where
+   ownership permits. Trace reverse callers and the original source through
+   posting, tax, reference, replay and worker publication. Preserve shared
+   ownership, test-only isolation and protected controls;
 6. state the objective and acceptance conditions clearly enough that Codex can
    tell whether implementation is complete;
 7. describe material failure/partial/unsupported/stale/cancelled/error behavior
@@ -628,7 +644,7 @@ from the previous V2 framework, but as prose rather than parser requirements:
 
 These sections are planning aids. Hooks do not require their names or syntax.
 
-**Type-contract preflight:** Read signatures and strict TypeScript configuration before handing off typed fixtures, adapters, overloads or optional-field overrides. Check literal dispatch, exact optional properties, required fields, replay tiers and assertion provenance. Record likely risks. After #218 merges, Codex may optionally invoke only `node tools/codex/limited-local-verification.mjs` with at most one directly affected tracked `test/name.test.ts` in one simple tool call: full typecheck 60s, then named unit 30s, one correction retry after FAIL. Missing environment skips; no installs, flags, wrappers or shell chaining. The merged-helper and per-turn hook guards enforce this exception; all other local verification remains prohibited. PASS is not acceptance. Independent CI checks remain parallel; only expensive E2E waits for selected typecheck/build/feasibility success. See verification-policy.md for exact boundaries.
+**Type-contract preflight:** Read signatures and strict TypeScript configuration before handing off typed fixtures, adapters, overloads or optional-field overrides. Check literal dispatch, exact optional properties, required fields, replay tiers and assertion provenance. Record likely risks. The PM has paused all Codex local verification attempts, including the previously optional bounded launcher and Node diagnostic. Do not probe Node or attempt a local runner until explicitly reauthorized. GitHub CI remains authoritative; local PASS is never independent acceptance. Independent CI checks remain parallel; only expensive E2E waits for selected typecheck/build/feasibility success. See verification-policy.md for exact boundaries.
 
 ## 5. Edit-scope design
 
@@ -775,6 +791,17 @@ in the same worktree/branch permits guarded recovery only with a persisted activ
 task receipt. Inline/attachment continuations require an identical contract hash.
 The most recent receipt is bound to the worktree and task state; missing, stale,
 closed, or ambiguous provenance does not authorize inherited dirty work.
+
+An opted-in native Goal stays in the original turn until terminal Stop. After
+interruption, preserve the receipt and all work for operator recovery. Its
+repair budget cannot be transferred to a different turn.
+Use `CONTINUE_IN_SCOPE` for feasible in-grant work, including defects found
+after provisional publication or green CI. Finish reachable original-scope
+branches before handoff. An applied patch still needs authenticated repair
+evidence before publication. Route external source or PM decisions and
+mechanical recovery according to the [native Goal contract](native-goal-ci-loop.md).
+The Stop receipt records local closure. The GitHub issue stays open for
+independent acceptance.
 
 All dirty and prior committed paths must satisfy both prior and incoming scope,
 TASK_KIND control-path rules, and dependency policy. Detached/drifted branches,

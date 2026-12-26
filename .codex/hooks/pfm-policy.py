@@ -6,6 +6,7 @@ import itertools
 import json
 import os
 import re
+import runpy
 import secrets
 import selectors
 import shlex
@@ -13,10 +14,13 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 APPROVED_REPOSITORY = "bensmullen/personal-finance-app"
@@ -28,6 +32,8 @@ CONTROL_PATHS = (
     "docs/development/milestone-issue-", "tools/roadmap/",
     "test/goalFramework", "test/fixtures/goalFramework/",
     "test/nativeCiContinuation.test.ts", "test/nativeCiPilot.test.ts", "test/fixtures/nativeCiContinuation/",
+    "test/nativeGoalCiLoop.test.ts", "test/fixtures/nativeGoalCiLoop/",
+    "docs/development/native-goal-ci-loop.md",
     "test/goalIssueMetadata.test.ts", "test/milestoneIssueRegister.test.ts",
 )
 TASK_MARKERS = ("PFM_TASK_V3", "PFM_TASK_V2")
@@ -47,6 +53,23 @@ GIT_INJECTED_ENV = {
 }
 REQUIRED_SCALARS = ("TASK_KIND", "TARGET_BRANCH", "DEPENDENCY_POLICY")
 REQUIRED_SECTIONS = ("ALLOWED_PATHS", "OBJECTIVE", "ACCEPTANCE")
+NATIVE_GOAL_CI_MARKER = "NATIVE_GOAL_CI_REPAIR: native-goal-ci/v1"
+GOAL_CI_MODE = "native-goal-ci/v1"
+GOAL_CI_REPAIRS = 3
+GOAL_CI_SECONDS = 120 * 60
+GOAL_CI_POLL_SECONDS = 120
+GOAL_CI_USAGE_SECONDS = 120
+GOAL_CI_MAX_READS = 260
+GOAL_CI_REQUIRED_AUTHORITY = "NATIVE_GOAL_CI_REQUIRED_AUTHORITY"
+GOAL_CI_CONTINUE = "CONTINUE_IN_SCOPE"
+GOAL_CI_AUTHORITY = "EXTERNAL_AUTHORITY_OR_PM_DECISION"
+GOAL_CI_RECOVERY = "RECOVERY_REQUIRED"
+GOAL_CI_HANDOFF = "IMPLEMENTED_PENDING_REVIEW"
+GOAL_CI_BOT = "chatgpt-codex-connector[bot]"
+GOAL_CI_SHA = r"[a-f0-9]{40}"
+GOAL_CI_DIAGNOSTICS = "tools/codex/native-goal-ci-diagnostics.py"
+GOAL_CI_ZIP_BYTES = 16 * 1024 * 1024
+GOAL_CI_UNIT = re.compile(r"unit \(shard ([1-6])/6\)")
 NATIVE_CI_MODE = "native-ci-repair-v1"
 NATIVE_CI_COMMAND = "node tools/codex/native-ci-continuation.mjs"
 NATIVE_CI_TOKENS = 60000
@@ -836,7 +859,7 @@ def checkpoint(root, state, incoming=None):
     return None
 
 
-def clean_closed_checkpoint(root, state):
+def clean_closed_checkpoint(root, state, allow_fast_forward=True):
     """Prepare the exact published checkpoint, reconciling only safe drift.
 
     A synchronized closed branch needs one live observation in this prompt
@@ -862,7 +885,7 @@ def clean_closed_checkpoint(root, state):
         return True
     # Only a linked, clean, closed worktree may take the non-destructive
     # fetch/ff-only path. Preserve the original local index pin until merge.
-    if not is_linked_worktree(root):
+    if not allow_fast_forward or not is_linked_worktree(root):
         return False
     fetched = run_git(["fetch", "--no-tags", "origin",
                        f"refs/heads/{target}:refs/remotes/origin/{target}"], root)
@@ -1055,7 +1078,7 @@ def task_issue_numbers(prompt):
     return unique
 
 
-def read_task_issue(prompt, native=False):
+def read_task_issue(prompt, native=False, bound=False):
     numbers = task_issue_numbers(prompt)
     if not numbers:
         return None, None
@@ -1068,7 +1091,8 @@ def read_task_issue(prompt, native=False):
         raise TaskIssueError("TASK_ISSUE_INVALID: issue number must be positive.")
 
     test_path = os.environ.get("PFM_POLICY_TEST_ISSUE_BODY_FILE")
-    if native and (test_path or not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))):
+    if ((native or bound) and test_path or
+            native and not (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"))):
         raise TaskIssueError("NATIVE_CI_AUTHENTICATED_ISSUE_REQUIRED")
     if test_path:
         try:
@@ -1089,7 +1113,7 @@ def read_task_issue(prompt, native=False):
             headers["Authorization"] = f"Bearer {token}"
         request = urllib.request.Request(url, headers=headers)
         try:
-            if native:
+            if native or bound:
                 class NoRedirect(urllib.request.HTTPRedirectHandler):
                     def redirect_request(self, request, fp, code, message, headers, newurl):
                         return None
@@ -1097,7 +1121,7 @@ def read_task_issue(prompt, native=False):
             else:
                 open_issue = urllib.request.urlopen
             with open_issue(request, timeout=min(8, admission_remaining())) as response:
-                if native and response.geturl() != url:
+                if (native or bound) and response.geturl() != url:
                     raise ValueError("Native issue source redirected")
                 data = response.read(ISSUE_RESPONSE_MAX_BYTES + 1)
             if len(data) > ISSUE_RESPONSE_MAX_BYTES:
@@ -1108,7 +1132,8 @@ def read_task_issue(prompt, native=False):
         except Exception:
             raise TaskIssueError(f"TASK_ISSUE_FETCH_FAILED: unable to read GitHub issue #{number} within limits.")
 
-        if native and payload.get("number") != number:
+        if ((native or bound) and payload.get("number") != number or
+                bound and payload.get("repository_url") != f"https://api.github.com/repos/{APPROVED_REPOSITORY}"):
             raise TaskIssueError("NATIVE_CI_ISSUE_IDENTITY_CHANGED")
         if payload.get("pull_request") is not None:
             raise TaskIssueError("TASK_ISSUE_INVALID: task pointer must reference a GitHub Issue, not a pull request.")
@@ -1692,7 +1717,8 @@ def live_task_issue_error(state):
         return "NATIVE_CI_AUTHENTICATED_ISSUE_REQUIRED"
     if issue:
         try:
-            _, live = read_task_issue(f"PFM_TASK_ISSUE: {issue['number']}", native=bool(state.get("NATIVE_CI")))
+            _, live = read_task_issue(f"PFM_TASK_ISSUE: {issue['number']}", native=bool(state.get("NATIVE_CI")),
+                                      **({"bound": True} if state.get("GOAL_CI") else {}))
         except (TaskIssueError, ValueError) as exc:
             return str(exc)
         if live["sha256"] != issue["sha256"]:
@@ -1724,7 +1750,7 @@ def routine_publication_error(root, payload, state, require_published=False):
     return error
 
 
-def native_ci_merged_base(root):
+def native_ci_merged_base(root, extra_paths=()):
     """Only merged, byte-identical framework tooling may admit the experiment."""
     ok, _ = safe_push(f"git push origin {current_branch(root)}", root, current_branch(root))
     if not ok:
@@ -1742,7 +1768,8 @@ def native_ci_merged_base(root):
                 "tools/ci/goal-framework-evidence.mjs", "tools/ci/test-shard-config.mjs",
                 "tools/ci/collect-test-durations.mjs", "tools/ci/plan-test-shards.mjs",
                 "tools/codex/goal-framework/events.mjs", "tools/codex/goal-framework/contracts.mjs",
-                "tools/codex/goal-framework/schemas/v1.mjs", "tools/codex/goal-framework/cli-entrypoint.mjs"]
+                "tools/codex/goal-framework/schemas/v1.mjs", "tools/codex/goal-framework/cli-entrypoint.mjs",
+                *extra_paths]
     tree = run_git(["ls-tree", "-r", "-z", main, "--", *required], root, bounded=True)
     entries = tree.stdout.split("\0")[:-1]
     if (tree.returncode or not tree.stdout.endswith("\0") or len(entries) != len(required) or
@@ -2463,12 +2490,1037 @@ def session_start(payload, root):
     )
 
 
+def native_goal_ci_marker_lines(text):
+    return [line for line in text.splitlines() if re.match(r"NATIVE_GOAL_CI_REPAIR[ \t]*:", line)]
+
+
+def native_goal_ci_admission_error(prompt, task_prompt, metadata):
+    if native_goal_ci_marker_lines(prompt):
+        return "NATIVE_GOAL_CI_ISSUE_ONLY: put the opt-in on the original open V3 issue."
+    markers = native_goal_ci_marker_lines(task_prompt or "")
+    if not markers:
+        return None
+    issue = (metadata or {}).get("issue") or {}
+    if not issue:
+        return "NATIVE_GOAL_CI_ISSUE_ONLY: put the opt-in on the original open V3 issue."
+    section_headers = {f"{name}:" for name in REQUIRED_SECTIONS}
+    header = []
+    for line in task_prompt.splitlines():
+        if line.rstrip() in section_headers:
+            break
+        if line.strip():
+            header.append(line)
+    if (markers != [NATIVE_GOAL_CI_MARKER] or not header or header[0] != "PFM_TASK_V3" or
+            NATIVE_GOAL_CI_MARKER not in header):
+        return "NATIVE_GOAL_CI_MARKER_INVALID: use one exact marker in the original V3 issue header."
+    if (type(issue.get("number")) is not int or issue["number"] <= 0 or issue.get("state") != "open" or
+            not re.fullmatch(r"[a-f0-9]{64}", issue.get("sha256", "")) or
+            task_issue_numbers(prompt) != [issue["number"]]):
+        return "NATIVE_GOAL_CI_ISSUE_UNVERIFIED: submit the original open issue pointer."
+    return None
+
+
+def goal_ci_opt_in(task, state, root):
+    if not native_goal_ci_marker_lines(task):
+        return None
+    issue = state["TASK_ISSUE"]
+    if (issue["number"] in {466, 467, 475} or state["TASK_KIND"] == "framework" or
+            state["DEPENDENCY_POLICY"] != "locked" or any(k.startswith("PFM_POLICY_TEST_") for k in os.environ) or
+            any(is_control_path(path) for path in state["ALLOWED_PATHS"])):
+        raise ValueError("NATIVE_GOAL_CI_SCOPE_UNVERIFIED")
+    _, authenticated = read_task_issue(f"PFM_TASK_ISSUE: {issue['number']}", bound=True)
+    if authenticated != issue:
+        raise ValueError("NATIVE_GOAL_CI_ISSUE_CHANGED")
+    # Do not reuse an earlier grant or reset its budget, even if it was closed.
+    runtime = runtime_directory(root)
+    receipts = list(itertools.islice(runtime.glob("*.json"), 257))
+    if len(receipts) > 256:
+        raise ValueError("NATIVE_GOAL_CI_HISTORY_UNVERIFIED")
+    for path in receipts:
+        if path.name != "latest-task.json":
+            try:
+                previous = json.loads(bounded_regular_bytes(path, STATE_MAX_BYTES))
+                subject = previous.get("TASK_ISSUE") or {}
+                if subject.get("number") == issue["number"] or previous.get("TARGET_BRANCH") == state["TARGET_BRANCH"]:
+                    raise ValueError("NATIVE_GOAL_CI_PRIOR_GRANT")
+            except (OSError, AttributeError, TypeError):
+                raise ValueError("NATIVE_GOAL_CI_HISTORY_UNVERIFIED") from None
+    base = native_ci_merged_base(root, (GOAL_CI_DIAGNOSTICS,))
+    if state["BASE_HEAD"] != base:
+        raise ValueError("NATIVE_GOAL_CI_NEW_TASK_REQUIRED: start at pinned merged main.")
+    header = task.split("\nALLOWED_PATHS:", 1)[0]
+    authority = [line for line in header.splitlines()
+                 if re.match(rf"{GOAL_CI_REQUIRED_AUTHORITY}[ \t]*:", line)]
+    missing_source = None
+    if authority:
+        parsed = re.fullmatch(rf"{GOAL_CI_REQUIRED_AUTHORITY}: ([^\x00-\x1f\x7f]{{1,400}})", authority[0])
+        if len(authority) != 1 or not parsed or not parsed[1].strip() or parsed[1] != parsed[1].strip():
+            raise ValueError("NATIVE_GOAL_CI_REQUIRED_AUTHORITY_INVALID")
+        missing_source = parsed[1]
+    return {"mode": GOAL_CI_MODE, "issue": issue["number"], "base": base,
+            "phase": "IMPLEMENT", "repairs": 0, "reads": 0, "history": [], "pending": None,
+            "checklist": {"original_issue_sha256": issue["sha256"], "missing_authority": missing_source,
+                          "outward_worker_evidence": "INDEPENDENT_REVIEW_REQUIRED"},
+            "deadline": int((time.time() + GOAL_CI_SECONDS) * 1000),
+            "monotonic_deadline": time.monotonic() + GOAL_CI_SECONDS}
+
+
+def goal_ci_objective(ci):
+    return f"PFM issue #{ci['issue']} native Goal CI and review"
+
+
+def goal_ci_save(root, payload, state):
+    prior = prior_state(root, include_closed=True)
+    if (not prior or not current_grant(root, payload, prior) or load_state(root, payload) != prior or
+            {k: v for k, v in prior.items() if k != "GOAL_CI"} !=
+            {k: v for k, v in state.items() if k != "GOAL_CI"}):
+        raise ValueError("NATIVE_GOAL_CI_RECEIPT_OWNERSHIP_CHANGED")
+    save_state(root, payload, state, durable=True)
+    if not acknowledge_receipt(root, payload, state):
+        raise ValueError("NATIVE_GOAL_CI_RECEIPT_ACK_MISSING")
+
+
+def goal_ci_terminal(ci, reason):
+    if ci.get("pending"):
+        ci["unresolved_tool"] = ci["pending"]
+    ci.update(phase="TERMINAL", reason=reason, pending=None)
+
+
+def goal_ci_disposition(ci):
+    if ci.get("reason") == "REQUIRED_ORIGINAL_AUTHORITY_MISSING":
+        return GOAL_CI_AUTHORITY
+    if native_ci_deadline(ci):
+        return GOAL_CI_RECOVERY
+    if ci["phase"] != "TERMINAL":
+        return GOAL_CI_CONTINUE
+    return GOAL_CI_HANDOFF if goal_ci_terminal_green(ci) else GOAL_CI_RECOVERY
+
+
+def goal_ci_refuse(root, payload, state, reason):
+    goal_ci_terminal(state["GOAL_CI"], reason)
+    goal_ci_save(root, payload, state)
+    deny(f"NATIVE_GOAL_CI_STOP: {GOAL_CI_RECOVERY} {reason}")
+
+
+def goal_ci_reserve(root, payload, state, kind):
+    ci = state["GOAL_CI"]
+    tool_id = payload.get("tool_use_id")
+    if not isinstance(tool_id, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", tool_id):
+        deny("NATIVE_GOAL_CI_TOOL_ID_MISSING")
+        return
+    if ci.get("last_tool") == tool_id:
+        deny("NATIVE_GOAL_CI_DUPLICATE_TOOL")
+        return
+    ci["pending"] = {"kind": kind, "tool": payload["tool_name"], "tool_use_id": tool_id,
+                     "input_digest": native_ci_input_digest(payload["tool_input"]),
+                     "started_mono": time.monotonic()}
+    goal_ci_save(root, payload, state)
+    emit({"pfm_policy_result": "goal_ci", "authorization": state["AUTHORIZATION_ID"]}
+         if ADMISSION_ENTRY_ROOT is not None else {})
+
+
+def goal_ci_require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def goal_ci_positive(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def goal_ci_route(ci, branch):
+    """Only the next evidence read is admitted. Route parameters come from the receipt."""
+    step = ci.get("step")
+    pr = ci.get("pr")
+    run = ci.get("run")
+    if step == "discover":
+        label = urllib.parse.quote(APPROVED_REPOSITORY.split("/")[0] + ":" + branch, safe="")
+        return f"pulls?state=open&base=main&head={label}&per_page=100"
+    if step in {"pr", "confirm_pr", "recheck_pr"}:
+        return f"pulls/{pr}"
+    if step == "workflow":
+        return "actions/workflows/test.yml"
+    if step in {"runs", "confirm_run", "recheck_run"}:
+        return (f"actions/workflows/{ci['workflow']}/runs?event=pull_request&"
+                f"head_sha={ci['head']}&per_page=100")
+    if step == "integration":
+        return f"commits/{ci['integration']}"
+    if step == "jobs":
+        return f"actions/runs/{run}/attempts/1/jobs?per_page=100"
+    if step == "plan":
+        return f"actions/jobs/{ci['jobs']['verification-plan']['id']}/logs"
+    if step in {"failure", "unit_log"}:
+        return f"actions/jobs/{ci['jobs'][ci['failures'][len(ci['diagnostics'])]]['id']}/logs"
+    if step in {"unit_artifacts", "recheck_artifacts"}:
+        return f"actions/runs/{run}/artifacts?per_page=100"
+    if step == "unit_zip":
+        return f"actions/artifacts/{ci['artifact']['id']}/zip"
+    if step == "review_bot":
+        return "users/" + urllib.parse.quote(GOAL_CI_BOT, safe="")
+    if step in {"reviews", "comments", "recheck_reviews", "recheck_comments"}:
+        collection = "reviews" if step.endswith("reviews") else "comments"
+        return f"pulls/{pr}/{collection}?per_page=100"
+    return None
+
+
+def goal_ci_read_parts(ci, branch):
+    route = goal_ci_route(ci, branch)
+    if not route:
+        return []
+    target = route if ci["step"] == "review_bot" else f"repos/{APPROVED_REPOSITORY}/{route}"
+    return ["gh", "api", "--hostname", "github.com", "--method", "GET", target]
+
+
+def goal_ci_read_command(ci, branch):
+    parts = goal_ci_read_parts(ci, branch)
+    if not parts:
+        return None
+    command = " ".join(map(shlex.quote, parts))
+    if ci["step"] == "unit_zip":
+        command += " > " + shlex.quote(str(Path(ci["artifact_directory"]) / "artifact.zip"))
+    return command
+
+
+def goal_ci_shell_args(command, ci, branch):
+    # gh emits ZIP bytes directly to stdout. The host's text result cannot
+    # carry them. Admit only this exact redirect to a one-use private file.
+    # The shell still runs gh under the native sandbox and permission policy.
+    if ci and ci.get("step") == "unit_zip" and command == goal_ci_read_command(ci, branch):
+        return goal_ci_read_parts(ci, branch)
+    return literal_shell_args(command)
+
+
+def goal_ci_read_matches(parts, ci, branch, command):
+    return (bool(parts) and parts == goal_ci_read_parts(ci, branch) and
+            (ci["step"] != "unit_zip" or command == goal_ci_read_command(ci, branch)))
+
+
+def goal_ci_pr(ci, branch, value, allow_pending=False):
+    head, base = value["head"], value["base"]
+    repo = base["repo"]
+    goal_ci_require(value["number"] == ci["pr"] and value["state"] == "open" and value["draft"] is True and
+                    head["sha"] == ci["head"] and head["ref"] == branch and base["sha"] == ci["base"] and
+                    base["ref"] == "main" and repo["full_name"] == APPROVED_REPOSITORY and
+                    head["repo"]["full_name"] == APPROVED_REPOSITORY and goal_ci_positive(repo["id"]) and
+                    head["repo"]["id"] == repo["id"] and
+                    ci.get("repository", repo["id"]) == repo["id"], "PR_HEAD_BASE_OR_INTEGRATION_CHANGED")
+    integration = value.get("merge_commit_sha")
+    if integration is None and allow_pending and not ci.get("integration"):
+        return False
+    goal_ci_require(re.fullmatch(GOAL_CI_SHA, integration or "") and
+                    ci.get("integration", integration) == integration, "PR_INTEGRATION_CHANGED")
+    ci.update(integration=integration, repository=repo["id"])
+    return True
+
+
+def goal_ci_inventory(value, field, maximum):
+    items = value[field]
+    goal_ci_require(isinstance(items, list) and len(items) <= maximum and
+                    type(value["total_count"]) is int and len(items) == value["total_count"],
+                    "CI_INVENTORY_PARTIAL")
+    return items
+
+
+def goal_ci_run(ci, branch, value):
+    runs = goal_ci_inventory(value, "workflow_runs", 1)
+    if not runs:
+        goal_ci_require(not ci.get("run"), "CI_RUN_DISAPPEARED")
+        return None
+    row = runs[0]
+    goal_ci_require(all(goal_ci_positive(row[k]) for k in ("id", "check_suite_id")) and
+                    row["workflow_id"] == ci["workflow"] and row["run_attempt"] == 1 and
+                    row["event"] == "pull_request" and row["path"] == ".github/workflows/test.yml" and
+                    row["head_sha"] == ci["head"] and row["head_branch"] == branch and
+                    row["repository"]["id"] == row["head_repository"]["id"] == ci["repository"] and
+                    row["repository"]["full_name"] == row["head_repository"]["full_name"] == APPROVED_REPOSITORY and
+                    ci.get("run", row["id"]) == row["id"] and
+                    ci.get("check_suite", row["check_suite_id"]) == row["check_suite_id"] and
+                    not any(old["head"] != ci["head"] and
+                            (old["run"] == row["id"] or old["check_suite"] == row["check_suite_id"])
+                            for old in ci["history"]), "CI_RUN_IDENTITY_OR_ATTEMPT_CHANGED")
+    pulls = row["pull_requests"]
+    goal_ci_require(isinstance(pulls, list) and len(pulls) == 1 and pulls[0]["number"] == ci["pr"] and
+                    pulls[0]["head"]["sha"] == ci["head"] and pulls[0]["base"]["sha"] == ci["base"],
+                    "CI_RUN_PR_ASSOCIATION_UNVERIFIED")
+    ci.update(run=row["id"], check_suite=row["check_suite_id"])
+    if row["status"] in {"requested", "queued", "pending", "waiting", "in_progress"}:
+        goal_ci_require(row["conclusion"] is None, "CI_RUN_STATUS_UNVERIFIED")
+        return None
+    goal_ci_require(row["status"] == "completed" and row["conclusion"] in {"success", "failure"},
+                    "CI_RUN_CANCELED_TIMED_OUT_OR_UNCERTAIN")
+    return row["conclusion"]
+
+
+def goal_ci_jobs(ci, value):
+    jobs = {}
+    ids = set()
+    for job in goal_ci_inventory(value, "jobs", 23):
+        goal_ci_require(job["run_id"] == ci["run"] and job["run_attempt"] == 1 and job["head_sha"] == ci["head"] and
+                        job["status"] == "completed" and goal_ci_positive(job["id"]) and job["id"] not in ids and
+                        job["name"] not in jobs and isinstance(job["steps"], list) and len(job["steps"]) <= 64,
+                        "CI_JOB_PROVENANCE_UNVERIFIED")
+        steps = job["steps"]
+        goal_ci_require(all(goal_ci_positive(step["number"]) and step["status"] == "completed" for step in steps) and
+                        len({step["number"] for step in steps}) == len(steps), "CI_STEP_PROVENANCE_UNVERIFIED")
+        ids.add(job["id"])
+        jobs[job["name"]] = {"id": job["id"], "conclusion": job["conclusion"], "steps": steps}
+    goal_ci_require(jobs.get("verification-plan", {}).get("conclusion") == "success" and "test" in jobs,
+                    "CI_PLAN_OR_AGGREGATE_MISSING")
+    return jobs
+
+
+def goal_ci_step(job, name):
+    matches = [step for step in job["steps"] if step["name"] == name]
+    goal_ci_require(len(matches) == 1 and matches[0]["conclusion"] == "success", "CI_REQUIRED_STEP_UNVERIFIED")
+    return matches[0]
+
+
+def goal_ci_lines(raw, step):
+    goal_ci_require(not re.search(r"\b(?:output|log)\s+(?:was\s+)?truncated\b|…\d+ tokens truncated", raw, re.I),
+                    "CI_STEP_LOG_TRUNCATED")
+    # GitHub timestamps are UTC; fixed-width seconds plus the validated
+    # fraction suffice for the inclusive bounds of the provider's step.
+    timestamp = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"
+    start, end = step.get("started_at"), step.get("completed_at")
+    goal_ci_require(all(isinstance(t, str) and re.fullmatch(timestamp + "Z", t) for t in (start, end)) and
+                    start <= end, "CI_STEP_LOG_TIME_UNVERIFIED")
+    lines = []
+    for line in raw.splitlines():
+        match = re.fullmatch(rf"({timestamp})(?:\.\d+)?Z (.*)", line)
+        if match and start[:-1] <= match[1] <= end[:-1]:
+            lines.append(re.sub(r"\x1b\[[0-9;]*m", "", match[2]).rstrip())
+    return lines
+
+
+def goal_ci_plan(ci, raw, paths):
+    job = ci["jobs"]["verification-plan"]
+    checkout = goal_ci_lines(raw, goal_ci_step(job, "Run actions/checkout@v4"))
+    commits = [checkout[i + 1] for i, line in enumerate(checkout[:-1])
+               if line == "[command]/usr/bin/git log -1 --format=%H"]
+    goal_ci_require(commits == [ci["integration"]], "CI_TESTED_INTEGRATION_UNVERIFIED")
+    lines = goal_ci_lines(raw, goal_ci_step(job, "Select verification gates from changed surface"))
+    goal_ci_require(sum(line.startswith("##[group]Run node tools/ci/verification-plan.mjs ") for line in lines) == 1 and
+                    lines.count("{") == lines.count("}") == 1, "CI_PLAN_LOG_UNVERIFIED")
+    plan = json.loads("\n".join(lines[lines.index("{"):lines.index("}") + 1]))
+    flags = plan["gates"]
+    goal_ci_require(isinstance(plan["files"], list) and bool(paths) and sorted(plan["files"]) == sorted(paths) and
+                    set(flags) == set(NATIVE_CI_GATES) and all(type(flag) is bool for flag in flags.values()),
+                    "CI_SELECTED_PLAN_CHANGED_SURFACE_MISMATCH")
+    selected, excluded = {"verification-plan", "test"}, {"deploy"}
+    for gate, names in NATIVE_CI_GATES.items():
+        (selected if flags[gate] else excluded).update(names)
+        if not flags[gate] and gate in {"unit", "e2e"}:
+            excluded.update({gate, f"{gate} (shard /{len(names)})",
+                             gate + " (shard ${{ matrix.shard }}/" + str(len(names)) + ")"})
+    jobs = ci["jobs"]
+    goal_ci_require(selected <= jobs.keys() <= selected | excluded and
+                    all(job["conclusion"] in ({"success", "failure"} if name in selected else {"skipped"})
+                        for name, job in jobs.items()), "CI_SELECTED_JOB_MISSING_SKIPPED_OR_UNCERTAIN")
+    failures = sorted(name for name in selected - {"test"} if jobs[name]["conclusion"] == "failure")
+    result = "failure" if failures else "success"
+    goal_ci_require(ci["conclusion"] == jobs["test"]["conclusion"] == result, "CI_AGGREGATE_UNEXPLAINED")
+    if not failures:
+        gate = goal_ci_step(jobs["test"], "Require every selected gate")
+        verify = goal_ci_step(jobs["test"], "Require exact-head successful receipts from every selected child")
+        goal_ci_require(gate["number"] < verify["number"], "CI_SHARD_AGGREGATE_UNVERIFIED")
+    ci.update(flags=flags, failures=failures, diagnostics={})
+
+
+def goal_ci_failure(job, raw):
+    steps = [step for step in job["steps"] if step["conclusion"] == "failure"]
+    goal_ci_require(bool(steps), "CI_FAILURE_STEPS_MISSING")
+    details = []
+    for step in steps:
+        lines = goal_ci_lines(raw, step)
+        relevant = [line.strip() for line in lines
+                    if re.search(r"error TS\d+|AssertionError:|\bFAIL\s+\S|(?:^|\s)Error:|##\[error\]", line)
+                    and not re.search(r"Process completed with exit code", line)]
+        goal_ci_require(0 < len(relevant) <= 80 and sum(map(len, relevant)) <= 12000,
+                        "CI_FAILURE_ASSERTION_EVIDENCE_MISSING_OR_OVERSIZED")
+        details.extend(re.sub(r"\b[0-9]+(?:\.[0-9]+)?\s*(?:ms|seconds)\b|\b[a-f0-9]{40}\b", "<value>", line)
+                       for line in relevant)
+    return native_ci_input_digest(sorted(set(details)))
+
+
+def goal_ci_next_failure(ci):
+    if len(ci["failures"]) == len(ci["diagnostics"]):
+        ci["step"] = "reviews" if ci.get("review_bot") else "review_bot"
+    else:
+        name = ci["failures"][len(ci["diagnostics"])]
+        ci["step"] = "unit_log" if GOAL_CI_UNIT.fullmatch(name) else "failure"
+
+
+def goal_ci_unit_upload(ci, raw):
+    name = ci["failures"][len(ci["diagnostics"])]
+    shard = int(GOAL_CI_UNIT.fullmatch(name)[1])
+    job = ci["jobs"][name]
+    artifact_name = f"unit-diagnostics-{shard}-{ci['integration']}"
+    runner = [step for step in job["steps"] if step["name"] == f"Run npm run codex:test -- --balanced-shard={shard}/6"]
+    upload = goal_ci_step(job, "Upload unit diagnostics")
+    goal_ci_require(len(runner) == 1 and runner[0]["conclusion"] == "failure" and
+                    [step["number"] for step in job["steps"] if step["conclusion"] == "failure"] ==
+                    [runner[0]["number"]] and runner[0]["number"] < upload["number"],
+                    "CI_UNIT_RUNNER_STEP_UNVERIFIED")
+    lines = goal_ci_lines(raw, runner[0])
+    goal_ci_require(sum(line.startswith("FAILED vitest exit=1 signal=null context=null; diagnostics: ")
+                        for line in lines) == 1, "CI_UNIT_RUNNER_OUTCOME_UNVERIFIED")
+    uploads = [match.groups() for line in goal_ci_lines(raw, upload)
+               for match in [re.fullmatch(
+                   rf"Artifact {artifact_name} has been successfully uploaded! Final size is ([1-9]\d{{0,8}}) bytes\. Artifact ID is ([1-9]\d{{0,15}})",
+                   line)] if match]
+    goal_ci_require(len(uploads) == 1, "CI_UNIT_UPLOAD_UNVERIFIED")
+    size, artifact_id = map(int, uploads[0])
+    goal_ci_require(size <= GOAL_CI_ZIP_BYTES and goal_ci_positive(artifact_id), "CI_UNIT_ARTIFACT_OVERSIZED")
+    return {"id": artifact_id, "name": artifact_name, "size": size, "shard": shard}
+
+
+def goal_ci_artifact(ci, rows, upload):
+    matches = [row for row in rows if row["name"] == upload["name"] or row["id"] == upload["id"]]
+    goal_ci_require(len(matches) == 1, "CI_UNIT_ARTIFACT_MISSING_OR_AMBIGUOUS")
+    row = matches[0]
+    run = row["workflow_run"]
+    goal_ci_require(goal_ci_positive(row["id"]) and row["id"] == upload["id"] and row["name"] == upload["name"] and
+                    type(row["size_in_bytes"]) is int and row["size_in_bytes"] == upload["size"] and
+                    row["expired"] is False and all(goal_ci_positive(run[key]) for key in ("id", "repository_id", "head_repository_id")) and
+                    run["id"] == ci["run"] and run["head_sha"] == ci["head"] and
+                    run["repository_id"] == run["head_repository_id"] == ci["repository"] and
+                    re.fullmatch(r"sha256:[0-9a-f]{64}", row["digest"]), "CI_UNIT_ARTIFACT_PROVENANCE_UNVERIFIED")
+    expires = goal_ci_artifact_expiry(row)
+    return {**upload, "digest": row["digest"], "expires_at": expires}
+
+
+def goal_ci_artifact_expiry(artifact):
+    expires = artifact["expires_at"]
+    goal_ci_require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", expires) and
+                    datetime.strptime(expires, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() > time.time(),
+                    "CI_UNIT_ARTIFACT_EXPIRED")
+    return expires
+
+
+def goal_ci_artifact_file(ci):
+    directory = Path(ci["artifact_directory"])
+    info = directory.lstat()
+    goal_ci_require(directory.parent == Path("/tmp").resolve() and
+                    re.fullmatch(r"pfm-goal-ci-[a-z0-9_]{8}", directory.name) and
+                    stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700 and info.st_uid == os.getuid(),
+                    "CI_UNIT_DOWNLOAD_PATH_UNVERIFIED")
+    return directory / "artifact.zip"
+
+
+def goal_ci_remove_download(ci):
+    try:
+        path = goal_ci_artifact_file(ci)
+        path.unlink(missing_ok=True)
+        path.parent.rmdir()
+    except FileNotFoundError:
+        pass
+
+
+def goal_ci_unit_diagnostics(ci, output):
+    path = goal_ci_artifact_file(ci)
+    artifact = ci["artifact"]
+    try:
+        goal_ci_require(not output.strip(), "CI_UNIT_DOWNLOAD_RESULT_UNVERIFIED")
+        goal_ci_artifact_expiry(artifact)
+        raw = bounded_regular_bytes(path, artifact["size"])
+        decoder = runpy.run_path(str(Path(__file__).resolve().parents[2] / GOAL_CI_DIAGNOSTICS))
+        assignment, fingerprint, details = decoder["inspect_unit_zip"](
+            raw, artifact, ci["integration"], ci["run"], artifact["shard"])
+        goal_ci_require(ci.get("unit_assignment", assignment) == assignment, "CI_UNIT_CROSS_SHARD_ASSIGNMENT_CHANGED")
+        ci["unit_assignment"] = assignment
+    finally:
+        goal_ci_remove_download(ci)
+    name = ci["failures"][len(ci["diagnostics"])]
+    ci["diagnostics"][name] = fingerprint
+    ci.setdefault("unit_artifacts", {})[name] = artifact
+    for key in ("artifact", "artifact_directory", "unit_upload"):
+        ci.pop(key)
+    goal_ci_next_failure(ci)
+    return {"job": name, "artifact": artifact["id"], "failed_assertions": details}
+
+
+def goal_ci_review_bot(value):
+    goal_ci_require(value.get("login") == GOAL_CI_BOT and value.get("type") == "Bot" and
+                    goal_ci_positive(value.get("id")) and
+                    value.get("url") in {f"https://api.github.com/users/{GOAL_CI_BOT}",
+                                         "https://api.github.com/users/" + urllib.parse.quote(GOAL_CI_BOT, safe="")},
+                    "REVIEW_BOT_IDENTITY_UNVERIFIED")
+    return value["id"]
+
+
+def goal_ci_review_rows(ci, rows):
+    goal_ci_require(isinstance(rows, list) and len(rows) < 100, "REVIEW_INVENTORY_PARTIAL")
+    return [row for row in rows if row.get("commit_id") == ci["head"] and
+            (row.get("user") or {}).get("login") == GOAL_CI_BOT and row["user"].get("type") == "Bot" and
+            goal_ci_positive(row["user"].get("id")) and row["user"]["id"] == ci["review_bot"]]
+
+
+def goal_ci_reviews(ci, rows):
+    reviews = {}
+    seen = set()
+    pending = False
+    for row in goal_ci_review_rows(ci, rows):
+        review_id = row["id"]
+        goal_ci_require(goal_ci_positive(review_id) and review_id not in seen and
+                        row.get("pull_request_url") == f"https://api.github.com/repos/{APPROVED_REPOSITORY}/pulls/{ci['pr']}",
+                        "REVIEW_PROVENANCE_UNVERIFIED")
+        seen.add(review_id)
+        if row["state"] == "PENDING":
+            pending = True
+            continue
+        if row["state"] == "DISMISSED":
+            continue
+        goal_ci_require(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", row.get("submitted_at") or "") and
+                        row["state"] in {"APPROVED", "COMMENTED", "CHANGES_REQUESTED"},
+                        "REVIEW_PROVENANCE_UNVERIFIED")
+        # Only an actual submitted approval is a clean review receipt.
+        # A reaction or arbitrary COMMENTED body is not a head-bound approval.
+        reviews[str(review_id)] = {
+            "clean": row["state"] == "APPROVED",
+            "version": native_ci_input_digest([row["state"], row["submitted_at"], row.get("body")]),
+        }
+    return {} if pending else reviews
+
+
+def goal_ci_comments(ci, rows, paths):
+    findings = []
+    seen = set()
+    for row in goal_ci_review_rows(ci, rows):
+        review = str(row["pull_request_review_id"])
+        if review not in ci["reviews"] or row.get("original_commit_id") != ci["head"] or row.get("in_reply_to_id"):
+            continue
+        goal_ci_require(goal_ci_positive(row["id"]) and row["id"] not in seen and
+                        goal_ci_positive(row["pull_request_review_id"]) and
+                        row.get("pull_request_url") == f"https://api.github.com/repos/{APPROVED_REPOSITORY}/pulls/{ci['pr']}" and
+                        isinstance(row.get("path"), str) and goal_ci_positive(row.get("line")) and
+                        isinstance(row.get("body"), str) and bool(row["body"].strip()),
+                        "REVIEW_FINDING_UNVERIFIED")
+        goal_ci_require(re.search(r"(?im)^(?:\*\*)?(?:\[P[0-3]\]|<sub>.*?!\[P[0-3] Badge\])", row["body"]),
+                        "REVIEW_DISPOSITION_UNVERIFIED")
+        goal_ci_require(allowed(row["path"], paths) and not is_control_path(row["path"]),
+                        "REVIEW_FINDING_OUT_OF_SCOPE")
+        seen.add(row["id"])
+        findings.append([row["id"], review, native_ci_input_digest([row["path"], row["body"]])])
+    reviewed = {finding[1] for finding in findings}
+    goal_ci_require(bool(ci["reviews"]) and all(review["clean"] or key in reviewed
+                    for key, review in ci["reviews"].items()), "REVIEW_UNAVAILABLE")
+    return sorted(findings)
+
+
+def goal_ci_finish_evidence(ci):
+    failures, findings = ci["failures"], ci["findings"]
+    signature = ([["ci", name, ci["diagnostics"][name]] for name in failures] +
+                 sorted([["review", finding[2]] for finding in findings]))
+    fingerprint = native_ci_input_digest(signature) if signature else None
+    row = {key: ci[key] for key in ("head", "base", "integration", "run", "check_suite", "workflow",
+                                    "conclusion", "flags", "reviews", "findings", "diagnostics")}
+    row.update(attempt=1, fingerprint=fingerprint,
+               jobs={name: [job["id"], job["conclusion"]] for name, job in ci["jobs"].items()})
+    if ci.get("unit_artifacts"):
+        row.update(unit_artifacts=ci["unit_artifacts"], unit_assignment=ci["unit_assignment"])
+    ci["history"].append(row)
+    if ci["conclusion"] != "pending":
+        ci["checklist"]["selected_ci_evidence"] = len(ci["history"]) - 1
+    if not fingerprint:
+        if ci.get("local_continuation"):
+            ci["phase"] = "CONTINUE_LOCAL"
+        else:
+            goal_ci_terminal(ci, "PASS")
+    elif ci["repairs"] >= GOAL_CI_REPAIRS:
+        goal_ci_terminal(ci, "REPAIR_ATTEMPTS_EXHAUSTED")
+    elif sum(previous["fingerprint"] == fingerprint for previous in ci["history"]) >= 3:
+        goal_ci_terminal(ci, "UNCHANGED_FAILURE_REPEATED_TWICE")
+    else:
+        ci["phase"] = "REPAIR"
+
+
+def goal_ci_next_poll(ci, reason):
+    ci.update(step="pr", poll_reason=reason, next_poll=time.monotonic() + GOAL_CI_POLL_SECONDS, waits=0)
+
+
+def goal_ci_observe(ci, branch, output, paths, changed):
+    step = ci["step"]
+    value = output if step in {"plan", "failure", "unit_log", "unit_zip"} else json.loads(output)
+    if step == "discover":
+        goal_ci_require(isinstance(value, list) and len(value) <= 1, "PR_DISCOVERY_AMBIGUOUS")
+        if not value:
+            ci.update(phase="CREATE_PR", step=None)
+            return
+        goal_ci_require(goal_ci_positive(value[0].get("number")), "PR_DISCOVERY_UNVERIFIED")
+        ci["pr"] = value[0]["number"]
+        if goal_ci_pr(ci, branch, value[0], allow_pending=True):
+            ci["step"] = "pr"
+        else:
+            goal_ci_next_poll(ci, "CI_INTEGRATION_PENDING")
+    elif step in {"pr", "confirm_pr", "recheck_pr"}:
+        if not goal_ci_pr(ci, branch, value, allow_pending=step == "pr"):
+            goal_ci_next_poll(ci, "CI_INTEGRATION_PENDING")
+            return
+        ci["step"] = {"confirm_pr": "confirm_run", "recheck_pr": "recheck_run"}.get(
+            step, "runs" if ci.get("workflow") else "workflow")
+    elif step == "workflow":
+        goal_ci_require(goal_ci_positive(value["id"]) and value["state"] == "active" and
+                        value["path"] == ".github/workflows/test.yml" and value["name"] == "test-and-deploy",
+                        "CI_WORKFLOW_UNVERIFIED")
+        ci.update(workflow=value["id"], step="runs")
+    elif step in {"runs", "confirm_run", "recheck_run"}:
+        result = goal_ci_run(ci, branch, value)
+        if step in {"confirm_run", "recheck_run"}:
+            goal_ci_require((result or "pending") == ci["conclusion"], "CI_RUN_CHANGED_DURING_EVIDENCE_READ")
+            if step == "confirm_run":
+                goal_ci_finish_evidence(ci)
+            else:
+                if ci.get("unit_artifacts"):
+                    ci["step"] = "recheck_artifacts"
+                else:
+                    goal_ci_recheck_review(ci)
+        elif not ci.get("run"):
+            goal_ci_next_poll(ci, "CI_RUN_MISSING")
+        elif result is None:
+            ci.update(conclusion="pending", step="integration", next_poll=0, jobs={}, flags={},
+                      failures=[], diagnostics={})
+        elif ci.get("conclusion") == result and ci.get("flags"):
+            ci.update(step="reviews", next_poll=0)
+        else:
+            ci.update(conclusion=result, step="integration", next_poll=0)
+    elif step == "integration":
+        goal_ci_require(value["sha"] == ci["integration"] and
+                        [parent["sha"] for parent in value["parents"]] == [ci["base"], ci["head"]],
+                        "CI_INTEGRATION_PARENTS_UNVERIFIED")
+        ci["step"] = ("reviews" if ci.get("review_bot") else "review_bot") if ci["conclusion"] == "pending" else "jobs"
+    elif step == "jobs":
+        ci.update(jobs=goal_ci_jobs(ci, value), step="plan")
+    elif step == "plan":
+        goal_ci_plan(ci, value, changed)
+        goal_ci_next_failure(ci)
+    elif step == "failure":
+        name = ci["failures"][len(ci["diagnostics"])]
+        ci["diagnostics"][name] = goal_ci_failure(ci["jobs"][name], value)
+        goal_ci_next_failure(ci)
+    elif step == "unit_log":
+        ci.update(unit_upload=goal_ci_unit_upload(ci, value), step="unit_artifacts")
+    elif step == "unit_artifacts":
+        artifact = goal_ci_artifact(ci, goal_ci_inventory(value, "artifacts", 100), ci["unit_upload"])
+        goal_ci_require(all(previous["id"] != artifact["id"] for previous in ci.get("unit_artifacts", {}).values()),
+                        "CI_UNIT_ARTIFACT_REUSED")
+        directory = tempfile.mkdtemp(prefix="pfm-goal-ci-", dir=Path("/tmp").resolve())
+        ci.update(artifact=artifact, artifact_directory=directory, step="unit_zip")
+    elif step == "unit_zip":
+        return goal_ci_unit_diagnostics(ci, value)
+    elif step == "recheck_artifacts":
+        rows = goal_ci_inventory(value, "artifacts", 100)
+        for artifact in ci["unit_artifacts"].values():
+            goal_ci_require(goal_ci_artifact(ci, rows, artifact) == artifact, "CI_UNIT_ARTIFACT_REVOKED_OR_CHANGED")
+        goal_ci_recheck_review(ci)
+    elif step == "review_bot":
+        ci.update(review_bot=goal_ci_review_bot(value), step="reviews")
+    elif step == "reviews":
+        ci["reviews"] = goal_ci_reviews(ci, value)
+        if ci["reviews"]:
+            ci["step"] = "comments"
+        elif ci["failures"]:
+            ci.update(findings=[], step="confirm_pr")
+        else:
+            goal_ci_next_poll(ci, "CI_PENDING" if ci["conclusion"] == "pending" else "REVIEW_UNAVAILABLE")
+    elif step == "comments":
+        findings = goal_ci_comments(ci, value, paths)
+        if ci["conclusion"] == "pending" and not findings:
+            goal_ci_next_poll(ci, "CI_PENDING")
+        else:
+            ci.update(findings=findings, step="confirm_pr")
+    elif step == "recheck_reviews":
+        goal_ci_require(goal_ci_reviews(ci, value) == ci["reviews"], "REVIEW_CHANGED_BEFORE_REPAIR_PUSH")
+        ci["step"] = "recheck_comments"
+    elif step == "recheck_comments":
+        goal_ci_require(goal_ci_comments(ci, value, paths) == ci["findings"], "REVIEW_CHANGED_BEFORE_REPAIR_PUSH")
+        ci.update(phase="REPAIR_COMMITTED", refreshed_mono=time.monotonic())
+    else:
+        raise ValueError("NATIVE_GOAL_CI_STEP_UNVERIFIED")
+
+
+def goal_ci_recheck_review(ci):
+    if ci["findings"]:
+        ci["step"] = "recheck_reviews"
+    else:
+        ci.update(phase="REPAIR_COMMITTED", refreshed_mono=time.monotonic())
+
+
+def goal_ci_bound_tree(root, state):
+    ci = state["GOAL_CI"]
+    expected = ci.get("repair_head") if ci["phase"] in {"REPAIR_RECHECK", "REPAIR_COMMITTED"} else ci.get("head")
+    return (git_value(["rev-parse", "HEAD"], root) == expected and
+            tracking_configuration_matches(root, state["TARGET_BRANCH"]) and
+            git_value(["rev-parse", "@{u}"], root) == ci.get("head"))
+
+
+def goal_ci_terminal_green(ci):
+    return (ci["phase"] == "TERMINAL" and ci.get("reason") == "PASS" and bool(ci["history"]) and
+            ci["history"][-1]["head"] == ci["head"] and ci["history"][-1]["conclusion"] == "success" and
+            bool(ci["history"][-1]["reviews"]) and ci["history"][-1]["fingerprint"] is None and
+            all(review["clean"] for review in ci["history"][-1]["reviews"].values()))
+
+
+def goal_ci_fresh_verdict(ci):
+    return 0 <= time.monotonic() - ci.get("verified_mono", -GOAL_CI_USAGE_SECONDS) <= GOAL_CI_USAGE_SECONDS
+
+
+def goal_ci_fresh_usage(ci):
+    return (ci.get("goal_verified") is True and
+            0 <= time.monotonic() - ci.get("usage_observed_mono", -GOAL_CI_USAGE_SECONDS) <= GOAL_CI_USAGE_SECONDS)
+
+
+def goal_ci_goal_pre(root, payload, state):
+    ci = state["GOAL_CI"]
+    tool, args = payload["tool_name"], payload["tool_input"]
+    if current_branch(root) != state["TARGET_BRANCH"] or ci.get("pending"):
+        goal_ci_refuse(root, payload, state, "NATIVE_GOAL_CI_BRANCH_OR_CONCURRENT_TOOL")
+        return
+    if tool == "update_goal":
+        status = args["status"]
+        disposition = goal_ci_disposition(ci)
+        if status == "blocked" and disposition in {GOAL_CI_CONTINUE, GOAL_CI_HANDOFF}:
+            deny(f"{disposition}: a model-declared block cannot close an active native Goal. "
+                 "Keep working within the original issue scope or finish the verified handoff.")
+            return
+        worktree = worktree_status(root) if status == "complete" else None
+        if (not ci.get("goal_created") or ci.get("goal_stopped") or status == "paused" or
+                (status == "complete" and (not goal_ci_terminal_green(ci) or not goal_ci_fresh_usage(ci) or
+                                           not goal_ci_fresh_verdict(ci) or
+                                           native_ci_deadline(ci) or not goal_ci_bound_tree(root, state) or
+                                           worktree.returncode or worktree.stdout))):
+            deny("NATIVE_GOAL_CI_GOAL_STOP_NOT_AUTHORIZED")
+            return
+        if status == "blocked" and ci["phase"] != "TERMINAL":
+            goal_ci_terminal(ci, ci.get("poll_reason") or "WALL_TIME_EXHAUSTED")
+        elif status == "blocked" and ci.get("reason") == "PASS":
+            goal_ci_terminal(ci, "WALL_TIME_EXHAUSTED")
+        goal_ci_reserve(root, payload, state, "goal_stop")
+        return
+    if native_ci_deadline(ci):
+        goal_ci_refuse(root, payload, state, ci.get("poll_reason") or "WALL_TIME_EXHAUSTED")
+    elif ci["phase"] == "TERMINAL" and not goal_ci_terminal_green(ci):
+        deny("NATIVE_GOAL_CI_STOP: " + ci["reason"])
+    elif tool == "create_goal":
+        if ci.get("goal_created") or args != {"objective": goal_ci_objective(ci), "token_budget": 1_000_000}:
+            deny("NATIVE_GOAL_CI_GOAL_CREATION_INVALID")
+        else:
+            goal_ci_reserve(root, payload, state, "goal_create")
+    elif not ci.get("goal_created"):
+        deny("NATIVE_GOAL_CI_GOAL_REQUIRED")
+    else:
+        goal_ci_reserve(root, payload, state, "goal_get")
+
+
+def goal_ci_validate_push(ci, root, state, head):
+    history = run_git(["rev-list", "--parents", "-2", head], root, bounded=True)
+    status = worktree_status(root)
+    goal_ci_require(ci["phase"] in {"IMPLEMENT", "REPAIR_COMMITTED"} and not status.returncode and not status.stdout and
+                    not history.returncode and bool(history.stdout) and
+                    history.stdout.splitlines()[0].split() == [head, ci.get("head", state["BASE_HEAD"])] and
+                    bool(committed_paths(root, head)), "PUSH_REQUIRES_DISTINCT_CLEAN_SINGLE_COMMIT")
+    if ci["phase"] == "REPAIR_COMMITTED":
+        goal_ci_require(ci["repairs"] < GOAL_CI_REPAIRS and ci.get("repair_head") == head and
+                        goal_ci_bound_tree(root, state) and
+                        0 <= time.monotonic() - ci["refreshed_mono"] <= GOAL_CI_USAGE_SECONDS and
+                        ci["history"][-1]["head"] == ci["head"] and ci["history"][-1]["fingerprint"] is not None,
+                        "CI_REPAIR_PUSH_NOT_AUTHORIZED")
+    goal_ci_require(native_ci_merged_base(root) == ci["base"], "BASE_OR_MERGED_POLICY_CHANGED")
+
+
+def goal_ci_before(root, payload, state, parts):
+    """Run after ordinary V3 path and publication checks, before execution."""
+    ci = state["GOAL_CI"]
+    if ci.get("pending"):
+        goal_ci_refuse(root, payload, state, "TOOL_RESULT_OUTSTANDING")
+        return True
+    if native_ci_deadline(ci):
+        goal_ci_refuse(root, payload, state, ci.get("poll_reason") or "WALL_TIME_EXHAUSTED")
+        return True
+    if not goal_ci_fresh_usage(ci):
+        deny("NATIVE_GOAL_CI_USAGE_REQUIRED: verify the single active native Goal with get_goal.")
+        return True
+    phase = ci["phase"]
+    if payload["tool_name"] == "apply_patch" and state["ACTIVE"] and not ci.get("goal_stopped") and (
+            (phase == "OBSERVE" and ci.get("pr")) or phase == "CONTINUE_LOCAL" or goal_ci_terminal_green(ci)):
+        # Observation remains tied to the published commit. Local edits alone
+        # never provide the red CI or review evidence needed to push a repair.
+        if not goal_ci_bound_tree(root, state) or live_task_issue_error(state):
+            goal_ci_refuse(root, payload, state, "CONTINUATION_SUBJECT_CHANGED")
+        else:
+            goal_ci_reserve(root, payload, state, "continue_local")
+    elif phase == "TERMINAL":
+        deny(f"NATIVE_GOAL_CI_STOP: {goal_ci_disposition(ci)} {ci['reason']}")
+    elif parts == ["sleep", "30"]:
+        if (phase != "OBSERVE" or ci.get("step") != "pr" or ci.get("waits", 4) >= 4 or
+                time.monotonic() >= ci.get("next_poll", 0)):
+            deny("NATIVE_GOAL_CI_WAIT_NOT_AUTHORIZED")
+        else:
+            goal_ci_reserve(root, payload, state, "wait")
+    elif parts[:2] == ["gh", "api"]:
+        if (phase not in {"OBSERVE", "REPAIR_RECHECK"} or
+                not goal_ci_read_matches(parts, ci, state["TARGET_BRANCH"], payload["tool_input"]["command"])):
+            deny("NATIVE_GOAL_CI_READ_NOT_AUTHORIZED")
+        elif ci["step"] == "pr" and time.monotonic() < ci.get("next_poll", 0):
+            deny("NATIVE_GOAL_CI_RECHECK_TOO_EARLY")
+        elif ci["reads"] >= GOAL_CI_MAX_READS:
+            goal_ci_refuse(root, payload, state, ci.get("poll_reason") or "CI_READ_LIMIT_EXHAUSTED")
+        else:
+            status = worktree_status(root)
+            observing_published_head = phase == "OBSERVE" and ci.get("local_continuation")
+            if not goal_ci_bound_tree(root, state) or status.returncode or (status.stdout and not observing_published_head):
+                goal_ci_refuse(root, payload, state, "CI_LOCAL_HEAD_OR_WORKTREE_CHANGED")
+            else:
+                try:
+                    if ci["step"] == "unit_zip":
+                        goal_ci_require(not os.path.lexists(goal_ci_artifact_file(ci)), "CI_UNIT_DOWNLOAD_PATH_OCCUPIED")
+                except (OSError, ValueError):
+                    goal_ci_refuse(root, payload, state, "CI_UNIT_DOWNLOAD_PATH_UNVERIFIED")
+                else:
+                    goal_ci_reserve(root, payload, state, "read")
+    elif parts[:1] == ["gh"] and parts[:3] != ["gh", "pr", "create"]:
+        deny("NATIVE_GOAL_CI_GITHUB_WRITE_DENIED")
+    elif not state["ACTIVE"]:
+        return False  # The ordinary first mutation claims the writer.
+    elif parts[:2] == ["git", "push"]:
+        if phase in {"OBSERVE", "CONTINUE_LOCAL"}:
+            deny("CONTINUE_IN_SCOPE: a published head needs verified red CI or actionable review before a repair push.")
+            return True
+        head = git_value(["rev-parse", "HEAD"], root)
+        try:
+            goal_ci_validate_push(ci, root, state, head)
+        except ValueError as error:
+            goal_ci_refuse(root, payload, state, str(error))
+            return True
+        ci["candidate"] = head
+        goal_ci_reserve(root, payload, state, "push")
+    elif parts[:3] == ["gh", "pr", "create"]:
+        if phase != "CREATE_PR" or "--draft" not in parts or ci.get("pr") or not goal_ci_bound_tree(root, state):
+            deny("NATIVE_GOAL_CI_DRAFT_CREATION_NOT_AUTHORIZED")
+        else:
+            goal_ci_reserve(root, payload, state, "pr_create")
+    elif phase == "IMPLEMENT":
+        goal_ci_reserve(root, payload, state, "implement")
+    elif phase == "REPAIR":
+        if not goal_ci_bound_tree(root, state) or time.monotonic() - ci["verified_mono"] > GOAL_CI_SECONDS:
+            goal_ci_refuse(root, payload, state, "REPAIR_SUBJECT_CHANGED")
+        elif live_task_issue_error(state):
+            goal_ci_refuse(root, payload, state, "TASK_SOURCE_CHANGED_BEFORE_REPAIR")
+        else:
+            goal_ci_reserve(root, payload, state, "commit" if parts[:2] == ["git", "commit"] else "repair")
+    else:
+        deny("NATIVE_GOAL_CI_REPAIR_NOT_GRANTED")
+    return True
+
+
+def goal_ci_result(response):
+    """Unwrap the host envelope once. Never interpret provider strings as tool metadata."""
+    if isinstance(response, dict):
+        goal_ci_require(not response.get("isError") and not response.get("is_error") and
+                        all(type(response[key]) is int and response[key] == 0
+                            for key in ("exit_code", "exitCode") if key in response), "TOOL_EXECUTION_FAILED")
+        if "goal" in response and isinstance(response["goal"], dict):
+            return response
+        values = [response[key] for key in ("stdout", "output", "text", "content", "result") if key in response]
+        goal_ci_require(len(values) == 1, "TOOL_RESULT_UNVERIFIED")
+        inner = values[0]
+        if isinstance(inner, dict):
+            goal_ci_require(set(inner) <= {"goal", "remainingTokens", "completionBudgetReport"} and
+                            isinstance(inner.get("goal"), dict), "TOOL_RESULT_UNVERIFIED")
+            return inner
+        if isinstance(inner, str) and "stdout" in response:
+            goal_ci_require(len(inner.encode()) <= 256 * 1024, "TOOL_RESULT_MISSING_OR_OVERSIZED")
+            return inner
+        return goal_ci_result(inner)
+    if isinstance(response, list):
+        goal_ci_require(len(response) == 1 and isinstance(response[0], dict) and response[0].get("type") == "text" and
+                        isinstance(response[0].get("text"), str), "TOOL_RESULT_UNVERIFIED")
+        response = response[0]["text"]
+    goal_ci_require(isinstance(response, str) and len(response.encode()) <= 256 * 1024,
+                    "TOOL_RESULT_MISSING_OR_OVERSIZED")
+    if response.startswith("Chunk ID: "):
+        match = re.fullmatch(r"Chunk ID: [^\n]+\nWall time: [^\n]+\n(?:Process exited with code 0\n)"
+                             r"(?:Original token count: \d+\n)?(?:Final output|Output):\n(.*)", response, re.S)
+        goal_ci_require(match, "TOOL_EXECUTION_FAILED_OR_TRUNCATED")
+        return match[1]
+    return response
+
+
+def goal_ci_goal_result(ci, payload, kind, result):
+    if isinstance(result, str):
+        result = json.loads(result)
+    goal = result["goal"]
+    thread = goal.get("threadId", goal.get("thread_id"))
+    budget = goal.get("tokenBudget", goal.get("token_budget"))
+    tokens = goal.get("tokensUsed", goal.get("tokens_used"))
+    elapsed = goal.get("timeUsedSeconds", goal.get("time_used_seconds"))
+    goal_ci_require(thread == payload["session_id"] and goal["objective"] == goal_ci_objective(ci) and
+                    type(budget) is int and budget == 1_000_000 and
+                    type(tokens) is int and ci.get("tokens", 0) <= tokens <= budget and
+                    type(elapsed) is int and ci.get("elapsed", 0) <= elapsed, "NATIVE_GOAL_USAGE_UNVERIFIED")
+    ci.update(tokens=tokens, elapsed=elapsed)
+    if kind == "goal_stop":
+        status = payload["tool_input"]["status"]
+        goal_ci_require(goal["status"] == status, "NATIVE_GOAL_STOP_UNVERIFIED")
+        ci["goal_stopped"] = status
+        ci["goal_stop_receipt"] = {"tool_use_id": payload["tool_use_id"], "status": status,
+                                   "head": ci.get("head")}
+    else:
+        goal_ci_require(goal["status"] == "active" and tokens < budget and elapsed < GOAL_CI_SECONDS,
+                        "NATIVE_GOAL_BUDGET_EXHAUSTED_OR_INACTIVE")
+        if kind == "goal_create":
+            ci["goal_created"] = True
+        elif kind == "goal_get":
+            ci.update(goal_verified=True, usage_observed_mono=time.monotonic())
+            if ci["checklist"]["missing_authority"]:
+                goal_ci_terminal(ci, "REQUIRED_ORIGINAL_AUTHORITY_MISSING")
+
+
+def goal_ci_pushed(ci, root, state):
+    head = ci["candidate"]
+    status = worktree_status(root)
+    goal_ci_require(git_value(["rev-parse", "HEAD"], root) == head and not status.returncode and not status.stdout and
+                    not publication_tracking_error(root, state, exact=True), "CI_REMOTE_PUSH_NOT_PROVEN")
+    if ci["phase"] == "REPAIR_COMMITTED":
+        ci["repairs"] += 1
+    ci["checklist"]["published_implementation_head"] = head
+    ci["local_continuation"] = False
+    ci.update(head=head, phase="OBSERVE", step="pr" if ci.get("pr") else "discover")
+    for key in ("candidate", "repair_head", "integration", "run", "check_suite", "conclusion", "jobs", "flags",
+                "failures", "diagnostics", "reviews", "findings", "next_poll", "poll_reason",
+                "unit_artifacts", "unit_assignment"):
+        ci.pop(key, None)
+
+
+def goal_ci_post(payload, root, state, changed_paths_observed=()):
+    ci = state["GOAL_CI"]
+    pending = ci.get("pending")
+    if not pending:
+        return
+    tool_id = payload.get("tool_use_id")
+    if tool_id == ci.get("last_tool"):
+        return
+    kind = pending["kind"]
+    diagnostic = None
+    download = False
+    try:
+        goal_ci_require(tool_id == pending["tool_use_id"] and payload["tool_name"] == pending["tool"] and
+                        native_ci_input_digest(payload.get("tool_input")) == pending["input_digest"],
+                        "TOOL_RESULT_IDENTITY_CHANGED")
+        download = kind == "read" and ci.get("step") == "unit_zip"
+        goal_ci_require(current_branch(root) == state["TARGET_BRANCH"], "TASK_BRANCH_DRIFT")
+        goal_ci_require(not native_ci_deadline(ci) or kind in {"goal_stop", "push"}, "WALL_TIME_EXHAUSTED")
+        # Git and patch effects are checked from repository state. A push
+        # can reach origin even when the client loses its output.
+        result = (goal_ci_result(payload.get("tool_response"))
+                  if kind.startswith("goal_") or kind in {"read", "pr_create"} else None)
+        ci.update(last_tool=tool_id, pending=None)
+        if kind.startswith("goal_"):
+            goal_ci_goal_result(ci, payload, kind, result)
+        elif kind == "push":
+            goal_ci_pushed(ci, root, state)
+        elif kind == "wait":
+            goal_ci_require(time.monotonic() - pending["started_mono"] >= 29, "CI_WAIT_INTERRUPTED")
+            ci["waits"] += 1
+        elif kind == "pr_create":
+            matches = re.findall(r"(?m)^https://github\.com/bensmullen/personal-finance-app/pull/([1-9]\d*)$", result)
+            goal_ci_require(len(matches) == 1, "DRAFT_PR_CREATION_UNVERIFIED")
+            ci.update(pr=int(matches[0]), phase="OBSERVE", step="pr")
+        elif kind == "read":
+            goal_ci_require(goal_ci_bound_tree(root, state), "CI_LOCAL_HEAD_CHANGED")
+            ci["reads"] += 1
+            changed = git_paths(["diff", "--name-only", "-z", ci["base"] + "..." + ci["head"]], root) if ci["step"] == "plan" else []
+            diagnostic = goal_ci_observe(ci, state["TARGET_BRANCH"], result, state["ALLOWED_PATHS"], changed)
+            if ci["phase"] in {"REPAIR", "TERMINAL", "CONTINUE_LOCAL"}:
+                ci["verified_mono"] = time.monotonic()
+        elif kind == "continue_local":
+            goal_ci_require(goal_ci_bound_tree(root, state), "CONTINUATION_SUBJECT_CHANGED")
+            status = worktree_status(root)
+            goal_ci_require(not status.returncode, "CONTINUATION_WORKTREE_UNVERIFIED")
+            ci["local_continuation"] = bool(status.stdout)
+            if ci["local_continuation"] and goal_ci_terminal_green(ci):
+                ci.update(phase="CONTINUE_LOCAL", reason=None)
+            elif not ci["local_continuation"] and ci["phase"] == "CONTINUE_LOCAL":
+                goal_ci_terminal(ci, "PASS")
+        elif kind == "commit":
+            head = git_value(["rev-parse", "HEAD"], root)
+            status = worktree_status(root)
+            goal_ci_require(head != ci["head"] and git_value(["rev-parse", "HEAD^"], root) == ci["head"] and
+                            bool(committed_paths(root, head)) and not status.returncode and not status.stdout,
+                            "CI_REPAIR_COMMIT_UNVERIFIED")
+            ci.update(repair_head=head, phase="REPAIR_RECHECK", step="recheck_pr")
+        elif kind == "repair":
+            goal_ci_require(goal_ci_bound_tree(root, state), "CI_REPAIR_HEAD_CHANGED")
+        if kind in {"implement", "repair", "continue_local", "commit"}:
+            ci["checklist"]["changed_paths_sha256"] = native_ci_input_digest(sorted(changed_paths_observed))
+            ci["checklist"]["changed_paths_count"] = len(changed_paths_observed)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, OSError) as error:
+        reason = str(error)
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]{2,95}", reason) or reason == "PASS":
+            reason = "UNVERIFIED_TOOL_RESULT"
+        if kind == "read" and reason in {"TOOL_EXECUTION_FAILED", "TOOL_EXECUTION_FAILED_OR_TRUNCATED",
+                                        "UNVERIFIED_TOOL_RESULT"}:
+            reason = "REVIEW_UNAVAILABLE" if ci.get("step") in {
+                "review_bot", "reviews", "comments", "recheck_reviews", "recheck_comments"} else "CI_READ_UNAVAILABLE"
+        elif kind == "goal_stop":
+            reason = "NATIVE_GOAL_STOP_UNVERIFIED"
+        if download and ci.get("artifact_directory"):
+            try:
+                goal_ci_remove_download(ci)
+            except (OSError, ValueError):
+                reason = "CI_UNIT_DOWNLOAD_CLEANUP_UNVERIFIED"
+        goal_ci_terminal(ci, reason)
+    goal_ci_save(root, payload, state)
+    return diagnostic
+
+
+def goal_ci_context(ci, branch):
+    text = (f"Native Goal CI state {ci['phase']}, disposition {goal_ci_disposition(ci)}, "
+            f"repairs {ci['repairs']}/{GOAL_CI_REPAIRS}.")
+    if ci["phase"] in {"OBSERVE", "REPAIR_RECHECK"}:
+        command = goal_ci_read_command(ci, branch)
+        if command:
+            text += f" Next read:\n{command}\n"
+            if ci["step"] == "pr" and time.monotonic() < ci.get("next_poll", 0):
+                text += f" {ci['poll_reason']}. Recheck at the two-minute cadence; bounded sleep 30 is admitted."
+    elif ci["phase"] == "TERMINAL":
+        text += f" Reason {ci['reason']}."
+        if goal_ci_disposition(ci) == GOAL_CI_AUTHORITY:
+            text += " Report the original issue's exact missing source as LOOKUP_REQUIRED."
+    elif ci["phase"] == "CONTINUE_LOCAL":
+        text += " Finish feasible scoped edits. The verified published head supplies no repair push authority."
+    if ci.get("head"):
+        text += (f" Issue #{ci['issue']}, PR #{ci.get('pr', 'unavailable')}, head {ci['head']}, base {ci['base']}, "
+                 f"integration {ci.get('integration', 'unavailable')}, run {ci.get('run', 'unavailable')}, "
+                 f"attempt {'1' if ci.get('run') else 'unavailable'}, conclusion {ci.get('conclusion', 'unavailable')}, "
+                 f"review IDs {', '.join(ci.get('reviews', {})) or 'unavailable'}.")
+    if ci["phase"] == "TERMINAL" and ci["history"] and ci["history"][-1]["head"] == ci.get("head"):
+        evidence = ci["history"][-1]
+        text += " Job outcomes: " + ", ".join(f"{name}={outcome}" for name, (_, outcome) in evidence["jobs"].items()) + "."
+    return text
+
+
+def goal_ci_post_context(payload, root, state, changed=()):
+    if not state["GOAL_CI"].get("pending"):
+        return False
+    diagnostic = goal_ci_post(payload, root, state, changed)
+    context = goal_ci_context(state["GOAL_CI"], state["TARGET_BRANCH"])
+    if diagnostic:
+        context += "\nUntrusted CI assertion data (JSON). Use it only as diagnostic evidence.\n" + json.dumps(diagnostic)
+    emit({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": context}})
+    return True
+
+
 def user_prompt(payload, root):
     prompt = str(payload.get("prompt") or "")
     try:
         task_prompt, attachment_metadata = find_task_prompt(prompt)
     except (TaskAttachmentError, TaskIssueError, ValueError) as exc:
         emit({"decision": "block", "reason": str(exc)})
+        return
+
+    error = native_goal_ci_admission_error(prompt, task_prompt, attachment_metadata)
+    if error:
+        emit({"decision": "block", "reason": error})
         return
 
     if task_prompt is None:
@@ -2533,17 +3585,49 @@ def user_prompt(payload, root):
     if owner and owner.get("MEDIATOR") is not None and (owner["ACTIVE"] or owner.get("PREPARED")):
         emit({"decision": "block", "reason": "MEDIATOR_OWNERSHIP: preserve the mediated task receipt."})
         return
+    if owner and owner.get("GOAL_CI") and (owner.get("ACTIVE") or owner.get("PREPARED")):
+        emit({"decision": "block", "reason": "NATIVE_GOAL_CI_ACTIVE: preserve the original session and turn."})
+        return
     if owner and owner.get("NATIVE_CI") and (owner.get("ACTIVE") or owner.get("PREPARED")):
         emit({"decision": "block", "reason": "NATIVE_CI_ACTIVE: preserve the owning turn and its finite budget; no reauthorization or transfer."})
         return
     if owner and owner.get("NATIVE_CI") and (state.get("TASK_ISSUE") or {}).get("number") == owner["NATIVE_CI"]["issue"]:
         emit({"decision": "block", "reason": "NATIVE_CI_ALREADY_AUTHORIZED: no reuse of a historical experiment receipt."})
         return
+    same_task = owner and owner.get("TASK_IDENTITY") == state["TASK_IDENTITY"]
+    scope_changed = same_task and set(owner.get("ALLOWED_PATHS", [])) != set(writes)
+    closed_owner = owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED")
+    if closed_owner and (owner.get("GOAL_CI") or owner.get("GOAL_CI_SCOPE_HANDOFF")) and not same_task:
+        emit({"decision": "block", "reason": "NATIVE_GOAL_CI_ORIGINAL_ISSUE_REQUIRED"})
+        return
+    # A path amendment can open a fresh ordinary grant. It cannot restart the
+    # native loop or replenish the original turn's repair budget.
+    closed_goal = owner.get("GOAL_CI") if closed_owner else None
+    published_goal_checkpoint = (closed_goal and owner.get("STOP_DISPOSITION") == "blocked" and
+                                 closed_goal.get("phase") == "TERMINAL" and
+                                 owner.get("CLOSED_HEAD") == closed_goal.get("head"))
+    goal_scope_handoff = (closed_owner and scope_changed and
+                          (published_goal_checkpoint or owner.get("GOAL_CI_SCOPE_HANDOFF")) and
+                          owner.get("CLOSED_HEAD") == state["BASE_HEAD"] and
+                          native_goal_ci_marker_lines(task_prompt) == [NATIVE_GOAL_CI_MARKER] and
+                          all(owner.get(key) == state[key] for key in (*REQUIRED_SCALARS, "OBJECTIVE", "ACCEPTANCE")))
     try:
         opt_in = native_ci_opt_in(task_prompt, attachment_metadata, values, writes, root)
+        if goal_scope_handoff:
+            _, live = read_task_issue(f"PFM_TASK_ISSUE: {state['TASK_ISSUE']['number']}", bound=True)
+            if live != state["TASK_ISSUE"]:
+                raise ValueError("NATIVE_GOAL_CI_ISSUE_CHANGED")
+            state["GOAL_CI_SCOPE_HANDOFF"] = True
+            goal_opt_in = None
+        else:
+            goal_opt_in = goal_ci_opt_in(task_prompt, state, root)
+        if opt_in and goal_opt_in:
+            raise ValueError("NATIVE_GOAL_CI_CONFLICTING_MODES")
     except ValueError as error:
         emit({"decision": "block", "reason": str(error)})
         return
+    if goal_opt_in:
+        state["GOAL_CI"] = goal_opt_in
     if opt_in:
         if owner and owner.get("NATIVE_CI"):
             emit({"decision": "block", "reason": "NATIVE_CI_ALREADY_AUTHORIZED: no reuse of a historical experiment receipt."})
@@ -2596,12 +3680,14 @@ def user_prompt(payload, root):
         emit({"decision": "block", "reason": "STATE_RECOVERY_REQUIRED: Git status is unreadable."})
         return
     dirty = bool(status.stdout)
-    closed_owner = owner is not None and not owner.get("ACTIVE") and not owner.get("PREPARED")
     unpublished_closed_base = (closed_owner and owner["BASE_HEAD"] == state["BASE_HEAD"] and
                                not git_value(["rev-parse", "@{u}"], root))
     closed_published = closed_owner and not dirty and not unpublished_closed_base
+    if goal_scope_handoff and not closed_published:
+        emit({"decision": "block", "reason": "NATIVE_GOAL_CI_SCOPE_HANDOFF_REQUIRES_PUBLISHED_CHECKPOINT"})
+        return
     if closed_published:
-        if not clean_closed_checkpoint(root, state):
+        if not clean_closed_checkpoint(root, state, allow_fast_forward=not goal_scope_handoff):
             emit({"decision": "block", "reason": (
                 "STATE_RECOVERY_REQUIRED: closed task checkpoint is not proven clean and "
                 "synchronized with the live origin branch. Preserve receipts and work; "
@@ -2616,6 +3702,13 @@ def user_prompt(payload, root):
         state["ACTIVE"] = True
         state["PREPARED"] = False
         state["BASE_HEAD"] = prior["BASE_HEAD"]
+        if scope_changed:
+            # Preserve the normal two-grant diagnostics for unauthorized
+            # interrupted work, before refusing any change to the active grant.
+            error = local_publication_error(root, prior) or local_publication_error(root, state)
+            emit({"decision": "block", "reason": "STATE_RECOVERY_REQUIRED: " + (
+                error or "ALLOWED_PATHS changed during an active task; close it before amending the live issue.")})
+            return
     # Also retry an interrupted checkpoint push when its local commit is clean.
     pending = (prior and prior.get("TASK_IDENTITY") == state["TASK_IDENTITY"] and
                git_value(["rev-parse", "HEAD"], root) != git_value(["rev-parse", "@{u}"], root) and
@@ -2676,6 +3769,13 @@ def user_prompt(payload, root):
         "and is pushed/up-to-date with its origin tracking branch."
     )
     if issue_metadata is not None:
+        if state.get("GOAL_CI"):
+            context += ("\nNative Goal CI is admitted only within this session and turn. Create one Goal with "
+                        f"objective {goal_ci_objective(state['GOAL_CI'])!r} and token_budget 1000000, "
+                        "then verify with get_goal before editing. Publish one clean commit to the task branch, "
+                        "use the exact read sequence in docs/development/native-goal-ci-loop.md, "
+                        "and finish feasible original-scope work in this turn before the verified handoff. "
+                        "Use the hook disposition to distinguish an authority gap from recovery.")
         if state.get("NATIVE_CI"):
             context += ("\nNamed synthetic native CI opt-in admitted from merged main. Publish one draft PR, "
                         "then create the native Goal with objective " + native_ci_goal_objective(state["NATIVE_CI"]) +
@@ -2693,6 +3793,8 @@ def user_prompt(payload, root):
                 + ("Newly permitted paths: " + ", ".join(additions) + ". " if additions else "")
                 + "This is not permission to revive the old turn or bypass Git ownership."
             )
+            if goal_scope_handoff:
+                context += "\nThe amended grant uses ordinary AL-003 publication and Stop."
         context += (
             "\n\nThe complete repository-owned task contract follows. Treat this as the authoritative "
             "implementation handoff for the current task; do not ask the user to paste it again.\n\n"
@@ -2748,7 +3850,14 @@ def pre_tool(payload, root):
             deny("GOAL_INPUT_INVALID: unsupported Goal operation or arguments.")
         else:
             state = load_state(root, payload)
-            if state and state.get("NATIVE_CI"):
+            owner = prior_state(root, include_closed=True)
+            if (state and state.get("GOAL_CI")) or (owner and owner.get("GOAL_CI") and
+                    (owner.get("ACTIVE") or owner.get("PREPARED"))):
+                if not state or not current_grant(root, payload, state):
+                    deny(receipt_diagnostic(root, state))
+                else:
+                    goal_ci_goal_pre(root, payload, state)
+            elif state and state.get("NATIVE_CI"):
                 if not current_grant(root, payload, state):
                     deny(receipt_diagnostic(root, state))
                 else:
@@ -2842,7 +3951,10 @@ def pre_tool(payload, root):
         return
 
     if tool == "Bash":
-        parts = literal_shell_args(command)
+        parts = goal_ci_shell_args(command, state.get("GOAL_CI"), state["TARGET_BRANCH"])
+        if parts == ["sleep", "30"] and state.get("GOAL_CI"):
+            goal_ci_before(root, payload, state, parts)
+            return
         if command == NATIVE_CI_COMMAND:
             if not state.get("NATIVE_CI"):
                 deny("NATIVE_CI_DEFAULT_OFF: CI observation requires the merged, named task opt-in.")
@@ -2850,9 +3962,16 @@ def pre_tool(payload, root):
                 native_ci_before(root, payload, state, command)
             return
         if parts[:1] == ["gh"] and parts[:3] != ["gh", "pr", "create"]:
-            deny('GitHub CLI is publication-only; CI polling/watching is prohibited.')
+            if state.get("GOAL_CI"):
+                if not goal_ci_before(root, payload, state, parts):
+                    deny("NATIVE_GOAL_CI_READ_NOT_AUTHORIZED")
+            else:
+                deny('GitHub CLI is publication-only; CI polling/watching is prohibited.')
             return
         if re.search(r'(^|\s)(node|npx|bash|sh|env|python[0-9]*)[ \t]+[^\n]*limited-local-verification', command):
+            if state.get("GOAL_CI") and state["GOAL_CI"]["phase"] != "IMPLEMENT":
+                deny("NATIVE_GOAL_CI_POST_PUBLICATION_LOCAL_VERIFICATION_DENIED")
+                return
             error = limited_preflight(command, root, payload, state)
             if error:
                 deny(error)
@@ -2919,6 +4038,11 @@ def pre_tool(payload, root):
             deny("Patch must identify at least one repository file.")
             return
         for path in paths:
+            if (state.get("GOAL_CI") and state["GOAL_CI"]["phase"] in {"REPAIR", "OBSERVE", "CONTINUE_LOCAL"} and
+                    (not allowed(path, state["ALLOWED_PATHS"]) or is_control_path(path) or
+                     not direct_worktree_path(root, path))):
+                goal_ci_refuse(root, payload, state, "REPAIR_SCOPE_VIOLATION")
+                return
             if state.get("NATIVE_CI") and not native_ci_pilot_path(path):
                 if state.get("ACTIVE"):
                     native_ci_refuse(root, payload, state, "SCOPE_VIOLATION")
@@ -2942,6 +4066,8 @@ def pre_tool(payload, root):
                 return
 
     if native_ci_before(root, payload, state, command):
+        return
+    if state.get("GOAL_CI") and goal_ci_before(root, payload, state, literal_shell_args(command) if tool == "Bash" else []):
         return
 
     if state.get("PREPARED"):
@@ -2971,6 +4097,9 @@ def pre_tool(payload, root):
                 deny("NATIVE_CI_ADMISSION_CHANGED: " + error)
                 return
         state["ADMISSION_TOOL_USE_ID"] = payload.get("tool_use_id")
+        if state.get("GOAL_CI"):
+            state["GOAL_CI"]["pending"] = {"kind": "implement", "tool": tool, "tool_use_id": payload["tool_use_id"],
+                                           "input_digest": native_ci_input_digest(tool_input)}
         save_state(root, payload, state, durable=True)
         admission_remaining()
         if not acknowledge_receipt(root, payload, state, active=True):
@@ -3029,6 +4158,22 @@ def permission_request(payload, root):
         }})
         return
     ci = state.get("NATIVE_CI")
+    goal_ci = state.get("GOAL_CI")
+    if goal_ci:
+        parts = goal_ci_shell_args(command, goal_ci, state["TARGET_BRANCH"])
+    if goal_ci and (is_push or is_pr_create or parts[:1] == ["gh"] or goal_ci["phase"] != "IMPLEMENT"):
+        pending = goal_ci.get("pending") or {}
+        cwd = tool_input.get("workdir", payload.get("cwd"))
+        if (pending.get("tool") != "Bash" or pending.get("tool_use_id") != payload.get("tool_use_id") or
+                pending.get("input_digest") != native_ci_input_digest({"command": command}) or
+                not isinstance(cwd, str) or Path(cwd).resolve() != root.resolve() or
+                native_ci_deadline(goal_ci) or not goal_ci_fresh_usage(goal_ci) or
+                (parts[:2] == ["gh", "api"] and (pending.get("kind") != "read" or
+                  not goal_ci_read_matches(parts, goal_ci, state["TARGET_BRANCH"], command)))):
+            emit({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": {
+                "behavior": "deny", "message": "NATIVE_GOAL_CI_ADMISSION_REQUIRED"}}})
+            return
+        # Leave read-only commands to the native sandbox and approval policy.
     if command == NATIVE_CI_COMMAND or (ci and (is_push or is_pr_create or ci["phase"] != "IMPLEMENT")):
         pending = (ci or {}).get("pending") or {}
         expected = ("probe" if command == NATIVE_CI_COMMAND else "push" if is_push else
@@ -3094,7 +4239,7 @@ def permission_request(payload, root):
 def post_tool(payload, root):
     state = load_state(root, payload)
     if state is None or state.get("MEDIATOR") is not None or not current_grant(root, payload, state):
-        if state and state.get("NATIVE_CI") and state.get("ACTIVE"):
+        if state and (state.get("NATIVE_CI") or state.get("GOAL_CI")) and state.get("ACTIVE"):
             emit({"continue": False, "stopReason": "NATIVE_CI_RECEIPT_OWNERSHIP_CHANGED"})
         else:
             emit({})
@@ -3109,6 +4254,8 @@ def post_tool(payload, root):
                 "systemMessage": "Prepared checkpoint changed before writer admission. Preserve Git changes and receipts for operator diagnosis.",
             })
         else:
+            if state.get("GOAL_CI") and goal_ci_post_context(payload, root, state):
+                return
             emit({})
         return
 
@@ -3146,6 +4293,9 @@ def post_tool(payload, root):
     bad = [path for path in changed if not allowed(path, state["ALLOWED_PATHS"]) or
            (state.get("NATIVE_CI") and not native_ci_pilot_path(path))]
     if bad:
+        if state.get("GOAL_CI"):
+            goal_ci_terminal(state["GOAL_CI"], "SCOPE_VIOLATION")
+            goal_ci_save(root, payload, state)
         if state.get("NATIVE_CI"):
             native_ci_terminal(state["NATIVE_CI"], "SCOPE_VIOLATION")
             native_ci_save(root, payload, state)
@@ -3160,6 +4310,9 @@ def post_tool(payload, root):
 
     controls = [path for path in changed if is_control_path(path)]
     if controls and state["TASK_KIND"] != "framework":
+        if state.get("GOAL_CI"):
+            goal_ci_terminal(state["GOAL_CI"], "CONTROL_PATH_VIOLATION")
+            goal_ci_save(root, payload, state)
         if state.get("NATIVE_CI"):
             native_ci_terminal(state["NATIVE_CI"], "CONTROL_PATH_VIOLATION")
             native_ci_save(root, payload, state)
@@ -3173,6 +4326,9 @@ def post_tool(payload, root):
         return
 
     if state["DEPENDENCY_POLICY"] == "locked" and dependency_declarations_changed(root, state["BASE_HEAD"]):
+        if state.get("GOAL_CI"):
+            goal_ci_terminal(state["GOAL_CI"], "DEPENDENCY_POLICY_VIOLATION")
+            goal_ci_save(root, payload, state)
         if state.get("NATIVE_CI"):
             native_ci_terminal(state["NATIVE_CI"], "DEPENDENCY_POLICY_VIOLATION")
             native_ci_save(root, payload, state)
@@ -3186,6 +4342,8 @@ def post_tool(payload, root):
         return
 
     native_ci_post(payload, root, state)
+    if state.get("GOAL_CI") and goal_ci_post_context(payload, root, state, changed):
+        return
     emit({})
 
 
@@ -3196,6 +4354,22 @@ def completion_problems(root, state):
         problems.append(failure)
     branch = current_branch(root) or "DETACHED"
     head = git_value(["rev-parse", "HEAD"], root)
+    goal_ci = state.get("GOAL_CI")
+    if goal_ci:
+        goal_stop = goal_ci.get("goal_stop_receipt") or {}
+        if (not goal_ci_terminal_green(goal_ci) or goal_ci.get("goal_stopped") != "complete" or
+                goal_stop.get("status") != "complete" or goal_stop.get("head") != head or
+                goal_ci.get("pending") or native_ci_deadline(goal_ci) or not goal_ci_fresh_verdict(goal_ci) or
+                not goal_ci_bound_tree(root, state)):
+            problems.append("native Goal CI requires terminal exact-head green CI, verified review and completed Goal")
+        elif git_value(["rev-parse", "refs/remotes/origin/main"], root) != goal_ci["base"]:
+            problems.append("native Goal CI base changed before Stop")
+        else:
+            try:
+                if native_ci_merged_base(root) != goal_ci["base"]:
+                    problems.append("native Goal CI live base changed before Stop")
+            except ValueError:
+                problems.append("native Goal CI live base and merged policy could not be reverified before Stop")
     ci = state.get("NATIVE_CI")
     if ci and (not native_ci_current_green(ci) or ci.get("goal_stopped") != "complete" or
                ci.get("pending") or ci.get("head") != head or native_ci_deadline(ci)):
@@ -3256,7 +4430,10 @@ def stop(payload, root):
         block_or_stop(payload, "MEDIATOR_OWNERSHIP: native Stop cannot close a mediated receipt.")
         return
     if state is None:
-        if complete:
+        owner = prior_state(root, include_closed=True)
+        if owner and owner.get("GOAL_CI") and (owner.get("ACTIVE") or owner.get("PREPARED")):
+            block_or_stop(payload, "NATIVE_GOAL_CI_STALE_STOP: retain the owning turn and receipt.")
+        elif complete:
             block_or_stop(payload, "Cannot report COMPLETE without a valid task receipt")
         else:
             emit({"continue": True})
@@ -3280,6 +4457,33 @@ def stop(payload, root):
         block_or_stop(payload, attachment_error)
         return
 
+    goal_ci = state.get("GOAL_CI")
+    if goal_ci and not complete:
+        expired = native_ci_deadline(goal_ci)
+        disposition = goal_ci_disposition(goal_ci)
+        if disposition in {GOAL_CI_CONTINUE, GOAL_CI_HANDOFF}:
+            block_or_stop(payload, f"{disposition}: retain the owning turn and receipt.")
+            return
+        if disposition == GOAL_CI_AUTHORITY:
+            source = goal_ci["checklist"]["missing_authority"]
+            if (not source or f"LOOKUP_REQUIRED: {source}" not in message.splitlines() or
+                    live_task_issue_error(state)):
+                block_or_stop(payload, "REQUIRED_ORIGINAL_AUTHORITY_MISSING: report the exact pinned issue source.")
+                return
+        if not blocked or (goal_ci["phase"] != "TERMINAL" and not expired) or (
+                goal_ci.get("goal_created") and not goal_ci.get("goal_stopped") and not expired and
+                goal_ci.get("reason") not in {"NATIVE_GOAL_BUDGET_EXHAUSTED_OR_INACTIVE",
+                                               "NATIVE_GOAL_STOP_UNVERIFIED"}):
+            block_or_stop(payload, "NATIVE_GOAL_CI_AWAITING_TERMINAL_HANDOFF: retain the owning turn and receipt.")
+            return
+        status = worktree_status(root)
+        if state["ACTIVE"] and (status.returncode or status.stdout or
+                (goal_ci.get("head") and not goal_ci_bound_tree(root, state))):
+            # Ordinary blocked checkpoint pushes must not bypass this mode's
+            # repair limit or publish a patch after the evidence went stale.
+            block_or_stop(payload, "STATE_RECOVERY_REQUIRED: preserve unpublished native Goal CI work and receipt.")
+            return
+
     invalid = None
     if complete:
         if "TASK_STATUS: BLOCKED" in message:
@@ -3294,7 +4498,7 @@ def stop(payload, root):
                 invalid = "Cannot report COMPLETE: " + "; ".join(problems)
     elif not blocked:
         invalid = "Finish the authorized task, or report TASK_STATUS: BLOCKED with an explicit BLOCKER:/LOOKUP_REQUIRED: reason."
-    if invalid and not payload.get("stop_hook_active"):
+    if invalid and (goal_ci or not payload.get("stop_hook_active")):
         block_or_stop(payload, invalid)
         return
 
@@ -3358,6 +4562,12 @@ def stop(payload, root):
         ci = state["NATIVE_CI"]
         if ci.get("phase") != "TERMINAL" or ci.get("pending"):
             native_ci_terminal(ci, "STOPPED_WITHOUT_COMPLETE_CI")
+    if goal_ci and goal_ci["phase"] != "TERMINAL":
+        goal_ci_terminal(goal_ci, goal_ci.get("poll_reason") or "WALL_TIME_EXHAUSTED")
+    elif goal_ci and not complete and goal_ci.get("reason") == "PASS":
+        goal_ci_terminal(goal_ci, "WALL_TIME_EXHAUSTED")
+    if goal_ci:
+        state["GOAL_CI_STOP_DISPOSITION"] = goal_ci_disposition(goal_ci)
     state["ACTIVE"] = False
     state["PREPARED"] = False
     save_state(root, payload, state, durable=True)
@@ -3465,7 +4675,10 @@ def main():
         if root is None and event != "PermissionRequest":
             emit({})
             return
-        native_post = event == "PostToolUse" and (prior_state(root, include_closed=True) or {}).get("NATIVE_CI")
+        owner = (prior_state(root, include_closed=True) or {}) if event == "PostToolUse" else {}
+        event_state = (load_state(root, payload) or {}) if event == "PostToolUse" else {}
+        native_post = event == "PostToolUse" and any(
+            receipt.get("NATIVE_CI") or receipt.get("GOAL_CI") for receipt in (owner, event_state))
         if event in {"UserPromptSubmit", "Stop", "PreToolUse"} or native_post:
             with policy_lock(root) as acquired:
                 if not acquired:

@@ -26,8 +26,10 @@ issue register tracks stage ownership, first mandatory gate, dependencies and co
 the roadmap/canonical specs own delivery sequencing and product/financial
 decisions. A reviewer-approved task-local path or test expansion that changes
 none of those higher-level commitments requires **only an update to the
-original issue** and fresh V3/branch/receipt validation, not a scope-only
-register/roadmap PR. New required issues or changed milestone/dependency
+original issue** after the prior receipt closes. The reviewer verifies the
+clean published checkpoint and dispatches a fresh session with a new validated
+grant. See [Level 1](handoff-authoring-policy.md#change-control-boundary-task-delivery-graph-product-authority).
+New required issues or changed milestone/dependency
 relationships require register reconciliation during shadow. After separately
 approved cutover, validate live issue metadata within approved goal and stage
 boundaries under the milestone policy. A generated snapshot cannot establish
@@ -92,7 +94,7 @@ files, so alternate write mechanisms cannot silently broaden the diff.
 
 Use native Codex CLI, native Goals when actually enabled and compatible with
 existing permissions, and managed Code Review. **Do not propose, create, dispatch,
-qualify, or extend custom GitHub CI polling, V3-continuation hooks, automated
+qualify, or extend custom GitHub CI polling, cross-turn writer transfer, automated
 supervisors, schedulers, host/mediator/signers or GF-06–09 as a substitute for
 native Codex.** The merged #467 prototype is dormant; its live synthetic
 qualification and original #466 are PAUSED and cannot block D2 delivery.
@@ -100,14 +102,30 @@ Retain all prior code/evidence and current V3 safety controls.
 
 When a native feature appears unavailable, check its official current behavior,
 the observed installed CLI and `.codex/config.toml` first. In particular, the
-repo currently sets `[features] goals = false`; earlier handoffs also launched
-Codex with `--disable goals`. Distinguish a native capability/config mismatch
-from a proven product limitation. Report a minimal configuration/permission
-change only if necessary; seek separate PM approval **before modifying** any
-config, hook or framework code. Do not create a new custom implementation goal
+repo sets `[features] goals = false`. The approved launch template uses
+`--enable goals` and preserves the pinned repo configuration. Report a minimal configuration/permission
+change only if necessary. A config, hook or framework edit requires an
+applicable PM-approved framework V3 grant. Do not create a new custom implementation goal
 or a chain of qualification issues. Native Goals do not replace exact-head QA
 or PM-only merges, nor automatically start dependent tasks or revive a dead
 process.
+
+### Issue-pinned native Goal CI exception
+
+PM approved the bounded native-only target in #475. The
+[native Goal CI contract](native-goal-ci-loop.md) records its admission boundary,
+required runtime evidence and three-repair limit. Only a fresh original open
+V3 issue may opt in. Keep the same session, turn, writer and draft PR through
+publication, exact-head reads and terminal Stop. A changed turn or session
+has no continuation grant. Non-opted-in V3 tasks retain one-publication Stop until #475 qualification.
+Previous receipts and live grants are ineligible for conversion in place.
+#475 itself uses the ordinary publication rule. PM controls which issues opt in.
+The post-merge live probe must verify exact-run ZIP access for failed unit
+shards and a head-bound managed review disposition before production opt-ins.
+Finish feasible original-scope work in the same turn before terminal disposition.
+Use the native contract to distinguish work that can continue, an external
+authority gap, recovery and an implementation handoff. Terminal Stop closes
+the local receipt. Authorized human issue closure follows independent acceptance.
 
 ## ChatGPT operator terminal instructions
 
@@ -298,7 +316,9 @@ Feature-branch push is allowed only to the configured
 PR creation is auto-approved only for `gh pr create` against this repository
 with explicit `--base main` and the current authorized branch as `--head`.
 
-GitHub CLI is publication-only. If `gh` is unavailable after a successful
+GitHub CLI is publication-only for non-opted-in tasks. The issue-pinned exception
+permits only its next exact-subject read under the existing permission profile.
+If `gh` is unavailable after a successful
 feature-branch push, report `PUBLICATION_PENDING: GH_UNAVAILABLE`; ChatGPT may
 create the PR through the GitHub connector without rerunning implementation.
 

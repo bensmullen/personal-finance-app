@@ -43,9 +43,7 @@ Universal financial constraints:
 
 ## Read applicable guidance only
 
-[Operating procedures](docs/development/agent-operating-policy.md) retain the
-mandatory detailed rules formerly here. Read the sections for the action at
-hand, not all historical policy. This summary does not relax them.
+Read the applicable [operating procedures](docs/development/agent-operating-policy.md).
 
 - Implementation: operating procedures' authorization, discipline, completion
   and publication sections, current task issue and ancestor `AGENTS.md` files.
@@ -88,9 +86,9 @@ ChatGPT may make explicitly requested narrow docs/spec/governance/bounded-CI
 changes in reviewable `agent/` PRs; substantial application/engine work belongs
 to Codex. PM controls priorities, scope, financial/product decisions and merges.
 The live issue owns the grant; the register owns delivery allocation; canonical
-specs/roadmap own meaning and commitments. Correct the original issue, not a
-duplicate patch issue. Re-fetch and actual-parser-validate a changed saved
-contract before dispatch; never rewrite an active grant.
+specs/roadmap own meaning and commitments. Reviewers amend Level-1 paths on
+the same issue between closed sessions. Re-fetch and parser-validate before
+fresh dispatch. Preserve the active grant.
 
 ## Git bootstrap and shared state
 
@@ -142,7 +140,8 @@ End with `TASK_STATUS: COMPLETE` and `ACCEPTANCE_STATUS: SATISFIED`, or
 requires an implementation commit, authorized cumulative diff, clean worktree,
 preserved dependency policy and HEAD matching its correct origin upstream.
 BLOCKED preserves authorized partial work through the governed clean published
-checkpoint; never discard WIP or falsely report completion.
+checkpoint. If an opted-in native Goal cannot safely publish a repair,
+preserve the local work and receipt for operator recovery.
 
 ## Git publication
 
