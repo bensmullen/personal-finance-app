@@ -95,8 +95,9 @@ describe("Original direct liquid IRA conversion", () => {
           regularIraBankWithdrawalAtRead.set(run.runId, regularIraBankReads.get(run.runId)! + 2);
           break;
       }
+      const code = variant === "revised" ? "IRA_REGULAR_BANK_FUNDING_CHANGED" : "HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED";
       expect(() => applyIraConversionAtomically(state, contribution, context))
-        .toThrow(/(?:IRA_REGULAR_BANK_FUNDING|HOUSEHOLD_BANK_ORIGINAL_NOT_ADMITTED)/);
+        .toThrow(expect.objectContaining({ issues: [expect.objectContaining({ code })] }));
       expect(canonicalSerialize(state)).toBe(before);
     } finally {
       regularIraBankWithdrawalAtRead.delete(run.runId);
@@ -117,7 +118,8 @@ describe("Original direct liquid IRA conversion", () => {
       const compiled = compileHouseholdKernelForRun(model, request.compiler, context);
       if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled));
       const state = createAuthoritativeState(compiled.value.executable.reconciledOpeningState);
-      expect(() => applyIraConversionAtomically(state, unpinned, context)).toThrow(/IRA_REGULAR_BANK_FUNDING_INCOMPLETE/);
+      expect(() => applyIraConversionAtomically(state, unpinned, context))
+        .toThrow(expect.objectContaining({ issues: [expect.objectContaining({ code: "IRA_REGULAR_BANK_FUNDING_INCOMPLETE" })] }));
       const originals = regularIraBankBooks.get(run.runId)!;
       regularIraBankBooks.set(run.runId, originals.map(o => {
         if (o.kind !== "permission") return o;

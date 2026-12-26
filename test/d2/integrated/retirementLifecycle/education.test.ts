@@ -226,9 +226,9 @@ describe("Independently sourced 529 physical lifecycle", () => {
   it.each([
     { name: "exact remaining room", gross: "100.02", annualMaximum: "500.07", compensationMaximum: "450.03" },
     { name: "one cent over compensation room", gross: "100.03", annualMaximum: "500.07", compensationMaximum: "450.03",
-      failure: /IRA_REGULAR_CAPACITY_INSUFFICIENT/ },
+      failure: expect.objectContaining({ issues: [expect.objectContaining({ code: "IRA_REGULAR_CAPACITY_INSUFFICIENT" })] }) },
     { name: "one cent over annual room", gross: "100.03", annualMaximum: "450.03", compensationMaximum: "500.07",
-      failure: /IRA_REGULAR_CAPACITY_INSUFFICIENT/ },
+      failure: expect.objectContaining({ issues: [expect.objectContaining({ code: "IRA_REGULAR_CAPACITY_INSUFFICIENT" })] }) },
     { name: "omitted canonical 529 use", gross: "100.02", annualMaximum: "500.07", compensationMaximum: "450.03",
       omitHistory: true, failure: /canonical person-year IRA use/ },
   ])("reconciles a posted 529 transfer before regular BANK funding with $name", ({ gross, annualMaximum, compensationMaximum, omitHistory, failure }) => {
