@@ -4,7 +4,7 @@ import { calculationFingerprint } from "../../../../src/application/interactiveF
 import { addPersonalObject, type JsonObject, type PersonalDraft } from "../../../../src/application/personalMvp.js";
 import { registerFixedIncomeEEPublisher, registerFixedIncomeTipsPublishers, type FixedIncomeSelection } from "../../../../src/simulation/d2/fixedIncome/settlementQualification.js";
 import type { EESource } from "../../../../src/simulation/d2/fixedIncome/seriesEE/index.js";
-import { eeOriginalIdentity, eeRequestDigest, type EEOriginal } from "../../../../src/simulation/d2/fixedIncome/seriesEE/sourceBinding/index.js";
+import { eeRequestDigest, type EEOriginal } from "../../../../src/simulation/d2/fixedIncome/seriesEE/sourceBinding/index.js";
 import { fsaCashInventoryDigest, registerFsaCashRunPublisher, registerFsaCashSourceProvider, registerFsaMedicalServiceIssuer,
   type FsaCashInventory } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { registerFsaRestrictedOriginalPublisher } from "../../../../src/simulation/d2/integration/healthShared/originals.js";
@@ -31,6 +31,7 @@ function seriesEE(tag: string, bankAccountId: string): EEOriginal {
   return { sourceId: `ee-original:${tag}`, version: "1", status: "active", request: {
     lot: { householdId: ids.household, personId: ids.person, beneficiaryId: null, holdingId: eeHolding, wrapperId: treasuryAccount,
       bondId: `bond:${tag}`, lotId: `ee-lot:${tag}`, basisId: `ee-basis:${tag}`, taxBucket: "taxable", stateJurisdiction: "US:synthetic",
+      localJurisdiction: "US:synthetic:city",
       fundingAccountId: `ee-purchase:${tag}`, destination: { accountId: bankAccountId, personId: ids.person, wrapperId: treasuryAccount, kind: "wrapper_cash" },
       issueMonth, purchaseDate: issueMonth, acquisitionDate: issueMonth, face: money("200"), purchaseCost: money("100"),
       acquisitionCost: money("100"), treatment: "ordinary_original_owner", source,
@@ -44,6 +45,8 @@ function seriesEE(tag: string, bankAccountId: string): EEOriginal {
         periodRate: decimal("0.01"), capitalize: true, source })) },
     taxRules: [{ source, issueMonth, election: "redemption", treatment: "federal_interest_less_previously_recognized" },
       { source: { ...source, sourceId: `${source.sourceId}:state`, jurisdiction: "US:synthetic" }, issueMonth,
+        election: "redemption", treatment: "state_local_exempt" },
+      { source: { ...source, sourceId: `${source.sourceId}:local`, jurisdiction: "US:synthetic:city" }, issueMonth,
         election: "redemption", treatment: "state_local_exempt" }],
     redemptionQuote: { quoteId: `redemption:${tag}`, at: effectiveAt, amount: money("103.03"), source: { ...source, asOf: effectiveAt } },
   } };
@@ -58,9 +61,11 @@ export function treasuryFsaScenario(mode: "elected" | "no_election" | "sale" | "
     wrapperId: treasuryAccount, holdingId: treasuryHolding, bankAccountId }, true);
   const ee = seriesEE(sourceId, bankAccountId);
   const bank = bankPublisher(`synthetic-tips-bank:${mode}`, ids.household, ids.person, bankAccountId);
+  const { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate } = ee.request.lot;
   const selectedEE: FixedIncomeSelection = { family: "series_ee", publisherId: eePublisher, bank: bank.address, binding: {
     occurrenceId: ee.sourceId, sourceId: ee.sourceId, sourceVersion: ee.version, digest: eeRequestDigest(ee.request),
-    identity: eeOriginalIdentity(ee.request.lot), action: ee.request.action, effectiveAt: ee.request.effectiveAt,
+    identity: { householdId, personId, wrapperId, holdingId, lotId, basisId, bondId, issueMonth, purchaseDate },
+    action: ee.request.action, effectiveAt: ee.request.effectiveAt,
     knownAt: ee.request.knownAt, period: ee.request.period,
   } };
   const base: PersonalDraft = f.model;
@@ -74,10 +79,9 @@ export function treasuryFsaScenario(mode: "elected" | "no_election" | "sale" | "
       owner_id: ids.person, opening_date: opening, opening_balance: "0" });
     model = addPersonalObject(model, "Account", treasuryAccount, { name: "Treasury holdings", owner_id: ids.person,
       account_type: "taxable_brokerage", tax_treatment: "taxable", opening_date: opening, opening_balance: "0" });
-    const { lotId } = tips.security.identity;
     model = addPersonalObject(model, "Investment", treasuryHolding, { account_id: treasuryAccount, owner_id: ids.person,
       investment_type: "bond", instrument_subtype: "tips", quantity: "1", cost_basis: "1000", acquisition_date: "2025-07-15",
-      tax_lots: [{ id: lotId, acquired: "2025-07-15", quantity: "1", basis: "1000" }] });
+      tax_lots: [{ id: tips.security.identity.lotId, acquired: "2025-07-15", quantity: "1", basis: "1000" }] });
     model = addPersonalObject(model, "Investment", eeHolding, { account_id: treasuryAccount, owner_id: ids.person,
       investment_type: "bond", instrument_subtype: "series_ee", quantity: "1", cost_basis: "100", acquisition_date: "2025-10-01",
       tax_lots: [{ id: ee.request.lot.lotId, acquired: "2025-10-01", quantity: "1", basis: "100" }] });

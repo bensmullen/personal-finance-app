@@ -70,7 +70,8 @@ multi-case/size audit and PM approval remain required before merge.
 claim. A trusted host installs independent BANK and installment-history
 adapters alongside the existing plan, BANK, legal and history ports. A fresh
 worker must install the adapters through its own host. The request, archive
-and journal contain source addresses and witnesses only.
+and journal contain source addresses and witnesses only. The `d2-pension/v2`
+portable codec requires the frontier protocol even for zero-payment archives.
 
 The BANK host must verify the signature over the entire receipt, including
 owner, installment, election, destination, funding identities and exact

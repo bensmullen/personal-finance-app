@@ -9,9 +9,10 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { boundedEvidencePoints, householdEvidenceProof, type HouseholdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection, runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { portableHouseholdParticipant, restoreHouseholdParticipant } from "../../../../src/simulation/r3/participantCodec.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
 import { instant } from "../../../../src/time/index.js";
-import { money, USD } from "../../../../src/values/index.js";
+import { USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { bank, uuid } from "../medicareBank/scenario.js";
 import { installPensionPublishers, pensionForecastRequest } from "./pensionScenario.js";
@@ -59,11 +60,11 @@ it("posts exact gross and withheld cents and agrees with the reference and summa
   expect(canonicalSerialize(frozen.state)).toBe(canonicalSerialize(detail.state));
   expect(canonicalSerialize(frozen.periods[0]?.transactions)).toBe(canonicalSerialize(detail.periods[0]?.transactions));
   expect(canonicalSerialize(summary.state)).toBe(canonicalSerialize(detail.state));
-  expect(detail.state.accounts[bank()]?.cash).toEqual(money("6184.56"));
-  expect(detail.periods[0]?.statements.income).toEqual(money("1234.56"));
+  expect(detail.state.accounts[bank()]?.cash.amount.toString()).toBe("6184.56");
+  expect(detail.periods[0]?.statements.income.amount.toString()).toBe("1234.56");
   expect(Object.values(detail.state.d2PostedTransactions ?? {})).toHaveLength(1);
   expect(Object.values(detail.state.positions).filter(position => position.quantity.unit.code === "usd_tax_credit")
-    .map(position => position.carryingValue)).toEqual([money("50")]);
+    .map(position => position.carryingValue.amount.toString())).toEqual(["50"]);
 });
 
 it.each(["changeSecondBank", "wrongSecondOwner", "omitSecondHistory"] as const)("preserves the valid earlier journal when the second installment has %s", fault => {
@@ -73,7 +74,7 @@ it.each(["changeSecondBank", "wrongSecondOwner", "omitSecondHistory"] as const)(
     const result = runCompiledHouseholdProjection({ compiled: executable, runContext });
     expect(result.status).toBe("incomplete");
     expect(result.periods).toHaveLength(1);
-    expect(result.state.accounts[bank()]?.cash).toEqual(money("6234.56"));
+    expect(result.state.accounts[bank()]?.cash.amount.toString()).toBe("6234.56");
     expect(Object.values(result.state.d2PostedTransactions ?? {})).toHaveLength(1);
   } finally { indexed.controls[fault] = false; }
 });
@@ -83,21 +84,37 @@ it("observes zero survivor installments without posting cash or inventing withho
   expect(result.points.map(point => point.cash.amount)).toEqual(["6234.56", "6234.56", "6234.56"]);
   expect(result.points.map(point => point.benefitIncome?.length ?? 0)).toEqual([1, 0, 0]);
   const { runContext, executable } = compiled(3);
+  const portable = portableHouseholdParticipant(executable.participants!.find(participant => participant.id === "d2_pension")!);
+  expect(portable.codec).toBe("d2-pension/v2");
+  expect(() => restoreHouseholdParticipant({ ...portable, codec: "d2-pension/v1", version: "pension-household/v1" })).toThrow("HOUSEHOLD_PARTICIPANT_CODEC_MISMATCH");
   const oracle = reference({ compiled: executable, runContext });
   expect(oracle.reachedThrough).toBe(runContext.simulationEnd);
   expect(Object.values(oracle.state.d2PostedTransactions ?? {})).toHaveLength(1);
 });
 
-it("requires both independent publishers in the fresh worker and observes withdrawal after progress", () => {
-  const { message, result } = baseline(2);
+it("reports unsupported in a fresh worker without independent frontier publishers", () => {
+  const message = pensionForecastRequest(2, false, true);
   expect(fresh(2, message, undefined, false)).toMatchObject({ outcome: "result", result: { status: "unavailable",
     diagnostics: [expect.objectContaining({ code: "PENSION_PUBLISHER_FRONTIER_UNSUPPORTED" })] } });
+});
+
+function monthly() {
+  const { message, result } = baseline(2);
   const selection = { operation: "monthly_evidence" as const, startIndex: 1, liabilityId: "" };
   const { points, basis } = boundedEvidencePoints(result, selection);
   const request = { ...selection, requestId: 2, points, fingerprint: points[0]!.traceRefs.find(row => row.replayArtifact !== undefined)!.traceId,
     source: { basis, model: message.model, ...(result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: result.diagnosticCatalogs }) } };
+  return { request, basis };
+}
+
+it("releases exact survivor evidence in an independently registered fresh worker", () => {
+  const { request } = monthly();
   expect(fresh(2, request)).toMatchObject({ outcome: "result", sourceIdentityMatched: true, detail: {
     income: "617.28", deposited: "617.28", benefitWithholding: "0" } });
+});
+
+it("observes publisher withdrawal after the last progress callback and a supersession on warm restore", () => {
+  const { request, basis } = monthly();
   try {
     let projected = false;
     const rejected = executeForecastWorkerRequest(request, { now: () => 0 }, event => {
@@ -108,7 +125,7 @@ it("requires both independent publishers in the fresh worker and observes withdr
     expect(rejected).not.toHaveProperty("detail");
   } finally { indexed.controls.revoked = false; }
   indexed.controls.revised = true;
-  try { expect(() => restoreHouseholdForecastEvidence(basis, message.model)).toThrow(); }
+  try { expect(() => restoreHouseholdForecastEvidence(basis, request.source.model)).toThrow(); }
   finally { indexed.controls.revised = false; }
 });
 
@@ -131,7 +148,7 @@ it("bounds original BANK/history bytes and worker transport across 1, 12 and 24 
     const warm = indexed.snapshot();
     if (months === 24) {
       const sparse = replayHouseholdForecastWindow(warmArtifact, warmArtifact.periods[12]!.period);
-      expect(sparse.periods[0]?.cash).toEqual(money("13641.92"));
+      expect(sparse.periods[0]?.cash.amount.toString()).toBe("13641.92");
       expect(Object.values(sparse.state.d2PostedTransactions ?? {})).toHaveLength(13);
     }
     for (const role of ["bank", "history"] as const) {
@@ -144,7 +161,7 @@ it("bounds original BANK/history bytes and worker transport across 1, 12 and 24 
     return { baselineReads, cold, warm, archive: Buffer.byteLength(basis.encoded),
       request: serialize(message).byteLength, response: serialize(response).byteLength };
   });
-  console.info("Synthetic pension frontier 1/12/24 source and transport bytes", samples);
+  console.info("Synthetic pension frontier 1/12/24 source and transport bytes", JSON.stringify(samples));
   const [one, twelve, twentyFour] = samples;
   for (const phase of ["baselineReads", "cold", "warm"] as const) for (const role of ["bank", "history"] as const) {
     for (const metric of ["returnedBytes", "immutableBytesRead", "installments", "frontierReads"] as const) {

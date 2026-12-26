@@ -182,9 +182,10 @@ function observeInstallment(book: Book, intent: Intent): void {
   const frontier = book.frontier;
   if (frontier === undefined) return;
   const ports = publishers.get(frontier.planPublisherId)?.frontiers;
-  requireOriginal(ports !== undefined);
+  const confirmation = frontier.bankByDate.get(intent.effectiveAt);
+  requireOriginal(ports !== undefined && confirmation !== undefined);
   const occurrence = { effectiveAt: intent.effectiveAt, recipientPersonId: intent.actorId, claimId: intent.claimId };
-  verifyPensionInstallment(ports.bank, frontier.bank, occurrence, frontier.bankByDate.get(intent.effectiveAt) ?? null, requireOriginal);
+  verifyPensionInstallment(ports.bank, frontier.bank, occurrence, confirmation, requireOriginal);
   verifyPensionInstallment(ports.history, frontier.history, occurrence, frontier.historyByDate.get(intent.effectiveAt) ?? null, requireOriginal);
 }
 function payment(book: Book, intent: Intent, context: HouseholdBankEventContext) {
@@ -226,7 +227,6 @@ function readSelection(input: HouseholdPensionSelection): readonly Book[] {
   const books = input.claims.map((selected, index) => {
     const plan = selected.claim.pins.find(pin => pin.role === "plan");
     requireOriginal(plan !== undefined && selected.claim.identity.householdId === input.householdId);
-    requireOriginal(selected.sourceProtocol === undefined || selected.sourceProtocol === pensionPublisherFrontierVersion);
     const book = observeBook(plan.publisherId, input.householdId, selected.claim.identity.entitlementId, input.run,
       selected.sourceProtocol === pensionPublisherFrontierVersion);
     // Re-read every role above. Only the comparison against this same frozen
@@ -272,9 +272,12 @@ export function observeHouseholdPensionSources(participants: readonly HouseholdK
 }
 export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection): HouseholdKernelParticipant {
   const input = immutableConfiguration(raw);
-  requireOriginal(input.claims.length > 0 && new Set(input.claims.map(row => row.claim.identity.entitlementId)).size === input.claims.length);
+  requireOriginal(input.claims.length > 0 && new Set(input.claims.map(row => row.claim.identity.entitlementId)).size === input.claims.length &&
+    input.claims.every(row => row.sourceProtocol === undefined || row.sourceProtocol === pensionPublisherFrontierVersion));
+  const proportional = input.claims.some(row => row.sourceProtocol === pensionPublisherFrontierVersion);
   const id = "d2_pension";
-  const participant = Object.freeze({ id, version: "pension-household/v1", portableCodec: "d2-pension/v1", economicInputs: input,
+  const participant = Object.freeze({ id, version: proportional ? "pension-household/v2" : "pension-household/v1",
+    portableCodec: proportional ? "d2-pension/v2" : "d2-pension/v1", economicInputs: input,
     prepare: (context: RunContext, period, _opening, _work, tier) => {
       requireOriginal(context.runId === input.run.runId && context.scenarioId === input.run.scenarioId &&
         context.asOf === input.run.asOf && context.dataCutoff === input.run.dataCutoff &&
@@ -346,3 +349,4 @@ export function createHouseholdPensionParticipant(raw: HouseholdPensionSelection
 }
 registerHouseholdCallbackOwner("pension", ownsHouseholdPension);
 registerHouseholdParticipantCodec({ codec: "d2-pension/v1", restore: value => createHouseholdPensionParticipant(value as HouseholdPensionSelection), owns: ownsHouseholdPension });
+registerHouseholdParticipantCodec({ codec: "d2-pension/v2", restore: value => createHouseholdPensionParticipant(value as HouseholdPensionSelection), owns: ownsHouseholdPension });

@@ -47,10 +47,14 @@ function pensionOriginal(months: number) {
   const award = original.plan.payload.award;
   // A separate synthetic cohort with a paid first occurrence and an explicitly
   // elected zero survivor share. The BANK independently reports zero thereafter.
+  const electedForm = "synthetic joint zero percent";
   const sparse = months !== 3 ? withCredit : { ...original, plan: { ...original.plan, payload: { ...original.plan.payload,
-    award: { ...award, election: { ...award.election!, continuation: { ...award.election!.continuation!, factor: Ratio.parse("0") } } } } },
+    award: { ...award, election: { ...award.election!, form: electedForm,
+      continuation: { ...award.election!.continuation!, factor: Ratio.parse("0") } } } } },
     bank: { ...original.bank, payload: { ...original.bank.payload, confirmations: original.bank.payload.confirmations.map((row, index) =>
-      index === 0 ? row : { ...row, gross: money("0"), net: money("0") }) } } };
+      ({ ...row, electedForm, ...(index === 0 ? {} : { gross: money("0"), net: money("0") }) })) } },
+    legal: { ...original.legal, payload: { ...original.legal.payload,
+      instructions: original.legal.payload.instructions.map(row => ({ ...row, electedForm })) } } };
   const captured = captureSourceData(sparse);
   originals.set(months, captured);
   return captured;

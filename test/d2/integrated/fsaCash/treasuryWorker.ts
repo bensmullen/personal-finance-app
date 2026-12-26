@@ -4,8 +4,8 @@ import { installTreasuryFsaPublishers, treasuryFsaScenario } from "./treasurySce
 
 const path = process.env.PFM_TREASURY_FSA_REQUEST;
 if (path === undefined) throw new Error("Missing synthetic monthly evidence request");
-const { request, withdraw }: { request: EvidenceWorkerRequest; withdraw: boolean } = JSON.parse(readFileSync(path, "utf8"));
-const fixture = treasuryFsaScenario();
+const { request, withdraw, mode }: { request: EvidenceWorkerRequest; withdraw: boolean; mode: "elected" | "no_election" } = JSON.parse(readFileSync(path, "utf8"));
+const fixture = treasuryFsaScenario(mode);
 installTreasuryFsaPublishers([fixture]);
 const phases: string[] = [];
 const port = globalThis as unknown as { onmessage: (event: { data: EvidenceWorkerRequest }) => void;
