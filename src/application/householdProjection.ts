@@ -57,9 +57,9 @@ import { objects, resolveHouseholdScope } from "./compiler/shared.js";
 import { createHouseholdPensionParticipant, observeHouseholdPensionSources, pensionFrontierUnavailable } from "../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { createHouseholdFixedIncomeParticipant } from "../simulation/d2/fixedIncome/household.js";
 import { assertFixedIncomeEventPosition, qualifyFixedIncomeEvent } from "../simulation/d2/fixedIncome/settlementQualification.js";
-import { cloneAuthoritativeState } from "../state/index.js";
+import { cloneAuthoritativeState, createAuthoritativeState } from "../state/index.js";
 import { createSsaMedicareParticipant } from "../simulation/d2/integration/ssaMedicare/index.js";
-import { createMixedMedicareRouteParticipant } from "../simulation/d2/integration/medicareRoutes/index.js";
+import { createMixedMedicareRouteParticipant, qualifyMedicareRouteMonthDescriptor } from "../simulation/d2/integration/medicareRoutes/index.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
 import { registerModeledPayrollCompiler, readModeledIncomeBinding, modeledPayrollKey, withoutModeledPayroll, type ModeledPayrollBinding, type ModeledPayrollReference } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
@@ -94,6 +94,8 @@ import { utcMonthDifference } from "../time/index.js";
 import type { HouseholdContentionPolicy } from "../simulation/intraperiodScheduler.js";
 import { compileForecastTaxSettlements, type TaxForecastSettlementSetup } from "./taxForecastSetup.js";
 import { createForecastDiagnosticTransport, type ForecastCatalogTable, type ForecastOutputCapabilities, type ForecastDiagnostic } from "./forecastDiagnosticTransport.js";
+import { resolveHouseholdOriginalSources } from "./householdSourceSelection.js";
+import type { HouseholdSourceSetAddress } from "./householdSourceAddress.js";
 
 /** Canonical capabilities remain accepted for in-process/legacy readers;
  * production read models publish only the explicit compact representation. */
@@ -101,6 +103,7 @@ type HouseholdOutputCapabilities = ForecastOutputCapabilities | import("../simul
 type HouseholdDiagnostic = ForecastDiagnostic<ValidationIssue | CapabilityDiagnostic | import("../simulation/tax/contracts.js").TaxCapabilityDiagnostic>;
 
 export interface PersonalHouseholdSessionExecutionConfiguration {
+  readonly originalSourceSet?: HouseholdSourceSetAddress;
   readonly fsaCashSource?: FsaCashRunReference;
   readonly fixedIncomeSources?: HouseholdProjectionCompilerRequest["fixedIncomeSources"];
   readonly retirementCashSource?: HouseholdProjectionCompilerRequest["retirementCashSource"];
@@ -158,6 +161,7 @@ export const createHouseholdForecastRequest = (
     dataCutoff: configuration.dataCutoff,
     runIdentity,
     compiler: Object.freeze({
+      ...(configuration.originalSourceSet === undefined ? {} : { originalSourceSet: immutableConfiguration(configuration.originalSourceSet) }),
       ...(configuration.fsaCashSource === undefined ? {} : { fsaCashSource: immutableConfiguration(configuration.fsaCashSource) }),
       ...(configuration.fixedIncomeSources === undefined ? {} : { fixedIncomeSources: immutableConfiguration(configuration.fixedIncomeSources) }),
       ...(configuration.retirementCashSource === undefined ? {} : { retirementCashSource: retirementCashSelection(configuration.retirementCashSource) }),
@@ -392,7 +396,30 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     if (benefits.ssa?.length || benefits.ssaNonpayments?.length) participants.push(createSsaMedicareParticipant({ requiresModelSource: true, householdId: scope.value.householdId,
       personId: scope.value.memberIds[0]!, memberIds: scope.value.memberIds, payments: [], nativePayments: benefits.ssa ?? [], nonpaymentPins: benefits.ssaNonpayments ?? [],
       exclusiveWages: executable.cashFlowInput?.incomes ?? [] }));
-    if (benefits.mixedMedicare !== undefined) participants.push(createMixedMedicareRouteParticipant({ ...benefits.mixedMedicare, requiresModelSource: true, canonicalMemberIds: scope.value.memberIds }));
+    if (benefits.mixedMedicare !== undefined) {
+      const opening = executable.reconciledOpeningState;
+      const payables = { ...opening.liabilities };
+      let added = false;
+      for (const descriptor of benefits.mixedMedicare.descriptors) {
+        const month = qualifyMedicareRouteMonthDescriptor(descriptor);
+        for (const due of month.expected) {
+          if ("record" in due || due.kind !== "bank") continue;
+          const id = due.payableId;
+          if (opening.liabilities[id] !== undefined)
+            throw new ValidationError({ severity: "error", code: "MEDICARE_PAYABLE_OVERLAP",
+              entityType: "household_projection", message: "A selected Medicare payable overlaps an authored opening liability." });
+          if (payables[id] === undefined) {
+            // Internal clearing balance. Only the selected due writer can
+            // create a liability, recognize the premium or settle BANK cash.
+            payables[id] = { id, balance: Money.zero(template.baseCurrency) };
+            added = true;
+          }
+        }
+        month.verify();
+      }
+      if (added) executable = { ...executable, reconciledOpeningState: createAuthoritativeState({ ...opening, liabilities: payables }) };
+      participants.push(createMixedMedicareRouteParticipant({ ...benefits.mixedMedicare, requiresModelSource: true, canonicalMemberIds: scope.value.memberIds }));
+    }
     const creditPositions = observeHouseholdPensionSources(participants, createRunContext({ ...template, runId: run.runId, scenarioId: run.scenarioId }));
     const ssaCredits = [...(benefits.ssa ?? []).map(event => event.eventAt), ...(benefits.mixedMedicare?.descriptors ?? []).flatMap(month => month.ssa.map(event => event.eventAt))]
       .map(at => taxBalanceIds("US:FEDERAL", at.slice(0, 4)).creditPositionId);
@@ -443,32 +470,33 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   const mismatch = (): never => { throw new Error("HOUSEHOLD_REPLAY_BASIS_MISMATCH: modeled salary source differs"); };
   if (!model?.objects || !payload || !payload.request?.compiler ||
     payload.modelFingerprint !== modeledPayrollKey(model) || payload.contextFingerprint !== modeledPayrollKey(context) ||
-    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.fsaCashSource === undefined && payload.request.compiler.benefitSources === undefined && !payload.request.compiler.fixedIncomeSources?.length && !hasSelectedLifecycleSource(payload.request.compiler)) || payload.manifest.length > 1200 ||
+    !Array.isArray(payload.manifest) || (payload.manifest.length === 0 && !hasBoundConsumerDebt(executable) && payload.request.compiler.originalSourceSet === undefined && payload.request.compiler.fsaCashSource === undefined && payload.request.compiler.benefitSources === undefined && !payload.request.compiler.fixedIncomeSources?.length && !hasSelectedLifecycleSource(payload.request.compiler)) || payload.manifest.length > 1200 ||
     canonicalSerialize(payload.manifest) !== canonicalSerialize(payrollManifest(executable)) ||
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
     context.dataCutoff !== `${payload.request.dataCutoff}T00:00:00.000Z`) mismatch();
-  validateForecastBoundary(payload.request.compiler, context);
+  const compiler = resolveHouseholdOriginalSources(model, payload.request.compiler, context);
+  validateForecastBoundary(compiler, context);
   const key = modeledPayrollKey({ payload, context });
   // A warm, still-owned kernel retains its exact compiler-issued object tokens.
   // Only cold transports require a fresh independent model reconstruction.
   const alreadyIssued = (executable.cashFlowInput?.incomes ?? []).every(stream =>
     stream.modeledPayroll === undefined || issuedForecastSalaries.has(stream.modeledPayroll));
   const healthParticipants = executable.participants?.filter(ownsRunBoundFsaCash) ?? [];
-  const healthIssued = payload.request.compiler.fsaCashSource === undefined ||
+  const healthIssued = compiler.fsaCashSource === undefined ||
     healthParticipants.length > 0 && healthParticipants.every(participant => requalifiedHealthParticipants.has(participant));
-  if (taxReference === undefined && alreadyIssued && healthIssued &&
+  if (payload.request.compiler.originalSourceSet === undefined && taxReference === undefined && alreadyIssued && healthIssued &&
       requalifiedModels.get(key) === replayModelSignature(executable)) {
     observeFsaCashRunSources(executable.participants, context);
     observeHouseholdPensionSources(executable.participants, context);
     return executable;
   }
   if (payload.resolved !== undefined && canonicalSerialize(resolveScenario(payload.resolved.layers, payload.resolved.scenario.scenarioId)) !== canonicalSerialize(payload.resolved)) mismatch();
-  if (selectedHealthOpeningFailure(model, payload.request.compiler) !== undefined) return mismatch();
-  const selectedFsaRun = qualifySelectedFsaRun(model, payload.request.compiler.fsaCashSource, context);
-  const compiled = compileHouseholdProjection(model, payload.request.compiler, undefined, selectedFsaRun);
+  if (selectedHealthOpeningFailure(model, compiler) !== undefined) return mismatch();
+  const selectedFsaRun = qualifySelectedFsaRun(model, compiler.fsaCashSource, context);
+  const compiled = compileHouseholdProjection(model, compiler, undefined, selectedFsaRun);
   if (compiled.status !== "compiled") return mismatch();
-  const current = forecastExecutable(compiled.value, model, payload.request.compiler, context, payload.request.runIdentity, payload.resolved, selectedFsaRun);
+  const current = forecastExecutable(compiled.value, model, compiler, context, payload.request.runIdentity, payload.resolved, selectedFsaRun);
   if (taxReference !== undefined) {
     const { index, id, version, codec, inputFingerprint } = taxReference;
     const tax = current.participants?.[index];
@@ -885,11 +913,12 @@ const boundary = (request: HouseholdProjectionCompilerRequest) =>
 
 export function compileHouseholdKernelForRun(
   model: PortableModelEnvelope,
-  compiler: HouseholdProjectionCompilerRequest,
+  request: HouseholdProjectionCompilerRequest,
   runContext: RunContext,
 ): CompileResult<{ readonly executable: ExecutableHouseholdProjection; readonly kernel: ReturnType<typeof compileHouseholdKernel> }> {
   try {
     const context = createRunContext({ ...runContext, runId: runId(runContext.runId), scenarioId: scenarioId(runContext.scenarioId) });
+    const compiler = resolveHouseholdOriginalSources(model, request, context);
     if (compiler.fsaCashSource !== undefined) {
       validateForecastBoundary(compiler, context);
       const openingFailure = selectedHealthOpeningFailure(model, compiler);
@@ -924,7 +953,8 @@ export function compileHouseholdKernelForRun(
     return { ...result, value: Object.freeze({ executable: kernel.executable, kernel }) };
   } catch (error) {
     if (error instanceof ValidationError) {
-      if (error.issues.some(issue => issue.code === pensionFrontierUnavailable))
+      if (error.issues.some(issue => issue.code === pensionFrontierUnavailable || issue.code === "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE" ||
+        issue.code === "HOUSEHOLD_SOURCE_SET_INCOMPLETE" || issue.code === "HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE"))
         return { status: "unsupported", diagnostics: error.issues.map(issue => ({ ...issue, capability: "household_projection" })) };
       return { status: "invalid_model", diagnostics: error.issues };
     }
@@ -1260,7 +1290,7 @@ const executeInternal = (
           (item as Record<string, unknown>).scenario_id ===
             String(resolved.rootScenarioId),
       );
-    const compiler =
+    const baseCompiler =
       resolved === undefined || !embeddedRoot
         ? request.compiler
         : Object.freeze({
@@ -1297,6 +1327,16 @@ const executeInternal = (
       simulationEnd: instant(`${selected.simulationEnd}T00:00:00.000Z`),
       baseCurrency: Currency.of(selected.baseCurrency),
     });
+    let compiler = baseCompiler;
+    if (baseCompiler.originalSourceSet !== undefined) {
+      const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
+        ...(selected.scenarioId === undefined ? {} : { scenarioId: selected.scenarioId }),
+        simulationStart: selected.simulationStart, simulationEnd: selected.simulationEnd });
+      if (root.status !== "compiled") throw new ValidationError(root.diagnostics);
+      compiler = resolveHouseholdOriginalSources(model, baseCompiler, createRunContext({
+        ...buildTemplate(), runId: runId(request.runIdentity), scenarioId: resolved?.scenario.scenarioId ?? scenarioId(root.value.id),
+      }));
+    }
     let selectedFsaRun: SelectedFsaRunBinding | undefined;
     if (compiler.fsaCashSource !== undefined) {
       validateForecastBoundary(compiler, buildTemplate());
@@ -1353,7 +1393,7 @@ const executeInternal = (
         : compiler.benefitSources !== undefined ? "benefit-household-model-replay/v1" : compiler.fixedIncomeSources?.length ? "fixed-income-household-model-replay/v1"
         : boundLifecycleCash ? "retirement-cash-household-model-replay/v1" : "modeled-payroll-replay/v1",
       issuer: "application-household/v1", payload: {
-        modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler },
+        modelFingerprint: modeledPayrollKey(model), request: { ...request, compiler: baseCompiler.originalSourceSet === undefined ? compiler : baseCompiler },
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,
       },
     });

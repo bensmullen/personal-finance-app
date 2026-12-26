@@ -1,0 +1,134 @@
+import { beforeAll, expect, it } from "vitest";
+import { serialize } from "node:v8";
+import { assertBalanced } from "../../../../src/accounting/index.js";
+import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { baselineResultMatchesRequest } from "../../../../src/application/interactiveForecast.js";
+import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
+import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
+import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
+import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { canonicalSerialize } from "../../../../src/simulation/run.js";
+import { money } from "../../../../src/values/index.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import type { EvidenceWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
+import { family } from "../jointHousehold/s8FiveBExisting/household.js";
+import { bank } from "../medicareBank/scenario.js";
+import { baseline, installMedicareSession, model, sourceSet } from "./medicareSession.js";
+
+let fixture: ReturnType<typeof installMedicareSession>;
+beforeAll(() => { fixture = installMedicareSession(); }, 30_000);
+const clock = { now: () => 0 };
+
+function readForecast(response: ForecastWorkerResponse) {
+  if (response.outcome !== "result" || response.result.status === "unavailable" || !("points" in response.result))
+    throw new Error(JSON.stringify(response));
+  return response.result;
+}
+
+async function savedModel() {
+  let stored: Awaited<ReturnType<PersonalModelPersistencePort["read"]>>;
+  const port: PersonalModelPersistencePort = { read: async () => stored,
+    replace: async next => { stored = structuredClone(next); }, remove: async () => { stored = undefined; } };
+  expect(await savePersonalModel(port, model(), { sourceSet })).toMatchObject({ status: "saved" });
+  const saved = await inspectPersistedPersonalModel(port);
+  if (saved.status !== "ready") throw new Error("Saved synthetic model unavailable");
+  expect(saved.sourceSet).toEqual(sourceSet);
+  return saved.model;
+}
+
+it("uses saved household source selection for literal mixed BANK, SSA and zero/no-election economics", async () => {
+  const saved = await savedModel();
+  const message = baseline(saved, 12);
+  expect(message.request.compiler.benefitSources).toBeUndefined();
+  const { context, periods } = fixture.runs[1]!;
+  const prepared = compileHouseholdKernelForRun(saved, message.request.compiler, context);
+  if (prepared.status !== "compiled") throw new Error(JSON.stringify(prepared.diagnostics));
+  const input = { compiled: prepared.value.executable, runContext: context };
+  const exact = runCompiledHouseholdProjection(input);
+  const frozen = reference(input);
+  expect(exact.reachedThrough, canonicalSerialize(exact.diagnostics)).toBe(context.simulationEnd);
+  expect(canonicalSerialize(exact.state)).toBe(canonicalSerialize(frozen.state));
+  expect(canonicalSerialize(exact.periods.map(month => month.transactions))).toBe(canonicalSerialize(frozen.periods.map(month => month.transactions)));
+  const january = exact.periods[0]!;
+  for (const transaction of january.transactions) assertBalanced(transaction);
+  expect(exact.state.accounts[bank()]?.cash).toEqual(money("55.87"));
+  expect(exact.state.accounts[bank(1)]?.cash).toEqual(money("20.97"));
+  expect(exact.state.accounts[family.checking]?.cash).toEqual(money("1343.91"));
+  expect(january.cash).toEqual(money("1420.75"));
+  const due = Object.values(exact.state.medicareRouteDueCoverage ?? {});
+  expect(due.filter(row => row.kind === "bank_paid")).toHaveLength(2);
+  expect(due.filter(row => row.kind === "inventory")).toHaveLength(24);
+  expect(due.filter(row => row.kind === "zero")).toHaveLength(5);
+  expect(due.filter(row => row.kind === "ssa")).toHaveLength(1);
+  expect(exact.periods[1]?.transactions).toEqual([]);
+
+  const forecast = readForecast(executeForecastWorkerRequest(structuredClone(message), clock));
+  expect(baselineResultMatchesRequest(forecast, message.request)).toBe(true);
+  expect(forecast.actualHistoryAvailable).toBe(false);
+  expect(forecast.requiresBenefitSourceObservation).toBe(true);
+  expect(forecast.status).toBe("incomplete");
+  expect(forecast.points[0]).toMatchObject({ cash: { amount: "1420.75" },
+    statementIncome: { amount: "1000.01" }, statementExpenses: { amount: "142.51" },
+    benefitIncome: [{ gross: { amount: "1000.01" }, medicareDeduction: { amount: "77.29" },
+      withheld: { amount: "0" }, deposited: { amount: "922.72" } }] });
+
+  const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
+  const { points, basis } = boundedEvidencePoints(forecast, selection);
+  const cold = restoreHouseholdForecastEvidence(structuredClone(basis), saved);
+  const warm = restoreHouseholdForecastEvidence(basis, saved);
+  expect(canonicalSerialize(cold.periods)).toBe(canonicalSerialize(warm.periods));
+  const replay = replayHouseholdForecastWindow(cold, periods[0]!);
+  expect(canonicalSerialize(replay.periods[0]!.transactions)).toBe(canonicalSerialize(january.transactions));
+  const evidence: EvidenceWorkerRequest = { ...selection, requestId: 2, points,
+    fingerprint: points[0]!.traceRefs[0]!.traceId, source: { basis, model: saved,
+      ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
+  expect(executeForecastWorkerRequest(structuredClone(evidence), clock)).toMatchObject({
+    outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5" },
+  });
+}, 60_000);
+
+it("bounds original reads and transport from the normal worker baseline over 1, 12 and 24 periods", () => {
+  const rows = fixture.runs.map(({ count, months, context }) => {
+    const message = baseline(model(), count);
+    const before = { ...fixture.book.scopeMeter };
+    const selector = { ...fixture.selectionMetrics };
+    months.forEach(month => month.reset());
+    const response = executeForecastWorkerRequest(structuredClone(message), clock);
+    const forecast = readForecast(response);
+    expect(forecast.reachedThrough).toBe(context.simulationEnd);
+    const after = fixture.book.scopeMeter;
+    const readMeters = months.flatMap(month => Object.values({ ...month.publishers.meter, ...month.meter }));
+    const { basis } = boundedEvidencePoints(forecast, { operation: "monthly_evidence", startIndex: count - 1, liabilityId: "" });
+    return { count, originalReads: readMeters.reduce((n, row) => n + row.reads, 0),
+      publisherBytes: readMeters.reduce((n, row) => n + row.bytes, 0) + after.bytes - before.bytes + after.compactBytes - before.compactBytes,
+      scopeReads: after.reads - before.reads + after.compactReads - before.compactReads,
+      selectorReads: fixture.selectionMetrics.reads - selector.reads,
+      selectorBytes: fixture.selectionMetrics.returnedBytes - selector.returnedBytes,
+      baselineRequestBytes: serialize(message).byteLength, baselineResponseBytes: serialize(response).byteLength,
+      retainedProofBytes: Buffer.byteLength(basis.encoded) };
+  });
+  console.info("Ordinary worker mixed Medicare growth", JSON.stringify(rows));
+  const [, twelve, twentyFour] = rows;
+  for (const key of ["originalReads", "publisherBytes", "scopeReads", "selectorReads", "selectorBytes",
+    "baselineRequestBytes", "baselineResponseBytes", "retainedProofBytes"] as const) {
+    expect(twelve![key], key).toBeGreaterThan(0);
+    expect(twentyFour![key], key).toBeLessThanOrEqual(twelve![key] * 2.5);
+  }
+}, 60_000);
+
+it("fails closed for an unregistered source set or a withdrawn selected Medicare inventory", () => {
+  const message = baseline(model(), 1);
+  const missing = { ...message, request: { ...message.request, compiler: { ...message.request.compiler,
+    originalSourceSet: { ...sourceSet, publisherId: "missing-test-publisher" } } } };
+  expect(executeForecastWorkerRequest(missing, clock)).toMatchObject({ outcome: "result", result: { status: "unavailable",
+    diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE" })] } });
+
+  try {
+    fixture.runs[0]!.months[0]!.publishers.controls.route = () => undefined;
+    const result = executeForecastWorkerRequest(message, clock);
+    expect(result).toMatchObject({ outcome: "result", result: { status: "unavailable" } });
+    expect(result).not.toHaveProperty("result.points");
+  } finally {
+    delete fixture.runs[0]!.months[0]!.publishers.controls.route;
+  }
+});

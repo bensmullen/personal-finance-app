@@ -27,6 +27,8 @@ import { recheckDistinctWages } from "../ssaMedicare/wageExclusivity.js";
 import { ownsAftertaxPremiumGuard } from "../aftertaxPremiums/index.js";
 import { ownsFsaCashParticipant, verifyFsaCashExpenseIndependence } from "../healthShared/fsaCashAuthority.js";
 import { ownsHouseholdPension } from "../../retirement/benefits/pensionOriginalBinding/household.js";
+import { ownsHouseholdFixedIncome } from "../../fixedIncome/household.js";
+import { ownsLifecycleCash } from "../retirementLifecycle/observation.js";
 
 const participantId = "d2_medicare_routes";
 const participantVersion = "medicare-routes/v1";
@@ -160,9 +162,10 @@ export function mixedMedicareOverlapGuard(frontier: NonNullable<ReturnType<typeo
   };
   for (const participant of participants) {
     if (isMixedMedicareAuthorityParticipant(participant)) continue;
-    // These factories own debt and tax work only. Their actual BANK work
-    // still participates in the same cash contention checks as Medicare.
-    if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant) || ownsHouseholdPension(participant)) continue;
+    // These factories cannot recognize a Medicare obligation. Their BANK
+    // work still participates in the shared cash contention checks.
+    if (isConsumerDebtOriginalParticipant(participant) || isCanonicalTaxParticipant(participant) || ownsHouseholdPension(participant) ||
+        ownsHouseholdFixedIncome(participant) || ownsLifecycleCash(participant)) continue;
     if (ownsAftertaxPremiumGuard(participant)) continue;
     if (ownsFsaCashParticipant(participant)) {
       fsaParticipants.push(participant);

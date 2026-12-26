@@ -1,4 +1,4 @@
-import type { PersonalModelPersistencePort } from "../../src/application/personalPersistence.js";
+import type { PersonalModelPersistencePort, SavedPersonalSourceSelection } from "../../src/application/personalPersistence.js";
 
 const DATABASE_NAME = "personal-finance-app";
 const DATABASE_VERSION = 1;
@@ -69,18 +69,20 @@ export class IndexedDbPersonalModelStore implements PersonalModelPersistencePort
     return this.#database;
   }
 
-  async read(): Promise<string | undefined> {
+  async read(): Promise<string | SavedPersonalSourceSelection | undefined> {
     const database = await this.#open();
     const transaction = database.transaction(STORE_NAME, "readonly");
     const value = await requestResult(transaction.objectStore(STORE_NAME).get(PRIMARY_KEY));
     await transactionComplete(transaction);
-    return typeof value === "string" ? value : undefined;
+    if (typeof value === "string" || value === undefined) return value;
+    if (value && typeof value.serializedModel === "string") return value as SavedPersonalSourceSelection;
+    throw new Error("Unrecognized browser persistence record");
   }
 
-  async replace(serializedModel: string): Promise<void> {
+  async replace(record: string | SavedPersonalSourceSelection): Promise<void> {
     const database = await this.#open();
     const transaction = database.transaction(STORE_NAME, "readwrite");
-    transaction.objectStore(STORE_NAME).put(serializedModel, PRIMARY_KEY);
+    transaction.objectStore(STORE_NAME).put(record, PRIMARY_KEY);
     await transactionComplete(transaction);
   }
 

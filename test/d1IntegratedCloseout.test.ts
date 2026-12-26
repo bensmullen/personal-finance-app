@@ -206,7 +206,10 @@ describe("D1-C bounded Golden Household integration", () => {
   it("recomputes from save/export/import inputs and separately restores explicit portable execution replay", async () => {
     const model = createD1IntegratedHousehold(), baseline = detail(model);
     let bytes: string | undefined;
-    const port: PersonalModelPersistencePort = { read: async () => bytes, replace: async value => { bytes = value; }, remove: async () => { bytes = undefined; } };
+    const port: PersonalModelPersistencePort = { read: async () => bytes, replace: async value => {
+      if (typeof value !== "string") throw new Error("Expected model-only persistence");
+      bytes = value;
+    }, remove: async () => { bytes = undefined; } };
     expect((await savePersonalModel(port, model)).status).toBe("saved");
     const saved = await inspectPersistedPersonalModel(port);
     expect(saved.status).toBe("ready");
