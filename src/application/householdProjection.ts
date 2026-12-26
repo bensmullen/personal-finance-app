@@ -54,7 +54,7 @@ import { bindFsaCashForRun, qualifySelectedFsaRun, type FsaCashRunReference, typ
 import { selectScenario } from "./compiler/scenarioSelection.js";
 import { observeFsaCashRunSources, ownsRunBoundFsaCash, selectedHealthPremiumInventory } from "../simulation/d2/integration/fsaCash/index.js";
 import { objects, resolveHouseholdScope } from "./compiler/shared.js";
-import { createHouseholdPensionParticipant, observeHouseholdPensionSources } from "../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { createHouseholdPensionParticipant, observeHouseholdPensionSources, pensionFrontierUnavailable } from "../simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
 import { createHouseholdFixedIncomeParticipant } from "../simulation/d2/fixedIncome/household.js";
 import { assertFixedIncomeEventPosition, qualifyFixedIncomeEvent } from "../simulation/d2/fixedIncome/settlementQualification.js";
 import { cloneAuthoritativeState } from "../state/index.js";
@@ -923,7 +923,11 @@ export function compileHouseholdKernelForRun(
       : applyHouseholdExecutionOverlay(result.value.executionKernel, executable);
     return { ...result, value: Object.freeze({ executable: kernel.executable, kernel }) };
   } catch (error) {
-    if (error instanceof ValidationError) return { status: "invalid_model", diagnostics: error.issues };
+    if (error instanceof ValidationError) {
+      if (error.issues.some(issue => issue.code === pensionFrontierUnavailable))
+        return { status: "unsupported", diagnostics: error.issues.map(issue => ({ ...issue, capability: "household_projection" })) };
+      return { status: "invalid_model", diagnostics: error.issues };
+    }
     throw error;
   }
 }

@@ -3,6 +3,7 @@ import { createHouseholdForecastRequest } from "../../../../src/application/hous
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { registerHouseholdBankOriginalProvider } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { registerHouseholdPensionOriginals } from "../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/household.js";
+import { pensionPublisherFrontierVersion } from "../../../../src/simulation/d2/retirement/benefits/pensionOriginalBinding/index.js";
 import { captureSourceData } from "../../../../src/simulation/r3/compiledHousehold.js";
 import { instant } from "../../../../src/time/index.js";
 import { runId } from "../../../../src/simulation/run.js";
@@ -10,6 +11,7 @@ import { money } from "../../../../src/values/index.js";
 import { book, ports, requestFor } from "../../retirement/benefits/pensionOriginalBinding/fixtures.js";
 import { nativeMonthBook } from "../medicareRoutes/nativeMonthScenario.js";
 import { bank, household, person, uuid } from "../medicareBank/scenario.js";
+import { indexedPensionFixture } from "./pensionFrontierFixture.js";
 
 const participant = person(), survivor = person(1), account = bank(), ssaAccount = bank(4), scenario = uuid(6);
 const runIdentityFor = (months: number) => `45300000-0000-4000-8000-${String(months + 10).padStart(12, "0")}`;
@@ -47,13 +49,15 @@ function pensionOriginal(months: number) {
   return captured;
 }
 export const pensionOriginalBookBytes = (months: number) => Buffer.byteLength(JSON.stringify(pensionOriginal(months)));
-export function installPensionPublishers(options: { readonly months?: readonly number[]; readonly measurePayloadBytes?: boolean } = {}) {
+export function installPensionPublishers(options: { readonly months?: readonly number[]; readonly measurePayloadBytes?: boolean; readonly proportional?: boolean } = {}) {
   const controls = { revoked: false };
   // A cold one-run witness needs only its independently authored source book.
   // The parent keeps all four books for the separate growth checks.
-  const source = ports((options.months ?? [1, 2, 12, 24]).map(pensionOriginal), inventory => controls.revoked && inventory.query.role === "bank"
+  const books = (options.months ?? [1, 2, 12, 24]).map(pensionOriginal);
+  const source = ports(books, inventory => controls.revoked && inventory.query.role === "bank"
     ? { ...inventory, completeness: "unknown" } : inventory, options.measurePayloadBytes);
-  registerHouseholdPensionOriginals(source.providers);
+  const indexed = options.proportional ? indexedPensionFixture(books, options.measurePayloadBytes ?? true) : undefined;
+  registerHouseholdPensionOriginals(source.providers, indexed?.ports);
   ssaBook.install();
   registerHouseholdBankOriginalProvider({ publisherId: "a1-test-household-bank", readOriginals: query => {
     const c = query.context;
@@ -69,9 +73,9 @@ export function installPensionPublishers(options: { readonly months?: readonly n
   const readCounts = () => ({ pension: [...source.calls.values()].reduce((sum, count) => sum + count, 0),
     nativeSsa: ssaMonth.meter.ssa.reads, nativeMedicare: ssaMonth.meter.medicare.reads, nativeBank: ssaMonth.meter.bank.reads,
     ssaAward: ssaMonth.publishers.meter.a1.reads });
-  return { ...source, controls, readCounts };
+  return { ...source, controls, readCounts, indexed };
 }
-export function pensionForecastRequest(months = 2, includeSsa = false) {
+export function pensionForecastRequest(months = 2, includeSsa = false, proportional = false) {
   const runIdentity = runIdentityFor(months);
   const original = pensionOriginal(months);
   const end = original.plan.eventPeriod.endExclusive;
@@ -87,7 +91,8 @@ export function pensionForecastRequest(months = 2, includeSsa = false) {
     simulationStart: "2026-01-01", simulationEnd: end, sameInstantCashFlowOrder: "income_before_expense",
     cashFlowExecutionAccountId: account, investmentExecutionOwnerId: participant, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
     liabilityExecutionOwnerId: participant, liabilityExecutionProfiles: [], retirementBindings: [], selectedRootScenarioId: scenario,
-    benefitSources: { pension: requestFor([original], months).claims.map(claim => ({ claim, bankPublisherId: "a1-test-household-bank", bankSourceId: "pension-credit" })),
+    benefitSources: { pension: requestFor([original], months).claims.map(claim => ({ claim, bankPublisherId: "a1-test-household-bank", bankSourceId: "pension-credit",
+      ...(proportional ? { sourceProtocol: pensionPublisherFrontierVersion } : {}) })),
       ...(includeSsa ? { ssa: ssaMonth.input.ssa.map(({ paymentClaimId, ...address }) => ({ ...address, eventId: `ssa-medicare:${paymentClaimId}`,
         personId: participant, eventAt: instant("2026-01-15T00:00:00.000Z") })) } : {}) } }, runIdentity);
   return { operation: "baseline_forecast" as const, requestId: 1, request, model, fingerprint: calculationFingerprint("baseline_forecast", model, request),

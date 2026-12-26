@@ -30,6 +30,11 @@ function normalized(v: unknown): unknown {
 export const pensionOriginalDigest = (p: PensionOriginalPublication): string =>
   `pension-original/v1:sha256:${sha256(key(normalized(p)))}`;
 
+/** Shared encoding for publishers and cold consumers. A digest is a witness
+ * only and has no authority outside the independently registered port. */
+export const pensionInventoryDigest = (inventory: PensionOriginalInventory): string =>
+  `sha256:${sha256(key(normalized(inventory)))}`;
+
 function read(pin: PensionOriginalPin, claim: PensionOriginalClaim, request: PensionBindingRequest,
   providers: readonly PensionOriginalProvider[]): PensionOriginalPublication {
   const ports = providers.filter(p => p.role === pin.role && p.publisherId === pin.publisherId);

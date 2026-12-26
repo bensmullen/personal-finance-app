@@ -384,16 +384,14 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const taxLocations = [...tax.value.incomes.flatMap(income => [...income.residence, ...income.work]),
     ...objects(model, "Person").filter(person => scope.value.memberIds.includes(canonicalId(person, "person_id") ?? "")).flatMap(person => (person.residence_jurisdiction_periods ?? []) as readonly CanonicalObject[])];
   const taxJurisdictions = new Set(taxLocations.flatMap(taxLocation => [String(taxLocation.state_jurisdiction).replace(/^US-/, "US:"), String(taxLocation.local_jurisdiction ?? "")]));
-  // B2 owns only its explicitly selected holdings. The legacy domain compiler
-  // still sees every other holding and every authored operation, so attempts
-  // to sell or otherwise transact in a selected lot fail its target lookup.
-  const domainModel = fixedIncomeHoldings.size === 0 ? model : { ...model, objects: { ...model.objects,
-    Investment: objects(model, "Investment").filter(item => !fixedIncomeHoldings.has(canonicalId(item, "investment_id") ?? "")) } };
-  const domains = hasDomainMechanics(domainModel, selectedFsaRun) ? compileDomainMechanics(domainModel, {
+  // Exclude B2 holdings from the legacy writer while qualifying FSA and
+  // validating authored operations against the complete canonical model.
+  const selectedFixedIncome = new Set(fixedIncomeHoldings.keys());
+  const domains = hasDomainMechanics(model, selectedFsaRun, selectedFixedIncome) ? compileDomainMechanics(model, {
     baseCurrency: firstBoundary.baseCurrency, asOf: firstBoundary.asOf ?? firstBoundary.simulationStart,
     simulationStart: firstBoundary.simulationStart, simulationEnd: firstBoundary.simulationEnd,
     executionOwnerId: String(compiled[0]!.input.ownerId), ...(firstBoundary.scenarioId === undefined ? {} : { scenarioId: firstBoundary.scenarioId }),
-  }, selectedFsaRun) : undefined;
+  }, selectedFsaRun, selectedFixedIncome) : undefined;
   if (domains !== undefined && domains.status !== "compiled") return domains;
   const mortgages = compileMortgageLifecycle(model, liabilities?.value.input, compiled[0]!.scenarioIdentity, firstBoundary.simulationStart, firstBoundary.simulationEnd);
   if (mortgages.status !== "compiled") return mortgages;

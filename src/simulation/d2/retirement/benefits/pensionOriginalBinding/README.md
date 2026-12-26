@@ -63,3 +63,38 @@ withholding credit, physical transaction or retirement adapter is created.
 #149 owns eventual integration. This does not close pensions/SSA settlement,
 owner #146, D2 or R5. Exact-head selected CI, independent semantic/provenance/
 multi-case/size audit and PM approval remain required before merge.
+
+## Proportional household publishers (#478)
+
+`pension-publisher-frontier/v2` is an explicit selection on a household pension
+claim. A trusted host installs independent BANK and installment-history
+adapters alongside the existing plan, BANK, legal and history ports. A fresh
+worker must install the adapters through its own host. The request, archive
+and journal contain source addresses and witnesses only.
+
+The BANK host must verify the signature over the entire receipt, including
+owner, installment, election, destination, funding identities and exact
+gross/net/withholding. The history host must publish complete history from
+commencement, including zero and unpaid occurrences, with all revisions,
+supersessions and withdrawals. Each port delivers a complete cold seed and a
+fresh bounded frontier for the exact run, scenario, household, entitlement,
+cutoff and observation time. The frontier binds commencement and a digest of
+the complete inventory including revisions. Every change advances the
+publisher's epoch, including a withdrawal followed by restoration.
+
+The consumer reuses a verified seed only after observing each port's current
+frontier. Installment admission independently fetches the exact BANK and
+history records, compares them with the seed, and uses the existing canonical
+BANK permission, posting and withholding checks. Each external release
+reobserves independently under ADR-023. A new process revalidates the complete
+seed before using a cached or transported decision. A changed epoch, omitted
+record, conflicting source, or wrong amount fails closed. The existing
+whole-book contract remains available for accepted historical callers.
+
+No production institution is configured for this contract. An explicit v2
+selection without both publishers returns `PENSION_PUBLISHER_FRONTIER_UNSUPPORTED`.
+The independent synthetic fixtures measure protocol transport and exercise the
+real consumer. Production acceptance requires evidence that both authenticated
+publishers can serve the advertised queries and advance their epochs without
+rereading full books internally. The existing #470 full-book measurements
+continue to represent the legacy transport.
