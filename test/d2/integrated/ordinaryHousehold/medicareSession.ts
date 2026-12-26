@@ -1,4 +1,5 @@
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
+import type { HouseholdSourceSetAddress } from "../../../../src/application/householdSourceAddress.js";
 import { addPersonalObject, deletePersonalObject } from "../../../../src/application/personalMvp.js";
 import { medicareRouteRunScopeVersion, prepareMedicareRouteMonthDescriptor }
   from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
@@ -9,7 +10,8 @@ import { bank, uuid } from "../medicareBank/scenario.js";
 import { nativeMonthBook } from "../medicareRoutes/nativeMonthScenario.js";
 import { published } from "../medicareRoutes/scenario.js";
 
-export const sourceSet = Object.freeze({ publisherId: "test-household-directory", selectionId: "mixed-medicare" });
+const publisherId = "test-household-directory";
+export const sourceSet = (count = 12) => Object.freeze({ publisherId, runId: identity(count) });
 export function model() {
   const withoutPersonAccount = deletePersonalObject(draft(), "Account", bank(1)).draft;
   const householdChecking = (accountId: ReturnType<typeof bank>, opening_balance: string) =>
@@ -48,10 +50,9 @@ export function installMedicareSession() {
     }]);
   }
   const selectionMetrics = { reads: 0, returnedBytes: 0 };
-  registerHouseholdSourceSetPublisher({ publisherId: sourceSet.publisherId, select: query => {
+  registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     const run = runs.find(item => canonicalSerialize(item.context) === canonicalSerialize(query.context));
-    if (!run || query.householdId !== family.household || query.model.modelId !== model().modelId ||
-        query.selectionId !== sourceSet.selectionId) return undefined;
+    if (!run || query.householdId !== family.household || query.model.modelId !== uuid(8700)) return undefined;
     const sources = { status: "selected" as const, sources: { medicareMonths: run.months.map(month => month.input) } };
     selectionMetrics.reads++;
     selectionMetrics.returnedBytes += Buffer.byteLength(canonicalSerialize(sources));
@@ -60,5 +61,6 @@ export function installMedicareSession() {
   return { book, runs, selectionMetrics };
 }
 
-export const baseline = (draft: ReturnType<typeof model>, count: number) => request(draft, count, identity(count),
-  { asOf: start, dataCutoff: start, originalSourceSet: sourceSet, forecastLawPolicy: "projected_current_law" });
+export const baseline = (draft: ReturnType<typeof model>, count: number, address: HouseholdSourceSetAddress = sourceSet(count)) =>
+  request(draft, count, uuid(8999),
+    { asOf: start, dataCutoff: start, originalSourceSet: address, forecastLawPolicy: "projected_current_law" });

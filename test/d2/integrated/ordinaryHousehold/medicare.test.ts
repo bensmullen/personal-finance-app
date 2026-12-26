@@ -14,6 +14,7 @@ import type { EvidenceWorkerRequest, ForecastWorkerResponse } from "../../../../
 import { family } from "../jointHousehold/s8FiveBExisting/household.js";
 import { bank } from "../medicareBank/scenario.js";
 import { baseline, installMedicareSession, model, sourceSet } from "./medicareSession.js";
+import { inFreshWorker } from "./worker.js";
 
 let fixture: ReturnType<typeof installMedicareSession>;
 beforeAll(() => { fixture = installMedicareSession(); }, 30_000);
@@ -29,16 +30,17 @@ async function savedModel() {
   let stored: Awaited<ReturnType<PersonalModelPersistencePort["read"]>>;
   const port: PersonalModelPersistencePort = { read: async () => stored,
     replace: async next => { stored = structuredClone(next); }, remove: async () => { stored = undefined; } };
-  expect(await savePersonalModel(port, model(), { sourceSet })).toMatchObject({ status: "saved" });
+  expect(await savePersonalModel(port, model(), { sourceSet: sourceSet() })).toMatchObject({ status: "saved" });
   const saved = await inspectPersistedPersonalModel(port);
-  if (saved.status !== "ready") throw new Error("Saved synthetic model unavailable");
-  expect(saved.sourceSet).toEqual(sourceSet);
-  return saved.model;
+  if (saved.status !== "ready" || !saved.sourceSet) throw new Error("Saved synthetic model or selection unavailable");
+  expect(saved.sourceSet).toEqual(sourceSet());
+  return { model: saved.model, sourceSet: saved.sourceSet };
 }
 
 it("uses saved household source selection for literal mixed BANK, SSA and zero/no-election economics", async () => {
-  const saved = await savedModel();
-  const message = baseline(saved, 12);
+  const { model: saved, sourceSet: savedSelection } = await savedModel();
+  const message = baseline(saved, 12, savedSelection);
+  expect(message.request.runIdentity).toBe(savedSelection.runId);
   expect(message.request.compiler.benefitSources).toBeUndefined();
   const { context, periods } = fixture.runs[1]!;
   const prepared = compileHouseholdKernelForRun(saved, message.request.compiler, context);
@@ -74,18 +76,41 @@ it("uses saved household source selection for literal mixed BANK, SSA and zero/n
 
   const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
   const { points, basis } = boundedEvidencePoints(forecast, selection);
-  const cold = restoreHouseholdForecastEvidence(structuredClone(basis), saved);
+  const wire = structuredClone(basis);
+  const cold = restoreHouseholdForecastEvidence(wire, saved);
+  expect(restoreHouseholdForecastEvidence(wire, saved)).toBe(cold);
   const warm = restoreHouseholdForecastEvidence(basis, saved);
   expect(canonicalSerialize(cold.periods)).toBe(canonicalSerialize(warm.periods));
   const replay = replayHouseholdForecastWindow(cold, periods[0]!);
   expect(canonicalSerialize(replay.periods[0]!.transactions)).toBe(canonicalSerialize(january.transactions));
   const evidence: EvidenceWorkerRequest = { ...selection, requestId: 2, points,
-    fingerprint: points[0]!.traceRefs[0]!.traceId, source: { basis, model: saved,
+    fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { basis, model: saved,
       ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
   expect(executeForecastWorkerRequest(structuredClone(evidence), clock)).toMatchObject({
     outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5" },
   });
 }, 60_000);
+
+it("reobserves the terminal no-election inventory across the fresh worker's last outward messages", () => {
+  const authored = model();
+  const forecast = readForecast(executeForecastWorkerRequest(baseline(authored, 12), clock));
+  const selection = { operation: "monthly_evidence" as const, startIndex: 11, liabilityId: "" };
+  const { points, basis } = boundedEvidencePoints(forecast, selection);
+  const fingerprint = points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId;
+  const evidence = { ...selection, requestId: 3, points, fingerprint, source: { model: authored, basis,
+    ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
+  const admitted = inFreshWorker("medicare", "available", evidence);
+  expect(admitted.phases.at(-1)).toBe("projected");
+  expect(admitted.response).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    measurements: { restore: { cache: "cold" } }, detail: { cashChange: "0" } });
+  const missing = inFreshWorker("medicare", "unregistered", evidence);
+  expect(missing.phases).toEqual([]);
+  expect(missing.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+  const withdrawn = inFreshWorker("medicare", "withdraw", evidence);
+  expect(withdrawn.phases.at(-1)).toBe("projected");
+  expect(withdrawn.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+  expect(withdrawn.response).not.toHaveProperty("detail");
+}, 75_000);
 
 it("bounds original reads and transport from the normal worker baseline over 1, 12 and 24 periods", () => {
   const rows = fixture.runs.map(({ count, months, context }) => {
@@ -119,7 +144,7 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
 it("fails closed for an unregistered source set or a withdrawn selected Medicare inventory", () => {
   const message = baseline(model(), 1);
   const missing = { ...message, request: { ...message.request, compiler: { ...message.request.compiler,
-    originalSourceSet: { ...sourceSet, publisherId: "missing-test-publisher" } } } };
+    originalSourceSet: { ...sourceSet(1), publisherId: "missing-test-publisher" } } } };
   expect(executeForecastWorkerRequest(missing, clock)).toMatchObject({ outcome: "result", result: { status: "unavailable",
     diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE" })] } });
 

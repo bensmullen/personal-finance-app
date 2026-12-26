@@ -6,6 +6,7 @@ import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
 import type { RunContext } from "../simulation/run.js";
 import type { ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import type { HouseholdProjectionCompilerRequest } from "./compiler/householdProjection.js";
+import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { hasSelectedLifecycleSource } from "./compiler/retirementSources.js";
 import { resolveHouseholdScope } from "./compiler/shared.js";
 
@@ -20,10 +21,10 @@ export interface HouseholdOriginalSourceSet extends SourcePorts {
   readonly benefitSources?: Omit<NonNullable<Compiler["benefitSources"]>, "mixedMedicare">;
   readonly medicareMonths?: readonly MedicareRouteNativeMonthInput[];
   readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
+  readonly consumerLoanProfiles?: readonly LiabilityExecutionProfile[];
 }
 
 export interface HouseholdSourceSetQuery {
-  readonly selectionId: string;
   readonly model: PortableModelEnvelope;
   readonly householdId: string;
   readonly memberIds: readonly string[];
@@ -36,6 +37,7 @@ export interface HouseholdSourceSetPublisher {
   readonly select: (query: HouseholdSourceSetQuery) =>
     | { readonly status: "selected"; readonly sources: HouseholdOriginalSourceSet }
     | { readonly status: "incomplete"; readonly missing: "original" | "bank_signer" | "law" | "legal_authority" }
+    | { readonly status: "unsupported"; readonly route: "legacy_heloc" | "legacy_ira" | "recurring_rmd" | "529_plan_transfer" }
     | undefined;
 }
 
@@ -57,6 +59,13 @@ const missingSource = {
   legal_authority: "The selected source set requires legal, plan or custodian authority.",
 } as const;
 
+const unsupportedSource = {
+  legacy_heloc: "This legacy HELOC publication has no supported normal household servicing and replay path.",
+  legacy_ira: "This legacy IRA publication has no independently qualified normal household posting path.",
+  recurring_rmd: "Recurring funded RMD satisfaction requires a publisher with authenticated history and revision control.",
+  "529_plan_transfer": "This 529 plan transfer has no independently qualified normal household posting path.",
+} as const;
+
 function unavailable(code: string, message: string): never {
   throw new ValidationError({ severity: "error", code, message, entityType: "household_projection" });
 }
@@ -65,7 +74,9 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
   context: RunContext): Compiler {
   if (compiler.originalSourceSet === undefined) return compiler;
   const address = householdSourceSetAddress(compiler.originalSourceSet);
-  if (!address) return unavailable("HOUSEHOLD_SOURCE_ADDRESS_INVALID", "Enter a valid publisher ID and source set ID.");
+  if (!address) return unavailable("HOUSEHOLD_SOURCE_ADDRESS_INVALID", "Enter a valid publisher ID and published run ID.");
+  if (address.runId !== context.runId) return unavailable("HOUSEHOLD_SOURCE_RUN_MISMATCH",
+    "This source set is published for a different run. Use its published run ID and forecast basis.");
   const select = publishers.get(address.publisherId);
   if (!select) return unavailable("HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE",
     "This forecast worker has no registered publisher for the selected household source set.");
@@ -74,15 +85,22 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
       "A saved source set and an explicit original selection cannot be used in the same forecast.");
   const household = resolveHouseholdScope(model);
-  if (household.status !== "compiled") throw new ValidationError(household.diagnostics);
+  if (household.status === "invalid_model") throw new ValidationError(household.diagnostics);
+  if (household.status !== "compiled") return unavailable("HOUSEHOLD_SOURCE_HOUSEHOLD_UNSUPPORTED",
+    household.diagnostics.map(item => item.message).join("; "));
   const { householdId, memberIds } = household.value;
-  const selection = select({ selectionId: address.selectionId, model, householdId, memberIds, context });
+  const selection = select({ model, householdId, memberIds, context });
   if (!selection || selection.status === "incomplete")
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource[selection?.missing ?? "original"]);
+  if (selection.status === "unsupported")
+    return unavailable("HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED", unsupportedSource[selection.route]);
 
-  const { medicareMonths, consumerDebtSources, benefitSources, fsaCashSource, fixedIncomeSources,
+  const { medicareMonths, consumerDebtSources, consumerLoanProfiles, benefitSources, fsaCashSource, fixedIncomeSources,
     retirementCashSource, educationCashSource, educationRothSource, workplaceCashSource, iraConversionSource,
     iraContributionSource, iraCloseoutSource, openingMode, contentionPolicy } = immutableConfiguration(selection.sources);
+  if (fsaCashSource?.version === "fsa-cash-run-reference/v1")
+    return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE",
+      "A saved health selection requires a published run inventory with complete household member coverage.");
   let benefits: Compiler["benefitSources"] = benefitSources;
   if (medicareMonths !== undefined) {
     const published = readMedicareRouteRunScope(context);
@@ -104,6 +122,11 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource.original);
   if (consumerDebtSources?.length && !compiler.liabilities)
     return unavailable("HOUSEHOLD_DEBT_SETUP_REQUIRED", "Review debt setup to use the selected lender and BANK originals.");
+  const fixedDebt = new Map(consumerDebtSources?.filter(source => source.family === "auto" || source.family === "student")
+    .map(source => [source.liabilityId, source.bankAccountId]));
+  if (consumerLoanProfiles?.some(profile => fixedDebt.get(profile.liabilityId) !== profile.fundingAccountId))
+    return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
+      "The selected fixed-loan profiles must match independently selected debt and payment accounts.");
 
   const { originalSourceSet: _address, forecastLawPolicy, ...base } = compiler;
   // The historical B1 contract is a debt-and-opening-cash run.
@@ -132,6 +155,7 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     ...(base.investments === undefined ? {} : { investments: opening(base.investments) }),
     ...(base.liabilities === undefined ? {} : { liabilities: {
       ...opening(base.liabilities), ...(consumerDebtSources === undefined ? {} : { consumerDebtSources }),
+      executionProfiles: [...base.liabilities.executionProfiles, ...(consumerLoanProfiles ?? [])],
     } }),
   });
 }

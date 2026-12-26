@@ -152,8 +152,11 @@ export const isCacheableBaseline = (status: string): status is "completed" | "in
 /** Verify transport pairing without changing the engine's financial status. */
 export const baselineResultMatchesRequest = (result: PersonalHouseholdForecastReadModel, request: HouseholdForecastRequest): boolean => {
   if (result.status === "unavailable") return true;
-  if (request.compiler.originalSourceSet === undefined &&
-      (result.requiresRetirementCashSourceObservation === true) !== hasSelectedLifecycleSource(request.compiler)) return false;
+  const selectedSources = request.compiler.originalSourceSet !== undefined;
+  if (selectedSources) {
+    if (!result.diagnosticCatalogs || !(result.requiresBenefitSourceObservation || result.requiresConsumerDebtObservation ||
+      result.requiresFixedIncomeSourceObservation || result.requiresHealthSourceObservation || result.requiresRetirementCashSourceObservation)) return false;
+  } else if ((result.requiresRetirementCashSourceObservation === true) !== hasSelectedLifecycleSource(request.compiler)) return false;
   try {
     validateForecastDiagnostics(result.diagnostics ?? [], [result.openingSnapshot?.outputCapabilities, ...result.points.map(point => point.outputCapabilities)],
       result.diagnosticCatalogs, result.diagnosticCatalogs ? { runId: request.runIdentity, inputFingerprint: result.diagnosticCatalogs.source.inputFingerprint } : undefined);
@@ -171,10 +174,9 @@ export const baselineResultMatchesRequest = (result: PersonalHouseholdForecastRe
   const start = `${boundary.simulationStart}T00:00:00.000Z`, end = `${boundary.simulationEnd}T00:00:00.000Z`;
   if (result.requestedHorizon.start !== start || result.requestedHorizon.end !== end || result.asOf !== `${request.asOf}T00:00:00.000Z` || result.dataCutoff !== `${request.dataCutoff}T00:00:00.000Z`) return false;
   const authoredOpening = result.openingSnapshot?.authoredOpening;
-  if (request.compiler.originalSourceSet !== undefined ? authoredOpening !== undefined &&
-    (authoredOpening.version !== "b1-historical-opening/v1" || authoredOpening.effectiveAt !== start) :
-    request.compiler.openingMode === "b1-historical-opening/v1" ?
-    authoredOpening?.version !== request.compiler.openingMode || authoredOpening.effectiveAt !== start : authoredOpening !== undefined) return false;
+  if (authoredOpening !== undefined &&
+      (authoredOpening.version !== "b1-historical-opening/v1" || authoredOpening.effectiveAt !== start)) return false;
+  if (!selectedSources && (authoredOpening !== undefined) !== (request.compiler.openingMode === "b1-historical-opening/v1")) return false;
   let through = start;
   for (const point of result.points) {
     const next = new Date(through);

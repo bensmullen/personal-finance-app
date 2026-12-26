@@ -3704,17 +3704,17 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   diagnostics: PersonalHouseholdForecastReadModel["diagnostics"];
 }) {
   const [publisherId, setPublisherId] = useState(value?.publisherId ?? "");
-  const [selectionId, setSelectionId] = useState(value?.selectionId ?? "");
-  const address = householdSourceSetAddress({ publisherId: publisherId.trim(), selectionId: selectionId.trim() });
+  const [runId, setRunId] = useState(value?.runId ?? "");
+  const address = householdSourceSetAddress({ publisherId: publisherId.trim(), runId: runId.trim() });
   const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
     issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_")) ?? [];
   return <details open={value !== undefined}>
     <summary>Published financial sources</summary>
-    <p>Use IDs issued for this household by a registered publisher. Saving to this browser keeps the selection with the model.</p>
-    <p>{value ? `Selected source set ${value.selectionId} from ${value.publisherId}.` : "No published source set selected."}</p>
+    <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
+    <p>{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
     <div className="controls">
       <label>Publisher ID <input value={publisherId} onChange={event => setPublisherId(event.target.value)} maxLength={128} autoComplete="off" /></label>
-      <label>Source set ID <input value={selectionId} onChange={event => setSelectionId(event.target.value)} maxLength={128} autoComplete="off" /></label>
+      <label>Published run ID <input value={runId} onChange={event => setRunId(event.target.value)} maxLength={36} autoComplete="off" /></label>
       <button type="button" disabled={address === undefined} onClick={() => onChange(address)}>Use source set</button>
       {value && <button type="button" onClick={() => onChange(undefined)}>Clear source selection</button>}
     </div>

@@ -100,7 +100,7 @@ export function useInteractiveForecast(model: PersonalDraft | undefined, configu
   return { baseline, comparison, effectiveConfiguration, available: input !== undefined,
     recalculate: () => {
       if (input) {
-        const runIdentity = crypto.randomUUID();
+        const runIdentity = input.request.compiler.originalSourceSet?.runId ?? crypto.randomUUID();
         baselineChannel.submit({ ...input, request: { ...input.request, runIdentity }, performanceContext: { ...input.performanceContext, runId: runIdentity } }, true);
       } else baselineChannel.invalidate();
     },

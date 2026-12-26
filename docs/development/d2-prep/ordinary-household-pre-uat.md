@@ -6,7 +6,7 @@ publisher fixtures in CI use synthetic data. Independent financial review and
 uncoached [#120](https://github.com/bensmullen/personal-finance-app/issues/120)
 remain open.
 
-Current Plan accepts a publisher ID and a source-set ID. Save stores those
+Current Plan accepts a publisher ID and the published run ID. Save stores those
 addresses in the same browser record as the canonical JSON. Loading a saved
 model restores the selection. Portable model JSON and backups carry the
 canonical model. Review forecast dates, clocks, funding and current-law

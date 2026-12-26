@@ -159,7 +159,7 @@ export const createHouseholdForecastRequest = (
   return Object.freeze({
     asOf: configuration.asOf,
     dataCutoff: configuration.dataCutoff,
-    runIdentity,
+    runIdentity: configuration.originalSourceSet?.runId ?? runIdentity,
     compiler: Object.freeze({
       ...(configuration.originalSourceSet === undefined ? {} : { originalSourceSet: immutableConfiguration(configuration.originalSourceSet) }),
       ...(configuration.fsaCashSource === undefined ? {} : { fsaCashSource: immutableConfiguration(configuration.fsaCashSource) }),
@@ -399,23 +399,27 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     if (benefits.mixedMedicare !== undefined) {
       const opening = executable.reconciledOpeningState;
       const payables = { ...opening.liabilities };
+      const authoredLiabilities = new Set(objects(model, "Liability").map(row => String(row.liability_id).toLowerCase()));
+      const payableOwners = new Map<string, string>();
       let added = false;
       for (const descriptor of benefits.mixedMedicare.descriptors) {
         const month = qualifyMedicareRouteMonthDescriptor(descriptor);
         for (const due of month.expected) {
           if ("record" in due || due.kind !== "bank") continue;
           const id = due.payableId;
-          if (opening.liabilities[id] !== undefined)
+          const owner = due.expense.witness.beneficiary;
+          if (opening.liabilities[id] !== undefined || authoredLiabilities.has(id) ||
+              (payableOwners.has(id) && payableOwners.get(id) !== owner))
             throw new ValidationError({ severity: "error", code: "MEDICARE_PAYABLE_OVERLAP",
-              entityType: "household_projection", message: "A selected Medicare payable overlaps an authored opening liability." });
+              entityType: "household_projection", message: "A selected Medicare payable overlaps another member or an authored liability." });
           if (payables[id] === undefined) {
             // Internal clearing balance. Only the selected due writer can
             // create a liability, recognize the premium or settle BANK cash.
             payables[id] = { id, balance: Money.zero(template.baseCurrency) };
+            payableOwners.set(id, owner);
             added = true;
           }
         }
-        month.verify();
       }
       if (added) executable = { ...executable, reconciledOpeningState: createAuthoritativeState({ ...opening, liabilities: payables }) };
       participants.push(createMixedMedicareRouteParticipant({ ...benefits.mixedMedicare, requiresModelSource: true, canonicalMemberIds: scope.value.memberIds }));
@@ -954,7 +958,8 @@ export function compileHouseholdKernelForRun(
   } catch (error) {
     if (error instanceof ValidationError) {
       if (error.issues.some(issue => issue.code === pensionFrontierUnavailable || issue.code === "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE" ||
-        issue.code === "HOUSEHOLD_SOURCE_SET_INCOMPLETE" || issue.code === "HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE"))
+        issue.code === "HOUSEHOLD_SOURCE_SET_INCOMPLETE" || issue.code === "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED" ||
+        issue.code === "HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE"))
         return { status: "unsupported", diagnostics: error.issues.map(issue => ({ ...issue, capability: "household_projection" })) };
       return { status: "invalid_model", diagnostics: error.issues };
     }
@@ -1332,7 +1337,10 @@ const executeInternal = (
       const root = selectScenario(model, { capabilityName: "household_projection", executionLabel: "Household",
         ...(selected.scenarioId === undefined ? {} : { scenarioId: selected.scenarioId }),
         simulationStart: selected.simulationStart, simulationEnd: selected.simulationEnd });
-      if (root.status !== "compiled") throw new ValidationError(root.diagnostics);
+      if (root.status !== "compiled") return {
+        read: Object.freeze({ scope: "household", status: "unavailable",
+          message: root.diagnostics.map(item => item.message).join("; "), diagnostics: root.diagnostics }),
+      };
       compiler = resolveHouseholdOriginalSources(model, baseCompiler, createRunContext({
         ...buildTemplate(), runId: runId(request.runIdentity), scenarioId: resolved?.scenario.scenarioId ?? scenarioId(root.value.id),
       }));

@@ -62,6 +62,7 @@ interface MemberOptions {
 let sequence = 0;
 export function publishers(options: { readonly registerSsa?: boolean; readonly registerLegal?: boolean;
   readonly namespaceCoverages?: boolean;
+  readonly routeObservation?: Pick<MedicareRouteQuery, "asOf" | "dataCutoff">;
   readonly readRunScope?: MedicareRouteOriginalProvider["readRunScope"];
   readonly readRunScopeFreshness?: MedicareRouteOriginalProvider["readRunScopeFreshness"] } = {}) {
   const id = `route-publisher-${++sequence}`;
@@ -248,7 +249,8 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const doc: MedicareRouteOriginalPublication = { version, sourceId: `route:${month}`, revisionId: "v1",
       issuer: "synthetic-route-authority", publishedAt: published, knownAt: published, status: "active",
       document: { request: combined, irmaaPins: members.flatMap(m => m.irmaaPins), ssaPins: members.flatMap(m => m.ssaPins) } };
-    const query = { householdId: household, period: first.premiums.period, asOf: cutoff, dataCutoff: cutoff };
+    const query = { householdId: household, period: first.premiums.period,
+      ...(options.routeObservation ?? { asOf: cutoff, dataCutoff: cutoff }) };
     routeBook.set(query.period.start, [wire.publish(doc)]);
     return { doc, query, ref: address(query, doc), members, payments: members.flatMap(m => m.payment ? [m.payment] : []),
       republish: (document: MedicareRouteOriginalDocument) => {

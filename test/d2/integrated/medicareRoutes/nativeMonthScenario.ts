@@ -100,6 +100,7 @@ function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdEx
 }
 
 export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean;
+  readonly routeObservation?: Pick<MedicareRouteQuery, "asOf" | "dataCutoff">;
   readonly sourceObservation?: Pick<HouseholdBankEventContext, "asOf" | "dataCutoff"> } = {}) {
   const routePublishers: FixturePublishers[] = [];
   const scopes = new Map<string, { readonly originals: readonly MedicareRouteRunScopeOriginal[];
@@ -272,6 +273,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     creditAccount = (n: number) => bank(n + 4), personOwnedCredits: readonly number[] = [],
     commonRunId = options.commonRunId) {
     const p = publishers({ namespaceCoverages: true,
+      ...(options.routeObservation === undefined ? {} : { routeObservation: options.routeObservation }),
       ...(options.publishRunScopes && routePublishers.length === 0 ? { readRunScope, readRunScopeFreshness } : {}) });
     routePublishers.push(p);
     const f = p.author(month, settings);

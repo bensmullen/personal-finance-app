@@ -221,6 +221,8 @@ const compileStandaloneAssets = (model: PortableModelEnvelope, baseCurrency: str
 const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest, performance: PerformanceSession,
   selectedFsaRun?: SelectedFsaRunBinding): CompileResult<CompiledHouseholdProjection> => {
   const stage = performance.measure("compile.model_and_slices", (): CompileResult<CompiledHouseholdProjection> | (() => CompileResult<CompiledHouseholdProjection>) => {
+  if (request.originalSourceSet !== undefined)
+    return unsupported([capability("HOUSEHOLD_SOURCE_RUN_REQUIRED", "Published household sources require an independently resolved forecast run.", "household_projection")]);
   const policyValidation = buildHouseholdScheduledPlan([], request.contentionPolicy);
   if (policyValidation.status === "invalid_model") return policyValidation;
   const scope = resolveHouseholdScope(model);
