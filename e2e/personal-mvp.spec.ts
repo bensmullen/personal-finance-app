@@ -2578,6 +2578,10 @@ type BrowserSourceObservation = {
     forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
 };
 
+// Source-qualified evidence observes the originals again before release.
+// Keep the browser assertion bounded without using Playwright's 5s default.
+const browserEvidenceTimeout = 30_000;
+
 async function observePublishedBrowserBasis(page: import("@playwright/test").Page) {
   await page.addInitScript(() => {
     const target = window as Window & BrowserSourceObservation;
@@ -2608,7 +2612,7 @@ async function assertPublishedBrowserBasis(page: import("@playwright/test").Page
 }
 
 test("installed synthetic Medicare sources settle in the browser worker and suppress a withdrawn selected month", async ({ page }) => {
-  test.setTimeout(120_000);
+  test.setTimeout(150_000);
   const { model, sourceSet } = await import("../test/d2/integrated/ordinaryHousehold/medicareSession.js");
   const { family } = await import("../test/d2/integrated/jointHousehold/s8FiveBExisting/household.js");
   await observePublishedBrowserBasis(page);
@@ -2630,7 +2634,8 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
               actualHistoryAvailable: data.result.actualHistoryAvailable });
           } else if (data.operation === "monthly_evidence") {
             messages.push({ operation: data.operation, startIndex: data.startIndex, outcome: data.outcome,
-              phase: data.phase, cashChange: data.detail?.cashChange, hadDetail: data.detail !== undefined });
+              phase: data.phase, error: data.error, sourceIdentityMatched: data.sourceIdentityMatched,
+              cashChange: data.detail?.cashChange, hadDetail: data.detail !== undefined });
           }
         });
       }
@@ -2654,7 +2659,7 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
   const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
   const month = panel.getByLabel("paycheck forecast month");
   await expect(month).toHaveValue("2026-01");
-  await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
+  await expect.poll(messages, { timeout: browserEvidenceTimeout }).toEqual(expect.arrayContaining([expect.objectContaining({
     operation: "monthly_evidence", startIndex: 0, outcome: "result", cashChange: "857.5", hadDetail: true,
   })]));
   const { url, options, forecast } = (await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostBaseline))!;
@@ -2663,11 +2668,11 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
   const proof = { ...selection, requestId: 149, points,
     fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
     source: { model: model(), basis, ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
-  const cold = await page.evaluate(({ url, options, proof }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
+  const cold = await page.evaluate(({ url, options, proof, timeoutMs }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
     // Reuse the emitted entry's worker mode. Turbopack can emit a classic
     // bootstrap even when the application source requested a module worker.
     const worker = new Worker(url, options);
-    const timeout = setTimeout(() => { worker.terminate(); reject(new Error("Fresh browser evidence worker timed out")); }, 20_000);
+    const timeout = setTimeout(() => { worker.terminate(); reject(new Error("Fresh browser evidence worker timed out")); }, timeoutMs);
     worker.addEventListener("error", event => { clearTimeout(timeout); worker.terminate(); reject(new Error(event.message)); });
     worker.addEventListener("message", ({ data }: MessageEvent<EvidenceWorkerResponse>) => {
       if (data.requestId !== proof.requestId || data.outcome === "progress") return;
@@ -2676,12 +2681,12 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
       resolve(data);
     });
     worker.postMessage(proof);
-  }), { url, options, proof });
+  }), { url, options, proof, timeoutMs: browserEvidenceTimeout });
   expect(cold).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
     measurements: { restore: { cache: "cold" } }, detail: { cashChange: "857.5" } });
 
   await month.selectOption("2026-02");
-  await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded", { timeout: 25_000 });
+  await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded", { timeout: browserEvidenceTimeout });
   const february = (await messages())?.filter(message => (message as { startIndex?: number }).startIndex === 1);
   expect(february?.slice(-2)).toEqual([
     expect.objectContaining({ outcome: "progress", phase: "projected" }),
