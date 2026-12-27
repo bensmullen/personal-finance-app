@@ -2574,7 +2574,8 @@ async function applyPublishedBasis(page: import("@playwright/test").Page,
 type BrowserSourceObservation = {
   sourceHostRequest?: ForecastWorkerRequest;
   sourceHostEvidence?: object[];
-  sourceHostBaseline?: { url: string; forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
+  sourceHostBaseline?: { url: string; options?: WorkerOptions;
+    forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
 };
 
 async function observePublishedBrowserBasis(page: import("@playwright/test").Page) {
@@ -2624,7 +2625,7 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
         this.addEventListener("message", ({ data }) => {
           if (data.operation === "baseline_forecast" && data.outcome === "result") {
             const { cash, statementIncome, statementExpenses, benefitIncome } = data.result.points?.[0] ?? {};
-            if (data.result.points?.length) target.sourceHostBaseline = { url: String(url), forecast: data.result };
+            if (data.result.points?.length) target.sourceHostBaseline = { url: String(url), options, forecast: data.result };
             messages.push({ operation: data.operation, cash, statementIncome, statementExpenses, benefitIncome,
               actualHistoryAvailable: data.result.actualHistoryAvailable });
           } else if (data.operation === "monthly_evidence") {
@@ -2656,14 +2657,16 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
   await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
     operation: "monthly_evidence", startIndex: 0, outcome: "result", cashChange: "857.5", hadDetail: true,
   })]));
-  const { url, forecast } = (await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostBaseline))!;
+  const { url, options, forecast } = (await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostBaseline))!;
   const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
   const { points, basis } = boundedEvidencePoints(forecast, selection);
   const proof = { ...selection, requestId: 149, points,
     fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
     source: { model: model(), basis, ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
-  const cold = await page.evaluate(({ url, proof }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
-    const worker = new Worker(url, { type: "module" });
+  const cold = await page.evaluate(({ url, options, proof }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
+    // Reuse the emitted entry's worker mode. Turbopack can emit a classic
+    // bootstrap even when the application source requested a module worker.
+    const worker = new Worker(url, options);
     const timeout = setTimeout(() => { worker.terminate(); reject(new Error("Fresh browser evidence worker timed out")); }, 20_000);
     worker.addEventListener("error", event => { clearTimeout(timeout); worker.terminate(); reject(new Error(event.message)); });
     worker.addEventListener("message", ({ data }: MessageEvent<EvidenceWorkerResponse>) => {
@@ -2673,7 +2676,7 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
       resolve(data);
     });
     worker.postMessage(proof);
-  }), { url, proof });
+  }), { url, options, proof });
   expect(cold).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
     measurements: { restore: { cache: "cold" } }, detail: { cashChange: "857.5" } });
 
