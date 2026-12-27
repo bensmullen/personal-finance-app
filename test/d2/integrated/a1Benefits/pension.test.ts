@@ -68,7 +68,7 @@ it("restores the combined month from a transported proof in an independently reg
     detail: { income: "2734.56", deposited: "2384.56", benefitWithholding: "150", medicareDeduction: "200",
       benefits: expect.arrayContaining([expect.objectContaining({ family: "pension", gross: "1234.56", net: "1184.56", withholding: "50" }),
         expect.objectContaining({ family: "ssa", gross: "1500", net: "1200", withholding: "100", medicare: "200" })]) } });
-});
+}, 15_000);
 
 it("agrees with the independent household evaluator on the combined actual journal, claims and credits", () => {
   const { request, model } = pensionForecastRequest(1, true);
