@@ -9,8 +9,10 @@ import type { ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import type { HouseholdProjectionCompilerRequest } from "./compiler/householdProjection.js";
 import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { hasSelectedLifecycleSource } from "./compiler/retirementSources.js";
-import { resolveHouseholdScope } from "./compiler/shared.js";
+import { objects, resolveHouseholdScope } from "./compiler/shared.js";
 import { householdSourceSetAddress, householdSourceAddressPart } from "./householdSourceAddress.js";
+import { assessRecurringRetirementHistory, type RecurringRetirementReadiness,
+  type RetirementHistoryAddress } from "../simulation/d2/integration/retirementCash/history.js";
 
 type Compiler = HouseholdProjectionCompilerRequest;
 type SourcePorts = Pick<Compiler, "fsaCashSource" | "fixedIncomeSources" | "retirementCashSource" |
@@ -18,6 +20,8 @@ type SourcePorts = Pick<Compiler, "fsaCashSource" | "fixedIncomeSources" | "reti
   "iraContributionSource" | "iraCloseoutSource" | "openingMode" | "contentionPolicy">;
 
 export interface HouseholdOriginalSourceSet extends SourcePorts {
+  /** Opt-in request for actual recurring RMD evidence at the independent custodian. */
+  readonly recurringRetirementHistory?: RetirementHistoryAddress;
   readonly benefitSources?: Omit<NonNullable<Compiler["benefitSources"]>, "mixedMedicare">;
   readonly medicareMonths?: readonly MedicareRouteNativeMonthInput[];
   readonly consumerDebtSources?: readonly ConsumerDebtSourceBinding[];
@@ -67,6 +71,16 @@ const unsupportedSource = {
   "529_plan_transfer": "This 529 plan transfer has no independently qualified normal household posting path.",
 } as const;
 
+const recurringRetirementDiagnostics: Record<RecurringRetirementReadiness["reason"], readonly [string, string]> = {
+  source_unavailable: ["RETIREMENT_HISTORY_PUBLISHER_UNAVAILABLE", "The worker has no available independent retirement history publisher for this selection."],
+  history_incomplete: ["RETIREMENT_HISTORY_INCOMPLETE", "The retirement publisher must supply a complete since-commencement inventory and continuous revisions."],
+  scope_mismatch: ["RETIREMENT_HISTORY_SCOPE_MISMATCH", "Retirement history must match the selected household, owned account, run, scenario and cutoff."],
+  source_changed: ["RETIREMENT_HISTORY_SOURCE_CHANGED", "The retirement publisher changed the selected history or authority during observation."],
+  publisher_guard_unsupported: ["RETIREMENT_HISTORY_GUARD_UNSUPPORTED", "Recurring funded RMD requires a publisher-owned synchronous revision fence."],
+  funded_rmd_route_unsupported: ["RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED", "Recurring RMD still requires independently qualified BANK funding, a canonical funded allocation and applicable legal authority."],
+};
+const recurringRetirementAccountTypes = new Set(["traditional_ira", "sep_ira", "simple_ira", "traditional_401k", "403b", "457b"]);
+
 function unavailable(code: string, message: string): never {
   throw new ValidationError({ severity: "error", code, message, entityType: "household_projection" });
 }
@@ -74,11 +88,11 @@ function unavailable(code: string, message: string): never {
 export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, compiler: Compiler,
   context: RunContext): Compiler {
   if (compiler.originalSourceSet === undefined) return compiler;
-  const address = householdSourceSetAddress(compiler.originalSourceSet);
-  if (!address) return unavailable("HOUSEHOLD_SOURCE_ADDRESS_INVALID", "Enter a valid publisher ID and published run ID.");
-  if (address.runId !== context.runId) return unavailable("HOUSEHOLD_SOURCE_RUN_MISMATCH",
+  const directory = householdSourceSetAddress(compiler.originalSourceSet);
+  if (!directory) return unavailable("HOUSEHOLD_SOURCE_ADDRESS_INVALID", "Enter a valid publisher ID and published run ID.");
+  if (directory.runId !== context.runId) return unavailable("HOUSEHOLD_SOURCE_RUN_MISMATCH",
     "This source set is published for a different run. Use its published run ID and forecast basis.");
-  const select = publishers.get(address.publisherId);
+  const select = publishers.get(directory.publisherId);
   if (!select) return unavailable("HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE",
     "This forecast worker has no registered publisher for the selected household source set.");
   if (compiler.benefitSources || compiler.fsaCashSource || compiler.fixedIncomeSources?.length ||
@@ -97,9 +111,20 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
   if (selection.status === "unsupported")
     return unavailable("HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED", unsupportedSource[selection.route]);
 
+  const sources = immutableConfiguration(selection.sources);
+  if (sources.recurringRetirementHistory !== undefined) {
+    const address = sources.recurringRetirementHistory;
+    const ownsAccount = address && objects(model, "Account").some(account => account.account_id === address.accountId &&
+      account.owner_id === address.personId && account.tax_treatment === "tax_deferred" &&
+      recurringRetirementAccountTypes.has(String(account.account_type)));
+    const reason = address?.householdId === householdId && memberIds.includes(address.personId) && ownsAccount
+      ? assessRecurringRetirementHistory(address, context).reason : "scope_mismatch";
+    return unavailable(...recurringRetirementDiagnostics[reason]);
+  }
+
   const { medicareMonths, consumerDebtSources, consumerLoanProfiles, benefitSources, fsaCashSource, fixedIncomeSources,
     retirementCashSource, educationCashSource, educationRothSource, workplaceCashSource, iraConversionSource,
-    iraContributionSource, iraCloseoutSource, openingMode, contentionPolicy } = immutableConfiguration(selection.sources);
+    iraContributionSource, iraCloseoutSource, openingMode, contentionPolicy } = sources;
   if (fsaCashSource?.version === "fsa-cash-run-reference/v1")
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE",
       "A saved health selection requires a published run inventory with complete household member coverage.");
