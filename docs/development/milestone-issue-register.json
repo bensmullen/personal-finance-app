@@ -44,7 +44,8 @@
         470,
         478,
         483,
-        489
+        489,
+        493
       ]
     },
     "R11": {
@@ -301,7 +302,9 @@
       "issue_number": 120,
       "owner_stage": "U1",
       "blocking_gate": "D1_U1",
-      "depends_on": [],
+      "depends_on": [
+        493
+      ],
       "spec_requirement_ids": [
         "PFA-DET-013",
         "PFA-DET-014",
@@ -449,7 +452,8 @@
         469,
         470,
         483,
-        489
+        489,
+        493
       ],
       "spec_requirement_ids": [
         "PFA-DET-015",
@@ -1566,6 +1570,26 @@
         "PFA-UX-020"
       ],
       "scope": "After independent backend-software acceptance on original #149, implement normal end-user D2 A1–A4/B1–B3/C1–C3 authoring, selection, source-truthful results and actual UI-to-financial compiler/replay/worker tests. Preserve unavailable institutional issuer/BANK/tax and #350 guarded actual RMD as explicit blockers; #120 is the separate final human UAT gate."
+    },
+    {
+      "issue_number": 493,
+      "owner_stage": "D2-D-U1-forecast-validation-and-recovery",
+      "blocking_gate": "D2",
+      "depends_on": [],
+      "spec_requirement_ids": [
+        "PFA-DET-023",
+        "PFA-TAX-008",
+        "PFA-UX-015",
+        "PFA-UX-016",
+        "PFA-UX-018",
+        "PFA-UX-019",
+        "PFA-UX-020",
+        "PFA-UX-021",
+        "PFA-UX-022",
+        "PFA-UX-023",
+        "PFA-UX-024"
+      ],
+      "scope": "PM UAT defect after merged #492: deliver always-discoverable cross-screen forecast diagnosis with constructive next action, direct deep-link/focus repair, preserved user inputs, safe bounded Undo, truthful stale/external-source/worker/financial limits, and 1440/390/200%-text real-browser UAT evidence under #120. No additional financial/issuer authority, RMD #350 remains NO-GO."
     }
   ],
   "legacy_open_task_reconciliation": {
