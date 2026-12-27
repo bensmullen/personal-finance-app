@@ -1,3 +1,4 @@
+import * as expensePort from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { accountingTransactionId, assertBalanced } from "../../../../src/accounting/index.js";
 import { createFundingPolicy, fundingPolicyId } from "../../../../src/funding/index.js";
@@ -40,7 +41,8 @@ const opposing = book.author("2026-06", [{ ssaParts: ["part_b", "part_d"] }]);
 const zero = book.author("2026-06", [{ ssaParts: [], base: { part_b: "0", part_d: "90" }, surcharge: { b: "0", d: "30" } }]);
 const months = [mixed, ...Array.from({ length: 24 }, (_, n) => n).filter(n => n !== 5).map(n => book.author(
   `${2026 + Math.floor(n / 12)}-${String(n % 12 + 1).padStart(2, "0")}`))];
-book.install({ controlPaidExpense: true });
+book.install(replacement =>
+      vi.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider").mockImplementation(replacement));
 
 type Month = typeof mixed;
 type Part = typeof parts[number];

@@ -19,7 +19,7 @@ export const cutoff = instant("2026-01-01T00:00:00.000Z");
 export const published = instant("2025-12-08T00:00:00.000Z");
 export const observation = { asOf: instant("2026-07-02T00:00:00.000Z"), dataCutoff: instant("2026-07-01T00:00:00.000Z") };
 export const birthDate = civilDate("1950-01-02");
-const size = (value: unknown) => Buffer.byteLength(canonicalSerialize(value));
+const size = (value: unknown) => new TextEncoder().encode(canonicalSerialize(value)).byteLength;
 /** Count exact canonical bytes without reserializing an immutable published
  * document on every synthetic read. Live edits still use their actual bytes. */
 export function publicationByteMeter() {

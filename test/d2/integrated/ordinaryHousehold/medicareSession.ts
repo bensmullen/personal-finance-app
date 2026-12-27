@@ -4,6 +4,7 @@ import { addPersonalObject, deletePersonalObject } from "../../../../src/applica
 import { medicareRouteRunScopeVersion, prepareMedicareRouteMonthDescriptor }
   from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { canonicalSerialize, createRunContext, runId, scenarioId } from "../../../../src/simulation/run.js";
+import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { USD } from "../../../../src/values/index.js";
 import { at, draft, family, horizon, request, start } from "../jointHousehold/s8FiveBExisting/household.js";
 import { bank, uuid } from "../medicareBank/scenario.js";
@@ -24,9 +25,8 @@ export const identity = (count: number) => uuid(8910 + count);
 
 // Build source publications outside the consumer. The only value authored
 // through the saved household application is the two-part source-set address.
-export function installMedicareSession() {
+export function installMedicareSession(lengths: readonly number[] = [1, 12, 24], bindModel = false) {
   const book = nativeMonthBook({ publishRunScopes: true });
-  const lengths = [1, 12, 24] as const;
   const runs = lengths.map(count => {
     const { periods, end } = horizon(count);
     const context = createRunContext({ runId: runId(identity(count)), scenarioId: scenarioId(family.scenario),
@@ -51,12 +51,15 @@ export function installMedicareSession() {
   }
   const selectionMetrics = { reads: 0, returnedBytes: 0 };
   const directory = { available: true };
+  const modelFingerprint = bindModel ? modeledPayrollKey(model()) : undefined;
   registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     const run = runs.find(item => canonicalSerialize(item.context) === canonicalSerialize(query.context));
-    if (!directory.available || !run || query.householdId !== family.household || query.modelId !== uuid(8700)) return undefined;
+    if (!directory.available || !run || query.householdId !== family.household || query.modelId !== uuid(8700) ||
+        !query.memberIds.includes(family.worker) || !query.memberIds.includes(family.retiree) ||
+        (modelFingerprint !== undefined && query.modelFingerprint !== modelFingerprint)) return undefined;
     const sources = { status: "selected" as const, sources: { medicareMonths: run.months.map(month => month.input) } };
     selectionMetrics.reads++;
-    selectionMetrics.returnedBytes += Buffer.byteLength(canonicalSerialize(sources));
+    selectionMetrics.returnedBytes += new TextEncoder().encode(canonicalSerialize(sources)).byteLength;
     return sources;
   } });
   return { book, runs, selectionMetrics, directory };

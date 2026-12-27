@@ -352,7 +352,7 @@ export const compileInvestments = (
   model: PortableModelEnvelope,
   request: InvestmentCompilerRequest,
   /** An explicitly selected liquid retirement source may hold no positions. */
-  retirementCashAccountId?: string,
+  retirementCash?: { readonly sourceAccountId: string; readonly personId: string },
   selectedOriginalAccounts: readonly { readonly ownerId: string; readonly accountId: string; readonly accountType: string;
     readonly originalRetirement?: true; readonly iraCloseoutInventory?: true }[] = [],
 ): CompileResult<CompiledInvestments> => {
@@ -1081,6 +1081,19 @@ export const compileInvestments = (
     }
   }
 
+  // The selected distribution can admit another member's cash opening.
+  // Ordinary investment scope still belongs to the configured investor.
+  if (retirementCash !== undefined) {
+    const id = retirementCash.sourceAccountId;
+    const account = accounts.get(id);
+    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
+        String(account.owner_id).toLowerCase() !== retirementCash.personId || !household.value.memberIds.includes(retirementCash.personId))
+      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
+    if (retirementCash.personId !== ownerId && referencedAccountIds.has(id))
+      return unsupportedResult("INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
+        `Investment instructions for Account ${id} must belong to its execution owner.`, "Account", id, "owner_id");
+    referencedAccountIds.add(id);
+  }
   const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
   const fixedIncomeAccounts = new Set<string>();
   const originalAccounts = new Map(selectedOriginalAccounts.map(selection => [selection.accountId, selection]));
@@ -1094,12 +1107,17 @@ export const compileInvestments = (
   }
   const inScopeInvestmentIds = new Set<string>();
   for (const [id, investment] of investments) {
-    const account = accounts.get(String(investment.account_id).toLowerCase())!;
+    const accountId = String(investment.account_id).toLowerCase();
+    const account = accounts.get(accountId)!;
     const accountOwner = String(account.owner_id).toLowerCase();
     if (selectedFixedIncome.has(id) && household.value.memberIds.includes(accountOwner)) {
       inScopeInvestmentIds.add(id);
-      fixedIncomeAccounts.add(String(investment.account_id).toLowerCase());
-    } else if (accountOwner === ownerId || originalAccounts.has(String(investment.account_id).toLowerCase()) || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
+      fixedIncomeAccounts.add(accountId);
+    } else if (accountOwner === ownerId || originalAccounts.has(accountId) || household.value.memberIds.includes(accountOwner) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)) inScopeInvestmentIds.add(id);
+    else if (accountId === retirementCash?.sourceAccountId)
+      return unsupportedResult("RETIREMENT_CASH_HOLDINGS_UNSUPPORTED",
+        "The selected retirement distribution admits cash only. The source account also contains a holding outside the investment selection.",
+        "Investment", id, "account_id");
     else if (accountOwner === household.value.householdId)
       return unsupportedResult(
         "HOUSEHOLD_OWNED_INVESTMENT_ACCOUNT_UNSUPPORTED",
@@ -1115,17 +1133,9 @@ export const compileInvestments = (
     );
 
   const accountStates: AuthoritativeState["accounts"] = {};
-  if (retirementCashAccountId !== undefined) {
-    const id = retirementCashAccountId;
-    const account = accounts.get(id);
-    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
-        String(account.owner_id).toLowerCase() !== ownerId)
-      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
-    referencedAccountIds.add(id);
-  }
   for (const id of [...new Set([...referencedAccountIds, ...iraCloseoutAccounts])].sort()) {
     const account = accounts.get(id)!;
-    if (String(account.owner_id).toLowerCase() !== ownerId && !fixedIncomeAccounts.has(id) && !originalAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
+    if (String(account.owner_id).toLowerCase() !== ownerId && id !== retirementCash?.sourceAccountId && !fixedIncomeAccounts.has(id) && !originalAccounts.has(id) && !(household.value.memberIds.includes(String(account.owner_id).toLowerCase()) && ["hsa", "hsa_investment"].includes(String(account.account_type)) && supportsD1SpouseHsaScope(model, household.value.memberIds)))
       return unsupportedResult(
         "INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
         `Participating Account ${id} must be owned by executionOwnerId.`,

@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { clickFinancialDestination, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
+import { clickFinancialDestination, openFinancialSection, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
 
 async function openRibbonForecast(page: import("@playwright/test").Page) {
   const more = page.getByRole("button", { name: "More", exact: true });
@@ -36,7 +36,11 @@ import { runHouseholdKernel } from "../src/simulation/householdExecution.js";
 import { createRunContext, runId, scenarioId } from "../src/simulation/run.js";
 import { instant } from "../src/time/index.js";
 import { USD } from "../src/values/index.js";
+import { modeledPayrollKey } from "../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { forecastDiagnosticMessage } from "../ui/entityPresentation.js";
+import { boundedEvidencePoints } from "../src/application/mortgageChartData.js";
+import type { PersonalHouseholdForecastReadModel } from "../src/application/householdProjection.js";
+import type { EvidenceWorkerResponse, ForecastWorkerRequest } from "../ui/forecast/protocol.js";
 import { compileHouseholdTax } from "../src/application/compiler/tax.js";
 import { resolveAnnualFinancialFact } from "../src/application/financialFacts.js";
 
@@ -183,13 +187,13 @@ const editAnnualFact = async (page: import("@playwright/test").Page, region: imp
   await expect(dialog).toHaveCount(0);
 };
 
-const configureTaxSettlement = async (page: import("@playwright/test").Page) => {
+const configureTaxSettlement = async (page: import("@playwright/test").Page, accountLabel = "Everyday checking") => {
   await openAuthoringSections(page);
   const panel = page.getByRole("region", { name: "Tax payments & refunds", exact: true });
   const confirmations = panel.getByRole("checkbox");
   if (await confirmations.count() === 0) return;
-  await panel.getByLabel("Tax payment account", { exact: true }).selectOption({ label: "Everyday checking" });
-  await panel.getByLabel("Tax refund account", { exact: true }).selectOption({ label: "Everyday checking" });
+  await panel.getByLabel("Tax payment account", { exact: true }).selectOption({ label: accountLabel });
+  await panel.getByLabel("Tax refund account", { exact: true }).selectOption({ label: accountLabel });
   for (const jurisdiction of ["US:FEDERAL", "US:NY"]) {
     const confirmation = panel.getByLabel(`Confirm ${jurisdiction} forecast settlement convention`, { exact: true });
     if (await confirmation.count() === 0) continue;
@@ -736,12 +740,16 @@ test("D1 IRA and HSA edits preserve annual eligibility gaps and visible economic
   expect(new Set(primaryMessages).size).toBe(primaryMessages.length);
   await showForecastLimitations(page);
   await status.getByText("Technical diagnostic details", { exact: true }).click();
-  const roots = await status.locator("details details > summary").allTextContents();
+  const technicalSummaries = status.locator("details details > summary");
+  const wageSummary = technicalSummaries.filter({ hasText: /PFA-TAX-009.*wage_gross_to_net_withholding/ }).first();
+  // The disclosure mounts its diagnostic catalog after opening.
+  await expect(wageSummary).toBeVisible();
+  const roots = await technicalSummaries.allTextContents();
   expect(roots.filter(root => root.includes("PFA-TAX-009")).every(root => /rule_selection|local_residence_jurisdiction|canonical_rule_reference|payment_funding|settlement_timing|legal_base_or_component|projected_current_law|wage_gross_to_net_withholding|contribution_jurisdiction_base|contribution_annual_facts|filing_status|term_life/.test(root))).toBe(true);
   expect(roots.some(root => root.includes("PFA-TAX-009") && root.includes("wage_gross_to_net_withholding"))).toBe(true);
   // Many dated wage occurrences legitimately report the same missing payroll
   // capability; open one example without depending on an exact occurrence count.
-  await status.locator("details details > summary").filter({ hasText: "wage_gross_to_net_withholding" }).first().click();
+  await wageSummary.click();
   await expect(status.locator("pre").filter({ hasText: "Recognized wages lack complete source-bound employer withholding and executed net-pay coverage for every pay occurrence and required jurisdiction." }).first()).toBeVisible();
   expect(roots.some(root => root.includes("contribution_annual_facts"))).toBe(true);
   expect(errors).toEqual([]);
@@ -2522,4 +2530,202 @@ test("a saved source selection survives reload and a worker without its publishe
   await openPlanDetails(page);
   await page.getByRole("button", { name: "Clear source selection", exact: true }).click();
   await expect(page.getByText("No published source set selected.", { exact: true })).toBeVisible();
+});
+
+async function openPublishedCurrentPlan(page: import("@playwright/test").Page) {
+  await page.getByRole("button", { name: "Planning", exact: true }).click();
+  await page.getByRole("button", { name: "Current Plan", exact: true }).click();
+}
+
+async function saveAndReloadPublishedPlan(page: import("@playwright/test").Page, address: { publisherId: string; runId: string }) {
+  await openPublishedCurrentPlan(page);
+  await page.getByText("Published financial sources", { exact: true }).click();
+  await page.getByLabel("Publisher ID", { exact: true }).fill(address.publisherId);
+  await page.getByLabel("Published run ID", { exact: true }).fill(address.runId);
+  await page.getByRole("button", { name: "Use source set", exact: true }).click();
+  await saveCurrentModel(page);
+  await page.reload();
+  await page.getByRole("button", { name: "Load saved model", exact: true }).click();
+  await openPublishedCurrentPlan(page);
+  await expect(page.getByLabel("Publisher ID", { exact: true })).toHaveValue(address.publisherId);
+  await expect(page.getByLabel("Published run ID", { exact: true })).toHaveValue(address.runId);
+  await expect(page.getByText("Forecast results describe a simulation.", { exact: false })).toBeVisible();
+}
+
+async function applyPublishedBasis(page: import("@playwright/test").Page,
+  basis: { bank: string; person: string; asOf: string; start: string; end: string }) {
+  await (await openIncomeOwner(page)).getByLabel("Income receiving account", { exact: true }).selectOption({ label: basis.bank });
+  await page.getByRole("button", { name: "Investing", exact: true }).click();
+  await clickFinancialDestination(page, "Debt");
+  await openAuthoringSections(page);
+  await page.getByLabel("Debt owner", { exact: true }).selectOption(basis.person);
+  await openPublishedCurrentPlan(page);
+  await openAuthoringSections(page);
+  await openFinancialSection(page, "Forecast clock & conventions");
+  const clock = page.locator(".financial-section > summary").filter({ hasText: /^Forecast clock & conventions$/ }).locator("..");
+  await clock.getByLabel("As of", { exact: true }).fill(basis.asOf);
+  await clock.getByLabel("Data cutoff", { exact: true }).fill(basis.asOf);
+  const horizon = page.getByRole("region", { name: "Current Plan horizon", exact: true });
+  await horizon.getByLabel("Simulation start", { exact: true }).fill(basis.start);
+  await horizon.getByLabel("Simulation end", { exact: true }).fill(basis.end);
+  await page.getByRole("region", { name: "Household execution configuration", exact: true })
+    .getByLabel("Investment owner", { exact: true }).selectOption(basis.person);
+  await configureTaxSettlement(page, basis.bank);
+  await page.locator('[data-repair="lawScenario"]').check();
+  await page.getByRole("button", { name: "Apply setup & run forecast", exact: true }).click();
+}
+
+type BrowserSourceObservation = {
+  sourceHostRequest?: ForecastWorkerRequest;
+  sourceHostEvidence?: object[];
+  sourceHostBaseline?: { url: string; options?: WorkerOptions;
+    forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
+};
+
+// Source-qualified evidence observes the originals again before release.
+// Keep the browser assertion bounded without using Playwright's 5s default.
+const browserEvidenceTimeout = 30_000;
+
+async function observePublishedBrowserBasis(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    const target = window as Window & BrowserSourceObservation;
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      postMessage(message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) {
+        const request = message as ForecastWorkerRequest;
+        if (request.operation === "baseline_forecast" && request.request.compiler.originalSourceSet)
+          target.sourceHostRequest = request;
+        if (Array.isArray(transferOrOptions)) super.postMessage(message, transferOrOptions);
+        else super.postMessage(message, transferOrOptions);
+      }
+    };
+  });
+}
+
+async function assertPublishedBrowserBasis(page: import("@playwright/test").Page,
+  model: ForecastWorkerRequest["model"], address: { publisherId: string; runId: string },
+  basis: { scenarioId: string; asOf: string; dataCutoff: string; start: string; end: string }) {
+  await expect.poll(async () => {
+    const sent = await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostRequest);
+    if (!sent) return undefined;
+    const { asOf, dataCutoff, runIdentity, compiler } = sent.request;
+    return { modelFingerprint: modeledPayrollKey(sent.model), address: compiler.originalSourceSet,
+      asOf, dataCutoff, runIdentity, scenarioId: compiler.cashFlow?.scenarioId,
+      start: compiler.cashFlow?.simulationStart, end: compiler.cashFlow?.simulationEnd };
+  }).toEqual({ ...basis, runIdentity: address.runId, address, modelFingerprint: modeledPayrollKey(model) });
+}
+
+test("installed synthetic Medicare sources settle in the browser worker and suppress a withdrawn selected month", async ({ page }) => {
+  test.setTimeout(150_000);
+  const { model, sourceSet } = await import("../test/d2/integrated/ordinaryHousehold/medicareSession.js");
+  const { family } = await import("../test/d2/integrated/jointHousehold/s8FiveBExisting/household.js");
+  await observePublishedBrowserBasis(page);
+  // Observe the browser's real structured-clone delivery, including the last
+  // progress notification. The page sends only normal app requests.
+  await page.addInitScript(() => {
+    const target = window as Window & BrowserSourceObservation;
+    const messages: object[] = [];
+    target.sourceHostEvidence = messages;
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      constructor(url: string | URL, options?: WorkerOptions) {
+        super(url, options);
+        this.addEventListener("message", ({ data }) => {
+          if (data.operation === "baseline_forecast" && data.outcome === "result") {
+            const { cash, statementIncome, statementExpenses, benefitIncome } = data.result.points?.[0] ?? {};
+            if (data.result.points?.length) target.sourceHostBaseline = { url: String(url), options, forecast: data.result };
+            messages.push({ operation: data.operation, cash, statementIncome, statementExpenses, benefitIncome,
+              actualHistoryAvailable: data.result.actualHistoryAvailable });
+          } else if (data.operation === "monthly_evidence") {
+            messages.push({ operation: data.operation, startIndex: data.startIndex, outcome: data.outcome,
+              phase: data.phase, error: data.error, sourceIdentityMatched: data.sourceIdentityMatched,
+              cashChange: data.detail?.cashChange, hadDetail: data.detail !== undefined });
+          }
+        });
+      }
+    };
+  });
+  const messages = () => page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostEvidence);
+  await importDraft(page, model());
+  await saveAndReloadPublishedPlan(page, sourceSet(2));
+  await applyPublishedBasis(page, { bank: "Joint checking", person: family.worker, asOf: "2026-01-01",
+    start: "2026-01-01", end: "2026-03-01" });
+  await assertPublishedBrowserBasis(page, model(), sourceSet(2), { scenarioId: family.scenario,
+    asOf: "2026-01-01", dataCutoff: "2026-01-01", start: "2026-01-01", end: "2026-03-01" });
+  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", "incomplete", { timeout: 45_000 });
+  await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
+    operation: "baseline_forecast", actualHistoryAvailable: false, cash: { amount: "1420.75", currency: "USD" },
+    statementIncome: { amount: "1000.01", currency: "USD" }, statementExpenses: { amount: "142.51", currency: "USD" },
+    benefitIncome: [expect.objectContaining({ gross: { amount: "1000.01", currency: "USD" },
+      medicareDeduction: { amount: "77.29", currency: "USD" }, deposited: { amount: "922.72", currency: "USD" } })],
+  })]));
+  await clickFinancialDestination(page, "Cash");
+  const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
+  const month = panel.getByLabel("paycheck forecast month");
+  await expect(month).toHaveValue("2026-01");
+  await expect.poll(messages, { timeout: browserEvidenceTimeout }).toEqual(expect.arrayContaining([expect.objectContaining({
+    operation: "monthly_evidence", startIndex: 0, outcome: "result", cashChange: "857.5", hadDetail: true,
+  })]));
+  const { url, options, forecast } = (await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostBaseline))!;
+  const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
+  const { points, basis } = boundedEvidencePoints(forecast, selection);
+  const proof = { ...selection, requestId: 149, points,
+    fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
+    source: { model: model(), basis, ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
+  const cold = await page.evaluate(({ url, options, proof, timeoutMs }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
+    // Reuse the emitted entry's worker mode. Turbopack can emit a classic
+    // bootstrap even when the application source requested a module worker.
+    const worker = new Worker(url, options);
+    const timeout = setTimeout(() => { worker.terminate(); reject(new Error("Fresh browser evidence worker timed out")); }, timeoutMs);
+    worker.addEventListener("error", event => { clearTimeout(timeout); worker.terminate(); reject(new Error(event.message)); });
+    worker.addEventListener("message", ({ data }: MessageEvent<EvidenceWorkerResponse>) => {
+      if (data.requestId !== proof.requestId || data.outcome === "progress") return;
+      clearTimeout(timeout);
+      worker.terminate();
+      resolve(data);
+    });
+    worker.postMessage(proof);
+  }), { url, options, proof, timeoutMs: browserEvidenceTimeout });
+  expect(cold).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    measurements: { restore: { cache: "cold" } }, detail: { cashChange: "857.5" } });
+
+  await month.selectOption("2026-02");
+  await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded", { timeout: browserEvidenceTimeout });
+  const february = (await messages())?.filter(message => (message as { startIndex?: number }).startIndex === 1);
+  expect(february?.slice(-2)).toEqual([
+    expect.objectContaining({ outcome: "progress", phase: "projected" }),
+    expect.objectContaining({ outcome: "error", hadDetail: false }),
+  ]);
+});
+
+test("the browser compares a separately published scenario on the saved run", async ({ page }) => {
+  test.setTimeout(120_000);
+  const { installComparisonSession } = await import("../test/d2/integrated/ordinaryHousehold/comparisonSession.js");
+  const { model, baseline, intent, originalSourceSet, publishedContext } = installComparisonSession();
+  await observePublishedBrowserBasis(page);
+  await importDraft(page, model);
+  await saveAndReloadPublishedPlan(page, originalSourceSet);
+  const account = (model.objects.Account![0] as { name: string }).name;
+  await applyPublishedBasis(page, { bank: account, person: baseline.personId, asOf: "2026-06-28",
+    start: "2026-06-01", end: "2026-08-01" });
+  await assertPublishedBrowserBasis(page, model, originalSourceSet, { scenarioId: publishedContext.scenarioId,
+    asOf: publishedContext.asOf.slice(0, 10), dataCutoff: publishedContext.dataCutoff.slice(0, 10),
+    start: publishedContext.simulationStart.slice(0, 10), end: publishedContext.simulationEnd.slice(0, 10) });
+  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/, { timeout: 45_000 });
+  await page.getByRole("button", { name: "What If?", exact: true }).click();
+  await page.getByLabel("Published alternative scenario ID", { exact: true }).fill(intent.scenarioId);
+  await page.getByLabel("Expense target", { exact: true }).selectOption(intent.changes[0]!.expenseId);
+  await page.getByLabel("Annual growth / return", { exact: true }).fill("12");
+  await page.getByRole("button", { name: "Compare spending growth" }).click();
+  const status = page.getByRole("status", { name: "Household comparison status" });
+  await expect(status).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/, { timeout: 45_000 });
+  await expect(page.getByText(/Compared through 2026-08-01 · Ending net worth difference: \$0\.00/)).toBeVisible();
+
+  await page.getByRole("button", { name: "What If?", exact: true }).click();
+  await page.getByLabel("Expense target", { exact: true }).selectOption(intent.changes[0]!.expenseId);
+  await page.getByLabel("Annual growth / return", { exact: true }).fill("13");
+  await page.getByRole("button", { name: "Compare spending growth" }).click();
+  await expect(status).toHaveAttribute("data-lifecycle", "unsupported");
+  await expect(status).toContainText("no matching source set for this alternative");
+  await expect(page.getByText(/Ending net worth difference:/)).toHaveCount(0);
 });

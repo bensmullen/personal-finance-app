@@ -18,23 +18,25 @@ export const books = new Map<string, readonly OriginalProvider[]>();
 registerWorkplaceCashOriginals(run => books.get(run.runId) ?? []);
 export const accountId = domainId("account", uuid(301));
 
-export function publishedEmployer(family: Route["family"], signed = true, months = 1, operationPublication = false) {
-  const source = scenario([{ family, payer: "employer", person: ids.person }]);
-  source.edit("plan", o => ({ ...o, householdId: ids.household, payload: { members: o.payload.members.map(m => ({ ...m, destinationAccountId: accountId })) } }));
-  source.edit("funding", o => ({ ...o, householdId: ids.household, payload: { authorizations: o.payload.authorizations.map(a => ({
+export function publishedEmployer(family: Route["family"], signed = true, months = 1, operationPublication = false,
+  roster: { householdId: string; personId: ReturnType<typeof domainId<"person">> } = { householdId: ids.household, personId: ids.person }) {
+  const { householdId, personId } = roster;
+  const source = scenario([{ family, payer: "employer", person: personId }]);
+  source.edit("plan", o => ({ ...o, householdId, payload: { members: o.payload.members.map(m => ({ ...m, destinationAccountId: accountId })) } }));
+  source.edit("funding", o => ({ ...o, householdId, payload: { authorizations: o.payload.authorizations.map(a => ({
     ...a, destinationAccountId: accountId, ...(signed ? { employerCashSettlement: { deposited: money("1.01"),
       destinationCashBefore: money("150.27"), settledAt: a.effectiveAt } } : {}),
   })) } }));
-  source.edit("legal", o => ({ ...o, householdId: ids.household, payload: { ...o.payload,
+  source.edit("legal", o => ({ ...o, householdId, payload: { ...o.payload,
     permissions: o.payload.permissions.map(p => ({ ...p, destinationAccountId: accountId })) } }));
-  source.edit("history", o => ({ ...o, householdId: ids.household }));
+  source.edit("history", o => ({ ...o, householdId }));
   const state = createAuthoritativeState({ accounts: {
-    [accountId]: { id: accountId, ownerId: ids.person, kind: "retirement", cash: money("150.27") },
-    [ids.bank]: { id: ids.bank, ownerId: ids.person, kind: "checking", cash: money("19.82") },
+    [accountId]: { id: accountId, ownerId: personId, kind: "retirement", cash: money("150.27") },
+    [ids.bank]: { id: ids.bank, ownerId: personId, kind: "checking", cash: money("19.82") },
   } });
   const f = fixture(months, state, "2026-02"), funding = source.originals.find(o => o.role === "funding")!;
   const event = funding.payload.authorizations[0]!;
-  const selection: WorkplaceCashSelection = { scenarioId: f.context.scenarioId, householdId: ids.household, personId: ids.person,
+  const selection: WorkplaceCashSelection = { scenarioId: f.context.scenarioId, householdId, personId,
     destinationAccountId: accountId, family, effectiveAt: event.effectiveAt, operationId: event.operationId, pins: source.request().pins,
     ...(operationPublication ? { publicationScope: "operation" } : {}),
   };

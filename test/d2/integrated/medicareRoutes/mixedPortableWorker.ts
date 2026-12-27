@@ -13,14 +13,14 @@ import { instant, type Period } from "../../../../src/time/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { bank, household, payable, person, uuid } from "../medicareBank/scenario.js";
-import { bankOnCollectionDay, nativeMonthBook } from "./nativeMonthScenario.js";
+import { bankOnCollectionDay, nativeMonthBook, type ObservePaidExpenseRegistration } from "./nativeMonthScenario.js";
 import { cutoff, published } from "./scenario.js";
 
 export const dayStart = (date: string) => instant(`${date}T00:00:00.000Z`);
 const monthAt = (n: number) => `${2026 + Math.floor((5 + n) / 12)}-${String((5 + n) % 12 + 1).padStart(2, "0")}`;
 
 export function publishedMixedRun(counts: readonly number[], options: {
-  readonly variants?: boolean; readonly cash?: string; readonly authorLegacySsaOpening?: boolean; readonly controlPaidExpense?: boolean;
+  readonly variants?: boolean; readonly cash?: string; readonly authorLegacySsaOpening?: boolean; readonly observePaidExpenseRegistration?: ObservePaidExpenseRegistration;
 } = {}) {
   const book = nativeMonthBook({ publishRunScopes: true });
   const authored = counts.map(count => {
@@ -41,7 +41,7 @@ export function publishedMixedRun(counts: readonly number[], options: {
     return { context, months, count };
   });
   const legacySsaOpening = options.authorLegacySsaOpening ? book.author("2026-05", [{ ssaParts: ["part_b", "part_d"] }]) : undefined;
-  book.install({ controlPaidExpense: options.controlPaidExpense === true });
+  book.install(options.observePaidExpenseRegistration);
   const runs = authored.map(({ context, months, count }) => {
     // The publisher decides the complete month set from original source choices.
     // Compile commitments before constructing any consumer or reading artifact wire.

@@ -334,7 +334,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const results = [
     request.cashFlow === undefined ? undefined : compileHouseholdCashFlow(model, request.cashFlow),
     request.investments === undefined ? undefined : compileInvestments(model, { ...request.investments,
-      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource?.sourceAccountId,
+      fixedIncomeHoldings: [...fixedIncomeHoldings].map(([holdingId, family]) => ({ holdingId, family })) }, request.retirementCashSource,
       [...educationAccounts, ...closeoutAccounts, ...(educationRoth === undefined ? [] : [{ ownerId: educationRoth.beneficiaryId,
         accountId: educationRoth.destinationAccountId, accountType: "roth_ira" as const }]),
         ...workplace.map(selection => ({ ownerId: selection.personId, accountId: selection.destinationAccountId,

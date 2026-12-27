@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import * as expensePort from "../../../../src/simulation/d2/integration/householdBank/expenses.js";
+import { describe, expect, it, vi } from "vitest";
 import { authoritativeCheckpointDelta } from "../../../../src/state/index.js";
 import { exportHouseholdReplayCheckpointRoots, householdReplayTerminalRoot,
   runHouseholdForecastSummary } from "../../../../src/simulation/householdExecution.js";
@@ -10,7 +11,8 @@ import { publishedMixedRun } from "./mixedPortableWorker.js";
 
 describe("mixed Medicare due and replay growth", () => {
   it("bounds full original reads, compact probes, sparse roots and wire graph work for 1, 12 and 24 months", () => {
-    const fixture = publishedMixedRun([1, 12, 24], { controlPaidExpense: true });
+    const fixture = publishedMixedRun([1, 12, 24], { observePaidExpenseRegistration: replacement =>
+      vi.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider").mockImplementation(replacement) });
     const meter = fixture.book.scopeMeter;
     expect(meter.publishedRows).toBe(37);
     const counts = () => ({ ...meter });

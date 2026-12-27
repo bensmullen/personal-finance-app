@@ -62,14 +62,16 @@ it("releases the selected January premium from a cold worker and rejects an obse
   const coordinates = { ...selection, requestId: 2, fingerprint };
   const request = { ...coordinates, points, source: { model: fixture.model, basis,
     ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
-  const admitted = fresh({ mode: "available", cohort: "combined_premium", request });
+  // This cohort starts a new process and qualifies the combined source books.
+  const workerTimeout = 20_000;
+  const admitted = fresh({ mode: "available", cohort: "combined_premium", request }, workerTimeout);
   const progress = { ...coordinates, phase: "projected", ownership: "transported_source", sourceIdentityMatched: true };
   expect(admitted.projected).toMatchObject(progress);
   expect(admitted.response).toMatchObject({ ...coordinates, outcome: "result", sourceIdentityMatched: true,
     measurements: { restore: { cache: "cold" } },
     detail: { cashChange: "1952.1", health: { aftertaxPremium: "37.83", medicalPaid: "83.28", medicalReimbursed: "0" } } });
-  const revoked = fresh({ mode: "withdraw_premium_after_projection", cohort: "combined_premium", request });
+  const revoked = fresh({ mode: "withdraw_premium_after_projection", cohort: "combined_premium", request }, workerTimeout);
   expect(revoked.projected).toMatchObject(progress);
   expect(revoked.response).toMatchObject({ ...coordinates, outcome: "error", sourceIdentityMatched: false });
   expect(revoked.response).not.toHaveProperty("detail");
-}, 30_000);
+}, 50_000);
