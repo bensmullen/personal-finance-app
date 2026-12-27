@@ -55,6 +55,7 @@ export function installMedicareSession(lengths: readonly number[] = [1, 12, 24],
   registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     const run = runs.find(item => canonicalSerialize(item.context) === canonicalSerialize(query.context));
     if (!directory.available || !run || query.householdId !== family.household || query.modelId !== uuid(8700) ||
+        !query.memberIds.includes(family.worker) || !query.memberIds.includes(family.retiree) ||
         (modelFingerprint !== undefined && query.modelFingerprint !== modelFingerprint)) return undefined;
     const sources = { status: "selected" as const, sources: { medicareMonths: run.months.map(month => month.input) } };
     selectionMetrics.reads++;

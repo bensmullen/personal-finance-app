@@ -2,7 +2,7 @@ import { compileCashFlow, compileExecutableScenario } from "../../../../src/appl
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { createSyntheticPersonalDraft, type JsonObject, type PersonalDraft } from "../../../../src/application/personalMvp.js";
 import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
-import { scenarioId } from "../../../../src/simulation/run.js";
+import { canonicalSerialize, scenarioId } from "../../../../src/simulation/run.js";
 import { resolveScenario, type ExecutableScenario } from "../../../../src/simulation/scenario.js";
 import { instant } from "../../../../src/time/index.js";
 import { ordinaryHouseholdModel, publishOrdinaryWithdrawal } from "../retirementCash/fundedScenario.js";
@@ -33,22 +33,26 @@ export function installComparisonSession() {
   if (compiled.status !== "compiled") throw new Error(JSON.stringify(compiled.diagnostics));
   const alternativeFingerprint = modeledPayrollKey(resolveScenario([root, compiled.value], alternativeId));
   const run = fixture(2);
+  const publishedContext = { ...run.context, scenarioId: rootId };
+  const publishedBasis = canonicalSerialize(publishedContext);
+  const publishedAlternativeBasis = canonicalSerialize({ ...publishedContext, scenarioId: alternativeId });
+  const modelFingerprint = modeledPayrollKey(model);
   const alternative = publishOrdinaryWithdrawal({ ...run, context: { ...run.context, scenarioId: alternativeId } },
     "same-run-published-alternative", { identities: { household: baseline.householdId, person: baseline.personId,
       ira: baseline.sourceAccountId, bank: baseline.destinationAccountId } }).selection;
   const control = { alternatePublished: true, withdrawOnRead: false };
   let alternativeReads = 0;
   registerHouseholdSourceSetPublisher({ publisherId: originalSourceSet.publisherId, select: query => {
-    if (query.modelFingerprint !== modeledPayrollKey(model) || query.householdId !== baseline.householdId ||
-        query.context.runId !== originalSourceSet.runId || query.context.asOf !== "2026-06-28T00:00:00.000Z" ||
-        query.context.dataCutoff !== "2026-06-28T00:00:00.000Z") return undefined;
-    if (query.context.scenarioId === rootId)
+    if (query.modelFingerprint !== modelFingerprint || query.householdId !== baseline.householdId ||
+        !query.memberIds.includes(baseline.personId)) return undefined;
+    const basis = canonicalSerialize(query.context);
+    if (basis === publishedBasis)
       return { status: "selected", sources: { retirementCashSource: baseline } };
-    if (control.alternatePublished && query.context.scenarioId === alternativeId && query.scenarioFingerprint === alternativeFingerprint &&
+    if (control.alternatePublished && basis === publishedAlternativeBasis && query.scenarioFingerprint === alternativeFingerprint &&
         (!control.withdrawOnRead || ++alternativeReads < 2))
       return { status: "selected", scenarioFingerprint: alternativeFingerprint, sources: { retirementCashSource: alternative } };
     return undefined;
   } });
 
-  return { model, published, compiler, baseline, intent, originalSourceSet, control };
+  return { model, published, compiler, baseline, intent, originalSourceSet, control, publishedContext };
 }

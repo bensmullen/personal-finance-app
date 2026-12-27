@@ -36,10 +36,11 @@ import { runHouseholdKernel } from "../src/simulation/householdExecution.js";
 import { createRunContext, runId, scenarioId } from "../src/simulation/run.js";
 import { instant } from "../src/time/index.js";
 import { USD } from "../src/values/index.js";
+import { modeledPayrollKey } from "../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { forecastDiagnosticMessage } from "../ui/entityPresentation.js";
 import { boundedEvidencePoints } from "../src/application/mortgageChartData.js";
 import type { PersonalHouseholdForecastReadModel } from "../src/application/householdProjection.js";
-import type { EvidenceWorkerResponse } from "../ui/forecast/protocol.js";
+import type { EvidenceWorkerResponse, ForecastWorkerRequest } from "../ui/forecast/protocol.js";
 import { compileHouseholdTax } from "../src/application/compiler/tax.js";
 import { resolveAnnualFinancialFact } from "../src/application/financialFacts.js";
 
@@ -2571,14 +2572,45 @@ async function applyPublishedBasis(page: import("@playwright/test").Page,
 }
 
 type BrowserSourceObservation = {
+  sourceHostRequest?: ForecastWorkerRequest;
   sourceHostEvidence?: object[];
   sourceHostBaseline?: { url: string; forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
 };
+
+async function observePublishedBrowserBasis(page: import("@playwright/test").Page) {
+  await page.addInitScript(() => {
+    const target = window as Window & BrowserSourceObservation;
+    const NativeWorker = window.Worker;
+    window.Worker = class extends NativeWorker {
+      postMessage(message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) {
+        const request = message as ForecastWorkerRequest;
+        if (request.operation === "baseline_forecast" && request.request.compiler.originalSourceSet)
+          target.sourceHostRequest = request;
+        if (Array.isArray(transferOrOptions)) super.postMessage(message, transferOrOptions);
+        else super.postMessage(message, transferOrOptions);
+      }
+    };
+  });
+}
+
+async function assertPublishedBrowserBasis(page: import("@playwright/test").Page,
+  model: ForecastWorkerRequest["model"], address: { publisherId: string; runId: string },
+  basis: { scenarioId: string; asOf: string; dataCutoff: string; start: string; end: string }) {
+  await expect.poll(async () => {
+    const sent = await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostRequest);
+    if (!sent) return undefined;
+    const { asOf, dataCutoff, runIdentity, compiler } = sent.request;
+    return { modelFingerprint: modeledPayrollKey(sent.model), address: compiler.originalSourceSet,
+      asOf, dataCutoff, runIdentity, scenarioId: compiler.cashFlow?.scenarioId,
+      start: compiler.cashFlow?.simulationStart, end: compiler.cashFlow?.simulationEnd };
+  }).toEqual({ ...basis, runIdentity: address.runId, address, modelFingerprint: modeledPayrollKey(model) });
+}
 
 test("installed synthetic Medicare sources settle in the browser worker and suppress a withdrawn selected month", async ({ page }) => {
   test.setTimeout(120_000);
   const { model, sourceSet } = await import("../test/d2/integrated/ordinaryHousehold/medicareSession.js");
   const { family } = await import("../test/d2/integrated/jointHousehold/s8FiveBExisting/household.js");
+  await observePublishedBrowserBasis(page);
   // Observe the browser's real structured-clone delivery, including the last
   // progress notification. The page sends only normal app requests.
   await page.addInitScript(() => {
@@ -2608,6 +2640,8 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
   await saveAndReloadPublishedPlan(page, sourceSet(2));
   await applyPublishedBasis(page, { bank: "Joint checking", person: family.worker, asOf: "2026-01-01",
     start: "2026-01-01", end: "2026-03-01" });
+  await assertPublishedBrowserBasis(page, model(), sourceSet(2), { scenarioId: family.scenario,
+    asOf: "2026-01-01", dataCutoff: "2026-01-01", start: "2026-01-01", end: "2026-03-01" });
   await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", "incomplete", { timeout: 45_000 });
   await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
     operation: "baseline_forecast", actualHistoryAvailable: false, cash: { amount: "1420.75", currency: "USD" },
@@ -2655,12 +2689,16 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
 test("the browser compares a separately published scenario on the saved run", async ({ page }) => {
   test.setTimeout(120_000);
   const { installComparisonSession } = await import("../test/d2/integrated/ordinaryHousehold/comparisonSession.js");
-  const { model, baseline, intent, originalSourceSet } = installComparisonSession();
+  const { model, baseline, intent, originalSourceSet, publishedContext } = installComparisonSession();
+  await observePublishedBrowserBasis(page);
   await importDraft(page, model);
   await saveAndReloadPublishedPlan(page, originalSourceSet);
   const account = (model.objects.Account![0] as { name: string }).name;
   await applyPublishedBasis(page, { bank: account, person: baseline.personId, asOf: "2026-06-28",
     start: "2026-06-01", end: "2026-08-01" });
+  await assertPublishedBrowserBasis(page, model, originalSourceSet, { scenarioId: publishedContext.scenarioId,
+    asOf: publishedContext.asOf.slice(0, 10), dataCutoff: publishedContext.dataCutoff.slice(0, 10),
+    start: publishedContext.simulationStart.slice(0, 10), end: publishedContext.simulationEnd.slice(0, 10) });
   await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/, { timeout: 45_000 });
   await page.getByRole("button", { name: "What If?", exact: true }).click();
   await page.getByLabel("Published alternative scenario ID", { exact: true }).fill(intent.scenarioId);

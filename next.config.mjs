@@ -1,4 +1,4 @@
-import { fileURLToPath } from "node:url";
+import constants from "next/constants.js";
 
 const repository = process.env.GITHUB_REPOSITORY?.split("/")[1];
 const isPagesBuild =
@@ -18,17 +18,17 @@ const nextConfig = {
   // The E2E demo hostname is a loopback-mapped .localhost secure context.
   // Permit only this CI dev host for assets/HMR; no production/wildcard grant.
   allowedDevOrigins: process.env.CI === "true" ? ["pfm-demo.localhost"] : undefined,
-  // Playwright's development server compiles a separate, synthetic worker host.
-  // Production has no dependency on the test registration module.
-  ...(process.env.NODE_ENV === "development" && process.env.PFM_PLAYWRIGHT_SOURCE_HOST === "1" ? {
-    turbopack: { rules: {
-      "ui/forecast/householdSourceHost.ts": {
-        loaders: [fileURLToPath(new URL("./e2e/support/household-source-host-loader.cjs", import.meta.url))],
-      },
-    } },
-  } : {}),
   images: { unoptimized: true },
   typescript: { tsconfigPath: "./tsconfig.next.json" },
 };
 
-export default nextConfig;
+export default function config(phase) {
+  // Resolve the worker's host import before bundling. This selection belongs
+  // to the Playwright development server and cannot be supplied at runtime.
+  if (phase === constants.PHASE_DEVELOPMENT_SERVER && process.env.PFM_PLAYWRIGHT_SOURCE_HOST === "1") {
+    return { ...nextConfig, turbopack: { resolveAlias: {
+      "./householdSourceHost.js": "./e2e/support/householdSourceHost.ts",
+    } } };
+  }
+  return nextConfig;
+}

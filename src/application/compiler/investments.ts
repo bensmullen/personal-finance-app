@@ -1081,6 +1081,19 @@ export const compileInvestments = (
     }
   }
 
+  // The selected distribution can admit another member's cash opening.
+  // Ordinary investment scope still belongs to the configured investor.
+  if (retirementCash !== undefined) {
+    const id = retirementCash.sourceAccountId;
+    const account = accounts.get(id);
+    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
+        String(account.owner_id).toLowerCase() !== retirementCash.personId || !household.value.memberIds.includes(retirementCash.personId))
+      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
+    if (retirementCash.personId !== ownerId && referencedAccountIds.has(id))
+      return unsupportedResult("INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
+        `Investment instructions for Account ${id} must belong to its execution owner.`, "Account", id, "owner_id");
+    referencedAccountIds.add(id);
+  }
   const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
   const fixedIncomeAccounts = new Set<string>();
   const originalAccounts = new Map(selectedOriginalAccounts.map(selection => [selection.accountId, selection]));
@@ -1091,16 +1104,6 @@ export const compileInvestments = (
         !household.value.memberIds.includes(String(account.owner_id)))
       return invalidResult("ORIGINAL_LIFECYCLE_OPENING_INVALID", "Selected lifecycle cash must address the canonical plan's owned accounts.", "Account", id);
     (iraCloseoutInventory === true ? iraCloseoutAccounts : referencedAccountIds).add(id);
-  }
-  // The selected distribution can admit another member's cash opening.
-  // Ordinary investment scope still belongs to the configured investor.
-  if (retirementCash !== undefined) {
-    const id = retirementCash.sourceAccountId;
-    const account = accounts.get(id);
-    if (!account || EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] !== "retirement" ||
-        String(account.owner_id).toLowerCase() !== retirementCash.personId || !household.value.memberIds.includes(retirementCash.personId))
-      return invalidResult("RETIREMENT_CASH_OPENING_INVALID", "Selected retirement cash must use an owned retirement Account.", "Account", id);
-    referencedAccountIds.add(id);
   }
   const inScopeInvestmentIds = new Set<string>();
   for (const [id, investment] of investments) {
