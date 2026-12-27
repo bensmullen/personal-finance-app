@@ -27,10 +27,6 @@ import { money } from "../../../../src/values/index.js";
 import { bank, household, payable, person, source, uuid } from "../medicareBank/scenario.js";
 import { cutoff, publicationByteMeter, published, publishers } from "./scenario.js";
 
-// The isolated portable-evidence process uses the same original inventory,
-// without loading a test runner or wrapping production source registration.
-const vi = process.env.PFM_MIXED_MEDICARE_PAYLOAD === undefined ? (await import("vitest")).vi : undefined;
-
 type NativeProviders = Parameters<typeof registerNativeSsaMedicareOriginalProviders>[0];
 type Inventory<K extends keyof NativeProviders> = NonNullable<ReturnType<NativeProviders[K]["readOriginals"]>>;
 type BankInventory = NonNullable<ReturnType<HouseholdBankOriginalProvider["readOriginals"]>>;
@@ -40,7 +36,7 @@ type Options = NonNullable<Parameters<FixturePublishers["author"]>[1]>;
 type MeterKey = "ssa" | "medicare" | "expense" | "bank";
 const at = (date: string) => instant(`${date}T00:00:00.000Z`);
 const memberIndex = (id: string) => Number(id.slice(-12)) - 10;
-const bytes = (value: unknown) => Buffer.byteLength(canonicalSerialize(value));
+const bytes = (value: unknown) => new TextEncoder().encode(canonicalSerialize(value)).byteLength;
 const monthScenario = scenarioId(uuid(6));
 const earlier = at("2025-12-03");
 const before = <T extends { readonly context: HouseholdBankEventContext }>(stored: T, c: HouseholdBankEventContext) => {
@@ -98,6 +94,9 @@ function expenseOriginal(facts: MedicareBankPremiumFacts, sourceRef: HouseholdEx
       { type: "cash", posting: "credit", amount, accountId: context.bankAccountId, cashFlowClass: "operating" },
     ]) };
 }
+
+type ExpenseRegistration = typeof expensePort.registerHouseholdExpenseOriginalProvider;
+export type ObservePaidExpenseRegistration = (replacement: ExpenseRegistration) => { mockRestore(): void };
 
 export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typeof runId>; readonly publishRunScopes?: boolean;
   readonly routeObservation?: Pick<MedicareRouteQuery, "asOf" | "dataCutoff">;
@@ -205,7 +204,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
   const counted = (c: HouseholdBankEventContext, kind: MeterKey, byteLength: number) =>
     monthForEvent.get(key(c))!.count(kind, byteLength);
 
-  function install({ controlPaidExpense = false } = {}) {
+  function install(observePaidExpenseRegistration?: ObservePaidExpenseRegistration) {
     registerSsaMedicareOriginalSources({ ssa: routePublishers.map(p => p.a1), irmaa: legal });
     registerNativeSsaMedicareOriginalProviders({
       ssa: { publisherId: ssaPublisherId, readOriginals: c => {
@@ -247,13 +246,12 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
     // Intercept registration only. The dedicated readers keep their original
     // closures while the generic expense port can independently refuse a read.
     const register = expensePort.registerHouseholdExpenseOriginalProvider;
-    const registration = controlPaidExpense ? vi!.spyOn(expensePort, "registerHouseholdExpenseOriginalProvider")
-      .mockImplementation(provider => register({ ...provider, readOriginal: (ref, c) => {
+    const registration = observePaidExpenseRegistration?.(provider => register({ ...provider, readOriginal: (ref, c) => {
         const original = provider.readOriginal(ref, c);
         const meter = paidExpenseForEvent.get(key(c));
         if (meter && original) { meter.reads++; meter.bytes += bytes(original); }
         return original && controls.paidExpense ? controls.paidExpense(original) : original;
-      } })) : undefined;
+      } }));
     try {
       registerMedicareBankIrmaaExpensePublisher({ publisherId: irmaaExpensePublisher, readOriginal: (ref, c) => {
         const doc = readExpense(ref, c);
