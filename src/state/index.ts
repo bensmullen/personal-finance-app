@@ -1492,6 +1492,17 @@ const checkpointIndex = (state: AuthoritativeState, key: CheckpointRecordKey): P
   return (record === undefined ? undefined : indexedRecords.get(record)?.index)?.fork()
     ?? new PersistentStringIndex<object>(Object.entries(record ?? {}));
 };
+/** Private replay roots share persistent indexes. A display window needs
+ * only the newly committed keys, never an enumeration of the archived book. */
+export function addedHealthEventKeys(before: AuthoritativeState, after: AuthoritativeState) {
+  const added = (key: "fsaRestrictedEvents" | "medicareRouteDueCoverage") => {
+    if (!after[key]) return [];
+    const { changes } = checkpointIndex(after, key).changesSince(checkpointIndex(before, key));
+    return changes.flatMap(change => change.before === undefined && change.after !== undefined ? [change.key] : []);
+  };
+  return { fsa: added("fsaRestrictedEvents"), medicare: added("medicareRouteDueCoverage") };
+}
+
 const medicareHistoryInvalid = (message: string): never => failValidation({ severity: "error",
   code: "MEDICARE_ROUTE_HISTORY_NOT_ADMITTED", entityType: "medicare_route", message });
 function requireMedicareHistory(value: unknown, message: string): asserts value {

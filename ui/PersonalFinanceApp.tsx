@@ -1046,6 +1046,14 @@ export function PersonalFinanceApp() {
             {householdForecast && (objectEntries(draft, "Investment").length > 0) ? <HouseholdChart forecast={householdForecast} cashFlowOnly={false} investing calm pending={interactive.baseline.pending} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending} /> : <p role="status">{interactive.baseline.pending ? "Calculating forecast…" : "No supported investment trend yet. Review holdings and forecast setup."}</p>}
             <a href="#investment-sources">Review investment sources</a></section>}
           {primary === "Net Worth" && subnav === "Debt" && <MortgageOutlook draft={draft} forecast={householdForecast} currency={sessionSettings.baseCurrency} asOf={sessionSettings.asOf} selectedMonth={mortgageMonth} selectMonth={setMortgageMonth} selectedLoan={mortgageLoan} selectLoan={setMortgageLoan} />}
+          {primary === "Plan" && subnav === "Current Plan" && (
+              <RetirementIncomeChart draft={draft} forecast={householdForecast} asOf={sessionSettings.asOf} start={sessionSettings.simulationStart} end={sessionSettings.simulationEnd}
+                pending={interactive.baseline.pending} lifecycle={interactive.baseline.lifecycle} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending}
+                onEvents={() => navigate("Plan", "Life Events")} onCash={() => navigate("Money", "Cash Flow")} />
+          )}
+          {primary === "Money" && subnav === "Insurance & coverage" &&
+            <header className="calm-page-header"><div><p className="calm-eyebrow">Cash</p><h1>Insurance &amp; coverage</h1>
+              <p>Review health costs and term-life protection for your household.</p></div></header>}
           {(["Planning", "Cash", "Investing", "Debt"] as const).map(area => <PlanningGoals
             key={area + replacementIdentity} area={area} draft={draft} settings={sessionSettings} commit={updateCanonicalModel}
             active={subnav === ({ Planning: "Current Plan", Cash: "Insurance & coverage", Investing: "Investments & retirement", Debt: "Debt" })[area]}
@@ -1120,9 +1128,6 @@ export function PersonalFinanceApp() {
           )}
           {primary === "Plan" && subnav === "Current Plan" && (
             <>
-              <RetirementIncomeChart draft={draft} forecast={householdForecast} asOf={sessionSettings.asOf} start={sessionSettings.simulationStart} end={sessionSettings.simulationEnd}
-                pending={interactive.baseline.pending} lifecycle={interactive.baseline.lifecycle} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending}
-                onEvents={() => navigate("Plan", "Life Events")} onCash={() => navigate("Money", "Cash Flow")} />
               <HouseholdPlan
                 draft={draft}
                 readiness={readiness}

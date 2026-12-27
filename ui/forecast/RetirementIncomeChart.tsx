@@ -26,6 +26,7 @@ export function RetirementIncomeChart({ draft, forecast, asOf, start, end, stale
     <p className="eyebrow">Planning</p><h1>Your current plan</h1>
     <p className="planning-insight">{data.adults.map(adult => `${adult.name}: ${adult.confirmed.length ? `retirement planned ${[...new Set(adult.confirmed.map(plan => plan.date))].join(", ")}` : adult.proposal ? `age-65 suggestion ${adult.proposal}, not confirmed` : "retirement date unknown"}`).join(". ") || "Record your household to begin your retirement timeline"}. A complete retirement income picture is still unavailable.</p>
     <button type="button" className="calm-action calm-action-primary" onClick={onEvents}>Review retirement dates</button>
+    <a className="calm-action" href="#plan-goals-Planning">Plan income or withdrawals</a>
     {month ? <figure className="source-month" aria-label="Retirement income composition" data-source-status="partial">
       <figcaption><h2>Retirement payments this month</h2></figcaption>
       <label>Month with payments <select value={month.start} onChange={event => selectMonth(event.target.value)}>

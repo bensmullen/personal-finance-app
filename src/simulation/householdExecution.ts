@@ -62,6 +62,7 @@ import {
   authoritativeCheckpointDelta,
   legacyPaidExpenseReplayCommitments,
   type D2PostedTransactionProof,
+  addedHealthEventKeys,
   authoritativeStateChangesSince,
   snapshotAuthoritativeCheckpoint,
   isAuthoritativeCheckpointSnapshot,
@@ -2019,7 +2020,16 @@ export const replayHouseholdForecastWindow = (
   selectedWindow: Period,
   observer?: PerformanceObserver,
   phase?: (phase: HouseholdReplayPhase, counts?: HouseholdReplayVerificationCounts) => void,
-): CompiledHouseholdProjectionRunResult => {
+): CompiledHouseholdProjectionRunResult => replayHouseholdWindowEvidence(forecast, selectedWindow, observer, phase).result;
+
+/** Source release and replay verification are shared with all other
+ * callers. Window-local lookup keys stay out of the serialized forecast. */
+export const replayHouseholdWindowEvidence = (
+  forecast: Pick<HouseholdForecastSummaryResult, "periods" | "runMetadata" | "replay">,
+  selectedWindow: Period,
+  observer?: PerformanceObserver,
+  phase?: (phase: HouseholdReplayPhase, counts?: HouseholdReplayVerificationCounts) => void,
+): { result: CompiledHouseholdProjectionRunResult; healthKeys: ReturnType<typeof addedHealthEventKeys> } => {
   const report = (value: HouseholdReplayPhase, counts?: HouseholdReplayVerificationCounts) => {
     try { phase?.(value, counts); } catch { /* Measurement cannot affect replay. */ }
   };
@@ -2032,6 +2042,7 @@ export const replayHouseholdForecastWindow = (
   const performance = createPerformanceSession(observer);
   let result: CompiledHouseholdProjectionRunResult | undefined;
   let replayedRoot: AuthoritativeState | undefined;
+  let windowOpening = kernel.executable.reconciledOpeningState;
   let verifyMedicareRelease: (() => void) | undefined;
   let verifyConsumerDebtRelease: (() => void) | undefined;
   try {
@@ -2041,13 +2052,17 @@ export const replayHouseholdForecastWindow = (
     if (phase !== undefined && !isMixedReplayKernel(kernel)) observeForecastSourceRoot(forecast);
     else admission?.history?.admitModel?.();
     const checkpoint = (forecastCheckpoints.get(forecast) ?? []).filter(value => value.at <= selectedWindow.start).at(-1);
+    windowOpening = checkpoint?.state ?? windowOpening;
     report("replay_started");
     const replay = runCompiledHouseholdProjectionInternal({
       compiled: { ...kernel.executable, executionKernel: kernel }, runContext,
     }, performance, { accept: () => {}, retain: period => period.start >= selectedWindow.start && period.end <= selectedWindow.end,
       ...(checkpoint === undefined ? {} : { resume: checkpoint }), stopAfter: selectedWindow.end,
       retainDiagnostics: period => period.start >= selectedWindow.start,
-      checkpoint: (_period, state) => { replayedRoot = state; } }, undefined, false,
+      checkpoint: (period, state) => {
+        if (period.end <= selectedWindow.start) windowOpening = state;
+        replayedRoot = state;
+      } }, undefined, false,
       verify => { verifyMedicareRelease = verify; }, verify => { verifyConsumerDebtRelease = verify; });
     report("replay_executed");
     performance.counters({ replayCheckpointResumes: checkpoint === undefined ? 0 : 1,
@@ -2081,5 +2096,5 @@ export const replayHouseholdForecastWindow = (
     observeAuthoritativeSourceHistory(selectedRoot, runContext);
   }
   observeLifecycleCashSources(kernel.executable.participants, runContext);
-  return result;
+  return { result, healthKeys: addedHealthEventKeys(windowOpening, selectedRoot) };
 };

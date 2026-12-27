@@ -177,7 +177,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         <button onClick={add}>Add {q.key === "bank" ? "bank account" : q.owner.toLowerCase()}</button></div>}
     </div>;
   };
-  return <section className="panel planning-goals" ref={section} aria-label={title}>
+  return <section id={"plan-goals-" + area} tabIndex={-1} className="panel planning-goals" ref={section} aria-label={title}>
     <h2 tabIndex={-1}>{request ? goals[request.goal][1] : title}</h2>
     {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
     {!request ? <>

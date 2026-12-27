@@ -19,7 +19,7 @@ export function InsuranceSection({ draft, setDraft, initialPolicyId }: Props & {
   const [editing, setEditing] = useState<string | undefined>(initialPolicyId), [lifePolicy, setLifePolicy] = useState<string>();
   const policies = objectEntries(draft, "Insurance").filter(row => row.insurance_type !== "health");
   return <section aria-label="Insurance & coverage" className="panel">
-    <div className="page-head compact"><div><h1>Insurance & coverage</h1><p>Term-life protection, monthly premiums and a conditional benefit.</p></div><button className="primary" onClick={() => setEditing("new")}>Add term-life policy</button></div>
+    <div className="page-head compact"><div><h2>Term-life protection</h2><p>Monthly premiums and a conditional benefit.</p></div><button className="primary" onClick={() => setEditing("new")}>Add term-life policy</button></div>
     {!policies.length && !editing && <p>No saved term-life policies.</p>}
     <div className="object-grid">{policies.map(policy => {
       const id = String(policy.insurance_id), death = objectEntries(draft, "Event").find(item => item.event_id === policy.death_event_id);

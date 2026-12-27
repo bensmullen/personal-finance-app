@@ -3,7 +3,7 @@ import { householdWithdrawalRows, householdBenefitRows, issuerCardMinimumDto, ob
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, hasBoundRetirementCash, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
-import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
+import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdWindowEvidence, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
 import type { ConsumerDebtPostingEvidence, D2PostingRegistration, EducationCashPosting, EducationRothPosting, IraConversionPosting,
   RetirementDistributionRecord, WorkplaceCashPosting } from "../state/index.js";
@@ -54,7 +54,8 @@ export interface HouseholdEvidenceRequest extends HouseholdEvidenceSelection {
 }
 
 type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
-type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
+type WindowReplay = ReturnType<typeof replayHouseholdWindowEvidence>;
+type EvidenceReplay = WindowReplay["result"];
 type EvidenceTransaction = EvidenceReplay["periods"][number]["transactions"][number];
 type BenefitJournalEvidence = { readonly family: "ssa" | "pension"; readonly personId: string; readonly withholding: Money };
 function treasuryRows(basis: EvidenceBasis, state: EvidenceReplay["state"], start: string, end: string) {
@@ -74,9 +75,9 @@ function treasuryRows(basis: EvidenceBasis, state: EvidenceReplay["state"], star
   });
 }
 
-function selectedHealthRows(state: EvidenceReplay["state"], start: string, end: string) {
+function selectedHealthRows(state: EvidenceReplay["state"], keys: WindowReplay["healthKeys"], start: string, end: string) {
   const thisMonth = (at: string) => at >= start && at < end;
-  const entitlements = Object.values(state.fsaRestrictedEvents ?? {}).filter(row => thisMonth(row.context.eventAt))
+  const entitlements = keys.fsa.map(key => state.fsaRestrictedEvents![key]!).filter(row => thisMonth(row.context.eventAt))
     .sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt) || a.ordinal - b.ordinal)
     .map(({ reference, effect, balance, context }) => ({
       personId: reference.scope.personId, date: context.eventAt, kind: effect.kind,
@@ -84,7 +85,7 @@ function selectedHealthRows(state: EvidenceReplay["state"], start: string, end: 
       ...(effect.kind === "close" ? { forfeited: effect.forfeiture.amount.toString(), carry: effect.transfer?.amount.amount.toString() } : {}),
       ...("amount" in effect ? { amount: effect.amount.amount.toString() } : {}),
     }));
-  const due = Object.values(state.medicareRouteDueCoverage ?? {}).filter(row => thisMonth(row.eventAt));
+  const due = keys.medicare.map(key => state.medicareRouteDueCoverage![key]!).filter(row => thisMonth(row.eventAt));
   const premiums = due.flatMap(row => {
     if (row.kind === "inventory") return [{ date: row.eventAt, kind: row.kind, personId: String(row.personId),
       excluded: row.excluded.map(item => item.part) }];
@@ -137,7 +138,7 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
   const cache = evidenceWindows.get(basis) ?? new Map<string, EvidenceWindow>();
   const cached = cache.get(key);
   if (cached) { cache.delete(key); cache.set(key, cached); evidencePhase(observation, "replay_cached"); observeHouseholdForecastSources(basis); return cached; }
-  const replay = replayHouseholdForecastWindow(basis, { start: instant(start), end: instant(end) }, undefined,
+  const { result: replay, healthKeys } = replayHouseholdWindowEvidence(basis, { start: instant(start), end: instant(end) }, undefined,
     (phase, counts) => { try { observation?.phase?.(phase, counts); } catch { /* Observation only. */ } });
   const debt = new WeakMap<EvidenceTransaction, ConsumerDebtPostingEvidence>();
   const fsa = new WeakMap<EvidenceTransaction, D2PostingRegistration["role"]>();
@@ -190,7 +191,7 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     if (registration.kind === "consumer_debt_original") debt.set(transaction, registration.evidence);
     else fsa.set(transaction, registration.role);
   }
-  const boundedReplay = Object.freeze({ treasury: treasuryRows(basis, replay.state, start, end), healthRows: selectedHealthRows(replay.state, start, end), periods: replay.periods, closingLiabilities: replay.state.liabilities,
+  const boundedReplay = Object.freeze({ treasury: treasuryRows(basis, replay.state, start, end), healthRows: selectedHealthRows(replay.state, healthKeys, start, end), periods: replay.periods, closingLiabilities: replay.state.liabilities,
     consumerDebtFor: (transaction: EvidenceTransaction) => debt.get(transaction),
     fsaRoleFor: (transaction: EvidenceTransaction) => fsa.get(transaction),
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),

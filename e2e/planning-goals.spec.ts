@@ -54,13 +54,13 @@ for (const width of [1440, 390]) test.describe("Plan benefits at " + width, () =
     await section.getByText("Confirm request", { exact: true }).click();
     await reloadPlan(page);
     await clickFinancialDestination(page, "Planning");
-    await section.locator(".saved-request summary").click();
+    await section.locator(".saved-request > summary").click();
     await expect(section).toContainText("1,000.01 USD");
     await expect(section).toContainText("Incomplete");
     await section.getByText("Explore What If").click();
     await expect(page.getByText(/Requests awaiting records/)).toBeVisible();
     await navigateOwner(page, "Plan", "Current Plan");
-    await section.locator(".saved-request summary").click();
+    await section.locator(".saved-request > summary").click();
     await section.getByText("Remove request").click();
     await section.getByText("Confirm removal of request only").click();
     await expect(section.locator(".saved-request")).toHaveCount(0);
@@ -80,7 +80,7 @@ test("Medicare no election and elected zero stay distinct at double text size", 
   await section.getByText("Review request", { exact: true }).click();
   await expect(section).toContainText("No election");
   await section.getByText("Confirm request").click();
-  await section.locator(".saved-request summary").click();
+  await section.locator(".saved-request > summary").click();
   await section.getByText("Edit request").click();
   await section.getByLabel("Are you enrolled?", { exact: true }).selectOption("enrolled");
   await section.getByLabel("Which premium?", { exact: true }).selectOption("B");
@@ -93,7 +93,7 @@ test("Medicare no election and elected zero stay distinct at double text size", 
   await section.getByText("Confirm request", { exact: true }).click();
   await reloadPlan(page);
   await navigateOwner(page, "Money", "Insurance & coverage");
-  await section.locator(".saved-request summary").click();
+  await section.locator(".saved-request > summary").click();
   await expect(section).toContainText("Part B");
   await expect(section).toContainText("0 USD");
   await expect(section).not.toContainText("No election");
@@ -190,8 +190,13 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
   await section.getByText("Confirm request", { exact: true }).click();
   await reloadPlan(page);
   await visit();
-  await section.locator(".saved-request summary").click();
+  await section.locator(".saved-request > summary").click();
   await expect(section).toContainText(evidence);
+  if ("withholding" in answers || "kind" in answers && answers.kind === "basis") {
+    await section.getByText("Annual tax details", { exact: true }).click();
+    await expect(section.getByRole("button", { name: /Review 2026 filing status · Taylor Example/ })).toBeVisible();
+    await section.getByText("Annual tax details", { exact: true }).click();
+  }
   await expect(section.locator(".saved-request .goal-gap")).toHaveAttribute("data-status", goal === "Use 529 savings" ? "unsupported" : "incomplete");
   if (goal === "Review a Treasury bond") {
     await expect(section).toContainText("2025-11-01");
@@ -210,7 +215,7 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
     await section.getByText("Move policy back to requests").click();
     await expect(section.getByLabel("Your share each month", { exact: true })).toHaveValue("47.61");
     await section.getByRole("button", { name: "Cancel", exact: true }).click();
-    await section.locator(".saved-request summary").click();
+    await section.locator(".saved-request > summary").click();
   }
   await section.getByText("Review published sources").click();
   await expect(page.locator("#published-sources")).toHaveAttribute("open", "");

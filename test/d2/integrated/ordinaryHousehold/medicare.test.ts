@@ -6,7 +6,7 @@ import { baselineResultMatchesRequest } from "../../../../src/application/intera
 import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
 import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
-import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
+import { replayHouseholdForecastWindow, replayHouseholdWindowEvidence, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize, createRunContext, scenarioId } from "../../../../src/simulation/run.js";
 import { outstandingExpenseClaimsAmount } from "../../../../src/state/index.js";
@@ -151,7 +151,13 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
     const monthly = executeForecastWorkerRequest(structuredClone(evidence), clock);
     expect(monthly).toMatchObject({ outcome: "result", sourceIdentityMatched: true });
     const terminal = restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
-    const closing = replayHouseholdForecastWindow(terminal, terminal.periods.at(-1)!.period).state;
+    const last = replayHouseholdWindowEvidence(terminal, terminal.periods.at(-1)!.period);
+    const closing = last.result.state;
+    // The last month of both longer runs has two inventories and no
+    // elections. January has two inventories, two bank payments and one award.
+    expect(last.healthKeys.medicare).toHaveLength(count === 1 ? 5 : 2);
+    expect(last.healthKeys.fsa).toEqual([]);
+    expect(last.healthKeys.medicare.every(key => closing.medicareRouteDueCoverage![key]!.eventAt >= terminal.periods.at(-1)!.period.start)).toBe(true);
     const coverage = Object.values(closing.medicareRouteDueCoverage ?? {});
     expect(coverage.filter(row => row.kind === "inventory")).toHaveLength(count * 2);
     expect(coverage.filter(row => row.kind === "bank_paid")).toHaveLength(2);
