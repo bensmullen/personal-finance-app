@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-26",
+  "as_of": "2026-12-27",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -43,7 +43,8 @@
         469,
         470,
         478,
-        483
+        483,
+        489
       ]
     },
     "R11": {
@@ -447,7 +448,8 @@
         439,
         469,
         470,
-        483
+        483,
+        489
       ],
       "spec_requirement_ids": [
         "PFA-DET-015",
@@ -1531,6 +1533,39 @@
         "PFA-INS-013"
       ],
       "scope": "After independently accepted and PM-merged #470, deliver genuinely user-session authored or selected D2 household source composition, normal C2 Medicare descriptor and trusted worker release, all feasible original-backed A/B/C source-to-canonical-cash/tax/reference/replay, negative readiness, proportional source work and explicit missing real issuer/law diagnostics; final #149 acceptance, #350 real recurring funded RMD publisher and #120 PM UAT remain independent."
+    },
+    {
+      "issue_number": 489,
+      "owner_stage": "D2-D-normal-user-A-B-C-frontend-integration",
+      "blocking_gate": "D2",
+      "depends_on": [
+        439,
+        453,
+        460,
+        469,
+        470,
+        478,
+        483
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-016",
+        "PFA-DET-017",
+        "PFA-DET-018",
+        "PFA-DET-019",
+        "PFA-DET-020",
+        "PFA-DET-021",
+        "PFA-DET-022",
+        "PFA-DET-023",
+        "PFA-TAX-015",
+        "PFA-INS-013",
+        "PFA-UX-015",
+        "PFA-UX-016",
+        "PFA-UX-017",
+        "PFA-UX-018",
+        "PFA-UX-019",
+        "PFA-UX-020"
+      ],
+      "scope": "After independent backend-software acceptance on original #149, implement normal end-user D2 A1–A4/B1–B3/C1–C3 authoring, selection, source-truthful results and actual UI-to-financial compiler/replay/worker tests. Preserve unavailable institutional issuer/BANK/tax and #350 guarded actual RMD as explicit blockers; #120 is the separate final human UAT gate."
     }
   ],
   "legacy_open_task_reconciliation": {
