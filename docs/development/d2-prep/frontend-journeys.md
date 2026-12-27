@@ -140,3 +140,17 @@ owner of its amount and coverage dates.
   projected month withheld before the worker releases detail. Compare these
   artifacts with the exact cash and independent replay assertions in
   test/forecastSchedules.test.ts and the ordinary household suites above.
+
+For an unpriced USD fund or equity, edit the holding in Investing and enter
+the opening price of one unit. A conversion destination with zero units still
+needs a positive price. This assumption is revisable at the same holding.
+The application derives opening market value from quantity and price. A
+previously recorded valuation, linked asset or custodian-specific Treasury
+lot retains its own authority. The conversion requires separate previously
+taxed basis, ownership, acceptance and same-plan confirmation. Inspect
+conversion-confirm and conversion-investing in the browser archives.
+
+Selected retirement evidence uses a private month index for each verified
+forecast. A warm selection still checks the current publisher, model and
+submitted amounts. The second-member test in ordinaryHousehold/lifecycle
+changes a deposit by one cent and withdraws the source after warming the index.

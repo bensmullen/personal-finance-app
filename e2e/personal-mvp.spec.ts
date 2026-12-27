@@ -2778,7 +2778,7 @@ for (const kind of ["coverage", "treasury"] as const) {
       const style = await page.addStyleTag({ content: "html {font-size:200% !important}" });
       if (width === 390) {
         const axis = page.getByRole("figure", { name: "Modeled statement income versus expenses" })
-          .locator(".recharts-xAxis .recharts-cartesian-axis-tick text");
+          .locator("svg text").filter({ hasText: /^(Jan|Feb)$/ });
         await expect(axis).toHaveText(["Jan", "Feb"]);
         const [jan, feb] = await axis.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
         expect(jan!.right).toBeLessThan(feb!.left);
@@ -2910,6 +2910,13 @@ test("move vested value to the same plan Roth holding and read both worker legs"
   const investment = source.objects.Investment!.filter(isJsonObject).find(row => row.investment_id === retirementInvestment)!;
   await importDraft(page, addPersonalObject(account, "Investment", target, {
     ...investment, symbol: "ROTH-DEMO", account_id: roth, quantity: "0", market_value: "0" }));
+  await openContributions(page);
+  await openReturnDetails(page);
+  await page.getByRole("button", { name: "Edit holding ROTH-DEMO", exact: true }).click();
+  const editor = page.getByRole("dialog", { name: "Edit Investment" });
+  await editor.getByLabel("Opening unit price", { exact: true }).fill("100.00");
+  await editor.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect(editor).toHaveCount(0);
   const activity = await openHoldingActivity(page, retirementInvestment);
   await activity.getByLabel("Activity type", { exact: true }).selectOption("conversion");
   await activity.getByLabel("Operation date", { exact: true }).fill("2026-01-15");

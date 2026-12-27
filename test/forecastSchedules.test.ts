@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { changeRequest, planningRequests, type Request } from "../src/application/planningRequests.js";
+import { changeRequest, planningRequests, withOpeningUnitPrice, type Request } from "../src/application/planningRequests.js";
 import { compileDomainMechanics } from "../src/application/compiler/domainMechanics.js";
 import { createPrimitiveRuntimeStateStore } from "../src/simulation/period.js";
 import { executeDomainOperation } from "../src/simulation/domainMechanics.js";
@@ -102,4 +102,16 @@ it("moves a cent with explicit zero withholding, retries once and rejects a late
   expect(() => executeDomainOperation(after, input, { ...second!, amount: "800.02" })).toThrow();
   expect(canonicalSerialize(after.state)).toBe(committed);
   expect(executeDomainOperation(after, input, second!).state.accounts[account]!.cash).toEqual(money("800"));
+});
+
+it("derives an exact opening value without overwriting an imported quote or basis", () => {
+  const target = "a4890000-0000-4000-8000-000000000041";
+  const draft = addPersonalObject(model, "Investment", target, { account_id: account,
+    investment_type: "fund", symbol: "FUND", quantity: "1.25", after_tax_basis: "0" });
+  const priced = withOpeningUnitPrice(draft, target, "100.04");
+  expect(priced.objects.Investment!.at(-1)).toMatchObject({ price: "100.04", market_value: "125.05", after_tax_basis: "0" });
+  expect(withOpeningUnitPrice(priced, target, "80").objects.Investment!.at(-1)).toMatchObject({ market_value: "100" });
+  expect(() => withOpeningUnitPrice(priced, family.retirementInvestment, "80")).toThrow();
+  expect(() => withOpeningUnitPrice(priced, target, "0")).toThrow();
+  expect(() => withOpeningUnitPrice(priced, target, "80.001")).toThrow();
 });

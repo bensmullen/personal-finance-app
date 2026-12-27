@@ -20,7 +20,7 @@ export type HouseholdEvidenceProof = PortableHouseholdReplayArtifact;
 export type { ReplayRestoreMeasurement } from "../simulation/r3/replayArtifact.js";
 export type { HouseholdReplayVerificationCounts } from "../simulation/householdExecution.js";
 export type HouseholdEvidencePhase = Parameters<NonNullable<import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver["phase"]>>[0]
-  | "catalog_validation_started" | "catalog_validated" | "qualification_started" | "qualification_validated"
+  | "catalog_validation_started" | "catalog_validated" | "qualification_started" | "retirement_index_created" | "qualification_validated"
   | import("../simulation/householdExecution.js").HouseholdReplayPhase | "replay_cached";
 export interface HouseholdEvidenceObserver extends ReplayRestoreObserver {
   readonly phase?: (phase: HouseholdEvidencePhase, counts?: import("../simulation/householdExecution.js").HouseholdReplayVerificationCounts) => void;
@@ -131,6 +131,24 @@ type JournalWindow = Omit<EvidenceWindow, "closingLiabilities">;
 // Readers restore/check the exact portable wire before looking up this cache.
 const evidenceWindows = new WeakMap<EvidenceBasis, Map<string, EvidenceWindow>>();
 const evidenceCatalogs = new WeakMap<EvidenceBasis, ReadonlySet<string>>();
+
+// Key only by the private forecast returned after portable wire and source
+// admission. Never cache caller points, source permission or the archive.
+// Both kinds of retirement payments share this index across warm selections.
+const retirementIndexes = new WeakMap<EvidenceBasis, {
+  readonly benefits: ReturnType<typeof householdBenefitRows>;
+  readonly withdrawals: ReturnType<typeof householdWithdrawalRows>;
+}>();
+function retirementIndex(original: EvidenceBasis, observation?: HouseholdEvidenceObserver) {
+  const prior = retirementIndexes.get(original);
+  if (prior) return prior;
+  const index = { benefits: householdBenefitRows(original), withdrawals: householdWithdrawalRows(original) };
+  retirementIndexes.set(original, index);
+  if (hasBoundRetirementBenefits(original.replay.kernel.executable) || hasBoundRetirementCash(original.replay.kernel.executable))
+    evidencePhase(observation, "retirement_index_created");
+  return index;
+}
+
 function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver): EvidenceWindow {
   const selected = basis.periods.filter(period => period.period.start >= start && period.period.end <= end);
   if (!selected.length || selected.length > 12 || selected[0]!.period.start !== start || selected.at(-1)!.period.end !== end)
@@ -363,7 +381,7 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   };
   points.forEach(selectedPeriod);
   evidencePhase(observation, "qualification_started");
-  const benefits = householdBenefitRows(original), withdrawals = householdWithdrawalRows(original);
+  const { benefits, withdrawals } = retirementIndex(original, observation);
   points.forEach((point, index) => {
     const period = selectedPeriod(point, index);
     const canonical = period.outputCapabilities;

@@ -1,6 +1,6 @@
 "use client";
 
-import { completeTreasuryOpening } from "../src/application/planningRequests.js";
+import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
 import { useEffect, useRef, useState } from "react";
 import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPersonalPurchasePlans, getPayrollContributionPlans, type getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
@@ -288,6 +288,10 @@ function ObjectEditor({
     setEditing(proposed);
   };
   const treasury = type === "Investment" && editing?.investment_type === "bond" && ["tips", "series_ee"].includes(String(editing.instrument_subtype));
+  const pricing = type === "Investment" && editing && canPriceOpening(draft, editing);
+  const quote = String(editing?.openingUnitPrice ?? editing?.price ?? "");
+  const applyQuote = (candidate: PersonalDraft, id: string) => pricing && (quote || editing?.opening_price_source === "user_forecast")
+    ? withOpeningUnitPrice(candidate, id, quote) : candidate;
   const create = () => {
     if (!editing) return;
     const missing = Object.entries(fields).filter(([name, field]) => name !== descriptor.idField && !field.derived && field.required && (editing[name] === undefined || editing[name] === null || editing[name] === ""));
@@ -298,10 +302,10 @@ function ObjectEditor({
     try {
       const id = objectId(type, editing);
       const next = addPersonalObject(draft, type, id, editing);
-      setDraft(treasury ? completeTreasuryOpening(next, id, String(editing.statementLot ?? ""), String(editing.statementValue ?? "")) : next);
+      setDraft(treasury ? completeTreasuryOpening(next, id, String(editing.statementLot ?? ""), String(editing.statementValue ?? "")) : applyQuote(next, id));
       close();
     }
-    catch (failure) { setCreationError(treasury && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
+    catch (failure) { setCreationError((treasury || pricing) && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
   };
   const saveField = (
     field: string,
@@ -328,8 +332,8 @@ function ObjectEditor({
     if (creating) { create(); return; }
     const original = values.find(item => objectId(type, item) === editingId);
     const patch = Object.fromEntries(Object.entries(editing).filter(([name, value]) => name !== descriptor.idField && (fields[name]?.mutable || original?.[name] === undefined) && value !== original?.[name]));
-    try { setDraft(patchPersonalObject(draft, type, editingId!, patch)); close(); }
-    catch (failure) { setCreationError(authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
+    try { setDraft(applyQuote(patchPersonalObject(draft, type, editingId!, patch), editingId!)); close(); }
+    catch (failure) { setCreationError(pricing && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
   };
   const incompatibleFields = type === "Investment" && editing ? Object.keys(fields).filter(name => !investmentFieldApplies(name, editing)) : [];
   const editableFields = Object.keys(fields).filter((name) =>
@@ -465,6 +469,20 @@ function ObjectEditor({
                 />
               ))}
             </div>
+            {pricing && <fieldset>
+              <legend>Opening value for this forecast</legend>
+              <p>Enter the price of one unit at forecast start. Even an empty destination needs a price before a transfer. Leave it blank if unknown.</p>
+              <FieldShell fieldKey="price" required={editing.opening_price_source === "user_forecast"} presentation={{
+                key: "price", label: "Opening unit price", format: "money", state: "optional", disclosure: "common",
+                unit: "USD per unit", semanticFamily: "investment.holding", semanticBinding: "price", semanticScope: editingId!,
+                source: "Your forecast assumption", dependencies: ["account_id", "quantity"],
+                description: "Opening value equals the number of units times this price.", example: "100.00",
+                why: "This values the holding without recording a purchase.", suggestion: "Use a known price for the opening date."
+              }}>
+                <input value={quote} inputMode="decimal" autoComplete="off" onChange={event => saveField("openingUnitPrice", event.target.value)} />
+              </FieldShell>
+              <small>Forecast assumption only. This does not establish cost basis or an issuer quote.</small>
+            </fieldset>}
             {creating && treasury && <fieldset>
               <legend>Opening custody statement</legend>
               <p>Use one unit per lot. The statement’s opening value is separate from your cost basis. Without matching issuer records this holding can prevent a forecast.</p>

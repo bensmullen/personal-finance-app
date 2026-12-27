@@ -498,3 +498,32 @@ export function completeTreasuryOpening(model: PersonalDraft, id: string, lotRef
   return { ...model, objects: { ...model.objects, Investment: model.objects.Investment!.map(item => item !== row ? item :
     { ...row, tax_lots: [lot], price: statementValue, market_value: statementValue }) } };
 }
+
+/** A manual opening assumption never replaces an imported valuation or
+ * supplies custody, basis, a purchase or a future return assumption. */
+export function canPriceOpening(model: PersonalDraft, row: JsonObject) {
+  const account = objects(model, "Account").find(item => item.account_id === row.account_id);
+  if (!account || account.currency !== "USD" || row.asset_id != null ||
+      row.currency != null && row.currency !== "USD" ||
+      row.owner_id != null && row.owner_id !== account.owner_id ||
+      row.opening_price_source !== "user_forecast" && (row.price != null || row.market_value != null)) return false;
+  if (row.investment_type === "bond") return account.account_type === "taxable_brokerage" &&
+    ["treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(row.instrument_subtype));
+  return ["equity", "fund"].includes(String(row.investment_type)) && row.instrument_subtype == null &&
+    ["traditional_401k", "roth_401k", "traditional_ira", "roth_ira", "hsa", "hsa_investment",
+      "403b", "457b", "taxable_brokerage"].includes(String(account.account_type));
+}
+
+export function withOpeningUnitPrice(model: PersonalDraft, id: string, price: string) {
+  const matches = objects(model, "Investment").filter(item => item.investment_id === id);
+  const row = matches[0];
+  if (matches.length !== 1 || !row || !canPriceOpening(model, row))
+    throw new Error("Review the holding, its opening value and the account owner.");
+  if (!/^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(price) || !decimal(price).isPositive())
+    throw new Error("Enter a positive opening unit price in dollars and cents.");
+  if (typeof row.quantity !== "string" || !/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(row.quantity))
+    throw new Error("Enter the opening units, including zero for an empty holding.");
+  const value = decimal(row.quantity).times(decimal(price)).toString();
+  return { ...model, objects: { ...model.objects, Investment: model.objects.Investment!.map(item =>
+    item === row ? { ...row, opening_price_source: "user_forecast", price, market_value: value } : item) } };
+}
