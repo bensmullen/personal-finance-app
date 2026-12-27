@@ -676,3 +676,32 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   width: 100%; min-height: 44px; padding: .5rem .7rem; border: 1px solid #aebbb5;
   border-radius: 8px; color: var(--calm-ink); background: var(--calm-surface);
 }
+
+/* Keep the compact recovery entry in view while a long editor is scrolled. */
+.forecast-help, .forecast-undo, .recovery-row {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px;
+  padding: 0 16px; font-size: .875rem; line-height: 1.4; overflow-wrap: anywhere;
+}
+.forecast-help {
+  position: sticky; top: 0; z-index: 3; background: #edf5f2; color: #184d41;
+  border-bottom: 1px solid #ceded7;
+}
+.forecast-help.attention { background: #fff2df; color: #703b16; border-color: #e1bc87; }
+.forecast-help [role=status] { flex: 1 1 auto; }
+.forecast-help [role=status] span { display: inline-block; margin-inline-start: .6em; }
+.forecast-help button, .forecast-undo button {
+  border: 0; background: transparent; color: inherit; font-weight: 650;
+  text-decoration: underline; text-underline-offset: 3px; min-height: 44px; padding: 4px;
+}
+.forecast-undo, .undo-feedback:not(:empty) { color: var(--green-dark); background: white; padding: 4px 16px; }
+#forecast-issues { background: white; padding: 16px; overflow-wrap: anywhere; scroll-margin-top: 7rem; }
+#forecast-issues summary, .recovery-row button, .calm-blocker button { min-height: 44px; }
+.recovery-row { border-top: 1px solid var(--line); padding: 8px 0; }
+.recovery-row p { flex: 1 1 24rem; margin: 0; }
+#forecast-issues h3 { font-size: 1rem; }
+@media (max-width: 650px) {
+  .forecast-help { padding: 4px 12px; gap: 0 8px; }
+  .forecast-help [role=status] { flex: 1 1 10rem; }
+  .forecast-help [role=status] span { margin: 0; display: block; }
+  .forecast-help button { flex: 0 1 auto; }
+}

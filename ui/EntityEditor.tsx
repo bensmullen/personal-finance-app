@@ -648,7 +648,7 @@ function RawFieldControl({ fieldName, field, value, draft, currency, entityType,
     <small>{unsupportedReturn ? FIELD_HELP[fieldName] : "Read-only · set at creation. This fact cannot be overwritten on this record."}</small>
     {unsupportedReturn && value !== undefined && value !== null && <>
       <p>This stored value prevents deterministic forecasting. It is preserved until you explicitly clear it. Supported return changes use the linked assumption or What-If workflow.</p>
-      <button type="button" className="secondary" onClick={() => onChange(null)}>Clear stored {label}</button>
+      <button type="button" className="secondary" data-repair={repairKey} onClick={() => onChange(null)}>Clear stored {label}</button>
     </>}
   </div>;
   const required = field.required;
