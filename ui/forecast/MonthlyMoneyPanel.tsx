@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { requestObservations } from "../../src/application/requestObservations.js";
 import { forecastSchedules } from "../../src/application/compiler/forecastSchedules.js";
 import { goals, planningRequests, requestQuestions, requestStatus } from "../../src/application/planningRequests.js";
 import { isPositiveMonthlyMoney } from "../../src/application/monthlyMoney.js";
@@ -49,7 +50,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
   const debtTitle = debtDetails ? "Monthly debt payments" : "Monthly mortgage payments";
   const evidence = useForecastEvidence(forecast, draft, current, { operation: "monthly_evidence", startIndex: point ? points.indexOf(point) : -1, liabilityId: "" });
   const detail = evidence.detail;
-  const error = evidence.error ? "Monthly evidence could not be loaded. Update the forecast and retry this month." : "";
+  const error = evidence.error ? "Monthly evidence could not be loaded. Records may have changed or been withdrawn. Review published sources and refresh the forecast." : "";
   useEffect(() => {
     const month = point?.periodStart.slice(0, 7);
     if (month && month !== (selectedMonth ?? selected)) (selectMonth ?? setSelected)(month);
@@ -65,12 +66,23 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
     <div className="panel-head"><h2>{mode === "paycheck" ? "Explain this month’s income" : mode === "debt" ? debtTitle : "Housing payments & transfers"}</h2>
       {mode !== "paycheck" && monthPicker}
     </div>
-    {mode !== "spending" && requests.length > 0 && current && <aside className="goal-gap">
+    {mode !== "spending" && requests.length > 0 && current && <aside className="goal-gap comparison-evidence" aria-label="Requests and source evidence">
       <strong>Requested for {requested} · separate from forecast amounts</strong>
       {requests.map(row => {
         const amount = requestQuestions(draft, row.goal, row.answers).find(q => q.key === "amount");
-        return <p key={row.id}>{goals[row.goal][1]} · {requestStatus(row.goal, row.answers)}
-          {amount && row.answers.amount && " · " + amount.label + " " + formatExactMoney(row.answers.amount, "USD")}</p>;
+        const observations = point && detail && !pending && !error ? requestObservations(row, detail) : undefined;
+        const person = row.answers.person || row.answers.beneficiary;
+        return <article key={row.id}>
+          <h3>{goals[row.goal][1]} · {requestStatus(row.goal, row.answers)}</h3>
+          <p>{person && referenceLabel(draft, "Person", person) + " · "}{row.answers.start || row.answers.date}
+            {amount && row.answers.amount && " · " + amount.label + " " + formatExactMoney(row.answers.amount, "USD")}</p>
+          {observations && <>
+            {observations.length ? observations.map((item, i) => <p key={i}>Observed in simulation · {item.label} {formatExactMoney(item.amount, detail!.currency)}
+              {item.differs === true ? " · amount differs" : item.differs === false ? " · same amount" : ""}</p>)
+              : <p>No comparable source row for these details this month.</p>}
+            <strong>Unfulfilled · no provider link to this request.</strong>
+          </>}
+        </article>;
       })}
       <small>{point ? "Compare with the simulated activity below. A matching amount alone cannot confirm a request." : "This month was not reached. Check the forecast dates and any source or funding errors."}</small>
     </aside>}

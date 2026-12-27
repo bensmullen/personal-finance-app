@@ -25,6 +25,11 @@ export function SourceActivity({ draft, point, detail: d, debt }: {
     {d.receipts.filter(row => row.label === "HELOC draw").map(row => <p key={row.id}>HELOC draw · {money(row.amount)} to {account(row.accountId)} · borrowed money</p>)}
   </div>;
   return <div className="source-month">
+    {d.holdingMoves?.map(row => <article key={row.id}>
+      <h3>{row.label} · {row.date}</h3>
+      {row.legs.map((leg, i) => <p key={i}>{leg.direction} {referenceLabel(draft, "Investment", leg.holding)} · carrying value {money(leg.amount)}</p>)}
+      <small>Modeled movement of owned assets. Carrying value does not establish taxable income.</small>
+    </article>)}
     {d.modeledPayments?.map(row => <article key={row.id}>
       <h3>{row.to ? "Modeled retirement withdrawal" : "Modeled health premium"} · {row.date}</h3>
       <p>{money(row.amount)} from {account(row.from)}{row.to && <> · {account(row.to)} receives {money(row.net!)} · estimated federal withholding {money(row.withheld!)}</>}</p>

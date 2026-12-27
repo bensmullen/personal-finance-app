@@ -1079,6 +1079,9 @@ export function PersonalFinanceApp() {
             <header className="calm-page-header"><div><p className="calm-eyebrow">Cash</p><h1>Insurance &amp; coverage</h1>
               <p>Review health costs and term-life protection for your household.</p></div></header>}
           {(["Planning", "Cash", "Investing", "Debt"] as const).map(area => <PlanningGoals
+            result={{ forecast: householdForecast, pending: interactive.baseline.pending,
+              current: interactive.baseline.lastGoodResult === householdForecast && interactive.baseline.resultModel === draft &&
+                !interactive.baseline.stale && !setupChangesPending && ["completed", "incomplete"].includes(interactive.baseline.lifecycle) }}
             key={area + replacementIdentity} area={area} draft={draft} settings={sessionSettings} commit={updateCanonicalModel}
             active={subnav === ({ Planning: "Current Plan", Cash: "Insurance & coverage", Investing: "Investments & retirement", Debt: "Debt" })[area]}
             edit={(type, id, suggestions) => setEntityRepair({ objectType: type, objectId: id, field: "", token: randomId(), ...(suggestions ? { createWith: suggestions } : {}) })}

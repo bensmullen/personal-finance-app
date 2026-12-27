@@ -7,11 +7,13 @@ import { isSchedule, applicableAnswers, changeRequest, correctCoverage, coverage
   requestContext, requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
 import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
+import { PlanEffects } from "../forecast/PlanEffects.js";
 import { AnnualFactsReview, AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { FieldShell, focusRepair } from "./FieldShell.js";
 import type { FinancialField } from "./fieldContract.js";
 
 type Props = {
+  result: Omit<React.ComponentProps<typeof PlanEffects>, "draft" | "investing">;
   area: Area; active: boolean; draft: PersonalDraft; settings: PersonalSessionSettings;
   commit: (model: PersonalDraft) => void;
   edit: (type: PersonalObjectType, id: string, suggestions?: JsonObject) => void;
@@ -134,7 +136,7 @@ function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "e
 }
 
 /** Keep each unfinished draft mounted through owner repairs, clear on model replacement. */
-export function PlanningGoals({ area, active, draft, settings, commit, edit, visit }: Props) {
+export function PlanningGoals({ area, result, active, draft, settings, commit, edit, visit }: Props) {
   const [request, setRequest] = useState<Request>();
   const [editingPolicy, setEditingPolicy] = useState(false);
   const [reviewed, setReviewed] = useState<PersonalDraft>();
@@ -223,6 +225,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
           }}>{goals[goal][1]}</button>)}
         {area === "Planning" && <p>Recurring funded required minimum distributions (RMDs) are unsupported. Check your custodian’s records before relying on any withdrawal.</p>}
       </details>
+      {(area === "Planning" || area === "Investing") && <PlanEffects {...result} draft={draft} investing={area === "Investing"} />}
       {schedules.map(row => <details className="policy-actions" key={row.id}>
         <summary>{row.goal === "draw" ? "Retirement withdrawal" : "Health premium budget"} · {formatExactMoney(row.answers.amount, "USD")} · {row.answers.repeat} from {row.answers.date}</summary>
         <AnswersSummary request={row} draft={draft} />

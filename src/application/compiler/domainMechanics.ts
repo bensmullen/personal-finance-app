@@ -212,6 +212,8 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
     for (const { id, goal, answers: a } of schedules) {
       const first = utcDate(a.date!)!;
       const owner = goal === "draw" ? String(accounts.get(a.account!)!.owner_id) : a.person!;
+      if (goal === "draw" && owner !== request.executionOwnerId)
+        throw new Error("Choose the retirement account owner as the investment owner in forecast setup.");
       const dates = a.repeat === "once" ? [first] : utcMonthlyOccurrences(first, { start, end }, "skip");
       for (const at of dates) {
         if (at < start || at >= end || (a.repeat === "monthly" && at >= utcDate(a.end!)!)) continue;

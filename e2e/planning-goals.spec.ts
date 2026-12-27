@@ -180,8 +180,8 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     await importDraft(page, model);
     const visit = () => area === "Cash" ? navigateOwner(page, "Money", "Insurance & coverage") : clickFinancialDestination(page, area);
     await visit();
-    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
-  const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath("entry-full.png"), fullPage: true });
+    const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     const task = section.getByRole("button", { name: goal, exact: true });
     if (width === 390) await task.tap();
@@ -315,8 +315,8 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     });
     await importDraft(page, model);
     await clickFinancialDestination(page, "Debt");
-    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
-  const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath("entry-full.png"), fullPage: true });
+    const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     await section.getByText("Model fixed auto or student payments").click();
     await section.getByLabel("First contractual payment", { exact: true }).fill("2026-01-15");
@@ -349,15 +349,15 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     await expect(rows.nth(1)).toContainText("$499.99");
   });
 
-  test("switch from a reimbursement to a direct tuition request and return from Overview", async ({ page }) => {
+  test("switch from a reimbursement to a direct tuition request and return from Overview", async ({ page }, info) => {
     const college = addPersonalObject(createGoldenHouseholdDraft(), "Account", key(3),
       { ...account, name: "College", account_type: "529", tax_treatment: "tax_free" });
     const model = addPersonalObject(college, "Expense", key(5), { category: "Tuition", owner_id: family.household,
       amount: "612.08", frequency: "monthly", start_date: "2026-09-01", payment_account_id: family.checking });
     await importDraft(page, model);
     await clickFinancialDestination(page, "Investing");
-    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
-  const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath("entry-full.png"), fullPage: true });
+    const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     await section.getByText("Use 529 savings", { exact: true }).click();
     const purpose = section.getByLabel("What is the money for?", { exact: true });

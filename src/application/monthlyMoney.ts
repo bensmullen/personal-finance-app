@@ -87,6 +87,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   let payrollFsa = Money.zero(currency);
   let aftertaxPremium = Money.zero(currency);
   let benefitWithholding = Money.zero(currency), medicareDeduction = Money.zero(currency);
+  const holdingMoves: { id: string; label: string; date: string; legs: { holding: string; amount: string; direction: string }[] }[] = [];
   const cashMovements = new Map<string, Money>();
   const modeledPayments: { id: string; scheduleId: string; date: string; from: string; to?: string;
     amount: string; net?: string; withheld?: string }[] = [];
@@ -133,9 +134,20 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const cashUses: { id: string; date: string; amount: string; accountId: string; label: string }[] = [];
   const seen = new Set<string>();
   const receipts: { id: string; label: string; amount: string; accountId: string }[] = [];
+  const moves = new Map([
+      ["conversion", "In-plan Roth conversion"], ["direct_rollover", "Direct rollover"],
+      ["mixed_rollover", "Split rollover"], ["indirect_distribution", "Participant distribution"],
+      ["indirect_deposit", "Rollover deposit"],
+  ]);
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const moveLabel = moves.get(tx.type);
+    if (moveLabel && tx.id.startsWith("domain:")) {
+      const legs = tx.legs.flatMap(leg => leg.type === "asset" && leg.entityId !== taxBalanceIds("US:FEDERAL", tx.date.slice(0, 4)).creditPositionId
+        ? [{ holding: String(leg.entityId), amount: leg.amount.amount.toString(), direction: leg.posting === "credit" ? "From" : "To" }] : []);
+      holdingMoves.push({ id: tx.id, label: moveLabel, date: tx.date.slice(0, 10), legs });
+    }
     const scheduleId = tx.traceRefs?.find(ref => ref.traceId.startsWith("compiler:canonical:ForecastSchedule:"))?.traceId.split(":").at(-1);
     if (scheduleId) {
       const sent = tx.legs.find(leg => leg.type === "cash" && leg.posting === "credit");
@@ -423,6 +435,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
+    ...(holdingMoves.length ? { holdingMoves } : {}),
     ...(modeledPayments.length ? { modeledPayments } : {}),
     accountChanges: [...cashMovements].flatMap(([id, change]) => {
       const close = cashAtClose(periods[0]!, id);

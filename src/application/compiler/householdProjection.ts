@@ -346,7 +346,9 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
           accountType: workplaceAccountTypes[selection.family], originalRetirement: true as const })),
         ...(conversion === undefined ? [] : [{ ownerId: conversion.personId, accountId: conversion.sourceAccountId, accountType: conversion.sourceFamily },
           { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: conversion.movement === "direct_traditional_rollover" ? "traditional_ira" : "roth_ira" }]),
-        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])]),
+        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])],
+      !selectedCash && !request.openingMode && !request.benefitSources && !request.fsaCashSource &&
+        !fixedIncomeSelections.length && !request.liabilities?.consumerDebtSources?.length),
     request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");

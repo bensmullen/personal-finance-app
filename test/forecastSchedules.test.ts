@@ -42,6 +42,7 @@ it("commits cash estimates once, preserves principal and releases a reconciled c
   const forecast = run(saved);
   expect(forecast).toMatchObject({ actualHistoryAvailable: false, status: "incomplete" });
   expect(forecast.points).toHaveLength(3);
+  expect(forecast.openingSnapshot.netWorth).toEqual(base.openingSnapshot.netWorth);
   const first = forecast.points[0]!;
   expect(first.retirementPayments).toBeUndefined();
   expect(first.statementIncome).toEqual(base.points[0]!.statementIncome);

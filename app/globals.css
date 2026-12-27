@@ -658,3 +658,16 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   .planning-goals :is(button, input, select, summary) { scroll-margin-block: 5rem calc(var(--mobile-nav-height, 60px) + 1rem); }
   .planning-goals .controls { padding-bottom: env(safe-area-inset-bottom); }
 }
+
+.comparison-evidence, .source-month article {
+  margin-block: 1rem;
+  padding: 1rem;
+  border-inline-start: 3px solid var(--calm-accent);
+  background: #f1f7f5;
+  color: #153f39;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.comparison-evidence article { padding-block: .8rem; border-bottom: 1px solid #cbded8; }
+.comparison-evidence :is(p,h3), .source-month article :is(p,h3) { margin: .4rem 0; line-height: 1.5; }
+.source-month summary { min-height: 44px; padding-block: .7rem; cursor: pointer; color: #155f58; }

@@ -2,7 +2,7 @@ import type { JsonObject, PersonalDraft, PersonalObjectType } from "./personalMv
 import { objects, utcDate, UUID } from "./compiler/shared.js";
 import { mortgageFinalPaymentDate, mortgagePaymentCount, type LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { birthdayAtAge } from "./forecastReadiness.js";
-import { forecastSchedules, scheduleProblems } from "./compiler/forecastSchedules.js";
+import { forecastSchedules, overlapsBudget, scheduleProblems } from "./compiler/forecastSchedules.js";
 import { decimal } from "../values/index.js";
 
 // PlanningRequest is intent only. The source-set selector fingerprints the
@@ -321,6 +321,8 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
     }
   }
   if (isSchedule(goal)) Object.assign(errors, scheduleProblems(model, { id, goal, answers: a }));
+  if (goal === "coverage" && a.date && a.end && overlapsBudget(model, (a.insured || a.person)!, a.date, a.end))
+    errors.date = "Remove or shorten the overlapping health premium budget before recording coverage.";
   if (goal === "coverage" && a.date && a.end && objects(model, "Insurance").some(policy =>
       (!editingPolicy || policy.insurance_id !== id) && policy.insurance_type === "health" && policy.insured_person_id === (a.insured || a.person) &&
       a.date! < String(policy.end_date) && a.end! > String(policy.start_date)))
@@ -340,7 +342,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
     const lot = objects(model, "Investment").find(row => row.investment_id === a.holding);
     if (lot?.acquisition_date && String(lot.acquisition_date) > a.date) errors.date = "Choose a date on or after you bought the bond.";
   }
-  if (a.end && a.date && a.end <= a.date) errors.end = "Coverage must end after it starts.";
+  if (goal === "coverage" && a.end && a.date && a.end <= a.date) errors.end = "Coverage must end after it starts.";
   if (goal === "loan" && a.loan && !errors.loan) {
     const loan = objects(model, "Liability").find(row => row.liability_id === a.loan)!;
     const count = loanCount(model, a);

@@ -726,6 +726,12 @@ test("D1 IRA and HSA edits preserve annual eligibility gaps and visible economic
   await wageSummary.click();
   await expect(status.locator("pre").filter({ hasText: "Recognized wages lack complete source-bound employer withholding and executed net-pay coverage for every pay occurrence and required jurisdiction." }).first()).toBeVisible();
   expect(roots.some(root => root.includes("contribution_annual_facts"))).toBe(true);
+  await clickFinancialDestination(page, "Investing");
+  const investments = page.locator(".planning-goals");
+  await investments.getByText("Review contributions and transfers by month").click();
+  await expect(investments).toContainText("From pay · 101 USD", { timeout: 30_000 });
+  await expect(investments).toContainText("Purchase · 501 USD");
+  await fullReview(page, "contributions-forecast");
   expect(errors).toEqual([]);
 });
 
@@ -2591,6 +2597,7 @@ async function assertPublishedBrowserBasis(page: import("@playwright/test").Page
 
 test("installed synthetic Medicare sources settle in the browser worker and suppress a withdrawn selected month", async ({ page }) => {
   test.setTimeout(150_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
   const { model, sourceSet } = await import("../test/d2/integrated/ordinaryHousehold/medicareSession.js");
   const { family } = await import("../test/d2/integrated/jointHousehold/s8FiveBExisting/household.js");
   await observePublishedBrowserBasis(page);
@@ -2671,6 +2678,9 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
 
   await month.selectOption("2026-02");
   await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded", { timeout: browserEvidenceTimeout });
+  await fullReview(page, "withdrawn-1440");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await fullReview(page, "withdrawn-390");
   const february = (await messages())?.filter(message => (message as { startIndex?: number }).startIndex === 1);
   expect(february?.slice(-2)).toEqual([
     expect.objectContaining({ outcome: "progress", phase: "projected" }),
@@ -2708,4 +2718,135 @@ test("the browser compares a separately published scenario on the saved run", as
   await expect(status).toHaveAttribute("data-lifecycle", "unsupported");
   await expect(status).toContainText("no matching source set for this alternative");
   await expect(page.getByText(/Ending net worth difference:/)).toHaveCount(0);
+});
+
+async function fullReview(page: import("@playwright/test").Page, name: string) {
+  await page.screenshot({ path: test.info().outputPath(name + "-full.png"), fullPage: true, animations: "disabled" });
+}
+
+for (const kind of ["coverage", "treasury"] as const) {
+  test("compare unfulfilled requests with selected " + kind + " originals", async ({ page }) => {
+    test.setTimeout(150_000);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    const { family } = await import("../test/d2/integrated/jointHousehold/s8FiveBExisting/household.js");
+    const { coverageReview, medicareAddress, installPlanningReview } = await import("./support/planningPublications.js");
+    const { model, address } = kind === "coverage" ? { model: coverageReview(), address: medicareAddress } : installPlanningReview();
+    const asOf = kind === "coverage" ? "2026-01-01" : "2026-03-01";
+    await observePublishedBrowserBasis(page);
+    await importDraft(page, model);
+    await saveAndReloadPublishedPlan(page, address);
+    await applyPublishedBasis(page, { bank: "Joint checking", person: family.worker, asOf, start: "2026-01-01", end: "2026-03-01" });
+    await assertPublishedBrowserBasis(page, model, address, { scenarioId: family.scenario, asOf, dataCutoff: asOf,
+      start: "2026-01-01", end: "2026-03-01" });
+    const composition = page.getByRole("figure", { name: "Retirement income composition" });
+    await expect(composition).toContainText(kind === "coverage" ? "Bank deposit 922.72 USD" : "Bank deposit 702.31 USD", { timeout: 45_000 });
+    await fullReview(page, kind + "-planning-1440");
+    await page.setViewportSize({ width: 390, height: 844 });
+    await fullReview(page, kind + "-planning-390");
+    await clickFinancialDestination(page, "Cash");
+    const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
+    const comparison = panel.getByLabel("Requests and source evidence");
+    await expect(comparison).toContainText("Unfulfilled", { timeout: browserEvidenceTimeout });
+    await expect(comparison).toContainText("amount differs");
+    if (kind === "coverage") {
+      await expect(comparison).toContainText("Gross benefit 1,000.01 USD · same amount");
+      await expect(comparison).toContainText("77.30 USD");
+      await expect(comparison).toContainText("benefit deduction 77.29 USD");
+    } else {
+      await expect(comparison).toContainText("740.47 USD");
+      await expect(comparison).toContainText("Gross benefit 739.47 USD");
+      await expect(comparison).toContainText("cash 243.4 USD");
+    }
+    const details = panel.locator(".cash-chart-details");
+    if (await details.getAttribute("open") === null) await details.locator(":scope > summary").press("Enter");
+    await expect(details).toContainText(kind === "coverage" ? "Medicare 77.29 USD" : "basis change -240.99 USD");
+    for (const [width, height] of [[390, 844], [1440, 900]] as const) {
+      await page.setViewportSize({ width, height });
+      await fullReview(page, kind + "-cash-" + width);
+      const style = await page.addStyleTag({ content: "html {font-size:200% !important}" });
+      await fullReview(page, kind + "-cash-double-" + width);
+      expect(await comparison.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
+      await style.evaluate(node => node.remove());
+    }
+  });
+}
+
+for (const width of [1440, 390]) test.describe("Model cash movements at " + width, () => {
+  test.use({ viewport: { width, height: width === 390 ? 844 : 900 }, hasTouch: width === 390 });
+  test("withdraw twice and budget a premium through the current household worker", async ({ page }) => {
+    test.setTimeout(180_000);
+    const ira = "a4890000-0000-4000-8000-000000000021";
+    const { person, checking } = GOLDEN_HOUSEHOLD_IDS;
+    const draft = addPersonalObject(createGoldenHouseholdDraft(), "Account", ira,
+      { account_type: "traditional_ira", opening_date: "2026-01-01", opening_balance: "800.02", name: "IRA cash", owner_id: person, tax_treatment: "tax_deferred" });
+    await importDraft(page, draft);
+    await clickFinancialDestination(page, "Planning");
+    const form = page.locator(".planning-goals");
+    await form.getByText("What would you like to plan?").click();
+    const start = form.getByText("Model a retirement withdrawal", { exact: true });
+    if (width === 390) await start.tap(); else await start.press("Enter");
+    await form.getByLabel("Retirement cash account", { exact: true }).selectOption(ira);
+    await form.getByLabel("Amount before tax", { exact: true }).fill("400.01");
+    await form.getByLabel("Estimated federal withholding", { exact: true }).fill("10.01");
+    await form.getByLabel("Checking or savings account", { exact: true }).selectOption(checking);
+    await form.getByLabel("First payment date", { exact: true }).fill("2026-01-11");
+    await form.getByLabel("How often?", { exact: true }).selectOption("monthly");
+    await form.getByLabel("Stop before", { exact: true }).fill("2026-03-11");
+    await fullReview(page, "withdrawal-entry-" + width);
+    await form.getByText("Review estimate", { exact: true }).click();
+    await expect(form).toContainText("390 USD");
+    await fullReview(page, "withdrawal-review-" + width);
+    await form.getByText("Apply to forecast").click();
+    await clickFinancialDestination(page, "Cash");
+    await page.locator(".subnav").getByRole("button", { name: "Insurance & coverage" }).click();
+    await form.getByText("What would you like to plan?").click();
+    await form.getByText("Budget a health premium", { exact: true }).click();
+    await form.getByLabel("Your premium per payment", { exact: true }).fill("39.99");
+    await form.getByLabel("Checking or savings account", { exact: true }).selectOption(checking);
+    await form.getByLabel("First payment date", { exact: true }).fill("2026-01-12");
+    await form.getByLabel("How often?", { exact: true }).selectOption("once");
+    await form.getByText("Review estimate", { exact: true }).click();
+    await form.getByText("Apply to forecast").click();
+    await saveCurrentModel(page);
+    await page.reload();
+    await page.getByRole("button", { name: "Load saved model", exact: true }).click();
+    await runIntegratedHistoricalForecast(page);
+    await form.getByText("Review income and withdrawals by month").click();
+    await expect(form).toContainText("receives 390 USD", { timeout: browserEvidenceTimeout });
+    await fullReview(page, "withdrawal-planning-" + width);
+    await form.getByText(/Retirement withdrawal · 400.01/).click();
+    await form.getByText("See payment and balances").click();
+    const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
+    await expect(panel).toContainText("receives 390 USD", { timeout: browserEvidenceTimeout });
+    const evidence = panel.locator(".source-month");
+    await expect(evidence).toContainText("Modeled health premium");
+    await expect(evidence).toContainText("39.99 USD from Everyday checking");
+    await evidence.getByText(/Cash by account/).click();
+    await expect(evidence).toContainText("IRA cash · 800.02 USD → 400.01 USD");
+    await fullReview(page, "withdrawal-result-" + width);
+    await panel.getByLabel("paycheck forecast month").selectOption("2026-02");
+    await expect(evidence).toContainText("IRA cash · 400.01 USD → 0 USD", { timeout: browserEvidenceTimeout });
+    await expect(evidence).not.toContainText("Modeled health premium");
+    await panel.getByLabel("paycheck forecast month").selectOption("2026-03");
+    await expect(panel).toHaveAttribute("data-evidence-state", "incomplete", { timeout: browserEvidenceTimeout });
+    await expect(evidence).not.toContainText("Modeled retirement withdrawal");
+    for (const destination of ["Overview", "Investing", "Debt", "Planning"]) {
+      await clickFinancialDestination(page, destination);
+      await fullReview(page, destination + "-" + width);
+    }
+    await form.getByText("Review income and withdrawals by month").click();
+    await expect(form).toContainText("receives 390 USD", { timeout: browserEvidenceTimeout });
+    await fullReview(page, "withdrawal-planning-" + width);
+    await form.getByText(/Retirement withdrawal · 400.01/).click();
+    await form.getByText("Edit estimate").click();
+    await form.getByLabel("Amount before tax", { exact: true }).fill("100.01");
+    await form.getByText("Review estimate", { exact: true }).click();
+    await form.getByText("Apply to forecast").click();
+    await fullReview(page, "updating-" + width);
+    await form.getByText(/Retirement withdrawal · 100.01/).click();
+    await form.getByText("See payment and balances").click();
+    await expect(evidence).toContainText("receives 90 USD", { timeout: browserEvidenceTimeout });
+    await expect(evidence).toContainText("IRA cash · 800.02 USD → 700.01 USD");
+    await fullReview(page, "recalculated-" + width);
+  });
 });

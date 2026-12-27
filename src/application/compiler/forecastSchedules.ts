@@ -14,7 +14,14 @@ export function forecastSchedules(model: PortableModelEnvelope) {
 
 type Schedule = ReturnType<typeof forecastSchedules>[number];
 const validMoney = (value?: string) => !!value && /^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(value);
-const open = (a: Schedule["answers"]) => a.repeat === "once" ? a.date! : a.end!;
+const overlaps = (a: Schedule["answers"], b: Schedule["answers"]) =>
+  (a.repeat === "once" ? b.date! <= a.date! : b.date! < a.end!) &&
+  (b.repeat === "once" ? a.date! <= b.date! : a.date! < b.end!);
+
+export function overlapsBudget(model: PortableModelEnvelope, person: string, date: string, end: string) {
+  return forecastSchedules(model).some(row => row.goal === "premium" && row.answers.person === person &&
+    overlaps(row.answers, { repeat: "monthly", date, end }));
+}
 
 export function scheduleProblems(model: PortableModelEnvelope, { id, goal, answers: a }: Schedule) {
   const errors: Record<string, string> = {};
@@ -36,12 +43,10 @@ export function scheduleProblems(model: PortableModelEnvelope, { id, goal, answe
     if (!utcDate(a.end) || a.end! <= a.date!) errors.end = "Enter an end date after the first payment.";
     if (Number(a.date?.slice(-2)) > 28) errors.date = "Choose day 1 through 28 so every month has a payment date.";
   }
-  const overlaps = (start: string, end?: string) =>
-    (a.repeat === "once" ? start <= a.date! : start < a.end!) && (!end || a.date! < end);
   for (const row of forecastSchedules(model)) {
     const b = row.answers;
     if (row.id !== id && row.goal === goal && (goal === "draw" ? a.account === b.account : a.person === b.person) &&
-        overlaps(b.date!, b.repeat === "once" ? undefined : b.end) && (b.repeat !== "once" || b.date! >= a.date!))
+        overlaps(a, b))
       errors.date = "This overlaps another estimate. Edit the existing schedule first.";
   }
   if (goal === "draw") {
@@ -54,10 +59,10 @@ export function scheduleProblems(model: PortableModelEnvelope, { id, goal, answe
     if (!validMoney(a.withholding) || !errors.amount && decimal(a.withholding!).compare(decimal(a.amount!)) >= 0)
       errors.withholding = "Enter federal withholding below the withdrawal amount, including zero if none.";
   } else if (objects(model, "Insurance").some(row => row.insurance_type === "health" &&
-      row.insured_person_id === person && overlaps(String(row.start_date), String(row.end_date))))
+      row.insured_person_id === person && overlaps(a, { date: String(row.start_date), end: String(row.end_date ?? "9999-12-31") })))
     errors.date = "This period already has a health policy. Review it before budgeting this premium.";
   for (const [key, row] of [["bank", bank], ["account", goal === "draw" ? source : undefined]] as const)
-    if (row && (String(row.opening_date) > a.date! || row.closing_date && String(row.closing_date) <= open(a)))
+    if (row && (String(row.opening_date) > a.date! || row.closing_date && (a.repeat === "once" ? String(row.closing_date) <= a.date! : String(row.closing_date) < a.end!)))
       errors[key] = "Choose an account open for the payment period.";
   return errors;
 }

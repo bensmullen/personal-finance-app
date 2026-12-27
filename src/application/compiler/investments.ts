@@ -355,6 +355,7 @@ export const compileInvestments = (
   retirementCash?: { readonly sourceAccountId: string; readonly personId: string },
   selectedOriginalAccounts: readonly { readonly ownerId: string; readonly accountId: string; readonly accountType: string;
     readonly originalRetirement?: true; readonly iraCloseoutInventory?: true }[] = [],
+  includeLiquidRetirement = false,
 ): CompileResult<CompiledInvestments> => {
   const preflight = preflightCanonicalCollections(model, [
     "Household",
@@ -1093,6 +1094,14 @@ export const compileInvestments = (
       return unsupportedResult("INVESTMENT_ACCOUNT_OWNER_UNSUPPORTED",
         `Investment instructions for Account ${id} must belong to its execution owner.`, "Account", id, "owner_id");
     referencedAccountIds.add(id);
+  }
+  // In ordinary household plans a cash-only IRA or workplace account is
+  // already owned before the first modeled withdrawal. Keep the same opening
+  // on both sides of that edit and use all normal account admission checks.
+  if (includeLiquidRetirement) for (const [id, account] of accounts) {
+    if (account.owner_id === ownerId && EXECUTABLE_ACCOUNT_KINDS[String(account.account_type)] === "retirement" &&
+        account.tax_treatment === "tax_deferred" && utcDate(account.opening_date)! <= start &&
+        exactMoney(account.opening_balance, currency)?.isPositive()) referencedAccountIds.add(id);
   }
   const selectedFixedIncome = new Map((request.fixedIncomeHoldings ?? []).map(item => [item.holdingId, item.family]));
   const fixedIncomeAccounts = new Set<string>();

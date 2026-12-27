@@ -102,3 +102,41 @@ owner of its amount and coverage dates.
 - In Cash → Insurance & coverage, open a recorded monthly policy. Edit and confirm to replace the same policy and its paycheck link together. Cancel leaves both unchanged. Removal affects only the local plan. Moving back to a request is a separate confirmed action. Imported policies with other terms require correction at their original owner. A premium does not establish HSA eligibility.
 - Review `policy-correction-390` and `policy-correction-1440` alongside the saved requests. The two viewport suites also exercise a direct tuition request, including removal of the previous reimbursement bank and a keyboard-accessible return from Overview. The primary-action check measures rendered contrast against the button background. Manually inspect focus, clipping, text scaling and the mobile navigation on the live production build.
 - In `householdBankHealthFsa/sourceAdmission.test.ts`, compare the saved member premium with independent employer shares differing by a cent and check the payroll link. In `ordinaryHousehold/mixedCombined.test.ts` and `medicare.test.ts`, compare the selected month's new committed keys with the complete history retained for replay. The display cache stores only the selected rows. Source reobservation still applies on reuse.
+
+## Executable forecast changes and evidence
+
+- **Planning → Model a retirement withdrawal** uses ForecastSchedule.draw.
+  The bank belongs to the selected account owner or the household. Choose
+  positive USD cash, explicit federal withholding (including zero), a first date
+  and once or monthly. A monthly estimate needs an exclusive stop date and a
+  day present in every month. The forecast debits gross retirement cash, credits
+  the bank and recognizes the tax advance together. Tax character stays
+  incomplete. No holding sale, retirement allocation or RMD satisfaction.
+  Accounts must cover the run. Correct the investment owner in setup. For a
+  shortfall reduce the amount or end the schedule earlier.
+- **Cash → Insurance & coverage → Budget a health premium** uses
+  ForecastSchedule.premium. Choose the member, personal or household bank,
+  the member's cost and payment dates. This is a budget assumption only.
+  Exclude any spending already recorded. Overlapping health coverage requires
+  correction. Insurer-paid, employer and pretax elections have no fallback here.
+- **Review on the same page** in Planning or Investing. Select a month after
+  applying forecast setup. Use the current worker's opening or prior close,
+  current close and replayed journal. Carrying values on rollover legs differ
+  from income. Compare cash by account in Cash. These changes include all
+  activity that month. Only a new run with a changed input isolates an edit.
+  Session setup is confirmed again after reloading a model.
+- **Source review** in Cash or Debt compares independent observations for the
+  selected month with the requested person, account, lot or part, as applicable.
+  Multiple observations remain separate. Evidence cannot prove fulfillment.
+  No comparable row means no usable comparison, including where the journal
+  exposes only an aggregate. See the individual narrative below the comparison.
+- **CI evidence** in browser-traces archives includes full pages named
+  withdrawal-entry, withdrawal-review, withdrawal-planning, withdrawal-result,
+  recalculated, Overview, Investing, Debt and Planning for both widths. Also
+  inspect correction, stale-overview, withdrawn, coverage and treasury, including
+  cash-double. The last two source sets are confined to the browser test
+  bundle. Their signed originals never come from request amounts. The
+  application host remains empty. The Medicare withdrawal test checks a
+  projected month withheld before the worker releases detail. Compare these
+  artifacts with the exact cash and independent replay assertions in
+  test/forecastSchedules.test.ts and the ordinary household suites above.
