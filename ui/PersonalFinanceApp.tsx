@@ -3642,7 +3642,7 @@ function HouseholdPlan({
       <section className="panel" id="forecast-setup" tabIndex={-1}>
       <h2>Forecast setup</h2>
       <details><summary>Known facts, derived values and decisions</summary><ul>{readiness.map(field => <li key={field.key}><strong>{field.key}</strong> · {field.classification.replaceAll("_", " ")} · {field.value ?? "Not recorded"}. {field.reason}<details><summary>Source and scope</summary><p>{field.sources.join(", ")} · scope {field.scope} · {field.asOf}</p></details></li>)}</ul></details>
-      <HouseholdSources key={JSON.stringify(originalSourceSet)} value={originalSourceSet} onChange={selectOriginalSourceSet}
+      <HouseholdSources value={originalSourceSet} onChange={selectOriginalSourceSet}
         diagnostics={sourceDiagnostics} />
       <section className="controls" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }} aria-label="Household execution configuration">
         <h3>Cash &amp; funding</h3>
@@ -3703,15 +3703,23 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   onChange: (value: HouseholdSourceSetAddress | undefined) => void;
   diagnostics: PersonalHouseholdForecastReadModel["diagnostics"];
 }) {
+  const [open, setOpen] = useState(value !== undefined);
   const [publisherId, setPublisherId] = useState(value?.publisherId ?? "");
   const [runId, setRunId] = useState(value?.runId ?? "");
+  const selectedPublisher = value?.publisherId;
+  const selectedRun = value?.runId;
+  useEffect(() => {
+    setPublisherId(selectedPublisher ?? "");
+    setRunId(selectedRun ?? "");
+    if (selectedRun !== undefined) setOpen(true);
+  }, [selectedPublisher, selectedRun]);
   const address = householdSourceSetAddress({ publisherId: publisherId.trim(), runId: runId.trim() });
   const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
     issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_")) ?? [];
-  return <details open={value !== undefined}>
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Published financial sources</summary>
     <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
-    <p>{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
+    <p role="status">{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
     <div className="controls">
       <label>Publisher ID <input value={publisherId} onChange={event => setPublisherId(event.target.value)} maxLength={128} autoComplete="off" /></label>
       <label>Published run ID <input value={runId} onChange={event => setRunId(event.target.value)} maxLength={36} autoComplete="off" /></label>
