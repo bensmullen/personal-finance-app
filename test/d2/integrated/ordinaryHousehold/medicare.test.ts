@@ -10,7 +10,8 @@ import { registerHouseholdSourceSetPublisher } from "../../../../src/application
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
-import { money } from "../../../../src/values/index.js";
+import { outstandingExpenseClaimsAmount } from "../../../../src/state/index.js";
+import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import type { EvidenceWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { family } from "../jointHousehold/s8FiveBExisting/household.js";
@@ -182,7 +183,7 @@ it("keeps a full Medicare BANK payable when the named account is one cent short"
   const frozen = reference(input);
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(context.simulationEnd);
   expect(actual.state.accounts[bank()]!.cash).toEqual(money("44.12"));
-  expect(actual.periods[0]!.outstandingExpenseObligations).toEqual(money("44.13"));
+  expect(outstandingExpenseClaimsAmount(actual.state, USD)).toEqual(money("44.13"));
   expect(actual.periods[0]!.cash).toEqual(money("1409"));
   expect(Object.values(actual.state.medicareRouteDueCoverage ?? {}).filter(row => row.kind === "bank_unfunded"))
     .toHaveLength(1);
