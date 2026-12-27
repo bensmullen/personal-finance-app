@@ -26,6 +26,8 @@ import { attachFsaCash, fsaCashInventoryDigest, registerFsaCashRunPublisher, reg
   type FsaCashInventory, type FsaCashSource } from "../../../../src/simulation/d2/integration/fsaCash/index.js";
 import { modeledPayrollKey, withoutModeledPayroll } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
+import { recordCoverage } from "../../../../src/application/planningRequests.js";
+import { exportPersonalModelJson, importPersonalModelJson } from "../../../../src/application/modelPortability.js";
 import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence, runPersonalHouseholdForecast } from "../../../../src/application/householdProjection.js";
 import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
@@ -553,6 +555,28 @@ describe("S4 authoritative BANK source admission", () => {
       const restored = restoreHouseholdForecastEvidence(portable, model);
       expect(replayHouseholdForecastWindow(restored, summary.periods[0]!.period).state.accounts[bank]?.cash).toEqual(money("0"));
       const active = selectedHealthInventory!;
+      // Give both saved models exact synthetic directory bindings. Only the
+      // matching employer share may reach the independent $300 settlement.
+      for (const employer of ["700.00", "700.01"]) {
+        const saved = importPersonalModelJson(exportPersonalModelJson(recordCoverage(baseModel, {
+          goal: "coverage", id: policy.insurance_id, answers: { person, date: "2026-01-01", end: "2026-02-01",
+            route: "bank", bank, amount: "300", employer, provider: "insurer" },
+        })));
+        const inventory: FsaCashInventory = { ...active,
+          scope: { ...active.scope, modelFingerprint: modeledPayrollKey(saved) },
+          healthPremiums: { ...active.healthPremiums!, policies: [{ ...active.healthPremiums!.policies[0]!,
+            policyFingerprint: modeledPayrollKey(saved.objects.Insurance![0]!) }] } };
+        selectedHealthInventory = inventory;
+        const linked = compileHouseholdKernelForRun(saved, { ...configured, fsaCashSource: {
+          ...configured.fsaCashSource, digest: fsaCashInventoryDigest(inventory) } }, context);
+        if (employer === "700.01") expect(linked.status).not.toBe("compiled");
+        else {
+          if (linked.status !== "compiled") throw new Error(JSON.stringify(linked.diagnostics));
+          const posted = runHouseholdForecastSummary({ kernel: linked.value.kernel, runContext: context });
+          expect(posted.state.accounts[bank]?.cash).toEqual(money("0"));
+          expect(posted.state.d2PostedTransactions?.[original.original.settlement.id]?.transaction).toEqual(original.original.settlement);
+        }
+      }
       const omitted: FsaCashInventory = { ...active, stateEvents: [], memberSelections: [{ personId: person, status: "no_election" as const }],
         healthPremiums: { ...active.healthPremiums!, events: [] } };
       selectedHealthInventory = omitted;
@@ -647,6 +671,18 @@ describe("S4 authoritative BANK source admission", () => {
       if (actual.status !== "compiled") throw new Error(JSON.stringify(actual.diagnostics));
       expect(actual.value.kernel.cash!.input.expenses).toEqual([]);
       expect(actual.value.kernel.cash!.input.incomes[0]?.modeledPayroll).toBeUndefined();
+      const originalSelection = selectedHealthInventory;
+      for (const salary of [stream.id, bank]) {
+        const linked = { ...model, objects: { ...model.objects, CoverageLink: [
+          { version: 1, policy: policy.insurance_id, salary },
+        ] } };
+        selectedHealthInventory = { ...originalSelection, scope: { ...originalSelection.scope, modelFingerprint: modeledPayrollKey(linked) } };
+        const checked = compileHouseholdKernelForRun(linked, { ...configured, fsaCashSource: {
+          ...configured.fsaCashSource, digest: fsaCashInventoryDigest(selectedHealthInventory) } }, context);
+        if (salary === stream.id) expect(checked.status).toBe("compiled");
+        else expect(checked.status).not.toBe("compiled");
+      }
+      selectedHealthInventory = originalSelection;
       const opening = actual.value.executable.reconciledOpeningState;
       const before = canonicalSerialize(opening);
       const summary = runHouseholdForecastSummary({ kernel: actual.value.kernel, runContext: context });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createGoldenHouseholdDraft, addPersonalObject } from "../src/application/personalMvp.js";
 import { exportPersonalModelJson, importPersonalModelJson } from "../src/application/modelPortability.js";
-import { completeTreasuryOpening, requestContext, changeRequest, reopenCoverage, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, type Request } from "../src/application/planningRequests.js";
+import { completeTreasuryOpening, correctCoverage, requestContext, changeRequest, reopenCoverage, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, type Request } from "../src/application/planningRequests.js";
 import { objects } from "../src/application/compiler/shared.js";
 import { modeledPayrollKey } from "../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 
@@ -40,6 +40,16 @@ describe("Source requests never supply posting authority", () => {
     expect(result.objects.Expense).toBe(model.objects.Expense);
     expect(planningRequests(result)).toHaveLength(0);
     expect(() => recordCoverage(result, coverage)).toThrow(/existing/);
+    expect(() => correctCoverage(result, { ...coverage, answers: { ...coverage.answers, end: date } })).toThrow(/end after/);
+    expect(objects(result, "Insurance")[0]?.premium).toBe("100.01");
+    const payroll = correctCoverage(result, { ...coverage, answers: { ...coverage.answers, amount: "0.01",
+      route: "payroll", salary: String(objects(model, "Income")[0]!.income_id), employer: "19.99" } });
+    expect(objects(payroll, "Insurance")).toEqual([expect.objectContaining({ insurance_id: id, premium: "0.01" })]);
+    expect(objects(payroll, "Insurance")[0]).not.toHaveProperty("premium_account_id");
+    expect(objects(payroll, "CoverageLink")).toEqual([{ version: 1, policy: id, salary: objects(model, "Income")[0]!.income_id, employer: "19.99" }]);
+    const removed = correctCoverage(payroll, coverage, true);
+    expect(removed.objects).toMatchObject({ Insurance: [], CoverageLink: [], PlanningRequest: [] });
+    expect(removed.objects.Income).toBe(model.objects.Income);
     const reopened = reopenCoverage(importPersonalModelJson(exportPersonalModelJson(result)), id);
     expect(planningRequests(reopened)).toEqual([coverage]);
     expect(objects(reopened, "Insurance")).toEqual([]);

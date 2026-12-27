@@ -5,10 +5,25 @@ import { clickFinancialDestination, navigateOwner, saveCurrentModel } from "./na
 // the fixed navigation. A tall element screenshot would paint it over content.
 async function reviewEvidence(page: Page, name: string, info: import("@playwright/test").TestInfo) {
   const section = page.locator(".planning-goals");
+  const action = section.locator(".controls button.primary").first();
+  await expect(action).toBeVisible();
+  // A transparent button with white text can still pass hit testing.
+  expect(await action.evaluate(node => {
+    const { color, backgroundColor } = getComputedStyle(node);
+    const luminance = (css: string) => {
+      const channels = css.match(/[\d.]+/g)?.map(Number) ?? [];
+      if (channels.length !== 3) return NaN;
+      return channels.reduce((sum, byte, index) => {
+        const c = byte / 255;
+        return sum + [0.2126, 0.7152, 0.0722][index]! * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      }, 0);
+    };
+    const a = luminance(color), b = luminance(backgroundColor);
+    return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  })).toBeGreaterThanOrEqual(4.5);
   if ((page.viewportSize()?.width ?? 0) > 900) return section.screenshot({ path: info.outputPath(name + ".png") });
   await section.evaluate(node => node.scrollIntoView({ block: "start", behavior: "instant" }));
   await page.screenshot({ path: info.outputPath(name + ".png") });
-  const action = section.locator(".controls button.primary").first();
   await action.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
   expect(await action.evaluate(node => {
     const { x, y, width, height } = node.getBoundingClientRect();
@@ -145,9 +160,10 @@ const journeys = [
   ["Cash", "Pay for health coverage", "Everyday checking", { route: "bank", bank: family.checking, end: "2027-01-01", amount: "47.61" }],
   ["Cash", "Use a health flexible spending account", "Example salary", { kind: "elect", amount: "901.02" }],
 ] as const;
+for (const width of [1440, 390]) test.describe("Linked planning at " + width, () => {
+test.use({ viewport: { width, height: width === 390 ? 844 : 900 }, hasTouch: width === 390 });
 for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps linked facts without claiming a payment", async ({ page }, info) => {
   test.setTimeout(60_000);
-  await page.setViewportSize(area === "Cash" ? { width: 390, height: 844 } : { width: 1440, height: 900 });
   let model = createGoldenHouseholdDraft();
   if (area === "Planning" || area === "Debt") model = addPersonalObject(model, "Account", key(1),
     { ...account, name: "Family bank", owner_id: family.household, account_type: "checking" });
@@ -163,7 +179,9 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
   await visit();
   const section = page.locator(".planning-goals");
   await section.getByText("What would you like to plan?").click();
-  await section.getByRole("button", { name: goal, exact: true }).click();
+  const task = section.getByRole("button", { name: goal, exact: true });
+  if (width === 390) await task.tap();
+  else await task.press("Enter");
   if (goal === "Review a Treasury bond") {
     await section.getByRole("button", { name: "Add investment", exact: true }).click();
     const creating = page.getByRole("dialog", { name: "Create Investment" });
@@ -219,4 +237,97 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
   }
   await section.getByText("Review published sources").click();
   await expect(page.locator("#published-sources")).toHaveAttribute("open", "");
+});
+
+test("correct a recorded policy, cancel safely and remove only from this plan", async ({ page }, info) => {
+  test.setTimeout(90_000);
+  await start(page);
+  const visit = () => navigateOwner(page, "Money", "Insurance & coverage");
+  await visit();
+  const section = page.getByRole("region", { name: "Plan health costs" });
+  const action = (name: string) => section.getByRole("button", { name, exact: true });
+  const field = (name: string) => section.getByLabel(name, { exact: true });
+  const policy = section.locator(":scope > .policy-actions");
+  await section.getByText("What would you like to plan?").click();
+  await action("Pay for health coverage").click();
+  await field("Where does the premium come from?").selectOption("bank");
+  await field("Checking or savings account").selectOption(family.checking);
+  await field("Coverage starts").fill("2026-02-01");
+  await field("First day without coverage").fill("2027-01-01");
+  await field("Your share each month").fill("45.11");
+  await action("Review request").click();
+  await section.getByText("Record an existing policy instead").click();
+  await action("Confirm health policy").click();
+  await reloadPlan(page);
+  await visit();
+  await policy.locator(":scope > summary").press("Enter");
+  await action("Edit health policy").click();
+  const amount = field("Your share each month");
+  await amount.fill("0.001");
+  await action("Review policy changes").click();
+  await expect(amount).toBeFocused();
+  await expect(section.locator(".repair-summary")).toContainText("two decimal places");
+  await action("Cancel").click();
+  await policy.locator(":scope > summary").click();
+  await expect(policy).toContainText("45.11 USD");
+  await action("Edit health policy").click();
+  await amount.fill("45.12");
+  await field("Coverage starts").fill("2026-08-01");
+  await field("Where does the premium come from?").selectOption("payroll");
+  await expect(field("Checking or savings account")).toHaveCount(0);
+  await expect(field("Which paycheck?")).not.toHaveValue("");
+  await action("Review policy changes").click();
+  await reviewEvidence(page, "policy-correction-" + width, info);
+  await action("Confirm policy changes").click();
+  await reloadPlan(page);
+  await visit();
+  await policy.locator(":scope > summary").click();
+  await expect(policy).toContainText("45.12 USD");
+  await expect(policy).toContainText("2026-08-01");
+  await expect(policy).toContainText("Paycheck");
+  await expect(policy).not.toContainText("Everyday checking");
+  await policy.getByText("Change or remove this policy").click();
+  await action("Remove health policy").click();
+  await action("Keep policy").click();
+  await action("Remove health policy").click();
+  await action("Confirm removal from plan").click();
+  await expect(policy).toHaveCount(0);
+  await reloadPlan(page);
+  await visit();
+  await expect(section).toBeVisible();
+  await expect(policy).toHaveCount(0);
+  await expect(section.locator(".saved-request")).toHaveCount(0);
+});
+
+test("switch from a reimbursement to a direct tuition request and return from Overview", async ({ page }) => {
+  const college = addPersonalObject(createGoldenHouseholdDraft(), "Account", key(3),
+    { ...account, name: "College", account_type: "529", tax_treatment: "tax_free" });
+  const model = addPersonalObject(college, "Expense", key(5), { category: "Tuition", owner_id: family.household,
+    amount: "612.08", frequency: "monthly", start_date: "2026-09-01", payment_account_id: family.checking });
+  await importDraft(page, model);
+  await clickFinancialDestination(page, "Investing");
+  const section = page.locator(".planning-goals");
+  await section.getByText("What would you like to plan?").click();
+  await section.getByText("Use 529 savings", { exact: true }).click();
+  const purpose = section.getByLabel("What is the money for?", { exact: true });
+  await purpose.selectOption("qualified");
+  await section.getByLabel("Which recorded cost?", { exact: true }).selectOption(key(5));
+  await section.getByLabel("Checking or savings account", { exact: true }).selectOption(family.checking);
+  await purpose.selectOption("institution");
+  await expect(section.getByLabel("Which tuition bill?", { exact: true })).toHaveValue(key(5));
+  await expect(section.getByLabel("Checking or savings account", { exact: true })).toHaveCount(0);
+  await section.getByLabel("When do you expect it?", { exact: true }).fill("2026-09-01");
+  await section.getByLabel("Requested amount", { exact: true }).fill("612.08");
+  await section.getByText("Review request", { exact: true }).click();
+  await expect(section).toContainText("existing unpaid tuition bill");
+  await section.getByText("Confirm request", { exact: true }).click();
+  await reloadPlan(page);
+  await clickFinancialDestination(page, "Overview");
+  await page.getByText(/Requests awaiting records/).click();
+  await page.getByRole("button", { name: /Review Use 529 savings/ }).click();
+  await expect(section.locator(".saved-request > summary")).toBeFocused();
+  await expect(section.getByText("Pay the school directly", { exact: true })).toBeVisible();
+  await expect(section.locator(".saved-request")).toContainText("612.08 USD");
+  await expect(section.locator(".saved-request")).not.toContainText("Everyday checking");
+});
 });

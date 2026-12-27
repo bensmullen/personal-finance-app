@@ -2,7 +2,7 @@
 
 import * as React from "react";
 import { useRef, useState } from "react";
-import { applicableAnswers, changeRequest, coverageRequest, reopenCoverage, goals, planningRequests, recordCoverage, requestFamily,
+import { applicableAnswers, changeRequest, correctCoverage, coverageRequest, reopenCoverage, goals, planningRequests, recordCoverage, requestFamily,
   requestContext, requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
 import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
@@ -58,9 +58,11 @@ function RequestField({ question: q, request, error, update }: {
 
 function EvidenceGap({ request }: { request: Request }) {
   const unsupported = requestStatus(request.goal, request.answers) === "unsupported";
+  const tuition = request.goal === "education" && request.answers.kind === "institution";
   return <p className="goal-gap" data-status={unsupported ? "unsupported" : "incomplete"}>
     <strong>{unsupported ? "Unsupported" : "Incomplete"}</strong> · {unsupported
       ? "Plan-to-plan transfers need both trustees and verified continuity rules. This forecast cannot move the lots."
+      : tuition ? "The school and trustee must match the payment to an existing unpaid tuition bill. This request cannot create an expense or a deposit."
       : goals[request.goal][2]}</p>;
 }
 
@@ -69,10 +71,14 @@ function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Req
   const context = requestContext(draft, request);
   const owner = objectEntries(draft, "Account").find(row => row.account_id === answers.account)?.owner_id;
   const person = objectEntries(draft, "Person").find(row => row.person_id === (answers.person ?? owner));
+  const planHoldings = goal === "education" && answers.account ? objectEntries(draft, "Investment").filter(row => row.account_id === answers.account) : [];
   return <><dl>
     {context.age !== undefined && <div><dt>From household dates</dt><dd>{!answers.person && context.person + " · "}Age {context.age} in {context.year}</dd></div>}
     {context.treatment && <div><dt>From account</dt><dd>{context.treatment}</dd></div>}
     {context.workplace && <div><dt>Contribution type to check</dt><dd>{context.workplace} · employer confirmation required</dd></div>}
+    {planHoldings.map(row => <div key={String(row.investment_id)}><dt>From the 529 account</dt><dd>
+      {objectLabel("Investment", row)} · {row.cost_basis == null ? "Basis unknown" : "Recorded cost basis " + formatExactMoney(row.cost_basis, "USD")}
+      {" · "}Trustee confirmation required</dd></div>)}
     {context.afterDeductions !== undefined && <div><dt>After entered deductions only</dt><dd>{formatExactMoney(context.afterDeductions, "USD")} · estimate</dd></div>}
     {requestQuestions(draft, goal, answers).map(q => {
     const value = answers[q.key];
@@ -123,6 +129,7 @@ function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "e
 /** Keep each unfinished draft mounted through owner repairs, clear on model replacement. */
 export function PlanningGoals({ area, active, draft, settings, commit, edit, visit }: Props) {
   const [request, setRequest] = useState<Request>();
+  const [editingPolicy, setEditingPolicy] = useState(false);
   const [reviewed, setReviewed] = useState<PersonalDraft>();
   const [attempted, setAttempted] = useState(false);
   const [message, setMessage] = useState("");
@@ -133,19 +140,24 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
   const title = titles[area];
   const review = reviewed === draft;
   const focus = () => requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>("h2")));
-  const open = (next?: Request) => {
+  const open = (next?: Request, policy = false) => {
+    setEditingPolicy(policy);
     setRequest(next); setAttempted(false); setReviewed(undefined); setMessage(""); setDeleting(""); focus();
   };
-  const submit = (row: Request, action: "save" | "remove" | "policy") => {
+  const submit = (row: Request, action: "save" | "remove" | "policy" | "correct" | "deletePolicy") => {
     try {
-      commit(action === "policy" ? recordCoverage(draft, row) : changeRequest(draft, row, action === "remove"));
+      commit(action === "correct" || action === "deletePolicy" ? correctCoverage(draft, row, action === "deletePolicy")
+        : action === "policy" ? recordCoverage(draft, row) : changeRequest(draft, row, action === "remove"));
       open();
-      setMessage(action === "policy" ? "Policy recorded. Forecast requires matching insurer evidence." :
+      setMessage(action === "deletePolicy" ? "Health policy removed from this model only." :
+        action === "correct" ? "Policy updated. Check that the insurer records still match." :
+        action === "policy" ? "Policy recorded. Forecast requires matching insurer evidence." :
         action === "remove" ? "Request removed from this model." : "Request added to your plan. It has no cash effect on its own.");
     } catch (error) { setMessage(error instanceof Error ? error.message : "Review the request and try again."); }
   };
   const questions = request ? requestQuestions(draft, request.goal, request.answers) : [];
-  const errors = request ? requestProblems(draft, request) : {};
+  const errors = request ? requestProblems(draft, request, editingPolicy) : {};
+  const paymentDate = request?.answers.start || request?.answers.date;
   const field = (q: Question) => {
     if (!request) return null;
     const { answers, goal } = request;
@@ -178,7 +190,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
     </div>;
   };
   return <section id={"plan-goals-" + area} tabIndex={-1} className="panel planning-goals" ref={section} aria-label={title}>
-    <h2 tabIndex={-1}>{request ? goals[request.goal][1] : title}</h2>
+    <h2 tabIndex={-1}>{editingPolicy ? "Edit health policy" : request ? goals[request.goal][1] : title}</h2>
     {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
     {!request ? <>
       <details className="goal-actions">
@@ -192,23 +204,33 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
           }}>{goals[goal][1]}</button>)}
         {area === "Planning" && <p>Recurring funded required minimum distributions (RMDs) are unsupported. Check your custodian’s records before relying on any withdrawal.</p>}
       </details>
-      {area === "Cash" && objectEntries(draft, "Insurance").filter(row => row.insurance_type === "health").map(row =>
-        <details className="policy-actions" key={String(row.insurance_id)}><summary>Health policy · {referenceLabel(draft, "Person", row.insured_person_id)}</summary>
+      {area === "Cash" && objectEntries(draft, "Insurance").filter(row => row.insurance_type === "health").map(row => {
+        const policy = coverageRequest(draft, String(row.insurance_id));
+        return <details className="policy-actions" key={String(row.insurance_id)}><summary>Health policy · {referenceLabel(draft, "Person", row.insured_person_id)} · {String(row.start_date)}</summary>
           <p>{String(row.provider ?? "Provider pending")} · {formatExactMoney(row.premium, "USD")} {String(row.premium_frequency)} · {String(row.start_date)} to {String(row.end_date)} exclusive</p>
           <p>{row.premium_account_id ? referenceLabel(draft, "Account", row.premium_account_id) : "Review payroll evidence"} · confirm coverage with the insurer.</p>
+          {policy?.answers.salary && <p>Paycheck · {referenceLabel(draft, "Income", policy.answers.salary)}</p>}
+          {policy?.answers.employer && <p>Employer share · {formatExactMoney(policy.answers.employer, "USD")} monthly</p>}
+          {policy && <button onClick={() => open(policy, true)}>Edit health policy</button>}
           <button onClick={() => visit("sources")}>Review policy sources</button>
-          {coverageRequest(draft, String(row.insurance_id)) && <details><summary>Change or remove this policy</summary>
+          {policy ? <details><summary>Change or remove this policy</summary>
+            <p>Removal takes this policy out of your forecast. It cannot cancel your insurance or reverse a payment.</p>
+            {deleting === policy.id ? <div className="controls">
+              <button onClick={() => submit(policy, "deletePolicy")}>Confirm removal from plan</button>
+              <button onClick={() => setDeleting("")}>Keep policy</button>
+            </div> : <button onClick={() => setDeleting(policy.id)}>Remove health policy</button>}
             <p>Move this entry back to a request to edit or remove it. This removes the policy from the forecast and requires a new source check. It cannot cancel coverage with your insurer.</p>
             <button onClick={() => {
               try {
-                commit(reopenCoverage(draft, String(row.insurance_id)));
-                open(coverageRequest(draft, String(row.insurance_id)));
+                commit(reopenCoverage(draft, policy.id));
+                open(policy);
               } catch (error) { setMessage(error instanceof Error ? error.message : "Review the policy."); }
             }}>Move policy back to requests</button>
-          </details>}
-        </details>)}
+          </details> : <p>Review this policy with its original provider and import the corrected record. This editor preserves imported terms.</p>}
+        </details>;
+      })}
       {saved.map(row => <details key={row.id} className="saved-request">
-        <summary>{goals[row.goal][1]} · {row.answers.date} · {requestStatus(row.goal, row.answers)}</summary>
+        <summary id={"request-" + row.id}>{goals[row.goal][1]} · {row.answers.date} · {requestStatus(row.goal, row.answers)}</summary>
         <AnswersSummary draft={draft} request={row} />
         <EvidenceGap request={row} />
         {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked details changed. Edit this request to resolve them.</p>}
@@ -225,20 +247,34 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         </div>
       </details>)}
     </> : <>
-      <p>{review ? "Review your request" : "Draft"} · Your answers do not authorize a payment or change forecast amounts.</p>
+      {editingPolicy ? <p>{review ? "Review policy changes" : "Draft changes"} · Your current policy stays in place until you confirm. A change requires matching insurer records for the forecast.</p>
+        : <p>{review ? "Review your request" : "Draft"} · Your answers do not authorize a payment or change forecast amounts.</p>}
       <EvidenceGap request={request} />
       {review ? <>
         <AnswersSummary draft={draft} request={request} />
         <p>{impact[request.goal]} Forecast window {settings.simulationStart} to {settings.simulationEnd} exclusive. Data cutoff {settings.dataCutoff}.</p>
-        {request.answers.date && (request.answers.date < settings.simulationStart || request.answers.date >= settings.simulationEnd) &&
+        {paymentDate && (paymentDate < settings.simulationStart || paymentDate >= settings.simulationEnd) &&
           <p role="alert">Outside this forecast. <button onClick={() => visit("setup")}>Review dates</button></p>}
       </> : <>
+        {request.goal === "workplace" && <p>Choose a 403(b), governmental 457(b), SEP or SIMPLE IRA. For a federal Thrift Savings Plan, choose Other and confirm the plan. Check tax treatment under Additional financial details.</p>}
+        {request.goal === "treasury" && <p>Use a taxable brokerage account for Treasury Inflation-Protected Securities (TIPS) or Series EE. Keep the purchase date and cost on the holding.</p>}
+        {request.goal === "education" && request.answers.account && <div className="goal-tools">
+          {objectEntries(draft, "Investment").filter(row => row.account_id === request.answers.account).map(row =>
+            <button key={String(row.investment_id)} onClick={() => edit("Investment", String(row.investment_id))}>Review {objectLabel("Investment", row)}</button>)}
+          <button onClick={() => edit("Investment", "", { account_id: request.answers.account! })}>Add a holding to this 529</button>
+        </div>}
+        {attempted && Object.keys(errors).length > 0 && <div className="repair-summary" role="alert">
+          <strong>Check these answers before continuing</strong>
+          <ul>{questions.filter(q => errors[q.key]).map(q => <li key={q.key}>
+            <button onClick={() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + request.goal + "." + q.key + '"]'))}>{q.label} · {errors[q.key]}</button>
+          </li>)}</ul>
+        </div>}
         {questions.filter(q => !q.advanced).map(field)}
         {questions.some(q => q.advanced) && <details><summary>Review details</summary>{questions.filter(q => q.advanced).map(field)}</details>}
       </>}
       <div className="controls">
         {review ? <>
-          <button className="primary" onClick={() => submit(request, "save")}>Confirm request</button>
+          <button className="primary" onClick={() => submit(request, editingPolicy ? "correct" : "save")}>{editingPolicy ? "Confirm policy changes" : "Confirm request"}</button>
           <button onClick={() => { setReviewed(undefined); focus(); }}>Back</button>
         </> : <button className="primary" onClick={() => {
           if (Object.keys(errors).length) {
@@ -247,10 +283,10 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
             return;
           }
           setReviewed(draft); focus();
-        }}>Review request</button>}
+        }}>{editingPolicy ? "Review policy changes" : "Review request"}</button>}
         <button onClick={() => open()}>Cancel</button>
       </div>
-      {review && request.goal === "coverage" && <details className="policy-actions"><summary>Record an existing policy instead</summary>
+      {review && !editingPolicy && request.goal === "coverage" && <details className="policy-actions"><summary>Record an existing policy instead</summary>
         <p>This adds your monthly share to Insurance for the covered person. Employer and paycheck details must come from the insurer and payroll. Without a matching publication, the household forecast will be unavailable.</p>
         <button onClick={() => submit(request, "policy")}>Confirm health policy</button></details>}
     </>}

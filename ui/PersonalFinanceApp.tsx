@@ -119,7 +119,7 @@ import { TaxSettlementControls } from "./forecast/TaxSettlementControls.js";
 import { FieldHelp, PercentageInput } from "./forecast/PercentageInput.js";
 import { DomainMechanicsPanel } from "./forecast/DomainMechanicsPanel.js";
 import { PlanningGoals } from "./authoring/PlanningGoals.js";
-import { planningRequests } from "../src/application/planningRequests.js";
+import { goals, planningRequests } from "../src/application/planningRequests.js";
 import { InsuranceSection, InsuredLifeEvents } from "./authoring/InsuranceSection.js";
 import { objectEntries, objectId, objectLabel, referenceLabel, friendlyText, forecastDiagnosticMessage, groupDiagnostics, isCashFlowPaymentAccount, belongsToNetWorthSection, entitySummary, formatExactMoney, percentageToRate, rateToPercentage, type NetWorthSection } from "./entityPresentation.js";
 import { calculationFingerprint } from "../src/application/interactiveForecast.js";
@@ -1029,7 +1029,20 @@ export function PersonalFinanceApp() {
           </section>}
           </details>
           {["Overview", "What If?", "Compare Plans", "Cash Flow"].includes(primary === "Overview" ? primary : subnav) && planningRequests(draft).length > 0 &&
-            <p className="result-warning" role="note">Requests awaiting records have no effect on amounts. Only modeled inputs and independently matched sources enter forecasts and comparisons.</p>}
+            <details className="result-warning">
+              <summary>Requests awaiting records have no effect on amounts.</summary>
+              <p>Only modeled inputs and independently matched sources enter forecasts and comparisons.</p>
+              {planningRequests(draft).map(row => {
+                const [area, task] = goals[row.goal];
+                return <button key={row.id} type="button" onClick={() => {
+                  if (area === "Cash") navigate("Money", "Insurance & coverage");
+                  else if (area === "Planning") navigate("Plan", "Current Plan");
+                  else navigate("Net Worth", area === "Debt" ? "Debt" : "Investments & retirement");
+                  requestAnimationFrame(() => focusRepair(document.getElementById("request-" + row.id) ??
+                    document.getElementById("plan-goals-" + area)));
+                }}>Review {task} · {row.answers.date}</button>;
+              })}
+            </details>}
           {primary === "Plan" && subnav === "Compare Plans" && <ForecastStatus label="Household comparison" state={interactive.comparison} />}
 
           {notice && (

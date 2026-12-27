@@ -13,7 +13,7 @@ export const goals = {
   workplace: ["Investing", "Check another workplace plan", "Get employer and custodian confirmation of the plan type, allowed tax bucket, compensation, payroll and annual limits. A signed paycheck cannot also be counted as salary."],
   ira: ["Investing", "Check an IRA transfer or tax basis", "Get custodian and bank records, compensation, prior use and Form 8606 with all Traditional, SEP and SIMPLE year-end balances, including closed accounts."],
   treasury: ["Investing", "Review a Treasury bond", "Get the Treasury issue terms and custody lot. TIPS need a dated inflation index. Series EE needs its rate history and prior interest election. A change in basis may produce tax without cash."],
-  education: ["Investing", "Use 529 savings", "Get trustee confirmation of the beneficiary, lot history and basis. Tuition needs an eligible paid expense. A Roth transfer shares the beneficiary’s IRA limit. State and additional taxes need separate rules."],
+  education: ["Investing", "Use 529 savings", "Get trustee confirmation of the beneficiary, lot history and basis. Tuition needs an eligible expense. A Roth transfer shares the beneficiary’s IRA limit. State and additional taxes need separate rules."],
   debt: ["Debt", "Plan a loan or card payment", "Obtain a lender schedule, card statement or home equity line agreement with reset and draw terms, plus separate bank permission. Required payments come before extra principal."],
   coverage: ["Cash", "Pay for health coverage", "Match the policy to insurer and employer coverage, eligible members and a signed payroll or bank payment. Avoid recording the premium again in spending."],
   medicare: ["Cash", "Plan for Medicare", "Get the monthly Medicare and Social Security notices for all parts. Income-related adjustments (IRMAA) need published rates and the applicable tax return or appeal decision."],
@@ -108,6 +108,7 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
       questions.push({ key: "amount", label: "Quoted monthly amount before deductions", format: "money", optional: true, help: "Leave blank if unknown." });
       if (a.amount) {
         field("quoted", "Quote date", "date");
+        choice("dollars", "How is the quote expressed?", { current: "Today’s dollars", future: "Dollars at the first payment date" }, true);
         field("withholding", "Monthly tax withheld", "money", true);
         if (goal === "social") field("deduction", "Medicare deduction on this quote", "money", true);
       }
@@ -170,8 +171,8 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
     case "education":
       owned("Education savings plan", ["529"]);
       link("beneficiary", "Who benefits from this plan?", "Person", people);
-      choice("kind", "What is the money for?", { qualified: "Education expense", nonqualified: "Other withdrawal", roth: "Trustee transfer to Roth IRA", transfer: "Another 529 plan" });
-      if (a.kind === "qualified") link("expense", "Which recorded cost?", "Expense", objects(model, "Expense").filter(row => row.owner_id === household?.household_id || row.owner_id === a.beneficiary));
+      choice("kind", "What is the money for?", { qualified: "Reimburse an education expense", institution: "Pay the school directly", nonqualified: "Other withdrawal", roth: "Trustee transfer to Roth IRA", transfer: "Another 529 plan" });
+      if (a.kind === "qualified" || a.kind === "institution") link("expense", a.kind === "institution" ? "Which tuition bill?" : "Which recorded cost?", "Expense", objects(model, "Expense").filter(row => row.owner_id === household?.household_id || row.owner_id === a.beneficiary));
       if (a.kind === "roth") link("destination", "Beneficiary’s Roth IRA", "Account", accounts.filter(row => row.account_type === "roth_ira" && row.owner_id === a.beneficiary && row.tax_treatment === "tax_free"));
       if (a.kind === "nonqualified" || a.kind === "qualified") bank(true);
       date(); amount("Requested amount");
@@ -251,7 +252,7 @@ export function requestContext(model: PersonalDraft, { goal, answers }: Request)
   };
 }
 
-export function requestProblems(model: PersonalDraft, { id, goal, answers }: Request) {
+export function requestProblems(model: PersonalDraft, { id, goal, answers }: Request, editingPolicy = false) {
   const a = applicableAnswers(model, goal, answers);
   const errors: Record<string, string> = {};
   for (const question of requestQuestions(model, goal, a)) {
@@ -274,13 +275,24 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
     }
   }
   if (goal === "coverage" && a.date && a.end && objects(model, "Insurance").some(policy =>
-      policy.insurance_type === "health" && policy.insured_person_id === (a.insured || a.person) &&
+      (!editingPolicy || policy.insurance_id !== id) && policy.insurance_type === "health" && policy.insured_person_id === (a.insured || a.person) &&
       a.date! < String(policy.end_date) && a.end! > String(policy.start_date)))
     errors.date = "Review the existing health policy before requesting overlapping coverage.";
   if (goal === "workplace" && a.account && !errors.account && !["tax_deferred", "tax_free", "mixed"].includes(String(
     objects(model, "Account").find(row => row.account_id === a.account)?.tax_treatment)))
     errors.account = "Choose the plan’s deferred, Roth or after-tax account from the employer statement.";
   if (a.start && a.date && a.start < a.date) errors.start = "First payment must be on or after the planned claim.";
+  if (a.salary && a.date && !errors.salary) {
+    const salary = objects(model, "Income").find(row => row.income_id === a.salary);
+    const until = goal === "coverage" ? a.end : goal === "fsa" ? undefined : a.date;
+    if (salary && (salary.end_date && String(salary.end_date) <= a.date ||
+        until && (goal === "coverage" ? String(salary.start_date) >= until : String(salary.start_date) > until)))
+      errors.salary = "Choose a paycheck active during this period or review its dates.";
+  }
+  if (a.holding && a.date && !errors.holding) {
+    const lot = objects(model, "Investment").find(row => row.investment_id === a.holding);
+    if (lot?.acquisition_date && String(lot.acquisition_date) > a.date) errors.date = "Choose a date on or after you bought the bond.";
+  }
   if (a.end && a.date && a.end <= a.date) errors.end = "Coverage must end after it starts.";
   if (goal === "ira" && a.kind === "basis" && !a.date?.endsWith("-12-31")) errors.date = "Use December 31 for this tax year.";
   if (a.date && goal === "medicare" && !a.date.endsWith("-01")) errors.date = "Choose the first day of the coverage month.";
@@ -368,6 +380,13 @@ export function reopenCoverage(model: PersonalDraft, id: string): PersonalDraft 
     CoverageLink: model.objects.CoverageLink!.filter(row => !record(row) || row.policy !== id),
     PlanningRequest: [...rows, { version: 1, ...request }],
   } };
+}
+
+/** Validate the existing policy and its link again at commit. Neither the
+ * intermediate request nor a failed correction ever reaches the live model. */
+export function correctCoverage(model: PersonalDraft, request: Request, remove = false): PersonalDraft {
+  const candidate = reopenCoverage(model, request.id);
+  return remove ? changeRequest(candidate, request, true) : recordCoverage(candidate, request);
 }
 
 export function requestStatus(goal: Goal, answers: Answers) {
