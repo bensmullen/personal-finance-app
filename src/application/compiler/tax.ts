@@ -175,7 +175,8 @@ export const compileHouseholdTax = (model: PortableModelEnvelope, request: House
       try { instant(item.at); } catch { fail("Tax instructions require a valid exact UTC instant."); }
       if (item.priority !== undefined && (!Number.isSafeInteger(item.priority) || item.priority < 0)) fail("Tax instruction priority must be a nonnegative safe integer.");
       if ("amount" in item && (!(item.amount instanceof Money) || item.amount.isNegative() || item.amount.currency.code !== "USD" || !item.amount.amount.fitsScale(2))) fail("Tax payments require nonnegative posted USD cents.");
-      if ("taxYear" in item && (!/^[0-9]{4}$/.test(item.taxYear) || item.at.slice(0, 4) < item.taxYear)) fail("Tax settlement requires an explicit tax year and cannot precede it.");
+      if ("taxYear" in item && (!/^[0-9]{4}$/.test(item.taxYear) || item.at < `${item.taxYear}-12-31T23:59:59.999Z`))
+        fail("Final tax settlement requires an explicit tax year and cannot precede its annual close. Use a separate instruction for withholding or estimated payments.");
     }
     for (const collection of [request.payments ?? [], request.settlements ?? []]) for (const item of collection) {
       const sameInstant = collection.filter(other => other.at === item.at);

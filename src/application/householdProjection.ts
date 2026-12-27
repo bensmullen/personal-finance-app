@@ -968,7 +968,12 @@ export function compileHouseholdKernelForRun(
     if (error instanceof ValidationError) {
       if (error.issues.some(issue => issue.code === pensionFrontierUnavailable || issue.code === "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE" ||
         issue.code === "HOUSEHOLD_SOURCE_SET_INCOMPLETE" || issue.code === "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED" ||
-        issue.code === "HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE"))
+        issue.code === "HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE" || issue.code === "RETIREMENT_SOURCE_UNAVAILABLE" ||
+        issue.code === "RETIREMENT_AUTHORIZATION_INCOMPLETE" || issue.code === "RETIREMENT_SINGLE_ORIGINAL_UNSUPPORTED" ||
+        issue.code === "RETIREMENT_HISTORY_PUBLISHER_UNAVAILABLE" || issue.code === "RETIREMENT_HISTORY_INCOMPLETE" ||
+        issue.code === "RETIREMENT_HISTORY_SOURCE_CHANGED" || issue.code === "RETIREMENT_HISTORY_GUARD_UNSUPPORTED" ||
+        issue.code === "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED" || issue.code === "IRA_CLOSEOUT_ORIGINAL_INCOMPLETE" ||
+        issue.code === "IRA_CLOSEOUT_ORIGINAL_CHANGED"))
         return { status: "unsupported", diagnostics: error.issues.map(issue => ({ ...issue, capability: "household_projection" })) };
       return { status: "invalid_model", diagnostics: error.issues };
     }

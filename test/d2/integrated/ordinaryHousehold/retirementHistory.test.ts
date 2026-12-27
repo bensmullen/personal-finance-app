@@ -1,9 +1,11 @@
 import { expect, it } from "vitest";
+import { compileHouseholdKernelForRun } from "../../../../src/application/householdProjection.js";
 import { calculationFingerprint } from "../../../../src/application/interactiveForecast.js";
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { registerRetirementHistoryPublisher } from "../../../../src/simulation/d2/integration/retirementCash/history.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import { ordinaryHouseholdModel } from "../retirementCash/fundedScenario.js";
+import { fixture } from "../retirementCash/scenario.js";
 
 it.each([
   ["missing", "RETIREMENT_HISTORY_PUBLISHER_UNAVAILABLE"],
@@ -50,4 +52,9 @@ it.each([
   if (response.outcome !== "result") throw new Error(JSON.stringify(response));
   expect(response.result).not.toHaveProperty("points");
   expect(opens).toBe(mode === "missing" || mode === "invalid-owner" ? 0 : 1);
+  const context = { ...fixture(2).context, scenarioId: retirementCashSource!.scenarioId };
+  expect(compileHouseholdKernelForRun(model, selected.compiler, context)).toMatchObject({
+    status: mode === "invalid-owner" ? "invalid_model" : "unsupported",
+    diagnostics: [expect.objectContaining({ code })],
+  });
 });

@@ -32,8 +32,11 @@ function replaceFields<T>(value: T, replacements: Readonly<Record<string, string
 let source: IraCloseoutOriginal | undefined;
 const base = conversionModel(12, false);
 const closedSepId = uuid(398);
+const laterIraId = uuid(401);
 const closedSep = { ...objects(base.model, "Account").find(row => row.account_id === base.selection.sourceAccountId)!,
   account_id: closedSepId, account_type: "sep_ira", opening_date: "2025-01-01", closing_date: "2025-12-31", opening_balance: "0.00" };
+const laterIra = { ...closedSep, account_id: laterIraId, account_type: "traditional_ira",
+  opening_date: "2027-01-01", closing_date: null, opening_balance: "0.01" };
 let filingHistory = replaceFields(filings().facts, { person: base.selection.personId, "US:synthetic": "US" });
 let readFiling = (taxYear: number) => filingHistory.find(row => row.query.taxYear === taxYear);
 registerIraCloseoutOriginals({ read: () => source, returns: { ...provider(filingHistory),
@@ -154,13 +157,13 @@ describe("Observed annual IRA basis at the canonical year end", () => {
     } finally { source = undefined; }
   });
 
-  it("retains open IRA balances while keeping a closed zero IRA out of the executable opening", () => {
+  it("retains the selected year's IRA balances and excludes closed zero cash and the following year's one cent", () => {
     const { model, request, selection } = base;
     const accounts = objects(model, "Account");
     const template = accounts.find(row => row.account_id === selection.sourceAccountId)!;
     const sep = uuid(399), simple = uuid(400);
     const modelWithInventory = { ...model, objects: { ...model.objects, Account: [
-      ...accounts, closedSep, { ...template, account_id: sep, account_type: "sep_ira", opening_balance: "0.00" },
+      ...accounts, closedSep, laterIra, { ...template, account_id: sep, account_type: "sep_ira", opening_balance: "0.00" },
       { ...template, account_id: simple, account_type: "simple_ira", opening_balance: "25.37" },
     ] } };
     const compiler = { ...request.compiler, iraCloseoutSource: {
@@ -173,6 +176,7 @@ describe("Observed annual IRA basis at the canonical year end", () => {
     expect(opening[sep]).toMatchObject({ ownerId: selection.personId, kind: "retirement", cash: money("0") });
     expect(opening[simple]).toMatchObject({ ownerId: selection.personId, kind: "retirement", cash: money("25.37") });
     expect(opening[closedSepId]).toBeUndefined();
+    expect(opening[laterIraId]).toBeUndefined();
     expect(Object.values(positions).filter(position => position.accountId === sep || position.accountId === simple)).toEqual([]);
     const nonzero = { ...modelWithInventory, objects: { ...modelWithInventory.objects,
       Account: [...accounts, { ...closedSep, opening_balance: "0.01" }],
@@ -250,7 +254,7 @@ describe("Observed annual IRA basis at the canonical year end", () => {
         householdId: selection.householdId, run, publishedAt: instant("2027-04-01T00:00:00.000Z"), knownAt: instant("2027-04-01T00:00:00.000Z"), status: "active", year };
       const closeout = { scenarioId: selection.scenarioId, householdId: selection.householdId, personId: selection.personId,
         taxYear: 2026, publisherId: source.publisherId, sourceId: source.sourceId, revisionId: source.revisionId, digest: iraCloseoutDigest(source) };
-      const model = { ...base.model, objects: { ...base.model.objects, Account: [...objects(base.model, "Account"), closedSep] } };
+      const model = { ...base.model, objects: { ...base.model.objects, Account: [...objects(base.model, "Account"), closedSep, laterIra] } };
       const participant = createHouseholdIraCloseoutParticipant(model, closeout, context);
       const opening = { state, primitiveState: createPrimitiveRuntimeStateStore() };
       const period = { start: instant("2026-12-01T00:00:00.000Z"), end: run.simulationEnd };
