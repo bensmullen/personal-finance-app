@@ -2,7 +2,7 @@
 
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ForecastHelp, Correction } from "./authoring/ForecastHelp.js";
-import { forecastRecovery, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
+import { forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
 import { canonicalId, resolveHouseholdScope, ownerInScope } from "../src/application/compiler/shared.js";
 import { CashChartDetails, CalmAction, CalmDisclosure, CalmMetric, CalmPageHeader, CalmPanel, ContextDisclosure, SharedContextRibbon, ResponsiveContextActions, StatusIndicator, forecastContextLabel, ForecastChartPending } from "./calm/CalmPresentation.js";
@@ -112,7 +112,7 @@ import {
 import { useInteractiveForecast, useForecastEvidence, useStandaloneForecast } from "./forecast/useInteractiveForecast.js";
 import { EditorHub, canRepairEntityField } from "./EntityEditor.js";
 import { mortgageFinalPaymentDate, mortgagePaymentCount } from "../src/application/compiler/liabilities.js";
-import { currentPlan, simulationWindowProblem, replaceCurrentPlanHorizon, acceptRetirementProposal } from "../src/application/forecastSetup.js";
+import { currentPlan, normalizePersonalInput, simulationWindowProblem, replaceCurrentPlanHorizon, acceptRetirementProposal } from "../src/application/forecastSetup.js";
 import { age90Horizon, retirementProposals, resolveForecastReadiness } from "../src/application/forecastReadiness.js";
 import { ForecastSetupSuggestions, PlanningStartingPoints } from "./forecast/ForecastSetupSuggestions.js";
 import { LoanSetupSuggestions } from "./forecast/LoanSetupSuggestions.js";
@@ -263,9 +263,12 @@ function paymentAccounts(draft: PersonalDraft) {
 }
 
 function missingForecastSetup(draft: PersonalDraft, cashAccount: string, investmentOwner: string, liability: LiabilitySessionConfig): SetupRepair[] {
+  const membership = membershipIssue(draft);
+  if (membership) return [{ target: "membership", message: membership.problem }];
   const people = executionPeople(draft).map(item => objectId("Person", item));
   const banks = paymentAccounts(draft).map(item => objectId("Account", item));
   const missing: SetupRepair[] = [];
+  if (!banks.length) return [{ target: "accounts", message: "No household cash account is eligible. Add or review checking, savings or cash in Accounts." }];
   if (!banks.includes(cashAccount)) missing.push({ target: "cashAccount", message: "Income receiving account: choose where household income arrives." });
   if (!people.includes(investmentOwner)) missing.push({ target: "investmentOwner", message: "Investment owner: choose a household person." });
   if (!people.includes(liability.ownerId)) missing.push({ target: "debtOwner", message: "Debt owner: choose a household person." });
@@ -535,6 +538,8 @@ export function PersonalFinanceApp() {
     if (restoring.current) { restoring.current = false; return; }
     setFeedback("");
     if (changes.length !== 1 || !draft || !previous.draft) return;
+    if (changes[0] === "cashFlowExecutionAccountId" && !previous.cashFlowExecutionAccountId &&
+      readiness.some(field => field.key === "cashAccount" && field.classification === "losslessly_derived" && field.value === cashFlowExecutionAccountId)) return;
     switch (changes[0]) {
       case "draft": setUndo(scalarUndo(previous.draft, draft, updateCanonicalModel)); break;
       case "sessionSettings": setUndo(sessionUndo(previous.sessionSettings, sessionSettings, setSessionSettings)); break;
@@ -873,6 +878,12 @@ export function PersonalFinanceApp() {
   const effectiveHouseholdExecution = interactive.effectiveConfiguration;
   const setupChangesPending = !!householdExecution && (householdExecution.cashFlowExecutionAccountId !== cashFlowExecutionAccountId || householdExecution.investmentExecutionOwnerId !== investmentOwnerId || householdExecution.liabilityExecutionOwnerId !== liabilityConfig.ownerId || JSON.stringify(householdExecution.taxSettlementSetup) !== JSON.stringify(taxSettlementSetup) || householdExecution.liabilityExecutionProfiles.some(profile => { const choice = liabilityConfig.profiles[profile.liabilityId]; return !choice || choice.paymentAnchor !== profile.paymentAnchor || choice.totalPayments !== String(profile.totalPayments) || choice.fundingAccountId !== profile.fundingAccountId || choice.settlementPriority !== String(profile.settlementPriority); }));
   const openForecastSetup = (repair?: SetupRepair) => {
+    if (repair?.target === "accounts") { act({ kind: "accounts" }); return; }
+    if (repair?.target === "membership") {
+      const action = membershipIssue(draft)?.action;
+      if (action) act(action);
+      return;
+    }
     if (repair?.target === "cashAccount") { navigate("Money"); setSubnav("Income"); }
     else if (repair?.target === "debtOwner" || repair?.target.startsWith("mortgage:")) { navigate("Net Worth"); setSubnav("Debt"); }
     else { navigate("Plan"); setSubnav("Current Plan"); }
@@ -934,7 +945,11 @@ export function PersonalFinanceApp() {
   };
 
   const act = (action: RecoveryAction) => {
-    if (action.kind === "retry") { runHouseholdForecast(); return; }
+    if (action.kind === "retry") {
+      document.getElementById("forecast-help")?.focus();
+      runHouseholdForecast();
+      return;
+    }
     if (action.kind === "entity" && action.target.objectType) {
       setEntityRepair({ objectType: action.target.objectType, objectId: action.target.id, field: action.target.field!, token: randomId() });
       return;
@@ -946,6 +961,9 @@ export function PersonalFinanceApp() {
       requestAnimationFrame(() => focusRepair(document.querySelector<HTMLElement>(selector)));
     };
     switch (action.kind) {
+      case "people": route("Settings", "Household & People", "#main-content"); break;
+      case "accounts": route("Money", "Accounts", '[data-add-record="Account"]'); break;
+      case "paycheck": route("Money", "Income", '[data-repair="paycheckSalary"]'); break;
       case "import": route("Settings", "Import / Export", 'input[type="file"]'); break;
       case "sources": route("Plan", "Current Plan", "#published-sources input"); break;
       case "mortgage": route("Net Worth", "Debt", '[aria-label="Mortgage operations"]'); break;
@@ -1617,7 +1635,7 @@ export function sharedContextIdentity(draft: PersonalDraft, selectedRootScenario
 function ForecastStatus({ label, state, compact = false, setupChanged = false, update, ribbon = false, coverage }: { label: string; state: ForecastView; compact?: boolean; setupChanged?: boolean; update?: () => void; ribbon?: boolean; coverage?: ReactNode }) {
   const { model: currentModel, reviewMortgageOperations } = useContext(FinancialResultModels);
   const diagnosticModel = state.latestResult?.status === "unavailable" ? currentModel : state.resultModel;
-  const diagnostics = state.latestResult?.diagnostics ?? [];
+  const diagnostics = setupChanged ? [] : state.latestResult?.diagnostics ?? [];
   const firstDiagnostic = primaryForecastDiagnostic(diagnostics);
   const blocked = state.lifecycle === "unsupported";
   // Partial execution can omit only one unsupported payroll source; retain the
@@ -2330,20 +2348,30 @@ function PaycheckAuthoring({ draft, setDraft }: { draft: PersonalDraft; setDraft
   const [confirmed, setConfirmed] = useState(false), [error, setError] = useState("");
   const [editing, setEditing] = useState<string>();
   const salary = salaries.find(item => item.income_id === incomeId);
-  const banks = objectEntries(draft, "Account").filter(account => isCashFlowPaymentAccount(account) && account.owner_id === salary?.owner_id && account.currency === "USD");
   const saved = useMemo(() => { try { return { plans: durablePayrollWithholding(draft), error: "" }; } catch (failure) { return { plans: [], error: failure instanceof Error ? failure.message : "Review payroll evidence." }; } }, [draft]);
+  const others = saved.plans.filter(plan => plan.incomeId === incomeId && plan.id !== editing);
+  const banks = paymentAccounts(draft).filter(account => account.currency === "USD" &&
+    others.every(plan => account.account_id === plan.depositAccountId));
+  const overlap = start && jurisdiction && others.some(plan => plan.jurisdiction === jurisdiction &&
+    (!plan.end || start < plan.end.slice(0, 10)) && (!end || plan.start.slice(0, 10) < end));
+  const dateProblem = start && end && end <= start ? "End the election after its start date." :
+    overlap ? "These dates overlap a saved election for this salary and jurisdiction. Edit that election or choose a separate period." : undefined;
+  const amountProblem = amount && (method === "fixed" ? !normalizePersonalInput(amount, "money", "USD").ok ||
+    compareDecimal(amount, "0") === -1 : compareDecimal(amount, "0") === -1 || compareDecimal(amount, "100") === 1)
+    ? "Use nonnegative exact cents or a percentage from 0 to 100." : undefined;
   const field = (label: string, binding: string, format: "text" | "date" | "money" | "choice" | "percent", unit: string) => ({ ...financialField("setupIncome"), label, format, unit, example: format === "date" ? "2026-01-01" : format === "money" ? "300.00" : "Recorded paycheck evidence", semanticFamily: "income.pay_contract", semanticBinding: `payroll-withholding/v1:${binding}`, semanticScope: `Income ${incomeId || "not selected"}; ${start || "start required"} through ${end || "open end"}`, source: "User-confirmed paycheck or employer election", description: "Source-bound monthly paycheck evidence; no rate or legal withholding amount is inferred.", why: "Reconciles gross income, withheld tax credits and the actual net bank deposit." });
   return <section className="panel" aria-label="Source-bound paycheck withholding"><h2>Paycheck withholding</h2><p>Record each jurisdiction from your paycheck or employer election. The supported monthly gross-salary path deposits net pay and reconciles paid tax credits. Other pay frequencies and net-to-gross reconstruction remain unsupported.</p>
-    <FieldShell fieldKey="setupIncome" presentation={field("Salary source", "income_id", "choice", "income identity")} required><select value={incomeId} onChange={event => { setIncomeId(event.target.value); setAccountId(""); setConfirmed(false); setEditing(undefined); }}><option value="">Choose salary</option>{salaries.map(income => <option key={String(income.income_id)} value={String(income.income_id)}>{String(income.source)} · {referenceLabel(draft, "Person", String(income.owner_id))}</option>)}</select></FieldShell>
+    <FieldShell fieldKey="setupIncome" repairKey="paycheckSalary" presentation={field("Salary source", "income_id", "choice", "income identity")} required><select value={incomeId} onChange={event => { setIncomeId(event.target.value); setAccountId(""); setConfirmed(false); setEditing(undefined); }}><option value="">Choose salary</option>{salaries.map(income => <option key={String(income.income_id)} value={String(income.income_id)}>{String(income.source)} · {referenceLabel(draft, "Person", String(income.owner_id))}</option>)}</select></FieldShell>
+    <small>Use a household USD cash account. All elections for one salary must use the same receiving bank.</small>
     <FieldShell fieldKey="setupIncome" presentation={field("Net paycheck receiving bank", "deposit_account_id", "choice", "USD bank")} required><select value={accountId} onChange={event => { setAccountId(event.target.value); setConfirmed(false); }}><option value="">Choose the named bank</option>{banks.map(bank => <option key={String(bank.account_id)} value={String(bank.account_id)}>{String(bank.name)}</option>)}</select></FieldShell>
     <FieldShell fieldKey="setupIncome" presentation={field("Withholding jurisdiction", "jurisdiction", "choice", "recorded tax jurisdiction")} required><select value={jurisdiction} onChange={event => { setJurisdiction(event.target.value); setConfirmed(false); }}><option value="">Choose jurisdiction</option>{forecastTaxJurisdictions(draft).map(value => <option key={value} value={value}>{value}</option>)}</select></FieldShell>
     <FieldShell fieldKey="setupIncome" presentation={field("Paycheck evidence starts", "start_date", "date", "inclusive date")} required><input type="date" value={start} onChange={event => { setStart(event.target.value); setConfirmed(false); }} /></FieldShell>
-    <FieldShell fieldKey="setupIncome" presentation={field("Paycheck evidence ends", "end_date", "date", "exclusive date; optional")}><input type="date" value={end} onChange={event => { setEnd(event.target.value); setConfirmed(false); }} /></FieldShell>
+    <FieldShell fieldKey="setupIncome" error={dateProblem} presentation={field("Paycheck evidence ends", "end_date", "date", "exclusive date; optional")}><input type="date" value={end} onChange={event => { setEnd(event.target.value); setConfirmed(false); }} /></FieldShell>
     <FieldShell fieldKey="setupIncome" presentation={field("Withholding method", "calculation.kind", "choice", "per-paycheck basis")} required><select value={method} onChange={event => { setMethod(event.target.value as "fixed" | "percent_gross"); setAmount(""); setConfirmed(false); }}><option value="fixed">Fixed dollars per paycheck</option><option value="percent_gross">Percentage of gross pay</option></select></FieldShell>
-    <FieldShell fieldKey="setupIncome" presentation={field("Withholding per paycheck", "calculation", method === "fixed" ? "money" : "percent", method === "fixed" ? "USD" : "% of gross paycheck")} required><input value={amount} onChange={event => { setAmount(event.target.value); setConfirmed(false); }} /></FieldShell>
+    <FieldShell fieldKey="setupIncome" error={amountProblem} presentation={field("Withholding per paycheck", "calculation", method === "fixed" ? "money" : "percent", method === "fixed" ? "USD" : "% of gross paycheck")} required><input value={amount} onChange={event => { setAmount(event.target.value); setConfirmed(false); }} /></FieldShell>
     <FieldShell fieldKey="setupIncome" presentation={field("Paycheck source reference", "provenance", "text", "source and effective period")} required><input value={provenance} onChange={event => { setProvenance(event.target.value); setConfirmed(false); }} /></FieldShell>
     <FieldShell fieldKey="taxConfirm" required presentation={{ ...field("Confirm paycheck evidence", "userConfirmed", "choice", "explicit acceptance"), key: "taxConfirm" }}><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} /></FieldShell>
-    <button type="button" disabled={!confirmed || !salary || !accountId || !jurisdiction || !start || !amount || !provenance.trim()} onClick={() => {
+    <button type="button" disabled={!!dateProblem || !!amountProblem || !banks.some(bank => bank.account_id === accountId) || !confirmed || !salary || !accountId || !jurisdiction || !start || !amount || !provenance.trim()} onClick={() => {
       try { const next = authorPayrollWithholding(draft, { id: editing ?? randomId(), incomeId, ownerId: String(salary!.owner_id), employerId: String(salary!.source), depositAccountId: accountId, jurisdiction, effectiveDate: start, ...(end ? { expirationDate: end } : {}), provenance, userConfirmed: true,
         calculation: method === "fixed" ? { kind: "fixed", amount } : { kind: "percent_gross", rate: percentageToRate(amount) } }); setDraft(next); setConfirmed(false); setError(""); setEditing(undefined);
       } catch (failure) { setError(failure instanceof Error ? failure.message : "Review paycheck evidence."); }
@@ -3894,6 +3922,7 @@ function HouseholdSources({ value, onChange, diagnostics }: {
     issue.code.startsWith("RETIREMENT_HISTORY_") || issue.code === "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED") ?? [];
   return <details id="published-sources" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Published financial sources</summary>
+    <p>Actual funded required minimum distributions are unsupported. A forecast cannot verify a custodian withdrawal or bank payment.</p>
     <p>Only a provider installed by the application can supply records. The standard installation has no connected providers. Typing a reference cannot connect one.</p>
     <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
     <p>Forecast results describe a simulation. Published inputs require a registered publisher in this installation.</p>
@@ -3944,9 +3973,10 @@ function HouseholdForecastVisual({
   const context = models.baseline?.performanceContext;
   const scope = context && models.baseline?.lastGoodResult === forecast
     ? { active: true, context: { ...context, executionLocation: "browser_main" as const }, model: financialModel, forecast } : request;
+  const retained = models.baseline?.stale || models.baseline?.pending || models.setupChangesPending;
   const projectedLawCoverage = <ul>{[...new Map((forecast.projectedLaw ?? []).map(item => [`${item.jurisdiction}:${item.baseYear}:${item.from}:${item.until}`, item])).values()].map(item => <li key={`${item.jurisdiction}:${item.from}`}>{item.jurisdiction}: {item.baseYear} source rules projected from {item.from.slice(0, 10)} through {item.until.slice(0, 10)} (exclusive).</li>)}</ul>;
   const supporting = <>
-      {calm && forecast.stoppedAt && <ForecastCutoff forecast={forecast} draft={financialModel} />}
+      {calm && !retained && forecast.stoppedAt && <ForecastCutoff forecast={forecast} draft={financialModel} />}
       <p className="muted">{forecast.stoppedAt
         ? `Incomplete; stopped at ${forecast.stoppedAt.slice(0, 10)}`
         : `Completed through ${forecast.reachedThrough?.slice(0, 10)}${forecast.status === "incomplete" ? " · Some outputs are partially modeled" : ""}`}</p>
@@ -4019,12 +4049,12 @@ function HouseholdForecastVisual({
       </div>
         )}
       </ForecastDetails>
-      {forecast.diagnostics.length > 0 && (
+      {!retained && forecast.diagnostics.length > 0 && (
         <p role="note">Forecast limitations are grouped beside the global forecast status above. Review them before relying on tax-dependent totals.</p>
       )}
     </>;
   return <>
-    {!calm && forecast.stoppedAt && <ForecastCutoff forecast={forecast} draft={financialModel} />}
+    {!calm && !retained && forecast.stoppedAt && <ForecastCutoff forecast={forecast} draft={financialModel} />}
     <Profiler id="forecast-chart" onRender={(_id, _phase, duration) => {
       if (scope?.active) recordBrowserDuration("ui.chart_render", duration, scope.context);
     }}><HouseholdChart forecast={forecast} cashFlowOnly={cashFlowOnly} calm={calm} pending={!!models.baseline?.pending}

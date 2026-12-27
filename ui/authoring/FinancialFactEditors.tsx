@@ -45,7 +45,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
   useEffect(() => {
     const opener = document.activeElement as HTMLElement | null;
     const overflow = document.body.style.overflow; document.body.style.overflow = "hidden";
-    focusRepair(root.current?.querySelector<HTMLElement>("input, select, button"));
+    focusRepair(root.current?.querySelector<HTMLElement>("input, select") ?? root.current?.querySelector<HTMLElement>("button"));
     return () => { document.body.style.overflow = overflow; if (opener?.isConnected) opener.focus(); };
   }, []);
   return <div className="drawer-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) dismiss(); }}>

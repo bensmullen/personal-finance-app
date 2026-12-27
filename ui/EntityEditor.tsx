@@ -360,7 +360,7 @@ function ObjectEditor({
           <p>Review names, amounts, and relationships. Model details are available inside each item.</p>
           {type === "Asset" && <p>Use Investments & retirement for securities and positions in investment accounts. Property & other assets is for standalone real estate, vehicles, businesses, personal property, and other non-security resources. Do not duplicate cash or securities here.</p>}
         </div>
-        {!mirror && <button className="primary" onClick={() => add()}>
+        {!mirror && <button className="primary" data-add-record={type} onClick={() => add()}>
           + Add {type}
         </button>}
       </div>
@@ -551,7 +551,7 @@ function ObjectEditor({
                     <dd role={type === "Investment" && ["expected_return", "volatility"].includes(name) ? "group" : undefined} aria-label={FIELD_LABELS[name] ?? name.replaceAll("_", " ")}>
                       {type === "Investment" && ["expected_return", "volatility"].includes(name) ? <>
                         <p>{editing[name] == null ? "Not set" : formatRate(editing[name])}</p><small>{FIELD_HELP[name]} Supported changes use Change investment returns or the linked Projected annual return.</small>
-                        {editing[name] != null && <button type="button" onClick={() => saveField(name, null)}>Clear stored {FIELD_LABELS[name]}</button>}
+                        {editing[name] != null && <button type="button" data-repair={`entity:${editingId}:${name}`} onClick={() => saveField(name, null)}>Clear stored {FIELD_LABELS[name]}</button>}
                       </> : editing[name] ? (fields[name]?.ref === "Event" ? referenceLabel(draft, "Event", editing[name]) + " · read-only here" : "Configured · read-only here") : "Not configured · managed outside this editor"}
                     </dd>
                   </div>)}

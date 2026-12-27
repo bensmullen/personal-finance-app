@@ -1,3 +1,4 @@
+import { GOLDEN_HOUSEHOLD_IDS } from "../src/application/goldenHousehold.js";
 import { expect, test } from "vitest";
 import { createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
 import { forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
@@ -5,7 +6,7 @@ import { scalarUndo, sessionUndo } from "../ui/authoring/localEdit.js";
 import { normalizePersonalInput } from "../src/application/forecastSetup.js";
 
 const draft = createFlagshipHouseholdDraft();
-const income = String(draft.objects.Income![0]!.income_id);
+const income = GOLDEN_HOUSEHOLD_IDS.income;
 const settings = sessionSettingsFromHorizon("2026-01-01", 12);
 const base: RecoveryInput = { draft, settings, settingsProblem: undefined, missing: [], issues: [],
   available: true, pending: false, lifecycle: "incomplete", diagnostics: [], shortfalls: 0, stopped: false };
@@ -55,4 +56,27 @@ test.each([1, 12, 24])("repeated diagnostics over %i periods do not duplicate re
   const rows = forecastRecovery({ ...base, diagnostics: Array(periods * 1000).fill(evidence) });
   expect(rows).toHaveLength(1);
   expect(rows[0]!.evidence).toBe(evidence);
+});
+
+test("managed investment returns route to the existing clear-only control, never a new writer", () => {
+  const id = GOLDEN_HOUSEHOLD_IDS.retirementInvestment;
+  const model = patchPersonalObject(draft, "Investment", id, { volatility: "0.12" });
+  const [issue] = forecastRecovery({ ...base, draft: model, lifecycle: "unsupported",
+    diagnostics: [{ code: "INVESTMENT_STOCHASTIC_RETURN_UNSUPPORTED", entityType: "Investment", entityId: id, fieldPath: "volatility" }] });
+  expect(issue?.action).toMatchObject({ kind: "entity", target: { id, field: "volatility" } });
+  expect(issue?.remedy).toContain("only if");
+});
+
+test("contradictory membership precedes unavailable setup choices", () => {
+  const conflict = { ...draft, objects: { ...draft.objects, Person: draft.objects.Person!.map(person =>
+    ({ ...(person as Record<string, string>), household_id: "90000000-0000-4000-8000-000000000077" })) } };
+  const rows = forecastRecovery({ ...base, draft: conflict, missing: [{ target: "cashAccount", message: "Choose an account" }] });
+  expect(rows).toHaveLength(1);
+  expect(rows[0]?.evidence?.code).toBe("HOUSEHOLD_MEMBERSHIP_CONTRADICTION");
+  expect(rows[0]?.action?.kind).not.toBe("setup");
+});
+test("missing paycheck withholding points to the existing paycheck writer", () => {
+  const [issue] = forecastRecovery({ ...base, diagnostics: [{ ...payroll, category: "wage_gross_to_net_withholding", taxYear: "2026" }] });
+  expect(issue?.action?.kind).toBe("paycheck");
+  expect(issue?.problem).toContain("2026");
 });

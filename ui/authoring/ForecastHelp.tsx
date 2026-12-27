@@ -11,6 +11,9 @@ type HelpProps = {
 function actionLabel(action: RecoveryAction) {
   switch (action.kind) {
     case "entity": return "Fix this";
+    case "paycheck": return "Review paycheck";
+    case "people": return "Review household";
+    case "accounts": return "Review accounts";
     case "setup": return ["simulationStart", "simulationEnd", "plan", "dataCutoff", "asOf"].includes(action.target) ? "Review forecast dates" : "Review setup";
     case "import": return "Review data import";
     case "retry": return "Retry forecast";
@@ -47,7 +50,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
   const title = attention ? "Forecast needs attention" : pending ? "Updating forecast" : first ? "Partial forecast" : "";
   const close = () => { setExpanded(false); setLimit(10); };
   return <>
-    <div className={'forecast-help' + (attention ? ' attention' : '')} aria-label="Forecast recovery" role="region">
+    <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (attention ? ' attention' : '')} aria-label="Forecast recovery" role="region">
       <span role="status" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}</span>
       {first && <button type="button" aria-expanded={open} aria-controls="forecast-issues" onClick={() => {
         if (open) close();
@@ -63,7 +66,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         {groups.map(group => {
           const rows = items.slice(0, limit).filter(item => item.group === group);
           return rows.length ? <section key={group}><h3>{group}</h3>
-            {rows.map((issue, index) => <Correction key={index} draft={draft} issue={issue} act={action => { close(); act(action); }} />)}
+            {rows.map((issue, index) => <Correction key={index} draft={draft} issue={issue} act={action => { if (action.kind !== "entity") close(); act(action); }} />)}
           </section> : null;
         })}
         {items.length > limit && <button className="secondary" onClick={() => setLimit(count => count + 10)}>Show more issues</button>}

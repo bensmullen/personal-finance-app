@@ -1,3 +1,4 @@
+import { resolveHouseholdScope } from "../../src/application/compiler/shared.js";
 import type { EditorIssue, PersonalDraft, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { currentPlan } from "../../src/application/forecastSetup.js";
 import { objectEntries, type DisplayDiagnostic } from "../entityPresentation.js";
@@ -9,7 +10,7 @@ export type RecoveryAction =
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
   | { kind: "filing"; personId: string; year: string }
-  | { kind: "import" | "sources" | "retry" | "mortgage" | "contributions" | "funding" };
+  | { kind: "import" | "sources" | "retry" | "mortgage" | "contributions" | "funding" | "people" | "paycheck" | "accounts" };
 export const groups = ["Fix now", "Needs a provider or additional coverage", "Partial calculation"] as const;
 export type RecoveryIssue = {
   group: typeof groups[number];
@@ -53,9 +54,12 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
   const code = d.code ?? "";
   const category = d.category ?? "";
   const year = d.taxYear;
-  if (/^RETIREMENT_FUNDED_RMD|RMD.*UNSUPPORTED/.test(code)) return {
+  if (/RMD.*UNSUPPORTED/.test(code) || code === "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED" && /RMD/.test(d.message ?? "")) return {
     group: external, action: sources, problem: "Actual required minimum distributions cannot be funded here.",
     remedy: "Keep using recorded balances. A projection cannot prove a withdrawal or bank settlement. Ask the provider for verified retirement and bank records." };
+  if (code === "HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED" || code === "HOUSEHOLD_SOURCE_RUN_MISMATCH" || code === "RETIREMENT_HISTORY_SCOPE_MISMATCH")
+    return { group: external, action: sources, problem: "The published records do not cover this run or scenario.",
+      remedy: "Check the published run, household, dates and cutoff with the provider. Recorded balances can still be reviewed." };
   if (/^(HOUSEHOLD_SOURCE_|RETIREMENT_HISTORY_|HOUSEHOLD_MEDICARE_|MEDICARE_ROUTE_)|PUBLISHER|SOURCE_(UNAVAILABLE|REVOKED|INCOMPLETE)|BANK_AUTHORITY/.test(code)) {
     const subject = code.startsWith("RETIREMENT") ? "Retirement history" : code.includes("MEDICARE") ? "Medicare payment coverage" : "Published financial records";
     return { group: external, action: sources,
@@ -77,6 +81,10 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
     remedy: "Choose a household cash account for income without separate deposit instructions.", action: setup("cashAccount") };
   if (code === "MORTGAGE_REFINANCE_UNSUPPORTED") return { group: fix, problem: "The saved refinance cannot run with these terms.",
     remedy: "Review the scheduled replacement. Only a fixed monthly refinance without cash out, fees or escrow is supported.", action: { kind: "mortgage" } };
+  if (/^LIABILITY_FUNDING_ACCOUNT/.test(code) && d.fieldPath === "fundingAccountId" &&
+    objectEntries(draft, "Liability").some(item => item.liability_id === d.entityId && item.liability_type === "mortgage"))
+    return { group: fix, problem: "This mortgage has no eligible payment account.",
+      remedy: "Select the bank account that pays this loan.", action: setup("mortgage:" + d.entityId + ":mortgageFunding") };
   if (/^LIABILITY_(MATURITY_SCHEDULE_MISMATCH|EXECUTION_PROFILE_REQUIRED)/.test(code) && d.entityId &&
     objectEntries(draft, "Liability").some(item => item.liability_id === d.entityId && item.liability_type === "mortgage"))
     return { group: fix, problem: "The mortgage schedule is missing or conflicts with maturity.",
@@ -87,8 +95,19 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
     remedy: "Choose payment and refund accounts and confirm each settlement date.", action: setup("taxSetup") };
   if (category === "contribution_annual_facts") return { group: partial, problem: "Contribution eligibility is missing for " + (year ?? "this year") + ".",
     remedy: "Affected contributions were skipped. Check the annual income, plan and coverage records for that year.", action: { kind: "contributions" } };
-  if (category === "wage_gross_to_net_withholding") return { group: external, problem: "Gross wages do not establish take-home pay.",
-    remedy: "Use gross income only. After-tax balances need verified payroll withholding and deposits.", action: sources };
+  if (code === "PAYROLL_WITHHOLDING_INVALID") return { group: fix, problem: "Saved paycheck elections are inconsistent.",
+    remedy: "Check the salary owner, receiving bank and effective dates. Import verified corrections for invalid saved records.", action: { kind: "paycheck" } };
+  if (category === "wage_gross_to_net_withholding") {
+    const salary = objectEntries(draft, "Income").find(item => item.income_id === d.entityId && item.income_type === "salary");
+    const eligible = salary?.frequency === "monthly" && salary.gross_or_net === "gross";
+    return { group: eligible ? fix : partial,
+      problem: (salary ? plain(String(salary.source), "This salary") : "Gross wages") + " · Take-home pay is incomplete for " + (year ?? "this year") + ".",
+      remedy: eligible ? "Check the bank, dates and withholding for each jurisdiction against the paycheck. Enter only confirmed elections." :
+        "Review the salary source. Net deposits require monthly gross pay and verified withholding for each jurisdiction.",
+      action: { kind: "paycheck" } };
+  }
+  if (code === "RULE_INPUT_INVALID") return { group: external, problem: "A calculation rule could not use the supplied facts.",
+    remedy: "Check the rule and affected year in technical details before importing verified corrections.", action: { kind: "import" } };
   const summary = diagnosticSummary(d, draft);
   const problem = plain(summary.problem, "The forecast could not use a recorded input.");
   const remedy = plain(summary.remedy, "Review the affected records with the provider.");
@@ -101,6 +120,14 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
     return { group: external, problem, remedy, action: { kind: "import" } };
   if (d.entityId && (d.fieldPath || category === "payroll_source_unsupported")) {
     const [target] = diagnosticTargets(draft, d);
+    // The existing managed return controls support explicit clearing only.
+    // They intentionally have no authoring metadata for setting a new value.
+    if (target?.objectType === "Investment" && (target.field === "volatility" || target.field === "expected_return") &&
+      objectEntries(draft, "Investment").some(item => item.investment_id === target.id && item[target.field!] != null)) {
+      const field = target.field === "volatility" ? "volatility" : "direct expected return";
+      return { group: fix, problem: plain(target.label, "This holding") + " has stored " + field + " that this forecast cannot use.",
+        remedy: "Review the stored value. Clear it and save only if you intend to remove it.", action: { kind: "entity", target } };
+    }
     if (target?.editable && target.objectType && target.field && (target.objectType === d.entityType || category === "payroll_source_unsupported" || !d.entityType)) {
       const label = entityField(target.field, target.objectType)?.label ?? "recorded value";
       return { group: fix, problem, remedy: "Review " + label + " for " + plain(target.label, target.objectType) + ". " + remedy, action: { kind: "entity", target } };
@@ -113,9 +140,31 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
   return { group: partial, problem, remedy };
 }
 
+/** A broken membership link invalidates the choices derived from it. Diagnose
+ * the relationship before directing anyone to an empty account/owner list. */
+export function membershipIssue(draft: PersonalDraft): RecoveryIssue | undefined {
+  const scope = resolveHouseholdScope(draft);
+  if (scope.status === "compiled") return;
+  const evidence = scope.diagnostics[0];
+  const household = objectEntries(draft, "Household")[0];
+  const omitted = evidence?.code === "HOUSEHOLD_MEMBERSHIP_CONTRADICTION" && Array.isArray(household?.members) &&
+    !household.members.some(id => String(id).toLowerCase() === evidence.entityId);
+  const [target] = evidence ? diagnosticTargets(draft, omitted ?
+    { entityId: String(household?.household_id), fieldPath: "members" } : evidence) : [];
+  const problem = evidence?.code === "HOUSEHOLD_SELECTION_AMBIGUOUS" ? "The forecast needs exactly one household." :
+    "Household membership is missing or inconsistent. The forecast cannot determine who owns the accounts.";
+  const record = target && target.objectType && target.field && target.editable;
+  return { group: fix, problem,
+    remedy: record && target ? "Review the household link for " + plain(target.label, "this record") + " against your records." :
+      "Check Household & People. Import corrected records if identities are missing, duplicated or read-only.",
+    action: record && target ? { kind: "entity", target } : { kind: "people" }, ...(evidence ? { evidence } : {}) };
+}
+
 /** One pass over current evidence. Keep source books, results and raw messages out of the recovery state. */
 export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
   const { draft, settings, settingsProblem, issues, missing, pending, available, lifecycle } = input;
+  const membership = membershipIssue(draft);
+  if (membership) return [membership];
   const buckets: RecoveryIssue[][] = [[], [], []];
   const seen = new Set<string>();
   function add(key: string, issue: RecoveryIssue) {
@@ -143,7 +192,7 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
       { group: external, problem, remedy: "This fact cannot be overwritten here. Import corrected records from the original source.", action: { kind: "import" } });
   }
   for (const item of missing) add(item.target, { group: fix, problem: plain(item.message, "Check forecast setup."),
-    remedy: item.target === "lawScenario" ? "This is a forecast assumption. Leave it off if you do not accept it." : "The forecast waits for this choice.", action: setup(item.target) });
+    remedy: item.target === "lawScenario" ? "This is a forecast assumption. Leave it off if you do not accept it." : "The forecast waits for this choice.", action: item.target === "accounts" ? { kind: "accounts" } : setup(item.target) });
   if (!pending && !settingsProblem && !issues.length && !missing.length) {
     const failed = lifecycle === "error" || lifecycle === "cancelled";
     const blocked = lifecycle === "unsupported" || input.stopped;
@@ -154,6 +203,9 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
       remedy: "Retry with these inputs. If it stops again, keep your model and report the technical details.", action: { kind: "retry" } });
     else {
       for (const d of input.diagnostics) {
+        // An explicitly accepted law projection is a basis disclosure in
+        // Forecast details, not an error for each covered year.
+        if (d.category === "projected_current_law" && lifecycle === "completed" && d.severity !== "error") continue;
         const key = JSON.stringify([d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear, d.relatedIds, d.code === "RULE_INPUT_INVALID" ? d.message : undefined]);
         if (!seen.has(key)) add(key, { ...explain(d, draft, blocked), evidence: d });
       }

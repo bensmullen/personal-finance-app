@@ -1,3 +1,6 @@
+import { importDraft } from "./importDraft.js";
+import { GOLDEN_HOUSEHOLD_IDS } from "../src/application/goldenHousehold.js";
+import { createFlagshipHouseholdDraft, patchPersonalObject } from "../src/application/personalMvp.js";
 import { test, expect, type Page } from "@playwright/test";
 import { clickFinancialDestination, navigateOwner, saveCurrentModel } from "./navigation.js";
 
@@ -127,9 +130,78 @@ test("missing publisher stays external and undo cannot restore provider choices 
   await clickFinancialDestination(page, "Overview");
   await priority(page).getByText("Check provider access").click();
   await expect(page.getByLabel("Publisher ID", { exact: true })).toBeFocused();
+  await expect(page.locator("#published-sources")).toContainText("Actual funded required minimum distributions are unsupported");
   await saveCurrentModel(page);
   await page.reload();
   await page.getByRole("button", { name: "Load saved model", exact: true }).click();
   await expect(undo(page)).toHaveCount(0);
   await expect(status(page)).not.toHaveAttribute("data-result-fingerprint", /.+/);
+});
+
+test("a saved scalar survives a later correction, cancel and manual Save, while import clears undo", async ({ page }) => {
+  await start(page);
+  await navigateOwner(page, "Money", "Income");
+  const salary = page.locator("button.card-main").filter({ hasText: "Example salary" });
+  const editor = page.getByRole("dialog", { name: "Edit Income" });
+  const amount = editor.getByLabel("Amount", { exact: true });
+  await salary.click();
+  await amount.fill("9200.01");
+  await editor.getByRole("button", { name: "Save changes" }).click();
+  await settled(page, "2027-01-01");
+  await expect(page.locator(".forecast-undo")).toContainText("Amount");
+  await salary.click();
+  await amount.fill("9000.00");
+  await editor.getByRole("button", { name: "Cancel" }).click();
+  await editor.getByRole("button", { name: "Discard changes" }).click();
+  await saveCurrentModel(page);
+  await expect(undo(page)).toBeVisible();
+  await navigateOwner(page, "Plan", "Current Plan");
+  await page.getByLabel("Simulation end", { exact: true }).fill("2026-01-01");
+  await priority(page).getByRole("button").click();
+  await page.getByLabel("Simulation end", { exact: true }).fill("2027-01-01");
+  await settled(page, "2027-01-01");
+  await navigateOwner(page, "Money", "Income");
+  await salary.click();
+  await expect(amount).toHaveValue("9200.01");
+  await page.keyboard.press("Escape");
+  await navigateOwner(page, "Settings", "Import / Export");
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export current model", exact: true }).click();
+  await page.locator('input[type="file"]').setInputFiles((await (await download).path())!);
+  await expect(undo(page)).toBeVisible();
+  await page.getByRole("button", { name: "Import into session" }).click();
+  await expect(undo(page)).toHaveCount(0);
+  await expect(status(page)).toHaveAttribute("data-lifecycle", "idle");
+});
+
+test("keyboard repair of a saved invalid field returns to its issue on cancel", async ({ page }) => {
+  const invalid = patchPersonalObject(createFlagshipHouseholdDraft(), "Income", GOLDEN_HOUSEHOLD_IDS.income, { amount: "" });
+  await importDraft(page, invalid);
+  await expect(priority(page)).toContainText("Amount");
+  await recovery(page).getByRole("button", { name: /See all/ }).press("Enter");
+  const fix = page.locator("#forecast-issues").getByRole("button", { name: "Fix this" }).first();
+  await fix.press("Enter");
+  const field = page.getByRole("dialog", { name: "Edit Income" }).getByLabel("Amount", { exact: true });
+  await expect(field).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(fix).toBeFocused();
+  await fix.press("Enter");
+  await field.fill("9000.01");
+  await page.getByRole("dialog", { name: "Edit Income" }).getByText("Save changes").click();
+  await expect(priority(page)).not.toContainText("Amount is missing");
+  await expect(status(page)).toHaveAttribute("data-lifecycle", "idle");
+});
+
+test("paycheck choices prevent an overlapping election and fractional cents", async ({ page }) => {
+  await start(page);
+  await navigateOwner(page, "Money", "Income");
+  const paycheck = page.getByRole("region", { name: "Source-bound paycheck withholding" });
+  await paycheck.getByLabel("Salary source", { exact: true }).selectOption({ index: 1 });
+  await expect(paycheck.getByLabel("Net paycheck receiving bank", { exact: true }).locator("option")).toHaveCount(2);
+  await paycheck.getByLabel("Withholding jurisdiction", { exact: true }).selectOption("US:FEDERAL");
+  await paycheck.getByLabel("Paycheck evidence starts", { exact: true }).fill("2026-07-01");
+  await expect(paycheck.getByLabel("Paycheck evidence ends", { exact: true })).toHaveAttribute("aria-invalid", "true");
+  await paycheck.getByLabel("Withholding per paycheck", { exact: true }).fill("1.001");
+  await expect(paycheck.getByLabel("Withholding per paycheck", { exact: true })).toHaveAttribute("aria-invalid", "true");
+  await expect(paycheck.getByText("Save accepted paycheck evidence")).toBeDisabled();
 });
