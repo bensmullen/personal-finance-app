@@ -1,9 +1,11 @@
 # D2-D pre-UAT readiness under #149
 
 The distributed browser worker has an empty institutional registration list.
-The Playwright development compiler substitutes a test-owned worker host
-that installs synthetic publications independently of each request. Models,
-URLs and worker messages carry addresses only.
+The Playwright development compiler resolves the worker host import to a
+test-owned module that installs synthetic publications independently of each
+request. Models, URLs and worker messages carry addresses only. The browser
+checks that applying setup after Save/Load preserves the published model
+fingerprint, scenario, run, as-of date, cutoff and simulation window.
 A saved publisher and run address can find a source set only through a trusted
 installation. A forecast with source observations records simulated household
 activity. Independent observations at each outward boundary follow ADR-023.

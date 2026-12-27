@@ -23,7 +23,7 @@ export interface WorkerInput {
   readonly request: ForecastWorkerRequest | EvidenceWorkerRequest;
 }
 
-export function fresh(input: WorkerInput) {
+export function fresh(input: WorkerInput, timeout = 8_000) {
   const directory = mkdtempSync(join(tmpdir(), "pfm-cedar-worker-"));
   try {
     const path = join(directory, "input.json");
@@ -32,7 +32,7 @@ export function fresh(input: WorkerInput) {
     const child = spawnSync(process.execPath, [
       fileURLToPath(new URL("../../../../../node_modules/vite-node/vite-node.mjs", import.meta.url)),
       fileURLToPath(new URL("./worker.ts", import.meta.url)), path, input.mode, input.cohort ?? "benefits",
-    ], { encoding: "utf8", timeout: 8_000, maxBuffer: 2 * 1024 * 1024,
+    ], { encoding: "utf8", timeout, maxBuffer: 2 * 1024 * 1024,
       env: { ...process.env, PFM_CEDAR_TEST_WORKER: "1", PFM_MIXED_MEDICARE_PAYLOAD: "1" } });
     if (child.status !== 0)
       throw new Error(`Cedar worker exit ${child.status}: ${child.error?.message ?? ""}\n${child.stderr.slice(-4096)}`);
