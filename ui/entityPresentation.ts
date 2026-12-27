@@ -1,3 +1,4 @@
+import { decimal, RoundingPolicy } from "../src/values/index.js";
 import { PERSONAL_OBJECT_TYPES, getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { isHouseholdCashAccount } from "../src/application/personalMvp.js";
 import { openingInvestmentAccountValues } from "../src/application/presentation.js";
@@ -235,6 +236,14 @@ export function referenceLabel(draft: PersonalDraft, ref: string, value: unknown
     if (event) return friendlyText(event.name ?? "Unnamed event");
   }
   return "Unavailable reference";
+}
+
+/** For balance summaries only. Underlying calculations and the expandable
+ * readout retain full precision, including fractions of a cent. */
+export function formatPlanBalance(value: string, currency: string) {
+  return currency === "USD" && /^-?\d+\.\d{3,}$/.test(value)
+    ? "≈ " + formatExactMoney(decimal(value).round(new RoundingPolicy(2, "half_even")).toString(), currency)
+    : formatExactMoney(value, currency);
 }
 
 /** Preserve every supplied decimal digit; this does not round or calculate money. */

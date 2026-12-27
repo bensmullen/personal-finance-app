@@ -671,3 +671,8 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 .comparison-evidence article { padding-block: .8rem; border-bottom: 1px solid #cbded8; }
 .comparison-evidence :is(p,h3), .source-month article :is(p,h3) { margin: .4rem 0; line-height: 1.5; }
 .source-month summary { min-height: 44px; padding-block: .7rem; cursor: pointer; color: #155f58; }
+.planning-goals .plan-month { display: grid; gap: .4rem; max-width: 22rem; margin-block: .75rem; }
+.planning-goals .plan-month select {
+  width: 100%; min-height: 44px; padding: .5rem .7rem; border: 1px solid #aebbb5;
+  border-radius: 8px; color: var(--calm-ink); background: var(--calm-surface);
+}

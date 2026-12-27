@@ -3,7 +3,7 @@
 import * as React from "react";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
-import { referenceLabel, formatExactMoney } from "../entityPresentation.js";
+import { referenceLabel, formatExactMoney, formatPlanBalance } from "../entityPresentation.js";
 import { useForecastEvidence } from "./useInteractiveForecast.js";
 import { SourceActivity } from "./SourceActivity.js";
 
@@ -31,7 +31,7 @@ export function PlanEffects(props: Props) {
     <summary>{investing ? "Review contributions and transfers by month" : "Review income and withdrawals by month"}</summary>
     {!points.length ? <p role="status">{pending ? "Calculating your forecast…" : "No current month available. Check forecast setup and any funding or source warnings."}</p> :
       <>
-        <label>Forecast month to review
+        <label className="plan-month">Forecast month to review
           <select value={point?.periodStart.slice(0, 7) ?? ""} onChange={event => setMonth(event.target.value)}>
             {!point && <option value="">Choose a supported month</option>}
             {points.map(row => <option key={row.periodStart}>{row.periodStart.slice(0, 7)}</option>)}
@@ -43,9 +43,16 @@ export function PlanEffects(props: Props) {
             <dl>
               <div><dt>Income recognized</dt><dd>{money(point.statementIncome.amount)}</dd></div>
               <div><dt>Spending recognized</dt><dd>{money(point.statementExpenses.amount)}</dd></div>
-              <div><dt>Investments · start to end</dt><dd>{money(prior.investmentValue.amount)} → {money(point.investmentValue.amount)}</dd></div>
-              <div><dt>Net worth · start to end</dt><dd>{money(prior.netWorth.amount)} → {money(point.netWorth.amount)}</dd></div>
+              {(["investmentValue", "netWorth"] as const).map(key => <div key={key}>
+                <dt>{key === "investmentValue" ? "Investments" : "Net worth"} · start to end</dt>
+                <dd>{formatPlanBalance(prior[key].amount, prior[key].currency)} → {formatPlanBalance(point[key].amount, point[key].currency)}</dd>
+              </div>)}
             </dl>
+            {[prior.investmentValue, prior.netWorth, point.investmentValue, point.netWorth].some(value => /\.\d{3,}$/.test(value.amount)) &&
+              <details><summary>Exact balances before rounding</summary>
+                <p>Investments · {money(prior.investmentValue.amount)} → {money(point.investmentValue.amount)}</p>
+                <p>Net worth · {money(prior.netWorth.amount)} → {money(point.netWorth.amount)}</p>
+              </details>}
             <p>Balances include all changes this month. Income and bank deposits can differ.</p>
             {investing && detail.lines.map(row => <p key={row.id}>{row.date.slice(0, 10)} · {row.kind === "employee" ? "From pay" : "Purchase"} · {money(row.amount)} · {row.holdingIds.map(id => referenceLabel(draft, "Investment", id)).join(", ")}</p>)}
             <SourceActivity draft={draft} point={point} detail={detail} debt={false} />

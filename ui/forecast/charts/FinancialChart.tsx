@@ -180,7 +180,10 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const opening = source.opening;
   const calmWealth = calm && kind === "wealth";
   const cashAxis: React.ComponentProps<typeof YAxis> = kind === "cash" ? { domain: [(min: number) => Math.min(0, min), (max: number) => Math.max(0, max)], label: { value: source.currency ?? "Currency", angle: -90, position: "insideLeft" } } : {};
-  const legend = <div className="chart-legend" role="group" aria-label={`${title} legend`}>{series.map((item, index) => <button key={item.key} type="button" aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(current => current.includes(item.key) ? current.filter(key => key !== item.key) : [...current, item.key])}><span aria-hidden="true" style={{ color: item.color }}>{item.bar ? "▥" : index === 0 ? "━━" : index === 1 ? "┄┄" : "···"}</span> {item.label}</button>)}</div>;
+  // A single closing value has no line segment. Show that one observed
+  // balance without inventing an opening or extending it over missing months.
+  const singleBalance = kind === "investing" && points.length === 1;
+  const legend = <div className="chart-legend" role="group" aria-label={`${title} legend`}>{series.map((item, index) => <button key={item.key} type="button" aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(current => current.includes(item.key) ? current.filter(key => key !== item.key) : [...current, item.key])}><span aria-hidden="true" style={{ color: item.color }}>{item.bar || singleBalance ? "▥" : index === 0 ? "━━" : index === 1 ? "┄┄" : "···"}</span> {item.label}</button>)}</div>;
   const openingDetails = opening && kind !== "statement" && <details className="chart-opening"><summary>Opening position · {date(opening.at)} · snapshot, separate from projected periods</summary><dl className="chart-exact-values">{series.filter(item => !item.bar).map(item => <div key={item.key}><dt>{item.label}</dt><dd>{exactChartValue(opening.metrics[item.key])}</dd></div>)}</dl></details>;
   const controls = <div className="chart-controls">
     <div className="chart-control"><label htmlFor={`${id}-grouping`}>Period</label><select id={`${id}-grouping`} value={granularity} onChange={event => { setGranularity(event.target.value as "annual" | "monthly"); setSelected(""); }}><option value="annual">Annual · supported horizon</option><option value="monthly">Monthly · up to 12 months</option></select></div>
@@ -217,8 +220,8 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
               const point = payload?.[0]?.payload?.source as ForecastChartPeriod | undefined;
               return interaction === "pointer" && hovering && point && plotted.length ? <AnchoredPeriod x={coordinate?.x ?? 0} point={point} series={plotted} stale={stale || pending} /> : null;
             }} />
-            {plotted.flatMap(item => item.bar ? ["complete", "incomplete"].map(status =>
-              <Bar key={`${item.key}_${status}`} className={`chart-bar-${item.key}-${status}`} dataKey={`${item.key}_${status}`} stackId={item.key} yAxisId="balance" fill={item.color} stroke={item.color} strokeWidth={2} fillOpacity={status === "incomplete" ? 0.5 : 1} strokeOpacity={status === "incomplete" ? 0.5 : 1} isAnimationActive={false}>
+            {plotted.flatMap(item => item.bar || singleBalance ? ["complete", "incomplete"].map(status =>
+              <Bar key={`${item.key}_${status}`} className={`chart-bar-${item.key}-${status}`} dataKey={`${item.key}_${status}`} stackId={item.key} {...(singleBalance ? { maxBarSize: 100 } : {})} yAxisId="balance" fill={item.color} stroke={item.color} strokeWidth={2} fillOpacity={status === "incomplete" ? 0.5 : 1} strokeOpacity={status === "incomplete" ? 0.5 : 1} isAnimationActive={false}>
                 {kind === "cash" && points.map(point => <Cell key={point.periodStart} {...cashChangeAppearance(point)} />)}
               </Bar>
             ) : chartLineRuns(points, item.key).map((run, index) =>
@@ -228,6 +231,9 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
         {keyboardPoint && <div className="chart-keyboard-readout" role="status"><AnchoredPeriod x={keyboardX} point={keyboardPoint} series={plotted} stale={stale || pending} /></div>}
       </div>
     </>}
+    {!pending && singleBalance && plotted.length > 0 && <p className="chart-axis-note">
+      Investment value at the close of {readablePeriod(points[0]!)} · {exactChartValue(points[0]!.metrics.totalInvestmentValue)}
+    </p>}
     {points.length > 0 && <>{legend}{controls}</>}
     {!pending && <div className="chart-status">{!plotted.length && <p role="status">All series hidden. Choose a legend item to show it again; exact values remain below.</p>}{partial && <p role="note">Partial coverage · gaps are unavailable.</p>}{stale && <p role="status">Out of date retained result</p>}{precisionOmitted && <p role="note">Some amounts exceed chart display precision. Exact values remain in Chart Details.</p>}</div>}
     <CashChartDetails title={title}><section aria-label={`${title} chart details`}>

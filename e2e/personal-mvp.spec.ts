@@ -2942,5 +2942,9 @@ test("move vested value to the same plan Roth holding and read both worker legs"
   await expect(movement).toContainText(/From .*RETIREMENT-DEMO/);
   await expect(movement).toContainText(/To .*ROTH-DEMO/);
   await expect(movement.getByText("carrying value 1,000 USD", { exact: false })).toHaveCount(2);
+  const balance = page.getByRole("figure", { name: "Total investment balance", exact: true });
+  await expect(balance.getByText(/Investment value at the close of 2026/)).toBeVisible();
+  await expect(balance.locator(".recharts-bar-rectangle .recharts-rectangle:visible").first()).toBeVisible();
+  await expect(goals.getByLabel("Forecast month to review")).toHaveValue("2026-01");
   await fullReview(page, "conversion-investing");
 });
