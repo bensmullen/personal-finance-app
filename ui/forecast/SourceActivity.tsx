@@ -23,6 +23,7 @@ export function SourceActivity({ draft, point, detail: d, debt }: {
     {d.receipts.filter(row => row.label === "HELOC draw").map(row => <p key={row.id}>HELOC draw · {money(row.amount)} to {account(row.accountId)} · borrowed money</p>)}
   </div>;
   return <div className="source-month">
+    {d.modeledPensions?.map(row => <p key={row.id}>Modeled pension · {referenceLabel(draft, "Person|Household", row.personId)} · {referenceLabel(draft, "Income", row.incomeId)} · {money(row.amount)} to {account(row.bank)}. No verified award or withholding.</p>)}
     {d.benefits?.map(row => <p key={row.id}>{person(row.personId)} · {row.family === "ssa" ? "Social Security" : "Pension"} · gross {money(row.gross)} · withheld {money(row.withholding)}{row.family === "ssa" && " · Medicare " + money(row.medicare)} · deposited {money(row.net)}</p>)}
     {d.retirementDistributions?.map(row => <p key={row.id}>{person(row.personId)} · {account(row.sourceAccountId)} withdrawal {money(row.gross)} · tax withheld {money(row.withholding)} · {account(row.destinationAccountId)} received {money(row.net)}. No RMD credit.</p>)}
     {d.workplaceDeposits?.map(row => <p key={row.id}>{person(row.personId)} · {row.payer} deposit {money(row.amount)} to {account(row.accountId)} · {row.family.replaceAll("_", " ")} · {row.bucket.replaceAll("_", " ")}</p>)}
@@ -31,7 +32,10 @@ export function SourceActivity({ draft, point, detail: d, debt }: {
     {d.iraRollovers?.map(row => <p key={row.id}>{person(row.personId)} · rollover {money(row.gross)} to {account(row.destinationAccountId)} · Traditional IRA basis continues.</p>)}
     {d.educationMovements?.map(row => <p key={row.id}>{account(row.sourceAccountId)} · {row.kind.replaceAll("_", " ")} · {money(row.gross)} · basis recovered {money(row.basisRecovered)}
       {row.federalTaxableEarnings !== undefined && " · federally taxable earnings " + money(row.federalTaxableEarnings)}. Check annual coverage for state and additional taxes.</p>)}
-    {d.receipts.filter(row => /TIPS|Series EE/.test(row.label)).map(row => <p key={row.id}>{row.label} · {money(row.amount)} to {account(row.accountId)}</p>)}
+    {d.bonds?.map(row => <article key={row.id}><h3>{row.family === "tips" ? "TIPS" : "Series EE"} · {row.kind.replaceAll("_", " ")}</h3>
+      <p>{referenceLabel(draft, "Investment", row.holding)} · {row.date} · cash {money(row.cash)} · value change {money(row.assetChange)} · basis change {money(row.basisChange)}</p>
+      <small>{row.federal ? row.federal.character.replaceAll("_", " ") + " · federal taxable amount " + money(row.federal.taxable) : "Federal treatment unavailable"}. Annual and state tax coverage may be incomplete.</small>
+    </article>)}
     {d.health && <p>Payroll premiums {money(d.health.payrollPremium)} · bank premiums {money(d.health.aftertaxPremium)} · flexible spending deductions {money(d.health.payrollFsa)} · medical payments {money(d.health.medicalPaid)} · reimbursed {money(d.health.medicalReimbursed)}</p>}
     {d.entitlements?.map((row, index) => <p key={index}>{person(row.personId)} · flexible spending · {row.date.slice(0, 10)} · {row.kind} {row.amount && money(row.amount)}
       {row.forfeited && " · forfeited " + money(row.forfeited)}{row.carry && " · carried forward " + money(row.carry)} · remaining benefit {money(row.remaining)} · prior year {money(row.prior)}. Excluded from cash.</p>)}

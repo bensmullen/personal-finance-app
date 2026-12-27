@@ -737,6 +737,25 @@ export function householdBenefitRows(result: Pick<HouseholdForecastSummaryResult
   return rowsByMonth;
 }
 
+export function householdWithdrawalRows(result: Pick<HouseholdForecastSummaryResult, "replay"> & Partial<Pick<HouseholdForecastSummaryResult, "state">>) {
+  const withdrawals = new Map<string, NonNullable<HouseholdForecastPoint["retirementPayments"]>[number][]>();
+  if (hasBoundRetirementCash(result.replay.kernel.executable)) {
+    for (const { registration, transaction } of Object.values(householdReplayTerminalRoot(result).d2PostedTransactions ?? {})) {
+      if (registration.kind !== "retirement_cash_distribution") continue;
+      const payment = registration.distribution;
+      if (payment.transactionId !== transaction.id || !payment.gross.equals(payment.netBank.plus(payment.withholding)))
+        throw new Error("Distribution does not reconcile to the admitted deposit and withholding.");
+      const month = transaction.date.slice(0, 7), rows = withdrawals.get(month) ?? [];
+      rows.push({ transactionId: transaction.id, personId: payment.personId, sourceAccountId: payment.sourceAccountId,
+        destinationAccountId: payment.destinationAccountId, gross: moneyDto(payment.gross),
+        deposited: moneyDto(payment.netBank), withheld: moneyDto(payment.withholding) });
+      withdrawals.set(month, rows);
+    }
+  }
+  for (const rows of withdrawals.values()) rows.sort((a, b) => a.transactionId.localeCompare(b.transactionId));
+  return withdrawals;
+}
+
 export function issuerCardMinimumDto({ required, credited, unpaid, ...evidence }: import("../simulation/r3/domainOperations.js").IssuerCardMinimumEvidence) {
   return Object.freeze({ ...evidence, required: moneyDto(required), credited: moneyDto(credited), unpaid: moneyDto(unpaid) });
 }
@@ -1139,20 +1158,7 @@ const toReadModel = (
     observeHouseholdForecastSources(result);
   });
   const benefitRows = householdBenefitRows(result);
-  const withdrawals = new Map<string, NonNullable<HouseholdForecastPoint["retirementPayments"]>[number][]>();
-  if (hasBoundRetirementCash(result.replay.kernel.executable)) {
-    for (const { registration, transaction } of Object.values(householdReplayTerminalRoot(result).d2PostedTransactions ?? {})) {
-      if (registration.kind !== "retirement_cash_distribution") continue;
-      const payment = registration.distribution;
-      if (payment.transactionId !== transaction.id || !payment.gross.equals(payment.netBank.plus(payment.withholding)))
-        throw new Error("Distribution does not reconcile to the admitted deposit and withholding.");
-      const month = transaction.date.slice(0, 7), rows = withdrawals.get(month) ?? [];
-      rows.push({ transactionId: transaction.id, personId: payment.personId, sourceAccountId: payment.sourceAccountId,
-        destinationAccountId: payment.destinationAccountId, gross: moneyDto(payment.gross),
-        deposited: moneyDto(payment.netBank), withheld: moneyDto(payment.withholding) });
-      withdrawals.set(month, rows);
-    }
-  }
+  const withdrawals = householdWithdrawalRows(result);
   const transport = createForecastDiagnosticTransport({ runId: String(result.runMetadata.runId), inputFingerprint: String(result.runMetadata.inputFingerprint) });
   const points = result.periods.map((period) => {
     const balances = period.debtBalances ?? [];

@@ -78,7 +78,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, restricted, medicare, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, healthRows, treasury, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -86,6 +86,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   let payrollFsa = Money.zero(currency);
   let aftertaxPremium = Money.zero(currency);
   let benefitWithholding = Money.zero(currency), medicareDeduction = Money.zero(currency);
+  const modeledPensions: { id: string; personId: string; incomeId: string; bank: string; amount: string }[] = [];
   const benefits: { readonly id: string; readonly family: "ssa" | "pension"; readonly personId: string; readonly gross: string;
     readonly net: string; readonly withholding: string; readonly medicare: string }[] = [];
   const retirementDistributions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
@@ -184,6 +185,16 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       : tx.id.includes(String(stream.id)) || tx.traceRefs?.some(ref => ref.traceId.includes(String(stream.id))));
     const allocations = payrollStream?.payrollContributions ?? [];
     const source = model && objects(model, "Income").find(item => item.income_id === payrollStream?.id);
+    if (tx.type === "income" && source?.income_type === "pension" && payrollStream?.modeledPayroll &&
+        tx.id === `tx:recognition:income:${payrollStream.id}:${tx.date}`) {
+      const receipt = tx.legs.find(leg => leg.type === "cash" && leg.posting === "debit");
+      const recognition = tx.legs.find(leg => leg.type === "income" && leg.posting === "credit");
+      if (tx.legs.length !== 2 || receipt?.type !== "cash" || !recognition?.amount.equals(receipt.amount) ||
+          receipt.accountId !== payrollStream.depositAccountId || source.owner_id !== payrollStream.ownerId)
+        throw new Error("Modeled pension must match the committed income and cash legs.");
+      modeledPensions.push({ id: tx.id, personId: payrollStream.ownerId, incomeId: payrollStream.id,
+        bank: receipt.accountId, amount: receipt.amount.amount.toString() });
+    }
     const isPay = tx.type === "payroll_income" || tx.type === "income" && source?.income_type === "salary" && source.gross_or_net !== "net";
     const premium = period.cashFlow?.payrollWithholding?.find(row => row.transactionId === tx.id)?.healthDeduction;
     // Committed traces bind elections to this occurrence. Tax-credit assets
@@ -326,19 +337,10 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   }));
   const mortgages = loanService.filter(row => row.family === "mortgage").map(({ family, ...row }) => row);
   const consumerLoans = loanService.filter(row => row.family !== "mortgage");
-  const thisMonth = (at: string) => at >= address.start && at < address.end;
-  const entitlements = Object.values(restricted ?? {}).filter(row => thisMonth(row.context.eventAt))
-    .sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt) || a.ordinal - b.ordinal)
-    .map(({ reference, effect, balance, context }) => ({
-      personId: reference.scope.personId, date: context.eventAt, kind: effect.kind,
-      remaining: balance.currentRemaining.amount.toString(), prior: balance.priorRemaining.amount.toString(),
-      ...(effect.kind === "close" ? { forfeited: effect.forfeiture.amount.toString(), carry: effect.transfer?.amount.amount.toString() } : {}),
-      ...("amount" in effect ? { amount: effect.amount.amount.toString() } : {}),
-    }));
-  const premiums = Object.values(medicare ?? {}).filter(row => thisMonth(row.eventAt)).map(row => ({
-    date: row.eventAt, kind: row.kind,
-    ...(row.kind === "inventory" ? { personId: row.personId, excluded: row.excluded.map(item => item.part) } : {}),
-  }));
+  const inPeriod = (row: { date: string }) => row.date >= address.start && row.date < address.end;
+  const bonds = treasury.filter(row => row.date >= address.start.slice(0, 10) && row.date < address.end.slice(0, 10));
+  const premiums = healthRows.premiums.filter(inPeriod);
+  const entitlements = healthRows.entitlements.filter(inPeriod);
   const order: MonthlyUseKind[] = ["workplace", "tax", "mortgage", "living", "ira", "brokerage", "other"];
   const categories = [...uses.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.id.localeCompare(b.id));
   const denominator = payroll.isPositive() ? payroll : income;
@@ -347,6 +349,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const comparison = denominator.minus(netUses);
   const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
   const detail = { currency: currency.code,
+    ...(bonds.length ? { bonds } : {}),
     ...(consumerLoans.length ? { consumerLoans } : {}),
     ...(premiums.length ? { premiums } : {}),
     ...(entitlements.length ? { entitlements } : {}), income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
@@ -365,6 +368,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
+    ...(modeledPensions.length ? { modeledPensions } : {}),
     ...(benefits.length ? { benefits, benefitWithholding: benefitWithholding.amount.toString(), medicareDeduction: medicareDeduction.amount.toString() } : {}),
     ...(retirementDistributions.length || hasBoundRetirementCash(executable) ? { retirementDistributions } : {}),
     ...(educationMovements.length === 0 ? {} : { educationMovements }),

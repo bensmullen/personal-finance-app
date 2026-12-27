@@ -95,6 +95,8 @@ it("admits a second member through the ordinary IRA cash source and withholds se
   } };
   try {
     const { actual, forecast, request } = runSelected("test-second-member-ira", model, published, { retirementCashSource: selection });
+    expect(forecast.points[0]?.retirementPayments).toMatchObject([{ personId: recipient,
+      gross: { amount: "497.63" }, deposited: { amount: "477.82" }, withheld: { amount: "19.81" } }]);
     expect(actual.state.accounts[selection.sourceAccountId]).toMatchObject({ ownerId: recipient, cash: money("502.37") });
     expect(actual.state.accounts[selection.destinationAccountId]?.cash).toEqual(money("677.82"));
     expect(actual.state.positions[taxBalanceIds("US:FEDERAL", "2026").creditPositionId]?.carryingValue).toEqual(money("19.81"));
@@ -113,6 +115,9 @@ it("admits a second member through the ordinary IRA cash source and withholds se
     const message = { ...choice, requestId: 1, points,
       fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { model, basis } };
     expect(executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }).outcome).toBe("result");
+    const altered = { ...message, points: points.map(point => ({ ...point, retirementPayments:
+      point.retirementPayments!.map(row => ({ ...row, deposited: { ...row.deposited, amount: "477.83" } })) })) };
+    expect(executeForecastWorkerRequest(structuredClone(altered), { now: () => 0 }).outcome).toBe("error");
     let revoked = false;
     const denied = executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }, progress => {
       if (progress.outcome === "progress" && progress.phase === "projected") {

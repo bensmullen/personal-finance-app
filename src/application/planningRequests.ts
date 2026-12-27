@@ -1,5 +1,6 @@
 import type { JsonObject, PersonalDraft, PersonalObjectType } from "./personalMvp.js";
 import { objects, utcDate, UUID } from "./compiler/shared.js";
+import { birthdayAtAge } from "./forecastReadiness.js";
 import { decimal } from "../values/index.js";
 
 // These are requests for evidence, never economic primitives. The portable
@@ -50,7 +51,7 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
     (person(row.owner_id) || row.owner_id === household?.household_id));
   const account = accounts.find(row => row.account_id === a.account);
   const liability = objects(model, "Liability").find(row => row.liability_id === a.loan);
-  const owner = account?.owner_id ?? liability?.owner_id ?? a.person;
+  const owner = goal === "debt" ? liability?.owner_id : ["ira", "workplace", "withdrawal", "education"].includes(goal) ? account?.owner_id : a.person;
   function field(key: string, label: string, format: Question["format"], advanced = false, help?: string) {
     questions.push({ key, label, format, advanced, optional: advanced, ...(help ? { help } : {}) });
   }
@@ -75,7 +76,7 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
   function bank(householdOnly = false, optional = false) {
     link("bank", "Checking or savings account", "Account", accounts.filter(row =>
       ["checking", "savings"].includes(String(row.account_type)) &&
-      (goal === "ira" || goal === "education" ? row.owner_id === owner :
+      (goal === "ira" || goal === "education" ? !!owner && row.owner_id === owner :
         row.owner_id === household?.household_id || !householdOnly && row.owner_id === owner)), optional);
   }
   function salary() {
@@ -115,7 +116,7 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
       break;
     case "workplace":
       owned("Employer plan account", Object.keys(plans));
-      if (account && Object.hasOwn(plans, String(account.account_type))) choice("family", "Confirm your plan from the employer statement", { [String(account.account_type)]: plans[String(account.account_type)]! });
+      if (account && ["457b", "other"].includes(String(account.account_type))) choice("family", "Confirm your plan from the employer statement", { [String(account.account_type)]: plans[String(account.account_type)]! });
       choice("payer", "Who contributes?", account?.account_type === "sep_ira" ? { employer: "Employer" } : { employee: "I do", employer: "Employer" });
       if (a.payer === "employee") salary();
       date("Contribution date"); amount("Contribution for this payment");
@@ -219,7 +220,29 @@ export function applicableAnswers(model: PersonalDraft, goal: Goal, input: Answe
   return result;
 }
 
-export function requestProblems(model: PersonalDraft, { id, goal, answers: a }: Request) {
+export function requestContext(model: PersonalDraft, { goal, answers }: Request) {
+  const account = objects(model, "Account").find(row => row.account_id === answers.account);
+  const person = objects(model, "Person").find(row => row.person_id === (answers.person ?? account?.owner_id));
+  const dob = String(person?.date_of_birth ?? "");
+  const date = answers.date ?? "";
+  const years = Number(date.slice(0, 4)) - Number(dob.slice(0, 4));
+  const birthday = birthdayAtAge(dob, years);
+  const age = birthday && utcDate(date) && date >= dob ? years - Number(date < birthday) : undefined;
+  const grossKnown = ["social", "pension", "withdrawal"].includes(goal) && answers.amount && answers.withholding &&
+    (goal !== "social" || answers.deduction);
+  const net = grossKnown && [answers.amount, answers.withholding, answers.deduction ?? "0"].every(value =>
+    /^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(value!))
+    ? decimal(answers.amount!).minus(decimal(answers.withholding!)).minus(decimal(answers.deduction ?? "0")) : undefined;
+  return {
+    age, person: person && personName(person),
+    year: utcDate(date) ? date.slice(0, 4) : undefined,
+    treatment: account?.tax_treatment === "tax_deferred" ? "Tax deferred" : account?.tax_treatment === "tax_free" ? "Tax free" : undefined,
+    afterDeductions: net && net.compare(decimal("0")) >= 0 ? net.toString() : undefined,
+  };
+}
+
+export function requestProblems(model: PersonalDraft, { id, goal, answers }: Request) {
+  const a = applicableAnswers(model, goal, answers);
   const errors: Record<string, string> = {};
   for (const question of requestQuestions(model, goal, a)) {
     const key = question.key, value = a[key];
@@ -240,6 +263,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers: a }: 
         errors[key] = "Choose an account open on the requested date.";
     }
   }
+  if (a.start && a.date && a.start < a.date) errors.start = "First payment must be on or after the planned claim.";
   if (a.end && a.date && a.end <= a.date) errors.end = "Coverage must end after it starts.";
   if (goal === "ira" && a.kind === "basis" && !a.date?.endsWith("-12-31")) errors.date = "Use December 31 for this tax year.";
   if (a.date && goal === "medicare" && !a.date.endsWith("-01")) errors.date = "Choose the first day of the coverage month.";
@@ -249,7 +273,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers: a }: 
   for (const other of planningRequests(model)) {
     if (other.id === id) continue;
     const b = other.answers;
-    if (a.expense && a.expense === b.expense && a.date === b.date) errors.expense = "Already linked for this date. Review the existing request first.";
+    if (a.expense && a.expense === b.expense && a.date?.slice(0, 7) === b.date?.slice(0, 7)) errors.expense = "Already linked for this month. Review the existing request first.";
     if (other.goal !== goal) continue;
     const same = (keys: string[]) => keys.every(key => a[key] === b[key]);
     if (goal === "coverage" && same(["person"]) && a.date! < b.end! && b.date! < a.end!)
@@ -290,9 +314,70 @@ export function recordCoverage(model: PersonalDraft, request: Request): Personal
     start_date: a.date!, end_date: a.end!, ...(a.provider ? { provider: a.provider } : {}),
     ...(a.route === "bank" ? { premium_account_id: a.bank! } : {}) };
   const next = changeRequest(checked, request, true);
-  return { ...next, objects: { ...next.objects, Insurance: [...(model.objects.Insurance ?? []), policy] } };
+  const links = model.objects.CoverageLink ?? [];
+  if (links.some(link => record(link) && link.policy === request.id)) throw new Error("Review the existing coverage link.");
+  return { ...next, objects: { ...next.objects, Insurance: [...(model.objects.Insurance ?? []), policy],
+    CoverageLink: [...links, { version: 1, policy: request.id,
+      ...(a.salary ? { salary: a.salary } : {}), ...(a.employer ? { employer: a.employer } : {}) }] } };
+}
+
+/** Restore only our simple monthly input. Never strip terms from an imported
+ * policy or remove an institutional original. A broken owner can be repaired
+ * in the resulting draft, before re-confirming the policy. */
+export function coverageRequest(model: PersonalDraft, id: string): Request | undefined {
+  const policies = objects(model, "Insurance").filter(row => row.insurance_id === id);
+  const links = objects(model, "CoverageLink").filter(row => row.policy === id);
+  const p = policies[0], link = links[0];
+  if (!UUID.test(id) || !p || !link || policies.length !== 1 || links.length !== 1 || link.version !== 1 ||
+    p.insurance_type !== "health" || p.policy_family !== "health_insurance" || p.premium_frequency !== "monthly" ||
+    p.insured_person_id !== p.owner_id || !!p.premium_account_id === !!link.salary ||
+    Object.keys(p).some(key => !["insurance_id", "insurance_type", "policy_family", "owner_id", "insured_person_id",
+      "premium", "premium_frequency", "start_date", "end_date", "provider", "premium_account_id"].includes(key)) ||
+    Object.keys(link).some(key => !["version", "policy", "salary", "employer"].includes(key))) return;
+  const answers = { person: p.insured_person_id, amount: p.premium, date: p.start_date, end: p.end_date,
+    ...(p.provider !== undefined ? { provider: p.provider } : {}),
+    ...(link.employer !== undefined ? { employer: link.employer } : {}),
+    ...(link.salary ? { route: "payroll", salary: link.salary } : { route: "bank", bank: p.premium_account_id }) };
+  if (!Object.values(answers).every(value => typeof value === "string")) return;
+  return { id, goal: "coverage", answers: answers as Answers };
+}
+
+export function reopenCoverage(model: PersonalDraft, id: string): PersonalDraft {
+  const request = coverageRequest(model, id);
+  const rows = model.objects.PlanningRequest ?? [];
+  if (!request || rows.some(row => record(row) && row.id === id)) throw new Error("Review the policy with its original owner.");
+  return { ...model, objects: { ...model.objects,
+    Insurance: model.objects.Insurance!.filter(row => !record(row) || row.insurance_id !== id),
+    CoverageLink: model.objects.CoverageLink!.filter(row => !record(row) || row.policy !== id),
+    PlanningRequest: [...rows, { version: 1, ...request }],
+  } };
 }
 
 export function requestStatus(goal: Goal, answers: Answers) {
   return goal === "education" && answers.kind === "transfer" ? "unsupported" : "incomplete";
+}
+
+/** Single newly created Treasury position. These are recorded opening
+ * balances, never an issuer price, acquisition transaction or tax election. */
+export function completeTreasuryOpening(model: PersonalDraft, id: string, lotReference: string, statementValue: string): PersonalDraft {
+  const holdings = objects(model, "Investment").filter(row => row.investment_id === id);
+  const row = holdings[0];
+  if (!row || holdings.length !== 1 || row.investment_type !== "bond" || !["tips", "series_ee"].includes(String(row.instrument_subtype)) ||
+      row.price != null || row.market_value != null || row.return_model_id != null ||
+      row.tax_lots != null && (!Array.isArray(row.tax_lots) || row.tax_lots.length))
+    throw new Error("Use a new Treasury holding without an existing price, lot or return model.");
+  const account = objects(model, "Account").find(item => item.account_id === row.account_id);
+  if (account?.account_type !== "taxable_brokerage" || account.tax_treatment !== "taxable" || account.currency !== "USD" ||
+      !objects(model, "Person").some(person => person.person_id === account.owner_id) ||
+      row.owner_id != null && row.owner_id !== account.owner_id)
+    throw new Error("Choose the bond owner’s taxable brokerage account in USD.");
+  if (!/^1(?:\.0+)?$/.test(String(row.quantity)) || typeof row.acquisition_date !== "string" || !utcDate(row.acquisition_date))
+    throw new Error("Record one position per Treasury lot and its purchase date.");
+  if (![row.cost_basis, statementValue].every(value => typeof value === "string" && /^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(value)))
+    throw new Error("Enter the statement basis and opening value in dollars and cents.");
+  if (!lotReference.trim() || lotReference !== lotReference.trim() || lotReference.length > 120)
+    throw new Error("Enter the lot reference from the custody statement.");
+  const lot = { id: lotReference, quantity: "1", acquired: row.acquisition_date, basis: row.cost_basis! };
+  return { ...model, objects: { ...model.objects, Investment: model.objects.Investment!.map(item => item !== row ? item :
+    { ...row, owner_id: account.owner_id!, tax_lots: [lot], price: statementValue, market_value: statementValue }) } };
 }

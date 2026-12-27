@@ -60,7 +60,7 @@ test("Medicare no election and elected zero stay distinct at double text size", 
   const section = page.getByRole("region", { name: "Plan health costs" });
   await section.getByText("What would you like to plan?").click();
   await section.getByText("Plan for Medicare", { exact: true }).click();
-  await section.getByLabel("Month of coverage", { exact: true }).fill("2055-02-01");
+  await section.getByLabel("Month of coverage", { exact: true }).fill("2055-02");
   await section.getByLabel("Are you enrolled?", { exact: true }).selectOption("none");
   await section.getByText("Review request", { exact: true }).click();
   await expect(section).toContainText("No election");
@@ -82,4 +82,92 @@ test("Medicare no election and elected zero stay distinct at double text size", 
   await expect(section).toContainText("Part B");
   await expect(section).toContainText("0 USD");
   await expect(section).not.toContainText("No election");
+});
+
+test("monthly pension assumption reaches the forecast journal without creating an award", async ({ page }, info) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await start(page);
+  await clickFinancialDestination(page, "Planning");
+  const goals = page.getByRole("region", { name: "Plan retirement income" });
+  await goals.getByText("What would you like to plan?").click();
+  await goals.getByText("Model monthly pension income").click();
+  const editor = page.getByRole("dialog", { name: "Create Income" });
+  await expect(editor.getByLabel("Income type", { exact: true })).toHaveValue("pension");
+  await editor.getByLabel("Source / name", { exact: true }).fill("Monthly pension estimate");
+  await editor.getByLabel("Amount", { exact: true }).fill("123.45");
+  await editor.getByLabel("Start", { exact: true }).fill("2026-01-14");
+  await editor.getByRole("button", { name: "Create Income", exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await clickFinancialDestination(page, "Cash");
+  const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
+  const disclosure = panel.locator(".cash-chart-details");
+  await disclosure.locator(":scope > summary").click();
+  await expect(disclosure).toContainText("Modeled pension", { timeout: 75_000 });
+  await expect(disclosure).toContainText("123.45 USD to Everyday checking");
+  await expect(disclosure).toContainText("No verified award");
+  await disclosure.locator(".source-month").screenshot({ path: info.outputPath("pension-result.png") });
+  await reloadPlan(page);
+  await clickFinancialDestination(page, "Planning");
+  await goals.getByText("What would you like to plan?").click();
+  await expect(goals.getByText(/Review Monthly pension estimate/)).toContainText("123.45 USD monthly");
+  await expect(page.getByRole("figure", { name: "Retirement income composition" })).toHaveAttribute("data-source-status", "unavailable");
+});
+
+import { importDraft } from "./importDraft.js";
+import { createGoldenHouseholdDraft, addPersonalObject } from "../src/application/personalMvp.js";
+import { GOLDEN_HOUSEHOLD_IDS as family } from "../src/application/goldenHousehold.js";
+
+const key = (index: number) => "dc154124-0000-4000-8000-00000000000" + index;
+const account = { owner_id: family.person, opening_date: "2026-01-01", opening_balance: "0", currency: "USD" };
+const journeys = [
+  ["Investing", "Check another workplace plan", "Employer", { payer: "employer", amount: "25.01" }],
+  ["Investing", "Check an IRA transfer or tax basis", "Remaining after-tax basis", { kind: "basis", amount: "87.21" }],
+  ["Planning", "Take money out of retirement", "Family bank", { amount: "751.01", withholding: "30.02" }],
+  ["Debt", "Plan a loan or card payment", "Extra amount", { kind: "extra", amount: "301.25", priority: "2" }],
+  ["Investing", "Review a Treasury bond", "Accrued interest", { kind: "accrual" }],
+  ["Investing", "Use 529 savings", "Another 529 plan", { kind: "transfer", amount: "615" }],
+  ["Cash", "Pay for health coverage", "Everyday checking", { route: "bank", bank: family.checking, end: "2027-01-01", amount: "47.61" }],
+  ["Cash", "Use a health flexible spending account", "Example salary", { kind: "elect", amount: "901.02" }],
+] as const;
+for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps linked facts without claiming a payment", async ({ page }, info) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize(area === "Cash" ? { width: 390, height: 844 } : { width: 1440, height: 900 });
+  let model = createGoldenHouseholdDraft();
+  if (area === "Planning" || area === "Debt") model = addPersonalObject(model, "Account", key(1),
+    { ...account, name: "Family bank", owner_id: family.household, account_type: "checking" });
+  if ("payer" in answers) model = addPersonalObject(model, "Account", key(2),
+    { ...account, name: "School savings", account_type: "403b", tax_treatment: "tax_deferred" });
+  if (goal === "Use 529 savings") model = addPersonalObject(model, "Account", key(3),
+    { ...account, name: "College", account_type: "529", tax_treatment: "tax_free" });
+  if (area === "Debt") model = addPersonalObject(model, "Liability", key(4),
+    { name: "Car", owner_id: family.household, liability_type: "auto", principal: "10000", current_balance: "8000",
+      interest_rate: "0.05", origination_date: "2025-01-01", maturity_date: "2030-01-01" });
+  if (goal === "Review a Treasury bond") model = addPersonalObject(model, "Investment", key(5),
+    { account_id: family.brokerageAccount, owner_id: family.person, investment_type: "bond", instrument_subtype: "series_ee",
+      acquisition_date: "2025-11-01", cost_basis: "250", quantity: "1" });
+  await importDraft(page, model);
+  const visit = () => area === "Cash" ? navigateOwner(page, "Money", "Insurance & coverage") : clickFinancialDestination(page, area);
+  await visit();
+  const section = page.locator(".planning-goals");
+  await section.getByText("What would you like to plan?").click();
+  await section.getByRole("button", { name: goal, exact: true }).click();
+  for (const [name, answer] of Object.entries({ ...answers, date: "kind" in answers && answers.kind === "basis" ? "2026-12-31" : "2026-02-01" })) {
+    if (["priority", "withholding"].includes(name)) await section.getByText("Review details", { exact: true }).click();
+    const input = section.locator('[data-financial-field$=".' + name + '"]');
+    if (["route", "kind", "bank", "payer"].includes(name)) await input.locator("select").selectOption(answer);
+    else await input.locator(":scope > input").fill(answer);
+  }
+  await section.getByText("Review request", { exact: true }).click();
+  await expect(section).toContainText(evidence);
+  if ("withholding" in answers) await expect(section).toContainText("720.99 USD");
+  await section.getByText("Confirm request", { exact: true }).click();
+  await reloadPlan(page);
+  await visit();
+  await section.locator(".saved-request summary").click();
+  await expect(section).toContainText(evidence);
+  await expect(section.locator(".saved-request .goal-gap")).toHaveAttribute("data-status", goal === "Use 529 savings" ? "unsupported" : "incomplete");
+  await section.screenshot({ path: info.outputPath("saved-request.png") });
+  await section.getByText("Review published sources").click();
+  await expect(page.locator("#published-sources")).toHaveAttribute("open", "");
 });

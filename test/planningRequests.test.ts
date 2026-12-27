@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createGoldenHouseholdDraft, addPersonalObject } from "../src/application/personalMvp.js";
 import { exportPersonalModelJson, importPersonalModelJson } from "../src/application/modelPortability.js";
-import { changeRequest, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, type Request } from "../src/application/planningRequests.js";
+import { completeTreasuryOpening, requestContext, changeRequest, reopenCoverage, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, type Request } from "../src/application/planningRequests.js";
 import { objects } from "../src/application/compiler/shared.js";
 import { modeledPayrollKey } from "../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 
@@ -40,6 +40,26 @@ describe("Source requests never supply posting authority", () => {
     expect(result.objects.Expense).toBe(model.objects.Expense);
     expect(planningRequests(result)).toHaveLength(0);
     expect(() => recordCoverage(result, coverage)).toThrow(/existing/);
+    const reopened = reopenCoverage(importPersonalModelJson(exportPersonalModelJson(result)), id);
+    expect(planningRequests(reopened)).toEqual([coverage]);
+    expect(objects(reopened, "Insurance")).toEqual([]);
+    expect(() => reopenCoverage({ ...result, objects: { ...result.objects, CoverageLink: [] } }, id)).toThrow(/original owner/);
+  });
+  it.each(["tips", "series_ee"])("records one %s custody lot without manufacturing returns or authority", instrument_subtype => {
+    const account = objects(model, "Account").find(row => row.account_type === "taxable_brokerage")!;
+    const draft = addPersonalObject(model, "Investment", id, { investment_type: "bond", instrument_subtype,
+      account_id: account.account_id!, quantity: "1", cost_basis: "500", acquisition_date: "2025-01-01" });
+    expect(() => completeTreasuryOpening(draft, id, "", "511")).toThrow(/reference/);
+    expect(() => completeTreasuryOpening(draft, id, "lot-A", "511.001")).toThrow(/cents/);
+    const saved = completeTreasuryOpening(draft, id, "lot-A", "511.01");
+    expect(objects(saved, "Investment").at(-1)).toMatchObject({ price: "511.01", market_value: "511.01", owner_id: person,
+      tax_lots: [{ id: "lot-A", quantity: "1", basis: "500", acquired: "2025-01-01" }] });
+    expect(() => completeTreasuryOpening(saved, id, "lot-B", "511")).toThrow(/existing/);
+  });
+  it("calculates age and only the explicitly known quote deductions", () => {
+    const answers = { person, date, kind: "own", amount: "1000.01", withholding: "43.18", quoted: date };
+    expect(requestContext(model, { id, goal: "social", answers })).toMatchObject({ age: 36, afterDeductions: undefined });
+    expect(requestContext(model, { id, goal: "social", answers: { ...answers, deduction: "75.43" } }).afterDeductions).toBe("881.4");
   });
   it("constrains a 529 transfer to the beneficiary's own Roth account", () => {
     const draft = addPersonalObject(model, "Account", id, { account_type: "roth_ira", owner_id: person, tax_treatment: "tax_free" });

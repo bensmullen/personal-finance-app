@@ -1053,7 +1053,7 @@ export function PersonalFinanceApp() {
               if (target === "compare") return navigateFromOverview("Plan", "What If?");
               if (target === "cash") {
                 setCashMonth(month ?? ""); navigate("Money", "Cash Flow");
-                requestAnimationFrame(() => focusRepair(document.querySelector('[aria-label="paycheck forecast month"]') ?? document.getElementById("main-content")));
+                requestAnimationFrame(() => focusRepair(document.querySelector<HTMLElement>('[aria-label="paycheck forecast month"]') ?? document.getElementById("main-content")));
               } else {
                 navigate("Plan", "Current Plan");
                 requestAnimationFrame(() => {

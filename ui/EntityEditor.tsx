@@ -1,5 +1,6 @@
 "use client";
 
+import { completeTreasuryOpening } from "../src/application/planningRequests.js";
 import { useEffect, useRef, useState } from "react";
 import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPersonalPurchasePlans, getPayrollContributionPlans, type getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
@@ -286,6 +287,7 @@ function ObjectEditor({
     initialEditing.current = proposed;
     setEditing(proposed);
   };
+  const treasury = type === "Investment" && editing?.investment_type === "bond" && ["tips", "series_ee"].includes(String(editing.instrument_subtype));
   const create = () => {
     if (!editing) return;
     const missing = Object.entries(fields).filter(([name, field]) => name !== descriptor.idField && !field.derived && field.required && (editing[name] === undefined || editing[name] === null || editing[name] === ""));
@@ -293,8 +295,13 @@ function ObjectEditor({
       setCreationError("Complete the required facts: " + missing.map(([name]) => entityField(name)?.label ?? name.replaceAll("_", " ")).join(", "));
       return;
     }
-    try { const next = addPersonalObject(draft, type, objectId(type, editing), editing); setDraft(next); close(); }
-    catch (failure) { setCreationError(authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
+    try {
+      const id = objectId(type, editing);
+      const next = addPersonalObject(draft, type, id, editing);
+      setDraft(treasury ? completeTreasuryOpening(next, id, String(editing.statementLot ?? ""), String(editing.statementValue ?? "")) : next);
+      close();
+    }
+    catch (failure) { setCreationError(treasury && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
   };
   const saveField = (
     field: string,
@@ -327,7 +334,7 @@ function ObjectEditor({
   const incompatibleFields = type === "Investment" && editing ? Object.keys(fields).filter(name => !investmentFieldApplies(name, editing)) : [];
   const editableFields = Object.keys(fields).filter((name) =>
     name !== "filing_status" && name !== descriptor.idField && !fields[name]!.derived && !internalReference(fields[name]!) && !incompatibleFields.includes(name));
-  const commonFields = editableFields.filter((name) => entityField(name, type)?.disclosure === "common" || type === "Investment" && name === "instrument_subtype" || (creating && entityField(name, type) && fields[name]!.required && !fields[name]!.mutable));
+  const commonFields = editableFields.filter((name) => entityField(name, type)?.disclosure === "common" || type === "Investment" && name === "instrument_subtype" || treasury && ["acquisition_date", "cost_basis"].includes(name) || (creating && entityField(name, type) && fields[name]!.required && !fields[name]!.mutable));
   const secondaryFields = editableFields.filter((name) => entityField(name, type) && !commonFields.includes(name));
   const expertFields: string[] = [];
   const managedFields = Object.keys(fields).filter((name) => name === "filing_status" || internalReference(fields[name]!) || (!entityField(name, type) && name !== descriptor.idField));
@@ -458,6 +465,26 @@ function ObjectEditor({
                 />
               ))}
             </div>
+            {creating && treasury && <fieldset>
+              <legend>Opening custody statement</legend>
+              <p>Use one unit per lot. The statement’s opening value is separate from your cost basis. Without matching issuer records this holding can prevent a forecast.</p>
+              {(["statementValue", "statementLot"] as const).map(key => {
+                const price = key === "statementValue";
+                const field: FinancialField = {
+                  key, label: price ? "Opening statement value" : "Custodian lot reference", format: price ? "money" : "text",
+                  state: "required", disclosure: "advanced", unit: price ? "USD" : "Lot reference",
+                  semanticFamily: "investment.holding", semanticBinding: price ? "price" : "tax_lots.id", semanticScope: editingId!,
+                  source: "Custody statement", dependencies: ["account_id", "quantity", "cost_basis", "acquisition_date"],
+                  description: price ? "Value of this one lot at forecast start." : "The lot identifier on your statement. Never enter a password or account number.",
+                  example: price ? "250.00" : "Lot-1", why: "Matches a single position to the custodian’s record.",
+                  suggestion: "Leave the holding unrecorded if unknown.",
+                };
+                return <FieldShell key={key} fieldKey={key} presentation={field} required>
+                  <input value={String(editing[key] ?? "")} inputMode={price ? "decimal" : "text"} autoComplete="off" maxLength={120} onChange={event => saveField(key, event.target.value)} />
+                </FieldShell>;
+              })}
+            </fieldset>}
+            {treasury && !creating && <p>Opening statement value · {formatExactMoney(editing.market_value, "USD")} · {Array.isArray(editing.tax_lots) && editing.tax_lots.length === 1 ? "One lot recorded" : "Review custody lots at source"}</p>}
             <details>
               <summary>Additional financial details</summary>
               <p className="muted">Dates, classifications, and relationships relevant to this item.</p>

@@ -2,10 +2,10 @@
 
 import * as React from "react";
 import { useRef, useState } from "react";
-import { applicableAnswers, changeRequest, goals, planningRequests, recordCoverage, requestFamily,
-  requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
+import { applicableAnswers, changeRequest, coverageRequest, reopenCoverage, goals, planningRequests, recordCoverage, requestFamily,
+  requestContext, requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
 import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
-import { formatExactMoney, objectEntries, objectId, objectLabel, referenceLabel } from "../entityPresentation.js";
+import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
 import { FieldShell, focusRepair } from "./FieldShell.js";
 import type { FinancialField } from "./fieldContract.js";
 
@@ -42,13 +42,14 @@ function RequestField({ question: q, request, error, update }: {
     suggestion: "Only enter information you know.", dependencies: q.owner ? [q.owner] : [],
     unit: q.format === "money" ? "USD" : q.format === "date" ? "Calendar date" : q.owner ? "From this household" : "Your choice",
     example: q.format === "money" ? "125.50" : q.format === "date" ? "2026-03-01" : q.options?.[0]?.label ?? q.label };
-  const value = answers[q.key] ?? "";
-  return <FieldShell fieldKey={key} presentation={field} required={!q.optional} error={error}
+  const month = goal === "medicare" && q.key === "date";
+  const value = month ? answers.date?.slice(0, 7) ?? "" : answers[q.key] ?? "";
+  return <FieldShell fieldKey={key} presentation={field} required={!q.optional} error={error ?? ""}
     hint={q.help ?? field.unit}>
     {q.options ? <select value={value} onChange={event => update(event.target.value)}>
       <option value="">{q.optional ? "Unknown" : "Choose…"}</option>
       {q.options.map(row => <option key={row.value} value={row.value}>{row.label}</option>)}
-    </select> : <input value={value} type={q.format === "date" ? "date" : "text"} maxLength={120}
+    </select> : <input value={value} type={month ? "month" : q.format === "date" ? "date" : "text"} maxLength={120}
       autoComplete="off" inputMode={q.format === "money" ? "decimal" : q.format === "integer" ? "numeric" : "text"}
       onChange={event => update(event.target.value)} />}
   </FieldShell>;
@@ -64,7 +65,12 @@ function EvidenceGap({ request }: { request: Request }) {
 
 function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Request }) {
   const { goal, answers } = request;
-  return <dl>{requestQuestions(draft, goal, answers).map(q => {
+  const context = requestContext(draft, request);
+  return <dl>
+    {context.age !== undefined && <div><dt>From household dates</dt><dd>{context.person} · age {context.age} in {context.year}</dd></div>}
+    {context.treatment && <div><dt>From account</dt><dd>{context.treatment}</dd></div>}
+    {context.afterDeductions !== undefined && <div><dt>After entered deductions only</dt><dd>{formatExactMoney(context.afterDeductions, "USD")} · estimate</dd></div>}
+    {requestQuestions(draft, goal, answers).map(q => {
     const value = answers[q.key];
     if (!value && q.advanced) return null;
     return <div key={q.key}><dt>{q.label}</dt><dd>{!value ? "Unknown" : q.options
@@ -75,7 +81,7 @@ function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Req
 
 function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "edit">) {
   const people = objectEntries(draft, "Person");
-  const oneOwner = people.length === 1 ? { owner_id: people[0]!.person_id! } : {};
+  const oneOwner: JsonObject = people.length === 1 ? { owner_id: people[0]!.person_id! } : {};
   if (area === "Planning") return <>
     {objectEntries(draft, "Income").filter(row => ["pension", "social_security"].includes(String(row.income_type))).map(row =>
       <button key={String(row.income_id)} onClick={() => edit("Income", String(row.income_id))}>Review {objectLabel("Income", row)} · {formatExactMoney(row.amount, "USD")} {String(row.frequency)}</button>)}
@@ -86,15 +92,15 @@ function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "e
   if (area !== "Investing") return null;
   const holdings = objectEntries(draft, "Investment");
   return <>
-    <button onClick={() => focusRepair(document.querySelector("#payroll-contributions select"))}>Plan 401(k) or HSA contributions</button>
-    <button onClick={() => focusRepair(document.querySelector("#personal-contributions select"))}>Plan an IRA purchase</button>
+    <button onClick={() => focusRepair(document.querySelector<HTMLElement>("#payroll-contributions select"))}>Plan 401(k) or HSA contributions</button>
+    <button onClick={() => focusRepair(document.querySelector<HTMLElement>("#personal-contributions select"))}>Plan an IRA purchase</button>
     <details><summary>Convert or roll over a holding</summary>
       <p>Choose the original holding. A split rollover has two destinations. An indirect rollover needs a distribution and a linked deposit.</p>
       <p>A backdoor Roth needs a separate eligible contribution and conversion. A mega-backdoor also needs an authorized after-tax plan source.</p>
       {holdings.map(row => {
         const account = objectEntries(draft, "Account").find(item => item.account_id === row.account_id);
         if (!account || !["traditional_ira", "traditional_401k", "roth_401k"].includes(String(account.account_type))) return null;
-        return <button key={String(row.investment_id)} onClick={() => focusRepair(document.querySelector('[data-activity="' + CSS.escape(String(row.investment_id)) + '"] > summary'))}>
+        return <button key={String(row.investment_id)} onClick={() => focusRepair(document.querySelector<HTMLElement>('[data-activity="' + CSS.escape(String(row.investment_id)) + '"] > summary'))}>
           Activity for {objectLabel("Investment", row)} · {objectLabel("Account", account)}</button>;
       })}
       <button onClick={() => edit("Account", "", oneOwner)}>Add retirement account</button>
@@ -106,6 +112,7 @@ function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "e
 export function PlanningGoals({ area, active, draft, settings, commit, edit, visit }: Props) {
   const [request, setRequest] = useState<Request>();
   const [reviewed, setReviewed] = useState<PersonalDraft>();
+  const [attempted, setAttempted] = useState(false);
   const [message, setMessage] = useState("");
   const [deleting, setDeleting] = useState("");
   const section = useRef<HTMLElement>(null);
@@ -115,7 +122,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
   const review = reviewed === draft;
   const focus = () => requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>("h2")));
   const open = (next?: Request) => {
-    setRequest(next); setReviewed(undefined); setMessage(""); setDeleting(""); focus();
+    setRequest(next); setAttempted(false); setReviewed(undefined); setMessage(""); setDeleting(""); focus();
   };
   const submit = (row: Request, action: "save" | "remove" | "policy") => {
     try {
@@ -135,13 +142,13 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
       const defaults: JsonObject = q.key === "bank" ? { account_type: "checking", ...(goal === "withdrawal" ? { owner_id: objectEntries(draft, "Household")[0]?.household_id! } : {}) }
         : q.key === "destination" ? { account_type: answers.kind === "rollover" ? "traditional_ira" : "roth_ira", tax_treatment: answers.kind === "rollover" ? "tax_deferred" : "tax_free" }
         : goal === "education" && q.key === "account" ? { account_type: "529" }
-        : q.key === "holding" ? { investment_type: "bond" } : {};
+        : q.key === "holding" ? { investment_type: "bond", quantity: "1" } : {};
       edit(q.owner!, "", defaults);
     };
     return <div key={q.key}>
-      <RequestField request={request} question={q} error={errors[q.key]} update={value => {
+      <RequestField request={request} question={q} error={attempted || id ? errors[q.key] : ""} update={value => {
         const changed = { ...answers, [q.key]: goal === "medicare" && q.key === "date" && value ? value.slice(0, 7) + "-01" : value };
-        const next = applicableAnswers(draft, goal, changed);
+        const next = applicableAnswers(draft, goal, changed, !!value && !!q.options);
         setRequest({ ...request, answers: next }); setReviewed(undefined); setMessage("");
       }} />
       {q.owner && <div className="goal-tools">{id && q.options?.some(option => option.value === id) &&
@@ -154,7 +161,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
     <h2 tabIndex={-1}>{request ? goals[request.goal][1] : title}</h2>
     {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
     {!request ? <>
-      <details className="goal-actions" open={!!message || undefined}>
+      <details className="goal-actions">
         <summary>What would you like to plan?</summary>
         <ModeledChoices area={area} draft={draft} edit={edit} />
         <p className="eyebrow">Needs provider records</p>
@@ -170,6 +177,15 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
           <p>{String(row.provider ?? "Provider pending")} · {formatExactMoney(row.premium, "USD")} {String(row.premium_frequency)} · {String(row.start_date)} to {String(row.end_date)} exclusive</p>
           <p>{row.premium_account_id ? referenceLabel(draft, "Account", row.premium_account_id) : "Review payroll evidence"} · confirm coverage with the insurer.</p>
           <button onClick={() => visit("sources")}>Review policy sources</button>
+          {coverageRequest(draft, String(row.insurance_id)) && <details><summary>Change or remove this policy</summary>
+            <p>Move this entry back to a request to edit or remove it. This removes the policy from the forecast and requires a new source check. It cannot cancel coverage with your insurer.</p>
+            <button onClick={() => {
+              try {
+                commit(reopenCoverage(draft, String(row.insurance_id)));
+                open(coverageRequest(draft, String(row.insurance_id)));
+              } catch (error) { setMessage(error instanceof Error ? error.message : "Review the policy."); }
+            }}>Move policy back to requests</button>
+          </details>}
         </details>)}
       {saved.map(row => <details key={row.id} className="saved-request">
         <summary>{goals[row.goal][1]} · {row.answers.date} · {requestStatus(row.goal, row.answers)}</summary>
@@ -180,7 +196,9 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         <div className="controls">
           <button onClick={() => open(row)}>Edit request</button>
           <button onClick={() => visit("sources")}>Review published sources</button>
-          <button onClick={() => visit("cash", row.answers.date?.slice(0, 7))}>Check forecast month</button>
+          {row.answers.date && (row.answers.date < settings.simulationStart || row.answers.date >= settings.simulationEnd)
+            ? <button onClick={() => visit("setup")}>Outside forecast · review dates</button>
+            : <button onClick={() => visit("cash", row.answers.date?.slice(0, 7))}>Check forecast month</button>}
           <button onClick={() => visit("compare")}>Explore What If</button>
           {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of request only</button>
             <button onClick={() => setDeleting("")}>Keep request</button></> : <button onClick={() => setDeleting(row.id)}>Remove request</button>}
@@ -203,7 +221,11 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
           <button className="primary" onClick={() => submit(request, "save")}>Confirm request</button>
           <button onClick={() => { setReviewed(undefined); focus(); }}>Back</button>
         </> : <button className="primary" onClick={() => {
-          if (Object.keys(errors).length) { focusRepair(section.current?.querySelector('[aria-invalid="true"]')); return; }
+          if (Object.keys(errors).length) {
+            setAttempted(true);
+            requestAnimationFrame(() => focusRepair(section.current?.querySelector('[aria-invalid="true"]')));
+            return;
+          }
           setReviewed(draft); focus();
         }}>Review request</button>}
         <button onClick={() => open()}>Cancel</button>
