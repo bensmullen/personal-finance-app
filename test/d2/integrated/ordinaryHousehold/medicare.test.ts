@@ -5,7 +5,6 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { baselineResultMatchesRequest } from "../../../../src/application/interactiveForecast.js";
 import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
 import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
-import { patchPersonalObject } from "../../../../src/application/personalMvp.js";
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
@@ -56,10 +55,10 @@ it("uses saved household source selection for literal mixed BANK, SSA and zero/n
   expect(canonicalSerialize(exact.periods.map(month => month.transactions))).toBe(canonicalSerialize(frozen.periods.map(month => month.transactions)));
   const january = exact.periods[0]!;
   for (const transaction of january.transactions) assertBalanced(transaction);
-  expect(exact.state.accounts[bank()]?.cash).toEqual(money("55.87"));
-  expect(exact.state.accounts[bank(1)]?.cash).toEqual(money("20.97"));
-  expect(exact.state.accounts[family.checking]?.cash).toEqual(money("1343.91"));
-  expect(january.cash).toEqual(money("1420.75"));
+  expect(exact.state.accounts[bank()]?.cash.toJSON()).toEqual(money("55.87").toJSON());
+  expect(exact.state.accounts[bank(1)]?.cash.toJSON()).toEqual(money("20.97").toJSON());
+  expect(exact.state.accounts[family.checking]?.cash.toJSON()).toEqual(money("1343.91").toJSON());
+  expect(january.cash.toJSON()).toEqual(money("1420.75").toJSON());
   const due = Object.values(exact.state.medicareRouteDueCoverage ?? {});
   expect(due.filter(row => row.kind === "bank_paid")).toHaveLength(2);
   expect(due.filter(row => row.kind === "inventory")).toHaveLength(24);
@@ -173,17 +172,18 @@ it("fails closed for an unregistered source set or a withdrawn selected Medicare
 });
 
 it("keeps a full Medicare BANK payable when the named account is one cent short", () => {
-  const authored = patchPersonalObject(model(), "Account", bank(), { opening_balance: "44.12" });
+  const authored = model("44.12");
   const message = baseline(authored, 1);
   const { context } = fixture.runs[0]!;
   const prepared = compileHouseholdKernelForRun(authored, message.request.compiler, context);
   if (prepared.status !== "compiled") throw new Error(JSON.stringify(prepared.diagnostics));
+  expect(prepared.value.executable.reconciledOpeningState.accounts[bank()]?.cash.toJSON()).toEqual(money("44.12").toJSON());
   const input = { compiled: prepared.value.executable, runContext: context };
   const actual = runCompiledHouseholdProjection(input);
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(context.simulationEnd);
-  expect(actual.state.accounts[bank()]!.cash).toEqual(money("44.12"));
-  expect(outstandingExpenseClaimsAmount(actual.state, USD)).toEqual(money("44.13"));
-  expect(actual.periods[0]!.cash).toEqual(money("1409"));
+  expect(actual.state.accounts[bank()]!.cash.toJSON()).toEqual(money("44.12").toJSON());
+  expect(outstandingExpenseClaimsAmount(actual.state, USD).toJSON()).toEqual(money("44.13").toJSON());
+  expect(actual.periods[0]!.cash.toJSON()).toEqual(money("1409").toJSON());
   const partD = fixture.runs[0]!.months[0]!.input.bank.find(row => row.source.beneficiary === family.worker)!;
   const archive = actual.state.medicareRouteDueCoverage;
   expect(archive?.[partD.claimId], JSON.stringify(Object.entries(archive ?? {}).map(([key, row]) => [key, row.kind])))

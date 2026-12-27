@@ -49,7 +49,7 @@ it("admits the established workplace deposit and preserves its restricted accoun
     const { actual, forecast } = runSelected("test-workplace", model, request,
       { workplaceCashSource: request.compiler.workplaceCashSource! });
     expect(forecast.points[0]!.netWorth.amount).toBe("171.1");
-    expect(actual.state.accounts[accountId]?.cash).toEqual(money("151.28"));
+    expect(actual.state.accounts[accountId]?.cash.toJSON()).toEqual(money("151.28").toJSON());
   } finally { books.delete(f.context.runId); }
 });
 
@@ -59,16 +59,16 @@ it("replays the nondeductible IRA and conversion without recognizing the convers
     iraConversionSource: request.compiler.iraConversionSource!, iraContributionSource: request.compiler.iraContributionSource!,
   });
   expect(forecast.points[0]).toMatchObject({ netWorth: { amount: "950.34" }, statementIncome: { amount: "0" } });
-  expect(Object.values(actual.state.contributions ?? {}).filter(row => row.character === "traditional_ira").map(row => row.amount))
-    .toContainEqual(money("23.18"));
+  expect(Object.values(actual.state.contributions ?? {}).filter(row => row.character === "traditional_ira").map(row => row.amount.toJSON()))
+    .toContainEqual(money("23.18").toJSON());
 });
 
 it("releases the existing funded IRA original as one occurrence with no recurring authority", () => {
   const { model, request } = ordinaryHouseholdModel();
   const selection = request.compiler.retirementCashSource!;
   const { actual } = runSelected("test-funded-distribution", model, request, { retirementCashSource: selection });
-  expect(actual.state.accounts[selection.sourceAccountId]?.cash).toEqual(money("502.37"));
-  expect(actual.state.accounts[selection.destinationAccountId]?.cash).toEqual(money("677.82"));
+  expect(actual.state.accounts[selection.sourceAccountId]?.cash.toJSON()).toEqual(money("502.37").toJSON());
+  expect(actual.state.accounts[selection.destinationAccountId]?.cash.toJSON()).toEqual(money("677.82").toJSON());
   expect(Object.values(actual.state.retirementDistributionAllocations ?? {})).toMatchObject([{ rmdSatisfaction: "not_applied" }]);
 });
 
@@ -81,9 +81,9 @@ it("replays 529 withdrawal and trustee transfer against one plan balance and bas
     const { actual, forecast } = runSelected("test-529", model, request,
       { educationCashSource: cash.selection, educationRothSource: transfer.selection });
     expect(forecast.points[0]!.netWorth.amount).toBe("1150.08");
-    expect(actual.state.accounts[source]?.cash).toEqual(money("448.96"));
-    expect(actual.state.accounts[bank]?.cash).toEqual(money("151.04"));
-    expect(actual.state.accounts[roth]?.cash).toEqual(money("450.03"));
+    expect(actual.state.accounts[source]?.cash.toJSON()).toEqual(money("448.96").toJSON());
+    expect(actual.state.accounts[bank]?.cash.toJSON()).toEqual(money("151.04").toJSON());
+    expect(actual.state.accounts[roth]?.cash.toJSON()).toEqual(money("450.03").toJSON());
   } finally {
     cashBooks.delete(context.runId);
     rothBooks.delete(context.runId);

@@ -12,12 +12,12 @@ import { published } from "../medicareRoutes/scenario.js";
 
 const publisherId = "test-household-directory";
 export const sourceSet = (count = 12) => Object.freeze({ publisherId, runId: identity(count) });
-export function model() {
+export function model(premiumBankCash = "100.00") {
   const withoutPersonAccount = deletePersonalObject(draft(), "Account", bank(1)).draft;
   const householdChecking = (accountId: ReturnType<typeof bank>, opening_balance: string) =>
     ({ accountId, fields: { name: "Medicare premium checking", owner_id: family.household, account_type: "checking",
       opening_date: start, opening_balance } });
-  return [householdChecking(bank(), "100.00"), householdChecking(bank(1), "42.06")]
+  return [householdChecking(bank(), premiumBankCash), householdChecking(bank(1), "42.06")]
     .reduce((draft, { accountId, fields }) => addPersonalObject(draft, "Account", accountId, fields), withoutPersonAccount);
 }
 export const identity = (count: number) => uuid(8910 + count);

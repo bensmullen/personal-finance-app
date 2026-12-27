@@ -67,10 +67,11 @@ it("composes mixed Medicare beside pension, debt, Treasury, a private health pre
   const actual = runCompiledHouseholdProjection(input);
   const independent = reference(input);
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(simulationEnd);
-  expect(actual.periods.map(month => month.cash)).toEqual([money("2455.28"), money("3104.32")]);
-  expect(actual.state.accounts[bank()]?.cash).toEqual(money("39.93"));
-  expect(actual.state.accounts[family.checking]?.cash).toEqual(money("1826.03"));
-  expect(authoritativeFsaRestrictedPlan(actual.state, health.scope)?.balance.currentRemaining).toEqual(money("228.38"));
+  expect(actual.periods.map(month => month.cash.amount.toString())).toEqual(["2455.28", "3104.32"]);
+  expect(actual.state.accounts[bank()]?.cash.toJSON()).toEqual(money("39.93").toJSON());
+  expect(actual.state.accounts[family.checking]?.cash.toJSON()).toEqual(money("1826.03").toJSON());
+  expect(authoritativeFsaRestrictedPlan(actual.state, health.scope)?.balance.currentRemaining.toJSON())
+    .toEqual(money("228.38").toJSON());
   expect(canonicalSerialize(independent.state)).toBe(canonicalSerialize(actual.state));
   expect(canonicalSerialize(independent.periods.map(row => row.transactions))).toBe(canonicalSerialize(actual.periods.map(row => row.transactions)));
   const response = executeForecastWorkerRequest(structuredClone(message), { now: () => 0 });
