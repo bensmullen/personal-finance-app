@@ -13,12 +13,13 @@ while real personal data is stored only on a trusted local or dedicated origin.
 ## Decision
 
 The Personal MVP uses native IndexedDB, without a wrapper or new dependency,
-as its single-model convenience store. The stored payload is exactly the
-deterministic portable-model JSON string produced by the PR-13 portability
-authority. IndexedDB structured cloning is not another domain serialization
-format. Application use cases own save, load, compatibility, migration,
-replacement, backup, and deletion policy; the browser adapter only reads,
-atomically replaces, or removes the opaque string.
+as its single-model convenience store. It stores the deterministic
+portable-model JSON string produced by the PR-13 portability authority.
+When the user selects published originals in Current Plan, one versioned
+local record holds that string alongside the chosen publisher and published
+run IDs. The adapter reads, atomically replaces, or removes the record in
+the same slot. Application use cases own save, load, compatibility,
+migration, replacement, backup, and deletion policy.
 
 Persistence is manual and explicit. The user explicitly saves and loads. There
 is no autosave, automatic load, or independent editor write. Edits remain in
@@ -39,10 +40,13 @@ migrated result before one atomic replacement. Incompatible, legacy, invalid,
 or migration-pending bytes are never silently overwritten or deleted and
 remain available as an exact-byte backup.
 
-Only the portable canonical model is persisted. Session settings, liability
-execution profiles, investment execution-owner selection, forecast scope,
-forecasts, comparison results, run errors, navigation, compiler output, and
-simulation state remain non-persistent.
+The persisted canonical model and optional source selection carry user inputs.
+Authorities live in the trusted worker host and are resolved anew for each
+run. The record contains no issuer books, enrollment attestations or BANK
+permissions. Session settings, liability execution profiles, investment
+execution-owner selection, forecast scope, forecasts, comparison results,
+run errors, navigation, compiler output, and simulation state are ephemeral.
+Portable export and saved-model backup return the canonical JSON.
 
 ## Threat and recovery model
 

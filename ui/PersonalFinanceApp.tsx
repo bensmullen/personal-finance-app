@@ -95,6 +95,7 @@ import {
   type PersonalHouseholdScenarioComparisonReadModel,
   type PersonalHouseholdSessionExecutionConfiguration,
 } from "../src/application/householdProjection.js";
+import { householdSourceSetAddress, type HouseholdSourceSetAddress } from "../src/application/householdSourceAddress.js";
 import {
   createGoldenExampleConfiguration,
 } from "../src/application/goldenHousehold.js";
@@ -345,6 +346,7 @@ export function PersonalFinanceApp() {
     useState<PersonalScenarioComparisonReadModel>();
   const [householdExecution, setHouseholdExecution] =
     useState<PersonalHouseholdSessionExecutionConfiguration>();
+  const [originalSourceSet, setOriginalSourceSet] = useState<HouseholdSourceSetAddress>();
   const [sessionSettings, setSessionSettings] =
     useState<PersonalSessionSettings>(() =>
       sessionSettingsFromHorizon("2026-01-01", 12),
@@ -404,7 +406,10 @@ export function PersonalFinanceApp() {
     [draft, sessionSettings.baseCurrency, sessionSettings.asOf],
   );
   const executionReady = !!draft && lawAccepted && missingForecastSetup(draft, cashFlowExecutionAccountId, investmentOwnerId, liabilityConfig).length === 0 && !forecastTaxSetupProblem(draft, taxSettlementSetup, sessionSettings.simulationStart, sessionSettings.simulationEnd);
-  const interactive = useInteractiveForecast(draft, executionReady ? householdExecution : undefined, sessionSettings, replacementIdentity);
+  const sourceConfiguredExecution = useMemo(() => householdExecution === undefined ? undefined : {
+    ...householdExecution, ...(originalSourceSet === undefined ? {} : { originalSourceSet }),
+  }, [householdExecution, originalSourceSet]);
+  const interactive = useInteractiveForecast(draft, executionReady ? sourceConfiguredExecution : undefined, sessionSettings, replacementIdentity);
   const readiness = useMemo(() => draft ? resolveForecastReadiness(draft, sessionSettings.asOf, householdExecution) : [], [draft, sessionSettings.asOf, householdExecution]);
   useEffect(() => {
     if (!draft || cashFlowExecutionAccountId) return;
@@ -499,6 +504,7 @@ export function PersonalFinanceApp() {
     setCashFlowExecutionAccountId("");
     setRetirementBindings([]);
     setHouseholdExecution(undefined);
+    setOriginalSourceSet(undefined);
     setTaxSettlementSetup(undefined);
     setLawAccepted(false);
     setNotice(`${message}. Durable plan dates recovered where supported; review session-only forecast choices before running.`);
@@ -520,12 +526,14 @@ export function PersonalFinanceApp() {
       savedState.model,
       "Saved model loaded into this session",
     );
+    setOriginalSourceSet(savedState.sourceSet);
   };
 
   const saveToBrowser = async () => {
     if (!draft || !persistenceStore) return;
     try {
-      let result = await savePersonalModel(persistenceStore, draft);
+      const sourceOptions = originalSourceSet === undefined ? {} : { sourceSet: originalSourceSet };
+      let result = await savePersonalModel(persistenceStore, draft, sourceOptions);
       if (result.status === "different_model_confirmation_required") {
         if (
           !window.confirm(
@@ -534,6 +542,7 @@ export function PersonalFinanceApp() {
         )
           return;
         result = await savePersonalModel(persistenceStore, draft, {
+          ...sourceOptions,
           confirmDifferentModel: true,
         });
       }
@@ -1098,6 +1107,9 @@ export function PersonalFinanceApp() {
                 setTaxSettlementSetup={setTaxSettlementSetup}
                 lawAccepted={lawAccepted}
                 setLawAccepted={setLawAccepted}
+                originalSourceSet={originalSourceSet}
+                selectOriginalSourceSet={setOriginalSourceSet}
+                sourceDiagnostics={interactive.baseline.latestResult?.status === "unavailable" ? interactive.baseline.latestResult.diagnostics : []}
                 setHouseholdExecution={(bindings) => {
                   const mortgages = objectEntries(draft, "Liability").filter((item) => item.liability_type === "mortgage");
                   const missing = setupMissing.filter(item => item.target !== "lawScenario");
@@ -3573,6 +3585,9 @@ function HouseholdPlan({
   setTaxSettlementSetup,
   lawAccepted,
   setLawAccepted,
+  originalSourceSet,
+  selectOriginalSourceSet,
+  sourceDiagnostics,
   setHouseholdExecution,
 }: {
   draft: PersonalDraft;
@@ -3595,6 +3610,9 @@ function HouseholdPlan({
   setTaxSettlementSetup: (value: TaxForecastSettlementSetup) => void;
   lawAccepted: boolean;
   setLawAccepted: (value: boolean) => void;
+  originalSourceSet: HouseholdSourceSetAddress | undefined;
+  selectOriginalSourceSet: (value: HouseholdSourceSetAddress | undefined) => void;
+  sourceDiagnostics: PersonalHouseholdForecastReadModel["diagnostics"];
   setHouseholdExecution: (bindings?: readonly RetirementTerminationBinding[]) => void;
 }) {
   const { reviewContributions } = useContext(FinancialResultModels);
@@ -3624,6 +3642,8 @@ function HouseholdPlan({
       <section className="panel" id="forecast-setup" tabIndex={-1}>
       <h2>Forecast setup</h2>
       <details><summary>Known facts, derived values and decisions</summary><ul>{readiness.map(field => <li key={field.key}><strong>{field.key}</strong> · {field.classification.replaceAll("_", " ")} · {field.value ?? "Not recorded"}. {field.reason}<details><summary>Source and scope</summary><p>{field.sources.join(", ")} · scope {field.scope} · {field.asOf}</p></details></li>)}</ul></details>
+      <HouseholdSources value={originalSourceSet} onChange={selectOriginalSourceSet}
+        diagnostics={sourceDiagnostics} />
       <section className="controls" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)" }} aria-label="Household execution configuration">
         <h3>Cash &amp; funding</h3>
         <p>Choose income and payment accounts. Loading or importing retains durable payroll and contribution facts; session-only funding, execution and tax choices require renewed acceptance.</p>
@@ -3676,6 +3696,39 @@ function HouseholdPlan({
       </section>
     </>
   );
+}
+
+function HouseholdSources({ value, onChange, diagnostics }: {
+  value: HouseholdSourceSetAddress | undefined;
+  onChange: (value: HouseholdSourceSetAddress | undefined) => void;
+  diagnostics: PersonalHouseholdForecastReadModel["diagnostics"];
+}) {
+  const [open, setOpen] = useState(value !== undefined);
+  const [publisherId, setPublisherId] = useState(value?.publisherId ?? "");
+  const [runId, setRunId] = useState(value?.runId ?? "");
+  const selectedPublisher = value?.publisherId;
+  const selectedRun = value?.runId;
+  useEffect(() => {
+    setPublisherId(selectedPublisher ?? "");
+    setRunId(selectedRun ?? "");
+    if (selectedRun !== undefined) setOpen(true);
+  }, [selectedPublisher, selectedRun]);
+  const address = householdSourceSetAddress({ publisherId: publisherId.trim(), runId: runId.trim() });
+  const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
+    issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_")) ?? [];
+  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>Published financial sources</summary>
+    <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
+    <p role="status">{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
+    <div className="controls">
+      <label>Publisher ID <input value={publisherId} onChange={event => setPublisherId(event.target.value)} maxLength={128} autoComplete="off" /></label>
+      <label>Published run ID <input value={runId} onChange={event => setRunId(event.target.value)} maxLength={36} autoComplete="off" /></label>
+      <button type="button" disabled={address === undefined} onClick={() => onChange(address)}>Use source set</button>
+      {value && <button type="button" onClick={() => onChange(undefined)}>Clear source selection</button>}
+    </div>
+    {value && issues.length > 0 && <ul aria-label="Source availability">{issues.map(issue =>
+      <li key={issue.code}>{issue.message}</li>)}</ul>}
+  </details>;
 }
 
 function ForecastCutoff({ forecast, draft }: { forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }>; draft: PersonalDraft }) {

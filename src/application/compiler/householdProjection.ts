@@ -32,11 +32,13 @@ import { hasSelectedLifecycleSource, workplaceAccountTypes } from "./retirementS
 import type { NativeSsaMedicareOccurrence } from "../../simulation/d2/integration/ssaMedicare/index.js";
 import type { SsaOriginalPin } from "../../simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
 import type { MixedMedicareRouteConfiguration } from "../../simulation/d2/integration/medicareRoutes/index.js";
+import type { HouseholdSourceSetAddress } from "../householdSourceAddress.js";
 import { Currency, money, type Money } from "../../values/index.js";
 import { capability, EXACT_DECIMAL, ASSET_TYPES, ASSET_VALUATION_METHODS, canonicalId, objects, preflightCanonicalCollections, resolveHouseholdScope, resolveOwnerScope, UUID, utcDate, type CanonicalObject, type HouseholdScope } from "./shared.js";
 
 /** Application boundary for the one reconciled PR20 execution input. */
 export interface HouseholdProjectionCompilerRequest {
+  readonly originalSourceSet?: HouseholdSourceSetAddress;
   readonly fsaCashSource?: FsaCashRunReference;
   readonly fixedIncomeSources?: readonly FixedIncomeSelection[];
   readonly retirementCashSource?: SelectedRetirementCashOriginal;
@@ -219,6 +221,8 @@ const compileStandaloneAssets = (model: PortableModelEnvelope, baseCurrency: str
 const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest, performance: PerformanceSession,
   selectedFsaRun?: SelectedFsaRunBinding): CompileResult<CompiledHouseholdProjection> => {
   const stage = performance.measure("compile.model_and_slices", (): CompileResult<CompiledHouseholdProjection> | (() => CompileResult<CompiledHouseholdProjection>) => {
+  if (request.originalSourceSet !== undefined)
+    return unsupported([capability("HOUSEHOLD_SOURCE_RUN_REQUIRED", "Published household sources require an independently resolved forecast run.", "household_projection")]);
   const policyValidation = buildHouseholdScheduledPlan([], request.contentionPolicy);
   if (policyValidation.status === "invalid_model") return policyValidation;
   const scope = resolveHouseholdScope(model);
@@ -352,7 +356,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   const currencies = new Set(compiled.map((value) => value.input.baseCurrency.code));
   const households = new Set(compiled.map((value) => String(value.input.householdId)));
   const owners = new Set(compiled.map((value) => String(value.input.ownerId)));
-  if (scope.value.memberIds.length !== 1 && !spouseHsaScope) {
+  if (scope.value.memberIds.length !== 1 && !spouseHsaScope && request.benefitSources?.mixedMedicare === undefined) {
     const scenario = compiled[0]!.scenarioIdentity;
     const participants = new Set([...healthMembers, ...benefitMembers, ...fixedIncomeMembers, ...lifecycleMembers, ...(liabilities?.value.consumerDebtSources ?? []).filter(binding => binding.scenarioId === scenario)
       .map(binding => binding.personId)]);

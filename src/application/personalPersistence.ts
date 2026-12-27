@@ -11,10 +11,17 @@ import {
   type PersonalModelValidationReport,
 } from "./modelPortability.js";
 import type { PersonalDraft } from "./personalMvp.js";
+import { householdSourceSetAddress, type HouseholdSourceSetAddress } from "./householdSourceAddress.js";
+
+export interface SavedPersonalSourceSelection {
+  readonly version: "personal-source-selection/v1";
+  readonly serializedModel: string;
+  readonly sourceSet: HouseholdSourceSetAddress;
+}
 
 export interface PersonalModelPersistencePort {
-  read(): Promise<string | undefined>;
-  replace(serializedModel: string): Promise<void>;
+  read(): Promise<string | SavedPersonalSourceSelection | undefined>;
+  replace(record: string | SavedPersonalSourceSelection): Promise<void>;
   remove(): Promise<void>;
 }
 
@@ -25,6 +32,7 @@ export type PersistedPersonalModelState =
       model: PersonalDraft;
       serializedModel: string;
       report: PersonalModelValidationReport;
+      sourceSet?: HouseholdSourceSetAddress;
     }>
   | Readonly<{
       status: "migration_required" | "read_only_legacy" | "unsupported" | "invalid";
@@ -64,16 +72,21 @@ export const inspectPersistedPersonalModel = async (
   port: PersonalModelPersistencePort,
   migrations: ModelMigrationRegistry = DEFAULT_MODEL_MIGRATIONS,
 ): Promise<PersistedPersonalModelState> => {
-  const serializedModel = await port.read();
-  if (serializedModel === undefined) return Object.freeze({ status: "empty" });
+  const record = await port.read();
+  if (record === undefined) return Object.freeze({ status: "empty" });
+  const serializedModel = typeof record === "string" ? record : record.serializedModel;
   const report = validatePersonalModelJson(serializedModel, migrations);
   if (!report.directlyImportable) return classifyReport(serializedModel, report);
+  const sourceSet = typeof record === "string" ? undefined : householdSourceSetAddress(record.sourceSet);
+  if (typeof record !== "string" && (record.version !== "personal-source-selection/v1" || sourceSet === undefined))
+    return Object.freeze({ status: "invalid", serializedModel, report });
   try {
     return Object.freeze({
       status: "ready",
       model: importPersonalModelJson(serializedModel, migrations),
       serializedModel,
       report,
+      ...(sourceSet === undefined ? {} : { sourceSet }),
     });
   } catch {
     return Object.freeze({ status: "invalid", serializedModel, report });
@@ -86,6 +99,7 @@ export const savePersonalModel = async (
   options: Readonly<{
     confirmDifferentModel?: boolean;
     migrations?: ModelMigrationRegistry;
+    sourceSet?: HouseholdSourceSetAddress;
   }> = {},
 ): Promise<SavePersonalModelResult> => {
   const savedState = await inspectPersistedPersonalModel(
@@ -101,7 +115,9 @@ export const savePersonalModel = async (
   )
     return Object.freeze({ status: "different_model_confirmation_required" });
   const serializedModel = exportPersonalModelJson(draft);
-  await port.replace(serializedModel);
+  const sourceSet = householdSourceSetAddress(options.sourceSet);
+  if (options.sourceSet !== undefined && sourceSet === undefined) throw new Error("Invalid saved source address");
+  await port.replace(sourceSet === undefined ? serializedModel : { version: "personal-source-selection/v1", serializedModel, sourceSet });
   return Object.freeze({ status: "saved", serializedModel });
 };
 
@@ -131,4 +147,7 @@ export const deletePersistedPersonalModel = async (
 
 export const readPersistedPersonalModelBackup = async (
   port: PersonalModelPersistencePort,
-): Promise<string | undefined> => port.read();
+): Promise<string | undefined> => {
+  const record = await port.read();
+  return typeof record === "string" ? record : record?.serializedModel;
+};

@@ -300,7 +300,7 @@ export class ForecastController {
   #now(): number | undefined { try { const value = this.now(); return Number.isFinite(value) ? value : undefined; } catch { return undefined; } }
   submit(input: ForecastSubmission, immediate = false): void {
     const cacheable = input.operation === "baseline_forecast" && input.request.compiler.fsaCashSource === undefined && input.request.compiler.benefitSources === undefined &&
-      input.request.compiler.retirementCashSource === undefined &&
+      input.request.compiler.retirementCashSource === undefined && input.request.compiler.originalSourceSet === undefined &&
       (input.request.compiler.liabilities?.consumerDebtSources?.length ?? 0) === 0;
     const cached = cacheable ? this.#cache.get(input.fingerprint) : undefined;
     // Only the current immutable result and its original model may keep the

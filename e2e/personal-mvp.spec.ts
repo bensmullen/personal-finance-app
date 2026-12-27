@@ -2482,3 +2482,26 @@ test("PR21 closeout: configure save reload reconfigure", async ({ page }) => {
   await showHouseholdDetails(page, "baseline", 60_000);
   await expect(page.getByRole("table", { name: "Reconciled household forecast" })).toBeVisible({ timeout: 60_000 });
 });
+
+test("a saved source selection survives reload and a worker without its publisher reports the gap", async ({ page }) => {
+  await loadExample(page);
+  await page.getByRole("button", { name: "Planning", exact: true }).click();
+  await page.getByRole("button", { name: "Current Plan", exact: true }).click();
+  await openPlanDetails(page);
+  await page.getByText("Published financial sources", { exact: true }).click();
+  await page.getByLabel("Publisher ID", { exact: true }).fill("unavailable-test-publisher");
+  await page.getByLabel("Published run ID", { exact: true }).fill("a4830000-0000-4000-8000-000000000001");
+  await page.getByRole("button", { name: "Use source set", exact: true }).click();
+  const sources = page.getByRole("list", { name: "Source availability" });
+  await expect(sources).toContainText("no registered publisher");
+  await saveCurrentModel(page);
+  await page.reload();
+  await page.getByRole("button", { name: "Load saved model", exact: true }).click();
+  await page.getByRole("button", { name: "Planning", exact: true }).click();
+  await page.getByRole("button", { name: "Current Plan", exact: true }).click();
+  await openPlanDetails(page);
+  await expect(page.getByLabel("Publisher ID", { exact: true })).toHaveValue("unavailable-test-publisher");
+  await expect(page.getByLabel("Published run ID", { exact: true })).toHaveValue("a4830000-0000-4000-8000-000000000001");
+  await page.getByRole("button", { name: "Clear source selection", exact: true }).click();
+  await expect(page.getByText("No published source set selected.", { exact: true })).toBeVisible();
+});
