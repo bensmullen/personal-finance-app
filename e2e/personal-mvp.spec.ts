@@ -740,12 +740,16 @@ test("D1 IRA and HSA edits preserve annual eligibility gaps and visible economic
   expect(new Set(primaryMessages).size).toBe(primaryMessages.length);
   await showForecastLimitations(page);
   await status.getByText("Technical diagnostic details", { exact: true }).click();
-  const roots = await status.locator("details details > summary").allTextContents();
+  const technicalSummaries = status.locator("details details > summary");
+  const wageSummary = technicalSummaries.filter({ hasText: /PFA-TAX-009.*wage_gross_to_net_withholding/ }).first();
+  // The disclosure mounts its diagnostic catalog after opening.
+  await expect(wageSummary).toBeVisible();
+  const roots = await technicalSummaries.allTextContents();
   expect(roots.filter(root => root.includes("PFA-TAX-009")).every(root => /rule_selection|local_residence_jurisdiction|canonical_rule_reference|payment_funding|settlement_timing|legal_base_or_component|projected_current_law|wage_gross_to_net_withholding|contribution_jurisdiction_base|contribution_annual_facts|filing_status|term_life/.test(root))).toBe(true);
   expect(roots.some(root => root.includes("PFA-TAX-009") && root.includes("wage_gross_to_net_withholding"))).toBe(true);
   // Many dated wage occurrences legitimately report the same missing payroll
   // capability; open one example without depending on an exact occurrence count.
-  await status.locator("details details > summary").filter({ hasText: "wage_gross_to_net_withholding" }).first().click();
+  await wageSummary.click();
   await expect(status.locator("pre").filter({ hasText: "Recognized wages lack complete source-bound employer withholding and executed net-pay coverage for every pay occurrence and required jurisdiction." }).first()).toBeVisible();
   expect(roots.some(root => root.includes("contribution_annual_facts"))).toBe(true);
   expect(errors).toEqual([]);
