@@ -180,14 +180,19 @@ it("keeps a full Medicare BANK payable when the named account is one cent short"
   if (prepared.status !== "compiled") throw new Error(JSON.stringify(prepared.diagnostics));
   const input = { compiled: prepared.value.executable, runContext: context };
   const actual = runCompiledHouseholdProjection(input);
-  const frozen = reference(input);
   expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(context.simulationEnd);
   expect(actual.state.accounts[bank()]!.cash).toEqual(money("44.12"));
   expect(outstandingExpenseClaimsAmount(actual.state, USD)).toEqual(money("44.13"));
   expect(actual.periods[0]!.cash).toEqual(money("1409"));
-  expect(Object.values(actual.state.medicareRouteDueCoverage ?? {}).filter(row => row.kind === "bank_unfunded"))
-    .toHaveLength(1);
-  expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(frozen.state));
+  const partD = fixture.runs[0]!.months[0]!.input.bank.find(row => row.source.beneficiary === family.worker)!;
+  const archive = actual.state.medicareRouteDueCoverage;
+  expect(archive?.[partD.claimId], JSON.stringify(Object.entries(archive ?? {}).map(([key, row]) => [key, row.kind])))
+    .toMatchObject({ kind: "bank_unfunded", expenseId: partD.expenseId });
+  const physicalClaim = Object.values(actual.state.obligations).find(claim => claim.outstandingAmount.equals(money("44.13")));
+  expect(physicalClaim).toMatchObject({ settlementIds: [] });
+  const closing = canonicalSerialize(actual.state);
+  expect(canonicalSerialize(reference(input).state)).toBe(closing);
+  expect(canonicalSerialize(actual.state)).toBe(closing);
 });
 
 it.each(["bank_signer", "law", "legal_authority"] as const)("withholds financial results for a source set missing %s", missing => {
