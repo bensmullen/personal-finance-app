@@ -347,6 +347,7 @@ export function PersonalFinanceApp() {
   const [householdExecution, setHouseholdExecution] =
     useState<PersonalHouseholdSessionExecutionConfiguration>();
   const [originalSourceSet, setOriginalSourceSet] = useState<HouseholdSourceSetAddress>();
+  const [publishedAlternativeId, setPublishedAlternativeId] = useState("");
   const [sessionSettings, setSessionSettings] =
     useState<PersonalSessionSettings>(() =>
       sessionSettingsFromHorizon("2026-01-01", 12),
@@ -437,7 +438,9 @@ export function PersonalFinanceApp() {
   }, [draft, lawAccepted, sessionSettings, cashFlowExecutionAccountId, investmentOwnerId, liabilityConfig, taxSettlementSetup, retirementBindings]);
   const householdForecast = interactive.baseline.lastGoodResult && "scope" in interactive.baseline.lastGoodResult
     ? interactive.baseline.lastGoodResult as PersonalHouseholdForecastReadModel : undefined;
-  const householdComparison = interactive.comparison.lastGoodResult && "alternatives" in interactive.comparison.lastGoodResult
+  const selectedComparisonStale = interactive.comparison.stale &&
+    (originalSourceSet !== undefined || interactive.comparison.resultRequest?.compiler.originalSourceSet !== undefined);
+  const householdComparison = !selectedComparisonStale && interactive.comparison.lastGoodResult && "alternatives" in interactive.comparison.lastGoodResult
     ? interactive.comparison.lastGoodResult as PersonalHouseholdScenarioComparisonReadModel : undefined;
   if (householdForecast && interactive.baseline.performanceContext && browserRequest.current?.forecast !== householdForecast) {
     browserRequest.current = { active: true, model: draft!, forecast: householdForecast,
@@ -778,7 +781,8 @@ export function PersonalFinanceApp() {
     const configured = { ...effectiveHouseholdExecution!, retirementBindings: bindings };
     if (!interactive.input) return;
     const request = createHouseholdForecastRequest(configured, randomId());
-    const intents = [{ scenarioId: whatIfIds.alternativeScenarioId, name: "What-if alternative", changes: [change] }];
+    const intents = [{ scenarioId: originalSourceSet === undefined ? whatIfIds.alternativeScenarioId : publishedAlternativeId.trim(),
+      name: "What-if alternative", changes: [change] }];
     interactive.compare({ ...interactive.input, operation: "scenario_comparison", request, intents,
       fingerprint: calculationFingerprint("scenario_comparison", draft, request, intents),
       performanceContext: { ...interactive.input.performanceContext, runId: request.runIdentity },
@@ -1201,6 +1205,14 @@ export function PersonalFinanceApp() {
             <TechnicalDiagnostics draft={draft} issues={issues} />
           )}
           {primary === "Plan" && subnav === "What If?" && (
+            <>
+            {originalSourceSet && <section className="panel" aria-label="Published comparison basis">
+              <label>Published alternative scenario ID
+                <input value={publishedAlternativeId} onChange={event => setPublishedAlternativeId(event.target.value)}
+                  maxLength={36} autoComplete="off" aria-describedby="published-comparison-help" />
+              </label>
+              <p id="published-comparison-help">Use the scenario ID issued for these changes on the selected published run.</p>
+            </section>}
             <WhatIfStarter
               draft={draft}
               householdExecution={effectiveHouseholdExecution}
@@ -1208,6 +1220,7 @@ export function PersonalFinanceApp() {
               onCompare={runComparison}
               onMajorAssetDebt={runMajorAssetDebtComparison}
             />
+            </>
           )}
           {EDITORS[subnav] &&
             !(primary === "Net Worth" && subnav === "Debt") && (
@@ -3715,10 +3728,12 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   }, [selectedPublisher, selectedRun]);
   const address = householdSourceSetAddress({ publisherId: publisherId.trim(), runId: runId.trim() });
   const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
-    issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_")) ?? [];
+    issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_") ||
+    issue.code.startsWith("RETIREMENT_HISTORY_") || issue.code === "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED") ?? [];
   return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Published financial sources</summary>
     <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
+    <p>Forecast results describe a simulation. Published inputs require a registered publisher in this installation.</p>
     <p role="status">{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
     <div className="controls">
       <label>Publisher ID <input value={publisherId} onChange={event => setPublisherId(event.target.value)} maxLength={128} autoComplete="off" /></label>
@@ -3727,7 +3742,7 @@ function HouseholdSources({ value, onChange, diagnostics }: {
       {value && <button type="button" onClick={() => onChange(undefined)}>Clear source selection</button>}
     </div>
     {value && issues.length > 0 && <ul aria-label="Source availability">{issues.map(issue =>
-      <li key={issue.code}>{issue.message}</li>)}</ul>}
+      <li key={issue.code}><strong>{issue.code.includes("INCOMPLETE") ? "Incomplete" : "Unavailable"}</strong> {issue.message}</li>)}</ul>}
   </details>;
 }
 
