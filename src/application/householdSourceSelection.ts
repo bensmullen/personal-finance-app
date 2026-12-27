@@ -34,13 +34,16 @@ export interface HouseholdSourceSetQuery {
   readonly householdId: string;
   readonly memberIds: readonly string[];
   readonly context: RunContext;
+  /** Present for a comparison alternative. The publisher must recognize the
+   * exact compiled scenario, including its economic changes. */
+  readonly scenarioFingerprint?: string;
 }
 
 export interface HouseholdSourceSetPublisher {
   readonly publisherId: string;
   /** Returns addresses for the exact household and run, or a named admission gap. */
   readonly select: (query: HouseholdSourceSetQuery) =>
-    | { readonly status: "selected"; readonly sources: HouseholdOriginalSourceSet }
+    | { readonly status: "selected"; readonly sources: HouseholdOriginalSourceSet; readonly scenarioFingerprint?: string }
     | { readonly status: "incomplete"; readonly missing: "original" | "bank_signer" | "law" | "legal_authority" }
     | { readonly status: "unsupported"; readonly route: "legacy_heloc" | "legacy_ira" | "recurring_rmd" | "529_plan_transfer" }
     | undefined;
@@ -86,7 +89,7 @@ function unavailable(code: string, message: string): never {
 }
 
 export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, compiler: Compiler,
-  context: RunContext): Compiler {
+  context: RunContext, scenarioFingerprint?: string): Compiler {
   if (compiler.originalSourceSet === undefined) return compiler;
   const directory = householdSourceSetAddress(compiler.originalSourceSet);
   if (!directory) return unavailable("HOUSEHOLD_SOURCE_ADDRESS_INVALID", "Enter a valid publisher ID and published run ID.");
@@ -105,7 +108,12 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     household.diagnostics.map(item => item.message).join("; "));
   const { householdId, memberIds } = household.value;
   const selection = select(Object.freeze({ modelId: model.modelId, modelFingerprint: modeledPayrollKey(model),
-    householdId, memberIds: Object.freeze([...memberIds]), context }));
+    householdId, memberIds: Object.freeze([...memberIds]), context,
+    ...(scenarioFingerprint === undefined ? {} : { scenarioFingerprint }) }));
+  if (scenarioFingerprint !== undefined &&
+      (!selection || selection.status === "selected" && selection.scenarioFingerprint !== scenarioFingerprint))
+    return unavailable("HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED",
+      "The publisher has no matching source set for this alternative, model and forecast basis. Compare plans requires a publication for each scenario on the selected run.");
   if (!selection || selection.status === "incomplete")
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource[selection?.missing ?? "original"]);
   if (selection.status === "unsupported")

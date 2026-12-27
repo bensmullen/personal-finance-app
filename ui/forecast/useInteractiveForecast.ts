@@ -90,7 +90,7 @@ export function useInteractiveForecast(model: PersonalDraft | undefined, configu
 
   const compare = (operation: "scenario_comparison" | "major_asset_debt_comparison", economicInputs: unknown) => {
     if (!input) return;
-    const request = { ...input.request, runIdentity: crypto.randomUUID() };
+    const request = { ...input.request, runIdentity: input.request.compiler.originalSourceSet?.runId ?? crypto.randomUUID() };
     const common = { ...input, request, fingerprint: calculationFingerprint(operation, input.model, request, economicInputs),
       performanceContext: { ...input.performanceContext, runId: request.runIdentity } };
     comparisonChannel.submit(operation === "scenario_comparison"
@@ -100,11 +100,14 @@ export function useInteractiveForecast(model: PersonalDraft | undefined, configu
   return { baseline, comparison, effectiveConfiguration, available: input !== undefined,
     recalculate: () => {
       if (input) {
+        if (input.request.compiler.originalSourceSet)
+          comparisonChannel.invalidate("Update the comparison to observe the published sources again.");
         const runIdentity = input.request.compiler.originalSourceSet?.runId ?? crypto.randomUUID();
         baselineChannel.submit({ ...input, request: { ...input.request, runIdentity }, performanceContext: { ...input.performanceContext, runId: runIdentity } }, true);
       } else baselineChannel.invalidate();
     },
     // Retirement comparison can supply its explicitly bound baseline configuration.
     compare: (submission: Exclude<ForecastSubmission, { operation: "baseline_forecast" }>) => comparisonChannel.submit(submission, true),
+    invalidateComparison: () => comparisonChannel.invalidate("Run a comparison for the new published alternative."),
     compareInputs: compare, input };
 }

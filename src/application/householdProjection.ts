@@ -218,6 +218,13 @@ export interface HouseholdForecastRequest {
 }
 
 const readModelSourceAdmissions = new WeakMap<object, () => void>();
+const replaySourceSetAdmissions = new WeakMap<RunContext, () => void>();
+
+/** The restore has already reconstructed the model and source-bound kernel.
+ * For progress notifications, reread the directory without recompiling it. */
+export function observeRestoredHouseholdSourceSet(context: RunContext): void {
+  replaySourceSetAdmissions.get(context)?.();
+}
 const issuedForecastSalaries = new WeakMap<ModeledPayrollReference, ModeledPayrollBinding>();
 registerModeledPayrollCompiler("canonical-forecast/v1", reference => issuedForecastSalaries.get(reference));
 const issueForecastSalary = (binding: ModeledPayrollBinding): NonNullable<ExecutableHouseholdProjection["cashFlowInput"]>["incomes"][number] => {
@@ -479,7 +486,7 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
     new Set(payload.manifest.map(row => row.incomeId)).size !== payload.manifest.length ||
     context.runId !== payload.request.runIdentity || context.asOf !== `${payload.request.asOf}T00:00:00.000Z` ||
     context.dataCutoff !== `${payload.request.dataCutoff}T00:00:00.000Z`) mismatch();
-  const compiler = resolveHouseholdOriginalSources(model, payload.request.compiler, context);
+  const compiler = resolveHouseholdOriginalSources(model, payload.request.compiler, context, sourceScenarioFingerprint(payload.resolved));
   validateForecastBoundary(compiler, context);
   const key = modeledPayrollKey({ payload, context });
   // A warm, still-owned kernel retains its exact compiler-issued object tokens.
@@ -525,6 +532,8 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   }) };
   if (reconstructed.scenarioIdentity !== context.scenarioId || canonicalSerialize(payrollManifest(reconstructed)) !== canonicalSerialize(payload.manifest) ||
     replayModelSignature(reconstructed) !== signature) mismatch();
+  if (payload.request.compiler.originalSourceSet !== undefined)
+    replaySourceSetAdmissions.set(context, sourceSetObserver(model, payload.request.compiler, compiler, context, payload.resolved));
   if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
   requalifiedModels.set(key, signature);
   for (const participant of [...healthParticipants, ...(reconstructed.participants?.filter(ownsRunBoundFsaCash) ?? [])])
@@ -1064,6 +1073,7 @@ const toReadModel = (
   performance?: PerformanceSession,
   modeledPayroll?: ModeledPayrollReplayBasis,
   openingMode?: HouseholdProjectionCompilerRequest["openingMode"],
+  observeSelection?: () => void,
 ): PersonalHouseholdForecastReadModel => {
   const opening = deriveHouseholdClosingMetrics(
     compiled.reconciledOpeningState,
@@ -1116,7 +1126,10 @@ const toReadModel = (
   const debtPayoffs: { loanId: string; scheduledAt: string }[] = [];
   const replayBasis = performance === undefined ? createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model)
     : performance.measure("application.replay_artifact", () => createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model));
-  readModelSourceAdmissions.set(replayBasis, () => observeHouseholdForecastSources(result));
+  readModelSourceAdmissions.set(replayBasis, () => {
+    observeSelection?.();
+    observeHouseholdForecastSources(result);
+  });
   const benefitRows = householdBenefitRows(result);
   const transport = createForecastDiagnosticTransport({ runId: String(result.runMetadata.runId), inputFingerprint: String(result.runMetadata.inputFingerprint) });
   const points = result.periods.map((period) => {
@@ -1260,6 +1273,24 @@ interface ExecutedHousehold {
   >;
   readonly context: ReturnType<typeof createRunContext>;
 }
+function sourceScenarioFingerprint(resolved: ResolvedScenario | undefined): string | undefined {
+  return resolved !== undefined && (resolved.scenario.scenarioId !== resolved.rootScenarioId ||
+    Object.keys(resolved.effectiveChanges).length > 0) ? modeledPayrollKey(resolved) : undefined;
+}
+
+function sourceSetObserver(model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest,
+  selected: HouseholdProjectionCompilerRequest, context: RunContext, resolved: ResolvedScenario | undefined): () => void {
+  const scenarioFingerprint = sourceScenarioFingerprint(resolved);
+  const selection = canonicalSerialize(selected);
+  return () => {
+    const observed = resolveHouseholdOriginalSources(model, request, context, scenarioFingerprint);
+    if (canonicalSerialize(observed) !== selection)
+      throw new ValidationError({ severity: "error", code: "HOUSEHOLD_SOURCE_SELECTION_CHANGED",
+        message: "The published source selection changed. Update the forecast to observe the new publication.",
+        entityType: "household_projection" });
+  };
+}
+
 const executeInternal = (
   model: PortableModelEnvelope,
   request: HouseholdForecastRequest,
@@ -1272,6 +1303,7 @@ const executeInternal = (
   readonly result?: HouseholdForecastSummaryResult;
   readonly read: PersonalHouseholdForecastReadModel;
   readonly context?: ReturnType<typeof createRunContext>;
+  readonly observeSelection?: () => void;
 } => {
   try {
     const selected = boundary(request.compiler);
@@ -1343,7 +1375,7 @@ const executeInternal = (
       };
       compiler = resolveHouseholdOriginalSources(model, baseCompiler, createRunContext({
         ...buildTemplate(), runId: runId(request.runIdentity), scenarioId: resolved?.scenario.scenarioId ?? scenarioId(root.value.id),
-      }));
+      }), sourceScenarioFingerprint(resolved));
     }
     let selectedFsaRun: SelectedFsaRunBinding | undefined;
     if (compiler.fsaCashSource !== undefined) {
@@ -1405,11 +1437,14 @@ const executeInternal = (
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,
       },
     });
+    const observeSelection = baseCompiler.originalSourceSet === undefined ? undefined :
+      sourceSetObserver(model, baseCompiler, compiler, context, resolved);
     return {
       compiled,
       executable,
       result,
       context,
+      ...(observeSelection === undefined ? {} : { observeSelection }),
       read: (performance ?? createPerformanceSession()).measure("application.read_model", () => toReadModel(
         result,
         compiled,
@@ -1420,6 +1455,7 @@ const executeInternal = (
         performance,
         modeledPayroll,
         compiler.openingMode,
+        observeSelection,
       )),
     };
   } catch (error) {
@@ -1476,14 +1512,19 @@ const execute = (
   try {
     const forecast = execution.result;
     if (forecast !== undefined) {
-      const admit = () => observeHouseholdForecastSources(forecast);
+      const admit = () => {
+        execution?.observeSelection?.();
+        observeHouseholdForecastSources(forecast);
+      };
       admit();
       outwardSourceAdmissions.set(execution.read, admit);
     }
     return execution;
-  } catch {
-    return { read: Object.freeze({ scope: "household", status: "unavailable", executionError: true,
-      message: "Household source evidence is unavailable or changed. Run the forecast again.", diagnostics: Object.freeze([]) }) };
+  } catch (error) {
+    const diagnostics = error instanceof ValidationError ? error.issues : Object.freeze([]);
+    return { read: Object.freeze({ scope: "household", status: "unavailable",
+      ...(error instanceof ValidationError ? {} : { executionError: true as const }),
+      message: "Household source evidence is unavailable or changed. Run the forecast again.", diagnostics }) };
   }
 };
 
@@ -1647,6 +1688,8 @@ export const comparePersonalHouseholdMajorAssetDebtAddition = (
   const liabilityId = String(addition.liability.liability_id ?? "");
   const reject = (message: string): PersonalHouseholdScenarioComparisonReadModel =>
     Object.freeze({ status: "unavailable", baselineName: "Current plan", alternatives: Object.freeze([]), diagnostics: Object.freeze([]), message });
+  if (request.compiler.originalSourceSet !== undefined)
+    return reject("This asset and debt what-if changes the household model. A published comparison for that model is required.");
   if (!assetId || !liabilityId || addition.profile.liabilityId !== liabilityId || String(addition.liability.collateral_id) !== assetId)
     return reject("A major asset/debt alternative requires one declared asset, one collateralized liability, and its matching execution profile.");
   if (addition.asset.acquisition_date !== undefined || addition.asset.current_value === undefined || addition.asset.liquidity_class === undefined || addition.liability.rate_type !== "fixed" || addition.liability.payment_frequency !== "monthly" || addition.liability.maturity_date !== undefined)
@@ -1679,6 +1722,7 @@ const compareMajorAssetDebtAddition = (request: PersonalHouseholdScenarioCompari
 const compareHouseholds = (
   request: PersonalHouseholdScenarioComparisonRequest,
   declaredDifference?: "major_asset_debt_addition",
+  preparedBaseline?: ReturnType<typeof execute>,
 ): PersonalHouseholdScenarioComparisonReadModel => {
   const first = boundary(request.baseline.request.compiler);
   if (first === undefined)
@@ -1705,7 +1749,7 @@ const compareHouseholds = (
   );
   try {
     const baselineResolved = resolveScenario(catalog, baselineId);
-    const baseline = execute(
+    const baseline = preparedBaseline ?? execute(
       request.baseline.model,
       request.baseline.request,
       baselineResolved,
@@ -1728,9 +1772,9 @@ const compareHouseholds = (
       });
     const alternatives: PersonalHouseholdScenarioComparisonReadModel["alternatives"][number][] =
       [];
-    const committed = [baseline.result];
+    const committed = [{ read: baseline.read, model: request.baseline.model }];
     const release = (result: PersonalHouseholdScenarioComparisonReadModel): PersonalHouseholdScenarioComparisonReadModel => {
-      const admit = () => { for (const forecast of committed) observeHouseholdForecastSources(forecast); };
+      const admit = () => { for (const { read, model } of committed) observeHouseholdReadModelSources(read, model); };
       admit();
       outwardSourceAdmissions.set(result, admit);
       return result;
@@ -1749,11 +1793,10 @@ const compareHouseholds = (
         alternative.context === undefined ||
         alternative.read.status === "unavailable"
       )
-        return release(Object.freeze({
+        return Object.freeze({
           status: "unavailable",
           baselineName: request.baseline.name,
-          alternatives: Object.freeze(alternatives),
-          diagnosticCatalogs: Object.freeze(diagnosticCatalogs),
+          alternatives: Object.freeze([]),
           diagnostics: Object.freeze([
             ...diagnostics,
             ...alternative.read.diagnostics,
@@ -1763,14 +1806,27 @@ const compareHouseholds = (
             alternative.read.status === "unavailable"
               ? alternative.read.message
               : `Alternative ${item.name} is unavailable.`,
-        }));
-      committed.push(alternative.result);
+        });
+      committed.push({ read: alternative.read, model: item.model });
+      const sourceSelected = request.baseline.request.compiler.originalSourceSet !== undefined ||
+        item.request.compiler.originalSourceSet !== undefined;
+      // Selected originals may differ by scenario. Compare only the same saved
+      // model, authored setup and opening state on one published run.
+      if (sourceSelected && (baseline.context.runId !== alternative.context.runId ||
+          canonicalSerialize(request.baseline.model) !== canonicalSerialize(item.model) ||
+          canonicalSerialize(request.baseline.request.compiler) !== canonicalSerialize(item.request.compiler) ||
+          canonicalSerialize(baseline.compiled?.reconciledOpeningState) !== canonicalSerialize(alternative.compiled?.reconciledOpeningState) ||
+          canonicalSerialize(baseline.compiled?.contentionPolicy ?? null) !== canonicalSerialize(alternative.compiled?.contentionPolicy ?? null) ||
+          baseline.read.openingSnapshot.authoredOpening?.version !== alternative.read.openingSnapshot.authoredOpening?.version))
+        throw new ValidationError({ severity: "error", code: "HOUSEHOLD_SOURCE_COMPARISON_INCOMPATIBLE",
+          message: "Published comparisons require the same run, saved model, forecast setup and opening state.",
+          entityType: "household_projection" });
       commonBoundary(
         baseline as ExecutedHousehold,
         alternative as ExecutedHousehold,
         baselineResolved.rootScenarioId,
         resolved.rootScenarioId,
-        declaredDifference === "major_asset_debt_addition",
+        sourceSelected || declaredDifference === "major_asset_debt_addition",
       );
       const differences = deriveScenarioConfigurationDifferences(
         baselineResolved,
@@ -1938,7 +1994,6 @@ export const comparePersonalHouseholdScenarioIntents = (
   baselineRequest: HouseholdForecastRequest,
   intents: readonly ExecutableScenarioIntent[],
 ): PersonalHouseholdScenarioComparisonReadModel => {
-  const compiled = compileHouseholdProjection(model, baselineRequest.compiler);
   const unavailable = (
     diagnostics: readonly (ValidationIssue | CapabilityDiagnostic)[],
     message: string,
@@ -1950,11 +2005,18 @@ export const comparePersonalHouseholdScenarioIntents = (
       diagnostics: Object.freeze([...diagnostics]),
       message,
     });
-  if (compiled.status !== "compiled")
-    return unavailable(
-      compiled.diagnostics,
-      compiled.diagnostics.map((item) => item.message).join("; "),
-    );
+  const selectedBaseline = baselineRequest.compiler.originalSourceSet === undefined
+    ? undefined : execute(model, baselineRequest);
+  if (selectedBaseline?.read.status === "unavailable") {
+    const result = unavailable(selectedBaseline.read.diagnostics, selectedBaseline.read.message);
+    return selectedBaseline.read.executionError ? Object.freeze({ ...result, executionError: true }) : result;
+  }
+  const compiled = selectedBaseline?.compiled;
+  const ordinary = compiled === undefined ? compileHouseholdProjection(model, baselineRequest.compiler) : undefined;
+  if (ordinary && ordinary.status !== "compiled")
+    return unavailable(ordinary.diagnostics, ordinary.diagnostics.map((item) => item.message).join("; "));
+  const baseProjection = compiled ?? (ordinary?.status === "compiled" ? ordinary.value : undefined);
+  if (!baseProjection) return unavailable([], "The baseline household projection is unavailable.");
   const selected = boundary(baselineRequest.compiler);
   if (selected === undefined)
     return unavailable([], "A household execution boundary is required.");
@@ -1962,7 +2024,7 @@ export const comparePersonalHouseholdScenarioIntents = (
     baselineRequest.compiler.cashFlow?.scenarioId ??
       baselineRequest.compiler.investments?.scenarioId ??
       baselineRequest.compiler.liabilities?.scenarioId ??
-      compiled.value.scenarioIdentity,
+      baseProjection.scenarioIdentity,
   );
   const root = scenarioDefinition(
     rootId,
@@ -1978,45 +2040,45 @@ export const comparePersonalHouseholdScenarioIntents = (
         `Scenario ${intent.name} spans unsupported intent scopes.`,
       );
     const base =
-      scope === "cash_flow" && compiled.value.cashFlowInput !== undefined
+      scope === "cash_flow" && baseProjection.cashFlowInput !== undefined
         ? {
             scope,
             compiled: {
-              input: compiled.value.cashFlowInput,
-              openingState: compiled.value.reconciledOpeningState,
-              scenarioIdentity: compiled.value.scenarioIdentity,
-              executionMonths: compiled.value.executionMonths,
-              scenarioBindings: compiled.value.scenarioBindings.cashFlow!,
+              input: baseProjection.cashFlowInput,
+              openingState: baseProjection.reconciledOpeningState,
+              scenarioIdentity: baseProjection.scenarioIdentity,
+              executionMonths: baseProjection.executionMonths,
+              scenarioBindings: baseProjection.scenarioBindings.cashFlow!,
             },
           }
         : scope === "investments" &&
-            compiled.value.investmentInput !== undefined
+            baseProjection.investmentInput !== undefined
           ? {
               scope,
               compiled: {
-                input: compiled.value.investmentInput,
-                openingState: compiled.value.reconciledOpeningState,
-                primitiveState: compiled.value.reconciledPrimitiveState,
-                scenarioIdentity: compiled.value.scenarioIdentity,
-                executionMonths: compiled.value.executionMonths,
-                scenarioBindings: compiled.value.scenarioBindings.investments!,
+                input: baseProjection.investmentInput,
+                openingState: baseProjection.reconciledOpeningState,
+                primitiveState: baseProjection.reconciledPrimitiveState,
+                scenarioIdentity: baseProjection.scenarioIdentity,
+                executionMonths: baseProjection.executionMonths,
+                scenarioBindings: baseProjection.scenarioBindings.investments!,
               },
               compilerRequest: baselineRequest.compiler.investments,
             }
           : scope === "liabilities" &&
-              compiled.value.liabilityInput !== undefined
+              baseProjection.liabilityInput !== undefined
             ? {
                 scope,
                 compiled: {
-                  input: compiled.value.liabilityInput,
-                  openingState: compiled.value.reconciledOpeningState,
-                  primitiveState: compiled.value.reconciledPrimitiveState,
-                  scenarioIdentity: compiled.value.scenarioIdentity,
-                  executionMonths: compiled.value.executionMonths,
+                  input: baseProjection.liabilityInput,
+                  openingState: baseProjection.reconciledOpeningState,
+                  primitiveState: baseProjection.reconciledPrimitiveState,
+                  scenarioIdentity: baseProjection.scenarioIdentity,
+                  executionMonths: baseProjection.executionMonths,
                   inactiveLiabilityIds: Object.freeze([]),
                   capabilityDiagnostics: Object.freeze([]),
                   scenarioBindings:
-                    compiled.value.scenarioBindings.liabilities!,
+                    baseProjection.scenarioBindings.liabilities!,
                 },
                 compilerRequest: baselineRequest.compiler.liabilities,
               }
@@ -2046,7 +2108,7 @@ export const comparePersonalHouseholdScenarioIntents = (
       );
     scenarios.push(result.value);
   }
-  return comparePersonalHouseholdScenarios({
+  return compareHouseholds({
     scenarios: Object.freeze(scenarios),
     baselineScenarioId: rootId,
     baseline: { name: "Current plan", model, request: baselineRequest },
@@ -2056,10 +2118,11 @@ export const comparePersonalHouseholdScenarioIntents = (
         model,
         request: {
           ...baselineRequest,
-          runIdentity: `${baselineRequest.runIdentity.slice(0, -12)}${String(index + 31).padStart(12, "0")}`,
+          runIdentity: baselineRequest.compiler.originalSourceSet?.runId ??
+            `${baselineRequest.runIdentity.slice(0, -12)}${String(index + 31).padStart(12, "0")}`,
         },
         scenarioId: makeScenarioId(intent.scenarioId),
       })),
     ),
-  });
+  }, undefined, selectedBaseline);
 };

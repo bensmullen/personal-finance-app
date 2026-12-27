@@ -112,7 +112,11 @@ it("reobserves the terminal no-election inventory across the fresh worker's last
   expect(withdrawn.phases.at(-1)).toBe("projected");
   expect(withdrawn.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
   expect(withdrawn.response).not.toHaveProperty("detail");
-}, 75_000);
+  const directoryWithdrawn = inFreshWorker("medicare", "withdraw-directory", evidence);
+  expect(directoryWithdrawn.phases.at(-1)).toBe("projected");
+  expect(directoryWithdrawn.response).toMatchObject({ outcome: "error", sourceIdentityMatched: false });
+  expect(directoryWithdrawn.response).not.toHaveProperty("detail");
+}, 95_000);
 
 it("bounds original reads and transport from the normal worker baseline over 1, 12 and 24 periods", () => {
   const rows = fixture.runs.map(({ count, months, context }) => {
@@ -135,6 +139,12 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
       ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
     const monthly = executeForecastWorkerRequest(structuredClone(evidence), clock);
     expect(monthly).toMatchObject({ outcome: "result", sourceIdentityMatched: true });
+    const terminal = restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
+    const closing = replayHouseholdForecastWindow(terminal, terminal.periods.at(-1)!.period).state;
+    const coverage = Object.values(closing.medicareRouteDueCoverage ?? {});
+    expect(coverage.filter(row => row.kind === "inventory")).toHaveLength(count * 2);
+    expect(coverage.filter(row => row.kind === "bank_paid")).toHaveLength(2);
+    expect(coverage.filter(row => row.kind === "ssa")).toHaveLength(1);
     return { count, originalReads: readMeters.reduce((n, row) => n + row.reads, 0),
       publisherBytes: readMeters.reduce((n, row) => n + row.bytes, 0) + after.bytes - before.bytes + after.compactBytes - before.compactBytes,
       immutableBytesRead: immutableReads() - immutableBefore,
@@ -143,12 +153,16 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
       selectorBytes: fixture.selectionMetrics.returnedBytes - selector.returnedBytes,
       baselineRequestBytes: serialize(message).byteLength, baselineResponseBytes: serialize(response).byteLength,
       monthlyRequestBytes: serialize(evidence).byteLength, monthlyResponseBytes: serialize(monthly).byteLength,
-      retainedProofBytes: Buffer.byteLength(basis.encoded) };
+      retainedProofBytes: Buffer.byteLength(basis.encoded),
+      terminalJournalBytes: Buffer.byteLength(canonicalSerialize(closing.d2PostedTransactions ?? {})),
+      terminalClaimsBytes: Buffer.byteLength(canonicalSerialize({ coverage: closing.medicareRouteDueCoverage,
+        obligations: closing.obligations })) };
   });
   console.info("Ordinary worker mixed Medicare growth", JSON.stringify(rows));
   const [, twelve, twentyFour] = rows;
   for (const key of ["originalReads", "publisherBytes", "immutableBytesRead", "scopeReads", "selectorReads", "selectorBytes",
-    "baselineRequestBytes", "baselineResponseBytes", "monthlyRequestBytes", "monthlyResponseBytes", "retainedProofBytes"] as const) {
+    "baselineRequestBytes", "baselineResponseBytes", "monthlyRequestBytes", "monthlyResponseBytes", "retainedProofBytes",
+    "terminalJournalBytes", "terminalClaimsBytes"] as const) {
     expect(twelve![key], key).toBeGreaterThan(0);
     expect(twentyFour![key], key).toBeLessThanOrEqual(twelve![key] * 2.5);
   }
