@@ -43,6 +43,11 @@ for (const width of [1440, 390]) test.describe("Synthetic forecast recovery " + 
     await expect(recovery(page)).toContainText("Forecast needs attention");
     await expect(recovery(page)).toContainText("Out of date — not current");
     await expect(status(page)).toHaveAttribute("data-result-fingerprint", original!);
+    // One retained annual close cannot draw a line segment. Require actual
+    // closing-balance geometry as well as the retained result identity.
+    for (const series of ["netWorth", "totalAssets", "totalLiabilities"]) {
+      await expect(page.locator(`.calm-outlook [class*="chart-bar-${series}-"] .recharts-bar-rectangle .recharts-rectangle`).first()).toBeVisible();
+    }
     await expect(priority(page)).toContainText("Simulation start");
     await expect(recovery(page)).toBeInViewport();
     await page.evaluate(() => window.scrollTo(0, 0));
@@ -195,6 +200,9 @@ test("keyboard repair of a saved invalid field returns to its issue on cancel", 
   await fix.press("Enter");
   await field.fill("9000.01");
   await page.getByRole("dialog", { name: "Edit Income" }).getByText("Save changes").click();
+  await expect(recovery(page)).toBeFocused();
+  await expect(page.locator("#forecast-issues")).toBeHidden();
+  await expect(priority(page)).toContainText("Investment owner");
   await expect(priority(page)).not.toContainText("Amount is missing");
   await expect(status(page)).toHaveAttribute("data-lifecycle", "idle");
 });
@@ -211,4 +219,15 @@ test("paycheck choices prevent an overlapping election and fractional cents", as
   await paycheck.getByLabel("Withholding per paycheck", { exact: true }).fill("1.001");
   await expect(paycheck.getByLabel("Withholding per paycheck", { exact: true })).toHaveAttribute("aria-invalid", "true");
   await expect(paycheck.getByText("Save accepted paycheck evidence")).toBeDisabled();
+  const amount = paycheck.getByLabel("Withholding per paycheck", { exact: true });
+  await amount.fill(" $1,200.01 ");
+  await paycheck.getByText("Use normalized value", { exact: true }).click();
+  await expect(amount).toHaveValue("1200.01");
+  await expect(amount).toHaveAttribute("aria-invalid", "false");
+  await paycheck.getByLabel("Withholding method", { exact: true }).selectOption("percent_gross");
+  await amount.fill("100.01%");
+  await expect(amount).toHaveAttribute("aria-invalid", "true");
+  await amount.fill("0");
+  await expect(amount).toHaveAttribute("aria-invalid", "false");
+  await expect(paycheck.getByLabel("Confirm paycheck evidence", { exact: true })).not.toBeChecked();
 });

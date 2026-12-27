@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { groups, type RecoveryAction, type RecoveryIssue } from "./forecastRecovery.js";
@@ -30,7 +30,7 @@ function RecoveryButton({ action, draft, act }: HelpProps & { action: RecoveryAc
 export function Correction({ issue, draft, act, priority = false }: HelpProps & { issue: RecoveryIssue; priority?: boolean }) {
   return <div className={priority ? "calm-blocker" : "recovery-row"} role={priority ? "alert" : undefined} aria-label={priority ? "Priority correction" : undefined}>
     <p><strong>{issue.problem}</strong> {issue.remedy}</p>
-    {issue.action && <RecoveryButton draft={draft} act={act} action={issue.action} />}
+    {issue.action && <RecoveryButton key={issue.action.kind} draft={draft} act={act} action={issue.action} />}
   </div>;
 }
 
@@ -46,11 +46,14 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
 }) {
   const [expanded, setExpanded] = useState(false);
   const [limit, setLimit] = useState(10);
+  // A committed correction invalidates the old list. Cancelling a drawer
+  // preserves the draft, its disclosure and the original keyboard target.
+  const close = () => { setExpanded(false); setLimit(10); };
+  useLayoutEffect(close, [draft]);
   const first = items[0];
   const open = expanded && !!first;
   const partial = !blocked && !pending && first;
   const title = blocked ? "Forecast needs attention" : pending ? "Updating forecast" : first ? "Partial forecast" : "";
-  const close = () => { setExpanded(false); setLimit(10); };
   return <>
     <div className="forecast-tools">
     <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (blocked ? ' attention' : '')} aria-label="Forecast recovery" role="region">

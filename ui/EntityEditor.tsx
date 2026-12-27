@@ -6,7 +6,7 @@ import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPerson
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
 import { PercentageInput } from "./forecast/PercentageInput.js";
 import { GuidedFields } from "./authoring/GuidedFields.js";
-import { FieldShell, RepairSummary, focusRepair } from "./authoring/FieldShell.js";
+import { FieldShell, RepairSummary, captureEditorReturn, focusRepair } from "./authoring/FieldShell.js";
 import { fieldProblem, effectiveAnnualReturnProblem, type FinancialField } from "./authoring/fieldContract.js";
 import { entityField } from "./authoring/fieldContract.js";
 import { authoringFailure } from "./authoring/contributionChoices.js";
@@ -231,12 +231,12 @@ function ObjectEditor({
   }, [repairTarget]);
   useEffect(() => {
     if (!editingId) return;
-    const opener = document.activeElement as HTMLElement | null;
+    const restoreFocus = captureEditorReturn();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previousOverflow;
-      if (opener?.isConnected) opener.focus();
+      restoreFocus();
     };
   }, [editingId]);
   useEffect(() => {

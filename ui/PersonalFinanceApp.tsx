@@ -2349,16 +2349,18 @@ function PaycheckAuthoring({ draft, setDraft }: { draft: PersonalDraft; setDraft
   const [editing, setEditing] = useState<string>();
   const salary = salaries.find(item => item.income_id === incomeId);
   const saved = useMemo(() => { try { return { plans: durablePayrollWithholding(draft), error: "" }; } catch (failure) { return { plans: [], error: failure instanceof Error ? failure.message : "Review payroll evidence." }; } }, [draft]);
-  const others = saved.plans.filter(plan => plan.incomeId === incomeId && plan.id !== editing);
+  const others = saved.plans.filter(plan => plan.incomeId === incomeId.toLowerCase() && plan.id !== editing);
   const banks = paymentAccounts(draft).filter(account => account.currency === "USD" &&
-    others.every(plan => account.account_id === plan.depositAccountId));
+    others.every(plan => String(account.account_id).toLowerCase() === plan.depositAccountId));
   const overlap = start && jurisdiction && others.some(plan => plan.jurisdiction === jurisdiction &&
     (!plan.end || start < plan.end.slice(0, 10)) && (!end || plan.start.slice(0, 10) < end));
   const dateProblem = start && end && end <= start ? "End the election after its start date." :
     overlap ? "These dates overlap a saved election for this salary and jurisdiction. Edit that election or choose a separate period." : undefined;
-  const amountProblem = amount && (method === "fixed" ? !normalizePersonalInput(amount, "money", "USD").ok ||
-    compareDecimal(amount, "0") === -1 : compareDecimal(amount, "0") === -1 || compareDecimal(amount, "100") === 1)
-    ? "Use nonnegative exact cents or a percentage from 0 to 100." : undefined;
+  const parsed = normalizePersonalInput(amount, method === "fixed" ? "money" : "percent", "USD");
+  const amountProblem = !amount ? undefined : !parsed.ok ? parsed.reason :
+    compareDecimal(parsed.canonical, "0") === -1 || (method === "percent_gross" && compareDecimal(parsed.canonical, "100") === 1)
+      ? "Use nonnegative exact cents or a percentage from 0 to 100."
+      : parsed.canonical !== amount ? "Check the preview and use the normalized value before confirming." : undefined;
   const field = (label: string, binding: string, format: "text" | "date" | "money" | "choice" | "percent", unit: string) => ({ ...financialField("setupIncome"), label, format, unit, example: format === "date" ? "2026-01-01" : format === "money" ? "300.00" : "Recorded paycheck evidence", semanticFamily: "income.pay_contract", semanticBinding: `payroll-withholding/v1:${binding}`, semanticScope: `Income ${incomeId || "not selected"}; ${start || "start required"} through ${end || "open end"}`, source: "User-confirmed paycheck or employer election", description: "Source-bound monthly paycheck evidence; no rate or legal withholding amount is inferred.", why: "Reconciles gross income, withheld tax credits and the actual net bank deposit." });
   return <section className="panel" aria-label="Source-bound paycheck withholding"><h2>Paycheck withholding</h2><p>Record each jurisdiction from your paycheck or employer election. The supported monthly gross-salary path deposits net pay and reconciles paid tax credits. Other pay frequencies and net-to-gross reconstruction remain unsupported.</p>
     <FieldShell fieldKey="setupIncome" repairKey="paycheckSalary" presentation={field("Salary source", "income_id", "choice", "income identity")} required><select value={incomeId} onChange={event => { setIncomeId(event.target.value); setAccountId(""); setConfirmed(false); setEditing(undefined); }}><option value="">Choose salary</option>{salaries.map(income => <option key={String(income.income_id)} value={String(income.income_id)}>{String(income.source)} · {referenceLabel(draft, "Person", String(income.owner_id))}</option>)}</select></FieldShell>
