@@ -119,7 +119,7 @@ import { TaxSettlementControls } from "./forecast/TaxSettlementControls.js";
 import { FieldHelp, PercentageInput } from "./forecast/PercentageInput.js";
 import { DomainMechanicsPanel } from "./forecast/DomainMechanicsPanel.js";
 import { PlanningGoals } from "./authoring/PlanningGoals.js";
-import { goals, planningRequests } from "../src/application/planningRequests.js";
+import { fixedLoanPlans, goals, planningRequests, standaloneLoanProfiles } from "../src/application/planningRequests.js";
 import { InsuranceSection, InsuredLifeEvents } from "./authoring/InsuranceSection.js";
 import { objectEntries, objectId, objectLabel, referenceLabel, friendlyText, forecastDiagnosticMessage, groupDiagnostics, isCashFlowPaymentAccount, belongsToNetWorthSection, entitySummary, formatExactMoney, percentageToRate, rateToPercentage, type NetWorthSection } from "./entityPresentation.js";
 import { calculationFingerprint } from "../src/application/interactiveForecast.js";
@@ -703,7 +703,18 @@ export function PersonalFinanceApp() {
       return;
     }
     setRunSettingsError("");
+    let consumerProfiles: ReturnType<typeof standaloneLoanProfiles> = [];
     if (scope === "liabilities") {
+      try { consumerProfiles = standaloneLoanProfiles(draft); }
+      catch (error) {
+        setRunSettingsError(error instanceof Error ? error.message : "Review the fixed loan schedules.");
+        return;
+      }
+      if (consumerProfiles.length && !liabilityConfig.ownerId) {
+        setRunSettingsError("Choose the debt owner for this report.");
+        focusRepair(document.querySelector<HTMLElement>('[data-repair="debtOwner"]'));
+        return;
+      }
       for (const [liabilityId, profile] of Object.entries(
         liabilityConfig.profiles,
       ) as [string, LiabilitySessionProfile][]) {
@@ -746,7 +757,7 @@ export function PersonalFinanceApp() {
               ...(liabilityConfig.ownerId
                 ? { executionOwnerId: liabilityConfig.ownerId }
                 : {}),
-              liabilityExecutionProfiles: (
+              liabilityExecutionProfiles: [...consumerProfiles, ...(
                 Object.entries(liabilityConfig.profiles) as [
                   string,
                   LiabilitySessionProfile,
@@ -759,7 +770,7 @@ export function PersonalFinanceApp() {
                 fundingAccountId: profile.fundingAccountId,
                 settlementPriority: Number(profile.settlementPriority),
                 openingContractStatus: "current" as const,
-              })),
+              }))],
             };
     standalone.controller.run(
       draft,
@@ -2096,10 +2107,11 @@ function LiabilityExecutionControls({
   return (
 <GuidedFields scope="mortgages" aliases={{ "Execution owner": "debtOwner", "Funding account": "mortgageFunding" }} required={["debtOwner", "paymentAnchor", "totalPayments", "mortgageFunding", "settlementPriority"]}>
     <section className="panel controls">
-      <h2>Mortgage terms & funding</h2>
-      <p className="muted">
+      <h2>{!mortgages.length ? "Debt owner" : "Mortgage terms & funding"}</h2>
+      {fixedLoanPlans(draft).length > 0 && <p>The debt report uses saved auto and student schedules. Choose the person for this report and complete any mortgage terms below.</p>}
+      {!!mortgages.length && <p className="muted">
         Choose the debt owner and enter the mortgage contract terms. These session choices tell the forecast which bank pays each mortgage; they do not change your saved debt.
-      </p>
+      </p>}
       {!liabilityConfig.ownerId && people.length === 1 && <button type="button" onClick={() => setLiabilityConfig(previous => ({ ...previous, ownerId: objectId("Person", people[0]!) }))}>Accept named debt execution owner · {objectLabel("Person", people[0]!)}</button>}
       <label>
         Execution owner
@@ -2278,7 +2290,7 @@ function DebtExecutionPanel({
       <PageHead
         eyebrow="Net Worth · Debt"
         title="Debt schedule and funding"
-        text="Review loan balances, scheduled payments, and the bank account paying each mortgage."
+        text="Review scheduled payments from opening cash. This separate report excludes paychecks and spending."
       />
       <LiabilityExecutionControls
         draft={draft}
@@ -2289,7 +2301,7 @@ function DebtExecutionPanel({
       />
       <FinancialSection title="Extra mortgage payments & refinancing"><DomainMechanicsPanel scope="mortgage" draft={draft} setDraft={setDraft} /></FinancialSection>
       <section className="panel">
-        <button className="primary" onClick={run}>
+        <button id="debt-report" className="primary" onClick={run}>
           Run liability forecast
         </button>
         {error && (
@@ -3984,6 +3996,7 @@ function ForecastVisual({ forecast, draft }: { forecast: PersonalForecastReadMod
             <caption>Detailed liability forecast</caption>
             <thead>
               <tr>
+                <th>Loan</th>
                 <th>Scheduled</th>
                 <th>Opening principal</th>
                 <th>Interest</th>
@@ -4000,6 +4013,7 @@ function ForecastVisual({ forecast, draft }: { forecast: PersonalForecastReadMod
             <tbody>
               {rows.map((item) => (
                 <tr key={`${item.loanId}:${item.scheduledAt}`}>
+                  <td>{referenceLabel(draft, "Liability", item.liabilityId)}</td>
                   <td>{item.scheduledAt.slice(0, 10)}</td>
                   <td>{item.openingPrincipal.display}</td>
                   <td>{item.currentInterestExpense.display}</td>

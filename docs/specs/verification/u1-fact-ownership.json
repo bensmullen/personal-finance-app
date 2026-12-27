@@ -110,6 +110,18 @@
       "delivery_gate": "U1"
     },
     {
+      "id": "debt.fixed_loan_schedule",
+      "label": "Modeled fixed auto and student loan payments",
+      "kind": "decision",
+      "owner_surface": "Debt",
+      "semantic_scope": "liability + payment schedule + optional dated extra principal",
+      "canonical_authority": "FixedLoanPlan → isolated liability execution profile",
+      "derives_from": [],
+      "read_only_surfaces": ["Standalone debt report"],
+      "resolution_policy": "Use the recorded fixed loan and original term. Reuse the maturity date when present. Isolated opening cash only. Current Plan service requires lender and BANK originals.",
+      "delivery_gate": "U1"
+    },
+    {
       "id": "plan.debt_request",
       "label": "Loan or card service request",
       "kind": "decision",

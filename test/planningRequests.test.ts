@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { createGoldenHouseholdDraft, addPersonalObject } from "../src/application/personalMvp.js";
+import { createGoldenHouseholdDraft, addPersonalObject, runPersonalForecast } from "../src/application/personalMvp.js";
 import { exportPersonalModelJson, importPersonalModelJson } from "../src/application/modelPortability.js";
-import { completeTreasuryOpening, correctCoverage, requestContext, changeRequest, reopenCoverage, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, type Request } from "../src/application/planningRequests.js";
+import { completeTreasuryOpening, correctCoverage, requestContext, changeRequest, reopenCoverage, planningRequests, requestProblems, requestQuestions, requestStatus, recordCoverage, standaloneLoanProfiles, type Request } from "../src/application/planningRequests.js";
 import { objects } from "../src/application/compiler/shared.js";
 import { modeledPayrollKey } from "../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 
@@ -13,6 +13,28 @@ const date = "2026-02-01";
 const election: Request = { id, goal: "medicare", answers: { person, date, kind: "enrolled", part: "B", amount: "0" } };
 
 describe("Source requests never supply posting authority", () => {
+  it.each(["auto", "student"])("uses a saved %s schedule only in the isolated loan forecast", liability_type => {
+    const loan = "ed940001-0000-4000-8000-000000000002";
+    const draft = addPersonalObject({ ...model, objects: { ...model.objects, Liability: [] } }, "Liability", loan, {
+      name: "Fixed loan", owner_id: person, liability_type, rate_type: "fixed", payment_frequency: "monthly",
+      principal: "1000", current_balance: "1000", interest_rate: "0", origination_date: "2026-01-01", maturity_date: "2026-02-15" });
+    const plan: Request = { id, goal: "loan", answers: { loan, date: "2026-01-15", bank, priority: "1", amount: "0.01", extraDate: "2026-01-15" } };
+    expect(() => changeRequest(draft, { ...plan, answers: { ...plan.answers, extraDate: "2026-01-16" } })).toThrow(/scheduled/);
+    const saved = importPersonalModelJson(exportPersonalModelJson(changeRequest(draft, plan)));
+    expect(planningRequests(saved)).toEqual([]);
+    expect(() => changeRequest(saved, { ...plan, id: "ed940001-0000-4000-8000-000000000003" })).toThrow(/existing/);
+    const liabilityExecutionProfiles = standaloneLoanProfiles(saved);
+    expect(liabilityExecutionProfiles).toMatchObject([{ totalPayments: 2, fundingAccountId: bank, settlementPriority: 1 }]);
+    const result = runPersonalForecast(saved, { scope: "liabilities", asOf: "2026-01-01", simulationStart: "2026-01-01",
+      simulationEnd: "2026-03-01", dataCutoff: "2026-01-01", baseCurrency: "USD", months: 2, executionOwnerId: person,
+      sameInstantCashFlowOrder: "income_before_expense", liabilityExecutionProfiles });
+    expect(result).toMatchObject({ status: "completed", actualHistoryAvailable: false, liabilityOccurrences: [
+      { scheduledPrincipalPaid: { exact: "500" }, extraPrincipalPaid: { exact: "0.01" }, endingPrincipal: { exact: "499.99" } },
+      { scheduledPrincipalPaid: { exact: "499.99" }, endingPrincipal: { exact: "0" } },
+    ] });
+    expect(standaloneLoanProfiles(changeRequest(saved, plan, true))).toEqual([]);
+    expect(saved.objects.Transaction).toBeUndefined();
+  });
   it("preserves zero, unknown and no election without publishing or retaining incompatible answers", () => {
     const saved = changeRequest(model, election);
     expect(modeledPayrollKey(saved)).not.toBe(modeledPayrollKey(model));
