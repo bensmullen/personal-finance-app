@@ -1,15 +1,21 @@
 import { expect, it } from "vitest";
+import { compileHouseholdTax } from "../../../../src/application/compiler/tax.js";
+import { objects } from "../../../../src/application/compiler/shared.js";
 import { createHouseholdForecastRequest, restoreHouseholdForecastEvidence,
   runPersonalHouseholdForecast, type HouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
 import { registerHouseholdSourceSetPublisher, type HouseholdOriginalSourceSet } from "../../../../src/application/householdSourceSelection.js";
-import { householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { boundedEvidencePoints, householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { domainId } from "../../../../src/identity/index.js";
 import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
+import { taxBalanceIds } from "../../../../src/simulation/tax/contracts.js";
 import { instant } from "../../../../src/time/index.js";
 import { money } from "../../../../src/values/index.js";
-import { ordinaryHouseholdModel } from "../retirementCash/fundedScenario.js";
+import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import { ordinaryHouseholdModel, publishOrdinaryWithdrawal, sources } from "../retirementCash/fundedScenario.js";
+import { fixture, uuid } from "../retirementCash/scenario.js";
 import { backdoorModel } from "../retirementLifecycle/conversionFixture.js";
 import { bank, cashBooks, educationCashAfterRothModel, roth, rothBooks, source } from "../retirementLifecycle/educationFixture.js";
 import { accountId, books, workplaceModel } from "../retirementLifecycle/workplaceFixture.js";
@@ -39,7 +45,7 @@ function runSelected(publisherId: string, model: PortableModelEnvelope, publishe
   const independent = reference({ compiled: restored.replay.kernel.executable, runContext: restored.replay.runContext });
   expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(independent.state));
   expect(canonicalSerialize(actual.periods[0]!.transactions)).toBe(canonicalSerialize(independent.periods[0]!.transactions));
-  return { actual, forecast };
+  return { actual, forecast, request };
 }
 
 it("admits the established workplace deposit and preserves its restricted account", () => {
@@ -70,6 +76,67 @@ it("releases the existing funded IRA original as one occurrence with no recurrin
   expect(actual.state.accounts[selection.sourceAccountId]?.cash.toJSON()).toEqual(money("502.37").toJSON());
   expect(actual.state.accounts[selection.destinationAccountId]?.cash.toJSON()).toEqual(money("677.82").toJSON());
   expect(Object.values(actual.state.retirementDistributionAllocations ?? {})).toMatchObject([{ rmdSatisfaction: "not_applied" }]);
+});
+
+it("admits a second member through the ordinary IRA cash source and withholds selected evidence after revocation", () => {
+  const { model: single, request: published } = ordinaryHouseholdModel();
+  const first = published.compiler.retirementCashSource!;
+  const recipient = domainId("person", uuid(713));
+  const f = fixture();
+  const { selection, raw } = publishOrdinaryWithdrawal({ ...f, context: { ...f.context, scenarioId: first.scenarioId } },
+    "second-member-ordinary", { identities: {
+      household: first.householdId, person: recipient, ira: first.sourceAccountId, bank: first.destinationAccountId,
+    } });
+  const model: PortableModelEnvelope = { ...single, objects: { ...single.objects,
+    Person: [...single.objects.Person!, { ...objects(single, "Person")[0]!, person_id: recipient, name: "Second synthetic member" }],
+    Household: [{ ...objects(single, "Household")[0]!, members: [first.personId, recipient] }],
+    Account: objects(single, "Account").map(account => account.account_id === first.sourceAccountId
+      ? { ...account, owner_id: recipient } : account),
+  } };
+  try {
+    const { actual, forecast, request } = runSelected("test-second-member-ira", model, published, { retirementCashSource: selection });
+    expect(actual.state.accounts[selection.sourceAccountId]).toMatchObject({ ownerId: recipient, cash: money("502.37") });
+    expect(actual.state.accounts[selection.destinationAccountId]?.cash).toEqual(money("677.82"));
+    expect(actual.state.positions[taxBalanceIds("US:FEDERAL", "2026").creditPositionId]?.carryingValue).toEqual(money("19.81"));
+    expect(Object.values(actual.state.retirementDistributionAllocations ?? {})).toMatchObject([
+      { gross: money("497.63"), netBank: money("477.82"), rmdSatisfaction: "not_applied", tax: "incomplete" },
+    ]);
+    const wrongOwner = { ...model, objects: { ...model.objects, Account: single.objects.Account! } };
+    expect(runPersonalHouseholdForecast(wrongOwner, request)).toMatchObject({ status: "unavailable",
+      diagnostics: [expect.objectContaining({ code: "RETIREMENT_CASH_OPENING_INVALID" })] });
+    expect(runPersonalHouseholdForecast(model, { ...request, dataCutoff: "2026-06-14" })).toMatchObject({ status: "unavailable",
+      diagnostics: [expect.objectContaining({ code: "RETIREMENT_SCOPE_MISMATCH" })] });
+    expect(runPersonalHouseholdForecast(model, { ...request, runIdentity: uuid(714) })).toMatchObject({ status: "unavailable",
+      diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_SOURCE_RUN_MISMATCH" })] });
+    const choice = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
+    const { points, basis } = boundedEvidencePoints(forecast, choice);
+    const message = { ...choice, requestId: 1, points,
+      fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { model, basis } };
+    expect(executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }).outcome).toBe("result");
+    let revoked = false;
+    const denied = executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }, progress => {
+      if (progress.outcome === "progress" && progress.phase === "projected") {
+        revoked = true;
+        sources.delete(raw.sourceId);
+      }
+    });
+    expect(revoked).toBe(true);
+    expect(denied.outcome).toBe("error");
+    expect(denied).not.toHaveProperty("detail");
+    expect(runPersonalHouseholdForecast(model, request)).toMatchObject({ status: "unavailable",
+      diagnostics: [expect.objectContaining({ code: "RETIREMENT_SOURCE_UNAVAILABLE" })] });
+  } finally { sources.delete(raw.sourceId); }
+}, 30_000);
+
+it("requires annual close before final tax settlement while permitting an in-year estimated payment", () => {
+  const { model } = ordinaryHouseholdModel();
+  const at = instant("2026-12-31T23:59:59.998Z");
+  const payments = [{ id: "estimated", jurisdiction: "US:FEDERAL", at, kind: "estimated" as const, amount: money("0.01") }];
+  const final = { id: "close-2026", jurisdiction: "US:FEDERAL", taxYear: "2026", at };
+  expect(compileHouseholdTax(model, { payments, settlements: [final] })).toMatchObject({ status: "invalid_model",
+    diagnostics: [expect.objectContaining({ message: expect.stringContaining("cannot precede its annual close") })] });
+  expect(compileHouseholdTax(model, { payments, settlements: [{ ...final, at: instant("2026-12-31T23:59:59.999Z") }] }))
+    .toMatchObject({ status: "compiled", value: { payments } });
 });
 
 it("replays 529 withdrawal and trustee transfer against one plan balance and basis", () => {

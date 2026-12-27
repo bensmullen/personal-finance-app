@@ -268,7 +268,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     return invalid("IRA_MOVEMENT_SELECTION_MISMATCH", "A nondeductible regular contribution requires its own selection, separate from the conversion or rollover.");
   const lifecycleMembers = [...educationMembers, ...workplace.map(selection => selection.personId),
     ...(conversion === undefined ? [] : [conversion.personId]), ...(regularIra === undefined ? [] : [regularIra.personId]),
-    ...(closeout === undefined ? [] : [closeout.personId])];
+    ...(closeout === undefined ? [] : [closeout.personId]),
+    ...(request.retirementCashSource === undefined ? [] : [request.retirementCashSource.personId])];
   const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
     .map(accountId => ({ ownerId: identity.ownerId, accountId, accountType: "529" as const })));
   const closeoutAccounts = closeout === undefined ? [] : objects(model, "Account").flatMap(account => {
@@ -292,7 +293,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&
-      request.benefitSources?.mixedMedicare === undefined && !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member) || fixedIncomeMembers.includes(member) || lifecycleMembers.includes(member)))
+      request.benefitSources?.mixedMedicare === undefined && request.retirementCashSource === undefined &&
+      !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member) || fixedIncomeMembers.includes(member) || lifecycleMembers.includes(member)))
     return unsupported([capability("HOUSEHOLD_MULTI_MEMBER_UNSUPPORTED", "Multiple members require the supported spouse-family HSA contract or independently selected member source scope.", "household_projection", "Household", scope.value.householdId, "members")]);
   const firstBoundary = request.investments ?? request.liabilities ?? request.cashFlow;
   if (firstBoundary === undefined) return invalid("HOUSEHOLD_PROJECTION_EMPTY", "A household projection requires at least one execution boundary.");
