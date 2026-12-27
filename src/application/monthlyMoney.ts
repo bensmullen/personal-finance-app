@@ -79,7 +79,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, healthRows, treasury, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, cashAtClose, healthRows, treasury, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -87,6 +87,9 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   let payrollFsa = Money.zero(currency);
   let aftertaxPremium = Money.zero(currency);
   let benefitWithholding = Money.zero(currency), medicareDeduction = Money.zero(currency);
+  const cashMovements = new Map<string, Money>();
+  const modeledPayments: { id: string; scheduleId: string; date: string; from: string; to?: string;
+    amount: string; net?: string; withheld?: string }[] = [];
   const modeledPensions: { id: string; personId: string; incomeId: string; bank: string; amount: string }[] = [];
   const benefits: { readonly id: string; readonly family: "ssa" | "pension"; readonly personId: string; readonly gross: string;
     readonly net: string; readonly withholding: string; readonly medicare: string }[] = [];
@@ -133,6 +136,20 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const scheduleId = tx.traceRefs?.find(ref => ref.traceId.startsWith("compiler:canonical:ForecastSchedule:"))?.traceId.split(":").at(-1);
+    if (scheduleId) {
+      const sent = tx.legs.find(leg => leg.type === "cash" && leg.posting === "credit");
+      if (sent?.type !== "cash") throw new Error("Missing modeled cash source.");
+      const payment = { id: tx.id, scheduleId, date: tx.date.slice(0, 10), from: String(sent.accountId), amount: sent.amount.amount.toString() };
+      if (tx.type === "modeled_withdrawal") {
+        const received = tx.legs.find(leg => leg.type === "cash" && leg.posting === "debit");
+        const credit = tx.legs.find(leg => leg.type === "asset" && leg.posting === "debit" &&
+          leg.entityId === taxBalanceIds("US:FEDERAL", tx.date.slice(0, 4)).creditPositionId)?.amount ?? Money.zero(currency);
+        if (received?.type !== "cash" || !sent.amount.equals(received.amount.plus(credit)))
+          throw new Error("Modeled withdrawal does not reconcile.");
+        modeledPayments.push({ ...payment, to: String(received.accountId), net: received.amount.amount.toString(), withheld: credit.amount.toString() });
+      } else if (tx.type === "insurance_premium") modeledPayments.push(payment);
+    }
     const debt = consumerDebtFor(tx);
     const fsaRole = fsaRoleFor(tx);
     const fsaPayrollExpense = fsaPayrollFor(tx);
@@ -249,7 +266,9 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     for (const [index, leg] of tx.legs.entries()) {
       if (leg.type === "cash") {
         cashChange = leg.posting === "debit" ? cashChange.plus(leg.amount) : cashChange.minus(leg.amount);
-        const internalTransfer = retirement !== undefined || tx.legs.every(item => item.type === "cash") &&
+        const change = cashMovements.get(leg.accountId) ?? Money.zero(currency);
+        cashMovements.set(leg.accountId, leg.posting === "debit" ? change.plus(leg.amount) : change.minus(leg.amount));
+        const internalTransfer = tx.type === "modeled_withdrawal" || retirement !== undefined || tx.legs.every(item => item.type === "cash") &&
           tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
         if (leg.posting === "debit" && fsaRole === "settlement") {
           medicalReimbursed = medicalReimbursed.plus(leg.amount);
@@ -279,7 +298,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
             aftertaxPremium = aftertaxPremium.plus(leg.amount);
             addUse("living", "Health insurance premiums paid", id, leg.amount, { accountIds });
           } else if (tx.type === "expense_settlement") addUse("living", String(expense?.category ?? "Living costs"), id, leg.amount, { accountIds, expenseIds: expense ? [String(expense.expense_id)] : [] });
-          else if (tx.type === "insurance_premium") addUse("living", typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
+          else if (tx.type === "insurance_premium") addUse("living", scheduleId ? "Modeled health premium" : typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
           else if (tx.type === "investment_purchase" || tx.type === "purchase" && holdings.length > 0) addUse(purchase?.contribution?.character.endsWith("_ira") ? "ira" : "brokerage",
             purchase?.contribution?.character.endsWith("_ira") ? "IRA contribution" : "Brokerage investment", id, leg.amount, { accountIds, holdingIds: holdings });
           else if (tx.type.includes("tax")) addUse("tax", "Tax cash payment", id, leg.amount, { accountIds });
@@ -321,6 +340,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
         label: debtPaymentLabel ?? (fsaRole === "original" ? "Medical expenses paid"
+          : scheduleId ? tx.type === "modeled_withdrawal" ? "Modeled retirement withdrawal" : "Modeled health premium"
           : retirement !== undefined ? "Retirement cash distribution" : tx.type === "education_529_institution_settlement" ? "529 tuition payment"
           : education !== undefined ? "529 cash movement"
           : tx.type === "ira_roth_conversion_direct" ? "Direct Roth conversion"
@@ -403,6 +423,11 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
+    ...(modeledPayments.length ? { modeledPayments } : {}),
+    accountChanges: [...cashMovements].flatMap(([id, change]) => {
+      const close = cashAtClose(periods[0]!, id);
+      return close ? [{ id, before: close.minus(change).amount.toString(), after: close.amount.toString() }] : [];
+    }),
     ...(modeledPensions.length ? { modeledPensions } : {}),
     ...(benefits.length ? { benefits, benefitWithholding: benefitWithholding.amount.toString(), medicareDeduction: medicareDeduction.amount.toString() } : {}),
     ...(retirementDistributions.length || hasBoundRetirementCash(executable) ? { retirementDistributions } : {}),

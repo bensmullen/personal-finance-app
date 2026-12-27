@@ -4,6 +4,7 @@ import { clickFinancialDestination, navigateOwner, saveCurrentModel } from "./na
 // Capture the real mobile viewport on both sides of the scroll, including
 // the fixed navigation. A tall element screenshot would paint it over content.
 async function reviewEvidence(page: Page, name: string, info: import("@playwright/test").TestInfo) {
+  await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
   const section = page.locator(".planning-goals");
   const action = section.locator(".controls button.primary").first();
   await expect(action).toBeVisible();
@@ -59,6 +60,7 @@ for (const width of [1440, 390]) test.describe("Plan benefits at " + width, () =
     await section.getByLabel("Quote date", { exact: true }).fill("2026-01-01");
     await section.getByText("Review request", { exact: true }).click();
     await expect(amount).toBeFocused();
+    await page.screenshot({ path: info.outputPath("correction-full.png"), fullPage: true });
     await amount.fill("1000.01");
     await section.getByText("Review request", { exact: true }).click();
     await section.getByRole("button", { name: "Back", exact: true }).click();
@@ -136,6 +138,7 @@ test("monthly pension assumption reaches the forecast journal without creating a
   await expect(disclosure).toContainText("Modeled pension", { timeout: 75_000 });
   await expect(disclosure).toContainText("123.45 USD to Everyday checking");
   await expect(disclosure).toContainText("No verified award");
+  await page.screenshot({ path: info.outputPath("pension-cash-full.png"), fullPage: true });
   await disclosure.locator(".source-month").screenshot({ path: info.outputPath("pension-result.png") });
   await reloadPlan(page);
   await clickFinancialDestination(page, "Planning");
@@ -177,7 +180,8 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     await importDraft(page, model);
     const visit = () => area === "Cash" ? navigateOwner(page, "Money", "Insurance & coverage") : clickFinancialDestination(page, area);
     await visit();
-    const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
+  const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     const task = section.getByRole("button", { name: goal, exact: true });
     if (width === 390) await task.tap();
@@ -266,6 +270,7 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     await amount.fill("0.001");
     await action("Review policy changes").click();
     await expect(amount).toBeFocused();
+    await page.screenshot({ path: info.outputPath("correction-full.png"), fullPage: true });
     await expect(section.locator(".repair-summary")).toContainText("two decimal places");
     await action("Cancel").click();
     await policy.locator(":scope > summary").click();
@@ -310,7 +315,8 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
     });
     await importDraft(page, model);
     await clickFinancialDestination(page, "Debt");
-    const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
+  const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     await section.getByText("Model fixed auto or student payments").click();
     await section.getByLabel("First contractual payment", { exact: true }).fill("2026-01-15");
@@ -350,7 +356,8 @@ for (const width of [1440, 390]) test.describe("Linked planning at " + width, ()
       amount: "612.08", frequency: "monthly", start_date: "2026-09-01", payment_account_id: family.checking });
     await importDraft(page, model);
     await clickFinancialDestination(page, "Investing");
-    const section = page.locator(".planning-goals");
+    await page.screenshot({ path: info.outputPath(name + "-full.png"), fullPage: true });
+  const section = page.locator(".planning-goals");
     await section.getByText("What would you like to plan?").click();
     await section.getByText("Use 529 savings", { exact: true }).click();
     const purpose = section.getByLabel("What is the money for?", { exact: true });

@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { forecastSchedules } from "../../src/application/compiler/forecastSchedules.js";
 import { goals, planningRequests, requestQuestions, requestStatus } from "../../src/application/planningRequests.js";
 import { isPositiveMonthlyMoney } from "../../src/application/monthlyMoney.js";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
@@ -40,7 +41,9 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
   const matching = points.find(value => value.periodStart.slice(0, 7) === requested);
   const requests = planningRequests(draft).filter(row => (mode === "debt") === (row.goal === "debt") &&
     (row.answers.start || row.answers.date)?.slice(0, 7) === requested);
-  const point = matching ?? (requests.length ? undefined : points[0]);
+  const scheduled = mode === "paycheck" && requested && forecastSchedules(draft).some(({ answers }) =>
+    answers.date?.slice(0, 7) === requested || answers.repeat === "monthly" && answers.date! < requested && answers.end! > requested);
+  const point = matching ?? (requests.length || scheduled ? undefined : points[0]);
   const debtDetails = mode === "debt" && objectEntries(draft, "Liability").some(row =>
     ["auto", "student", "credit_card", "heloc"].includes(String(row.liability_type)));
   const debtTitle = debtDetails ? "Monthly debt payments" : "Monthly mortgage payments";
@@ -80,6 +83,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
       <CalmDisclosure title="Selected month dates and evidence"><p>Household forecast · {point.periodStart} to {point.periodEnd} (exclusive). This monthly comparison does not establish annual funding coverage.</p><button type="button" onClick={inspect}>Refresh selected month</button></CalmDisclosure>
       </Evidence>
       {!detail && !error && <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} />}
+      {scheduled && detail && !detail.modeledPayments?.length && <p role="status">No estimated payment appeared this month. Check the dates, available cash and forecast status.</p>}
       {error && <><p role="alert">{error}</p><button type="button" onClick={inspect}>Retry selected month</button><button type="button" onClick={setup}>Review forecast setup</button></>}
       {detail && <>
         {mode !== "spending" && <Evidence><SourceActivity draft={draft} point={point} detail={detail} debt={mode === "debt"} /></Evidence>}

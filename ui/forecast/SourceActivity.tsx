@@ -25,6 +25,15 @@ export function SourceActivity({ draft, point, detail: d, debt }: {
     {d.receipts.filter(row => row.label === "HELOC draw").map(row => <p key={row.id}>HELOC draw · {money(row.amount)} to {account(row.accountId)} · borrowed money</p>)}
   </div>;
   return <div className="source-month">
+    {d.modeledPayments?.map(row => <article key={row.id}>
+      <h3>{row.to ? "Modeled retirement withdrawal" : "Modeled health premium"} · {row.date}</h3>
+      <p>{money(row.amount)} from {account(row.from)}{row.to && <> · {account(row.to)} receives {money(row.net!)} · estimated federal withholding {money(row.withheld!)}</>}</p>
+      <small>{row.to ? "This moves existing cash. Tax treatment is incomplete. No RMD credit." : "After-tax budget only. Coverage is unverified."}</small>
+    </article>)}
+    {d.accountChanges?.length > 0 && <details><summary>Cash by account · start to end of month</summary>
+      <p>Includes all movements this month. Retirement cash remains restricted until withdrawn.</p>
+      {d.accountChanges.map(row => <p key={row.id}>{account(row.id)} · {money(row.before)} → {money(row.after)}</p>)}
+    </details>}
     {d.modeledPensions?.map(row => <p key={row.id}>Modeled pension · {referenceLabel(draft, "Person|Household", row.personId)} · {referenceLabel(draft, "Income", row.incomeId)} · {money(row.amount)} to {account(row.bank)}. No verified award or withholding.</p>)}
     {d.benefits?.map(row => <p key={row.id}>{person(row.personId)} · {row.family === "ssa" ? "Social Security" : "Pension"} · gross {money(row.gross)} · withheld {money(row.withholding)}{row.family === "ssa" && " · Medicare " + money(row.medicare)} · deposited {money(row.net)}</p>)}
     {d.retirementDistributions?.map(row => <p key={row.id}>{person(row.personId)} · {account(row.sourceAccountId)} withdrawal {money(row.gross)} · tax withheld {money(row.withholding)} · {account(row.destinationAccountId)} received {money(row.net)}. No RMD credit.</p>)}

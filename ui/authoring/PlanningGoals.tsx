@@ -2,7 +2,8 @@
 
 import * as React from "react";
 import { useRef, useState } from "react";
-import { applicableAnswers, changeRequest, correctCoverage, coverageRequest, reopenCoverage, fixedLoanPlans, goals, planningRequests, recordCoverage, requestFamily,
+import { forecastSchedules } from "../../src/application/compiler/forecastSchedules.js";
+import { isSchedule, applicableAnswers, changeRequest, correctCoverage, coverageRequest, reopenCoverage, fixedLoanPlans, goals, planningRequests, recordCoverage, requestFamily,
   requestContext, requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
 import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
@@ -18,6 +19,8 @@ type Props = {
 };
 const titles = { Planning: "Plan retirement income", Investing: "Save or move money", Cash: "Plan health costs", Debt: "Loans, cards & credit lines" };
 const impact = {
+  draw: "See the net deposit and both account balances in Cash.",
+  premium: "See the bank payment and change in spending in Cash.",
   social: "Look for gross benefits, tax withheld, Medicare and the deposit.",
   pension: "Check the monthly pension, withholding and deposit.",
   withdrawal: "Compare the gross withdrawal with the deposit and tax credit.",
@@ -40,7 +43,7 @@ function RequestField({ question: q, request, error, update }: {
   const field: FinancialField = { key, label: q.label, disclosure: q.advanced ? "advanced" : "common",
     format: q.format, state: q.optional ? "optional" : "required", semanticFamily: requestFamily(goal),
     semanticBinding: q.key, semanticScope: request.id, description: q.help ?? goals[goal][1] + " · " + q.label + ".",
-    why: goals[goal][2], source: q.owner ? "Saved " + q.owner : goal === "loan" ? "Your loan schedule" : "Your planning request",
+    why: goals[goal][2], source: q.owner ? "Saved " + q.owner : isSchedule(goal) ? "Your forecast estimate" : goal === "loan" ? "Your loan schedule" : "Your planning request",
     suggestion: "Only enter information you know.", dependencies: q.owner ? [q.owner] : [],
     unit: q.format === "money" ? "USD" : q.format === "date" ? "Calendar date" : q.owner ? "From this household" : "Your choice",
     example: q.format === "money" ? "125.50" : q.format === "date" ? "2026-03-01" : q.options?.[0]?.label ?? q.label };
@@ -58,6 +61,7 @@ function RequestField({ question: q, request, error, update }: {
 }
 
 function EvidenceGap({ request }: { request: Request }) {
+  if (isSchedule(request.goal)) return <p className="goal-gap"><strong>Forecast only</strong> · {goals[request.goal][2]}</p>;
   if (request.goal === "loan") return <p className="goal-gap">Debt report only · {goals.loan[2]}</p>;
   const unsupported = requestStatus(request.goal, request.answers) === "unsupported";
   const tuition = request.goal === "education" && request.answers.kind === "institution";
@@ -143,6 +147,8 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
   const title = titles[area];
   const review = reviewed === draft;
   const loan = request?.goal === "loan";
+  const scheduled = request && isSchedule(request.goal);
+  const schedules = forecastSchedules(draft).filter(row => goals[row.goal][0] === area);
   const focus = () => requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>("h2")));
   const open = (next?: Request, policy = false) => {
     setEditingPolicy(policy);
@@ -153,7 +159,8 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
       commit(action === "correct" || action === "deletePolicy" ? correctCoverage(draft, row, action === "deletePolicy")
         : action === "policy" ? recordCoverage(draft, row) : changeRequest(draft, row, action === "remove"));
       open();
-      setMessage(row.goal === "loan" ? action === "remove" ? "Schedule removed. The loan is unchanged." : "Schedule saved for the separate debt report." :
+      setMessage(isSchedule(row.goal) ? action === "remove" ? "Estimate removed from your forecast." : "Estimate saved. Check the payment month after recalculation." :
+        row.goal === "loan" ? action === "remove" ? "Schedule removed. The loan is unchanged." : "Schedule saved for the separate debt report." :
         action === "deletePolicy" ? "Health policy removed from this model only." :
         action === "correct" ? "Policy updated. Check that the insurer records still match." :
         action === "policy" ? "Policy recorded. Forecast requires matching insurer evidence." :
@@ -178,7 +185,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         : q.key === "salary" && (owner || answers.person) ? { income_type: "salary", owner_id: (owner || answers.person)! }
         : q.key === "position" && answers.account ? { account_id: answers.account }
         : q.key === "account" ? { ...(onlyPerson ? { owner_id: onlyPerson } : {}),
-            ...(goal === "education" ? { account_type: "529" } : goal === "withdrawal" || goal === "ira" ? { tax_treatment: "tax_deferred" } : {}) }
+            ...(goal === "education" ? { account_type: "529" } : goal === "draw" ? { account_type: "traditional_ira", tax_treatment: "tax_deferred" } : goal === "withdrawal" || goal === "ira" ? { tax_treatment: "tax_deferred" } : {}) }
         : q.key === "holding" ? { investment_type: "bond", quantity: "1" }
         : goal === "loan" && q.key === "loan" ? { rate_type: "fixed", payment_frequency: "monthly" } : {};
       edit(q.owner!, "", defaults);
@@ -201,17 +208,35 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
     {!request ? <>
       <details className="goal-actions">
         <summary>What would you like to plan?</summary>
+        <p className="eyebrow">Change my forecast</p>
         <ModeledChoices area={area} draft={draft} edit={edit} />
+        {(["draw", "premium"] as const).filter(goal => goals[goal][0] === area).map(goal =>
+          <button key={goal} onClick={() => open({ id: crypto.randomUUID(), goal,
+            answers: applicableAnswers(draft, goal, applicableAnswers(draft, goal, {}, true), true) })}>{goals[goal][1]}</button>)}
         {area === "Debt" && <button onClick={() => open({ id: crypto.randomUUID(), goal: "loan",
           answers: applicableAnswers(draft, "loan", {}, true) })}>{goals.loan[1]}</button>}
         <p className="eyebrow">Needs provider records</p>
-        {(Object.keys(goals) as Goal[]).filter(goal => goal !== "loan" && goals[goal][0] === area).map(goal =>
+        {(Object.keys(goals) as Goal[]).filter(goal => !isSchedule(goal) && goal !== "loan" && goals[goal][0] === area).map(goal =>
           <button key={goal} onClick={() => {
             const answers = applicableAnswers(draft, goal, {}, true);
             open({ id: crypto.randomUUID(), goal, answers: applicableAnswers(draft, goal, answers, true) });
           }}>{goals[goal][1]}</button>)}
         {area === "Planning" && <p>Recurring funded required minimum distributions (RMDs) are unsupported. Check your custodian’s records before relying on any withdrawal.</p>}
       </details>
+      {schedules.map(row => <details className="policy-actions" key={row.id}>
+        <summary>{row.goal === "draw" ? "Retirement withdrawal" : "Health premium budget"} · {formatExactMoney(row.answers.amount, "USD")} · {row.answers.repeat} from {row.answers.date}</summary>
+        <AnswersSummary request={row} draft={draft} />
+        <EvidenceGap request={row} />
+        {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked facts changed. Review the estimate before running the forecast.</p>}
+        <div className="controls">
+          {row.answers.date! >= settings.simulationEnd || (row.answers.end ? row.answers.end <= settings.simulationStart : row.answers.date! < settings.simulationStart)
+            ? <button onClick={() => visit("setup")}>Outside forecast · review dates</button>
+            : <button className="primary" onClick={() => visit("cash", (row.answers.date! < settings.simulationStart ? settings.simulationStart : row.answers.date!).slice(0, 7))}>See payment and balances</button>}
+          <button onClick={() => open(row)}>Edit estimate</button>
+          {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of estimate</button>
+            <button onClick={() => setDeleting("")}>Keep estimate</button></> : <button onClick={() => setDeleting(row.id)}>Remove estimate</button>}
+        </div>
+      </details>)}
       {area === "Debt" && fixedLoanPlans(draft).map(plan => <details key={plan.id} className="policy-actions">
         <summary>{referenceLabel(draft, "Liability", plan.answers.loan)} · modeled payment schedule</summary>
         <AnswersSummary draft={draft} request={plan} />
@@ -267,7 +292,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         </div>
       </details>)}
     </> : <>
-      {loan ? <p>{review ? "Review schedule" : "Draft schedule"} · This estimate cannot authorize a bank payment.</p>
+      {scheduled ? <p>{review ? "Review estimate" : "Draft estimate"} · Only confirmed estimates affect the forecast.</p> : loan ? <p>{review ? "Review schedule" : "Draft schedule"} · This estimate cannot authorize a bank payment.</p>
         : editingPolicy ? <p>{review ? "Review policy changes" : "Draft changes"} · Your current policy stays in place until you confirm. A change requires matching insurer records for the forecast.</p>
         : <p>{review ? "Review your request" : "Draft"} · Your answers do not authorize a payment or change forecast amounts.</p>}
       <EvidenceGap request={request} />
@@ -277,6 +302,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         {!loan && paymentDate && (paymentDate < settings.simulationStart || paymentDate >= settings.simulationEnd) &&
           <p role="alert">Outside this forecast. <button onClick={() => visit("setup")}>Review dates</button></p>}
       </> : <>
+        {request.goal === "draw" && request.answers.account && <p>Opening retirement cash · {formatExactMoney(objectEntries(draft, "Account").find(row => row.account_id === request.answers.account)?.opening_balance, "USD")}. Check available cash before scheduling repeat withdrawals.</p>}
         {request.goal === "workplace" && <p>Choose a 403(b), governmental 457(b), SEP or SIMPLE IRA. For a federal Thrift Savings Plan, choose Other and confirm the plan. Check tax treatment under Additional financial details.</p>}
         {request.goal === "treasury" && <p>Use a taxable brokerage account for Treasury Inflation-Protected Securities (TIPS) or Series EE. Keep the purchase date and cost on the holding.</p>}
         {request.goal === "education" && request.answers.account && <div className="goal-tools">
@@ -295,7 +321,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
       </>}
       <div className="controls">
         {review ? <>
-          <button className="primary" onClick={() => submit(request, editingPolicy ? "correct" : "save")}>{loan ? "Confirm current loan and schedule" : editingPolicy ? "Confirm policy changes" : "Confirm request"}</button>
+          <button className="primary" onClick={() => submit(request, editingPolicy ? "correct" : "save")}>{scheduled ? "Apply to forecast" : loan ? "Confirm current loan and schedule" : editingPolicy ? "Confirm policy changes" : "Confirm request"}</button>
           <button onClick={() => { setReviewed(undefined); focus(); }}>Back</button>
         </> : <button className="primary" onClick={() => {
           if (Object.keys(errors).length) {
@@ -304,7 +330,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
             return;
           }
           setReviewed(draft); focus();
-        }}>{loan ? "Review schedule" : editingPolicy ? "Review policy changes" : "Review request"}</button>}
+        }}>{scheduled ? "Review estimate" : loan ? "Review schedule" : editingPolicy ? "Review policy changes" : "Review request"}</button>}
         <button onClick={() => open()}>Cancel</button>
       </div>
       {review && !editingPolicy && request.goal === "coverage" && <details className="policy-actions"><summary>Record an existing policy instead</summary>

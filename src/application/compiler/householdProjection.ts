@@ -278,6 +278,9 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       [{ ownerId: closeout.personId, accountId, accountType: type, iraCloseoutInventory: true as const }];
   });
   const selectedCash = hasSelectedLifecycleSource(request);
+  if (objects(model, "ForecastSchedule").some(row => row.goal === "draw" ? selectedCash :
+      row.goal === "premium" && request.fsaCashSource !== undefined))
+    return invalid("FORECAST_SCHEDULE_CONFLICT", "Remove the overlapping cash estimate or clear the published selection before forecasting. Retirement and health estimates cannot also use provider payments.");
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
     if (id === undefined) continue;

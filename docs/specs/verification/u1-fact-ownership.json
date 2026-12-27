@@ -5,6 +5,30 @@
   "scope_note": "Classify every rendered U1 normal/advanced field, including insurance, investment transactions and life-event operations, under its semantic family before release. New controls require controlled registry update.",
   "records": [
     {
+      "id": "plan.draw_schedule",
+      "label": "Modeled liquid retirement cash",
+      "kind": "decision",
+      "owner_surface": "Planning",
+      "semantic_scope": "retirement account + payment schedule",
+      "canonical_authority": "ForecastSchedule.draw",
+      "derives_from": [],
+      "read_only_surfaces": ["Cash", "Overview"],
+      "resolution_policy": "Use only owned cash and explicit withholding. No custodian instruction or RMD evidence.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.premium_schedule",
+      "label": "Modeled after-tax health spending",
+      "kind": "decision",
+      "owner_surface": "Cash",
+      "semantic_scope": "member + payment schedule",
+      "canonical_authority": "ForecastSchedule.premium",
+      "derives_from": [],
+      "read_only_surfaces": ["Overview"],
+      "resolution_policy": "Budget member cost only. No overlapping policy, subsidy or payroll.",
+      "delivery_gate": "U1"
+    },
+    {
       "id": "plan.social_request",
       "label": "Social Security claim request",
       "kind": "decision",

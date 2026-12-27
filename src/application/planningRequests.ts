@@ -2,12 +2,15 @@ import type { JsonObject, PersonalDraft, PersonalObjectType } from "./personalMv
 import { objects, utcDate, UUID } from "./compiler/shared.js";
 import { mortgageFinalPaymentDate, mortgagePaymentCount, type LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { birthdayAtAge } from "./forecastReadiness.js";
+import { forecastSchedules, scheduleProblems } from "./compiler/forecastSchedules.js";
 import { decimal } from "../values/index.js";
 
 // PlanningRequest is intent only. The source-set selector fingerprints the
 // entire model, but no request amount can enter a journal. FixedLoanPlan
 // shares the question UI and has a separate standalone-only projection.
 export const goals = {
+  draw: ["Planning", "Model a retirement withdrawal", "Use available retirement cash only. No sale, custodian authorization or RMD credit. Taxable income and any penalties remain unknown."],
+  premium: ["Cash", "Budget a health premium", "Estimate your own after-tax bank cost only. Exclude payroll, Medicare and amounts already in spending. This does not establish coverage or a tax deduction."],
   social: ["Planning", "Start Social Security", "Ask Social Security for a dated award and payment history for each worker. A quote alone cannot establish eligibility, deductions or tax."],
   pension: ["Planning", "Review a pension election", "Ask the sponsor for the elected schedule, prior payments, survivor terms and after-tax basis. Keep a separate monthly assumption out of the same payment period."],
   withdrawal: ["Planning", "Take money out of retirement", "Ask the custodian for a liquid distribution and tax remittance, with a matching household bank authorization. No sale or required minimum distribution (RMD) credit is assumed."],
@@ -29,7 +32,8 @@ export type Question = {
   key: string; label: string; format: "money" | "choice" | "text" | "date" | "integer";
   options?: Option[]; owner?: PersonalObjectType; optional?: boolean; advanced?: boolean; help?: string;
 };
-export const requestFamily = (goal: Goal) => goal === "loan" ? "debt.fixed_loan_schedule" : "plan." + goal + "_request";
+export const isSchedule = (goal: Goal): goal is "draw" | "premium" => goal === "draw" || goal === "premium";
+export const requestFamily = (goal: Goal) => isSchedule(goal) ? "plan." + goal + "_schedule" : goal === "loan" ? "debt.fixed_loan_schedule" : "plan." + goal + "_request";
 const personName = (row: JsonObject) => [row.first_name, row.last_name].filter(Boolean).join(" ") || "Household member";
 const accountNames: Record<string, string> = { traditional_401k: "Traditional 401(k)", roth_401k: "Roth 401(k)", traditional_ira: "Traditional IRA",
   roth_ira: "Roth IRA", "403b": "403(b)", "457b": "457(b)", sep_ira: "SEP IRA", simple_ira: "SIMPLE IRA", other: "Other plan" };
@@ -46,7 +50,7 @@ export function fixedLoanPlans(model: PersonalDraft): Request[] {
 function readEntries(model: PersonalDraft, modeled: boolean): Request[] {
   return objects(model, modeled ? "FixedLoanPlan" : "PlanningRequest").flatMap(row => {
     if (row.version !== 1 || typeof row.id !== "string" || !UUID.test(row.id) || typeof row.goal !== "string" ||
-        (row.goal === "loan") !== modeled ||
+        (row.goal === "loan") !== modeled || row.goal === "draw" || row.goal === "premium" ||
         !Object.hasOwn(goals, row.goal) || !record(row.answers) || Object.values(row.answers).some(value => typeof value !== "string")) return [];
     return [{ id: row.id, goal: row.goal as Goal, answers: row.answers as Answers }];
   });
@@ -62,7 +66,7 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
     (person(row.owner_id) || row.owner_id === household?.household_id));
   const account = accounts.find(row => row.account_id === a.account);
   const liability = objects(model, "Liability").find(row => row.liability_id === a.loan);
-  const owner = goal === "debt" || goal === "loan" ? liability?.owner_id : ["ira", "workplace", "withdrawal", "education"].includes(goal) ? account?.owner_id : a.person;
+  const owner = goal === "debt" || goal === "loan" ? liability?.owner_id : ["ira", "workplace", "withdrawal", "education", "draw"].includes(goal) ? account?.owner_id : a.person;
   function field(key: string, label: string, format: Question["format"], advanced = false, help?: string) {
     questions.push({ key, label, format, advanced, optional: advanced, ...(help ? { help } : {}) });
   }
@@ -122,6 +126,17 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
         field("withholding", "Monthly tax withheld", "money", true);
         if (goal === "social") field("deduction", "Medicare deduction on this quote", "money", true);
       }
+      break;
+    case "draw":
+    case "premium":
+      if (goal === "draw") owned("Retirement cash account", ["traditional_ira", "traditional_401k", "403b", "457b"], true);
+      else member();
+      amount(goal === "draw" ? "Amount before tax" : "Your premium per payment");
+      if (goal === "draw") field("withholding", "Estimated federal withholding", "money", false, "Enter 0 if you plan no withholding.");
+      bank();
+      date("First payment date");
+      choice("repeat", "How often?", { once: "Once", monthly: "Monthly" });
+      if (a.repeat === "monthly") field("end", "Stop before", "date", false, "No payment on or after this date.");
       break;
     case "withdrawal":
       owned("Retirement account", retirement, true);
@@ -260,7 +275,7 @@ export function requestContext(model: PersonalDraft, { goal, answers }: Request)
   const years = Number(date.slice(0, 4)) - Number(dob.slice(0, 4));
   const birthday = birthdayAtAge(dob, years);
   const age = birthday && utcDate(date) && date >= dob ? years - Number(date < birthday) : undefined;
-  const grossKnown = ["social", "pension", "withdrawal"].includes(goal) && answers.amount && answers.withholding &&
+  const grossKnown = ["social", "pension", "withdrawal", "draw"].includes(goal) && answers.amount && answers.withholding &&
     (goal !== "social" || answers.deduction);
   const net = grossKnown && [answers.amount, answers.withholding, answers.deduction ?? "0"].every(value =>
     /^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(value!))
@@ -305,6 +320,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
         errors[key] = "Choose an account open on the requested date.";
     }
   }
+  if (isSchedule(goal)) Object.assign(errors, scheduleProblems(model, { id, goal, answers: a }));
   if (goal === "coverage" && a.date && a.end && objects(model, "Insurance").some(policy =>
       (!editingPolicy || policy.insurance_id !== id) && policy.insurance_type === "health" && policy.insured_person_id === (a.insured || a.person) &&
       a.date! < String(policy.end_date) && a.end! > String(policy.start_date)))
@@ -341,7 +357,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
   }
   if (goal === "ira" && a.kind === "basis" && !a.date?.endsWith("-12-31")) errors.date = "Use December 31 for this tax year.";
   if (a.date && goal === "medicare" && !a.date.endsWith("-01")) errors.date = "Choose the first day of the coverage month.";
-  if (a.amount && /^\d+(?:\.\d+)?$/.test(a.amount) && ["social", "pension", "withdrawal"].includes(goal) && !errors.amount && !errors.withholding && !errors.deduction &&
+  if (a.amount && /^\d+(?:\.\d+)?$/.test(a.amount) && ["social", "pension", "withdrawal", "draw"].includes(goal) && !errors.amount && !errors.withholding && !errors.deduction &&
       decimal(a.withholding?.trim() || "0").plus(decimal(a.deduction?.trim() || "0")).compare(decimal(a.amount)) > 0)
     errors[a.deduction ? "deduction" : "withholding"] = "Known deductions cannot exceed the gross amount. Check the quote.";
   for (const other of planningRequests(model)) {
@@ -362,8 +378,8 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
 
 export function changeRequest(model: PersonalDraft, request: Request, remove = false): PersonalDraft {
   const { id, goal } = request;
-  const collection = goal === "loan" ? "FixedLoanPlan" : "PlanningRequest";
-  const prior = readEntries(model, goal === "loan").find(row => row.id === id);
+  const collection = isSchedule(goal) ? "ForecastSchedule" : goal === "loan" ? "FixedLoanPlan" : "PlanningRequest";
+  const prior = (isSchedule(goal) ? forecastSchedules(model) : readEntries(model, goal === "loan")).find(row => row.id === id);
   const rows = model.objects[collection] ?? [];
   const remaining = rows.filter(row => !record(row) || row.id !== id);
   if (!UUID.test(id) || !Object.hasOwn(goals, goal) || rows.length - remaining.length !== Number(!!prior) ||

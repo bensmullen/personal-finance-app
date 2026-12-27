@@ -1,4 +1,31 @@
 # Financial planning journeys · #489
+## Acceptance inventory for the continuation
+
+Each row below separates the edits that can change an ordinary forecast from
+operations requiring independent originals. The question table below it gives
+required inputs, derived context and optional details. Read both with the
+[backend evidence by family](backend-phase1-readiness.md#backend-completeness-matrix).
+A saved request alone never changes the amounts.
+
+| Route | Model owner and executable effect | Independent records required for a positive | Outside the admitted path |
+|---|---|---|---|
+| A1 | Income → cashFlow monthly pension → paycheck deposits and statement income. Event → salary stop in Current Plan or What If. | Own, spousal or survivor SSA and elected pension need dated award, coordination, payer history and bank. Compare monthly gross and deductions. | No generic SSA income substitute, PIA, election math or assumed survivor rights (§5.1). |
+| A2 | Investing payroll → salary allocation to Traditional/Roth 401(k) or HSA and supported employer additions → contribution usage, holdings and take-home pay. | 403(b), governmental 457(b), TSP, SEP, SIMPLE and signed payroll require specific plan, compensation, usage, law and funding. | No generic 401(k) alias, unknown after-tax authority or mixed signed paycheck. |
+| A3 | Personal purchase → funded Traditional or Roth IRA. Holding activity → same-plan 401(k) conversion, compatible direct transfer, split employer rollover or linked indirect legs → owned value and tax diagnostics. | IRA conversion, December inventory, basis recovery and deduction require custody, filing and annual sources. | No automatic backdoor pair, unproved mega release or assumed Roth ordering. |
+| A4 | Planning → explicit hypothetical liquid withdrawal schedule → domainMechanics → retirement cash down, bank up by net, explicit tax advance, selected month. Ask for source, bank, first date, gross, withholding and repeat choice. Use owner and currency from accounts. | A signed single distribution needs custody, BANK and remittance. | No implicit sale, actual RMD, tax basis inference, early distribution conclusion or recurring funded history. See [planning boundary](retirement-history-feasibility.md). |
+| B1 | Liability and FixedLoanPlan → VS4 isolated Debt service, extra and shortfall. Mortgage amendments retain their own editor. | Household service and card or HELOC recognition require lender schedule, statement or reset and independent payment permission. | No IDR, assumed minimum, perpetual rate or neutral cash transfer as debt service. |
+| B2 | Investment owns opening lot. Ordinary bill, par note and bond schedules use domainMechanics. | TIPS or EE cash, basis and noncash interest require issue terms, index or vintage, custody, prior election and settlement. | No ordinary bond substitution, future CPI or exemption assumption. |
+| B3 | Account and Investment own the balance. Expense owns tuition. Neither disburses plan cash. | Trustee, lot, expense and use history for qualified or nonqualified cash, plus beneficiary and shared IRA room for Roth. | No plan transfer or beneficiary aging decision. |
+| C1 | Insurance owns coverage. Only an explicit household cost estimate may be budgeted separately from insurer activity. | Effective coverage, exclusive bank or payroll funding and wage treatment require insurer and payer. | No implicit deduction, coordination or subsidy income. |
+| C2 | Person and bank links only. No self-certified Medicare premium route. | Monthly election inventory, CMS and income evidence, SSA or authorized bank. Show each part and payer. | No default base premium, implied election or second payment. |
+| C3 | Income and Expense own salary and paid costs. No user-created restricted entitlement. | Plan, payroll, receipt, paid-use and plan-year close records for deduction, reimbursement, carry and forfeiture. | No inferred reimbursement, carryover, grace or unrestricted account. |
+
+For household effects use the ordinary compiled participant, scheduled canonical
+commit, tax observer, frozen execution and replay. Use only current worker
+results for comparisons. A signed source needs the selected household, model,
+run, scenario, dates and cutoff through last release. Even same-person,
+same-month, equal-amount evidence lacks a provider-issued request link.
+
 
 For a household member planning a change, begin below the existing outlook.
 Keep Overview for household results, Planning for retirement and Current Plan

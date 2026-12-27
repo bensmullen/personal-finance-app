@@ -117,6 +117,7 @@ type EvidenceWindow = {
   readonly treasury: ReturnType<typeof treasuryRows>;
   readonly healthRows: ReturnType<typeof selectedHealthRows>;
   readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
+  readonly cashAtClose: (period: EvidenceReplay["periods"][number], id: string) => Money | undefined;
   readonly consumerDebtFor: (transaction: EvidenceTransaction) => ConsumerDebtPostingEvidence | undefined;
   readonly fsaRoleFor: (transaction: EvidenceTransaction) => D2PostingRegistration["role"] | undefined;
   readonly fsaPayrollFor: (transaction: EvidenceTransaction) => string | undefined;
@@ -191,7 +192,21 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     if (registration.kind === "consumer_debt_original") debt.set(transaction, registration.evidence);
     else fsa.set(transaction, registration.role);
   }
-  const boundedReplay = Object.freeze({ treasury: treasuryRows(basis, replay.state, start, end), healthRows: selectedHealthRows(replay.state, healthKeys, start, end), periods: replay.periods, closingLiabilities: replay.state.liabilities,
+  // Work backwards only through this verified window. A monthly lookup may
+  // reuse a multi-month mortgage window, whose final cash belongs to a later month.
+  const balances = new Map<string, Money>();
+  const closes = new WeakMap<EvidenceReplay["periods"][number], Map<string, Money>>();
+  for (const period of [...replay.periods].reverse()) {
+    const close = new Map<string, Money>();
+    for (const tx of period.transactions) for (const leg of tx.legs) if (leg.type === "cash") {
+      const after = balances.get(leg.accountId) ?? replay.state.accounts[leg.accountId]?.cash;
+      if (!after) continue;
+      if (!close.has(leg.accountId)) close.set(leg.accountId, after);
+      balances.set(leg.accountId, leg.posting === "debit" ? after.minus(leg.amount) : after.plus(leg.amount));
+    }
+    closes.set(period, close);
+  }
+  const boundedReplay = Object.freeze({ cashAtClose: (period: EvidenceReplay["periods"][number], id: string) => closes.get(period)?.get(id), treasury: treasuryRows(basis, replay.state, start, end), healthRows: selectedHealthRows(replay.state, healthKeys, start, end), periods: replay.periods, closingLiabilities: replay.state.liabilities,
     consumerDebtFor: (transaction: EvidenceTransaction) => debt.get(transaction),
     fsaRoleFor: (transaction: EvidenceTransaction) => fsa.get(transaction),
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),
@@ -223,7 +238,7 @@ function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, 
     if (period) {
       evidencePhase(observation, "replay_cached");
       observeHouseholdForecastSources(basis);
-      return { periods: Object.freeze([period]), healthRows: boundedReplay.healthRows, treasury: boundedReplay.treasury,
+      return { periods: Object.freeze([period]), cashAtClose: boundedReplay.cashAtClose, healthRows: boundedReplay.healthRows, treasury: boundedReplay.treasury,
         consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
         fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor, benefitFor: boundedReplay.benefitFor,
         retirementFor: boundedReplay.retirementFor, lifecycleFor: boundedReplay.lifecycleFor };

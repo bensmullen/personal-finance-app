@@ -21,12 +21,13 @@ export interface DomainHolding {
   readonly lots: readonly DomainLot[]; readonly afterTaxBasis?: string;
   readonly underlyingId?: string; readonly strike?: string; readonly multiplier?: string; readonly expiration?: string;
 }
-export type DomainOperationKind = "purchase" | "sale" | "ordinary_dividend" | "qualified_dividend" | "interest" | "cash_interest" | "treasury_interest" | "reinvest_dividend" | "maturity" | "call_expiration" | "call_exercise" | "conversion" | "direct_rollover" | "mixed_rollover" | "indirect_distribution" | "indirect_deposit" | "insurance_premium" | "death_benefit";
+export type DomainOperationKind = "modeled_withdrawal" | "purchase" | "sale" | "ordinary_dividend" | "qualified_dividend" | "interest" | "cash_interest" | "treasury_interest" | "reinvest_dividend" | "maturity" | "call_expiration" | "call_exercise" | "conversion" | "direct_rollover" | "mixed_rollover" | "indirect_distribution" | "indirect_deposit" | "insurance_premium" | "death_benefit";
 export interface DomainOperation {
   readonly id: string; readonly at: string; readonly order: number; readonly kind: DomainOperationKind;
   readonly holdingId?: string; readonly destinationHoldingId?: string; readonly rothHoldingId?: string;
   readonly cashAccountId?: string; readonly amount: string; readonly quantity?: string; readonly lotIds?: readonly string[];
   readonly linkedOperationId?: string; readonly sourceAccountId?: string; readonly replacementAmount?: string;
+  readonly withholding?: string;
   readonly annualEffectiveRate?: string;
   readonly dividendCharacter?: "ordinary" | "qualified";
   readonly taxFacts: RecognizedTaxEconomics["facts"];
@@ -230,6 +231,27 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
       post("maturity", [cashLeg(destination.id, amount, "debit"), assetLeg(target.id, principal, target.quantity, "credit"), { type: "income", posting: "credit", amount: interest }]);
       if (interest.isPositive()) tax("taxableInterest", interest, holding!.kind !== "cd"); lots[target.id] = []; break;
     }
+    case "modeled_withdrawal": {
+      const source = cash(operation.sourceAccountId), destination = cash(operation.cashAccountId, true);
+      const withheld = Money.parse(operation.withholding ?? fail("WITHHOLDING_REQUIRED", "Specify federal withholding, including zero."), currency);
+      if (source.kind !== "retirement" || !amount.isPositive() || withheld.isNegative() ||
+          !withheld.amount.fitsScale(currency.minorUnitScale) || withheld.compare(amount) >= 0)
+        fail("MODELED_WITHDRAWAL_INVALID", "Choose liquid retirement cash and enter a positive net amount.");
+      if (source.cash.compare(amount) < 0)
+        fail("MODELED_WITHDRAWAL_UNFUNDED", "Retirement cash runs short. Reduce the withdrawal or end the schedule earlier. No holdings were sold.");
+      const legs = [cashLeg(source.id, amount, "credit", true), cashLeg(destination.id, amount.minus(withheld), "debit", true)];
+      if (withheld.isPositive()) {
+        const creditId = taxBalanceIds("US:FEDERAL", at.slice(0, 4)).creditPositionId;
+        const unit = Unit.of("usd_tax_credit");
+        state.positions[creditId] ??= { id: creditId, accountId: destination.id, quantity: Quantity.zero(unit), price: Money.parse("1", currency), carryingValue: zero };
+        legs.push({ type: "asset", posting: "debit", amount: withheld, entityId: creditId, quantity: Quantity.parse(withheld.amount.toString(), unit) });
+      }
+      post("estimate", legs);
+      // Unknown basis cannot be treated as either fully taxable or fully exempt.
+      taxDiagnostics.push(taxDiagnostic("modeled_distribution_character",
+        "Withdrawal cash and estimated federal withholding only. Taxable basis, qualification and additional taxes are unresolved.", undefined, operation.id));
+      break;
+    }
     case "insurance_premium": {
       const source = fund(operation.cashAccountId, amount);
       post("premium", [{ type: "expense", posting: "debit", amount }, { type: "cash", posting: "credit", amount, accountId: source.id, cashFlowClass: "operating" }]); break;
@@ -339,6 +361,10 @@ registerHouseholdParticipantCodec({ codec: "domain-mechanics/v1", restore: input
 
 /** Cash access describes actual economic direction, including balance-sensitive interest. */
 export const domainCashAccesses = (input: DomainMechanicsInput, operation: DomainOperation) => {
+  if (operation.kind === "modeled_withdrawal") return [
+    { kind: "account_cash" as const, accountId: domainId("account", operation.sourceAccountId!), mode: "consume" as const },
+    { kind: "account_cash" as const, accountId: domainId("account", operation.cashAccountId!), mode: "produce" as const },
+  ];
   const wrapper = input.holdings.find(item => item.id === operation.holdingId)?.accountId;
   const produce = ["sale", "ordinary_dividend", "qualified_dividend", "interest", "treasury_interest", "maturity", "death_benefit", "indirect_distribution"].includes(operation.kind);
   const consume = ["purchase", "call_exercise", "insurance_premium", "cash_interest", "reinvest_dividend", "indirect_deposit"].includes(operation.kind);
