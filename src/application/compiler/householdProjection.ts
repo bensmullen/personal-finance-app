@@ -28,7 +28,7 @@ import type { EducationCashSelection, EducationRothSelection } from "../../simul
 import { workplaceCashSelections, type WorkplaceCashSource } from "../../simulation/d2/integration/retirementLifecycle/workplaceSelection.js";
 import type { IraConversionSelection } from "../../simulation/d2/integration/retirementLifecycle/iraConversionSelection.js";
 import type { IraCloseoutSelection } from "../../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
-import { hasSelectedLifecycleSource, workplaceAccountTypes } from "./retirementSources.js";
+import { hasSelectedLifecycleSource, iraCloseoutModelAccounts, workplaceAccountTypes } from "./retirementSources.js";
 import type { NativeSsaMedicareOccurrence } from "../../simulation/d2/integration/ssaMedicare/index.js";
 import type { SsaOriginalPin } from "../../simulation/d2/retirement/benefits/ssaOriginalBinding/index.js";
 import type { MixedMedicareRouteConfiguration } from "../../simulation/d2/integration/medicareRoutes/index.js";
@@ -272,12 +272,10 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     ...(request.retirementCashSource === undefined ? [] : [request.retirementCashSource.personId])];
   const educationAccounts = education.flatMap(identity => [identity.planAccountId, identity.sourceAccountId]
     .map(accountId => ({ ownerId: identity.ownerId, accountId, accountType: "529" as const })));
-  const closeoutAccounts = closeout === undefined ? [] : objects(model, "Account").flatMap(account => {
-    const accountType = account.account_type;
-    if (account.owner_id !== closeout.personId ||
-        (accountType !== "traditional_ira" && accountType !== "sep_ira" && accountType !== "simple_ira")) return [];
+  const closeoutAccounts = closeout === undefined ? [] : iraCloseoutModelAccounts(model, closeout).flatMap(({ account, type, isLaterOpening }) => {
     const accountId = canonicalId(account, "account_id");
-    return accountId === undefined ? [] : [{ ownerId: closeout.personId, accountId, accountType, iraCloseoutInventory: true as const }];
+    return accountId === undefined || isLaterOpening ? [] :
+      [{ ownerId: closeout.personId, accountId, accountType: type, iraCloseoutInventory: true as const }];
   });
   const selectedCash = hasSelectedLifecycleSource(request);
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
@@ -292,6 +290,8 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
   }
   let spouseHsaScope = false;
   try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
+  // A cash withdrawal can cover a secondary member. Check that member after
+  // the investment compiler validates the account opening and execution owner.
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&
       request.benefitSources?.mixedMedicare === undefined && request.retirementCashSource === undefined &&
       !scope.value.memberIds.every(member => healthMembers.includes(member) || benefitMembers.includes(member) || fixedIncomeMembers.includes(member) || lifecycleMembers.includes(member)))

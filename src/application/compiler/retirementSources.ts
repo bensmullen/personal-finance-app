@@ -5,7 +5,7 @@ import { admitSelectedRetirementCash, createSelectedRetirementCashParticipant,
 import { immutableConfiguration } from "../../simulation/r3/compiledHousehold.js";
 import { canonicalSerialize, type RunContext } from "../../simulation/run.js";
 import { taxBalanceIds, type AuthoritativeState } from "../../state/index.js";
-import { objects, resolveHouseholdScope } from "./shared.js";
+import { objects, resolveHouseholdScope, utcDate } from "./shared.js";
 import { createEducationCashParticipant, qualifyEducationCash } from "../../simulation/d2/integration/retirementLifecycle/educationCash.js";
 import { createEducationRothParticipant, qualifyEducationRoth } from "../../simulation/d2/integration/retirementLifecycle/educationRoth.js";
 import { educationCashSelection, educationRothSelection, type EducationCashSelection, type EducationRothSelection } from "../../simulation/d2/integration/retirementLifecycle/educationSelection.js";
@@ -25,6 +25,19 @@ export const hasSelectedLifecycleSource = (selection: LifecycleSourceSelection):
   selection.retirementCashSource !== undefined || selection.educationCashSource !== undefined || selection.educationRothSource !== undefined ||
   selection.workplaceCashSource !== undefined || selection.iraConversionSource !== undefined || selection.iraContributionSource !== undefined ||
   selection.iraCloseoutSource !== undefined;
+
+/** Accounts that can belong to this person's annual IRA inventory. A closed
+ * account still needs its year-end evidence. A later opening cannot supply
+ * this year's cash, balance or basis. */
+export function iraCloseoutModelAccounts(model: PortableModelEnvelope, selection: IraCloseoutSelection) {
+  const yearEnd = `${selection.taxYear}-12-31`;
+  return objects(model, "Account").flatMap(account => {
+    const type = account.account_type;
+    if (account.owner_id !== selection.personId || (type !== "traditional_ira" && type !== "sep_ira" && type !== "simple_ira")) return [];
+    const openingDate = utcDate(account.opening_date)?.slice(0, 10);
+    return [{ account, type, isLaterOpening: openingDate !== undefined && openingDate > yearEnd }];
+  });
+}
 
 /** A transport address. Original inventories and permission stay with the host. */
 export function retirementCashSelection(input: SelectedRetirementCashOriginal): SelectedRetirementCashOriginal {
@@ -139,11 +152,12 @@ export function createHouseholdIraConversionParticipant(model: PortableModelEnve
 export function createHouseholdIraCloseoutParticipant(model: PortableModelEnvelope, input: IraCloseoutSelection, context: RunContext) {
   const selection = iraCloseoutSelection(input), scope = resolveHouseholdScope(model);
   const { year } = qualifyIraCloseout(selection, context);
-  const eligible = objects(model, "Account").filter(row => row.owner_id === selection.personId &&
-    ["traditional_ira", "sep_ira", "simple_ira"].includes(String(row.account_type)));
+  const modelAccounts = iraCloseoutModelAccounts(model, selection);
+  const inventory = new Map(year.accounts.map(original => [original.accountId, original.family]));
   if (scope.status !== "compiled" || scope.value.householdId !== selection.householdId || !scope.value.memberIds.includes(selection.personId) ||
-      eligible.some(account => !year.accounts.some(original => original.accountId === account.account_id && original.family === account.account_type)))
+      modelAccounts.some(({ account, type, isLaterOpening }) => isLaterOpening
+        ? inventory.has(String(account.account_id)) : inventory.get(String(account.account_id)) !== type))
     throw new ValidationError({ severity: "error", code: "IRA_CLOSEOUT_MODEL_INVENTORY_MISMATCH", entityType: "household_projection",
-      message: "The independently authored IRA closeout must include the selected owner's eligible canonical accounts." });
+      message: "The independently authored IRA closeout must include the selected owner's eligible canonical accounts for that tax year and exclude accounts opened later." });
   return createIraCloseoutParticipant(selection);
 }

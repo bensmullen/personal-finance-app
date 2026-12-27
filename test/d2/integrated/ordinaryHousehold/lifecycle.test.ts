@@ -88,7 +88,7 @@ it("admits a second member through the ordinary IRA cash source and withholds se
       household: first.householdId, person: recipient, ira: first.sourceAccountId, bank: first.destinationAccountId,
     } });
   const model: PortableModelEnvelope = { ...single, objects: { ...single.objects,
-    Person: [...single.objects.Person!, { ...objects(single, "Person")[0]!, person_id: recipient, name: "Second synthetic member" }],
+    Person: [...objects(single, "Person"), { ...objects(single, "Person")[0]!, person_id: recipient, name: "Second synthetic member" }],
     Household: [{ ...objects(single, "Household")[0]!, members: [first.personId, recipient] }],
     Account: objects(single, "Account").map(account => account.account_id === first.sourceAccountId
       ? { ...account, owner_id: recipient } : account),
