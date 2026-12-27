@@ -974,7 +974,7 @@ export function PersonalFinanceApp() {
   const blocked = !interactive.available || setupChangesPending || ["error", "unsupported", "cancelled"].includes(interactive.baseline.lifecycle) ||
     (!interactive.baseline.pending && !!householdForecast && householdForecast.status !== "unavailable" && !!householdForecast.stoppedAt);
   const first = recovery[0];
-  const correction = first && (blocked || first.group === "Fix now") && <Correction priority issue={first} draft={draft} act={act} />;
+  const correction = first && blocked && <Correction priority issue={first} draft={draft} act={act} />;
   const emptyOverview = primary === "Overview" && !householdForecast;
   const contextIdentity = sharedContextIdentity(draft, effectiveHouseholdExecution?.selectedRootScenarioId);
   return (
@@ -3245,7 +3245,13 @@ function ModelSettings({
     setSettings((current) => ({ ...current, [field]: value }));
   const resolved = resolvePersonalSessionSettings(settings, "cash_flow");
   return (
-<GuidedFields scope="forecast-dates" repairKeys={editable ? { asOf: "asOf", dataCutoff: "dataCutoff", baseCurrency: "baseCurrency" } : {}}>
+<GuidedFields scope="forecast-dates"
+    required={editable ? ["baseCurrency", "asOf", "dataCutoff"] : []}
+    errors={editable ? {
+      dataCutoff: settings.asOf && settings.dataCutoff > settings.asOf ? "Choose a data cutoff on or before the opening date." : undefined,
+      baseCurrency: settings.baseCurrency && !/^[A-Z]{3}$/.test(settings.baseCurrency) ? "Use a three-letter uppercase currency code." : undefined,
+    } : {}}
+    repairKeys={editable ? { asOf: "asOf", dataCutoff: "dataCutoff", baseCurrency: "baseCurrency" } : {}}>
     <>
       <PageHead
         eyebrow={editable ? "Plan · Current Plan" : "Settings · Model Settings"}

@@ -23,12 +23,14 @@ function actionLabel(action: RecoveryAction) {
     case "funding": return "Review shortfalls";
   }
 }
+function RecoveryButton({ action, draft, act }: HelpProps & { action: RecoveryAction }) {
+  return action.kind === "filing" ? <AnnualFilingRepair draft={draft} personId={action.personId} year={action.year} /> :
+    <button type="button" className="calm-action" onClick={() => act(action)}>{actionLabel(action)}</button>;
+}
 export function Correction({ issue, draft, act, priority = false }: HelpProps & { issue: RecoveryIssue; priority?: boolean }) {
-  const { action } = issue;
   return <div className={priority ? "calm-blocker" : "recovery-row"} role={priority ? "alert" : undefined} aria-label={priority ? "Priority correction" : undefined}>
     <p><strong>{issue.problem}</strong> {issue.remedy}</p>
-    {action && (action.kind === "filing" ? <AnnualFilingRepair draft={draft} personId={action.personId} year={action.year} /> :
-      <button type="button" className="calm-action" onClick={() => act(action)}>{actionLabel(action)}</button>)}
+    {issue.action && <RecoveryButton draft={draft} act={act} action={issue.action} />}
   </div>;
 }
 
@@ -46,20 +48,27 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
   const [limit, setLimit] = useState(10);
   const first = items[0];
   const open = expanded && !!first;
-  const attention = blocked || first?.group === groups[0];
-  const title = attention ? "Forecast needs attention" : pending ? "Updating forecast" : first ? "Partial forecast" : "";
+  const partial = !blocked && !pending && first;
+  const title = blocked ? "Forecast needs attention" : pending ? "Updating forecast" : first ? "Partial forecast" : "";
   const close = () => { setExpanded(false); setLimit(10); };
   return <>
-    <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (attention ? ' attention' : '')} aria-label="Forecast recovery" role="region">
-      <span role="status" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}</span>
+    <div className="forecast-tools">
+    <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (blocked ? ' attention' : '')} aria-label="Forecast recovery" role="region">
+      <span role="status" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}
+        {partial && !open && <span className="partial-reason">{partial.problem}</span>}
+      </span>
+      {partial && !open && partial.action && <RecoveryButton draft={draft} act={act} action={partial.action} />}
       {first && <button type="button" aria-expanded={open} aria-controls="forecast-issues" onClick={() => {
         if (open) close();
         else {
           setExpanded(true);
           requestAnimationFrame(() => document.getElementById("forecast-issues")?.focus());
         }
-      }}>{open ? "Hide issues" : "See all " + items.length + (items.length === 1 ? " issue" : " issues")}</button>}
+      }}>{open ? "Hide issues" : items.length === 1 ? "Review 1 issue" : "See all " + items.length + " issues"}</button>}
       {back && <button type="button" onClick={back}>Back to forecast</button>}
+    </div>
+    {undo && <div className="forecast-undo"><button type="button" onClick={undo.restore} aria-describedby="undo-summary">Undo last local edit</button>
+      <span id="undo-summary">Revert {undo.summary}.</span></div>}
     </div>
     <section id="forecast-issues" tabIndex={-1} hidden={!open} aria-label="All forecast issues">
       {open && <>
@@ -79,8 +88,6 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         </details>
       </>}
     </section>
-    {undo && <div className="forecast-undo"><button type="button" onClick={undo.restore}>Undo last local edit</button>
-      <span>Revert {undo.summary}. Only this session changes.</span></div>}
     <div role="status" className="undo-feedback">{feedback}</div>
   </>;
 }

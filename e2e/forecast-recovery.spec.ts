@@ -46,12 +46,14 @@ for (const width of [1440, 390]) test.describe("Synthetic forecast recovery " + 
     await expect(priority(page)).toContainText("Simulation start");
     await expect(recovery(page)).toBeInViewport();
     await page.evaluate(() => window.scrollTo(0, 0));
+    await page.screenshot({ path: info.outputPath("viewport-" + width + ".png") });
     await page.screenshot({ path: info.outputPath("blocked-" + width + ".png"), fullPage: true });
     const all = recovery(page).getByRole("button", { name: "See all 2 issues" });
     if (width === 390) await all.tap();
     else await all.press("Enter");
     await expect(page.locator("#forecast-issues .recovery-row")).toHaveCount(2);
     await expect(page.locator("#forecast-issues")).toContainText("projected current-law");
+    await page.screenshot({ path: info.outputPath("issues-" + width + ".png") });
     await recovery(page).getByText("Hide issues").click();
     const fix = priority(page).getByRole("button", { name: "Review forecast dates" });
     if (width === 390) await fix.tap();
@@ -85,6 +87,7 @@ for (const width of [1440, 390]) test.describe("Synthetic forecast recovery " + 
     await cutoff.fill("2026-02-01");
     await clickFinancialDestination(page, "Overview");
     await expect(priority(page)).toContainText("Data cutoff");
+    expect(await priority(page).locator("p").evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(28);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: info.outputPath("large-text-" + width + ".png"), fullPage: true });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -92,6 +95,8 @@ for (const width of [1440, 390]) test.describe("Synthetic forecast recovery " + 
     if (width === 390) await fix.tap();
     else await fix.press("Enter");
     await expect(cutoff).toBeFocused();
+    await expect(cutoff).toHaveAttribute("aria-required", "true");
+    await expect(cutoff).toHaveAttribute("aria-invalid", "true");
     await expect(cutoff).toBeInViewport();
     await page.screenshot({ path: info.outputPath("focus-" + width + ".png") });
     await undo(page).click();
@@ -106,16 +111,18 @@ test("worker transport failure offers a real retry without recycling old guidanc
     Worker.prototype.postMessage = function (message: any, options?: any) {
       if (message.operation !== "baseline_forecast") return post.call(this, message, options);
       Worker.prototype.postMessage = post;
-      this.dispatchEvent(new MessageEvent("messageerror"));
+      // Trigger a native structured-clone exception for just this submission.
+      post.call(this, { ...message, uncloneable: () => {} }, {});
     };
   });
   await page.getByLabel("Simulation end", { exact: true }).fill("2026-11-01");
   await expect(status(page)).toHaveAttribute("data-lifecycle", "error");
   await expect(recovery(page)).toContainText("Out of date");
-  await recovery(page).getByText("See all 1 issue").click();
+  await recovery(page).getByText("Review 1 issue").click();
   await page.getByText("Technical recovery details", { exact: true }).click();
-  await expect(page.locator("#forecast-issues")).toContainText("Worker error");
+  await expect(page.locator("#forecast-issues")).toContainText("Worker execution is unavailable");
   await page.locator("#forecast-issues").getByText("Retry forecast").click();
+  await expect(recovery(page)).toBeFocused();
   await settled(page, "2026-11-01");
 });
 

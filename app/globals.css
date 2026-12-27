@@ -13,7 +13,7 @@
 .field-shell > input, .field-shell > select { width: 100%; min-width: 0; min-height: 42px; padding: .6rem .7rem; border: 1px solid #bbc5bf; border-radius: 8px; background: white; color: var(--ink); }
 .field-shell > input[type=checkbox] { width: 20px; min-height: 20px; }
 .field-shell small { color: var(--muted); font-size: .75rem; font-weight: 400; }
-.field-shell .field-error { margin: 0; line-height: 1.4; }
+.field-shell .field-error { margin: 0; line-height: 1.4; font-size: .875rem; }
 .field-invalid > input, .field-invalid > select { border: 2px solid var(--danger); }
 .field-help, .drawer .field-help { position: relative; border: 0; padding: 0; margin: 0; flex: 0 0 auto; }
 @media (max-width: 560px) {
@@ -310,7 +310,7 @@ main#main-content { padding: 24px 32px 64px; }
 .calm-status > details > summary::before, .calm-shell .task-readiness > summary::before { content: "+"; }
 .calm-status > details[open] > summary::before, .calm-shell .task-readiness[open] > summary::before { content: "−"; }
 .calm-status .forecast-primary-guidance:empty { display: none; }
-.calm-blocker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; border-left: 3px solid #a45b31; padding: 8px 12px; margin: 12px 0; background: #fff3e8; font-size: 13px; }
+.calm-blocker { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; border-left: 3px solid #a45b31; padding: 8px 12px; margin: 12px 0; background: #fff3e8; font-size: .875rem; }
 .calm-blocker p { flex: 1 1 240px; margin: 0; line-height: 1.5; }
 .calm-overview { display: grid; gap: 16px; min-width: 0; }
 .calm-cash { display: grid; gap: 18px; min-width: 0; }
@@ -452,7 +452,7 @@ main#main-content { padding: 24px 32px 64px; }
   .calm-lower-grid { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 560px) {
-  .calm-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+  .calm-metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr)); gap: 9px; }
   .calm-metric:last-child { grid-column: 1 / -1; }
   .calm-additional-values { grid-template-columns: minmax(0, 1fr); }
   .calm-page-header h1 { font-size: clamp(1.5rem, 6.5vw, 1.875rem); }
@@ -542,8 +542,16 @@ main#main-content { padding: 24px 32px 64px; }
   .calm-shell main#main-content { padding-top: 12px; }
   .calm-page-header { margin-bottom: 12px; }
   .calm-overview { gap: 12px; }
-  .calm-outlook { padding-block: 16px; }
-  .calm-metrics { margin-top: 8px; }
+  .calm-outlook { padding-block: 10px; }
+  .calm-outlook .chart { margin-block: 6px; }
+  .calm-metrics { margin-top: 0; }
+  .calm-metric { padding-block: 14px; }
+  .calm-metric h3 { margin-bottom: 10px; }
+}
+@media (min-width: 1101px) {
+  .calm-eyebrow { margin-bottom: 4px; }
+  .calm-page-header p:not(.calm-eyebrow) { margin-top: 4px; }
+  .calm-header-actions { flex-basis: 360px; }
 }
 @media (max-width: 900px) {
   .financial-nav-links { display: contents; }
@@ -678,6 +686,7 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 }
 
 /* Keep the compact recovery entry in view while a long editor is scrolled. */
+.forecast-tools { display: contents; }
 .forecast-help, .forecast-undo, .recovery-row {
   display: flex; flex-wrap: wrap; align-items: center; gap: 0 16px;
   padding: 0 16px; font-size: .875rem; line-height: 1.4; overflow-wrap: anywhere;
@@ -694,6 +703,16 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   text-decoration: underline; text-underline-offset: 3px; min-height: 44px; padding: 4px;
 }
 .forecast-undo, .undo-feedback:not(:empty) { color: var(--green-dark); background: white; padding: 4px 16px; }
+.workspace:has(#forecast-issues:not([hidden])) .calm-blocker { display: none; }
+@media (min-width: 70rem) {
+  .forecast-tools { display: flex; position: sticky; top: 0; z-index: 3; }
+  .forecast-help { flex: 1 1 auto; position: static; }
+  .forecast-help [role=status] { flex-basis: 14rem; }
+  .forecast-undo { flex: 0 1 auto; max-width: 36%; padding-block: 0; border-bottom: 1px solid #ceded7; }
+}
+@media (max-width: 69.99rem) {
+  .forecast-help [role=status] span.partial-reason { display: none; }
+}
 #forecast-issues { background: white; padding: 16px; overflow-wrap: anywhere; scroll-margin-top: 7rem; }
 #forecast-issues summary, .recovery-row button, .calm-blocker button { min-height: 44px; }
 .recovery-row { border-top: 1px solid var(--line); padding: 8px 0; }

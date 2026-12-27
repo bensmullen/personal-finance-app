@@ -178,7 +178,9 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
       target === "baseCurrency" ? "Enter the recorded three-letter currency code." :
       target === "dataCutoff" || target === "asOf" ? "Choose an opening date and a data cutoff no later than that date." :
       "Use the first of a month within Current Plan. The end is excluded.";
-    add(target, { group: fix, problem: plain(settingsProblem, "Check the forecast dates and currency."), remedy, action: setup(target) });
+    const problem = target === "dataCutoff" && settings.dataCutoff > settings.asOf
+      ? "Data cutoff is after the opening date." : plain(settingsProblem, "Check the forecast dates and currency.");
+    add(target, { group: fix, problem, remedy, action: setup(target) });
   }
   for (const issue of issues) {
     const key = JSON.stringify([issue.objectType, issue.objectId, issue.field]);
