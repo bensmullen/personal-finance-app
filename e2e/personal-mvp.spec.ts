@@ -2776,11 +2776,24 @@ for (const kind of ["coverage", "treasury"] as const) {
       await page.setViewportSize({ width, height });
       await fullReview(page, kind + "-cash-" + width);
       const style = await page.addStyleTag({ content: "html {font-size:200% !important}" });
+      if (width === 390) {
+        const axis = page.getByRole("figure", { name: "Modeled statement income versus expenses" })
+          .locator(".recharts-xAxis .recharts-cartesian-axis-tick text");
+        await expect(axis).toHaveText(["Jan", "Feb"]);
+        const [jan, feb] = await axis.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect()));
+        expect(jan!.right).toBeLessThan(feb!.left);
+      }
       await fullReview(page, kind + "-cash-double-" + width);
       expect(await comparison.evaluate(node => node.scrollWidth <= node.clientWidth + 1)).toBe(true);
       await style.evaluate(node => node.remove());
     }
   });
+}
+
+async function reviewLargeText(page: import("@playwright/test").Page, name: string) {
+  const style = await page.addStyleTag({ content: "html {font-size:200% !important}" });
+  await fullReview(page, name);
+  await style.evaluate(node => node.remove());
 }
 
 async function runScheduledPlan(page: import("@playwright/test").Page) {
@@ -2823,9 +2836,11 @@ for (const width of [1440, 390]) test.describe("Model cash movements at " + widt
     await form.getByLabel("How often?", { exact: true }).selectOption("monthly");
     await form.getByLabel("Stop before", { exact: true }).fill("2026-03-11");
     await fullReview(page, "withdrawal-entry-" + width);
+    await reviewLargeText(page, "withdrawal-entry-double-" + width);
     await form.getByText("Review estimate", { exact: true }).click();
     await expect(form).toContainText("390 USD");
     await fullReview(page, "withdrawal-review-" + width);
+    await reviewLargeText(page, "withdrawal-review-double-" + width);
     await form.getByText("Apply to forecast").click();
     await clickFinancialDestination(page, "Cash");
     await page.locator(".subnav").getByRole("button", { name: "Insurance & coverage" }).click();
@@ -2855,6 +2870,7 @@ for (const width of [1440, 390]) test.describe("Model cash movements at " + widt
     await evidence.getByText(/Cash by account/).click();
     await expect(evidence).toContainText("IRA cash · 800.02 USD → 400.01 USD");
     await fullReview(page, "withdrawal-result-" + width);
+    await reviewLargeText(page, "withdrawal-result-double-" + width);
     await panel.getByLabel("paycheck forecast month").selectOption("2026-02");
     await expect(evidence).toContainText("IRA cash · 400.01 USD → 0 USD", { timeout: browserEvidenceTimeout });
     await expect(evidence).not.toContainText("Modeled health premium");
@@ -2902,7 +2918,7 @@ test("move vested value to the same plan Roth holding and read both worker legs"
   const confirm = activity.getByRole("button", { name: "Save activity", exact: true });
   await expect(confirm).toBeDisabled();
   await activity.getByRole("checkbox", { name: /eligibility and destination acceptance|owned\/vested/ }).check();
-  await activity.getByRole("checkbox", { name: /same employer plan/ }).check();
+  await activity.getByRole("checkbox", { name: "Confirm source and Roth destination share one employer plan", exact: true }).check();
   await fullReview(page, "conversion-confirm");
   await confirm.click();
   await expect(activity.getByRole("status")).toContainText("Activity saved.");

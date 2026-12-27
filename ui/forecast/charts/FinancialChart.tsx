@@ -162,6 +162,10 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   // Scale the keyboard anchor with the same left margin as the plotted bands.
   const axisWidth = Math.ceil((kind === "cash" ? 64 : 54) * textScale);
   const plotWidth = chartWidth - axisWidth - (kind === "cash" ? 8 : 16);
+  const compactMonths = granularity === "monthly" && plotWidth > 0 && plotWidth < 150 * textScale;
+  const monthTick = (label: string) => /^\d{4}-\d{2}$/.test(label)
+    ? new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" }).format(new Date(label + "-01T00:00:00Z"))
+    : label;
   const keyboardX = axisWidth + plotWidth * (keyboardIndex + 0.5) / Math.max(1, points.length);
   const rows = points.map((point, index) => Object.fromEntries([
     ["index", index],
@@ -205,7 +209,7 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
           <ComposedChart data={rows} accessibilityLayer stackOffset="sign" barCategoryGap="10%" barGap={2} margin={{ top: 12, right: kind === "cash" ? 8 : 16, bottom: 8, left: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
             <XAxis dataKey="label" minTickGap={28} tickMargin={10} height={Math.ceil(30 * textScale)}
-              interval={textScale > 1 && plotWidth < 140 * textScale ? "preserveEnd" : "preserveStartEnd"} />
+              {...(compactMonths ? { tickFormatter: monthTick, interval: plotWidth >= points.length * 44 * textScale ? 0 : "preserveEnd" as const } : {})} />
             <YAxis yAxisId="balance" width={axisWidth} tickFormatter={axisAmount} {...cashAxis} />
             <ReferenceLine yAxisId="balance" y={0} stroke="#66726d" />
             {keyboardPoint && <ReferenceLine x={keyboardPoint.periodStart.slice(0, granularity === "annual" ? 4 : 7)} yAxisId="balance" stroke="#66726d" strokeWidth={1} shape={props => <line className="chart-crosshair" x1={props.x1} x2={props.x2} y1={props.y1} y2={props.y2} stroke="#66726d" strokeWidth={1} pointerEvents="none" />} />}
