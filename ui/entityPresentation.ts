@@ -1,7 +1,6 @@
-import { decimal, RoundingPolicy } from "../src/values/index.js";
 import { PERSONAL_OBJECT_TYPES, getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { isHouseholdCashAccount } from "../src/application/personalMvp.js";
-import { openingInvestmentAccountValues } from "../src/application/presentation.js";
+import { openingInvestmentAccountValues, displayUsdCents } from "../src/application/presentation.js";
 export { percentageToRate, rateToPercentage } from "../src/application/presentation.js";
 
 export interface DisplayDiagnostic {
@@ -242,7 +241,7 @@ export function referenceLabel(draft: PersonalDraft, ref: string, value: unknown
  * readout retain full precision, including fractions of a cent. */
 export function formatPlanBalance(value: string, currency: string) {
   return currency === "USD" && /^-?\d+\.\d{3,}$/.test(value)
-    ? "≈ " + formatExactMoney(decimal(value).round(new RoundingPolicy(2, "half_even")).toString(), currency)
+    ? "≈ " + formatExactMoney(displayUsdCents(value), currency)
     : formatExactMoney(value, currency);
 }
 
