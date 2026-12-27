@@ -2907,9 +2907,10 @@ test("move vested value to the same plan Roth holding and read both worker legs"
   const source = patchPersonalObject(createGoldenHouseholdExampleDraft(), "Investment", retirementInvestment, { after_tax_basis: "0" });
   const account = addPersonalObject(source, "Account", roth, { owner_id: person, name: "Roth compartment",
     account_type: "roth_401k", tax_treatment: "tax_free", opening_date: "2020-01-01", opening_balance: "0" });
-  const investment = source.objects.Investment!.filter(isJsonObject).find(row => row.investment_id === retirementInvestment)!;
+  // A new destination has no return history or compounding primitive.
+  // Correct its missing opening quote through the normal holding editor.
   await importDraft(page, addPersonalObject(account, "Investment", target, {
-    ...investment, symbol: "ROTH-DEMO", account_id: roth, quantity: "0", market_value: "0" }));
+    investment_type: "fund", symbol: "ROTH-DEMO", account_id: roth, quantity: "0" }));
   await openContributions(page);
   await openReturnDetails(page);
   await page.getByRole("button", { name: "Edit holding ROTH-DEMO", exact: true }).click();
@@ -2940,6 +2941,6 @@ test("move vested value to the same plan Roth holding and read both worker legs"
   await expect(movement).toContainText("2026-01-15", { timeout: browserEvidenceTimeout });
   await expect(movement).toContainText(/From .*RETIREMENT-DEMO/);
   await expect(movement).toContainText(/To .*ROTH-DEMO/);
-  await expect(movement.getByText(/carrying value .* USD/)).toHaveCount(2);
+  await expect(movement.getByText("carrying value 1,000 USD", { exact: false })).toHaveCount(2);
   await fullReview(page, "conversion-investing");
 });
