@@ -1,4 +1,5 @@
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
+import { ValidationError } from "../diagnostics/index.js";
 import { CURRENT_RUN_VERSIONS } from "../model/version.js";
 import { canonicalSerialize } from "../simulation/run.js";
 import type { ExecutableScenarioIntent } from "./compiler/scenarios.js";
@@ -60,7 +61,17 @@ export const executeForecastWorkerRequest = (message: ForecastWorkerRequest, clo
     }
     // Comparison APIs have no observer seam. Do not invent their timing.
     const packaged = toForecastWorkerResult(result);
-    observeHouseholdReadModelSources(result, message.model);
+    try {
+      observeHouseholdReadModelSources(result, message.model);
+    } catch (error) {
+      if (!(error instanceof ValidationError) ||
+          !error.issues.every(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_"))) throw error;
+      const unavailable = { status: "unavailable" as const, diagnostics: error.issues,
+        message: "Published financial evidence changed or is unavailable. Update the forecast and retry." };
+      return { ...boundary, outcome: "result", records, result: "scope" in result
+        ? { ...unavailable, scope: "household" }
+        : { ...unavailable, baselineName: result.baselineName, alternatives: [] } };
+    }
     return { ...boundary, outcome: "result", result: packaged, records };
   } catch {
     // Runtime error text is deliberately portable and contains no personal data.

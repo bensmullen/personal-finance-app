@@ -7,7 +7,7 @@ import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerReque
 import { installCombinedSession } from "./combinedSession.js";
 import { installMedicareSession } from "./medicareSession.js";
 
-type Mode = "available" | "unregistered" | "withdraw";
+type Mode = "available" | "unregistered" | "withdraw" | "withdraw-directory";
 type Cohort = "medicare" | "combined";
 export function inFreshWorker(cohort: Cohort, mode: Mode, request: ForecastWorkerRequest | EvidenceWorkerRequest) {
   const directory = mkdtempSync(join(tmpdir(), "pfm-ordinary-worker-"));
@@ -35,10 +35,12 @@ if (process.env.PFM_ORDINARY_TEST_WORKER === "1") {
   let withdraw: (() => void) | undefined;
   const install = () => {
     if (cohort === "medicare") {
-      const { runs } = installMedicareSession();
+      const { runs, directory } = installMedicareSession();
       // Observe the removal of the last month, which has no cash and no
       // election. A terminal replay still depends on its original.
-      withdraw = () => { runs[1]!.months.at(-1)!.publishers.controls.route = () => undefined; };
+      withdraw = mode === "withdraw-directory"
+        ? () => { directory.available = false; }
+        : () => { runs[1]!.months.at(-1)!.publishers.controls.route = () => undefined; };
     } else {
       const { premium } = installCombinedSession();
       withdraw = () => { premium!.control.withdrawn = true; };
@@ -52,7 +54,7 @@ if (process.env.PFM_ORDINARY_TEST_WORKER === "1") {
   port.postMessage = response => {
     if (response.outcome === "progress") {
       phases.push(response.phase);
-      if (mode === "withdraw" && response.phase === "projected") withdraw?.();
+      if ((mode === "withdraw" || mode === "withdraw-directory") && response.phase === "projected") withdraw?.();
     } else {
       process.stdout.write(JSON.stringify({ response, phases }));
     }

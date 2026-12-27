@@ -14,6 +14,15 @@ They do not establish real settlement or a joint live issuer and BANK snapshot.
 | What If and Compare Plans | A published alternative uses the saved run, current model and basis, and the publisher's explicitly recognized scenario and exact compiled changes. The user supplies the published alternative scenario ID. Editing the authored opening model through the major asset/debt what-if is unsupported with a saved source set. Recalculation invalidates published comparison evidence. | `ordinaryHousehold/comparison.test.ts`, “compares separately published same-run originals after Save/Load and rejects unpublished changes”. The browser test exercises unsupported comparison after reload. |
 | Selected month, archive and outward release | Selected evidence is independently restored using the model and readers. Terminal inventory is required even in months without postings. Reobserve after the projected progress notification and withhold detail when an observed original is withdrawn. | `ordinaryHousehold/medicare.test.ts`, “reobserves the terminal no-election inventory across the fresh worker's last outward messages”. `ordinaryHousehold/combined.test.ts`, “keeps the valid January prefix when a selected lender original changes by one cent in February”. |
 
+The selected worker checks the directory again at comparison release and
+before and after selected-month progress. It withholds detail if the directory
+withdraws the address even when the individual publishers still serve the
+originals. Publishers must match the scenario fingerprint against an
+independent publication. An existing selector that only matches run ID cannot
+authorize an alternative. The current mixed Medicare scope port publishes one
+scenario per run and cutoff, so that route can explicitly decline a same-run
+alternative.
+
 ## Financial routes
 
 The accepted components below are available in merged software. The positive
@@ -39,7 +48,7 @@ request. Test paths are relative to `test/d2/integrated/`.
 
 - `ordinaryHousehold/medicare.test.ts` measures 1/12/24 worker request and
   result sizes, selector reads and bytes, publisher reads and returned and
-  immutable bytes, and retained proof size. `jointHousehold/s8FiveBExisting/growth.test.ts`
+  immutable bytes, terminal journal and claim bytes, and retained proof size. `jointHousehold/s8FiveBExisting/growth.test.ts`
   checks journals, claims, publisher histories and archive and worker costs.
   The protected 12→24 limit is 2.5×. Legacy HELOC measures intrinsic cumulative
   issuer bytes separately from avoidable work. These limits describe synthetic

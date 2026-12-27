@@ -218,6 +218,13 @@ export interface HouseholdForecastRequest {
 }
 
 const readModelSourceAdmissions = new WeakMap<object, () => void>();
+const replaySourceSetAdmissions = new WeakMap<RunContext, () => void>();
+
+/** The restore has already reconstructed the model and source-bound kernel.
+ * For progress notifications, reread the directory without recompiling it. */
+export function observeRestoredHouseholdSourceSet(context: RunContext): void {
+  replaySourceSetAdmissions.get(context)?.();
+}
 const issuedForecastSalaries = new WeakMap<ModeledPayrollReference, ModeledPayrollBinding>();
 registerModeledPayrollCompiler("canonical-forecast/v1", reference => issuedForecastSalaries.get(reference));
 const issueForecastSalary = (binding: ModeledPayrollBinding): NonNullable<ExecutableHouseholdProjection["cashFlowInput"]>["incomes"][number] => {
@@ -525,6 +532,8 @@ registerModeledPayrollReplayAuthority("application-household/v1", (basis, execut
   }) };
   if (reconstructed.scenarioIdentity !== context.scenarioId || canonicalSerialize(payrollManifest(reconstructed)) !== canonicalSerialize(payload.manifest) ||
     replayModelSignature(reconstructed) !== signature) mismatch();
+  if (payload.request.compiler.originalSourceSet !== undefined)
+    replaySourceSetAdmissions.set(context, sourceSetObserver(model, payload.request.compiler, compiler, context, payload.resolved));
   if (requalifiedModels.size >= 16) requalifiedModels.delete(requalifiedModels.keys().next().value!);
   requalifiedModels.set(key, signature);
   for (const participant of [...healthParticipants, ...(reconstructed.participants?.filter(ownsRunBoundFsaCash) ?? [])])
@@ -1064,6 +1073,7 @@ const toReadModel = (
   performance?: PerformanceSession,
   modeledPayroll?: ModeledPayrollReplayBasis,
   openingMode?: HouseholdProjectionCompilerRequest["openingMode"],
+  observeSelection?: () => void,
 ): PersonalHouseholdForecastReadModel => {
   const opening = deriveHouseholdClosingMetrics(
     compiled.reconciledOpeningState,
@@ -1116,7 +1126,10 @@ const toReadModel = (
   const debtPayoffs: { loanId: string; scheduledAt: string }[] = [];
   const replayBasis = performance === undefined ? createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model)
     : performance.measure("application.replay_artifact", () => createPortableHouseholdReplayArtifact(result, true, undefined, modeledPayroll, model));
-  readModelSourceAdmissions.set(replayBasis, () => observeHouseholdForecastSources(result));
+  readModelSourceAdmissions.set(replayBasis, () => {
+    observeSelection?.();
+    observeHouseholdForecastSources(result);
+  });
   const benefitRows = householdBenefitRows(result);
   const transport = createForecastDiagnosticTransport({ runId: String(result.runMetadata.runId), inputFingerprint: String(result.runMetadata.inputFingerprint) });
   const points = result.periods.map((period) => {
@@ -1265,6 +1278,19 @@ function sourceScenarioFingerprint(resolved: ResolvedScenario | undefined): stri
     Object.keys(resolved.effectiveChanges).length > 0) ? modeledPayrollKey(resolved) : undefined;
 }
 
+function sourceSetObserver(model: PortableModelEnvelope, request: HouseholdProjectionCompilerRequest,
+  selected: HouseholdProjectionCompilerRequest, context: RunContext, resolved: ResolvedScenario | undefined): () => void {
+  const scenarioFingerprint = sourceScenarioFingerprint(resolved);
+  const selection = canonicalSerialize(selected);
+  return () => {
+    const observed = resolveHouseholdOriginalSources(model, request, context, scenarioFingerprint);
+    if (canonicalSerialize(observed) !== selection)
+      throw new ValidationError({ severity: "error", code: "HOUSEHOLD_SOURCE_SELECTION_CHANGED",
+        message: "The published source selection changed. Update the forecast to observe the new publication.",
+        entityType: "household_projection" });
+  };
+}
+
 const executeInternal = (
   model: PortableModelEnvelope,
   request: HouseholdForecastRequest,
@@ -1411,20 +1437,14 @@ const executeInternal = (
         ...(resolved === undefined ? {} : { resolved }), contextFingerprint: modeledPayrollKey(context), manifest,
       },
     });
+    const observeSelection = baseCompiler.originalSourceSet === undefined ? undefined :
+      sourceSetObserver(model, baseCompiler, compiler, context, resolved);
     return {
       compiled,
       executable,
       result,
       context,
-      ...(baseCompiler.originalSourceSet === undefined ? {} : {
-        observeSelection: () => {
-          const observed = resolveHouseholdOriginalSources(model, baseCompiler, context, sourceScenarioFingerprint(resolved));
-          if (canonicalSerialize(observed) !== canonicalSerialize(compiler))
-            throw new ValidationError({ severity: "error", code: "HOUSEHOLD_SOURCE_SELECTION_CHANGED",
-              message: "The published source selection changed. Update the forecast to observe the new publication.",
-              entityType: "household_projection" });
-        },
-      }),
+      ...(observeSelection === undefined ? {} : { observeSelection }),
       read: (performance ?? createPerformanceSession()).measure("application.read_model", () => toReadModel(
         result,
         compiled,
@@ -1435,6 +1455,7 @@ const executeInternal = (
         performance,
         modeledPayroll,
         compiler.openingMode,
+        observeSelection,
       )),
     };
   } catch (error) {
@@ -1794,7 +1815,9 @@ const compareHouseholds = (
       if (sourceSelected && (baseline.context.runId !== alternative.context.runId ||
           canonicalSerialize(request.baseline.model) !== canonicalSerialize(item.model) ||
           canonicalSerialize(request.baseline.request.compiler) !== canonicalSerialize(item.request.compiler) ||
-          canonicalSerialize(baseline.compiled?.reconciledOpeningState) !== canonicalSerialize(alternative.compiled?.reconciledOpeningState)))
+          canonicalSerialize(baseline.compiled?.reconciledOpeningState) !== canonicalSerialize(alternative.compiled?.reconciledOpeningState) ||
+          canonicalSerialize(baseline.compiled?.contentionPolicy ?? null) !== canonicalSerialize(alternative.compiled?.contentionPolicy ?? null) ||
+          baseline.read.openingSnapshot.authoredOpening?.version !== alternative.read.openingSnapshot.authoredOpening?.version))
         throw new ValidationError({ severity: "error", code: "HOUSEHOLD_SOURCE_COMPARISON_INCOMPATIBLE",
           message: "Published comparisons require the same run, saved model, forecast setup and opening state.",
           entityType: "household_projection" });

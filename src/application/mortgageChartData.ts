@@ -1,5 +1,5 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
-import { householdBenefitRows, issuerCardMinimumDto, restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { householdBenefitRows, issuerCardMinimumDto, observeRestoredHouseholdSourceSet, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, hasBoundRetirementCash, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
@@ -252,6 +252,7 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
     const observeSources = reobserveConsumerDebt === undefined ? undefined : captureRestoredHouseholdSourceObservation(original);
     observation.sourceAdmitted(observeSources === undefined ? undefined : () => {
       assertProof();
+      observeRestoredHouseholdSourceSet(original.replay.runContext);
       observeSources();
       assertProof();
     });

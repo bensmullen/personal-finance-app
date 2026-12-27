@@ -174,6 +174,16 @@ export function forecastDiagnosticMessage(diagnostic: {
     case "ASSUMPTION_REFERENCE_NOT_FOUND":
     case "ASSUMPTION_SCENARIO_BINDING_INVALID":
       return "The investment return or income growth relationship is missing or cannot execute in the current plan. Review the linked assumption under Plan → Assumptions. Creating or reconnecting executable model relationships is not supported by this editor; import a model with an existing supported deterministic relationship. Changing a displayed direct return cannot repair it.";
+    case "HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE":
+    case "HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED":
+    case "HOUSEHOLD_SOURCE_SET_INCOMPLETE":
+    case "HOUSEHOLD_SOURCE_SELECTION_CHANGED":
+    case "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED":
+    case "RETIREMENT_HISTORY_PUBLISHER_UNAVAILABLE":
+    case "RETIREMENT_HISTORY_INCOMPLETE":
+    case "RETIREMENT_HISTORY_GUARD_UNSUPPORTED":
+    case "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED":
+      return friendlyText(diagnostic.message ?? "Published financial evidence is unavailable for this forecast.");
     default: {
       const type = diagnostic.entityType as PersonalObjectType;
       const fieldName = diagnostic.fieldPath ?? "";

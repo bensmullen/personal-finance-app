@@ -50,15 +50,16 @@ export function installMedicareSession() {
     }]);
   }
   const selectionMetrics = { reads: 0, returnedBytes: 0 };
+  const directory = { available: true };
   registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     const run = runs.find(item => canonicalSerialize(item.context) === canonicalSerialize(query.context));
-    if (!run || query.householdId !== family.household || query.modelId !== uuid(8700)) return undefined;
+    if (!directory.available || !run || query.householdId !== family.household || query.modelId !== uuid(8700)) return undefined;
     const sources = { status: "selected" as const, sources: { medicareMonths: run.months.map(month => month.input) } };
     selectionMetrics.reads++;
     selectionMetrics.returnedBytes += Buffer.byteLength(canonicalSerialize(sources));
     return sources;
   } });
-  return { book, runs, selectionMetrics };
+  return { book, runs, selectionMetrics, directory };
 }
 
 export const baseline = (draft: ReturnType<typeof model>, count: number, address: HouseholdSourceSetAddress = sourceSet(count)) =>

@@ -508,6 +508,7 @@ export function PersonalFinanceApp() {
     setRetirementBindings([]);
     setHouseholdExecution(undefined);
     setOriginalSourceSet(undefined);
+    setPublishedAlternativeId("");
     setTaxSettlementSetup(undefined);
     setLawAccepted(false);
     setNotice(`${message}. Durable plan dates recovered where supported; review session-only forecast choices before running.`);
@@ -1112,7 +1113,10 @@ export function PersonalFinanceApp() {
                 lawAccepted={lawAccepted}
                 setLawAccepted={setLawAccepted}
                 originalSourceSet={originalSourceSet}
-                selectOriginalSourceSet={setOriginalSourceSet}
+                selectOriginalSourceSet={value => {
+                  setOriginalSourceSet(value);
+                  setPublishedAlternativeId("");
+                }}
                 sourceDiagnostics={interactive.baseline.latestResult?.status === "unavailable" ? interactive.baseline.latestResult.diagnostics : []}
                 setHouseholdExecution={(bindings) => {
                   const mortgages = objectEntries(draft, "Liability").filter((item) => item.liability_type === "mortgage");
@@ -1208,7 +1212,10 @@ export function PersonalFinanceApp() {
             <>
             {originalSourceSet && <section className="panel" aria-label="Published comparison basis">
               <label>Published alternative scenario ID
-                <input value={publishedAlternativeId} onChange={event => setPublishedAlternativeId(event.target.value)}
+                <input value={publishedAlternativeId} onChange={event => {
+                  setPublishedAlternativeId(event.target.value);
+                  interactive.invalidateComparison();
+                }}
                   maxLength={36} autoComplete="off" aria-describedby="published-comparison-help" />
               </label>
               <p id="published-comparison-help">Use the scenario ID issued for these changes on the selected published run.</p>

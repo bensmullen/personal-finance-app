@@ -2502,8 +2502,13 @@ test("a saved source selection survives reload and a worker without its publishe
   await openPlanDetails(page);
   await expect(page.getByLabel("Publisher ID", { exact: true })).toHaveValue("unavailable-test-publisher");
   await expect(page.getByLabel("Published run ID", { exact: true })).toHaveValue("a4830000-0000-4000-8000-000000000001");
+  await configureOwnedFunding(page);
+  await page.getByLabel("Simulation end", { exact: true }).fill("2026-04-01");
+  await configureTaxSettlement(page);
+  await page.locator('[data-repair="lawScenario"]').check();
+  await page.getByRole("button", { name: "Apply setup & run forecast", exact: true }).click();
   await expect(sources).toContainText("no registered publisher");
-  await page.getByRole("button", { name: "Update forecast", exact: true }).click();
+  await page.locator('button.context-update[aria-label="Update forecast"]:visible').first().click();
   await expect(sources).toContainText("no registered publisher");
   await page.getByRole("button", { name: "What If?", exact: true }).click();
   await page.getByLabel("Published alternative scenario ID", { exact: true }).fill("a4830000-0000-4000-8000-000000000002");
