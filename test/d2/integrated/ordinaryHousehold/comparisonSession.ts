@@ -1,6 +1,6 @@
 import { compileCashFlow, compileExecutableScenario } from "../../../../src/application/compiler/index.js";
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
-import { createSyntheticPersonalDraft, type JsonObject } from "../../../../src/application/personalMvp.js";
+import { createSyntheticPersonalDraft, type JsonObject, type PersonalDraft } from "../../../../src/application/personalMvp.js";
 import { modeledPayrollKey } from "../../../../src/simulation/d2/integration/householdWages/modeledPayroll.js";
 import { scenarioId } from "../../../../src/simulation/run.js";
 import { resolveScenario, type ExecutableScenario } from "../../../../src/simulation/scenario.js";
@@ -9,7 +9,8 @@ import { ordinaryHouseholdModel, publishOrdinaryWithdrawal } from "../retirement
 import { fixture } from "../retirementCash/scenario.js";
 
 export function installComparisonSession() {
-  const { model: baselineModel, request: published } = ordinaryHouseholdModel(2);
+  const { model: authored, request: published } = ordinaryHouseholdModel(2);
+  const baselineModel: PersonalDraft = authored;
   const expense = createSyntheticPersonalDraft().objects.Expense![0] as Record<string, unknown>;
   const model = { ...baselineModel, objects: { ...baselineModel.objects,
     Scenario: baselineModel.objects.Scenario!.map(plan => ({ ...(plan as JsonObject), start_date: "2026-06-01", end_date: "2026-08-01" })),

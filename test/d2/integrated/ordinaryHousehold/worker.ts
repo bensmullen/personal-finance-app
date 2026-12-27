@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { EvidenceWorkerRequest, EvidenceWorkerResponse, ForecastWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { installCombinedSession } from "./combinedSession.js";
+import { installMixedCombinedSession } from "./mixedCombinedSession.js";
 import { installMedicareSession } from "./medicareSession.js";
 
 type Mode = "available" | "unregistered" | "withdraw" | "withdraw-directory";
-type Cohort = "medicare" | "combined";
+type Cohort = "medicare" | "combined" | "mixed-lifecycle";
 export function inFreshWorker(cohort: Cohort, mode: Mode, request: ForecastWorkerRequest | EvidenceWorkerRequest) {
   const directory = mkdtempSync(join(tmpdir(), "pfm-ordinary-worker-"));
   try {
@@ -41,6 +42,9 @@ if (process.env.PFM_ORDINARY_TEST_WORKER === "1") {
       withdraw = mode === "withdraw-directory"
         ? () => { directory.available = false; }
         : () => { runs[1]!.months.at(-1)!.publishers.controls.route = () => undefined; };
+    } else if (cohort === "mixed-lifecycle") {
+      const { premium } = installMixedCombinedSession(true);
+      withdraw = () => { premium.control.withdrawn = true; };
     } else {
       const { premium } = installCombinedSession();
       withdraw = () => { premium!.control.withdrawn = true; };

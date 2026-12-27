@@ -22,6 +22,9 @@ export const rothBooks = new Map<string, RothOriginalPorts>();
 registerEducationCashOriginals(run => cashBooks.get(run.runId) ?? {});
 registerEducationRothOriginals(run => rothBooks.get(run.runId) ?? {});
 
+type EducationRoster = { householdId: string; ownerId: string; beneficiaryId: string };
+const defaultRoster: EducationRoster = { householdId: household, ownerId: parent, beneficiaryId: child };
+
 function replaceIds<T>(value: T, mapping: Readonly<Record<string, string>>): T {
   if (typeof value === "string") return (mapping[value] ?? value) as T;
   if (Array.isArray(value)) return value.map(item => replaceIds(item, mapping)) as T;
@@ -41,9 +44,9 @@ function opening(planCash: string, investedValue: string): AuthoritativeState {
 }
 
 export function withdrawal(kind: "qualified_distribution" | "nonqualified_distribution", institution = false,
-  terms?: Parameters<typeof makeWithdrawal>[3], planIdentity?: { planId: string; providerId: string; beneficiaryId?: string }) {
+  terms?: Parameters<typeof makeWithdrawal>[3], planIdentity?: { planId: string; providerId: string; beneficiaryId?: string }, roster = defaultRoster) {
   const document = makeWithdrawal("cash", kind, institution, terms);
-  const mapping = { household, parent, child: planIdentity?.beneficiaryId ?? child, "container-cash": plan, "plan-cash-cash": source, "owned-bank": bank,
+  const mapping = { household: roster.householdId, parent: roster.ownerId, child: planIdentity?.beneficiaryId ?? roster.beneficiaryId, "container-cash": plan, "plan-cash-cash": source, "owned-bank": bank,
     ...(planIdentity === undefined ? {} : { "plan-cash": planIdentity.planId, "custodian-cash": planIdentity.providerId }) };
   document.binding = { ...document.binding, identity: replaceIds(document.binding.identity, mapping) };
   for (const role of allRoles) {
@@ -55,8 +58,8 @@ export function withdrawal(kind: "qualified_distribution" | "nonqualified_distri
   return { document, f, selection: { scenarioId: f.context.scenarioId, identity, event, originals } };
 }
 
-export function trusteeTransfer(months = 1, priorRegularContribution = true) {
-  const request = replaceIds(makeRothRequest("physical"), { "hh-physical": household, "parent-physical": parent, "child-physical": child,
+export function trusteeTransfer(months = 1, priorRegularContribution = true, roster = defaultRoster) {
+  const request = replaceIds(makeRothRequest("physical"), { "hh-physical": roster.householdId, "parent-physical": roster.ownerId, "child-physical": roster.beneficiaryId,
     "container-physical": plan, "cash-physical": source, "holding-physical": holding, "roth-physical": roth });
   // The ordinary model has a January 1 opening with no same-year IRA usage.
   // The direct-state tests separately exercise reconciliation of prior usage.
@@ -147,8 +150,9 @@ export function laterTrusteeTransfer(first: ReturnType<typeof trusteeTransfer>,
   return { selection, ports, originals };
 }
 
-export function educationCashAfterRothModel(months = 1) {
-  const transfer = trusteeTransfer(months, false), cash = cashAfterRoth(transfer);
+export function educationCashAfterRothModel(months = 1, roster = defaultRoster) {
+  const { householdId, ownerId, beneficiaryId } = roster;
+  const transfer = trusteeTransfer(months, false, roster), cash = cashAfterRoth(transfer);
   const { context } = transfer.f;
   const draft = createSyntheticPersonalDraft();
   const row = (collection: string) => (draft.objects[collection] as readonly Readonly<Record<string, JsonValue>>[])[0]!;
@@ -157,16 +161,16 @@ export function educationCashAfterRothModel(months = 1) {
     opening_date: "2026-01-01", opening_balance: balance, tax_treatment: taxTreatment,
   });
   const model: PortableModelEnvelope = { ...draft, objects: { ...draft.objects,
-    Household: [{ ...row("Household"), household_id: household, household_type: "family", members: [parent, child] }],
+    Household: [{ ...row("Household"), household_id: householdId, household_type: "family", members: [ownerId, beneficiaryId] }],
     Person: [
-      { ...row("Person"), person_id: parent, household_id: household },
-      { ...row("Person"), person_id: child, household_id: household, date_of_birth: "2004-01-01" },
+      { ...row("Person"), person_id: ownerId, household_id: householdId },
+      { ...row("Person"), person_id: beneficiaryId, household_id: householdId, date_of_birth: "2004-01-01" },
     ],
     Account: [
-      account(bank, parent, "checking", "50.01", "taxable"),
-      account(source, parent, "529", "900", "tax_free"),
-      account(plan, parent, "529", "0", "tax_free"),
-      account(roth, child, "roth_ira", "100.02", "tax_free"),
+      account(bank, ownerId, "checking", "50.01", "taxable"),
+      account(source, ownerId, "529", "900", "tax_free"),
+      account(plan, ownerId, "529", "0", "tax_free"),
+      account(roth, beneficiaryId, "roth_ira", "100.02", "tax_free"),
     ],
     Investment: [{ ...row("Investment"), investment_id: holding, account_id: plan, quantity: "1",
       price: "100.05", market_value: "100.05", return_model_id: null }],
@@ -177,8 +181,8 @@ export function educationCashAfterRothModel(months = 1) {
     baseCurrency: "USD", asOf: "2026-01-28", dataCutoff: "2026-01-28", simulationStart: "2026-01-01",
     simulationEnd: context.simulationEnd.slice(0, 10), selectedRootScenarioId: context.scenarioId,
     sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: bank,
-    investmentExecutionOwnerId: parent, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
-    liabilityExecutionOwnerId: parent, liabilityExecutionProfiles: [], retirementBindings: [],
+    investmentExecutionOwnerId: ownerId, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
+    liabilityExecutionOwnerId: ownerId, liabilityExecutionProfiles: [], retirementBindings: [],
     educationCashSource: cash.selection, educationRothSource: transfer.selection,
   }, context.runId);
   return { model, request, transfer, cash };
@@ -188,7 +192,7 @@ export function cashAfterRoth(transfer: ReturnType<typeof trusteeTransfer>, oneC
   identityChange: Partial<Pick<ReturnType<typeof trusteeTransfer>["selection"]["binding"]["identity"], "beneficiaryId" | "planId" | "providerId">> = {}) {
   const prior = transfer.selection.binding;
   const { document, selection } = withdrawal("nonqualified_distribution", false,
-    { effectiveAt: civilDate("2026-01-20"), gross: money("101.03") }, { ...prior.identity, ...identityChange });
+    { effectiveAt: civilDate("2026-01-20"), gross: money("101.03") }, { ...prior.identity, ...identityChange }, prior.identity);
   const provenance = document.originals.plan.payload.plan.source;
   const contributions = transfer.document.originals.plan.payload.plan.contributions.map(lot => ({ ...lot,
     source: { ...provenance, sourceId: lot.fundingOperationId, publishedAt: lot.fundedAt, start: lot.fundedAt, asOf: lot.fundedAt } }));

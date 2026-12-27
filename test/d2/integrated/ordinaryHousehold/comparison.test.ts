@@ -92,3 +92,24 @@ it.each([
     diagnostics: [{ code: "HOUSEHOLD_SOURCE_SET_INCOMPLETE" }] } });
   expect(response).not.toHaveProperty("result.points");
 });
+
+it.each([
+  ["legacy_heloc", "no supported normal household servicing and replay path"],
+  ["legacy_ira", "no independently qualified normal household posting path"],
+  ["529_plan_transfer", "no independently qualified normal household posting path"],
+] as const)("keeps %s outside ordinary source-backed posting and evidence", (route, explanation) => {
+  const { model, request } = ordinaryHouseholdModel(1);
+  const publisherId = `test-unsupported-${route}`;
+  registerHouseholdSourceSetPublisher({ publisherId, select: () => ({ status: "unsupported", route }) });
+  const { retirementCashSource: _source, ...compiler } = request.compiler;
+  const selected = { ...request, compiler: { ...compiler, originalSourceSet: { publisherId, runId: request.runIdentity } } };
+  const response = executeForecastWorkerRequest({
+    requestId: 1, operation: "baseline_forecast", model, request: selected,
+    fingerprint: calculationFingerprint("baseline_forecast", model, selected),
+    performanceContext: { runId: selected.runIdentity, dataClassification: "synthetic", modelCounts: {},
+      executionLocation: "browser_worker", cacheState: "miss" },
+  }, { now: () => 0 });
+  expect(response).toMatchObject({ outcome: "result", result: { status: "unavailable",
+    message: expect.stringContaining(explanation), diagnostics: [{ code: "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED" }] } });
+  expect(response).not.toHaveProperty("result.points");
+});

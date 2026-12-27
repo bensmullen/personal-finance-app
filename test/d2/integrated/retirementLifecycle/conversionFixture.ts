@@ -1,7 +1,7 @@
 import { createHouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
 import { createSyntheticPersonalDraft } from "../../../../src/application/personalMvp.js";
 import { domainId } from "../../../../src/identity/index.js";
-import { scenarioId, runId } from "../../../../src/simulation/run.js";
+import { scenarioId, runId, type RunContext } from "../../../../src/simulation/run.js";
 import { qualifyRegularIraBankRoute, registerHouseholdBankOriginalProvider,
   type HouseholdBankOriginal, type RegularIraBankDebit } from "../../../../src/simulation/d2/integration/householdBank/index.js";
 import { iraConversionDigest, registerIraConversionOriginals, type IraConversionOriginal } from "../../../../src/simulation/d2/integration/retirementLifecycle/iraConversion.js";
@@ -50,14 +50,22 @@ function read<K extends ConversionRole | "compensation">(role: K, run: string, s
 const pin = <K extends ConversionRole | "compensation">(o: IraConversionOriginal<K>) => ({ publisherId: o.publisherId, sourceId: o.sourceId,
   revisionId: o.revisionId, digest: iraConversionDigest(o) });
 
-export function conversionModel(months = 1, publish = true) {
+type ConversionFixtureScope = {
+  readonly context: Pick<RunContext, "runId" | "scenarioId" | "asOf" | "dataCutoff" | "simulationStart" | "simulationEnd">;
+  readonly householdId: string;
+  readonly personId: string;
+  readonly bankId: string;
+};
+
+export function conversionModel(months = 1, publish = true, scope?: ConversionFixtureScope) {
   const modelBase = createSyntheticPersonalDraft();
   const template = (modelBase.objects.Account as readonly Record<string, unknown>[])[0]!;
-  const householdId = "90000000-0000-4000-8000-000000000002", personId = "90000000-0000-4000-8000-000000000003";
-  const bank = "90000000-0000-4000-8000-000000000004", sourceAccountId = uuid(318), destinationAccountId = uuid(319);
-  const root = scenarioId("90000000-0000-4000-8000-000000000011");
+  const householdId = scope?.householdId ?? "90000000-0000-4000-8000-000000000002";
+  const personId = scope?.personId ?? "90000000-0000-4000-8000-000000000003";
+  const bank = scope?.bankId ?? "90000000-0000-4000-8000-000000000004", sourceAccountId = uuid(318), destinationAccountId = uuid(319);
+  const root = scope?.context.scenarioId ?? scenarioId("90000000-0000-4000-8000-000000000011");
   const start = instant("2026-01-01T00:00:00.000Z"), cutoff = instant("2026-01-28T00:00:00.000Z");
-  const run = { runId: runId(uuid(320 + months)), scenarioId: root, asOf: cutoff, dataCutoff: cutoff,
+  const run = scope?.context ?? { runId: runId(uuid(320 + months)), scenarioId: root, asOf: cutoff, dataCutoff: cutoff,
     simulationStart: start, simulationEnd: utcMonthlyPeriods(start, months).at(-1)!.end };
   const event: Omit<IraConversionSelection, "originals"> = { scenarioId: root, householdId, personId, sourceAccountId, destinationAccountId,
     sourceFamily: "traditional_ira", effectiveAt: civilDate("2026-01-15"), operationId: `synthetic-ira-conversion-${months}` };
@@ -88,7 +96,7 @@ export function conversionModel(months = 1, publish = true) {
     sameInstantCashFlowOrder: "income_before_expense", cashFlowExecutionAccountId: bank,
     investmentExecutionOwnerId: personId, investmentTransferInstructions: [], investmentPurchaseInstructions: [],
     liabilityExecutionOwnerId: personId, liabilityExecutionProfiles: [], retirementBindings: [], iraConversionSource: selection }, run.runId);
-  return { run, book, selection, model, request };
+  return { run, book, selection, model, request, bank };
 }
 
 export function publishRegularIra(context: Pick<ReturnType<typeof conversionModel>["run"], "runId" | "scenarioId" |
@@ -148,11 +156,11 @@ export function publishRegularIra(context: Pick<ReturnType<typeof conversionMode
   return { contribution, bankContext };
 }
 
-export function backdoorModel(months = 1, deductible?: string) {
-  const base = conversionModel(months, false);
+export function backdoorModel(months = 1, deductible?: string, scope?: ConversionFixtureScope) {
+  const base = conversionModel(months, false, scope);
   const { run, selection } = base;
   const { contribution, bankContext } = publishRegularIra(run, {
-    householdId: selection.householdId, personId: selection.personId, bank: "90000000-0000-4000-8000-000000000004",
+    householdId: selection.householdId, personId: selection.personId, bank: base.bank,
     destinationAccountId: selection.sourceAccountId, effectiveAt: "2026-01-10", sourceCashBefore: "50.01",
     destinationCashBefore: "800.20", gross: "23.18", annualMaximum: "100.04", compensationMaximum: "70.02", deductible, usage: [],
   });
