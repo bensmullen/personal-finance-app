@@ -29,6 +29,8 @@ export type Question = {
 };
 export const requestFamily = (goal: Goal) => "plan." + goal + "_request";
 const personName = (row: JsonObject) => [row.first_name, row.last_name].filter(Boolean).join(" ") || "Household member";
+const accountNames: Record<string, string> = { traditional_401k: "Traditional 401(k)", roth_401k: "Roth 401(k)", traditional_ira: "Traditional IRA",
+  roth_ira: "Roth IRA", "403b": "403(b)", "457b": "457(b)", sep_ira: "SEP IRA", simple_ira: "SIMPLE IRA", other: "Other plan" };
 const plans: Record<string, string> = { "403b": "403(b)", "457b": "governmental 457(b)", other: "federal TSP", sep_ira: "SEP IRA", simple_ira: "SIMPLE IRA" };
 const retirement = ["traditional_ira", "sep_ira", "simple_ira", "traditional_401k", "403b", "457b"];
 const record = (value: unknown): value is JsonObject => !!value && typeof value === "object" && !Array.isArray(value);
@@ -61,11 +63,12 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
   function link(key: string, label: string, type: PersonalObjectType, rows: readonly JsonObject[], optional = false) {
     questions.push({ key, label, format: "choice", owner: type, optional, options: rows.map(row => {
       const value = String(row[type.toLowerCase() + "_id"]);
-      const name = type === "Person" ? personName(row) : String(row.name || row.source || row.category || row.symbol || row.instrument_subtype || type);
+      const name = type === "Person" ? personName(row) : String(row.name || row.source || row.category || row.symbol || (type === "Investment" ? accounts.find(item => item.account_id === row.account_id)?.name : undefined) || type);
       const holder = person(row.owner_id);
-      const caption = type === "Account" ? [row.account_type, holder ? personName(holder) : "Household", row.institution].filter(Boolean).join(" · ")
+      const caption = type === "Account" ? [accountNames[String(row.account_type)] ?? row.account_type, holder ? personName(holder) : "Household", row.institution].filter(Boolean).join(" · ")
         : type === "Liability" ? [row.liability_type, row.current_balance, "USD"].join(" · ")
-        : type === "Investment" ? [row.instrument_subtype, row.acquisition_date, row.cost_basis].filter(Boolean).join(" · ")
+        : type === "Investment" ? [row.instrument_subtype === "series_ee" ? "Series EE" : row.instrument_subtype === "tips" ? "TIPS" : row.instrument_subtype,
+          row.acquisition_date, row.cost_basis == null ? undefined : "basis " + row.cost_basis + " USD", row.market_value == null ? undefined : "opening " + row.market_value + " USD"].filter(Boolean).join(" · ")
         : type === "Expense" ? [row.amount, row.frequency].join(" · ") : "";
       return { value, label: caption ? name + " · " + caption.replaceAll("_", " ") : name };
     }) });
@@ -120,6 +123,10 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
       choice("payer", "Who contributes?", account?.account_type === "sep_ira" ? { employer: "Employer" } : { employee: "I do", employer: "Employer" });
       if (a.payer === "employee") salary();
       date("Contribution date"); amount("Contribution for this payment");
+      if (!a.salary) field("sponsor", "Employer on the plan statement", "text", true);
+      if (a.payer === "employee" && account) {
+        link("position", "Payroll investment, if known", "Investment", objects(model, "Investment").filter(row => row.account_id === account.account_id), true);
+      }
       break;
     case "ira":
       choice("kind", "What do you need to check?", { basis: "After-tax IRA basis", contribution: "Nondeductible contribution", conversion: "Convert to Roth", rollover: "Direct IRA rollover" });
@@ -170,12 +177,13 @@ export function requestQuestions(model: PersonalDraft, goal: Goal, a: Answers): 
       date(); amount("Requested amount");
       break;
     case "coverage":
-      member();
+      link("person", "Who pays for this coverage?", "Person", people);
       choice("route", "Where does the premium come from?", { payroll: "Paycheck before taxes", bank: "Bank account after taxes" });
       if (a.route === "payroll") salary();
       if (a.route === "bank") bank();
       date("Coverage starts"); field("end", "First day without coverage", "date");
       amount("Your share each month");
+      if (people.length > 1 || a.insured) link("insured", "Covered person, if different from the payer", "Person", people.filter(row => row.person_id !== a.person), true);
       field("provider", "Insurance provider", "text", true);
       field("employer", "Employer share each month", "money", true);
       break;
@@ -213,7 +221,7 @@ export function applicableAnswers(model: PersonalDraft, goal: Goal, input: Answe
   const result: Record<string, string> = {};
   for (const field of requestQuestions(model, goal, input)) {
     const answer = input[field.key];
-    if (answer) result[field.key] = answer;
+    if (answer?.trim()) result[field.key] = answer;
     else if (suggest && field.owner && !field.optional && field.options?.length === 1)
       result[field.key] = field.options[0]!.value;
   }
@@ -236,6 +244,8 @@ export function requestContext(model: PersonalDraft, { goal, answers }: Request)
   return {
     age, person: person && personName(person),
     year: utcDate(date) ? date.slice(0, 4) : undefined,
+    workplace: goal === "workplace" ? account?.tax_treatment === "tax_deferred" ? "Pre-tax" :
+      account?.tax_treatment === "tax_free" ? "Roth" : account?.tax_treatment === "mixed" ? "After-tax, outside Roth" : "Unknown" : undefined,
     treatment: account?.tax_treatment === "tax_deferred" ? "Tax deferred" : account?.tax_treatment === "tax_free" ? "Tax free" : undefined,
     afterDeductions: net && net.compare(decimal("0")) >= 0 ? net.toString() : undefined,
   };
@@ -263,12 +273,19 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
         errors[key] = "Choose an account open on the requested date.";
     }
   }
+  if (goal === "coverage" && a.date && a.end && objects(model, "Insurance").some(policy =>
+      policy.insurance_type === "health" && policy.insured_person_id === (a.insured || a.person) &&
+      a.date! < String(policy.end_date) && a.end! > String(policy.start_date)))
+    errors.date = "Review the existing health policy before requesting overlapping coverage.";
+  if (goal === "workplace" && a.account && !errors.account && !["tax_deferred", "tax_free", "mixed"].includes(String(
+    objects(model, "Account").find(row => row.account_id === a.account)?.tax_treatment)))
+    errors.account = "Choose the plan’s deferred, Roth or after-tax account from the employer statement.";
   if (a.start && a.date && a.start < a.date) errors.start = "First payment must be on or after the planned claim.";
   if (a.end && a.date && a.end <= a.date) errors.end = "Coverage must end after it starts.";
   if (goal === "ira" && a.kind === "basis" && !a.date?.endsWith("-12-31")) errors.date = "Use December 31 for this tax year.";
   if (a.date && goal === "medicare" && !a.date.endsWith("-01")) errors.date = "Choose the first day of the coverage month.";
-  if (a.amount && ["social", "pension", "withdrawal"].includes(goal) && !errors.amount && !errors.withholding && !errors.deduction &&
-      decimal(a.withholding || "0").plus(decimal(a.deduction || "0")).compare(decimal(a.amount)) > 0)
+  if (a.amount && /^\d+(?:\.\d+)?$/.test(a.amount) && ["social", "pension", "withdrawal"].includes(goal) && !errors.amount && !errors.withholding && !errors.deduction &&
+      decimal(a.withholding?.trim() || "0").plus(decimal(a.deduction?.trim() || "0")).compare(decimal(a.amount)) > 0)
     errors[a.deduction ? "deduction" : "withholding"] = "Known deductions cannot exceed the gross amount. Check the quote.";
   for (const other of planningRequests(model)) {
     if (other.id === id) continue;
@@ -276,7 +293,7 @@ export function requestProblems(model: PersonalDraft, { id, goal, answers }: Req
     if (a.expense && a.expense === b.expense && a.date?.slice(0, 7) === b.date?.slice(0, 7)) errors.expense = "Already linked for this month. Review the existing request first.";
     if (other.goal !== goal) continue;
     const same = (keys: string[]) => keys.every(key => a[key] === b[key]);
-    if (goal === "coverage" && same(["person"]) && a.date! < b.end! && b.date! < a.end!)
+    if (goal === "coverage" && (a.insured || a.person) === (b.insured || b.person) && a.date! < b.end! && b.date! < a.end!)
       errors.date = "Coverage overlaps another policy request. Review its dates first.";
     if (goal === "medicare" ? same(["person", "date"]) && (!a.part || !b.part || a.part === b.part)
       : goal === "fsa" && a.kind !== "claim" && b.kind !== "claim" ? same(["person", "date"])
@@ -307,10 +324,10 @@ export function recordCoverage(model: PersonalDraft, request: Request): Personal
     throw new Error("Review the existing policy before adding coverage.");
   const checked = changeRequest(model, request);
   const a = planningRequests(checked).find(row => row.id === request.id)!.answers;
-  if (objects(model, "Insurance").some(row => row.insurance_type === "health" && row.insured_person_id === a.person &&
+  if (objects(model, "Insurance").some(row => row.insurance_type === "health" && row.insured_person_id === (a.insured || a.person) &&
       a.date! < String(row.end_date) && String(row.start_date) < a.end!)) throw new Error("Review the overlapping health policy first.");
   const policy: JsonObject = { insurance_id: request.id, insurance_type: "health", policy_family: "health_insurance",
-    owner_id: a.person!, insured_person_id: a.person!, premium: a.amount!, premium_frequency: "monthly",
+    owner_id: a.person!, insured_person_id: a.insured || a.person!, premium: a.amount!, premium_frequency: "monthly",
     start_date: a.date!, end_date: a.end!, ...(a.provider ? { provider: a.provider } : {}),
     ...(a.route === "bank" ? { premium_account_id: a.bank! } : {}) };
   const next = changeRequest(checked, request, true);
@@ -330,11 +347,11 @@ export function coverageRequest(model: PersonalDraft, id: string): Request | und
   const p = policies[0], link = links[0];
   if (!UUID.test(id) || !p || !link || policies.length !== 1 || links.length !== 1 || link.version !== 1 ||
     p.insurance_type !== "health" || p.policy_family !== "health_insurance" || p.premium_frequency !== "monthly" ||
-    p.insured_person_id !== p.owner_id || !!p.premium_account_id === !!link.salary ||
+    typeof p.insured_person_id !== "string" || !!p.premium_account_id === !!link.salary ||
     Object.keys(p).some(key => !["insurance_id", "insurance_type", "policy_family", "owner_id", "insured_person_id",
       "premium", "premium_frequency", "start_date", "end_date", "provider", "premium_account_id"].includes(key)) ||
     Object.keys(link).some(key => !["version", "policy", "salary", "employer"].includes(key))) return;
-  const answers = { person: p.insured_person_id, amount: p.premium, date: p.start_date, end: p.end_date,
+  const answers = { person: p.owner_id, ...(p.insured_person_id !== p.owner_id ? { insured: p.insured_person_id } : {}), amount: p.premium, date: p.start_date, end: p.end_date,
     ...(p.provider !== undefined ? { provider: p.provider } : {}),
     ...(link.employer !== undefined ? { employer: link.employer } : {}),
     ...(link.salary ? { route: "payroll", salary: link.salary } : { route: "bank", bank: p.premium_account_id }) };
@@ -379,5 +396,5 @@ export function completeTreasuryOpening(model: PersonalDraft, id: string, lotRef
     throw new Error("Enter the lot reference from the custody statement.");
   const lot = { id: lotReference, quantity: "1", acquired: row.acquisition_date, basis: row.cost_basis! };
   return { ...model, objects: { ...model.objects, Investment: model.objects.Investment!.map(item => item !== row ? item :
-    { ...row, owner_id: account.owner_id!, tax_lots: [lot], price: statementValue, market_value: statementValue }) } };
+    { ...row, tax_lots: [lot], price: statementValue, market_value: statementValue }) } };
 }

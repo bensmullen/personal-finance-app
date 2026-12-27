@@ -39,3 +39,31 @@ Only independently selected originals can drive the corresponding conditional
 writers. Keep the monthly evidence separate from the requested amounts.
 The installed host has no institutional readers. Independent rendered review,
 financial review and #120 remain outstanding.
+
+## Evidence and handoff
+
+| Journey | Browser task and CI screenshot | Independent economic checks to review |
+|---|---|---|
+| A1 | In `e2e/planning-goals.spec.ts`, correct a fractional cent by keyboard or touch, review a claim, save, reload, open What If and remove. Compare `quote-390`, `quote-1440` and `pension-result`. A modeled pension reaches checking without an award. | `ordinaryHousehold/combined.test.ts` and `e2e/personal-mvp.spec.ts` use synthetic originals for the conditional payment and withdrawal cases. Inspect `published-retirement`. |
+| A2–A4 | Save and reopen an employer contribution, Form 8606 balance and distribution request. Compare entered withholding with the exact amount after that deduction. The IRA and payroll editors remain the owners of modeled purchases. | `retirementLifecycle/workplace.test.ts`, `conversion.test.ts`, `iraCloseout.test.ts` and `ordinaryHousehold/lifecycle.test.ts` cover signed payments, shared capacity, annual character and mismatched monthly evidence. |
+| B1–B3 | Review an auto loan extra payment and priority, create a Series EE opening lot from its statement, and reopen an unsupported plan transfer. | `ordinaryHousehold/combined.test.ts`, `mixedLifecycle.test.ts` and `retirementLifecycle/education.test.ts` cover qualified loan, Treasury and education results. The opening statement records one unit at statement value. It cannot establish an issuer schedule or a sale. |
+| C1–C3 | Record, reopen and recover a health policy, preserve the FSA paycheck link, and change no Medicare election to an elected zero at 200% text. Compare `medicare-large-text` and the mobile actions. | `ordinaryHousehold/medicare.test.ts` and `combined.test.ts` cover the independent inventory, paid routes, payroll, bank and restricted benefits. |
+
+The family tests under `test/d2/integrated` exercise conditional economics.
+They are separate from the browser tests of the shipped host. The latter
+exercise saved intent and missing evidence, with the installed synthetic
+Medicare test explicitly isolated. Only existing scenario changes affect
+What If. The request amount is never a comparison delta. A changed model,
+cutoff or scenario needs fresh independent source selection.
+
+Review the exact PR run's `browser-traces-*` archives under
+`test-results/planning-goals-*` for the screenshots, including
+`saved-request.png` for the linked-owner tasks. Verify reading order, focus,
+navigation clearance, zoom and understandable recovery independently on both
+sizes. Review financial character and source revisions separately before PM
+acceptance. No real SSA, pension, employer, loan, Treasury, trustee, CMS or
+benefits feed or new tax rules ship here. A request has no institution-issued
+fulfillment link. It stays incomplete even if a separate forecast happens to
+contain a similar payment. The coverage link retains only the request's
+paycheck and employer-share context. The Insurance policy remains the sole
+owner of its amount and coverage dates.

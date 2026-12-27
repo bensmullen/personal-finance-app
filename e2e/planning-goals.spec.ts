@@ -1,6 +1,21 @@
 import { test, expect, type Page } from "@playwright/test";
 import { clickFinancialDestination, navigateOwner, saveCurrentModel } from "./navigation.js";
 
+// Capture the real mobile viewport on both sides of the scroll, including
+// the fixed navigation. A tall element screenshot would paint it over content.
+async function reviewEvidence(page: Page, name: string, info: import("@playwright/test").TestInfo) {
+  const section = page.locator(".planning-goals");
+  if ((page.viewportSize()?.width ?? 0) > 900) return section.screenshot({ path: info.outputPath(name + ".png") });
+  await section.evaluate(node => node.scrollIntoView({ block: "start", behavior: "instant" }));
+  await page.screenshot({ path: info.outputPath(name + ".png") });
+  const action = section.locator(".controls button.primary").first();
+  await action.evaluate(node => node.scrollIntoView({ block: "center", behavior: "instant" }));
+  expect(await action.evaluate(node => {
+    const { x, y, width, height } = node.getBoundingClientRect();
+    return node.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+  })).toBe(true);
+  await page.screenshot({ path: info.outputPath(name + "-actions.png") });
+}
 async function start(page: Page) {
   await page.goto("/");
   await page.getByRole("button", { name: "Use synthetic example", exact: true }).click();
@@ -35,7 +50,7 @@ for (const width of [1440, 390]) test.describe("Plan benefits at " + width, () =
     await expect(amount).toHaveValue("1000.01");
     await section.getByText("Review request", { exact: true }).click();
     await expect(section).toContainText("1,000.01 USD");
-    await section.screenshot({ path: info.outputPath("quote-" + width + ".png") });
+    await reviewEvidence(page, "quote-" + width, info);
     await section.getByText("Confirm request", { exact: true }).click();
     await reloadPlan(page);
     await clickFinancialDestination(page, "Planning");
@@ -74,7 +89,7 @@ test("Medicare no election and elected zero stay distinct at double text size", 
   await section.getByText("Review request", { exact: true }).click();
   await expect(section).toContainText("0 USD");
   expect(await section.evaluate(node => node.scrollWidth <= node.clientWidth)).toBe(true);
-  await section.screenshot({ path: info.outputPath("medicare-large-text.png") });
+  await reviewEvidence(page, "medicare-large-text", info);
   await section.getByText("Confirm request", { exact: true }).click();
   await reloadPlan(page);
   await navigateOwner(page, "Money", "Insurance & coverage");
@@ -143,15 +158,26 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
   if (area === "Debt") model = addPersonalObject(model, "Liability", key(4),
     { name: "Car", owner_id: family.household, liability_type: "auto", principal: "10000", current_balance: "8000",
       interest_rate: "0.05", origination_date: "2025-01-01", maturity_date: "2030-01-01" });
-  if (goal === "Review a Treasury bond") model = addPersonalObject(model, "Investment", key(5),
-    { account_id: family.brokerageAccount, owner_id: family.person, investment_type: "bond", instrument_subtype: "series_ee",
-      acquisition_date: "2025-11-01", cost_basis: "250", quantity: "1" });
   await importDraft(page, model);
   const visit = () => area === "Cash" ? navigateOwner(page, "Money", "Insurance & coverage") : clickFinancialDestination(page, area);
   await visit();
   const section = page.locator(".planning-goals");
   await section.getByText("What would you like to plan?").click();
   await section.getByRole("button", { name: goal, exact: true }).click();
+  if (goal === "Review a Treasury bond") {
+    await section.getByRole("button", { name: "Add investment", exact: true }).click();
+    const creating = page.getByRole("dialog", { name: "Create Investment" });
+    await creating.getByLabel("Investment account", { exact: true }).selectOption(family.brokerageAccount);
+    await creating.getByLabel("Investment product", { exact: true }).selectOption("series_ee");
+    await expect(creating.getByLabel("Quantity", { exact: true })).toHaveValue("1");
+    await creating.getByLabel("Acquisition date", { exact: true }).fill("2025-11-01");
+    await creating.getByLabel("Cost basis", { exact: true }).fill("250");
+    await creating.getByLabel("Opening statement value", { exact: true }).fill("251.01");
+    await creating.getByLabel("Custodian lot reference", { exact: true }).fill("Example-lot");
+    await creating.getByRole("button", { name: "Create Investment", exact: true }).click();
+    await expect(creating).toHaveCount(0);
+    await section.getByLabel("Which Treasury lot?", { exact: true }).selectOption({ index: 1 });
+  }
   for (const [name, answer] of Object.entries({ ...answers, date: "kind" in answers && answers.kind === "basis" ? "2026-12-31" : "2026-02-01" })) {
     if (["priority", "withholding"].includes(name)) await section.getByText("Review details", { exact: true }).click();
     const input = section.locator('[data-financial-field$=".' + name + '"]');
@@ -167,7 +193,25 @@ for (const [area, goal, evidence, answers] of journeys) test(goal + " keeps link
   await section.locator(".saved-request summary").click();
   await expect(section).toContainText(evidence);
   await expect(section.locator(".saved-request .goal-gap")).toHaveAttribute("data-status", goal === "Use 529 savings" ? "unsupported" : "incomplete");
-  await section.screenshot({ path: info.outputPath("saved-request.png") });
+  if (goal === "Review a Treasury bond") {
+    await expect(section).toContainText("2025-11-01");
+    await expect(section).toContainText("250");
+  }
+  await reviewEvidence(page, "saved-request", info);
+  if (goal === "Pay for health coverage") {
+    await section.getByText("Edit request").click();
+    await section.getByText("Review request", { exact: true }).click();
+    await section.getByText("Record an existing policy instead").click();
+    await section.getByText("Confirm health policy").click();
+    await expect(section.locator(".saved-request")).toHaveCount(0);
+    await section.getByText(/Health policy · Taylor/).click();
+    await expect(section.locator(".policy-actions")).toContainText("47.61 USD");
+    await section.getByText("Change or remove this policy").click();
+    await section.getByText("Move policy back to requests").click();
+    await expect(section.getByLabel("Your share each month", { exact: true })).toHaveValue("47.61");
+    await section.getByRole("button", { name: "Cancel", exact: true }).click();
+    await section.locator(".saved-request summary").click();
+  }
   await section.getByText("Review published sources").click();
   await expect(page.locator("#published-sources")).toHaveAttribute("open", "");
 });

@@ -52,7 +52,7 @@ describe("Source requests never supply posting authority", () => {
     expect(() => completeTreasuryOpening(draft, id, "", "511")).toThrow(/reference/);
     expect(() => completeTreasuryOpening(draft, id, "lot-A", "511.001")).toThrow(/cents/);
     const saved = completeTreasuryOpening(draft, id, "lot-A", "511.01");
-    expect(objects(saved, "Investment").at(-1)).toMatchObject({ price: "511.01", market_value: "511.01", owner_id: person,
+    expect(objects(saved, "Investment").at(-1)).toMatchObject({ price: "511.01", market_value: "511.01", account_id: account.account_id,
       tax_lots: [{ id: "lot-A", quantity: "1", basis: "500", acquired: "2025-01-01" }] });
     expect(() => completeTreasuryOpening(saved, id, "lot-B", "511")).toThrow(/existing/);
   });

@@ -1,6 +1,7 @@
 "use client";
 import * as React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { goals, planningRequests, requestQuestions, requestStatus } from "../../src/application/planningRequests.js";
 import { isPositiveMonthlyMoney } from "../../src/application/monthlyMoney.js";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
@@ -35,7 +36,14 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
     // If no replacement mounted in this commit, discard the focus handoff.
     transferMonthFocus.current = false;
   });
-  const point = points.find(value => value.periodStart.slice(0, 7) === (selectedMonth ?? selected)) ?? points[0];
+  const requested = selectedMonth ?? selected;
+  const matching = points.find(value => value.periodStart.slice(0, 7) === requested);
+  const requests = planningRequests(draft).filter(row => (mode === "debt") === (row.goal === "debt") &&
+    (row.answers.start || row.answers.date)?.slice(0, 7) === requested);
+  const point = matching ?? (requests.length ? undefined : points[0]);
+  const debtDetails = mode === "debt" && objectEntries(draft, "Liability").some(row =>
+    ["auto", "student", "credit_card", "heloc"].includes(String(row.liability_type)));
+  const debtTitle = debtDetails ? "Monthly debt payments" : "Monthly mortgage payments";
   const evidence = useForecastEvidence(forecast, draft, current, { operation: "monthly_evidence", startIndex: point ? points.indexOf(point) : -1, liabilityId: "" });
   const detail = evidence.detail;
   const error = evidence.error ? "Monthly evidence could not be loaded. Update the forecast and retry this month." : "";
@@ -48,12 +56,21 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
   const holdingLink = (id: string) => <button key={id} type="button" onClick={() => review("Investment", id)}>{referenceLabel(draft, "Investment", id)}</button>;
   const monthLabel = (value: string) => new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(new Date(value));
   const Evidence = mode === "paycheck" ? CashDetailsContent : React.Fragment;
-  const monthPicker = !!points.length && <FieldShell fieldKey="moneyMonth" required><select ref={mode === "paycheck" ? attachMonthPicker : undefined} aria-label={`${mode} forecast month`} value={point?.periodStart.slice(0, 7) ?? ""} onChange={event => (selectMonth ?? setSelected)(event.target.value)}>{points.map(value => <option key={value.periodStart} value={value.periodStart.slice(0, 7)}>{monthLabel(value.periodStart)}</option>)}</select></FieldShell>;
-  return <section className={`${mode === "paycheck" ? "calm-panel" : "panel"} monthly-money`} data-evidence-state={!point ? "unavailable" : !current ? "stale" : error ? "error" : detail ? "incomplete" : "loading"} aria-label={mode === "paycheck" ? "Your Paycheck" : mode === "debt" ? "Monthly mortgage payments" : "Housing payments and transfers"}>
+  const monthPicker = !!points.length && <FieldShell fieldKey="moneyMonth" required><select ref={mode === "paycheck" ? attachMonthPicker : undefined} aria-label={`${mode} forecast month`} value={point?.periodStart.slice(0, 7) ?? ""} onChange={event => (selectMonth ?? setSelected)(event.target.value)}>{!point && <option value="">Select an available month</option>}{points.map(value => <option key={value.periodStart} value={value.periodStart.slice(0, 7)}>{monthLabel(value.periodStart)}</option>)}</select></FieldShell>;
+  return <section className={`${mode === "paycheck" ? "calm-panel" : "panel"} monthly-money`} data-evidence-state={!point ? "unavailable" : !current ? "stale" : error ? "error" : detail ? "incomplete" : "loading"} aria-label={mode === "paycheck" ? "Your Paycheck" : mode === "debt" ? debtTitle : "Housing payments and transfers"}>
     <CashDetailsScope enabled={mode === "paycheck"} title="Where modeled income goes">
-    <div className="panel-head"><h2>{mode === "paycheck" ? "Explain this month’s income" : mode === "debt" ? "Monthly mortgage payments" : "Housing payments & transfers"}</h2>
+    <div className="panel-head"><h2>{mode === "paycheck" ? "Explain this month’s income" : mode === "debt" ? debtTitle : "Housing payments & transfers"}</h2>
       {mode !== "paycheck" && monthPicker}
     </div>
+    {mode !== "spending" && requests.length > 0 && current && <aside className="goal-gap">
+      <strong>Requested for {requested} · separate from forecast amounts</strong>
+      {requests.map(row => {
+        const amount = requestQuestions(draft, row.goal, row.answers).find(q => q.key === "amount");
+        return <p key={row.id}>{goals[row.goal][1]} · {requestStatus(row.goal, row.answers)}
+          {amount && row.answers.amount && " · " + amount.label + " " + formatExactMoney(row.answers.amount, "USD")}</p>;
+      })}
+      <small>{point ? "Compare with the simulated activity below. A matching amount alone cannot confirm a request." : "This month was not reached. Check the forecast dates and any source or funding errors."}</small>
+    </aside>}
     {pending ? <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} /> : !current || !point ? <><p role="status">{!point ? "Monthly evidence unavailable. This breakdown needs a supported household forecast." : "Out of date · retained forecast. Monthly evidence needs an update before it can be presented as current."}</p>
       {mode !== "paycheck" && objectEntries(draft, "Liability").filter(value => value.liability_type === "mortgage").map(value => <p key={objectId("Liability", value)}>{referenceLabel(draft, "Liability", objectId("Liability", value))} · Payment not available. Review contractual terms and payment funding in Forecast setup.</p>)}
       <button type="button" onClick={setup}>Review forecast setup</button></> : <>

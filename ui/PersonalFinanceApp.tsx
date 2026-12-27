@@ -282,6 +282,7 @@ export function PersonalFinanceApp() {
   useEffect(() => { if (browserRequest.current !== undefined) browserRequest.current.active = false; });
   const [primary, setPrimary] = useState<Primary>("Overview");
   const [subnav, setSubnav] = useState("How am I doing?");
+  const [debtMonth, setDebtMonth] = useState("");
   const [cashMonth, setCashMonth] = useState("");
   const [mortgageMonth, setMortgageMonth] = useState("");
   const [mortgageLoan, setMortgageLoan] = useState("");
@@ -499,6 +500,7 @@ export function PersonalFinanceApp() {
       setSessionSettings(previous => ({ ...previous, simulationStart: String(savedPlan.start_date), simulationEnd: String(savedPlan.end_date) }));
     }
     setCashMonth("");
+    setDebtMonth("");
     setCashReturn(false);
     setContributionTarget(undefined);
     setInsuranceTarget(undefined);
@@ -1052,8 +1054,15 @@ export function PersonalFinanceApp() {
               if (target === "setup") return openForecastDates();
               if (target === "compare") return navigateFromOverview("Plan", "What If?");
               if (target === "cash") {
-                setCashMonth(month ?? ""); navigate("Money", "Cash Flow");
-                requestAnimationFrame(() => focusRepair(document.querySelector<HTMLElement>('[aria-label="paycheck forecast month"]') ?? document.getElementById("main-content")));
+                const debt = area === "Debt";
+                if (debt) setDebtMonth(month ?? "");
+                else { setCashMonth(month ?? ""); navigate("Money", "Cash Flow"); }
+                requestAnimationFrame(() => {
+                  const panel = document.querySelector<HTMLElement>(debt ? "#debt-sources .monthly-money" : '[aria-label="Your Paycheck"]');
+                  const detail = panel?.querySelector<HTMLDetailsElement>(".cash-chart-details");
+                  if (detail) detail.open = true;
+                  focusRepair(panel?.querySelector<HTMLElement>('[aria-label$=" forecast month"]') ?? panel?.querySelector("button") ?? document.getElementById("main-content"));
+                });
               } else {
                 navigate("Plan", "Current Plan");
                 requestAnimationFrame(() => {
@@ -1087,7 +1096,7 @@ export function PersonalFinanceApp() {
           )}
           {primary === "Net Worth" && subnav === "Debt" && (
             <div id="debt-sources">
-              <MonthlyEvidence draft={draft} forecast={householdForecast} mode="debt" />
+              <MonthlyEvidence draft={draft} forecast={householdForecast} mode="debt" selectedMonth={debtMonth} selectMonth={setDebtMonth} />
               <EditorHub
                 currency={sessionSettings.baseCurrency}
                 types={EDITORS.Debt!}

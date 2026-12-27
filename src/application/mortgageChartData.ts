@@ -11,6 +11,7 @@ import { instant } from "../time/index.js";
 import { Currency, Money, decimal, RoundingPolicy } from "../values/index.js";
 import { createForecastDiagnosticEquality, createForecastDiagnosticTransport, validateForecastCatalogTable, type ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { ownsRunBoundFsaCash } from "../simulation/d2/integration/fsaCash/index.js";
+import { qualifyMedicareRouteOriginal } from "../simulation/d2/integration/medicareRoutes/index.js";
 import { ownsHouseholdFixedIncome, type HouseholdFixedIncomeSelection } from "../simulation/d2/fixedIncome/household.js";
 import { readCommittedFixedIncomeEvents, fsaPayrollPostingEvidence } from "../state/index.js";
 
@@ -83,12 +84,32 @@ function selectedHealthRows(state: EvidenceReplay["state"], start: string, end: 
       ...(effect.kind === "close" ? { forfeited: effect.forfeiture.amount.toString(), carry: effect.transfer?.amount.amount.toString() } : {}),
       ...("amount" in effect ? { amount: effect.amount.amount.toString() } : {}),
     }));
-  const premiums = Object.values(state.medicareRouteDueCoverage ?? {}).filter(row => thisMonth(row.eventAt)).map(row => ({
-    date: row.eventAt, kind: row.kind,
-    ...(row.kind === "inventory" ? { personId: row.personId, excluded: row.excluded.map(item => item.part) } : {}),
-  }));
+  const due = Object.values(state.medicareRouteDueCoverage ?? {}).filter(row => thisMonth(row.eventAt));
+  const premiums = due.flatMap(row => {
+    if (row.kind === "inventory") return [{ date: row.eventAt, kind: row.kind, personId: String(row.personId),
+      excluded: row.excluded.map(item => item.part) }];
+    return [];
+  });
+  // A monthly inventory alone is not a settlement. Join only its reverified
+  // parts to the corresponding committed outcomes in this replay window.
+  const parts = [...new Set(due.filter(row => row.kind !== "inventory").map(row => row.monthKey))].flatMap(key => {
+    const month = state.medicareRouteMonths?.[key];
+    if (!month) throw new Error("Medicare coverage has no matching month.");
+    const { asOf, dataCutoff } = month.reference.query;
+    const original = qualifyMedicareRouteOriginal(month.reference, { asOf, dataCutoff });
+    const rows = original.inventory.obligations.flatMap(part => {
+      const result = due.find(row => row.monthKey === key && row.kind !== "inventory" &&
+        (row.kind === "ssa" ? row.positivePartClaimIds.some(id => id === part.claimId) : row.claimId === part.claimId));
+      if (!result || result.kind === "inventory") return [];
+      return [{ date: result.eventAt, personId: part.personId, kind: result.kind, part: part.part,
+        amount: part.memberObligation.amount.toString(), surcharge: part.surcharge.amount.toString(),
+        bank: part.route.kind === "BANK" ? part.route.accountId : undefined }];
+    });
+    original.verify();
+    return rows;
+  });
 
-  return { entitlements, premiums };
+  return { entitlements, premiums, parts };
 }
 
 type EvidenceWindow = {

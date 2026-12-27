@@ -11,6 +11,7 @@ import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
 import { isMixedMedicareAuthorityParticipant } from "../state/index.js";
+import { ownsIraCloseout, qualifyIraCloseout, type IraCloseoutSelection } from "../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import type { MixedMedicareRouteConfiguration } from "../simulation/d2/integration/medicareRoutes/execution.js";
 
 export interface MonthlyMoneyLine {
@@ -93,14 +94,16 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     readonly destinationAccountId: string; readonly gross: string; readonly net: string; readonly withholding: string }[] = [];
   const educationMovements: { readonly id: string; readonly kind: "qualified_distribution" | "nonqualified_distribution" | "roth_trustee_transfer" | "institution_settlement";
     readonly sourceAccountId: string; readonly destinationAccountId: string; readonly gross: string; readonly basisRecovered: string;
+    readonly planBasisBefore: string; readonly beneficiary: string; readonly annual?: { maximum: string; used: string; compensationMaximum: string };
     readonly federalTaxableEarnings?: string }[] = [];
   const iraConversions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly characterization: "annual_closeout_required" }[] = [];
   const iraRollovers: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly characterization: "traditional_ira_basis_continuity" }[] = [];
   const iraContributions: { readonly id: string; readonly personId: string; readonly accountId: string; readonly amount: string;
-    readonly characterization: "nondeductible_basis_addition" }[] = [];
+    readonly characterization: "nondeductible_basis_addition"; readonly deductible?: string; readonly basisAdded: string; readonly annual?: { maximum: string; used: string; compensationMaximum: string } }[] = [];
   const workplaceDeposits: { readonly id: string; readonly personId: string; readonly accountId: string;
+    readonly limits: readonly { scope: string; limit: string; prior: string }[];
     readonly family: string; readonly bucket: string; readonly amount: string; readonly payer: "employee" | "employer" }[] = [];
   const executable = basis.replay.kernel.executable;
   const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
@@ -148,6 +151,9 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       educationMovements.push({ id: tx.id, kind: "binding" in selection ? "roth_trustee_transfer" :
         tx.type === "education_529_institution_settlement" ? "institution_settlement" : selection.event.kind,
         sourceAccountId: identity.sourceAccountId, destinationAccountId: identity.destinationAccountId,
+        beneficiary: identity.beneficiaryId, planBasisBefore: education.planBasisBefore.amount.toString(),
+        ...("annual" in education ? { annual: { maximum: education.annual.maximum.amount.toString(),
+          used: education.annual.used.amount.toString(), compensationMaximum: education.compensation.maximum.amount.toString() } } : {}),
         gross: education.gross.amount.toString(), basisRecovered: education.basisRecovered.amount.toString(),
         ...("federalTaxableEarnings" in education ? { federalTaxableEarnings: education.federalTaxableEarnings.amount.toString() } : {}) });
     }
@@ -158,11 +164,21 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       if (characterization === "annual_closeout_required") iraConversions.push({ ...movement, characterization });
       else if (characterization === "traditional_ira_basis_continuity") iraRollovers.push({ ...movement, characterization });
       else iraContributions.push({ id: tx.id, personId: selection.personId, accountId: selection.destinationAccountId,
-        amount: gross.amount.toString(), characterization });
+        amount: gross.amount.toString(), characterization,
+        basisAdded: gross.minus(lifecycle.regularCapacity?.deductibleAmount ?? Money.zero(currency)).amount.toString(),
+        ...(lifecycle.regularCapacity?.deductibleAmount ? { deductible: lifecycle.regularCapacity.deductibleAmount.amount.toString() } : {}),
+        ...(lifecycle.regularCapacity ? { annual: { maximum: lifecycle.regularCapacity.maximum.amount.toString(),
+          used: lifecycle.regularCapacity.used.amount.toString(), compensationMaximum: lifecycle.regularCapacity.compensationMaximum.amount.toString() } } : {}) });
     }
     const workplace = lifecycle && "sponsorId" in lifecycle ? lifecycle : undefined;
     if (workplace !== undefined) {
       workplaceDeposits.push({ id: tx.id, personId: workplace.selection.personId, accountId: workplace.selection.destinationAccountId,
+        limits: workplace.scopes.map(scope => {
+          // A qualified capacityKey is [person, year, scope kind, aggregation, rule].
+          const kind: unknown = JSON.parse(scope.sourceKey)[2];
+          if (typeof kind !== "string") throw new Error("Missing workplace limit scope");
+          return { scope: kind, limit: scope.limit.amount.toString(), prior: scope.prior.amount.toString() };
+        }),
         family: workplace.selection.family, bucket: workplace.taxBucket, amount: workplace.amount.amount.toString(),
         payer: workplace.payroll === undefined ? "employer" : "employee" });
     }
@@ -337,9 +353,26 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   }));
   const mortgages = loanService.filter(row => row.family === "mortgage").map(({ family, ...row }) => row);
   const consumerLoans = loanService.filter(row => row.family !== "mortgage");
+  const closeouts = (executable.participants ?? []).filter(ownsIraCloseout).flatMap(owner => {
+    const selection = owner.economicInputs as IraCloseoutSelection;
+    const at = selection.taxYear + "-12-31T23:59:59.999Z";
+    // A successful detailed replay through the close has already reconciled
+    // December balances and journal entries. Recheck the independent book.
+    if (at < address.start || at >= address.end) return [];
+    const { year, details } = qualifyIraCloseout(selection, basis.replay.runContext);
+    const requests = new Map(year.requests.map(request => [request.operationId, request]));
+    return [{ personId: selection.personId, year: selection.taxYear, gross: details.gross.amount.toString(),
+      recovered: details.basisRecovered.amount.toString(), remaining: details.remainingBasis.amount.toString(),
+      conversions: details.operations.flatMap(row => {
+        const request = requests.get(row.operationId);
+        return request ? [{ date: request.effectiveAt, destination: request.destinationAccountId,
+          taxable: row.taxable.amount.toString(), recovered: row.basisRecovered.amount.toString() }] : [];
+      }) }];
+  });
   const inPeriod = (row: { date: string }) => row.date >= address.start && row.date < address.end;
   const bonds = treasury.filter(row => row.date >= address.start.slice(0, 10) && row.date < address.end.slice(0, 10));
   const premiums = healthRows.premiums.filter(inPeriod);
+  const premiumParts = healthRows.parts.filter(inPeriod);
   const entitlements = healthRows.entitlements.filter(inPeriod);
   const order: MonthlyUseKind[] = ["workplace", "tax", "mortgage", "living", "ira", "brokerage", "other"];
   const categories = [...uses.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.id.localeCompare(b.id));
@@ -349,9 +382,11 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const comparison = denominator.minus(netUses);
   const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
   const detail = { currency: currency.code,
+    ...(closeouts.length ? { closeouts } : {}),
     ...(bonds.length ? { bonds } : {}),
     ...(consumerLoans.length ? { consumerLoans } : {}),
     ...(premiums.length ? { premiums } : {}),
+    ...(premiumParts.length ? { premiumParts } : {}),
     ...(entitlements.length ? { entitlements } : {}), income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),

@@ -89,7 +89,18 @@ it("uses saved household source selection for literal mixed BANK, SSA and zero/n
     fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { basis, model: saved,
       ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
   expect(executeForecastWorkerRequest(structuredClone(evidence), clock)).toMatchObject({
-    outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5" },
+    outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5",
+      premiumParts: expect.arrayContaining([
+        expect.objectContaining({ kind: "ssa", part: "part_b", amount: "77.29", surcharge: "0" }),
+        expect.objectContaining({ kind: "bank_paid", part: "part_d", amount: "44.13" }),
+        expect.objectContaining({ kind: "bank_paid", part: "part_a", amount: "21.09" }),
+      ]) },
+  });
+  const march = boundedEvidencePoints(forecast, { ...selection, startIndex: 2 });
+  expect(executeForecastWorkerRequest({ ...evidence, requestId: 3, startIndex: 2, points: march.points,
+    fingerprint: march.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
+    source: { ...evidence.source!, basis: march.basis } }, clock)).toMatchObject({
+    outcome: "result", detail: { premiumParts: [{ kind: "zero", amount: "0", part: "part_a" }] },
   });
 }, 60_000);
 

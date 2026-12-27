@@ -6,6 +6,7 @@ import { applicableAnswers, changeRequest, coverageRequest, reopenCoverage, goal
   requestContext, requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
 import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
+import { AnnualFactsReview, AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { FieldShell, focusRepair } from "./FieldShell.js";
 import type { FinancialField } from "./fieldContract.js";
 
@@ -66,9 +67,12 @@ function EvidenceGap({ request }: { request: Request }) {
 function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Request }) {
   const { goal, answers } = request;
   const context = requestContext(draft, request);
-  return <dl>
-    {context.age !== undefined && <div><dt>From household dates</dt><dd>{context.person} · age {context.age} in {context.year}</dd></div>}
+  const owner = objectEntries(draft, "Account").find(row => row.account_id === answers.account)?.owner_id;
+  const person = objectEntries(draft, "Person").find(row => row.person_id === (answers.person ?? owner));
+  return <><dl>
+    {context.age !== undefined && <div><dt>From household dates</dt><dd>{!answers.person && context.person + " · "}Age {context.age} in {context.year}</dd></div>}
     {context.treatment && <div><dt>From account</dt><dd>{context.treatment}</dd></div>}
+    {context.workplace && <div><dt>Contribution type to check</dt><dd>{context.workplace} · employer confirmation required</dd></div>}
     {context.afterDeductions !== undefined && <div><dt>After entered deductions only</dt><dd>{formatExactMoney(context.afterDeductions, "USD")} · estimate</dd></div>}
     {requestQuestions(draft, goal, answers).map(q => {
     const value = answers[q.key];
@@ -76,7 +80,15 @@ function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Req
     return <div key={q.key}><dt>{q.label}</dt><dd>{!value ? "Unknown" : q.options
       ? q.options.find(option => option.value === value)?.label ?? "Selection needs review"
       : q.format === "money" ? formatExactMoney(value, "USD") : value}</dd></div>;
-  })}</dl>;
+  })}</dl>
+    {context.year && person && goal === "ira" && answers.kind === "contribution" &&
+      <AnnualFactsReview draft={draft} character="traditional_ira" scope={{ personId: String(person.person_id), householdId: String(person.household_id), taxYear: Number(context.year) }} />}
+    {context.year && person && (goal === "withdrawal" || goal === "ira" && answers.kind !== "contribution") &&
+      <details className="policy-actions"><summary>Annual tax details</summary>
+        <p>Review filing facts for the year. Only a complete year-end IRA inventory can establish remaining basis.</p>
+        <AnnualFilingRepair draft={draft} personId={String(person.person_id)} year={context.year} />
+      </details>}
+  </>;
 }
 
 function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "edit">) {
@@ -139,9 +151,17 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
     const { answers, goal } = request;
     const id = answers[q.key];
     const add = () => {
-      const defaults: JsonObject = q.key === "bank" ? { account_type: "checking", ...(goal === "withdrawal" ? { owner_id: objectEntries(draft, "Household")[0]?.household_id! } : {}) }
-        : q.key === "destination" ? { account_type: answers.kind === "rollover" ? "traditional_ira" : "roth_ira", tax_treatment: answers.kind === "rollover" ? "tax_deferred" : "tax_free" }
-        : goal === "education" && q.key === "account" ? { account_type: "529" }
+      const household = objectEntries(draft, "Household")[0]?.household_id;
+      const owner = objectEntries(draft, "Account").find(row => row.account_id === answers.account)?.owner_id;
+      const people = objectEntries(draft, "Person");
+      const onlyPerson = people.length === 1 ? people[0]?.person_id : undefined;
+      const bankOwner = goal === "withdrawal" || goal === "treasury" ? household : goal === "ira" || goal === "education" ? owner : undefined;
+      const defaults: JsonObject = q.key === "bank" ? { account_type: "checking", ...(bankOwner ? { owner_id: bankOwner } : {}) }
+        : q.key === "destination" ? { ...((goal === "education" ? answers.beneficiary : owner) ? { owner_id: (goal === "education" ? answers.beneficiary : owner)! } : {}), account_type: answers.kind === "rollover" ? "traditional_ira" : "roth_ira", tax_treatment: answers.kind === "rollover" ? "tax_deferred" : "tax_free" }
+        : q.key === "salary" && (owner || answers.person) ? { income_type: "salary", owner_id: (owner || answers.person)! }
+        : q.key === "position" && answers.account ? { account_id: answers.account }
+        : q.key === "account" ? { ...(onlyPerson ? { owner_id: onlyPerson } : {}),
+            ...(goal === "education" ? { account_type: "529" } : goal === "withdrawal" || goal === "ira" ? { tax_treatment: "tax_deferred" } : {}) }
         : q.key === "holding" ? { investment_type: "bond", quantity: "1" } : {};
       edit(q.owner!, "", defaults);
     };
@@ -173,7 +193,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         {area === "Planning" && <p>Recurring funded required minimum distributions (RMDs) are unsupported. Check your custodian’s records before relying on any withdrawal.</p>}
       </details>
       {area === "Cash" && objectEntries(draft, "Insurance").filter(row => row.insurance_type === "health").map(row =>
-        <details key={String(row.insurance_id)}><summary>Health policy · {referenceLabel(draft, "Person", row.insured_person_id)}</summary>
+        <details className="policy-actions" key={String(row.insurance_id)}><summary>Health policy · {referenceLabel(draft, "Person", row.insured_person_id)}</summary>
           <p>{String(row.provider ?? "Provider pending")} · {formatExactMoney(row.premium, "USD")} {String(row.premium_frequency)} · {String(row.start_date)} to {String(row.end_date)} exclusive</p>
           <p>{row.premium_account_id ? referenceLabel(draft, "Account", row.premium_account_id) : "Review payroll evidence"} · confirm coverage with the insurer.</p>
           <button onClick={() => visit("sources")}>Review policy sources</button>
@@ -194,14 +214,14 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked details changed. Edit this request to resolve them.</p>}
         <p>{impact[row.goal]} Only separate forecast evidence can show a payment.</p>
         <div className="controls">
-          <button onClick={() => open(row)}>Edit request</button>
+          <button className="primary" onClick={() => open(row)}>Edit request</button>
           <button onClick={() => visit("sources")}>Review published sources</button>
-          {row.answers.date && (row.answers.date < settings.simulationStart || row.answers.date >= settings.simulationEnd)
+          {row.answers.date && ((row.answers.start || row.answers.date) < settings.simulationStart || (row.answers.start || row.answers.date) >= settings.simulationEnd)
             ? <button onClick={() => visit("setup")}>Outside forecast · review dates</button>
-            : <button onClick={() => visit("cash", row.answers.date?.slice(0, 7))}>Check forecast month</button>}
+            : <button onClick={() => visit("cash", (row.answers.start || row.answers.date)?.slice(0, 7))}>Check forecast month</button>}
           <button onClick={() => visit("compare")}>Explore What If</button>
           {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of request only</button>
-            <button onClick={() => setDeleting("")}>Keep request</button></> : <button onClick={() => setDeleting(row.id)}>Remove request</button>}
+            <button onClick={() => setDeleting("")}>Keep request</button></> : <button className="remove-request" onClick={() => setDeleting(row.id)}>Remove request</button>}
         </div>
       </details>)}
     </> : <>
@@ -230,7 +250,7 @@ export function PlanningGoals({ area, active, draft, settings, commit, edit, vis
         }}>Review request</button>}
         <button onClick={() => open()}>Cancel</button>
       </div>
-      {review && request.goal === "coverage" && <details><summary>Record an existing policy instead</summary>
+      {review && request.goal === "coverage" && <details className="policy-actions"><summary>Record an existing policy instead</summary>
         <p>This adds your monthly share to Insurance for the covered person. Employer and paycheck details must come from the insurer and payroll. Without a matching publication, the household forecast will be unavailable.</p>
         <button onClick={() => submit(request, "policy")}>Confirm health policy</button></details>}
     </>}

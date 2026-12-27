@@ -629,3 +629,28 @@ main#main-content { padding: 24px 32px 64px; }
 .planning-goals .saved-request p, .source-month p { margin-block: .75rem; }
 .source-month { min-width: 0; overflow-wrap: anywhere; }
 .source-month select { max-width: 100%; min-height: 44px; }
+.planning-goals :is(.controls,.goal-actions,.policy-actions) button {
+  color: var(--calm-ink); background: var(--calm-surface); border: 1px solid var(--calm-line);
+  padding: .65rem .9rem; border-radius: 10px; font-size: var(--calm-control); font-weight: 600;
+}
+.planning-goals .goal-actions button {
+  padding-inline: 0; border: 0; border-radius: 0; border-bottom: 1px solid var(--calm-line);
+  color: var(--calm-accent); text-align: start;
+}
+.planning-goals :is(.controls,.goal-actions,.policy-actions) button:hover { background: #e8f3ed; }
+.planning-goals .controls button.primary { color: white; background: var(--calm-accent); }
+.planning-goals .controls button.primary:hover { background: #0e5c54; }
+.planning-goals .controls button.remove-request { border-color: transparent; color: #8d3426; }
+.monthly-money .goal-gap { padding: .85rem; border-left: 3px solid #b17832; margin: 1rem 0; background: #fcf8ef; color: #62431e; }
+@media (min-width: 1100px) {
+  .planning-goals { grid-template-columns: minmax(0, 52rem); }
+  .planning-goals > * { max-width: 52rem; }
+}
+@media (max-width: 560px) {
+  .planning-goals .controls button { width: 100%; text-align: center; }
+  .planning-goals dl > div { gap: .4rem; }
+}
+@media (max-width: 900px) {
+  .planning-goals :is(button, input, select, summary) { scroll-margin-block: 5rem calc(var(--mobile-nav-height, 60px) + 1rem); }
+  .planning-goals .controls { padding-bottom: env(safe-area-inset-bottom); }
+}

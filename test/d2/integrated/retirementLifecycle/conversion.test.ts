@@ -220,7 +220,9 @@ describe("Original direct liquid IRA conversion", () => {
         source: { basis, model, ...(response.result.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: response.result.diagnosticCatalogs }) } };
       const expected = { outcome: "result", detail: {
         iraConversions: [expect.objectContaining({ gross: "426.37", characterization: "annual_closeout_required" })],
-        iraContributions: [expect.objectContaining({ amount: "23.18", characterization: "nondeductible_basis_addition" })],
+        iraContributions: [expect.objectContaining({ amount: "23.18", basisAdded: "23.18",
+          annual: { maximum: "100.04", compensationMaximum: "70.02", used: "0" },
+          characterization: "nondeductible_basis_addition" })],
         income: "0",
       } };
       expect(executeForecastWorkerRequest(evidence, { now: () => 0 })).toMatchObject(expected);
