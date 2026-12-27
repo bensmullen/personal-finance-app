@@ -20,7 +20,7 @@ import { bank, uuid } from "../medicareBank/scenario.js";
 import { nativeMonthBook } from "../medicareRoutes/nativeMonthScenario.js";
 import { published } from "../medicareRoutes/scenario.js";
 
-it("composes mixed Medicare beside pension, debt, Treasury, employer coverage and FSA in the same selected household", () => {
+it("composes mixed Medicare beside pension, debt, Treasury, a private health premium and FSA in the same selected household", () => {
   const fixture = scenario("ordinary-mixed-composition", uuid(9180), { months: 2, ssa: false, debt: "funded" });
   const context = fixture.runContext;
   const { runId, scenarioId, asOf, dataCutoff, simulationStart, simulationEnd } = context;

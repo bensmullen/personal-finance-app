@@ -1,7 +1,11 @@
 import { expect, it } from "vitest";
 import { baselineResultMatchesRequest } from "../../../../src/application/interactiveForecast.js";
 import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
+import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
+import { request } from "../jointHousehold/s8FiveBExisting/household.js";
+import { scenario } from "../jointHousehold/s8FiveBExisting/scenario.js";
+import { uuid } from "../medicareBank/scenario.js";
 import { combinedBaseline, installCombinedSession } from "./combinedSession.js";
 import { inFreshWorker } from "./worker.js";
 
@@ -28,3 +32,23 @@ it("selects the composed pension, SSA, debt, Treasury, premium and FSA originals
     measurements: { restore: { cache: "cold" } }, detail: { cashChange: "1952.1",
       health: { aftertaxPremium: "37.83", medicalPaid: "83.28" } } });
 }, 45_000);
+
+it("keeps the valid January prefix when a selected lender original changes by one cent in February", () => {
+  const fixture = scenario("ordinary-one-cent", uuid(9184), { months: 2, debt: "one_cent_changed", ssa: false });
+  const publisherId = "test-household-directory-revised-debt";
+  const { runId } = fixture.runContext;
+  registerHouseholdSourceSetPublisher({ publisherId, select: query => query.context.runId !== runId ? undefined : ({
+    status: "selected", sources: {
+      benefitSources: { pension: [fixture.pension.selection] }, fixedIncomeSources: fixture.treasury!.selections,
+      consumerDebtSources: fixture.debt!.selection.consumerDebtSources, consumerLoanProfiles: fixture.debt!.selection.liabilityExecutionProfiles,
+    },
+  }) });
+  const message = request(fixture.model, 2, uuid(9185), { originalSourceSet: { publisherId, runId } });
+  const response = executeForecastWorkerRequest(message, { now: () => 0 });
+  if (response.outcome !== "result" || response.result.status === "unavailable" || !("points" in response.result))
+    throw new Error(JSON.stringify(response));
+  expect(response.result).toMatchObject({ status: "incomplete", reachedThrough: "2026-02-01T00:00:00.000Z",
+    stoppedAt: "2026-02-01T00:00:00.000Z",
+    diagnostics: expect.arrayContaining([expect.objectContaining({ code: "FIXED_LOAN_ORIGINAL_CHANGED" })]),
+    points: [expect.objectContaining({ cash: { amount: "1378.16", currency: "USD" } })] });
+});

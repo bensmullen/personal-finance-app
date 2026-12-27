@@ -2,14 +2,14 @@ import { ValidationError } from "../diagnostics/index.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { prepareMedicareRouteMonthDescriptor, readMedicareRouteRunScope,
   type MedicareRouteNativeMonthInput } from "../simulation/d2/integration/medicareRoutes/index.js";
+import { modeledPayrollKey } from "../simulation/d2/integration/householdWages/modeledPayroll.js";
 import { immutableConfiguration } from "../simulation/r3/compiledHousehold.js";
-import type { RunContext } from "../simulation/run.js";
+import { canonicalSerialize, type RunContext } from "../simulation/run.js";
 import type { ConsumerDebtSourceBinding } from "./compiler/b1Sources.js";
 import type { HouseholdProjectionCompilerRequest } from "./compiler/householdProjection.js";
 import type { LiabilityExecutionProfile } from "./compiler/liabilities.js";
 import { hasSelectedLifecycleSource } from "./compiler/retirementSources.js";
 import { resolveHouseholdScope } from "./compiler/shared.js";
-
 import { householdSourceSetAddress, householdSourceAddressPart } from "./householdSourceAddress.js";
 
 type Compiler = HouseholdProjectionCompilerRequest;
@@ -25,7 +25,8 @@ export interface HouseholdOriginalSourceSet extends SourcePorts {
 }
 
 export interface HouseholdSourceSetQuery {
-  readonly model: PortableModelEnvelope;
+  readonly modelId: PortableModelEnvelope["modelId"];
+  readonly modelFingerprint: string;
   readonly householdId: string;
   readonly memberIds: readonly string[];
   readonly context: RunContext;
@@ -89,7 +90,8 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
   if (household.status !== "compiled") return unavailable("HOUSEHOLD_SOURCE_HOUSEHOLD_UNSUPPORTED",
     household.diagnostics.map(item => item.message).join("; "));
   const { householdId, memberIds } = household.value;
-  const selection = select({ model, householdId, memberIds, context });
+  const selection = select(Object.freeze({ modelId: model.modelId, modelFingerprint: modeledPayrollKey(model),
+    householdId, memberIds: Object.freeze([...memberIds]), context }));
   if (!selection || selection.status === "incomplete")
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource[selection?.missing ?? "original"]);
   if (selection.status === "unsupported")
@@ -127,6 +129,10 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
   if (consumerLoanProfiles?.some(profile => fixedDebt.get(profile.liabilityId) !== profile.fundingAccountId))
     return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
       "The selected fixed-loan profiles must match independently selected debt and payment accounts.");
+  if (contentionPolicy !== undefined && compiler.contentionPolicy !== undefined &&
+      canonicalSerialize(contentionPolicy) !== canonicalSerialize(compiler.contentionPolicy))
+    return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
+      "The source set's cash priority conflicts with the selected forecast priority.");
 
   const { originalSourceSet: _address, forecastLawPolicy, ...base } = compiler;
   // The historical B1 contract is a debt-and-opening-cash run.

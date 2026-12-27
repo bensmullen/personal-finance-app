@@ -24,6 +24,12 @@ const size = (value: unknown) => Buffer.byteLength(canonicalSerialize(value));
  * document on every synthetic read. Live edits still use their actual bytes. */
 export function publicationByteMeter() {
   const lengths = new WeakMap<object, number>();
+  let immutableBytesRead = 0;
+  const readOriginal = (original: object) => {
+    const length = lengths.get(original) ?? size(original);
+    immutableBytesRead += length;
+    return length;
+  };
   return {
     publish<T extends object>(value: T): T {
       const original = immutableConfiguration(value);
@@ -32,8 +38,10 @@ export function publicationByteMeter() {
     },
     inventory(inventory: { readonly originals: readonly object[] }): number {
       return size({ ...inventory, originals: [] }) + Math.max(0, inventory.originals.length - 1) +
-        inventory.originals.reduce((sum, row) => sum + (lengths.get(row) ?? size(row)), 0);
+        inventory.originals.reduce((sum, row) => sum + readOriginal(row), 0);
     },
+    readOriginal,
+    immutableBytesRead: () => immutableBytesRead,
   };
 }
 const counter = () => ({ reads: 0, bytes: 0 });
@@ -65,6 +73,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
   readonly routeObservation?: Pick<MedicareRouteQuery, "asOf" | "dataCutoff">;
   readonly readRunScope?: MedicareRouteOriginalProvider["readRunScope"];
   readonly readRunScopeFreshness?: MedicareRouteOriginalProvider["readRunScopeFreshness"] } = {}) {
+  const routeObservation = options.routeObservation ?? { asOf: cutoff, dataCutoff: cutoff };
   const id = `route-publisher-${++sequence}`;
   const legalId = `${id}:legal`, a1Id = `${id}:a1`;
   const routeBook = new Map<string, MedicareRouteOriginalPublication[]>();
@@ -165,7 +174,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const { period } = facts.premiums, year = Number(month.slice(0, 4));
     const member = person(n);
     const ssa = award ? authorSsaOriginal(period, member, gross, undefined, ssaEvidenceVersion, settings.ssaColaFactor) : undefined;
-    const ssaPins = ssa ? [{ ...pin(ssa), dataCutoff: civilDate(cutoff.slice(0, 10)) }] : [];
+    const ssaPins = ssa ? [{ ...pin(ssa), dataCutoff: civilDate(routeObservation.dataCutoff.slice(0, 10)) }] : [];
     const coordination = ssa ? coordinateSocialSecurity({ householdId: household, horizon: period,
       knownAt: civilDate(`${month}-15`), recipients: [ssa.recipient] }) : undefined;
     const payment = coordination?.proposals[0];
@@ -204,7 +213,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       const { coverageId, part } = enrollment;
       const c = coverages.find(item => item.id === coverageId)!;
       const q: OriginalQuery = { householdId: household, personId: member, part, birthDate, coverageId,
-        premiumTaxYear: year, period, knownAt: cutoff, eventAt: instant(`${c.quote.schedule.anchor}T00:00:00.000Z`) };
+        premiumTaxYear: year, period, knownAt: routeObservation.dataCutoff, eventAt: instant(`${c.quote.schedule.anchor}T00:00:00.000Z`) };
       legalBook.set(legalKey(q), {
         rules: [wire.publish(original("CMS", rule.source, "cms:synthetic-table", { rule, permittedLifeEvents: ["retirement"] }))],
         enrollments: [wire.publish(original("CMS", enrollment.source, `cms:${coverageId}`, { enrollment, birthDate,
@@ -249,8 +258,7 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
     const doc: MedicareRouteOriginalPublication = { version, sourceId: `route:${month}`, revisionId: "v1",
       issuer: "synthetic-route-authority", publishedAt: published, knownAt: published, status: "active",
       document: { request: combined, irmaaPins: members.flatMap(m => m.irmaaPins), ssaPins: members.flatMap(m => m.ssaPins) } };
-    const query = { householdId: household, period: first.premiums.period,
-      ...(options.routeObservation ?? { asOf: cutoff, dataCutoff: cutoff }) };
+    const query = { householdId: household, period: first.premiums.period, ...routeObservation };
     routeBook.set(query.period.start, [wire.publish(doc)]);
     return { doc, query, ref: address(query, doc), members, payments: members.flatMap(m => m.payment ? [m.payment] : []),
       republish: (document: MedicareRouteOriginalDocument) => {
@@ -260,7 +268,8 @@ export function publishers(options: { readonly registerSsa?: boolean; readonly r
       },
       history: (originals: MedicareRouteOriginalPublication[]) => routeBook.set(query.period.start, originals) };
   }
-  return { author, authorSsaOriginal, controls, meter, route, a1, legal, legalBook, legalKey, address, resetMeter: () => {
+  return { author, authorSsaOriginal, controls, meter, route, a1, legal, legalBook, legalKey, address,
+    immutableBytesRead: wire.immutableBytesRead, resetMeter: () => {
     for (const value of Object.values(meter)) Object.assign(value, counter());
   } };
 }

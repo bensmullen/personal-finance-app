@@ -5,6 +5,8 @@ import { compileHouseholdKernelForRun, restoreHouseholdForecastEvidence } from "
 import { baselineResultMatchesRequest } from "../../../../src/application/interactiveForecast.js";
 import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
 import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
+import { patchPersonalObject } from "../../../../src/application/personalMvp.js";
+import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize } from "../../../../src/simulation/run.js";
@@ -117,25 +119,36 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
     const message = baseline(model(), count);
     const before = { ...fixture.book.scopeMeter };
     const selector = { ...fixture.selectionMetrics };
+    const immutableReads = () => fixture.book.immutableBytesRead() +
+      months.reduce((n, month) => n + month.publishers.immutableBytesRead(), 0);
+    const immutableBefore = immutableReads();
     months.forEach(month => month.reset());
     const response = executeForecastWorkerRequest(structuredClone(message), clock);
     const forecast = readForecast(response);
     expect(forecast.reachedThrough).toBe(context.simulationEnd);
     const after = fixture.book.scopeMeter;
     const readMeters = months.flatMap(month => Object.values({ ...month.publishers.meter, ...month.meter }));
-    const { basis } = boundedEvidencePoints(forecast, { operation: "monthly_evidence", startIndex: count - 1, liabilityId: "" });
+    const selection = { operation: "monthly_evidence" as const, startIndex: count - 1, liabilityId: "" };
+    const { points, basis } = boundedEvidencePoints(forecast, selection);
+    const fingerprint = points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId;
+    const evidence = { ...selection, requestId: 4, fingerprint, points, source: { model: message.model, basis,
+      ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
+    const monthly = executeForecastWorkerRequest(structuredClone(evidence), clock);
+    expect(monthly).toMatchObject({ outcome: "result", sourceIdentityMatched: true });
     return { count, originalReads: readMeters.reduce((n, row) => n + row.reads, 0),
       publisherBytes: readMeters.reduce((n, row) => n + row.bytes, 0) + after.bytes - before.bytes + after.compactBytes - before.compactBytes,
+      immutableBytesRead: immutableReads() - immutableBefore,
       scopeReads: after.reads - before.reads + after.compactReads - before.compactReads,
       selectorReads: fixture.selectionMetrics.reads - selector.reads,
       selectorBytes: fixture.selectionMetrics.returnedBytes - selector.returnedBytes,
       baselineRequestBytes: serialize(message).byteLength, baselineResponseBytes: serialize(response).byteLength,
+      monthlyRequestBytes: serialize(evidence).byteLength, monthlyResponseBytes: serialize(monthly).byteLength,
       retainedProofBytes: Buffer.byteLength(basis.encoded) };
   });
   console.info("Ordinary worker mixed Medicare growth", JSON.stringify(rows));
   const [, twelve, twentyFour] = rows;
-  for (const key of ["originalReads", "publisherBytes", "scopeReads", "selectorReads", "selectorBytes",
-    "baselineRequestBytes", "baselineResponseBytes", "retainedProofBytes"] as const) {
+  for (const key of ["originalReads", "publisherBytes", "immutableBytesRead", "scopeReads", "selectorReads", "selectorBytes",
+    "baselineRequestBytes", "baselineResponseBytes", "monthlyRequestBytes", "monthlyResponseBytes", "retainedProofBytes"] as const) {
     expect(twelve![key], key).toBeGreaterThan(0);
     expect(twentyFour![key], key).toBeLessThanOrEqual(twelve![key] * 2.5);
   }
@@ -156,4 +169,31 @@ it("fails closed for an unregistered source set or a withdrawn selected Medicare
   } finally {
     delete fixture.runs[0]!.months[0]!.publishers.controls.route;
   }
+});
+
+it("keeps a full Medicare BANK payable when the named account is one cent short", () => {
+  const authored = patchPersonalObject(model(), "Account", bank(), { opening_balance: "44.12" });
+  const message = baseline(authored, 1);
+  const { context } = fixture.runs[0]!;
+  const prepared = compileHouseholdKernelForRun(authored, message.request.compiler, context);
+  if (prepared.status !== "compiled") throw new Error(JSON.stringify(prepared.diagnostics));
+  const input = { compiled: prepared.value.executable, runContext: context };
+  const actual = runCompiledHouseholdProjection(input);
+  const frozen = reference(input);
+  expect(actual.reachedThrough, canonicalSerialize(actual.diagnostics)).toBe(context.simulationEnd);
+  expect(actual.state.accounts[bank()]!.cash).toEqual(money("44.12"));
+  expect(actual.periods[0]!.outstandingExpenseObligations).toEqual(money("44.13"));
+  expect(actual.periods[0]!.cash).toEqual(money("1409"));
+  expect(Object.values(actual.state.medicareRouteDueCoverage ?? {}).filter(row => row.kind === "bank_unfunded"))
+    .toHaveLength(1);
+  expect(canonicalSerialize(actual.state)).toBe(canonicalSerialize(frozen.state));
+});
+
+it.each(["bank_signer", "law", "legal_authority"] as const)("withholds financial results for a source set missing %s", missing => {
+  const address = { ...sourceSet(1), publisherId: `test-missing:${missing}` };
+  registerHouseholdSourceSetPublisher({ publisherId: address.publisherId, select: () => ({ status: "incomplete", missing }) });
+  const response = executeForecastWorkerRequest(baseline(model(), 1, address), clock);
+  expect(response).toMatchObject({ outcome: "result", result: { status: "unavailable",
+    diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_SOURCE_SET_INCOMPLETE" })] } });
+  expect(response).not.toHaveProperty("result.points");
 });

@@ -52,7 +52,7 @@ export function installMedicareSession() {
   const selectionMetrics = { reads: 0, returnedBytes: 0 };
   registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     const run = runs.find(item => canonicalSerialize(item.context) === canonicalSerialize(query.context));
-    if (!run || query.householdId !== family.household || query.model.modelId !== uuid(8700)) return undefined;
+    if (!run || query.householdId !== family.household || query.modelId !== uuid(8700)) return undefined;
     const sources = { status: "selected" as const, sources: { medicareMonths: run.months.map(month => month.input) } };
     selectionMetrics.reads++;
     selectionMetrics.returnedBytes += Buffer.byteLength(canonicalSerialize(sources));

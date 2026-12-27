@@ -65,8 +65,11 @@ it("replays the nondeductible IRA and conversion without recognizing the convers
 
 it("releases the existing funded IRA original as one occurrence with no recurring authority", () => {
   const { model, request } = ordinaryHouseholdModel();
-  const { actual } = runSelected("test-funded-distribution", model, request, { retirementCashSource: request.compiler.retirementCashSource! });
-  expect(Object.keys(actual.state.retirementDistributionAllocations ?? {})).toHaveLength(1);
+  const selection = request.compiler.retirementCashSource!;
+  const { actual } = runSelected("test-funded-distribution", model, request, { retirementCashSource: selection });
+  expect(actual.state.accounts[selection.sourceAccountId]?.cash).toEqual(money("502.37"));
+  expect(actual.state.accounts[selection.destinationAccountId]?.cash).toEqual(money("677.82"));
+  expect(Object.values(actual.state.retirementDistributionAllocations ?? {})).toMatchObject([{ rmdSatisfaction: "not_applied" }]);
 });
 
 it("replays 529 withdrawal and trustee transfer against one plan balance and basis", () => {

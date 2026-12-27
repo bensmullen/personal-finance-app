@@ -17,7 +17,7 @@ import { irmaaPinKey, medicareBankIrmaaExpenseDigest, medicareBankNonIrmaaExpens
 import { medicareRouteRunScopeContent, medicareRouteRunScopeFreshnessVersion, medicareRouteRunScopeVersion,
   type MedicareRouteRunScopeFreshness, type MedicareRouteNativeMonthInput, type MedicareRouteOriginalDocument,
   type MedicareRouteRunScopeInventory, type MedicareRouteRunScopeOriginal,
-  type MedicareRouteRunScopeQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
+  type MedicareRouteRunScopeQuery, type MedicareRouteQuery } from "../../../../src/simulation/d2/integration/medicareRoutes/index.js";
 import { registerNativeSsaMedicareOriginalProviders, type MedicareInstallmentOriginal,
   type SsaInstallmentOriginal } from "../../../../src/simulation/d2/integration/ssaMedicare/nativeHouseholdOriginalBridge/index.js";
 import { registerSsaMedicareOriginalSources } from "../../../../src/simulation/d2/integration/ssaMedicare/originalSources.js";
@@ -238,6 +238,7 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       controls.nativeObservation?.("expense", c);
       const doc = expectedExpenses.get(ref.sourceId);
       if (!doc || !before(doc.original, c) || canonicalSerialize(ref) !== canonicalSerialize(doc.original.witness.original)) return undefined;
+      wire.readOriginal(doc);
       const observed = { ...doc, original: { ...doc.original, checkedAt: c.asOf, completeThrough: c.dataCutoff,
         context: { ...doc.original.context, asOf: c.asOf, dataCutoff: c.dataCutoff } } };
       const count = counted(c, "expense", bytes(observed));
@@ -385,8 +386,8 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       const ref: HouseholdExpenseSourceRef = { version: "household-expense-source/v1",
         original: { ...address, digest }, bank: authorBank(c), beneficiary: domainId("person", personId) };
       const original = expenseOriginal(confirmation, ref, c);
-      expectedExpenses.set(address.sourceId, pin ? { original, pin, peerPins, confirmation }
-        : { version: "medicare-bank-non-irmaa-expense-original/v1", original, confirmation });
+      expectedExpenses.set(address.sourceId, wire.publish<Expense>(pin ? { original, pin, peerPins, confirmation }
+        : { version: "medicare-bank-non-irmaa-expense-original/v1", original, confirmation }));
       return [{ claimId: obligation.claimId, expenseId, source: ref }];
     });
     const input: MedicareRouteNativeMonthInput = { reference, runId: r, scenarioId: monthScenario, ssa, bank: bankAddresses };
@@ -397,7 +398,8 @@ export function nativeMonthBook(options: { readonly commonRunId?: ReturnType<typ
       for (const reads of eventReads.values()) Object.assign(reads, { ssa: 0, medicare: 0, expense: 0, bank: 0 });
     } };
   }
-  return { author, install, controls, expectedExpenses, genericPublisher, publishScope, removeScope, scopeMeter };
+  return { author, install, controls, expectedExpenses, genericPublisher, publishScope, removeScope, scopeMeter,
+    immutableBytesRead: wire.immutableBytesRead };
 }
 
 // Positive non-B/D expenses can share an instant with an SSA installment only

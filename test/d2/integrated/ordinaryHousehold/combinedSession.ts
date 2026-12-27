@@ -9,9 +9,9 @@ export function installCombinedSession() {
   const fixture = healthCase("elected", 2, "ordinary-session", "benefits_debt_treasury_premium");
   const { compiler } = fixture.message.request;
   const { benefitSources, fixedIncomeSources, fsaCashSource } = compiler;
-  const { consumerDebtSources, executionProfiles } = compiler.liabilities!;
+  const { consumerDebtSources, liabilityExecutionProfiles } = fixture.debt!.selection;
   const sources: HouseholdOriginalSourceSet = { benefitSources: benefitSources!, fixedIncomeSources: fixedIncomeSources!,
-    fsaCashSource: fsaCashSource!, consumerDebtSources: consumerDebtSources!, consumerLoanProfiles: executionProfiles };
+    fsaCashSource: fsaCashSource!, consumerDebtSources, consumerLoanProfiles: liabilityExecutionProfiles };
   registerHouseholdSourceSetPublisher({ publisherId, select: query => {
     if (canonicalSerialize(query.context) !== canonicalSerialize(fixture.runContext)) return undefined;
     return { status: "selected", sources };
