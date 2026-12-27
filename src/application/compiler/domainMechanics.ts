@@ -38,14 +38,18 @@ export const authorOpeningInvestmentLot = (model: PortableModelEnvelope, investm
 const accountKinds: Readonly<Record<string, AccountKind>> = { checking: "checking", savings: "savings", cash: "cash", taxable_brokerage: "brokerage", traditional_401k: "retirement", roth_401k: "retirement", traditional_ira: "retirement", roth_ira: "retirement", "403b": "retirement", "457b": "retirement" };
 const kinds: readonly DomainOperationKind[] = ["purchase", "sale", "ordinary_dividend", "qualified_dividend", "interest", "reinvest_dividend", "call_exercise", "conversion", "direct_rollover", "mixed_rollover", "indirect_distribution", "indirect_deposit"];
 const subtypeKinds = new Set(["treasury_bill", "treasury_note", "treasury_bond", "cd", "long_equity_call"]);
-export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
+const hasExistingOperations = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
   selectedFixedIncome?: ReadonlySet<string>): boolean => {
   const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
-  return !!model.objects.ForecastSchedule?.length || objects(model, "PrimitiveInstance").some(item => record(item.parameters) && item.parameters.adapter === ADAPTER && item.enabled === true) ||
+  return objects(model, "PrimitiveInstance").some(item => record(item.parameters) && item.parameters.adapter === ADAPTER && item.enabled === true) ||
     objects(model, "Account").some(item => item.interest_rate != null) || objects(model, "Investment").some(item =>
       !selectedFixedIncome?.has(canonicalId(item, "investment_id") ?? "") && (item.instrument_subtype != null || ["crypto", "option", "bond"].includes(String(item.investment_type)))) ||
     objects(model, "Insurance").some(policy => !ownedByHealth(String(policy.insurance_id)));
 };
+
+export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
+  selectedFixedIncome?: ReadonlySet<string>) =>
+  !!model.objects.ForecastSchedule?.length || hasExistingOperations(model, selectedHealth, selectedFixedIncome);
 
 /** One event/effect/primitive is one economic operation, including a linked rollover deposit. */
 export interface AuthoredDomainOperation {
@@ -97,7 +101,12 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
     const accounts = new Map(objects(model, "Account").map(item => [String(item.account_id), item]));
     const investments = new Map(objects(model, "Investment")
       .filter(item => !selectedFixedIncome?.has(canonicalId(item, "investment_id") ?? "")).map(item => [String(item.investment_id), item]));
-    const ownedAccounts = new Map([...accounts].filter(([, item]) => item.owner_id === request.executionOwnerId));
+    // A cash-only schedule must not introduce unrelated brokerage cash, lots
+    // or holding restrictions into an otherwise unchanged forecast.
+    const scheduleOnly = !!model.objects.ForecastSchedule?.length &&
+      !hasExistingOperations(model, selectedHealth, selectedFixedIncome);
+    const ownedAccounts = new Map([...accounts].filter(([, item]) =>
+      !scheduleOnly && item.owner_id === request.executionOwnerId));
     const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
     const domainPolicies = objects(model, "Insurance").filter(policy => !ownedByHealth(String(policy.insurance_id)));
     const schedules = checkedSchedules(model);

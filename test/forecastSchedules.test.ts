@@ -1,5 +1,8 @@
 import { expect, it } from "vitest";
 import { changeRequest, planningRequests, type Request } from "../src/application/planningRequests.js";
+import { compileDomainMechanics } from "../src/application/compiler/domainMechanics.js";
+import { createPrimitiveRuntimeStateStore } from "../src/simulation/period.js";
+import { executeDomainOperation } from "../src/simulation/domainMechanics.js";
 import { checkedSchedules } from "../src/application/compiler/forecastSchedules.js";
 import { addPersonalObject, createGoldenHouseholdDraft } from "../src/application/personalMvp.js";
 import { exportPersonalModelJson, importPersonalModelJson } from "../src/application/modelPortability.js";
@@ -75,4 +78,28 @@ it("rejects invalid links, missing elections, hidden imported duplicates and a o
   expect(() => checkedSchedules({ ...saved, objects: { ...saved.objects, ForecastSchedule: [
     ...saved.objects.ForecastSchedule!, ...saved.objects.ForecastSchedule!] } })).toThrow(/duplicate/);
   expect(checkedSchedules(changeRequest(saved, draw, true))).toEqual([]);
+});
+
+it("moves a cent with explicit zero withholding, retries once and rejects a later shortfall atomically", () => {
+  const plan = changeRequest(model, { ...draw, answers: { ...draw.answers, amount: "0.01", withholding: "0" } });
+  const result = compileDomainMechanics(plan, { baseCurrency: "USD", asOf: "2026-01-01",
+    simulationStart: "2026-01-01", simulationEnd: "2026-04-01", executionOwnerId: family.person });
+  if (result.status !== "compiled") throw new Error(JSON.stringify(result.diagnostics));
+  const { openingState: state, input } = result.value;
+  expect(Object.keys(state.accounts).sort()).toEqual([account, family.checking].sort());
+  expect(input.holdings).toEqual([]);
+  expect(input.operations).toHaveLength(2);
+  const [first, second] = input.operations;
+  const opened = { state, primitiveState: createPrimitiveRuntimeStateStore() };
+  const after = executeDomainOperation(opened, input, first!);
+  expect(state.accounts[account]!.cash).toEqual(money("800.02"));
+  expect(after.state.accounts[account]!.cash).toEqual(money("800.01"));
+  expect(after.state.accounts[family.checking]!.cash).toEqual(money("20000.01"));
+  expect(after.facts.transactions?.[0]?.legs).toHaveLength(2);
+  expect(after.facts.taxDiagnostics?.[0]).toBeDefined();
+  const committed = canonicalSerialize(after.state);
+  expect(canonicalSerialize(executeDomainOperation(after, input, first!).state)).toBe(committed);
+  expect(() => executeDomainOperation(after, input, { ...second!, amount: "800.02" })).toThrow();
+  expect(canonicalSerialize(after.state)).toBe(committed);
+  expect(executeDomainOperation(after, input, second!).state.accounts[account]!.cash).toEqual(money("800"));
 });

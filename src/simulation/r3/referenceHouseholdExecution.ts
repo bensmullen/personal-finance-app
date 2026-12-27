@@ -501,10 +501,13 @@ const runCompiledHouseholdProjectionInternal = (
   const ownsBenefit = (participant: HouseholdKernelParticipant) =>
     ownsHouseholdPension(participant) || isSsaMedicareAuthorityParticipant(participant) || ownsHouseholdFixedIncome(participant) || ownsLifecycleCash(participant);
   const hasBenefitWork = participants.some(ownsBenefit);
-  const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork);
+  // Admit the same owned D1 extension through the reference scheduler.
+  // Preserve the frozen built-in calculations and exclude arbitrary callbacks.
+  const hasDomainWork = participants.some(isDomainMechanicsParticipant);
+  const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork);
   const additional = medicare === undefined ? participants.filter(participant =>
     isConsumerDebtOriginalParticipant(participant) || ownsHealth(participant) || ownsBenefit(participant) ||
-    (observeBoundDebt || hasHealthWork || hasBenefitWork) && isCanonicalTaxParticipant(participant))
+    isDomainMechanicsParticipant(participant) || hasIntegratedWork && isCanonicalTaxParticipant(participant))
     : participants.filter(participant => !isMixedMedicareAuthorityParticipant(participant));
   const externalParticipants = new Set(additional.filter(participant =>
     !isOwnedHouseholdCallbackParticipant(participant) && !isDomainMechanicsParticipant(participant)));
@@ -717,7 +720,7 @@ const runCompiledHouseholdProjectionInternal = (
         canonicalSerialize(left).localeCompare(canonicalSerialize(right)),
       ),
       contentionPolicy: compiled.contentionPolicy,
-      ...((medicare || (observeBoundDebt || hasHealthWork || hasBenefitWork) && participants.length > 0) ?
+      ...((medicare || hasIntegratedWork && participants.length > 0) ?
         { participants: participants.map(({ id, version, economicInputs }) => ({ id, version, economicInputs })) } : {}),
       ...(medicare?.inheritedScopeReferences.length ? { inheritedMedicareScopes: medicare.inheritedScopeReferences } : {}),
     },
@@ -1069,7 +1072,7 @@ const runCompiledHouseholdProjectionInternal = (
           const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation => operation.loan.originalSource !== undefined &&
             group.some(item => item.id === operation.descriptor.id)).map(operation => operation.descriptor.id));
-          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork ? outcomeSignature(preview) :
+          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork && !hasDomainWork ? outcomeSignature(preview) :
             canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview, includesFixedIncome),
               ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: includesFixedIncome
                 ? fixedIncomeExtensionSignature(preview.extensionFacts) : preview.extensionFacts } : {}) });
@@ -1443,7 +1446,7 @@ const runCompiledHouseholdProjectionInternal = (
             ...investmentPeriods.map((item) => item.traceRefs),
             ...liabilityPeriods.map((item) => item.traceRefs),
             extraPrincipalTraceRefs,
-            ...(observeBoundDebt || hasHealthWork || hasBenefitWork ? extensionFacts.map(fact => fact.traceRefs) : []),
+            ...(observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork ? extensionFacts.map(fact => fact.traceRefs) : []),
           ) ?? Object.freeze([]),
         ...(cashFlow === undefined ? {} : { cashFlow }),
         ...(investments === undefined ? {} : { investments }),

@@ -2492,6 +2492,11 @@ test("a saved source selection survives reload and a worker without its publishe
   await expect(page.getByLabel("Published run ID", { exact: true })).toHaveValue("a4830000-0000-4000-8000-000000000001");
   await configureOwnedFunding(page);
   await page.getByLabel("Simulation end", { exact: true }).fill("2026-04-01");
+  const panel = page.getByRole("region", { name: "Tax payments & refunds", exact: true });
+  if (!await panel.getByRole("checkbox").count()) {
+    for (const label of ["Tax payment account", "Tax refund account"])
+      await panel.getByLabel(label, { exact: true }).selectOption({ label: "Everyday checking" });
+  }
   await configureTaxSettlement(page);
   await page.locator('[data-repair="lawScenario"]').check();
   await page.getByRole("button", { name: "Apply setup & run forecast", exact: true }).click();
@@ -2721,7 +2726,12 @@ test("the browser compares a separately published scenario on the saved run", as
 });
 
 async function fullReview(page: import("@playwright/test").Page, name: string) {
+  // Capture fixed navigation at its actual landing position. Otherwise a
+  // full-page screenshot paints even off-screen skip links halfway down it.
+  const offset = await page.evaluate(() => window.scrollY);
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
   await page.screenshot({ path: test.info().outputPath(name + "-full.png"), fullPage: true, animations: "disabled" });
+  await page.evaluate(top => window.scrollTo({ top, behavior: "instant" }), offset);
 }
 
 for (const kind of ["coverage", "treasury"] as const) {
@@ -2745,6 +2755,8 @@ for (const kind of ["coverage", "treasury"] as const) {
     await fullReview(page, kind + "-planning-390");
     await clickFinancialDestination(page, "Cash");
     const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
+    const incomeAction = page.getByRole("button", { name: "Review income", exact: true });
+    await expect(incomeAction).toHaveCSS("background-color", "rgb(18, 110, 100)");
     const comparison = panel.getByLabel("Requests and source evidence");
     await expect(comparison).toContainText("Unfulfilled", { timeout: browserEvidenceTimeout });
     await expect(comparison).toContainText("amount differs");
@@ -2771,13 +2783,31 @@ for (const kind of ["coverage", "treasury"] as const) {
   });
 }
 
+async function runScheduledPlan(page: import("@playwright/test").Page) {
+  await configureOwnedFunding(page);
+  await page.getByLabel("Simulation end", { exact: true }).fill("2026-04-01");
+  const panel = page.getByRole("region", { name: "Tax payments & refunds", exact: true });
+  if (!await panel.getByRole("checkbox").count()) {
+    for (const label of ["Tax payment account", "Tax refund account"])
+      await panel.getByLabel(label, { exact: true }).selectOption({ label: "Everyday checking" });
+  }
+  await configureTaxSettlement(page);
+  await page.locator('[data-repair="lawScenario"]').check();
+  const apply = page.getByRole("button", { name: "Apply setup & run forecast", exact: true });
+  await expect(apply).toBeEnabled();
+  await apply.click();
+  const status = page.locator('.forecast-status[aria-label="Household forecast status"]');
+  await expect(status).toHaveAttribute("data-pending", "false", { timeout: 30_000 });
+  await expect(status).toHaveAttribute("data-lifecycle", "incomplete");
+}
+
 for (const width of [1440, 390]) test.describe("Model cash movements at " + width, () => {
   test.use({ viewport: { width, height: width === 390 ? 844 : 900 }, hasTouch: width === 390 });
   test("withdraw twice and budget a premium through the current household worker", async ({ page }) => {
     test.setTimeout(180_000);
     const ira = "a4890000-0000-4000-8000-000000000021";
     const { person, checking } = GOLDEN_HOUSEHOLD_IDS;
-    const draft = addPersonalObject(createGoldenHouseholdDraft(), "Account", ira,
+    const draft = addPersonalObject(createGoldenHouseholdExampleDraft(), "Account", ira,
       { account_type: "traditional_ira", opening_date: "2026-01-01", opening_balance: "800.02", name: "IRA cash", owner_id: person, tax_treatment: "tax_deferred" });
     await importDraft(page, draft);
     await clickFinancialDestination(page, "Planning");
@@ -2810,7 +2840,8 @@ for (const width of [1440, 390]) test.describe("Model cash movements at " + widt
     await saveCurrentModel(page);
     await page.reload();
     await page.getByRole("button", { name: "Load saved model", exact: true }).click();
-    await runIntegratedHistoricalForecast(page);
+    await runScheduledPlan(page);
+    await fullReview(page, "forecast-setup-" + width);
     await form.getByText("Review income and withdrawals by month").click();
     await expect(form).toContainText("receives 390 USD", { timeout: browserEvidenceTimeout });
     await fullReview(page, "withdrawal-planning-" + width);
@@ -2849,4 +2880,43 @@ for (const width of [1440, 390]) test.describe("Model cash movements at " + widt
     await expect(evidence).toContainText("IRA cash · 800.02 USD → 700.01 USD");
     await fullReview(page, "recalculated-" + width);
   });
+});
+
+test("move vested value to the same plan Roth holding and read both worker legs", async ({ page }) => {
+  test.setTimeout(150_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { retirementInvestment, person } = GOLDEN_HOUSEHOLD_IDS;
+  const roth = "a4890000-0000-4000-8000-000000000031";
+  const target = "a4890000-0000-4000-8000-000000000032";
+  const source = patchPersonalObject(createGoldenHouseholdExampleDraft(), "Investment", retirementInvestment, { after_tax_basis: "0" });
+  const account = addPersonalObject(source, "Account", roth, { owner_id: person, name: "Roth compartment",
+    account_type: "roth_401k", tax_treatment: "tax_free", opening_date: "2020-01-01", opening_balance: "0" });
+  const investment = source.objects.Investment!.filter(isJsonObject).find(row => row.investment_id === retirementInvestment)!;
+  await importDraft(page, addPersonalObject(account, "Investment", target, {
+    ...investment, symbol: "ROTH-DEMO", account_id: roth, quantity: "0", market_value: "0" }));
+  const activity = await openHoldingActivity(page, retirementInvestment);
+  await activity.getByLabel("Activity type", { exact: true }).selectOption("conversion");
+  await activity.getByLabel("Operation date", { exact: true }).fill("2026-01-15");
+  await activity.getByLabel("Operation cash amount", { exact: true }).fill("1000");
+  await activity.getByLabel("Retirement destination holding", { exact: true }).selectOption(target);
+  const confirm = activity.getByRole("button", { name: "Save activity", exact: true });
+  await expect(confirm).toBeDisabled();
+  await activity.getByRole("checkbox", { name: /eligibility and destination acceptance|owned\/vested/ }).check();
+  await activity.getByRole("checkbox", { name: /same employer plan/ }).check();
+  await fullReview(page, "conversion-confirm");
+  await confirm.click();
+  await expect(activity.getByRole("status")).toContainText("Activity saved.");
+  await saveCurrentModel(page);
+  await page.reload();
+  await page.getByRole("button", { name: "Load saved model", exact: true }).click();
+  await runScheduledPlan(page);
+  await clickFinancialDestination(page, "Investing");
+  const goals = page.locator(".planning-goals");
+  await goals.getByText("Review contributions and transfers by month").click();
+  const movement = goals.locator("article").filter({ hasText: "In-plan Roth conversion" });
+  await expect(movement).toContainText("2026-01-15", { timeout: browserEvidenceTimeout });
+  await expect(movement).toContainText(/From .*RETIREMENT-DEMO/);
+  await expect(movement).toContainText(/To .*ROTH-DEMO/);
+  await expect(movement.getByText(/carrying value .* USD/)).toHaveCount(2);
+  await fullReview(page, "conversion-investing");
 });

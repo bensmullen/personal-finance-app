@@ -379,7 +379,7 @@ main#main-content { padding: 24px 32px 64px; }
 .calm-law-basis { font-size: 12px; line-height: 1.5; padding-block: 12px; border-top: 1px solid var(--calm-line); }
 /* Cash is rendered outside .calm-shell on the Cash destination; its Calm
    tokens must be locally defined or control font declarations become invalid. */
-.calm-cash, .planning-goals, .planning-outlook, details.result-warning { --calm-body: 1rem; --calm-control: .9375rem; --calm-ink: #203b3e; --calm-muted: #536d70; --calm-line: #e2eae7; --calm-accent: #126e64; --calm-surface: #fff; }
+.calm-action, .calm-cash, .planning-goals, .planning-outlook, details.result-warning { --calm-body: 1rem; --calm-control: .9375rem; --calm-ink: #203b3e; --calm-muted: #536d70; --calm-line: #e2eae7; --calm-accent: #126e64; --calm-surface: #fff; }
 /* Cash: title → graphic → controls, then one optional evidence disclosure. */
 .calm-shell { --calm-body: 1rem; --calm-control: .9375rem; }
 .calm-shell > .primary-nav button, .calm-action { font-size: var(--calm-control); }

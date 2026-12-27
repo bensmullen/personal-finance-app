@@ -129,6 +129,8 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const [hidden, setHidden] = useState<readonly string[]>([]);
   const chartRef = useRef<HTMLDivElement>(null);
   const [chartWidth, setChartWidth] = useState(0);
+  const scaleRef = useRef<HTMLSpanElement>(null);
+  const [textScale, setTextScale] = useState(1);
   const [interaction, setInteraction] = useState<"pointer" | "keyboard" | null>(null);
   // Identity only: values are read from the source period, independent of payload eligibility.
   const [keyboardPeriod, setKeyboardPeriod] = useState("");
@@ -136,8 +138,12 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
     if (pending) { setInteraction(null); return; }
     const chart = chartRef.current;
     if (!chart) return;
-    const resize = new ResizeObserver(() => setChartWidth(chart.clientWidth));
+    const resize = new ResizeObserver(() => {
+      setChartWidth(chart.clientWidth);
+      setTextScale(Math.max(1, (scaleRef.current?.clientWidth ?? 16) / 16));
+    });
     resize.observe(chart);
+    if (scaleRef.current) resize.observe(scaleRef.current);
     const visibility = new IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) setInteraction(null);
     });
@@ -152,7 +158,11 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const plotted = series.filter(item => !hidden.includes(item.key));
   const keyboardIndex = Math.max(0, points.findIndex(point => point.periodStart === keyboardPeriod));
   const keyboardPoint = interaction === "keyboard" && plotted.length ? points[keyboardIndex] : undefined;
-  const keyboardX = (kind === "cash" ? 64 : 54) + (chartWidth - (kind === "cash" ? 72 : 70)) * (keyboardIndex + 0.5) / Math.max(1, points.length);
+  // Axis boxes are in CSS pixels while the tick text responds to rem sizing.
+  // Scale the keyboard anchor with the same left margin as the plotted bands.
+  const axisWidth = Math.ceil((kind === "cash" ? 64 : 54) * textScale);
+  const plotWidth = chartWidth - axisWidth - (kind === "cash" ? 8 : 16);
+  const keyboardX = axisWidth + plotWidth * (keyboardIndex + 0.5) / Math.max(1, points.length);
   const rows = points.map((point, index) => Object.fromEntries([
     ["index", index],
     ["label", granularity === "annual" ? point.periodStart.slice(0, 4) : point.periodStart.slice(0, 7)],
@@ -190,11 +200,13 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
             setKeyboardPeriod(points[index]?.periodStart ?? ""); setInteraction("keyboard");
           }
         }}>
+        <span aria-hidden="true" ref={scaleRef} style={{ position: "absolute", width: "1rem", height: 0, pointerEvents: "none" }} />
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <ComposedChart data={rows} accessibilityLayer stackOffset="sign" barCategoryGap="10%" barGap={2} margin={{ top: 12, right: kind === "cash" ? 8 : 16, bottom: 8, left: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="label" minTickGap={28} tickMargin={10} />
-            <YAxis yAxisId="balance" width={kind === "cash" ? 64 : 54} tickFormatter={axisAmount} {...cashAxis} />
+            <XAxis dataKey="label" minTickGap={28} tickMargin={10} height={Math.ceil(30 * textScale)}
+              interval={textScale > 1 && plotWidth < 140 * textScale ? "preserveEnd" : "preserveStartEnd"} />
+            <YAxis yAxisId="balance" width={axisWidth} tickFormatter={axisAmount} {...cashAxis} />
             <ReferenceLine yAxisId="balance" y={0} stroke="#66726d" />
             {keyboardPoint && <ReferenceLine x={keyboardPoint.periodStart.slice(0, granularity === "annual" ? 4 : 7)} yAxisId="balance" stroke="#66726d" strokeWidth={1} shape={props => <line className="chart-crosshair" x1={props.x1} x2={props.x2} y1={props.y1} y2={props.y2} stroke="#66726d" strokeWidth={1} pointerEvents="none" />} />}
             <Tooltip active={interaction === "pointer"} filterNull={false} cursor={<PeriodCrosshair />} offset={0} position={{ x: 0, y: 0 }} wrapperStyle={{ width: "100%", height: "100%", pointerEvents: "none" }} allowEscapeViewBox={{ x: false, y: false }} content={({ active: hovering, payload, coordinate }) => {
