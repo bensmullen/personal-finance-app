@@ -55,7 +55,10 @@ type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
 type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
 type EvidenceTransaction = EvidenceReplay["periods"][number]["transactions"][number];
 type BenefitJournalEvidence = { readonly family: "ssa" | "pension"; readonly personId: string; readonly withholding: Money };
-type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
+type EvidenceWindow = {
+  readonly restricted: EvidenceReplay["state"]["fsaRestrictedEvents"];
+  readonly medicare: EvidenceReplay["state"]["medicareRouteDueCoverage"];
+  readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
   readonly consumerDebtFor: (transaction: EvidenceTransaction) => ConsumerDebtPostingEvidence | undefined;
   readonly fsaRoleFor: (transaction: EvidenceTransaction) => D2PostingRegistration["role"] | undefined;
   readonly fsaPayrollFor: (transaction: EvidenceTransaction) => string | undefined;
@@ -130,7 +133,8 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     if (registration.kind === "consumer_debt_original") debt.set(transaction, registration.evidence);
     else fsa.set(transaction, registration.role);
   }
-  const boundedReplay = Object.freeze({ periods: replay.periods, closingLiabilities: replay.state.liabilities,
+  const boundedReplay = Object.freeze({ restricted: replay.state.fsaRestrictedEvents,
+    medicare: replay.state.medicareRouteDueCoverage, periods: replay.periods, closingLiabilities: replay.state.liabilities,
     consumerDebtFor: (transaction: EvidenceTransaction) => debt.get(transaction),
     fsaRoleFor: (transaction: EvidenceTransaction) => fsa.get(transaction),
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),
@@ -162,7 +166,8 @@ function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, 
     if (period) {
       evidencePhase(observation, "replay_cached");
       observeHouseholdForecastSources(basis);
-      return { periods: Object.freeze([period]), consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
+      return { periods: Object.freeze([period]), restricted: boundedReplay.restricted, medicare: boundedReplay.medicare,
+        consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
         fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor, benefitFor: boundedReplay.benefitFor,
         retirementFor: boundedReplay.retirementFor, lifecycleFor: boundedReplay.lifecycleFor };
     }

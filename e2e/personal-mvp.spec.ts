@@ -2659,6 +2659,12 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
     benefitIncome: [expect.objectContaining({ gross: { amount: "1000.01", currency: "USD" },
       medicareDeduction: { amount: "77.29", currency: "USD" }, deposited: { amount: "922.72", currency: "USD" } })],
   })]));
+  const composition = page.getByRole("figure", { name: "Retirement income composition" });
+  await expect(composition).toHaveAttribute("data-source-status", "partial");
+  await expect(composition).toContainText("Social Security");
+  await expect(composition).toContainText("Medicare 77.29 USD");
+  await expect(composition).toContainText("Bank deposit 922.72 USD");
+  await composition.screenshot({ path: test.info().outputPath("published-retirement.png") });
   await clickFinancialDestination(page, "Cash");
   const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
   const month = panel.getByLabel("paycheck forecast month");

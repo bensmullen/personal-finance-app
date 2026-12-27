@@ -23,7 +23,7 @@ const record = (value: unknown): value is JsonObject => typeof value === "object
 export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { readonly draft: PersonalDraft; readonly setDraft: (draft: PersonalDraft) => void; readonly scope: "investment" | "mortgage"; readonly holdingId?: string }) {
   const holding = objectEntries(draft, "Investment").find(item => item.investment_id === holdingId);
   const account = objectEntries(draft, "Account").find(item => item.account_id === holding?.account_id);
-  const fixedIncome = ["treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(holding?.instrument_subtype));
+  const fixedIncome = ["tips", "series_ee", "treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(holding?.instrument_subtype));
   const available = choices.filter(([value]) => {
     if (scope === "mortgage") return ["mortgage_extra", "refinance"].includes(value);
     if (!holding || fixedIncome || ["mortgage_extra", "refinance"].includes(value)) return false;

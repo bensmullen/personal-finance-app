@@ -17,7 +17,7 @@ import { EligibilitySummary } from "./authoring/EligibilitySummary.js";
 import { canRepairEntityField, type EditorField } from "./authoring/entityRepair.js";
 export { canRepairEntityField } from "./authoring/entityRepair.js";
 
-export interface EntityRepair { readonly objectType: PersonalObjectType; readonly objectId: string; readonly field: string; readonly token: string; }
+export interface EntityRepair { readonly objectType: PersonalObjectType; readonly objectId: string; readonly field: string; readonly token: string; readonly createWith?: JsonObject; }
 const randomId = () => crypto.randomUUID();
 const internalReference = (field: EditorField) => field.type === "object" || Boolean(field.ref && referenceTargets(field.ref).length === 0);
 const FIELD_HELP: Record<string, string> = {
@@ -224,6 +224,7 @@ function ObjectEditor({
   const editingId = editing ? objectId(type, editing) : undefined;
   useEffect(() => {
     if (repairTarget?.objectType !== type) return;
+    if (repairTarget.createWith) { add(repairTarget.createWith); return; }
     const item = objectEntries(draft, type).find(value => objectId(type, value) === repairTarget.objectId && (!accountId || value.account_id === accountId));
     if (item) { initialEditing.current = item; setCreating(false); setEditing(item); }
   }, [repairTarget]);
@@ -266,7 +267,7 @@ function ObjectEditor({
     if (editing && JSON.stringify(editing) !== JSON.stringify(initialEditing.current)) setConfirmDiscard(true);
     else close();
   };
-  const add = () => {
+  const add = (suggestions?: JsonObject) => {
     const id = randomId();
     const initial: Record<string, string | boolean | number | readonly string[]> = { [descriptor.idField]: id };
     for (const [name, field] of Object.entries(fields)) {
@@ -281,8 +282,9 @@ function ObjectEditor({
     if (type === "Investment" && accountId) initial.account_id = accountId;
     setCreating(true);
     setCreationError("");
-    initialEditing.current = initial;
-    setEditing(initial);
+    const proposed = { ...initial, ...suggestions };
+    initialEditing.current = proposed;
+    setEditing(proposed);
   };
   const create = () => {
     if (!editing) return;
@@ -347,7 +349,7 @@ function ObjectEditor({
           <p>Review names, amounts, and relationships. Model details are available inside each item.</p>
           {type === "Asset" && <p>Use Investments & retirement for securities and positions in investment accounts. Property & other assets is for standalone real estate, vehicles, businesses, personal property, and other non-security resources. Do not duplicate cash or securities here.</p>}
         </div>
-        {!mirror && <button className="primary" onClick={add}>
+        {!mirror && <button className="primary" onClick={() => add()}>
           + Add {type}
         </button>}
       </div>
@@ -380,7 +382,7 @@ function ObjectEditor({
                 <ObjectEditor type="Investment" draft={draft} setDraft={setDraft} metadata={metadata} setNotice={setNotice} currency={currency} section={section} accountId={objectId("Account", item)} selectedScenarioId={selectedScenarioId} onContributions={onContributions} repairTarget={repairTarget} />
               </details>}
               {type === "Investment" && !mirror && <details><summary>Edit projected return</summary><ProjectedReturn investment={item} draft={draft} setDraft={setDraft} selectedScenarioId={selectedScenarioId} /></details>}
-              {type === "Investment" && !mirror && <details><summary>Activity & transfers for {objectLabel("Investment", item)}</summary><DomainMechanicsPanel key={objectId(type, item)} scope="investment" holdingId={objectId(type, item)} draft={draft} setDraft={setDraft} /></details>}
+              {type === "Investment" && !mirror && <details data-activity={objectId(type, item)}><summary>Activity & transfers for {objectLabel("Investment", item)}</summary><DomainMechanicsPanel key={objectId(type, item)} scope="investment" holdingId={objectId(type, item)} draft={draft} setDraft={setDraft} /></details>}
               {(type === "Income" || type === "Expense") && onOpenOwner && <>
                 {linkedGrowthAssumption(draft, item) ? <button type="button" onClick={() => onOpenOwner("Assumption", String(linkedGrowthAssumption(draft, item)!.assumption_id))}>
                   {type === "Income" ? "Review pay growth" : "Review spending growth"} · {formatRate(linkedGrowthAssumption(draft, item)!.value)}
@@ -606,7 +608,7 @@ function RawFieldControl({ fieldName, field, value, draft, currency, entityType,
   </div>;
   const required = field.required;
   const domainOptions: Readonly<Record<string, readonly { value: string; label: string }[]>> = {
-    instrument_subtype: [{ value: "treasury_bill", label: "Treasury bill · discount, held to maturity" }, { value: "treasury_note", label: "Treasury note · par, fixed coupon" }, { value: "treasury_bond", label: "Treasury bond · par, fixed coupon" }, { value: "cd", label: "Certificate of deposit · one year or less" }, { value: "long_equity_call", label: "Long listed equity call" }],
+    instrument_subtype: [{ value: "tips", label: "Inflation-protected Treasury (TIPS)" }, { value: "series_ee", label: "Series EE savings bond" }, { value: "treasury_bill", label: "Treasury bill · discount, held to maturity" }, { value: "treasury_note", label: "Treasury note · par, fixed coupon" }, { value: "treasury_bond", label: "Treasury bond · par, fixed coupon" }, { value: "cd", label: "Certificate of deposit · one year or less" }, { value: "long_equity_call", label: "Long listed equity call" }],
     interest_convention: [{ value: "effective_annual_monthly", label: "Effective annual / APY · monthly cash credit" }, { value: "nominal_annual_simple", label: "Nominal annual simple · fixed coupon / CD interest" }],
     crediting_frequency: [{ value: "monthly", label: "Monthly (CD)" }, { value: "semiannual", label: "Every six months (Treasury / CD)" }, { value: "annual", label: "Annual (CD)" }],
   };

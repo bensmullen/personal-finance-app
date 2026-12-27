@@ -609,3 +609,23 @@ main#main-content { padding: 24px 32px 64px; }
 .planning-timeline label { display: flex; align-items: center; gap: .5rem; min-height: 44px; }
 .planning-timeline input[type="checkbox"] { width: auto; }
 .planning-outlook .financial-charts { min-width: 0; }
+
+/* Contextual planning flows inherit the Calm typography and action palette. */
+.planning-goals { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; overflow-wrap: anywhere; }
+.planning-goals > * { max-width: 46rem; min-width: 0; }
+.planning-goals h2, .planning-goals p { margin: 0; }
+.planning-goals :is(summary, button) { min-height: 44px; white-space: normal; text-align: start; line-height: 1.45; overflow-wrap: anywhere; }
+.planning-goals summary { padding: .75rem 0; color: #155f58; font-weight: 600; cursor: pointer; }
+.planning-goals .goal-actions > button { display: block; width: 100%; margin-block: .3rem; }
+.planning-goals .goal-tools { display: flex; flex-wrap: wrap; gap: 0 .6rem; align-items: center; }
+.planning-goals .goal-tools button { background: transparent; border: 0; color: #126a60; padding: 0 .2rem; text-decoration: underline; }
+.planning-goals .goal-gap { border-inline-start: 3px solid #b17832; background: #fcf8ef; padding: .75rem 1rem; color: #62431e; }
+.planning-goals :is(input,select,button) { min-width: 0; max-width: 100%; }
+.planning-goals .controls { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
+.planning-goals dl > div { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(14rem,100%),1fr)); padding-block: .6rem; border-bottom: 1px solid #e2eae7; }
+.planning-goals dd { margin: 0; font-weight: 600; }
+.planning-goals .saved-request { border-top: 1px solid #e2eae7; }
+.planning-goals .eyebrow { margin-top: 1.25rem; }
+.planning-goals .saved-request p, .source-month p { margin-block: .75rem; }
+.source-month { min-width: 0; overflow-wrap: anywhere; }
+.source-month select { max-width: 100%; min-height: 44px; }

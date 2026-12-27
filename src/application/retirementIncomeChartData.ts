@@ -12,7 +12,7 @@ import type { PersonalHouseholdForecastReadModel } from "./householdProjection.j
  * distribution identities. Reconciliation and no-double-count proofs belong to
  * that source producer before any V6 stacked-series selector can consume it.
  */
-const incomeSources = Object.freeze({
+const unavailable = Object.freeze({
   status: "unavailable" as const,
   reason: "missing_identity_safe_period_income_streams" as const,
   series: Object.freeze([]),
@@ -49,6 +49,11 @@ export function selectRetirementIncomeChartData(model: PersonalDraft, asOf: stri
     .filter(loan => loan.liability_type === "mortgage")
     .map(loan => [String(loan.liability_id), String(loan.name ?? "Mortgage")]));
   const horizon = age90Horizon(model, personIds, asOf);
+  const series = Object.freeze((result?.points ?? []).filter(point => point.benefitIncome?.length || point.retirementPayments?.length)
+    .map(point => Object.freeze({ start: point.periodStart, end: point.periodEnd,
+      benefits: point.benefitIncome ?? [], withdrawals: point.retirementPayments ?? [] })));
+  const incomeSources = series.length ? Object.freeze({ status: "partial" as const, reason: "selected_payments_only" as const,
+    series, unsupported: Object.freeze(["Complete retirement income composition"]) }) : unavailable;
   return Object.freeze({ incomeSources, adults,
     age90: horizon ? Object.freeze({ ...horizon, targets: Object.freeze(horizon.targets.map(target => Object.freeze({ ...target }))) }) : undefined,
     modeledRetirements: Object.freeze((result?.retirementMilestones ?? []).map(item => Object.freeze({ ...item }))),

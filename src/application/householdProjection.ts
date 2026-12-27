@@ -605,6 +605,9 @@ export type HouseholdLiquidityShortfallReadModel = { readonly mortgageFunding?: 
       readonly evaluatedAt: string;
     });
 export interface HouseholdForecastPoint {
+  readonly retirementPayments?: readonly { readonly transactionId: string; readonly personId: string;
+    readonly sourceAccountId: string; readonly destinationAccountId: string; readonly gross: HouseholdMoneyReadModel;
+    readonly deposited: HouseholdMoneyReadModel; readonly withheld: HouseholdMoneyReadModel }[];
   readonly benefitIncome?: readonly { readonly transactionId: string; readonly family: "ssa" | "pension"; readonly personId: string;
     readonly gross: HouseholdMoneyReadModel; readonly deposited: HouseholdMoneyReadModel; readonly withheld: HouseholdMoneyReadModel;
     readonly medicareDeduction: HouseholdMoneyReadModel }[];
@@ -1136,6 +1139,20 @@ const toReadModel = (
     observeHouseholdForecastSources(result);
   });
   const benefitRows = householdBenefitRows(result);
+  const withdrawals = new Map<string, NonNullable<HouseholdForecastPoint["retirementPayments"]>[number][]>();
+  if (hasBoundRetirementCash(result.replay.kernel.executable)) {
+    for (const { registration, transaction } of Object.values(householdReplayTerminalRoot(result).d2PostedTransactions ?? {})) {
+      if (registration.kind !== "retirement_cash_distribution") continue;
+      const payment = registration.distribution;
+      if (payment.transactionId !== transaction.id || !payment.gross.equals(payment.netBank.plus(payment.withholding)))
+        throw new Error("Distribution does not reconcile to the admitted deposit and withholding.");
+      const month = transaction.date.slice(0, 7), rows = withdrawals.get(month) ?? [];
+      rows.push({ transactionId: transaction.id, personId: payment.personId, sourceAccountId: payment.sourceAccountId,
+        destinationAccountId: payment.destinationAccountId, gross: moneyDto(payment.gross),
+        deposited: moneyDto(payment.netBank), withheld: moneyDto(payment.withholding) });
+      withdrawals.set(month, rows);
+    }
+  }
   const transport = createForecastDiagnosticTransport({ runId: String(result.runMetadata.runId), inputFingerprint: String(result.runMetadata.inputFingerprint) });
   const points = result.periods.map((period) => {
     const balances = period.debtBalances ?? [];
@@ -1165,6 +1182,7 @@ const toReadModel = (
     );
     return Object.freeze({
       periodStart: period.period.start,
+      ...(withdrawals.has(period.period.start.slice(0, 7)) ? { retirementPayments: immutableConfiguration(withdrawals.get(period.period.start.slice(0, 7))!) } : {}),
       ...(benefitRows.has(period.period.start.slice(0, 7)) ? { benefitIncome: immutableConfiguration(benefitRows.get(period.period.start.slice(0, 7))!) } : {}),
       ...(period.outputCapabilities === undefined ? {} : { outputCapabilities: transport.capabilities(period.outputCapabilities) }),
       periodEnd: period.period.end,

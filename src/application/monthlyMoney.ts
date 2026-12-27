@@ -78,7 +78,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, restricted, medicare, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -312,15 +312,32 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       for (const leg of tx.legs) if (leg.type === "cash" && leg.posting === "credit") lines.push({ id: `${tx.id}:${leg.accountId}`, kind: "transfer", date: tx.date, amount: leg.amount.amount.toString(), accountIds: [String(leg.accountId)], holdingIds: holdings });
     }
   }
-  const mortgages = periods.flatMap(period => (period.liability?.liabilities ?? []).map(item => {
+  const loanService = periods.flatMap(period => (period.liability?.liabilities ?? []).map(item => {
     const loan = loans.find(value => value.id === item.loanId);
-    const paid = loan ? period.transactions.filter(tx => ["mortgage_principal_payment", "mortgage_interest_settlement"].includes(tx.type) && tx.date === item.scheduledAt && tx.legs.some(leg => leg.type === "liability" && [loan.principalLiabilityId, loan.interestPayableLiabilityId].includes(leg.entityId)))
+    const family = loan?.debtFamily ?? "mortgage";
+    const prefix = family === "mortgage" ? "mortgage" : family + "_loan";
+    const paid = loan ? period.transactions.filter(tx => [prefix + "_principal_payment", prefix + "_interest_settlement"].includes(tx.type) && tx.date === item.scheduledAt && tx.legs.some(leg => leg.type === "liability" && [loan.principalLiabilityId, loan.interestPayableLiabilityId].includes(leg.entityId)))
       .flatMap(tx => tx.legs).reduce((total, leg) => leg.type === "cash" && leg.posting === "credit" ? total.plus(leg.amount) : total, Money.zero(currency)) : undefined;
-    return { liabilityId: String(loan?.principalLiabilityId ?? ""), date: String(item.scheduledAt),
+    return { family, liabilityId: String(loan?.principalLiabilityId ?? ""), date: String(item.scheduledAt),
       fundingAccountIds: loan?.fundingPolicy.orderedSources.map(value => String(value.accountId)) ?? [],
       contractual: item.contractualPayment.amount.toString(), payment: item.scheduledPayment.amount.toString(), paid: paid?.amount.toString(),
       principal: item.scheduledPrincipalPaid.amount.toString(), interest: item.currentInterest.amount.toString(),
       extra: item.extraPrincipalPaid.amount.toString(), status: item.scheduledFundingStatus === "fully_satisfied" ? "Paid" : "Not fully funded" };
+  }));
+  const mortgages = loanService.filter(row => row.family === "mortgage").map(({ family, ...row }) => row);
+  const consumerLoans = loanService.filter(row => row.family !== "mortgage");
+  const thisMonth = (at: string) => at >= address.start && at < address.end;
+  const entitlements = Object.values(restricted ?? {}).filter(row => thisMonth(row.context.eventAt))
+    .sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt) || a.ordinal - b.ordinal)
+    .map(({ reference, effect, balance, context }) => ({
+      personId: reference.scope.personId, date: context.eventAt, kind: effect.kind,
+      remaining: balance.currentRemaining.amount.toString(), prior: balance.priorRemaining.amount.toString(),
+      ...(effect.kind === "close" ? { forfeited: effect.forfeiture.amount.toString(), carry: effect.transfer?.amount.amount.toString() } : {}),
+      ...("amount" in effect ? { amount: effect.amount.amount.toString() } : {}),
+    }));
+  const premiums = Object.values(medicare ?? {}).filter(row => thisMonth(row.eventAt)).map(row => ({
+    date: row.eventAt, kind: row.kind,
+    ...(row.kind === "inventory" ? { personId: row.personId, excluded: row.excluded.map(item => item.part) } : {}),
   }));
   const order: MonthlyUseKind[] = ["workplace", "tax", "mortgage", "living", "ira", "brokerage", "other"];
   const categories = [...uses.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.id.localeCompare(b.id));
@@ -329,7 +346,10 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const netUses = totalUses.minus(medicalReimbursed);
   const comparison = denominator.minus(netUses);
   const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
-  const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
+  const detail = { currency: currency.code,
+    ...(consumerLoans.length ? { consumerLoans } : {}),
+    ...(premiums.length ? { premiums } : {}),
+    ...(entitlements.length ? { entitlements } : {}), income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
     unallocated: comparison.isNegative() ? "0" : comparison.amount.toString(),

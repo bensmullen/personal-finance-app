@@ -1,0 +1,216 @@
+"use client";
+
+import * as React from "react";
+import { useRef, useState } from "react";
+import { applicableAnswers, changeRequest, goals, planningRequests, recordCoverage, requestFamily,
+  requestProblems, requestQuestions, requestStatus, type Area, type Goal, type Question, type Request } from "../../src/application/planningRequests.js";
+import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSettings } from "../../src/application/personalMvp.js";
+import { formatExactMoney, objectEntries, objectId, objectLabel, referenceLabel } from "../entityPresentation.js";
+import { FieldShell, focusRepair } from "./FieldShell.js";
+import type { FinancialField } from "./fieldContract.js";
+
+type Props = {
+  area: Area; active: boolean; draft: PersonalDraft; settings: PersonalSessionSettings;
+  commit: (model: PersonalDraft) => void;
+  edit: (type: PersonalObjectType, id: string, suggestions?: JsonObject) => void;
+  visit: (target: "sources" | "cash" | "compare" | "setup", month?: string) => void;
+};
+const titles = { Planning: "Plan retirement income", Investing: "Save or move money", Cash: "Plan health costs", Debt: "Loans, cards & credit lines" };
+const impact = {
+  social: "Look for gross benefits, tax withheld, Medicare and the deposit.",
+  pension: "Check the monthly pension, withholding and deposit.",
+  withdrawal: "Compare the gross withdrawal with the deposit and tax credit.",
+  workplace: "Review restricted deposits and the annual contribution allowance.",
+  ira: "Review transfers separately from regular contributions and annual tax.",
+  debt: "Compare principal, interest, balance and unpaid amounts.",
+  treasury: "Check for coupon or redemption cash separately from taxable accrual.",
+  education: "Review basis recovered and any taxable earnings.",
+  coverage: "Check the deduction or bank debit once per premium.",
+  medicare: "Check each premium against either the benefit or the bank payment.",
+  fsa: "Compare payroll deductions with reimbursements. Check year-end plan rules.",
+};
+
+function RequestField({ question: q, request, error, update }: {
+  question: Question; request: Request; error: string | undefined; update: (value: string) => void;
+}) {
+  const { goal, answers } = request;
+  const key = goal + "." + q.key;
+  const field: FinancialField = { key, label: q.label, disclosure: q.advanced ? "advanced" : "common",
+    format: q.format, state: q.optional ? "optional" : "required", semanticFamily: requestFamily(goal),
+    semanticBinding: q.key, semanticScope: request.id, description: q.help ?? goals[goal][1] + " · " + q.label + ".",
+    why: goals[goal][2], source: q.owner ? "Saved " + q.owner : "Your planning request",
+    suggestion: "Only enter information you know.", dependencies: q.owner ? [q.owner] : [],
+    unit: q.format === "money" ? "USD" : q.format === "date" ? "Calendar date" : q.owner ? "From this household" : "Your choice",
+    example: q.format === "money" ? "125.50" : q.format === "date" ? "2026-03-01" : q.options?.[0]?.label ?? q.label };
+  const value = answers[q.key] ?? "";
+  return <FieldShell fieldKey={key} presentation={field} required={!q.optional} error={error}
+    hint={q.help ?? field.unit}>
+    {q.options ? <select value={value} onChange={event => update(event.target.value)}>
+      <option value="">{q.optional ? "Unknown" : "Choose…"}</option>
+      {q.options.map(row => <option key={row.value} value={row.value}>{row.label}</option>)}
+    </select> : <input value={value} type={q.format === "date" ? "date" : "text"} maxLength={120}
+      autoComplete="off" inputMode={q.format === "money" ? "decimal" : q.format === "integer" ? "numeric" : "text"}
+      onChange={event => update(event.target.value)} />}
+  </FieldShell>;
+}
+
+function EvidenceGap({ request }: { request: Request }) {
+  const unsupported = requestStatus(request.goal, request.answers) === "unsupported";
+  return <p className="goal-gap" data-status={unsupported ? "unsupported" : "incomplete"}>
+    <strong>{unsupported ? "Unsupported" : "Incomplete"}</strong> · {unsupported
+      ? "Plan-to-plan transfers need both trustees and verified continuity rules. This forecast cannot move the lots."
+      : goals[request.goal][2]}</p>;
+}
+
+function AnswersSummary({ draft, request }: { draft: PersonalDraft; request: Request }) {
+  const { goal, answers } = request;
+  return <dl>{requestQuestions(draft, goal, answers).map(q => {
+    const value = answers[q.key];
+    if (!value && q.advanced) return null;
+    return <div key={q.key}><dt>{q.label}</dt><dd>{!value ? "Unknown" : q.options
+      ? q.options.find(option => option.value === value)?.label ?? "Selection needs review"
+      : q.format === "money" ? formatExactMoney(value, "USD") : value}</dd></div>;
+  })}</dl>;
+}
+
+function ModeledChoices({ area, draft, edit }: Pick<Props, "area" | "draft" | "edit">) {
+  const people = objectEntries(draft, "Person");
+  const oneOwner = people.length === 1 ? { owner_id: people[0]!.person_id! } : {};
+  if (area === "Planning") return <>
+    {objectEntries(draft, "Income").filter(row => ["pension", "social_security"].includes(String(row.income_type))).map(row =>
+      <button key={String(row.income_id)} onClick={() => edit("Income", String(row.income_id))}>Review {objectLabel("Income", row)} · {formatExactMoney(row.amount, "USD")} {String(row.frequency)}</button>)}
+    <button onClick={() => edit("Income", "", { ...oneOwner, income_type: "pension", frequency: "monthly", gross_or_net: "gross" })}>Model monthly pension income</button>
+    <small>Use a flat monthly income assumption only once. It does not establish pension tax, survivor rights or an award.</small>
+  </>;
+  if (area === "Debt") return <button onClick={() => edit("Liability", "", { payment_frequency: "monthly" })}>Record a loan, credit card or home equity line</button>;
+  if (area !== "Investing") return null;
+  const holdings = objectEntries(draft, "Investment");
+  return <>
+    <button onClick={() => focusRepair(document.querySelector("#payroll-contributions select"))}>Plan 401(k) or HSA contributions</button>
+    <button onClick={() => focusRepair(document.querySelector("#personal-contributions select"))}>Plan an IRA purchase</button>
+    <details><summary>Convert or roll over a holding</summary>
+      <p>Choose the original holding. A split rollover has two destinations. An indirect rollover needs a distribution and a linked deposit.</p>
+      <p>A backdoor Roth needs a separate eligible contribution and conversion. A mega-backdoor also needs an authorized after-tax plan source.</p>
+      {holdings.map(row => {
+        const account = objectEntries(draft, "Account").find(item => item.account_id === row.account_id);
+        if (!account || !["traditional_ira", "traditional_401k", "roth_401k"].includes(String(account.account_type))) return null;
+        return <button key={String(row.investment_id)} onClick={() => focusRepair(document.querySelector('[data-activity="' + CSS.escape(String(row.investment_id)) + '"] > summary'))}>
+          Activity for {objectLabel("Investment", row)} · {objectLabel("Account", account)}</button>;
+      })}
+      <button onClick={() => edit("Account", "", oneOwner)}>Add retirement account</button>
+    </details>
+  </>;
+}
+
+/** Keep each unfinished draft mounted through owner repairs, clear on model replacement. */
+export function PlanningGoals({ area, active, draft, settings, commit, edit, visit }: Props) {
+  const [request, setRequest] = useState<Request>();
+  const [reviewed, setReviewed] = useState<PersonalDraft>();
+  const [message, setMessage] = useState("");
+  const [deleting, setDeleting] = useState("");
+  const section = useRef<HTMLElement>(null);
+  if (!active) return null;
+  const saved = planningRequests(draft).filter(row => goals[row.goal][0] === area);
+  const title = titles[area];
+  const review = reviewed === draft;
+  const focus = () => requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>("h2")));
+  const open = (next?: Request) => {
+    setRequest(next); setReviewed(undefined); setMessage(""); setDeleting(""); focus();
+  };
+  const submit = (row: Request, action: "save" | "remove" | "policy") => {
+    try {
+      commit(action === "policy" ? recordCoverage(draft, row) : changeRequest(draft, row, action === "remove"));
+      open();
+      setMessage(action === "policy" ? "Policy recorded. Forecast requires matching insurer evidence." :
+        action === "remove" ? "Request removed from this model." : "Request added to your plan. It has no cash effect on its own.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Review the request and try again."); }
+  };
+  const questions = request ? requestQuestions(draft, request.goal, request.answers) : [];
+  const errors = request ? requestProblems(draft, request) : {};
+  const field = (q: Question) => {
+    if (!request) return null;
+    const { answers, goal } = request;
+    const id = answers[q.key];
+    const add = () => {
+      const defaults: JsonObject = q.key === "bank" ? { account_type: "checking", ...(goal === "withdrawal" ? { owner_id: objectEntries(draft, "Household")[0]?.household_id! } : {}) }
+        : q.key === "destination" ? { account_type: answers.kind === "rollover" ? "traditional_ira" : "roth_ira", tax_treatment: answers.kind === "rollover" ? "tax_deferred" : "tax_free" }
+        : goal === "education" && q.key === "account" ? { account_type: "529" }
+        : q.key === "holding" ? { investment_type: "bond" } : {};
+      edit(q.owner!, "", defaults);
+    };
+    return <div key={q.key}>
+      <RequestField request={request} question={q} error={errors[q.key]} update={value => {
+        const changed = { ...answers, [q.key]: goal === "medicare" && q.key === "date" && value ? value.slice(0, 7) + "-01" : value };
+        const next = applicableAnswers(draft, goal, changed);
+        setRequest({ ...request, answers: next }); setReviewed(undefined); setMessage("");
+      }} />
+      {q.owner && <div className="goal-tools">{id && q.options?.some(option => option.value === id) &&
+        <button onClick={() => edit(q.owner!, id)}>Review {q.owner.toLowerCase()}</button>}
+        {!q.options?.length && <small>No eligible {q.owner.toLowerCase()} recorded. Check its owner and dates.</small>}
+        <button onClick={add}>Add {q.key === "bank" ? "bank account" : q.owner.toLowerCase()}</button></div>}
+    </div>;
+  };
+  return <section className="panel planning-goals" ref={section} aria-label={title}>
+    <h2 tabIndex={-1}>{request ? goals[request.goal][1] : title}</h2>
+    {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
+    {!request ? <>
+      <details className="goal-actions" open={!!message || undefined}>
+        <summary>What would you like to plan?</summary>
+        <ModeledChoices area={area} draft={draft} edit={edit} />
+        <p className="eyebrow">Needs provider records</p>
+        {(Object.keys(goals) as Goal[]).filter(goal => goals[goal][0] === area).map(goal =>
+          <button key={goal} onClick={() => {
+            const answers = applicableAnswers(draft, goal, {}, true);
+            open({ id: crypto.randomUUID(), goal, answers: applicableAnswers(draft, goal, answers, true) });
+          }}>{goals[goal][1]}</button>)}
+        {area === "Planning" && <p>Recurring funded required minimum distributions (RMDs) are unsupported. Check your custodian’s records before relying on any withdrawal.</p>}
+      </details>
+      {area === "Cash" && objectEntries(draft, "Insurance").filter(row => row.insurance_type === "health").map(row =>
+        <details key={String(row.insurance_id)}><summary>Health policy · {referenceLabel(draft, "Person", row.insured_person_id)}</summary>
+          <p>{String(row.provider ?? "Provider pending")} · {formatExactMoney(row.premium, "USD")} {String(row.premium_frequency)} · {String(row.start_date)} to {String(row.end_date)} exclusive</p>
+          <p>{row.premium_account_id ? referenceLabel(draft, "Account", row.premium_account_id) : "Review payroll evidence"} · confirm coverage with the insurer.</p>
+          <button onClick={() => visit("sources")}>Review policy sources</button>
+        </details>)}
+      {saved.map(row => <details key={row.id} className="saved-request">
+        <summary>{goals[row.goal][1]} · {row.answers.date} · {requestStatus(row.goal, row.answers)}</summary>
+        <AnswersSummary draft={draft} request={row} />
+        <EvidenceGap request={row} />
+        {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked details changed. Edit this request to resolve them.</p>}
+        <p>{impact[row.goal]} Only separate forecast evidence can show a payment.</p>
+        <div className="controls">
+          <button onClick={() => open(row)}>Edit request</button>
+          <button onClick={() => visit("sources")}>Review published sources</button>
+          <button onClick={() => visit("cash", row.answers.date?.slice(0, 7))}>Check forecast month</button>
+          <button onClick={() => visit("compare")}>Explore What If</button>
+          {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of request only</button>
+            <button onClick={() => setDeleting("")}>Keep request</button></> : <button onClick={() => setDeleting(row.id)}>Remove request</button>}
+        </div>
+      </details>)}
+    </> : <>
+      <p>{review ? "Review your request" : "Draft"} · Your answers do not authorize a payment or change forecast amounts.</p>
+      <EvidenceGap request={request} />
+      {review ? <>
+        <AnswersSummary draft={draft} request={request} />
+        <p>{impact[request.goal]} Forecast window {settings.simulationStart} to {settings.simulationEnd} exclusive. Data cutoff {settings.dataCutoff}.</p>
+        {request.answers.date && (request.answers.date < settings.simulationStart || request.answers.date >= settings.simulationEnd) &&
+          <p role="alert">Outside this forecast. <button onClick={() => visit("setup")}>Review dates</button></p>}
+      </> : <>
+        {questions.filter(q => !q.advanced).map(field)}
+        {questions.some(q => q.advanced) && <details><summary>Review details</summary>{questions.filter(q => q.advanced).map(field)}</details>}
+      </>}
+      <div className="controls">
+        {review ? <>
+          <button className="primary" onClick={() => submit(request, "save")}>Confirm request</button>
+          <button onClick={() => { setReviewed(undefined); focus(); }}>Back</button>
+        </> : <button className="primary" onClick={() => {
+          if (Object.keys(errors).length) { focusRepair(section.current?.querySelector('[aria-invalid="true"]')); return; }
+          setReviewed(draft); focus();
+        }}>Review request</button>}
+        <button onClick={() => open()}>Cancel</button>
+      </div>
+      {review && request.goal === "coverage" && <details><summary>Record an existing policy instead</summary>
+        <p>This adds your monthly share to Insurance for the covered person. Employer and paycheck details must come from the insurer and payroll. Without a matching publication, the household forecast will be unavailable.</p>
+        <button onClick={() => submit(request, "policy")}>Confirm health policy</button></details>}
+    </>}
+  </section>;
+}

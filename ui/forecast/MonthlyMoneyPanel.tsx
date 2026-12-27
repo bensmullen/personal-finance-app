@@ -6,6 +6,7 @@ import type { PersonalHouseholdForecastReadModel } from "../../src/application/h
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { formatExactMoney, referenceLabel, objectEntries, objectId } from "../entityPresentation.js";
 import { FieldShell } from "../authoring/FieldShell.js";
+import { SourceActivity } from "./SourceActivity.js";
 import { CashAllocation } from "./CashAllocation.js";
 import { useForecastEvidence } from "./useInteractiveForecast.js";
 import { CashDetailsContent, CashDetailsScope, CalmDisclosure, ForecastChartPending } from "../calm/CalmPresentation.js";
@@ -64,6 +65,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
       {!detail && !error && <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} />}
       {error && <><p role="alert">{error}</p><button type="button" onClick={inspect}>Retry selected month</button><button type="button" onClick={setup}>Review forecast setup</button></>}
       {detail && <>
+        {mode !== "spending" && <Evidence><SourceActivity draft={draft} point={point} detail={detail} debt={mode === "debt"} /></Evidence>}
         {mode === "paycheck" && <>
           <CashAllocation draft={draft} detail={detail} review={review} setup={coverageSetup ?? setup} controls={monthPicker} />
           <CashDetailsContent>
