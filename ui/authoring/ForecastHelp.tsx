@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { groups, type RecoveryAction, type RecoveryIssue } from "./forecastRecovery.js";
@@ -52,6 +52,12 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
   useLayoutEffect(close, [draft]);
   const first = items[0];
   const open = expanded && !!first;
+  const list = useRef<HTMLElement>(null);
+  // Focus when the disclosure is committed. A deferred callback can steal
+  // focus from someone who has already moved to the first correction.
+  useLayoutEffect(() => {
+    if (open) list.current?.focus();
+  }, [open]);
   const partial = !blocked && !pending && first;
   const title = blocked ? "Forecast needs attention" : pending ? "Updating forecast" : first ? "Partial forecast" : "";
   return <>
@@ -63,17 +69,14 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
       {partial && !open && partial.action && <RecoveryButton draft={draft} act={act} action={partial.action} />}
       {first && <button type="button" aria-expanded={open} aria-controls="forecast-issues" onClick={() => {
         if (open) close();
-        else {
-          setExpanded(true);
-          requestAnimationFrame(() => document.getElementById("forecast-issues")?.focus());
-        }
+        else setExpanded(true);
       }}>{open ? "Hide issues" : items.length === 1 ? "Review 1 issue" : "See all " + items.length + " issues"}</button>}
       {back && <button type="button" onClick={back}>Back to forecast</button>}
     </div>
     {undo && <div className="forecast-undo"><button type="button" onClick={undo.restore} aria-describedby="undo-summary">Undo last local edit</button>
       <span id="undo-summary">Revert {undo.summary}.</span></div>}
     </div>
-    <section id="forecast-issues" tabIndex={-1} hidden={!open} aria-label="All forecast issues">
+    <section ref={list} id="forecast-issues" tabIndex={-1} hidden={!open} aria-label="All forecast issues">
       {open && <>
         {groups.map(group => {
           const rows = items.slice(0, limit).filter(item => item.group === group);

@@ -192,12 +192,15 @@ test("keyboard repair of a saved invalid field returns to its issue on cancel", 
   await expect(priority(page)).toContainText("Amount");
   await recovery(page).getByRole("button", { name: /See all/ }).press("Enter");
   const fix = page.locator("#forecast-issues").getByRole("button", { name: "Fix this" }).first();
-  await fix.press("Enter");
+  await expect(page.locator("#forecast-issues")).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(fix).toBeFocused();
+  await page.keyboard.press("Enter");
   const field = page.getByRole("dialog", { name: "Edit Income" }).getByLabel("Amount", { exact: true });
   await expect(field).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(fix).toBeFocused();
-  await fix.press("Enter");
+  await page.keyboard.press("Enter");
   await field.fill("9000.01");
   await page.getByRole("dialog", { name: "Edit Income" }).getByText("Save changes").click();
   await expect(recovery(page)).toBeFocused();
