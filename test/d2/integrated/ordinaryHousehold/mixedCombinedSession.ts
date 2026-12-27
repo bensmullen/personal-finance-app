@@ -59,6 +59,6 @@ export function installMixedCombinedSession(lifecycle = false) {
       consumerDebtSources: fixture.debt!.selection.consumerDebtSources, consumerLoanProfiles: fixture.debt!.selection.liabilityExecutionProfiles,
     },
   }) });
-  const message = request(model, 2, uuid(9190), { originalSourceSet: { publisherId, runId } });
+  const message = request(model, 2, runId, { originalSourceSet: { publisherId, runId } });
   return { fixture, model, message, premium, health, lifecyclePublication };
 }

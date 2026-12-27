@@ -8,13 +8,13 @@ import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPer
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
 import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
-import { canonicalSerialize } from "../../../../src/simulation/run.js";
+import { canonicalSerialize, createRunContext, scenarioId } from "../../../../src/simulation/run.js";
 import { outstandingExpenseClaimsAmount } from "../../../../src/state/index.js";
 import { money, USD } from "../../../../src/values/index.js";
 import { executeForecastWorkerRequest } from "../../../../ui/forecast/execute.js";
 import type { EvidenceWorkerRequest, ForecastWorkerResponse } from "../../../../ui/forecast/protocol.js";
 import { family } from "../jointHousehold/s8FiveBExisting/household.js";
-import { bank } from "../medicareBank/scenario.js";
+import { bank, uuid } from "../medicareBank/scenario.js";
 import { baseline, installMedicareSession, model, sourceSet } from "./medicareSession.js";
 import { inFreshWorker } from "./worker.js";
 
@@ -216,4 +216,18 @@ it.each(["bank_signer", "law", "legal_authority"] as const)("withholds financial
   expect(response).toMatchObject({ outcome: "result", result: { status: "unavailable",
     diagnostics: [expect.objectContaining({ code: "HOUSEHOLD_SOURCE_SET_INCOMPLETE" })] } });
   expect(response).not.toHaveProperty("result.points");
+});
+
+it("refuses a same-run alternative when the Medicare publisher only authorized the baseline scenario", () => {
+  const { context, months } = fixture.runs[0]!;
+  const differentScenario = createRunContext({ ...context, scenarioId: scenarioId(uuid(8920)) });
+  const address = { publisherId: "test-medicare-baseline-only", runId: context.runId };
+  registerHouseholdSourceSetPublisher({ publisherId: address.publisherId, select: () => ({
+    status: "selected", sources: { medicareMonths: months.map(month => month.input) },
+  }) });
+  const authored = model();
+  const result = compileHouseholdKernelForRun(authored, baseline(authored, 1, address).request.compiler, differentScenario);
+  expect(result).toMatchObject({ status: "invalid_model",
+    diagnostics: [expect.objectContaining({ code: "MEDICARE_ROUTE_RUN_SCOPE_NOT_ADMITTED" })] });
+  expect(result).not.toHaveProperty("value");
 });

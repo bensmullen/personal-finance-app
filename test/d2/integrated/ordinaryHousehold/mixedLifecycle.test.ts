@@ -1,6 +1,7 @@
 import { expect, it } from "vitest";
 import { assertBalanced } from "../../../../src/accounting/index.js";
 import { restoreHouseholdForecastEvidence } from "../../../../src/application/householdProjection.js";
+import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
 import { boundedEvidencePoints, householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
@@ -17,10 +18,19 @@ import { distributionBank, distributionIra } from "./combinedLifecycle.js";
 import { installMixedCombinedSession } from "./mixedCombinedSession.js";
 import { inFreshWorker } from "./worker.js";
 
-it("releases a single two-person A/B/C household through ordinary selection, independent replay and the last worker boundary", () => {
-  const { fixture, model, message, health, lifecyclePublication } = installMixedCombinedSession(true);
+it("releases a single two-person A/B/C household through ordinary selection, independent replay and the last worker boundary", async () => {
+  const { fixture, model: authored, message, health, lifecyclePublication } = installMixedCombinedSession(true);
+  let stored: Awaited<ReturnType<PersonalModelPersistencePort["read"]>>;
+  const port: PersonalModelPersistencePort = { read: async () => stored,
+    replace: async next => { stored = structuredClone(next); }, remove: async () => { stored = undefined; } };
+  const sourceSet = message.request.compiler.originalSourceSet!;
+  expect(await savePersonalModel(port, authored, { sourceSet })).toMatchObject({ status: "saved" });
+  const saved = await inspectPersistedPersonalModel(port);
+  if (saved.status !== "ready") throw new Error("Combined household could not be reloaded");
+  expect(saved.sourceSet).toEqual(sourceSet);
+  const model = saved.model;
   const clock = { now: () => 0 };
-  const result = executeForecastWorkerRequest(structuredClone(message), clock);
+  const result = executeForecastWorkerRequest(structuredClone({ ...message, model }), clock);
   if (result.outcome !== "result" || result.result.status === "unavailable" || !("points" in result.result))
     throw new Error(JSON.stringify(result).slice(0, 6000));
   const forecast = result.result;

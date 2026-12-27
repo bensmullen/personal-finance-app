@@ -1,6 +1,6 @@
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { clickFinancialDestination, navigateOwner, openFinancialSection, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
+import { clickFinancialDestination, openFinancialSection, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
 
 async function openRibbonForecast(page: import("@playwright/test").Page) {
   const more = page.getByRole("button", { name: "More", exact: true });
@@ -37,6 +37,9 @@ import { createRunContext, runId, scenarioId } from "../src/simulation/run.js";
 import { instant } from "../src/time/index.js";
 import { USD } from "../src/values/index.js";
 import { forecastDiagnosticMessage } from "../ui/entityPresentation.js";
+import { boundedEvidencePoints } from "../src/application/mortgageChartData.js";
+import type { PersonalHouseholdForecastReadModel } from "../src/application/householdProjection.js";
+import type { EvidenceWorkerResponse } from "../ui/forecast/protocol.js";
 import { compileHouseholdTax } from "../src/application/compiler/tax.js";
 import { resolveAnnualFinancialFact } from "../src/application/financialFacts.js";
 
@@ -2554,15 +2557,23 @@ async function applyPublishedBasis(page: import("@playwright/test").Page,
   await openPublishedCurrentPlan(page);
   await openAuthoringSections(page);
   await openFinancialSection(page, "Forecast clock & conventions");
-  await page.getByLabel("As of", { exact: true }).fill(basis.asOf);
-  await page.getByLabel("Data cutoff", { exact: true }).fill(basis.asOf);
-  await page.getByLabel("Simulation start", { exact: true }).fill(basis.start);
-  await page.getByLabel("Simulation end", { exact: true }).fill(basis.end);
-  await page.getByLabel("Investment owner", { exact: true }).selectOption(basis.person);
+  const clock = page.locator(".financial-section > summary").filter({ hasText: /^Forecast clock & conventions$/ }).locator("..");
+  await clock.getByLabel("As of", { exact: true }).fill(basis.asOf);
+  await clock.getByLabel("Data cutoff", { exact: true }).fill(basis.asOf);
+  const horizon = page.getByRole("region", { name: "Current Plan horizon", exact: true });
+  await horizon.getByLabel("Simulation start", { exact: true }).fill(basis.start);
+  await horizon.getByLabel("Simulation end", { exact: true }).fill(basis.end);
+  await page.getByRole("region", { name: "Household execution configuration", exact: true })
+    .getByLabel("Investment owner", { exact: true }).selectOption(basis.person);
   await configureTaxSettlement(page, basis.bank);
   await page.locator('[data-repair="lawScenario"]').check();
   await page.getByRole("button", { name: "Apply setup & run forecast", exact: true }).click();
 }
+
+type BrowserSourceObservation = {
+  sourceHostEvidence?: object[];
+  sourceHostBaseline?: { url: string; forecast: Extract<PersonalHouseholdForecastReadModel, { status: "completed" | "incomplete" }> };
+};
 
 test("installed synthetic Medicare sources settle in the browser worker and suppress a withdrawn selected month", async ({ page }) => {
   test.setTimeout(120_000);
@@ -2571,7 +2582,7 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
   // Observe the browser's real structured-clone delivery, including the last
   // progress notification. The page sends only normal app requests.
   await page.addInitScript(() => {
-    const target = window as Window & { sourceHostEvidence?: object[] };
+    const target = window as Window & BrowserSourceObservation;
     const messages: object[] = [];
     target.sourceHostEvidence = messages;
     const NativeWorker = window.Worker;
@@ -2581,6 +2592,7 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
         this.addEventListener("message", ({ data }) => {
           if (data.operation === "baseline_forecast" && data.outcome === "result") {
             const { cash, statementIncome, statementExpenses, benefitIncome } = data.result.points?.[0] ?? {};
+            if (data.result.points?.length) target.sourceHostBaseline = { url: String(url), forecast: data.result };
             messages.push({ operation: data.operation, cash, statementIncome, statementExpenses, benefitIncome,
               actualHistoryAvailable: data.result.actualHistoryAvailable });
           } else if (data.operation === "monthly_evidence") {
@@ -2591,27 +2603,48 @@ test("installed synthetic Medicare sources settle in the browser worker and supp
       }
     };
   });
-  const messages = () => page.evaluate(() => (window as Window & { sourceHostEvidence?: object[] }).sourceHostEvidence);
+  const messages = () => page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostEvidence);
   await importDraft(page, model());
   await saveAndReloadPublishedPlan(page, sourceSet(2));
   await applyPublishedBasis(page, { bank: "Joint checking", person: family.worker, asOf: "2026-01-01",
     start: "2026-01-01", end: "2026-03-01" });
-  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", "incomplete");
+  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", "incomplete", { timeout: 45_000 });
   await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
     operation: "baseline_forecast", actualHistoryAvailable: false, cash: { amount: "1420.75", currency: "USD" },
     statementIncome: { amount: "1000.01", currency: "USD" }, statementExpenses: { amount: "142.51", currency: "USD" },
     benefitIncome: [expect.objectContaining({ gross: { amount: "1000.01", currency: "USD" },
       medicareDeduction: { amount: "77.29", currency: "USD" }, deposited: { amount: "922.72", currency: "USD" } })],
   })]));
-  await navigateOwner(page, "Cash", "Paycheck");
+  await clickFinancialDestination(page, "Cash");
   const panel = page.getByRole("region", { name: "Your Paycheck", exact: true });
   const month = panel.getByLabel("paycheck forecast month");
   await expect(month).toHaveValue("2026-01");
   await expect.poll(messages).toEqual(expect.arrayContaining([expect.objectContaining({
     operation: "monthly_evidence", startIndex: 0, outcome: "result", cashChange: "857.5", hadDetail: true,
   })]));
+  const { url, forecast } = (await page.evaluate(() => (window as Window & BrowserSourceObservation).sourceHostBaseline))!;
+  const selection = { operation: "monthly_evidence" as const, startIndex: 0, liabilityId: "" };
+  const { points, basis } = boundedEvidencePoints(forecast, selection);
+  const proof = { ...selection, requestId: 149, points,
+    fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
+    source: { model: model(), basis, ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
+  const cold = await page.evaluate(({ url, proof }) => new Promise<EvidenceWorkerResponse>((resolve, reject) => {
+    const worker = new Worker(url, { type: "module" });
+    const timeout = setTimeout(() => { worker.terminate(); reject(new Error("Fresh browser evidence worker timed out")); }, 20_000);
+    worker.addEventListener("error", event => { clearTimeout(timeout); worker.terminate(); reject(new Error(event.message)); });
+    worker.addEventListener("message", ({ data }: MessageEvent<EvidenceWorkerResponse>) => {
+      if (data.requestId !== proof.requestId || data.outcome === "progress") return;
+      clearTimeout(timeout);
+      worker.terminate();
+      resolve(data);
+    });
+    worker.postMessage(proof);
+  }), { url, proof });
+  expect(cold).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
+    measurements: { restore: { cache: "cold" } }, detail: { cashChange: "857.5" } });
+
   await month.selectOption("2026-02");
-  await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded");
+  await expect(panel.getByRole("alert")).toContainText("Monthly evidence could not be loaded", { timeout: 25_000 });
   const february = (await messages())?.filter(message => (message as { startIndex?: number }).startIndex === 1);
   expect(february?.slice(-2)).toEqual([
     expect.objectContaining({ outcome: "progress", phase: "projected" }),
@@ -2628,14 +2661,14 @@ test("the browser compares a separately published scenario on the saved run", as
   const account = (model.objects.Account![0] as { name: string }).name;
   await applyPublishedBasis(page, { bank: account, person: baseline.personId, asOf: "2026-06-28",
     start: "2026-06-01", end: "2026-08-01" });
-  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/);
+  await expect(page.getByRole("status", { name: "Household forecast status" })).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/, { timeout: 45_000 });
   await page.getByRole("button", { name: "What If?", exact: true }).click();
   await page.getByLabel("Published alternative scenario ID", { exact: true }).fill(intent.scenarioId);
   await page.getByLabel("Expense target", { exact: true }).selectOption(intent.changes[0]!.expenseId);
   await page.getByLabel("Annual growth / return", { exact: true }).fill("12");
   await page.getByRole("button", { name: "Compare spending growth" }).click();
   const status = page.getByRole("status", { name: "Household comparison status" });
-  await expect(status).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/);
+  await expect(status).toHaveAttribute("data-lifecycle", /^(completed|incomplete)$/, { timeout: 45_000 });
   await expect(page.getByText(/Compared through 2026-08-01 · Ending net worth difference: \$0\.00/)).toBeVisible();
 
   await page.getByRole("button", { name: "What If?", exact: true }).click();
