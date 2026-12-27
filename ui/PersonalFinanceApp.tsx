@@ -1124,6 +1124,7 @@ export function PersonalFinanceApp() {
                   if (missing.length || settingsProblem) return setRunSettingsError([...missing.map(item => item.message), ...(settingsProblem ? [settingsProblem] : [])].join(" "));
                   setLawAccepted(true);
                   const appliedBindings = bindings ?? retirementBindings;
+                  const selectedRootScenarioId = currentPlan(draft)?.scenario_id;
                   setRetirementBindings(appliedBindings);
                   setHouseholdExecution({
                     forecastLawPolicy: "projected_current_law", ...(taxSettlementSetup === undefined ? {} : { taxSettlementSetup }),
@@ -1137,6 +1138,7 @@ export function PersonalFinanceApp() {
                       const id = objectId("Liability", mortgage); const profile = liabilityConfig.profiles[id]!;
                       return { liabilityId: id, kind: "vs4_fixed_monthly_fully_amortizing" as const, paymentAnchor: profile.paymentAnchor, totalPayments: Number(profile.totalPayments), fundingAccountId: profile.fundingAccountId, settlementPriority: Number(profile.settlementPriority), openingContractStatus: "current" as const };
                     }), retirementBindings: appliedBindings,
+                    ...(typeof selectedRootScenarioId === "string" ? { selectedRootScenarioId } : {}),
                     ...(householdExecution?.contentionPolicy === undefined ? {} : { contentionPolicy: householdExecution.contentionPolicy }),
                   });
                   setRunSettingsError("");
