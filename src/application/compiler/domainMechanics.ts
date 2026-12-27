@@ -12,6 +12,8 @@ import type { TaxEligibilityPeriod } from "../../simulation/tax/contracts.js";
 import type { CompileResult } from "./types.js";
 import { selectedHealthPolicyOwnership, type SelectedFsaRunBinding } from "./healthSources.js";
 
+import { checkedSchedules } from "./forecastSchedules.js";
+
 const ADAPTER = "d1-domain-operation/v1";
 const record = (value: unknown): value is Readonly<Record<string, JsonValue>> => typeof value === "object" && value !== null && !Array.isArray(value);
 const required = (value: unknown, message: string): string => {
@@ -36,7 +38,7 @@ export const authorOpeningInvestmentLot = (model: PortableModelEnvelope, investm
 const accountKinds: Readonly<Record<string, AccountKind>> = { checking: "checking", savings: "savings", cash: "cash", taxable_brokerage: "brokerage", traditional_401k: "retirement", roth_401k: "retirement", traditional_ira: "retirement", roth_ira: "retirement", "403b": "retirement", "457b": "retirement" };
 const kinds: readonly DomainOperationKind[] = ["purchase", "sale", "ordinary_dividend", "qualified_dividend", "interest", "reinvest_dividend", "call_exercise", "conversion", "direct_rollover", "mixed_rollover", "indirect_distribution", "indirect_deposit"];
 const subtypeKinds = new Set(["treasury_bill", "treasury_note", "treasury_bond", "cd", "long_equity_call"]);
-export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
+const hasExistingOperations = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
   selectedFixedIncome?: ReadonlySet<string>): boolean => {
   const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
   return objects(model, "PrimitiveInstance").some(item => record(item.parameters) && item.parameters.adapter === ADAPTER && item.enabled === true) ||
@@ -44,6 +46,10 @@ export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?
       !selectedFixedIncome?.has(canonicalId(item, "investment_id") ?? "") && (item.instrument_subtype != null || ["crypto", "option", "bond"].includes(String(item.investment_type)))) ||
     objects(model, "Insurance").some(policy => !ownedByHealth(String(policy.insurance_id)));
 };
+
+export const hasDomainMechanics = (model: PortableModelEnvelope, selectedHealth?: SelectedFsaRunBinding,
+  selectedFixedIncome?: ReadonlySet<string>) =>
+  !!model.objects.ForecastSchedule?.length || hasExistingOperations(model, selectedHealth, selectedFixedIncome);
 
 /** One event/effect/primitive is one economic operation, including a linked rollover deposit. */
 export interface AuthoredDomainOperation {
@@ -95,11 +101,19 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
     const accounts = new Map(objects(model, "Account").map(item => [String(item.account_id), item]));
     const investments = new Map(objects(model, "Investment")
       .filter(item => !selectedFixedIncome?.has(canonicalId(item, "investment_id") ?? "")).map(item => [String(item.investment_id), item]));
-    const ownedAccounts = new Map([...accounts].filter(([, item]) => item.owner_id === request.executionOwnerId));
+    // A cash-only schedule must not introduce unrelated brokerage cash, lots
+    // or holding restrictions into an otherwise unchanged forecast.
+    const scheduleOnly = !!model.objects.ForecastSchedule?.length &&
+      !hasExistingOperations(model, selectedHealth, selectedFixedIncome);
+    const ownedAccounts = new Map([...accounts].filter(([, item]) =>
+      !scheduleOnly && item.owner_id === request.executionOwnerId));
     const ownedByHealth = selectedHealthPolicyOwnership(model, selectedHealth);
     const domainPolicies = objects(model, "Insurance").filter(policy => !ownedByHealth(String(policy.insurance_id)));
+    const schedules = checkedSchedules(model);
+    const scheduleAccounts = new Set(schedules.flatMap(({ goal, answers }) =>
+      goal === "draw" ? [answers.account!, answers.bank!] : [answers.bank!]));
     const policyAccounts = new Set(domainPolicies.flatMap(item => [String(item.premium_account_id), String(item.benefit_account_id)]));
-    const participatingAccounts = new Map([...accounts].filter(([id, item]) => ownedAccounts.has(id) || policyAccounts.has(id) && (scope.value.memberIds.includes(String(item.owner_id)) || item.owner_id === scope.value.householdId)));
+    const participatingAccounts = new Map([...accounts].filter(([id, item]) => ownedAccounts.has(id) || scheduleAccounts.has(id) || policyAccounts.has(id) && (scope.value.memberIds.includes(String(item.owner_id)) || item.owner_id === scope.value.householdId)));
     const lookup = (id: unknown, map: ReadonlyMap<string, CanonicalObject>, label: string) => {
       const found = map.get(required(id, label)); if (!found) throw new Error(label); return found;
     };
@@ -203,6 +217,21 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
       const anchor = utcDate(date(account.first_credit_date, "Choose the first monthly credit date."))!;
       if (anchor < utcDate(account.opening_date)!) throw new Error("Cash interest cannot credit before the account opens.");
       for (const at of utcMonthlyOccurrences(anchor, { start, end }, "skip")) add({ id: id + ":interest:" + at, at, order: 900010, kind: "cash_interest", cashAccountId: id, amount: "0", annualEffectiveRate: rate, taxFacts });
+    }
+    for (const { id, goal, answers: a } of schedules) {
+      const first = utcDate(a.date!)!;
+      const owner = goal === "draw" ? String(accounts.get(a.account!)!.owner_id) : a.person!;
+      if (goal === "draw" && owner !== request.executionOwnerId)
+        throw new Error("Choose the retirement account owner as the investment owner in forecast setup.");
+      const dates = a.repeat === "once" ? [first] : utcMonthlyOccurrences(first, { start, end }, "skip");
+      for (const at of dates) {
+        if (at < start || at >= end || (a.repeat === "monthly" && at >= utcDate(a.end!)!)) continue;
+        const common = { id: id + ":" + at, at, cashAccountId: a.bank!, amount: a.amount!,
+          taxFacts: taxFactsAt(at, owner), generated: true, sourceRefs: ["compiler:canonical:ForecastSchedule:" + id] };
+        add(goal === "draw"
+          ? { ...common, order: 900015, kind: "modeled_withdrawal", sourceAccountId: a.account!, withholding: a.withholding! }
+          : { ...common, order: 900020, kind: "insurance_premium" });
+      }
     }
     for (const policy of domainPolicies) {
       const owner = required(policy.owner_id, "Choose the explicit personal policy owner.");

@@ -214,7 +214,8 @@ describe("Workplace original employer cash and annual capacity", () => {
         if (mode === "present") {
           expect(replies).toContainEqual(expect.objectContaining({ requestId: 2, outcome: "progress", phase: "projected" }));
           const detail = signed ? { income: "523.22", employee: "1.01", withholdingAmount: "19.81", deposited: "502.4",
-            workplaceDeposits: [{ amount: "1.01", family: "403b", payer: "employee" }] }
+            workplaceDeposits: [{ amount: "1.01", family: "403b", payer: "employee",
+              limits: expect.arrayContaining([expect.objectContaining({ scope: "compensation" }), expect.objectContaining({ scope: "annual_additions" })]) }] }
             : { workplaceDeposits: [{ amount: "1.01", family: "federal_tsp", payer: "employer" },
               ...(schedule ? [{ amount: "2.03", family: "federal_tsp", payer: "employer" }] : []),
             ] };

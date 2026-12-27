@@ -379,7 +379,7 @@ main#main-content { padding: 24px 32px 64px; }
 .calm-law-basis { font-size: 12px; line-height: 1.5; padding-block: 12px; border-top: 1px solid var(--calm-line); }
 /* Cash is rendered outside .calm-shell on the Cash destination; its Calm
    tokens must be locally defined or control font declarations become invalid. */
-.calm-cash { --calm-body: 1rem; --calm-control: .9375rem; --calm-ink: #203b3e; --calm-muted: #536d70; --calm-line: #e2eae7; --calm-accent: #126e64; --calm-surface: #fff; }
+.calm-action, .calm-cash, .planning-goals, .planning-outlook, details.result-warning { --calm-body: 1rem; --calm-control: .9375rem; --calm-ink: #203b3e; --calm-muted: #536d70; --calm-line: #e2eae7; --calm-accent: #126e64; --calm-surface: #fff; }
 /* Cash: title → graphic → controls, then one optional evidence disclosure. */
 .calm-shell { --calm-body: 1rem; --calm-control: .9375rem; }
 .calm-shell > .primary-nav button, .calm-action { font-size: var(--calm-control); }
@@ -600,6 +600,9 @@ main#main-content { padding: 24px 32px 64px; }
 }
 /* Planning reuses the chart controls and bounded disclosures on every viewport. */
 .planning-outlook { min-width: 0; }
+.planning-outlook .calm-action { display: inline-flex; align-items: center; margin: .25rem .5rem .25rem 0; max-width: 100%; white-space: normal; }
+details.result-warning :is(summary, button) { cursor: pointer; min-height: 44px; padding-block: .65rem; }
+details.result-warning button { display: block; max-width: 100%; text-align: start; color: var(--calm-accent); background: none; border: none; text-decoration: underline; }
 .planning-insight { max-width: 65ch; }
 .retirement-source-gap { margin: 1.25rem 0; padding: clamp(1rem, 3vw, 2rem); min-height: 15rem; border: 1px solid #c7d8d0; border-radius: 16px; background: #f3f7f4; display: flex; flex-direction: column; justify-content: center; gap: .65rem; }
 .retirement-source-gap p { max-width: 68ch; margin: 0; }
@@ -609,3 +612,67 @@ main#main-content { padding: 24px 32px 64px; }
 .planning-timeline label { display: flex; align-items: center; gap: .5rem; min-height: 44px; }
 .planning-timeline input[type="checkbox"] { width: auto; }
 .planning-outlook .financial-charts { min-width: 0; }
+
+/* Contextual planning flows inherit the Calm typography and action palette. */
+.planning-goals { display: grid; grid-template-columns: minmax(0, 1fr); gap: .7rem; overflow-wrap: anywhere; }
+.planning-goals > * { max-width: 46rem; min-width: 0; }
+.planning-goals h2, .planning-goals p { margin: 0; }
+.planning-goals :is(summary, button) { min-height: 44px; white-space: normal; text-align: start; line-height: 1.45; overflow-wrap: anywhere; }
+.planning-goals summary { padding: .75rem 0; color: #155f58; font-weight: 600; cursor: pointer; }
+.planning-goals .goal-actions > button { display: block; width: 100%; margin-block: .3rem; }
+.planning-goals .goal-tools { display: flex; flex-wrap: wrap; gap: 0 .6rem; align-items: center; }
+.planning-goals .goal-tools button { background: transparent; border: 0; color: #126a60; padding: 0 .2rem; text-decoration: underline; }
+.planning-goals .goal-gap { border-inline-start: 3px solid #b17832; background: #fcf8ef; padding: .75rem 1rem; color: #62431e; }
+.planning-goals :is(input,select,button) { min-width: 0; max-width: 100%; }
+.planning-goals .controls { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .75rem; }
+.planning-goals dl > div { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(14rem,100%),1fr)); padding-block: .6rem; border-bottom: 1px solid #e2eae7; }
+.planning-goals dd { margin: 0; font-weight: 600; }
+.planning-goals .saved-request { border-top: 1px solid #e2eae7; }
+.planning-goals .eyebrow { margin-top: 1.25rem; }
+.planning-goals .saved-request p, .source-month p { margin-block: .75rem; }
+.source-month { min-width: 0; overflow-wrap: anywhere; }
+.source-month select { max-width: 100%; min-height: 44px; }
+.planning-goals :is(.controls,.goal-actions,.policy-actions) button {
+  color: var(--calm-ink); background: var(--calm-surface); border: 1px solid var(--calm-line);
+  padding: .65rem .9rem; border-radius: 10px; font-size: var(--calm-control); font-weight: 600;
+}
+.planning-goals .goal-actions button {
+  padding-inline: 0; border: 0; border-radius: 0; border-bottom: 1px solid var(--calm-line);
+  color: var(--calm-accent); text-align: start;
+}
+.planning-goals :is(.controls,.goal-actions,.policy-actions) button:hover { background: #e8f3ed; }
+.planning-goals .controls button.primary { color: white; background: var(--calm-accent); }
+.planning-goals .controls button.primary:hover { background: #0e5c54; }
+.planning-goals :focus-visible { outline: 3px solid #126e64; outline-offset: 3px; }
+.planning-goals .controls button.remove-request { border-color: transparent; color: #8d3426; }
+.monthly-money .goal-gap { padding: .85rem; border-left: 3px solid #b17832; margin: 1rem 0; background: #fcf8ef; color: #62431e; }
+@media (min-width: 1100px) {
+  .planning-goals { grid-template-columns: minmax(0, 52rem); }
+  .planning-goals > * { max-width: 52rem; }
+}
+@media (max-width: 560px) {
+  .planning-goals .controls button { width: 100%; text-align: center; }
+  .planning-goals dl > div { gap: .4rem; }
+}
+@media (max-width: 900px) {
+  .planning-goals :is(button, input, select, summary) { scroll-margin-block: 5rem calc(var(--mobile-nav-height, 60px) + 1rem); }
+  .planning-goals .controls { padding-bottom: env(safe-area-inset-bottom); }
+}
+
+.comparison-evidence, .source-month article {
+  margin-block: 1rem;
+  padding: 1rem;
+  border-inline-start: 3px solid var(--calm-accent);
+  background: #f1f7f5;
+  color: #153f39;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.comparison-evidence article { padding-block: .8rem; border-bottom: 1px solid #cbded8; }
+.comparison-evidence :is(p,h3), .source-month article :is(p,h3) { margin: .4rem 0; line-height: 1.5; }
+.source-month summary { min-height: 44px; padding-block: .7rem; cursor: pointer; color: #155f58; }
+.planning-goals .plan-month { display: grid; gap: .4rem; max-width: 22rem; margin-block: .75rem; }
+.planning-goals .plan-month select {
+  width: 100%; min-height: 44px; padding: .5rem .7rem; border: 1px solid #aebbb5;
+  border-radius: 8px; color: var(--calm-ink); background: var(--calm-surface);
+}

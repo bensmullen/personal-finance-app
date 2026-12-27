@@ -30,6 +30,10 @@ it("selects the composed pension, SSA, debt, Treasury, premium and FSA originals
   expect(admitted.phases.at(-1)).toBe("projected");
   expect(admitted.response).toMatchObject({ outcome: "result", sourceIdentityMatched: true,
     measurements: { restore: { cache: "cold" } }, detail: { cashChange: "1952.1",
+      bonds: expect.arrayContaining([
+        expect.objectContaining({ family: "series_ee", cash: "243.4", basisChange: "-240.99" }),
+        expect.objectContaining({ family: "tips", cash: "0", basisChange: "56" }),
+      ]),
       health: { aftertaxPremium: "37.83", medicalPaid: "83.28" } } });
 }, 45_000);
 

@@ -5,6 +5,207 @@
   "scope_note": "Classify every rendered U1 normal/advanced field, including insurance, investment transactions and life-event operations, under its semantic family before release. New controls require controlled registry update.",
   "records": [
     {
+      "id": "plan.draw_schedule",
+      "label": "Modeled liquid retirement cash",
+      "kind": "decision",
+      "owner_surface": "Planning",
+      "semantic_scope": "retirement account + payment schedule",
+      "canonical_authority": "ForecastSchedule.draw",
+      "derives_from": [],
+      "read_only_surfaces": ["Cash", "Overview"],
+      "resolution_policy": "Use only owned cash and explicit withholding. No custodian instruction or RMD evidence.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.premium_schedule",
+      "label": "Modeled after-tax health spending",
+      "kind": "decision",
+      "owner_surface": "Cash",
+      "semantic_scope": "member + payment schedule",
+      "canonical_authority": "ForecastSchedule.premium",
+      "derives_from": [],
+      "read_only_surfaces": ["Overview"],
+      "resolution_policy": "Budget member cost only. No overlapping policy, subsidy or payroll.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.social_request",
+      "label": "Social Security claim request",
+      "kind": "decision",
+      "owner_surface": "Planning",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.social",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.pension_request",
+      "label": "Pension election request",
+      "kind": "decision",
+      "owner_surface": "Planning",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.pension",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.withdrawal_request",
+      "label": "Retirement distribution request",
+      "kind": "decision",
+      "owner_surface": "Planning",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.withdrawal",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.workplace_request",
+      "label": "Employer contribution request",
+      "kind": "decision",
+      "owner_surface": "Investing",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.workplace",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.ira_request",
+      "label": "IRA custody and basis request",
+      "kind": "decision",
+      "owner_surface": "Investing",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.ira",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.education_request",
+      "label": "Education savings request",
+      "kind": "decision",
+      "owner_surface": "Investing",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.education",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.treasury_request",
+      "label": "Treasury lot review request",
+      "kind": "decision",
+      "owner_surface": "Investing",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.treasury",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "debt.fixed_loan_schedule",
+      "label": "Modeled fixed auto and student loan payments",
+      "kind": "decision",
+      "owner_surface": "Debt",
+      "semantic_scope": "liability + payment schedule + optional dated extra principal",
+      "canonical_authority": "FixedLoanPlan → isolated liability execution profile",
+      "derives_from": [],
+      "read_only_surfaces": ["Standalone debt report"],
+      "resolution_policy": "Use the recorded fixed loan and original term. Reuse the maturity date when present. Isolated opening cash only. Current Plan service requires lender and BANK originals.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.debt_request",
+      "label": "Loan or card service request",
+      "kind": "decision",
+      "owner_surface": "Debt",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.debt",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.coverage_request",
+      "label": "Health premium request",
+      "kind": "decision",
+      "owner_surface": "Cash → Insurance & coverage",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.coverage → Insurance on confirmation",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.medicare_request",
+      "label": "Medicare election request",
+      "kind": "decision",
+      "owner_surface": "Cash → Insurance & coverage",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.medicare",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
+      "id": "plan.fsa_request",
+      "label": "Flexible spending request",
+      "kind": "decision",
+      "owner_surface": "Cash → Insurance & coverage",
+      "semantic_scope": "household + linked source + requested date and operation",
+      "canonical_authority": "PlanningRequest.fsa",
+      "derives_from": [],
+      "read_only_surfaces": [
+        "Overview",
+        "Compare Plans"
+      ],
+      "resolution_policy": "Keep intent separate from independently authorized payments and tax evidence. Recheck linked owners before confirmation.",
+      "delivery_gate": "U1"
+    },
+    {
       "id": "household.membership",
       "label": "People and household relationships",
       "kind": "source",

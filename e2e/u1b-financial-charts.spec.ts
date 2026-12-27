@@ -870,6 +870,7 @@ for (const width of [1440, 390]) {
     await expect(status).toHaveAttribute("data-lifecycle", "stale");
     await expect(page.locator(".chart-freshness")).toContainText("Out of date");
     await expect(wealth).toContainText("out of date");
+    await page.screenshot({ path: test.info().outputPath("stale-overview-" + width + "-full.png"), fullPage: true });
     await expect(page.locator(".financial-charts")).toHaveAttribute("data-supported-months", "3");
 
     // Repair through the same visible owners and apply a replacement baseline.

@@ -278,6 +278,9 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
       [{ ownerId: closeout.personId, accountId, accountType: type, iraCloseoutInventory: true as const }];
   });
   const selectedCash = hasSelectedLifecycleSource(request);
+  if (objects(model, "ForecastSchedule").some(row => row.goal === "draw" ? selectedCash :
+      row.goal === "premium" && request.fsaCashSource !== undefined))
+    return invalid("FORECAST_SCHEDULE_CONFLICT", "Remove the overlapping cash estimate or clear the published selection before forecasting. Retirement and health estimates cannot also use provider payments.");
   for (const type of ["Income", "Expense", "Investment", "Liability"] as const) for (const item of objects(model, type)) {
     const id = canonicalId(item, `${type.toLowerCase()}_id`);
     if (id === undefined) continue;
@@ -343,7 +346,9 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
           accountType: workplaceAccountTypes[selection.family], originalRetirement: true as const })),
         ...(conversion === undefined ? [] : [{ ownerId: conversion.personId, accountId: conversion.sourceAccountId, accountType: conversion.sourceFamily },
           { ownerId: conversion.personId, accountId: conversion.destinationAccountId, accountType: conversion.movement === "direct_traditional_rollover" ? "traditional_ira" : "roth_ira" }]),
-        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])]),
+        ...(regularIra === undefined ? [] : [{ ownerId: regularIra.personId, accountId: regularIra.destinationAccountId, accountType: "traditional_ira" }])],
+      !selectedCash && !request.openingMode && !request.benefitSources && !request.fsaCashSource &&
+        !fixedIncomeSelections.length && !request.liabilities?.consumerDebtSources?.length),
     request.liabilities === undefined ? undefined : compileLiabilities(model, request.liabilities, request.openingMode === "b1-historical-opening/v1"),
   ] as const;
   const bad = results.find((result) => result?.status === "invalid_model");

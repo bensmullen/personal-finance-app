@@ -10,6 +10,8 @@ export function investmentFieldApplies(name: string, holding: JsonObject): boole
   return true;
 }
 export function investmentProductNotice(holding: JsonObject): string | undefined {
+  if (holding.investment_type === "bond" && ["tips", "series_ee"].includes(String(holding.instrument_subtype)))
+    return "Record the purchase date, quantity and cost basis. Review the lot in Investing. Forecasting this bond needs independently published Treasury terms and custody records.";
   if (holding.investment_type === "option" && holding.instrument_subtype !== "long_equity_call") return "Choose a supported long equity call product to review its terms. Other option products cannot execute in this forecast.";
   if (holding.investment_type === "bond" && !["treasury_bill", "treasury_note", "treasury_bond", "cd"].includes(String(holding.instrument_subtype))) return "Choose a supported Treasury or CD product to review its terms. Other fixed-income products cannot execute in this forecast.";
   return undefined;

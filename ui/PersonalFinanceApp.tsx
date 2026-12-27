@@ -118,6 +118,8 @@ import { forecastTaxJurisdictions, forecastTaxSetupProblem, type TaxForecastSett
 import { TaxSettlementControls } from "./forecast/TaxSettlementControls.js";
 import { FieldHelp, PercentageInput } from "./forecast/PercentageInput.js";
 import { DomainMechanicsPanel } from "./forecast/DomainMechanicsPanel.js";
+import { PlanningGoals } from "./authoring/PlanningGoals.js";
+import { fixedLoanPlans, goals, planningRequests, standaloneLoanProfiles } from "../src/application/planningRequests.js";
 import { InsuranceSection, InsuredLifeEvents } from "./authoring/InsuranceSection.js";
 import { objectEntries, objectId, objectLabel, referenceLabel, friendlyText, forecastDiagnosticMessage, groupDiagnostics, isCashFlowPaymentAccount, belongsToNetWorthSection, entitySummary, formatExactMoney, percentageToRate, rateToPercentage, type NetWorthSection } from "./entityPresentation.js";
 import { calculationFingerprint } from "../src/application/interactiveForecast.js";
@@ -280,6 +282,7 @@ export function PersonalFinanceApp() {
   useEffect(() => { if (browserRequest.current !== undefined) browserRequest.current.active = false; });
   const [primary, setPrimary] = useState<Primary>("Overview");
   const [subnav, setSubnav] = useState("How am I doing?");
+  const [debtMonth, setDebtMonth] = useState("");
   const [cashMonth, setCashMonth] = useState("");
   const [mortgageMonth, setMortgageMonth] = useState("");
   const [mortgageLoan, setMortgageLoan] = useState("");
@@ -497,6 +500,7 @@ export function PersonalFinanceApp() {
       setSessionSettings(previous => ({ ...previous, simulationStart: String(savedPlan.start_date), simulationEnd: String(savedPlan.end_date) }));
     }
     setCashMonth("");
+    setDebtMonth("");
     setCashReturn(false);
     setContributionTarget(undefined);
     setInsuranceTarget(undefined);
@@ -699,7 +703,18 @@ export function PersonalFinanceApp() {
       return;
     }
     setRunSettingsError("");
+    let consumerProfiles: ReturnType<typeof standaloneLoanProfiles> = [];
     if (scope === "liabilities") {
+      try { consumerProfiles = standaloneLoanProfiles(draft); }
+      catch (error) {
+        setRunSettingsError(error instanceof Error ? error.message : "Review the fixed loan schedules.");
+        return;
+      }
+      if (consumerProfiles.length && !liabilityConfig.ownerId) {
+        setRunSettingsError("Choose the debt owner for this report.");
+        focusRepair(document.querySelector<HTMLElement>('[data-repair="debtOwner"]'));
+        return;
+      }
       for (const [liabilityId, profile] of Object.entries(
         liabilityConfig.profiles,
       ) as [string, LiabilitySessionProfile][]) {
@@ -742,7 +757,7 @@ export function PersonalFinanceApp() {
               ...(liabilityConfig.ownerId
                 ? { executionOwnerId: liabilityConfig.ownerId }
                 : {}),
-              liabilityExecutionProfiles: (
+              liabilityExecutionProfiles: [...consumerProfiles, ...(
                 Object.entries(liabilityConfig.profiles) as [
                   string,
                   LiabilitySessionProfile,
@@ -755,7 +770,7 @@ export function PersonalFinanceApp() {
                 fundingAccountId: profile.fundingAccountId,
                 settlementPriority: Number(profile.settlementPriority),
                 openingContractStatus: "current" as const,
-              })),
+              }))],
             };
     standalone.controller.run(
       draft,
@@ -1024,6 +1039,21 @@ export function PersonalFinanceApp() {
             <details><summary>Technical saved-fact details</summary><pre>{JSON.stringify(issues, null, 2)}</pre></details>
           </section>}
           </details>
+          {["Overview", "What If?", "Compare Plans", "Cash Flow"].includes(primary === "Overview" ? primary : subnav) && planningRequests(draft).length > 0 &&
+            <details className="result-warning">
+              <summary>Requests awaiting records have no effect on amounts.</summary>
+              <p>Only modeled inputs and independently matched sources enter forecasts and comparisons.</p>
+              {planningRequests(draft).map(row => {
+                const [area, task] = goals[row.goal];
+                return <button key={row.id} type="button" onClick={() => {
+                  if (area === "Cash") navigate("Money", "Insurance & coverage");
+                  else if (area === "Planning") navigate("Plan", "Current Plan");
+                  else navigate("Net Worth", area === "Debt" ? "Debt" : "Investments & retirement");
+                  requestAnimationFrame(() => focusRepair(document.getElementById("request-" + row.id) ??
+                    document.getElementById("plan-goals-" + area)));
+                }}>Review {task} · {row.answers.date}</button>;
+              })}
+            </details>}
           {primary === "Plan" && subnav === "Compare Plans" && <ForecastStatus label="Household comparison" state={interactive.comparison} />}
 
           {notice && (
@@ -1040,6 +1070,43 @@ export function PersonalFinanceApp() {
             {householdForecast && (objectEntries(draft, "Investment").length > 0) ? <HouseholdChart forecast={householdForecast} cashFlowOnly={false} investing calm pending={interactive.baseline.pending} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending} /> : <p role="status">{interactive.baseline.pending ? "Calculating forecast…" : "No supported investment trend yet. Review holdings and forecast setup."}</p>}
             <a href="#investment-sources">Review investment sources</a></section>}
           {primary === "Net Worth" && subnav === "Debt" && <MortgageOutlook draft={draft} forecast={householdForecast} currency={sessionSettings.baseCurrency} asOf={sessionSettings.asOf} selectedMonth={mortgageMonth} selectMonth={setMortgageMonth} selectedLoan={mortgageLoan} selectLoan={setMortgageLoan} />}
+          {primary === "Plan" && subnav === "Current Plan" && (
+              <RetirementIncomeChart draft={draft} forecast={householdForecast} asOf={sessionSettings.asOf} start={sessionSettings.simulationStart} end={sessionSettings.simulationEnd}
+                pending={interactive.baseline.pending} lifecycle={interactive.baseline.lifecycle} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending}
+                onEvents={() => navigate("Plan", "Life Events")} onCash={() => navigate("Money", "Cash Flow")} />
+          )}
+          {primary === "Money" && subnav === "Insurance & coverage" &&
+            <header className="calm-page-header"><div><p className="calm-eyebrow">Cash</p><h1>Insurance &amp; coverage</h1>
+              <p>Review health costs and term-life protection for your household.</p></div></header>}
+          {(["Planning", "Cash", "Investing", "Debt"] as const).map(area => <PlanningGoals
+            result={{ forecast: householdForecast, pending: interactive.baseline.pending,
+              current: interactive.baseline.lastGoodResult === householdForecast && interactive.baseline.resultModel === draft &&
+                !interactive.baseline.stale && !setupChangesPending && ["completed", "incomplete"].includes(interactive.baseline.lifecycle) }}
+            key={area + replacementIdentity} area={area} draft={draft} settings={sessionSettings} commit={updateCanonicalModel}
+            active={subnav === ({ Planning: "Current Plan", Cash: "Insurance & coverage", Investing: "Investments & retirement", Debt: "Debt" })[area]}
+            edit={(type, id, suggestions) => setEntityRepair({ objectType: type, objectId: id, field: "", token: randomId(), ...(suggestions ? { createWith: suggestions } : {}) })}
+            visit={(target, month) => {
+              if (target === "setup") return openForecastDates();
+              if (target === "compare") return navigateFromOverview("Plan", "What If?");
+              if (target === "cash") {
+                const debt = area === "Debt";
+                if (debt) setDebtMonth(month ?? "");
+                else { setCashMonth(month ?? ""); navigate("Money", "Cash Flow"); }
+                requestAnimationFrame(() => {
+                  const panel = document.querySelector<HTMLElement>(debt ? "#debt-sources .monthly-money" : '[aria-label="Your Paycheck"]');
+                  const detail = panel?.querySelector<HTMLDetailsElement>(".cash-chart-details");
+                  if (detail) detail.open = true;
+                  focusRepair(panel?.querySelector<HTMLElement>('[aria-label$=" forecast month"]') ?? panel?.querySelector("button") ?? document.getElementById("main-content"));
+                });
+              } else {
+                navigate("Plan", "Current Plan");
+                requestAnimationFrame(() => {
+                  const sources = document.querySelector<HTMLDetailsElement>("#published-sources");
+                  if (sources) sources.open = true;
+                  focusRepair(sources?.querySelector("summary"));
+                });
+              }
+            }} />)}
           {primary === "Money" && subnav === "Cash Flow" && (
             <CashFlow
               position={position!}
@@ -1064,7 +1131,7 @@ export function PersonalFinanceApp() {
           )}
           {primary === "Net Worth" && subnav === "Debt" && (
             <div id="debt-sources">
-              <MonthlyEvidence draft={draft} forecast={householdForecast} mode="debt" />
+              <MonthlyEvidence draft={draft} forecast={householdForecast} mode="debt" selectedMonth={debtMonth} selectMonth={setDebtMonth} />
               <EditorHub
                 currency={sessionSettings.baseCurrency}
                 types={EDITORS.Debt!}
@@ -1088,9 +1155,6 @@ export function PersonalFinanceApp() {
           )}
           {primary === "Plan" && subnav === "Current Plan" && (
             <>
-              <RetirementIncomeChart draft={draft} forecast={householdForecast} asOf={sessionSettings.asOf} start={sessionSettings.simulationStart} end={sessionSettings.simulationEnd}
-                pending={interactive.baseline.pending} lifecycle={interactive.baseline.lifecycle} stale={interactive.baseline.stale || interactive.baseline.resultModel !== draft || setupChangesPending || interactive.baseline.pending}
-                onEvents={() => navigate("Plan", "Life Events")} onCash={() => navigate("Money", "Cash Flow")} />
               <HouseholdPlan
                 draft={draft}
                 readiness={readiness}
@@ -2046,10 +2110,11 @@ function LiabilityExecutionControls({
   return (
 <GuidedFields scope="mortgages" aliases={{ "Execution owner": "debtOwner", "Funding account": "mortgageFunding" }} required={["debtOwner", "paymentAnchor", "totalPayments", "mortgageFunding", "settlementPriority"]}>
     <section className="panel controls">
-      <h2>Mortgage terms & funding</h2>
-      <p className="muted">
+      <h2>{!mortgages.length ? "Debt owner" : "Mortgage terms & funding"}</h2>
+      {fixedLoanPlans(draft).length > 0 && <p>The debt report uses saved auto and student schedules. Choose the person for this report and complete any mortgage terms below.</p>}
+      {!!mortgages.length && <p className="muted">
         Choose the debt owner and enter the mortgage contract terms. These session choices tell the forecast which bank pays each mortgage; they do not change your saved debt.
-      </p>
+      </p>}
       {!liabilityConfig.ownerId && people.length === 1 && <button type="button" onClick={() => setLiabilityConfig(previous => ({ ...previous, ownerId: objectId("Person", people[0]!) }))}>Accept named debt execution owner · {objectLabel("Person", people[0]!)}</button>}
       <label>
         Execution owner
@@ -2228,7 +2293,7 @@ function DebtExecutionPanel({
       <PageHead
         eyebrow="Net Worth · Debt"
         title="Debt schedule and funding"
-        text="Review loan balances, scheduled payments, and the bank account paying each mortgage."
+        text="Review scheduled payments from opening cash. This separate report excludes paychecks and spending."
       />
       <LiabilityExecutionControls
         draft={draft}
@@ -2239,7 +2304,7 @@ function DebtExecutionPanel({
       />
       <FinancialSection title="Extra mortgage payments & refinancing"><DomainMechanicsPanel scope="mortgage" draft={draft} setDraft={setDraft} /></FinancialSection>
       <section className="panel">
-        <button className="primary" onClick={run}>
+        <button id="debt-report" className="primary" onClick={run}>
           Run liability forecast
         </button>
         {error && (
@@ -3739,8 +3804,9 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
     issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_") ||
     issue.code.startsWith("RETIREMENT_HISTORY_") || issue.code === "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED") ?? [];
-  return <details open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+  return <details id="published-sources" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Published financial sources</summary>
+    <p>Only a provider installed by the application can supply records. The standard installation has no connected providers. Typing a reference cannot connect one.</p>
     <p>Use the publisher and run IDs issued for this household. Match the forecast dates and cutoff to the published run. Saving to this browser keeps the selection with the model.</p>
     <p>Forecast results describe a simulation. Published inputs require a registered publisher in this installation.</p>
     <p role="status">{value ? `Sources selected from ${value.publisherId}.` : "No published source set selected."}</p>
@@ -3751,7 +3817,7 @@ function HouseholdSources({ value, onChange, diagnostics }: {
       {value && <button type="button" onClick={() => onChange(undefined)}>Clear source selection</button>}
     </div>
     {value && issues.length > 0 && <ul aria-label="Source availability">{issues.map(issue =>
-      <li key={issue.code}><strong>{issue.code.includes("INCOMPLETE") ? "Incomplete" : "Unavailable"}</strong> {issue.message}</li>)}</ul>}
+      <li key={issue.code}><strong>{issue.code.includes("UNSUPPORTED") ? "Unsupported" : issue.code.includes("INCOMPLETE") ? "Incomplete" : "Unavailable"}</strong> {issue.message}</li>)}</ul>}
   </details>;
 }
 
@@ -3933,6 +3999,7 @@ function ForecastVisual({ forecast, draft }: { forecast: PersonalForecastReadMod
             <caption>Detailed liability forecast</caption>
             <thead>
               <tr>
+                <th>Loan</th>
                 <th>Scheduled</th>
                 <th>Opening principal</th>
                 <th>Interest</th>
@@ -3949,6 +4016,7 @@ function ForecastVisual({ forecast, draft }: { forecast: PersonalForecastReadMod
             <tbody>
               {rows.map((item) => (
                 <tr key={`${item.loanId}:${item.scheduledAt}`}>
+                  <td>{referenceLabel(draft, "Liability", item.liabilityId)}</td>
                   <td>{item.scheduledAt.slice(0, 10)}</td>
                   <td>{item.openingPrincipal.display}</td>
                   <td>{item.currentInterestExpense.display}</td>

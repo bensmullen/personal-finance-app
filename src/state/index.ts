@@ -1492,6 +1492,17 @@ const checkpointIndex = (state: AuthoritativeState, key: CheckpointRecordKey): P
   return (record === undefined ? undefined : indexedRecords.get(record)?.index)?.fork()
     ?? new PersistentStringIndex<object>(Object.entries(record ?? {}));
 };
+/** Private replay roots share persistent indexes. A display window needs
+ * only the newly committed keys, never an enumeration of the archived book. */
+export function addedHealthEventKeys(before: AuthoritativeState, after: AuthoritativeState) {
+  const added = (key: "fsaRestrictedEvents" | "medicareRouteDueCoverage") => {
+    if (!after[key]) return [];
+    const { changes } = checkpointIndex(after, key).changesSince(checkpointIndex(before, key));
+    return changes.flatMap(change => change.before === undefined && change.after !== undefined ? [change.key] : []);
+  };
+  return { fsa: added("fsaRestrictedEvents"), medicare: added("medicareRouteDueCoverage") };
+}
+
 const medicareHistoryInvalid = (message: string): never => failValidation({ severity: "error",
   code: "MEDICARE_ROUTE_HISTORY_NOT_ADMITTED", entityType: "medicare_route", message });
 function requireMedicareHistory(value: unknown, message: string): asserts value {
@@ -7863,7 +7874,14 @@ const fixedIncomeIncompleteCommitment = (selection: FixedIncomeSelection, incomp
 /** Verify compact committed occurrence commitments against live publishers at release. */
 export function observeCommittedFixedIncomeSources(state: AuthoritativeState, selections: readonly FixedIncomeSelection[],
   scope: FixedIncomeRunScope): void {
-  if (selections.length === 0) return;
+  if (selections.length) readCommittedFixedIncomeEvents(state, selections, scope);
+}
+
+/** Only requalified commitments can supply per-lot display evidence. No
+ * pending, incomplete or uncommitted issuer quotes enter the result. */
+export function readCommittedFixedIncomeEvents(state: AuthoritativeState, selections: readonly FixedIncomeSelection[],
+  scope: FixedIncomeRunScope): readonly QualifiedFixedIncomeEvent[] {
+  const events: QualifiedFixedIncomeEvent[] = [];
   const keys = identityIndexes.get(state.identities)?.externalIdempotencyKeys ?? new Set(state.identities.externalIdempotencyKeys);
   for (const selection of selections) {
     if (!keys.has(fixedIncomeOccurrenceKey(selection))) continue;
@@ -7872,7 +7890,9 @@ export function observeCommittedFixedIncomeSources(state: AuthoritativeState, se
       : refreshed?.status === "incomplete" ? fixedIncomeIncompleteCommitment(selection, refreshed, scope) : undefined;
     if (commitment === undefined || !keys.has(commitment))
       throw new Error("FIXED_INCOME_COMMITTED_SOURCE_CHANGED");
+    if (refreshed?.status === "qualified") events.push(refreshed.event);
   }
+  return events;
 }
 
 /** Persist only the observation of an incomplete scheduled occurrence. No

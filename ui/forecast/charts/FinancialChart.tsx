@@ -129,6 +129,8 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const [hidden, setHidden] = useState<readonly string[]>([]);
   const chartRef = useRef<HTMLDivElement>(null);
   const [chartWidth, setChartWidth] = useState(0);
+  const scaleRef = useRef<HTMLSpanElement>(null);
+  const [textScale, setTextScale] = useState(1);
   const [interaction, setInteraction] = useState<"pointer" | "keyboard" | null>(null);
   // Identity only: values are read from the source period, independent of payload eligibility.
   const [keyboardPeriod, setKeyboardPeriod] = useState("");
@@ -136,8 +138,12 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
     if (pending) { setInteraction(null); return; }
     const chart = chartRef.current;
     if (!chart) return;
-    const resize = new ResizeObserver(() => setChartWidth(chart.clientWidth));
+    const resize = new ResizeObserver(() => {
+      setChartWidth(chart.clientWidth);
+      setTextScale(Math.max(1, (scaleRef.current?.clientWidth ?? 16) / 16));
+    });
     resize.observe(chart);
+    if (scaleRef.current) resize.observe(scaleRef.current);
     const visibility = new IntersectionObserver(([entry]) => {
       if (!entry?.isIntersecting) setInteraction(null);
     });
@@ -152,7 +158,15 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const plotted = series.filter(item => !hidden.includes(item.key));
   const keyboardIndex = Math.max(0, points.findIndex(point => point.periodStart === keyboardPeriod));
   const keyboardPoint = interaction === "keyboard" && plotted.length ? points[keyboardIndex] : undefined;
-  const keyboardX = (kind === "cash" ? 64 : 54) + (chartWidth - (kind === "cash" ? 72 : 70)) * (keyboardIndex + 0.5) / Math.max(1, points.length);
+  // Axis boxes are in CSS pixels while the tick text responds to rem sizing.
+  // Scale the keyboard anchor with the same left margin as the plotted bands.
+  const axisWidth = Math.ceil((kind === "cash" ? 64 : 54) * textScale);
+  const plotWidth = chartWidth - axisWidth - (kind === "cash" ? 8 : 16);
+  const compactMonths = granularity === "monthly" && plotWidth > 0 && plotWidth < 150 * textScale;
+  const monthTick = (label: string) => /^\d{4}-\d{2}$/.test(label)
+    ? new Intl.DateTimeFormat("en-US", { month: "short", timeZone: "UTC" }).format(new Date(label + "-01T00:00:00Z"))
+    : label;
+  const keyboardX = axisWidth + plotWidth * (keyboardIndex + 0.5) / Math.max(1, points.length);
   const rows = points.map((point, index) => Object.fromEntries([
     ["index", index],
     ["label", granularity === "annual" ? point.periodStart.slice(0, 4) : point.periodStart.slice(0, 7)],
@@ -166,7 +180,10 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const opening = source.opening;
   const calmWealth = calm && kind === "wealth";
   const cashAxis: React.ComponentProps<typeof YAxis> = kind === "cash" ? { domain: [(min: number) => Math.min(0, min), (max: number) => Math.max(0, max)], label: { value: source.currency ?? "Currency", angle: -90, position: "insideLeft" } } : {};
-  const legend = <div className="chart-legend" role="group" aria-label={`${title} legend`}>{series.map((item, index) => <button key={item.key} type="button" aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(current => current.includes(item.key) ? current.filter(key => key !== item.key) : [...current, item.key])}><span aria-hidden="true" style={{ color: item.color }}>{item.bar ? "▥" : index === 0 ? "━━" : index === 1 ? "┄┄" : "···"}</span> {item.label}</button>)}</div>;
+  // A single closing value has no line segment. Show that one observed
+  // balance without inventing an opening or extending it over missing months.
+  const singleBalance = kind === "investing" && points.length === 1;
+  const legend = <div className="chart-legend" role="group" aria-label={`${title} legend`}>{series.map((item, index) => <button key={item.key} type="button" aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(current => current.includes(item.key) ? current.filter(key => key !== item.key) : [...current, item.key])}><span aria-hidden="true" style={{ color: item.color }}>{item.bar || singleBalance ? "▥" : index === 0 ? "━━" : index === 1 ? "┄┄" : "···"}</span> {item.label}</button>)}</div>;
   const openingDetails = opening && kind !== "statement" && <details className="chart-opening"><summary>Opening position · {date(opening.at)} · snapshot, separate from projected periods</summary><dl className="chart-exact-values">{series.filter(item => !item.bar).map(item => <div key={item.key}><dt>{item.label}</dt><dd>{exactChartValue(opening.metrics[item.key])}</dd></div>)}</dl></details>;
   const controls = <div className="chart-controls">
     <div className="chart-control"><label htmlFor={`${id}-grouping`}>Period</label><select id={`${id}-grouping`} value={granularity} onChange={event => { setGranularity(event.target.value as "annual" | "monthly"); setSelected(""); }}><option value="annual">Annual · supported horizon</option><option value="monthly">Monthly · up to 12 months</option></select></div>
@@ -190,19 +207,21 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
             setKeyboardPeriod(points[index]?.periodStart ?? ""); setInteraction("keyboard");
           }
         }}>
+        <span aria-hidden="true" ref={scaleRef} style={{ position: "absolute", width: "1rem", height: 0, pointerEvents: "none" }} />
         <ResponsiveContainer width="100%" height="100%" minWidth={0}>
           <ComposedChart data={rows} accessibilityLayer stackOffset="sign" barCategoryGap="10%" barGap={2} margin={{ top: 12, right: kind === "cash" ? 8 : 16, bottom: 8, left: 0 }}>
             <CartesianGrid strokeDasharray="3 3" vertical={false} />
-            <XAxis dataKey="label" minTickGap={28} tickMargin={10} />
-            <YAxis yAxisId="balance" width={kind === "cash" ? 64 : 54} tickFormatter={axisAmount} {...cashAxis} />
+            <XAxis dataKey="label" minTickGap={28} tickMargin={10} height={Math.ceil(30 * textScale)}
+              {...(compactMonths ? { tickFormatter: monthTick, interval: plotWidth >= points.length * 44 * textScale ? 0 : "preserveEnd" as const } : {})} />
+            <YAxis yAxisId="balance" width={axisWidth} tickFormatter={axisAmount} {...cashAxis} />
             <ReferenceLine yAxisId="balance" y={0} stroke="#66726d" />
             {keyboardPoint && <ReferenceLine x={keyboardPoint.periodStart.slice(0, granularity === "annual" ? 4 : 7)} yAxisId="balance" stroke="#66726d" strokeWidth={1} shape={props => <line className="chart-crosshair" x1={props.x1} x2={props.x2} y1={props.y1} y2={props.y2} stroke="#66726d" strokeWidth={1} pointerEvents="none" />} />}
             <Tooltip active={interaction === "pointer"} filterNull={false} cursor={<PeriodCrosshair />} offset={0} position={{ x: 0, y: 0 }} wrapperStyle={{ width: "100%", height: "100%", pointerEvents: "none" }} allowEscapeViewBox={{ x: false, y: false }} content={({ active: hovering, payload, coordinate }) => {
               const point = payload?.[0]?.payload?.source as ForecastChartPeriod | undefined;
               return interaction === "pointer" && hovering && point && plotted.length ? <AnchoredPeriod x={coordinate?.x ?? 0} point={point} series={plotted} stale={stale || pending} /> : null;
             }} />
-            {plotted.flatMap(item => item.bar ? ["complete", "incomplete"].map(status =>
-              <Bar key={`${item.key}_${status}`} className={`chart-bar-${item.key}-${status}`} dataKey={`${item.key}_${status}`} stackId={item.key} yAxisId="balance" fill={item.color} stroke={item.color} strokeWidth={2} fillOpacity={status === "incomplete" ? 0.5 : 1} strokeOpacity={status === "incomplete" ? 0.5 : 1} isAnimationActive={false}>
+            {plotted.flatMap(item => item.bar || singleBalance ? ["complete", "incomplete"].map(status =>
+              <Bar key={`${item.key}_${status}`} className={`chart-bar-${item.key}-${status}`} dataKey={`${item.key}_${status}`} stackId={item.key} {...(singleBalance ? { maxBarSize: 100 } : {})} yAxisId="balance" fill={item.color} stroke={item.color} strokeWidth={2} fillOpacity={status === "incomplete" ? 0.5 : 1} strokeOpacity={status === "incomplete" ? 0.5 : 1} isAnimationActive={false}>
                 {kind === "cash" && points.map(point => <Cell key={point.periodStart} {...cashChangeAppearance(point)} />)}
               </Bar>
             ) : chartLineRuns(points, item.key).map((run, index) =>
@@ -212,6 +231,9 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
         {keyboardPoint && <div className="chart-keyboard-readout" role="status"><AnchoredPeriod x={keyboardX} point={keyboardPoint} series={plotted} stale={stale || pending} /></div>}
       </div>
     </>}
+    {!pending && singleBalance && plotted.length > 0 && <p className="chart-axis-note">
+      Investment value at the close of {readablePeriod(points[0]!)} · {exactChartValue(points[0]!.metrics.totalInvestmentValue)}
+    </p>}
     {points.length > 0 && <>{legend}{controls}</>}
     {!pending && <div className="chart-status">{!plotted.length && <p role="status">All series hidden. Choose a legend item to show it again; exact values remain below.</p>}{partial && <p role="note">Partial coverage · gaps are unavailable.</p>}{stale && <p role="status">Out of date retained result</p>}{precisionOmitted && <p role="note">Some amounts exceed chart display precision. Exact values remain in Chart Details.</p>}</div>}
     <CashChartDetails title={title}><section aria-label={`${title} chart details`}>

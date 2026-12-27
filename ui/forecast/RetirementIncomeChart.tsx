@@ -6,6 +6,7 @@ import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
 import { selectRetirementIncomeChartData } from "../../src/application/retirementIncomeChartData.js";
 import { CashChartDetails, ForecastProgress } from "../calm/CalmPresentation.js";
+import { formatExactMoney, referenceLabel } from "../entityPresentation.js";
 import { HouseholdChart } from "./HouseholdChart.js";
 
 /** Read-only timeline. All edits go to the existing Plan owners. */
@@ -15,19 +16,43 @@ export function RetirementIncomeChart({ draft, forecast, asOf, start, end, stale
 }) {
   const [personIds, setPersonIds] = useState<readonly string[]>([]);
   const data = useMemo(() => selectRetirementIncomeChartData(draft, asOf, personIds, forecast), [draft, asOf, personIds, forecast]);
+  const [selectedMonth, selectMonth] = useState("");
+  const months = data.incomeSources.series;
+  const current = !stale && !pending && ["completed", "incomplete"].includes(lifecycle);
+  const month = current ? months.find(row => row.start === selectedMonth) ?? months[0] : undefined;
+  const money = (row: { amount: string; currency: string }) => formatExactMoney(row.amount, row.currency);
   const supported = forecast && forecast.status !== "unavailable" ? forecast : undefined;
   return <section className="panel section-outlook planning-outlook" aria-label="Planning outlook">
     <p className="eyebrow">Planning</p><h1>Your current plan</h1>
     <p className="planning-insight">{data.adults.map(adult => `${adult.name}: ${adult.confirmed.length ? `retirement planned ${[...new Set(adult.confirmed.map(plan => plan.date))].join(", ")}` : adult.proposal ? `age-65 suggestion ${adult.proposal}, not confirmed` : "retirement date unknown"}`).join(". ") || "Record your household to begin your retirement timeline"}. A complete retirement income picture is still unavailable.</p>
     <button type="button" className="calm-action calm-action-primary" onClick={onEvents}>Review retirement dates</button>
-    <figure className="retirement-source-gap" aria-label="Retirement income composition" data-source-status={data.incomeSources.status}>
+    <a className="calm-action" href="#plan-goals-Planning">Plan income or withdrawals</a>
+    {month ? <figure className="source-month" aria-label="Retirement income composition" data-source-status="partial">
+      <figcaption><h2>Retirement payments this month</h2></figcaption>
+      <label>Month with payments <select value={month.start} onChange={event => selectMonth(event.target.value)}>
+        {months.map(row => <option key={row.start} value={row.start}>{row.start.slice(0, 7)}</option>)}
+      </select></label>
+      <p>Source-backed forecast · partial coverage. These are simulated payments. Missing sources and months are unknown.</p>
+      {month.benefits.map(row => <article key={row.transactionId}>
+        <h3>{referenceLabel(draft, "Person", row.personId)} · {row.family === "ssa" ? "Social Security" : "Pension"}</h3>
+        <p>Gross {money(row.gross)} · tax withheld {money(row.withheld)}{row.family === "ssa" && " · Medicare " + money(row.medicareDeduction)}</p>
+        <strong>Bank deposit {money(row.deposited)}</strong>
+      </article>)}
+      {month.withdrawals.map(row => <article key={row.transactionId}>
+        <h3>{referenceLabel(draft, "Person", row.personId)} · withdrawal from {referenceLabel(draft, "Account", row.sourceAccountId)}</h3>
+        <p>Gross {money(row.gross)} · tax withheld {money(row.withheld)} · {referenceLabel(draft, "Account", row.destinationAccountId)} received {money(row.deposited)}</p>
+        <small>No RMD credit. Withholding alone does not establish the annual tax due.</small>
+      </article>)}
+      <details><summary>Review payment sources</summary><p>From the forecast journal for {month.start.slice(0, 10)} to {month.end.slice(0, 10)} exclusive.</p>
+        {[...month.benefits, ...month.withdrawals].map(row => <p key={row.transactionId}>{row.transactionId}</p>)}</details>
+    </figure> : <figure className="retirement-source-gap" aria-label="Retirement income composition" data-source-status={data.incomeSources.status}>
       <figcaption><h2>Retirement source breakdown unavailable</h2></figcaption>
-      <p>The forecast does not yet separate income and cash resources by source. Wages, pensions, Social Security, annuities and withdrawals cannot be shown reliably.</p>
+      <p>No current, independently matched benefit or distribution payments to show. Review the award, custodian and bank records in Published financial sources. A modeled income assumption alone cannot prove a deposit.</p>
       <p>Available below: retirement dates and supported household investment balances. A balance is a resource, not an amount you can safely spend.</p>
       <a href="#planning-resources">View available investment resources</a>
       {onCash && <button type="button" className="calm-action" onClick={onCash}>Review modeled cash resources</button>}
       <CashChartDetails title="Retirement income composition"><p>Aggregate recognized income is not take-home pay. Asset changes cannot establish withdrawal income. Tax withholding and retirement benefits remain unproven here; missing categories are unavailable, never zero.</p><p>Required source: identity-safe per-period income/cash streams with person, exact amount/currency, gross/net/cash basis, capability and provenance; reconciled transfer/distribution identities must prevent double counting.</p></CashChartDetails>
-    </figure>
+    </figure>}
     <section aria-label="Your planning timeline" className="planning-timeline"><h2>Your planning timeline</h2>
       <p>Requested run: <strong>{start} → {end}</strong> (exclusive end). The requested cutoff is not a death date.</p>
       <p>Current position: recorded opening snapshot. Future values: modeled period closes, with no past account history.</p>

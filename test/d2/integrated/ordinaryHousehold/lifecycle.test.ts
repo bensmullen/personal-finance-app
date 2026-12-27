@@ -4,7 +4,7 @@ import { objects } from "../../../../src/application/compiler/shared.js";
 import { createHouseholdForecastRequest, restoreHouseholdForecastEvidence,
   runPersonalHouseholdForecast, type HouseholdForecastRequest } from "../../../../src/application/householdProjection.js";
 import { registerHouseholdSourceSetPublisher, type HouseholdOriginalSourceSet } from "../../../../src/application/householdSourceSelection.js";
-import { boundedEvidencePoints, householdEvidenceProof } from "../../../../src/application/mortgageChartData.js";
+import { boundedEvidencePoints, householdEvidenceProof, restoreHouseholdEvidencePoints } from "../../../../src/application/mortgageChartData.js";
 import { domainId } from "../../../../src/identity/index.js";
 import type { PortableModelEnvelope } from "../../../../src/model/modelVersion.js";
 import { replayHouseholdForecastWindow } from "../../../../src/simulation/householdExecution.js";
@@ -95,6 +95,8 @@ it("admits a second member through the ordinary IRA cash source and withholds se
   } };
   try {
     const { actual, forecast, request } = runSelected("test-second-member-ira", model, published, { retirementCashSource: selection });
+    expect(forecast.points[0]?.retirementPayments).toMatchObject([{ personId: recipient,
+      gross: { amount: "497.63" }, deposited: { amount: "477.82" }, withheld: { amount: "19.81" } }]);
     expect(actual.state.accounts[selection.sourceAccountId]).toMatchObject({ ownerId: recipient, cash: money("502.37") });
     expect(actual.state.accounts[selection.destinationAccountId]?.cash).toEqual(money("677.82"));
     expect(actual.state.positions[taxBalanceIds("US:FEDERAL", "2026").creditPositionId]?.carryingValue).toEqual(money("19.81"));
@@ -113,6 +115,18 @@ it("admits a second member through the ordinary IRA cash source and withholds se
     const message = { ...choice, requestId: 1, points,
       fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { model, basis } };
     expect(executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }).outcome).toBe("result");
+    const altered = { ...message, points: points.map(point => ({ ...point, retirementPayments:
+      point.retirementPayments!.map(row => ({ ...row, deposited: { ...row.deposited, amount: "477.83" } })) })) };
+    expect(executeForecastWorkerRequest(structuredClone(altered), { now: () => 0 }).outcome).toBe("error");
+    const wire = structuredClone(basis);
+    const phases: string[] = [];
+    const select = (input = points) => restoreHouseholdEvidencePoints(wire, choice, input, message.fingerprint, undefined,
+      { now: () => 0, record: () => {}, phase: value => phases.push(value) }, model);
+    expect(select()).toHaveLength(1);
+    expect(select()).toHaveLength(1);
+    expect(() => select(altered.points)).toThrow(/distribution differs/);
+    expect(phases.filter(phase => phase === "retirement_index_created")).toHaveLength(1);
+    expect(phases.filter(phase => phase === "restore_warm")).toHaveLength(2);
     let revoked = false;
     const denied = executeForecastWorkerRequest(structuredClone(message), { now: () => 0 }, progress => {
       if (progress.outcome === "progress" && progress.phase === "projected") {
@@ -121,6 +135,7 @@ it("admits a second member through the ordinary IRA cash source and withholds se
       }
     });
     expect(revoked).toBe(true);
+    expect(() => select()).toThrow();
     expect(denied.outcome).toBe("error");
     expect(denied).not.toHaveProperty("detail");
     expect(runPersonalHouseholdForecast(model, request)).toMatchObject({ status: "unavailable",

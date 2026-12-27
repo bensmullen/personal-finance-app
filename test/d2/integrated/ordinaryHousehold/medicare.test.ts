@@ -6,7 +6,7 @@ import { baselineResultMatchesRequest } from "../../../../src/application/intera
 import { boundedEvidencePoints } from "../../../../src/application/mortgageChartData.js";
 import { inspectPersistedPersonalModel, savePersonalModel, type PersonalModelPersistencePort } from "../../../../src/application/personalPersistence.js";
 import { registerHouseholdSourceSetPublisher } from "../../../../src/application/householdSourceSelection.js";
-import { replayHouseholdForecastWindow, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
+import { replayHouseholdForecastWindow, replayHouseholdWindowEvidence, runCompiledHouseholdProjection } from "../../../../src/simulation/householdExecution.js";
 import { runCompiledHouseholdProjection as reference } from "../../../../src/simulation/r3/referenceHouseholdExecution.js";
 import { canonicalSerialize, createRunContext, scenarioId } from "../../../../src/simulation/run.js";
 import { outstandingExpenseClaimsAmount } from "../../../../src/state/index.js";
@@ -89,7 +89,18 @@ it("uses saved household source selection for literal mixed BANK, SSA and zero/n
     fingerprint: points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId, source: { basis, model: saved,
       ...(forecast.diagnosticCatalogs === undefined ? {} : { diagnosticCatalogs: forecast.diagnosticCatalogs }) } };
   expect(executeForecastWorkerRequest(structuredClone(evidence), clock)).toMatchObject({
-    outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5" },
+    outcome: "result", sourceIdentityMatched: true, detail: { cashChange: "857.5",
+      premiumParts: expect.arrayContaining([
+        expect.objectContaining({ kind: "ssa", part: "part_b", amount: "77.29", surcharge: "0" }),
+        expect.objectContaining({ kind: "bank_paid", part: "part_d", amount: "44.13" }),
+        expect.objectContaining({ kind: "bank_paid", part: "part_a", amount: "21.09" }),
+      ]) },
+  });
+  const march = boundedEvidencePoints(forecast, { ...selection, startIndex: 2 });
+  expect(executeForecastWorkerRequest({ ...evidence, requestId: 3, startIndex: 2, points: march.points,
+    fingerprint: march.points[0]!.traceRefs.find(ref => ref.replayArtifact !== undefined)!.traceId,
+    source: { ...evidence.source!, basis: march.basis } }, clock)).toMatchObject({
+    outcome: "result", detail: { premiumParts: [{ kind: "zero", amount: "0", part: "part_a" }] },
   });
 }, 60_000);
 
@@ -140,7 +151,13 @@ it("bounds original reads and transport from the normal worker baseline over 1, 
     const monthly = executeForecastWorkerRequest(structuredClone(evidence), clock);
     expect(monthly).toMatchObject({ outcome: "result", sourceIdentityMatched: true });
     const terminal = restoreHouseholdForecastEvidence(structuredClone(basis), message.model);
-    const closing = replayHouseholdForecastWindow(terminal, terminal.periods.at(-1)!.period).state;
+    const last = replayHouseholdWindowEvidence(terminal, terminal.periods.at(-1)!.period);
+    const closing = last.result.state;
+    // The last month of both longer runs has two inventories and no
+    // elections. January has two inventories, two bank payments and one award.
+    expect(last.healthKeys.medicare).toHaveLength(count === 1 ? 5 : 2);
+    expect(last.healthKeys.fsa).toEqual([]);
+    expect(last.healthKeys.medicare.every(key => closing.medicareRouteDueCoverage![key]!.eventAt >= terminal.periods.at(-1)!.period.start)).toBe(true);
     const coverage = Object.values(closing.medicareRouteDueCoverage ?? {});
     expect(coverage.filter(row => row.kind === "inventory")).toHaveLength(count * 2);
     expect(coverage.filter(row => row.kind === "bank_paid")).toHaveLength(2);

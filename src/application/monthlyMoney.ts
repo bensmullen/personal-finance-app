@@ -11,6 +11,7 @@ import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { objects } from "./compiler/shared.js";
 import { taxBalanceIds } from "../simulation/tax/contracts.js";
 import { isMixedMedicareAuthorityParticipant } from "../state/index.js";
+import { ownsIraCloseout, qualifyIraCloseout, type IraCloseoutSelection } from "../simulation/d2/integration/retirementLifecycle/iraCloseout.js";
 import type { MixedMedicareRouteConfiguration } from "../simulation/d2/integration/medicareRoutes/execution.js";
 
 export interface MonthlyMoneyLine {
@@ -78,7 +79,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const currency = Currency.of(point.cash.currency);
   const basis = admitted ?? restoreHouseholdForecastEvidence(address.basis, model, observation);
   if (`household:replay:${basis.runMetadata.inputFingerprint}:${address.start}:${address.end}` !== traceId) throw new Error("Monthly evidence identity does not match");
-  const { periods, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
+  const { periods, cashAtClose, healthRows, treasury, consumerDebtFor, fsaRoleFor, fsaPayrollFor, aftertaxPremiumFor, benefitFor, retirementFor, lifecycleFor } = householdEvidenceMonth(basis, address.start, address.end, observation, "with_journal");
   let income = Money.zero(currency), payroll = Money.zero(currency), otherIncome = Money.zero(currency);
   let employee = Money.zero(currency), deposited = Money.zero(currency), cashChange = Money.zero(currency), otherReceipts = Money.zero(currency);
   let withheld = Money.zero(currency), coveredPayroll = 0, uncoveredPayroll = 0;
@@ -86,20 +87,27 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   let payrollFsa = Money.zero(currency);
   let aftertaxPremium = Money.zero(currency);
   let benefitWithholding = Money.zero(currency), medicareDeduction = Money.zero(currency);
+  const holdingMoves: { id: string; label: string; date: string; legs: { holding: string; amount: string; direction: string }[] }[] = [];
+  const cashMovements = new Map<string, Money>();
+  const modeledPayments: { id: string; scheduleId: string; date: string; from: string; to?: string;
+    amount: string; net?: string; withheld?: string }[] = [];
+  const modeledPensions: { id: string; personId: string; incomeId: string; bank: string; amount: string }[] = [];
   const benefits: { readonly id: string; readonly family: "ssa" | "pension"; readonly personId: string; readonly gross: string;
     readonly net: string; readonly withholding: string; readonly medicare: string }[] = [];
   const retirementDistributions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly net: string; readonly withholding: string }[] = [];
   const educationMovements: { readonly id: string; readonly kind: "qualified_distribution" | "nonqualified_distribution" | "roth_trustee_transfer" | "institution_settlement";
     readonly sourceAccountId: string; readonly destinationAccountId: string; readonly gross: string; readonly basisRecovered: string;
+    readonly planBasisBefore: string; readonly beneficiary: string; readonly annual?: { maximum: string; used: string; compensationMaximum: string };
     readonly federalTaxableEarnings?: string }[] = [];
   const iraConversions: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly characterization: "annual_closeout_required" }[] = [];
   const iraRollovers: { readonly id: string; readonly personId: string; readonly sourceAccountId: string;
     readonly destinationAccountId: string; readonly gross: string; readonly characterization: "traditional_ira_basis_continuity" }[] = [];
   const iraContributions: { readonly id: string; readonly personId: string; readonly accountId: string; readonly amount: string;
-    readonly characterization: "nondeductible_basis_addition" }[] = [];
+    readonly characterization: "nondeductible_basis_addition"; readonly deductible?: string; readonly basisAdded: string; readonly annual?: { maximum: string; used: string; compensationMaximum: string } }[] = [];
   const workplaceDeposits: { readonly id: string; readonly personId: string; readonly accountId: string;
+    readonly limits: readonly { scope: string; limit: string; prior: string }[];
     readonly family: string; readonly bucket: string; readonly amount: string; readonly payer: "employee" | "employer" }[] = [];
   const executable = basis.replay.kernel.executable;
   const mixed = executable.participants?.find(isMixedMedicareAuthorityParticipant)?.economicInputs as MixedMedicareRouteConfiguration | undefined;
@@ -126,9 +134,34 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const cashUses: { id: string; date: string; amount: string; accountId: string; label: string }[] = [];
   const seen = new Set<string>();
   const receipts: { id: string; label: string; amount: string; accountId: string }[] = [];
+  const moves = new Map([
+      ["conversion", "In-plan Roth conversion"], ["direct_rollover", "Direct rollover"],
+      ["mixed_rollover", "Split rollover"], ["indirect_distribution", "Participant distribution"],
+      ["indirect_deposit", "Rollover deposit"],
+  ]);
   for (const period of periods) for (const tx of period.transactions) {
     if (seen.has(tx.id)) continue;
     seen.add(tx.id);
+    const moveLabel = moves.get(tx.type);
+    if (moveLabel && tx.id.startsWith("domain:")) {
+      const legs = tx.legs.flatMap(leg => leg.type === "asset" && leg.entityId !== taxBalanceIds("US:FEDERAL", tx.date.slice(0, 4)).creditPositionId
+        ? [{ holding: String(leg.entityId), amount: leg.amount.amount.toString(), direction: leg.posting === "credit" ? "From" : "To" }] : []);
+      holdingMoves.push({ id: tx.id, label: moveLabel, date: tx.date.slice(0, 10), legs });
+    }
+    const scheduleId = tx.traceRefs?.find(ref => ref.traceId.startsWith("compiler:canonical:ForecastSchedule:"))?.traceId.split(":").at(-1);
+    if (scheduleId) {
+      const sent = tx.legs.find(leg => leg.type === "cash" && leg.posting === "credit");
+      if (sent?.type !== "cash") throw new Error("Missing modeled cash source.");
+      const payment = { id: tx.id, scheduleId, date: tx.date.slice(0, 10), from: String(sent.accountId), amount: sent.amount.amount.toString() };
+      if (tx.type === "modeled_withdrawal") {
+        const received = tx.legs.find(leg => leg.type === "cash" && leg.posting === "debit");
+        const credit = tx.legs.find(leg => leg.type === "asset" && leg.posting === "debit" &&
+          leg.entityId === taxBalanceIds("US:FEDERAL", tx.date.slice(0, 4)).creditPositionId)?.amount ?? Money.zero(currency);
+        if (received?.type !== "cash" || !sent.amount.equals(received.amount.plus(credit)))
+          throw new Error("Modeled withdrawal does not reconcile.");
+        modeledPayments.push({ ...payment, to: String(received.accountId), net: received.amount.amount.toString(), withheld: credit.amount.toString() });
+      } else if (tx.type === "insurance_premium") modeledPayments.push(payment);
+    }
     const debt = consumerDebtFor(tx);
     const fsaRole = fsaRoleFor(tx);
     const fsaPayrollExpense = fsaPayrollFor(tx);
@@ -147,6 +180,9 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       educationMovements.push({ id: tx.id, kind: "binding" in selection ? "roth_trustee_transfer" :
         tx.type === "education_529_institution_settlement" ? "institution_settlement" : selection.event.kind,
         sourceAccountId: identity.sourceAccountId, destinationAccountId: identity.destinationAccountId,
+        beneficiary: identity.beneficiaryId, planBasisBefore: education.planBasisBefore.amount.toString(),
+        ...("annual" in education ? { annual: { maximum: education.annual.maximum.amount.toString(),
+          used: education.annual.used.amount.toString(), compensationMaximum: education.compensation.maximum.amount.toString() } } : {}),
         gross: education.gross.amount.toString(), basisRecovered: education.basisRecovered.amount.toString(),
         ...("federalTaxableEarnings" in education ? { federalTaxableEarnings: education.federalTaxableEarnings.amount.toString() } : {}) });
     }
@@ -157,11 +193,21 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       if (characterization === "annual_closeout_required") iraConversions.push({ ...movement, characterization });
       else if (characterization === "traditional_ira_basis_continuity") iraRollovers.push({ ...movement, characterization });
       else iraContributions.push({ id: tx.id, personId: selection.personId, accountId: selection.destinationAccountId,
-        amount: gross.amount.toString(), characterization });
+        amount: gross.amount.toString(), characterization,
+        basisAdded: gross.minus(lifecycle.regularCapacity?.deductibleAmount ?? Money.zero(currency)).amount.toString(),
+        ...(lifecycle.regularCapacity?.deductibleAmount ? { deductible: lifecycle.regularCapacity.deductibleAmount.amount.toString() } : {}),
+        ...(lifecycle.regularCapacity ? { annual: { maximum: lifecycle.regularCapacity.maximum.amount.toString(),
+          used: lifecycle.regularCapacity.used.amount.toString(), compensationMaximum: lifecycle.regularCapacity.compensationMaximum.amount.toString() } } : {}) });
     }
     const workplace = lifecycle && "sponsorId" in lifecycle ? lifecycle : undefined;
     if (workplace !== undefined) {
       workplaceDeposits.push({ id: tx.id, personId: workplace.selection.personId, accountId: workplace.selection.destinationAccountId,
+        limits: workplace.scopes.map(scope => {
+          // A qualified capacityKey is [person, year, scope kind, aggregation, rule].
+          const kind: unknown = JSON.parse(scope.sourceKey)[2];
+          if (typeof kind !== "string") throw new Error("Missing workplace limit scope");
+          return { scope: kind, limit: scope.limit.amount.toString(), prior: scope.prior.amount.toString() };
+        }),
         family: workplace.selection.family, bucket: workplace.taxBucket, amount: workplace.amount.amount.toString(),
         payer: workplace.payroll === undefined ? "employer" : "employee" });
     }
@@ -184,6 +230,16 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       : tx.id.includes(String(stream.id)) || tx.traceRefs?.some(ref => ref.traceId.includes(String(stream.id))));
     const allocations = payrollStream?.payrollContributions ?? [];
     const source = model && objects(model, "Income").find(item => item.income_id === payrollStream?.id);
+    if (tx.type === "income" && source?.income_type === "pension" && payrollStream?.modeledPayroll &&
+        tx.id === `tx:recognition:income:${payrollStream.id}:${tx.date}`) {
+      const receipt = tx.legs.find(leg => leg.type === "cash" && leg.posting === "debit");
+      const recognition = tx.legs.find(leg => leg.type === "income" && leg.posting === "credit");
+      if (tx.legs.length !== 2 || receipt?.type !== "cash" || !recognition?.amount.equals(receipt.amount) ||
+          receipt.accountId !== payrollStream.depositAccountId || source.owner_id !== payrollStream.ownerId)
+        throw new Error("Modeled pension must match the committed income and cash legs.");
+      modeledPensions.push({ id: tx.id, personId: payrollStream.ownerId, incomeId: payrollStream.id,
+        bank: receipt.accountId, amount: receipt.amount.amount.toString() });
+    }
     const isPay = tx.type === "payroll_income" || tx.type === "income" && source?.income_type === "salary" && source.gross_or_net !== "net";
     const premium = period.cashFlow?.payrollWithholding?.find(row => row.transactionId === tx.id)?.healthDeduction;
     // Committed traces bind elections to this occurrence. Tax-credit assets
@@ -222,7 +278,9 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     for (const [index, leg] of tx.legs.entries()) {
       if (leg.type === "cash") {
         cashChange = leg.posting === "debit" ? cashChange.plus(leg.amount) : cashChange.minus(leg.amount);
-        const internalTransfer = retirement !== undefined || tx.legs.every(item => item.type === "cash") &&
+        const change = cashMovements.get(leg.accountId) ?? Money.zero(currency);
+        cashMovements.set(leg.accountId, leg.posting === "debit" ? change.plus(leg.amount) : change.minus(leg.amount));
+        const internalTransfer = tx.type === "modeled_withdrawal" || retirement !== undefined || tx.legs.every(item => item.type === "cash") &&
           tx.legs.some(item => item.posting === "debit") && tx.legs.some(item => item.posting === "credit");
         if (leg.posting === "debit" && fsaRole === "settlement") {
           medicalReimbursed = medicalReimbursed.plus(leg.amount);
@@ -252,7 +310,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
             aftertaxPremium = aftertaxPremium.plus(leg.amount);
             addUse("living", "Health insurance premiums paid", id, leg.amount, { accountIds });
           } else if (tx.type === "expense_settlement") addUse("living", String(expense?.category ?? "Living costs"), id, leg.amount, { accountIds, expenseIds: expense ? [String(expense.expense_id)] : [] });
-          else if (tx.type === "insurance_premium") addUse("living", typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
+          else if (tx.type === "insurance_premium") addUse("living", scheduleId ? "Modeled health premium" : typeof policy?.name === "string" ? policy.name : "Insurance premiums", id, leg.amount, { accountIds, policyIds: policy ? [String(policy.insurance_id)] : [] });
           else if (tx.type === "investment_purchase" || tx.type === "purchase" && holdings.length > 0) addUse(purchase?.contribution?.character.endsWith("_ira") ? "ira" : "brokerage",
             purchase?.contribution?.character.endsWith("_ira") ? "IRA contribution" : "Brokerage investment", id, leg.amount, { accountIds, holdingIds: holdings });
           else if (tx.type.includes("tax")) addUse("tax", "Tax cash payment", id, leg.amount, { accountIds });
@@ -294,6 +352,7 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       if (leg.type === "cash" && leg.posting === "credit") cashUses.push({ id: `${tx.id}:${leg.accountId}`, date: tx.date,
         amount: leg.amount.amount.toString(), accountId: String(leg.accountId),
         label: debtPaymentLabel ?? (fsaRole === "original" ? "Medical expenses paid"
+          : scheduleId ? tx.type === "modeled_withdrawal" ? "Modeled retirement withdrawal" : "Modeled health premium"
           : retirement !== undefined ? "Retirement cash distribution" : tx.type === "education_529_institution_settlement" ? "529 tuition payment"
           : education !== undefined ? "529 cash movement"
           : tx.type === "ira_roth_conversion_direct" ? "Direct Roth conversion"
@@ -312,16 +371,41 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
       for (const leg of tx.legs) if (leg.type === "cash" && leg.posting === "credit") lines.push({ id: `${tx.id}:${leg.accountId}`, kind: "transfer", date: tx.date, amount: leg.amount.amount.toString(), accountIds: [String(leg.accountId)], holdingIds: holdings });
     }
   }
-  const mortgages = periods.flatMap(period => (period.liability?.liabilities ?? []).map(item => {
+  const loanService = periods.flatMap(period => (period.liability?.liabilities ?? []).map(item => {
     const loan = loans.find(value => value.id === item.loanId);
-    const paid = loan ? period.transactions.filter(tx => ["mortgage_principal_payment", "mortgage_interest_settlement"].includes(tx.type) && tx.date === item.scheduledAt && tx.legs.some(leg => leg.type === "liability" && [loan.principalLiabilityId, loan.interestPayableLiabilityId].includes(leg.entityId)))
+    const family = loan?.debtFamily ?? "mortgage";
+    const prefix = family === "mortgage" ? "mortgage" : family + "_loan";
+    const paid = loan ? period.transactions.filter(tx => [prefix + "_principal_payment", prefix + "_interest_settlement"].includes(tx.type) && tx.date === item.scheduledAt && tx.legs.some(leg => leg.type === "liability" && [loan.principalLiabilityId, loan.interestPayableLiabilityId].includes(leg.entityId)))
       .flatMap(tx => tx.legs).reduce((total, leg) => leg.type === "cash" && leg.posting === "credit" ? total.plus(leg.amount) : total, Money.zero(currency)) : undefined;
-    return { liabilityId: String(loan?.principalLiabilityId ?? ""), date: String(item.scheduledAt),
+    return { family, liabilityId: String(loan?.principalLiabilityId ?? ""), date: String(item.scheduledAt),
       fundingAccountIds: loan?.fundingPolicy.orderedSources.map(value => String(value.accountId)) ?? [],
       contractual: item.contractualPayment.amount.toString(), payment: item.scheduledPayment.amount.toString(), paid: paid?.amount.toString(),
       principal: item.scheduledPrincipalPaid.amount.toString(), interest: item.currentInterest.amount.toString(),
       extra: item.extraPrincipalPaid.amount.toString(), status: item.scheduledFundingStatus === "fully_satisfied" ? "Paid" : "Not fully funded" };
   }));
+  const mortgages = loanService.filter(row => row.family === "mortgage").map(({ family, ...row }) => row);
+  const consumerLoans = loanService.filter(row => row.family !== "mortgage");
+  const closeouts = (executable.participants ?? []).filter(ownsIraCloseout).flatMap(owner => {
+    const selection = owner.economicInputs as IraCloseoutSelection;
+    const at = selection.taxYear + "-12-31T23:59:59.999Z";
+    // A successful detailed replay through the close has already reconciled
+    // December balances and journal entries. Recheck the independent book.
+    if (at < address.start || at >= address.end) return [];
+    const { year, details } = qualifyIraCloseout(selection, basis.replay.runContext);
+    const requests = new Map(year.requests.map(request => [request.operationId, request]));
+    return [{ personId: selection.personId, year: selection.taxYear, gross: details.gross.amount.toString(),
+      recovered: details.basisRecovered.amount.toString(), remaining: details.remainingBasis.amount.toString(),
+      conversions: details.operations.flatMap(row => {
+        const request = requests.get(row.operationId);
+        return request ? [{ date: request.effectiveAt, destination: request.destinationAccountId,
+          taxable: row.taxable.amount.toString(), recovered: row.basisRecovered.amount.toString() }] : [];
+      }) }];
+  });
+  const inPeriod = (row: { date: string }) => row.date >= address.start && row.date < address.end;
+  const bonds = treasury.filter(row => row.date >= address.start.slice(0, 10) && row.date < address.end.slice(0, 10));
+  const premiums = healthRows.premiums.filter(inPeriod);
+  const premiumParts = healthRows.parts.filter(inPeriod);
+  const entitlements = healthRows.entitlements.filter(inPeriod);
   const order: MonthlyUseKind[] = ["workplace", "tax", "mortgage", "living", "ira", "brokerage", "other"];
   const categories = [...uses.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind) || a.id.localeCompare(b.id));
   const denominator = payroll.isPositive() ? payroll : income;
@@ -329,7 +413,13 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
   const netUses = totalUses.minus(medicalReimbursed);
   const comparison = denominator.minus(netUses);
   const issuerCardMinimums = periods.flatMap(period => period.issuerCardMinimums?.map(issuerCardMinimumDto) ?? []);
-  const detail = { currency: currency.code, income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
+  const detail = { currency: currency.code,
+    ...(closeouts.length ? { closeouts } : {}),
+    ...(bonds.length ? { bonds } : {}),
+    ...(consumerLoans.length ? { consumerLoans } : {}),
+    ...(premiums.length ? { premiums } : {}),
+    ...(premiumParts.length ? { premiumParts } : {}),
+    ...(entitlements.length ? { entitlements } : {}), income: income.amount.toString(), payroll: payroll.amount.toString(), otherIncome: otherIncome.amount.toString(),
     basis: payroll.isPositive() ? "gross_payroll" as const : "household_income" as const,
     denominator: denominator.amount.toString(), categories, totalUses: totalUses.amount.toString(),
     unallocated: comparison.isNegative() ? "0" : comparison.amount.toString(),
@@ -345,6 +435,13 @@ function projectMonthlyMoney(point: MonthlyEvidencePoint, model?: PortableModelE
     employee: employee.amount.toString(), deposited: deposited.amount.toString(),
     // This is coverage of gross recognition, NOT leftover or spendable income.
     unreconciled: income.minus(employee).minus(withheld).minus(payrollPremium).minus(payrollFsa).amount.toString(), lines, mortgages, cashUses,
+    ...(holdingMoves.length ? { holdingMoves } : {}),
+    ...(modeledPayments.length ? { modeledPayments } : {}),
+    accountChanges: [...cashMovements].flatMap(([id, change]) => {
+      const close = cashAtClose(periods[0]!, id);
+      return close ? [{ id, before: close.minus(change).amount.toString(), after: close.amount.toString() }] : [];
+    }),
+    ...(modeledPensions.length ? { modeledPensions } : {}),
     ...(benefits.length ? { benefits, benefitWithholding: benefitWithholding.amount.toString(), medicareDeduction: medicareDeduction.amount.toString() } : {}),
     ...(retirementDistributions.length || hasBoundRetirementCash(executable) ? { retirementDistributions } : {}),
     ...(educationMovements.length === 0 ? {} : { educationMovements }),

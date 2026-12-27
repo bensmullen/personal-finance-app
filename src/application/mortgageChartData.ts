@@ -1,9 +1,9 @@
 import type { HouseholdForecastPoint, PersonalHouseholdForecastReadModel } from "./householdProjection.js";
-import { householdBenefitRows, issuerCardMinimumDto, observeRestoredHouseholdSourceSet, restoreHouseholdForecastEvidence } from "./householdProjection.js";
+import { householdWithdrawalRows, householdBenefitRows, issuerCardMinimumDto, observeRestoredHouseholdSourceSet, restoreHouseholdForecastEvidence } from "./householdProjection.js";
 import type { PortableModelEnvelope } from "../model/modelVersion.js";
 import { hasBoundConsumerDebt, hasBoundRetirementBenefits, hasBoundFixedIncome, hasBoundRetirementCash, restorePortableHouseholdReplayArtifact, type PortableHouseholdReplayArtifact,
   type ReplayRestoreObserver } from "../simulation/r3/replayArtifact.js";
-import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdForecastWindow, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
+import { captureRestoredHouseholdSourceObservation, observeHouseholdForecastSources, replayHouseholdWindowEvidence, householdReplayCheckpointSelection } from "../simulation/householdExecution.js";
 import { canonicalSerialize } from "../simulation/run.js";
 import type { ConsumerDebtPostingEvidence, D2PostingRegistration, EducationCashPosting, EducationRothPosting, IraConversionPosting,
   RetirementDistributionRecord, WorkplaceCashPosting } from "../state/index.js";
@@ -11,14 +11,16 @@ import { instant } from "../time/index.js";
 import { Currency, Money, decimal, RoundingPolicy } from "../values/index.js";
 import { createForecastDiagnosticEquality, createForecastDiagnosticTransport, validateForecastCatalogTable, type ForecastCatalogTable } from "./forecastDiagnosticTransport.js";
 import { ownsRunBoundFsaCash } from "../simulation/d2/integration/fsaCash/index.js";
-import { fsaPayrollPostingEvidence } from "../state/index.js";
+import { qualifyMedicareRouteOriginal } from "../simulation/d2/integration/medicareRoutes/index.js";
+import { ownsHouseholdFixedIncome, type HouseholdFixedIncomeSelection } from "../simulation/d2/fixedIncome/household.js";
+import { readCommittedFixedIncomeEvents, fsaPayrollPostingEvidence } from "../state/index.js";
 
 /** Immutable proof transport; financial restoration stays application-owned. */
 export type HouseholdEvidenceProof = PortableHouseholdReplayArtifact;
 export type { ReplayRestoreMeasurement } from "../simulation/r3/replayArtifact.js";
 export type { HouseholdReplayVerificationCounts } from "../simulation/householdExecution.js";
 export type HouseholdEvidencePhase = Parameters<NonNullable<import("../simulation/r3/replayArtifact.js").ReplayRestoreObserver["phase"]>>[0]
-  | "catalog_validation_started" | "catalog_validated" | "qualification_started" | "qualification_validated"
+  | "catalog_validation_started" | "catalog_validated" | "qualification_started" | "retirement_index_created" | "qualification_validated"
   | import("../simulation/householdExecution.js").HouseholdReplayPhase | "replay_cached";
 export interface HouseholdEvidenceObserver extends ReplayRestoreObserver {
   readonly phase?: (phase: HouseholdEvidencePhase, counts?: import("../simulation/householdExecution.js").HouseholdReplayVerificationCounts) => void;
@@ -52,10 +54,70 @@ export interface HouseholdEvidenceRequest extends HouseholdEvidenceSelection {
 }
 
 type EvidenceBasis = ReturnType<typeof restorePortableHouseholdReplayArtifact>;
-type EvidenceReplay = ReturnType<typeof replayHouseholdForecastWindow>;
+type WindowReplay = ReturnType<typeof replayHouseholdWindowEvidence>;
+type EvidenceReplay = WindowReplay["result"];
 type EvidenceTransaction = EvidenceReplay["periods"][number]["transactions"][number];
 type BenefitJournalEvidence = { readonly family: "ssa" | "pension"; readonly personId: string; readonly withholding: Money };
-type EvidenceWindow = { readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
+function treasuryRows(basis: EvidenceBasis, state: EvidenceReplay["state"], start: string, end: string) {
+  return (basis.replay.kernel.executable.participants ?? []).filter(ownsHouseholdFixedIncome).flatMap(participant => {
+    const input = participant.economicInputs as HouseholdFixedIncomeSelection;
+    const selected = input.events.filter(item => {
+      const date = item.family === "tips" ? item.binding.event.effectiveAt : item.binding.effectiveAt;
+      return date >= start.slice(0, 10) && date < end.slice(0, 10);
+    });
+    return readCommittedFixedIncomeEvents(state, selected, input.run).flatMap(event => event.effects.map(effect => {
+      const federal = effect.taxCharacter.find(row => row.jurisdiction === "US");
+      return { date: event.effectiveAt, family: event.family, holding: event.identity.holdingId,
+        kind: effect.kind, id: effect.operationId, cash: effect.cashDelta.amount.toString(),
+        basisChange: effect.basisDelta.amount.toString(), assetChange: effect.assetDelta.amount.toString(),
+        federal: federal && { taxable: federal.taxable.amount.toString(), character: federal.incomeCharacter } };
+    }));
+  });
+}
+
+function selectedHealthRows(state: EvidenceReplay["state"], keys: WindowReplay["healthKeys"], start: string, end: string) {
+  const thisMonth = (at: string) => at >= start && at < end;
+  const entitlements = keys.fsa.map(key => state.fsaRestrictedEvents![key]!).filter(row => thisMonth(row.context.eventAt))
+    .sort((a, b) => a.context.eventAt.localeCompare(b.context.eventAt) || a.ordinal - b.ordinal)
+    .map(({ reference, effect, balance, context }) => ({
+      personId: reference.scope.personId, date: context.eventAt, kind: effect.kind,
+      remaining: balance.currentRemaining.amount.toString(), prior: balance.priorRemaining.amount.toString(),
+      ...(effect.kind === "close" ? { forfeited: effect.forfeiture.amount.toString(), carry: effect.transfer?.amount.amount.toString() } : {}),
+      ...("amount" in effect ? { amount: effect.amount.amount.toString() } : {}),
+    }));
+  const due = keys.medicare.map(key => state.medicareRouteDueCoverage![key]!).filter(row => thisMonth(row.eventAt));
+  const premiums = due.flatMap(row => {
+    if (row.kind === "inventory") return [{ date: row.eventAt, kind: row.kind, personId: String(row.personId),
+      excluded: row.excluded.map(item => item.part) }];
+    return [];
+  });
+  // A monthly inventory alone is not a settlement. Join only its reverified
+  // parts to the corresponding committed outcomes in this replay window.
+  const parts = [...new Set(due.filter(row => row.kind !== "inventory").map(row => row.monthKey))].flatMap(key => {
+    const month = state.medicareRouteMonths?.[key];
+    if (!month) throw new Error("Medicare coverage has no matching month.");
+    const { asOf, dataCutoff } = month.reference.query;
+    const original = qualifyMedicareRouteOriginal(month.reference, { asOf, dataCutoff });
+    const rows = original.inventory.obligations.flatMap(part => {
+      const result = due.find(row => row.monthKey === key && row.kind !== "inventory" &&
+        (row.kind === "ssa" ? row.positivePartClaimIds.some(id => id === part.claimId) : row.claimId === part.claimId));
+      if (!result || result.kind === "inventory") return [];
+      return [{ date: result.eventAt, personId: part.personId, kind: result.kind, part: part.part,
+        amount: part.memberObligation.amount.toString(), surcharge: part.surcharge.amount.toString(),
+        bank: part.route.kind === "BANK" ? part.route.accountId : undefined }];
+    });
+    original.verify();
+    return rows;
+  });
+
+  return { entitlements, premiums, parts };
+}
+
+type EvidenceWindow = {
+  readonly treasury: ReturnType<typeof treasuryRows>;
+  readonly healthRows: ReturnType<typeof selectedHealthRows>;
+  readonly periods: EvidenceReplay["periods"]; readonly closingLiabilities: EvidenceReplay["state"]["liabilities"];
+  readonly cashAtClose: (period: EvidenceReplay["periods"][number], id: string) => Money | undefined;
   readonly consumerDebtFor: (transaction: EvidenceTransaction) => ConsumerDebtPostingEvidence | undefined;
   readonly fsaRoleFor: (transaction: EvidenceTransaction) => D2PostingRegistration["role"] | undefined;
   readonly fsaPayrollFor: (transaction: EvidenceTransaction) => string | undefined;
@@ -69,6 +131,24 @@ type JournalWindow = Omit<EvidenceWindow, "closingLiabilities">;
 // Readers restore/check the exact portable wire before looking up this cache.
 const evidenceWindows = new WeakMap<EvidenceBasis, Map<string, EvidenceWindow>>();
 const evidenceCatalogs = new WeakMap<EvidenceBasis, ReadonlySet<string>>();
+
+// Key only by the private forecast returned after portable wire and source
+// admission. Never cache caller points, source permission or the archive.
+// Both kinds of retirement payments share this index across warm selections.
+const retirementIndexes = new WeakMap<EvidenceBasis, {
+  readonly benefits: ReturnType<typeof householdBenefitRows>;
+  readonly withdrawals: ReturnType<typeof householdWithdrawalRows>;
+}>();
+function retirementIndex(original: EvidenceBasis, observation?: HouseholdEvidenceObserver) {
+  const prior = retirementIndexes.get(original);
+  if (prior) return prior;
+  const index = { benefits: householdBenefitRows(original), withdrawals: householdWithdrawalRows(original) };
+  retirementIndexes.set(original, index);
+  if (hasBoundRetirementBenefits(original.replay.kernel.executable) || hasBoundRetirementCash(original.replay.kernel.executable))
+    evidencePhase(observation, "retirement_index_created");
+  return index;
+}
+
 function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observation?: HouseholdEvidenceObserver): EvidenceWindow {
   const selected = basis.periods.filter(period => period.period.start >= start && period.period.end <= end);
   if (!selected.length || selected.length > 12 || selected[0]!.period.start !== start || selected.at(-1)!.period.end !== end)
@@ -77,7 +157,7 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
   const cache = evidenceWindows.get(basis) ?? new Map<string, EvidenceWindow>();
   const cached = cache.get(key);
   if (cached) { cache.delete(key); cache.set(key, cached); evidencePhase(observation, "replay_cached"); observeHouseholdForecastSources(basis); return cached; }
-  const replay = replayHouseholdForecastWindow(basis, { start: instant(start), end: instant(end) }, undefined,
+  const { result: replay, healthKeys } = replayHouseholdWindowEvidence(basis, { start: instant(start), end: instant(end) }, undefined,
     (phase, counts) => { try { observation?.phase?.(phase, counts); } catch { /* Observation only. */ } });
   const debt = new WeakMap<EvidenceTransaction, ConsumerDebtPostingEvidence>();
   const fsa = new WeakMap<EvidenceTransaction, D2PostingRegistration["role"]>();
@@ -130,7 +210,21 @@ function evidenceWindow(basis: EvidenceBasis, start: string, end: string, observ
     if (registration.kind === "consumer_debt_original") debt.set(transaction, registration.evidence);
     else fsa.set(transaction, registration.role);
   }
-  const boundedReplay = Object.freeze({ periods: replay.periods, closingLiabilities: replay.state.liabilities,
+  // Work backwards only through this verified window. A monthly lookup may
+  // reuse a multi-month mortgage window, whose final cash belongs to a later month.
+  const balances = new Map<string, Money>();
+  const closes = new WeakMap<EvidenceReplay["periods"][number], Map<string, Money>>();
+  for (const period of [...replay.periods].reverse()) {
+    const close = new Map<string, Money>();
+    for (const tx of period.transactions) for (const leg of tx.legs) if (leg.type === "cash") {
+      const after = balances.get(leg.accountId) ?? replay.state.accounts[leg.accountId]?.cash;
+      if (!after) continue;
+      if (!close.has(leg.accountId)) close.set(leg.accountId, after);
+      balances.set(leg.accountId, leg.posting === "debit" ? after.minus(leg.amount) : after.plus(leg.amount));
+    }
+    closes.set(period, close);
+  }
+  const boundedReplay = Object.freeze({ cashAtClose: (period: EvidenceReplay["periods"][number], id: string) => closes.get(period)?.get(id), treasury: treasuryRows(basis, replay.state, start, end), healthRows: selectedHealthRows(replay.state, healthKeys, start, end), periods: replay.periods, closingLiabilities: replay.state.liabilities,
     consumerDebtFor: (transaction: EvidenceTransaction) => debt.get(transaction),
     fsaRoleFor: (transaction: EvidenceTransaction) => fsa.get(transaction),
     fsaPayrollFor: (transaction: EvidenceTransaction) => fsaPayroll.get(transaction),
@@ -162,7 +256,8 @@ function householdEvidenceMonthWithJournal(basis: EvidenceBasis, start: string, 
     if (period) {
       evidencePhase(observation, "replay_cached");
       observeHouseholdForecastSources(basis);
-      return { periods: Object.freeze([period]), consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
+      return { periods: Object.freeze([period]), cashAtClose: boundedReplay.cashAtClose, healthRows: boundedReplay.healthRows, treasury: boundedReplay.treasury,
+        consumerDebtFor: boundedReplay.consumerDebtFor, fsaRoleFor: boundedReplay.fsaRoleFor,
         fsaPayrollFor: boundedReplay.fsaPayrollFor, aftertaxPremiumFor: boundedReplay.aftertaxPremiumFor, benefitFor: boundedReplay.benefitFor,
         retirementFor: boundedReplay.retirementFor, lifecycleFor: boundedReplay.lifecycleFor };
     }
@@ -286,7 +381,7 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
   };
   points.forEach(selectedPeriod);
   evidencePhase(observation, "qualification_started");
-  const benefits = householdBenefitRows(original);
+  const { benefits, withdrawals } = retirementIndex(original, observation);
   points.forEach((point, index) => {
     const period = selectedPeriod(point, index);
     const canonical = period.outputCapabilities;
@@ -294,6 +389,8 @@ export function restoreHouseholdEvidenceSelection(basis: HouseholdEvidenceProof,
       throw new Error("Selected issuer minimum evidence differs from authenticated replay");
     if (canonicalSerialize(benefits.get(point.periodStart.slice(0, 7)) ?? null) !== canonicalSerialize(point.benefitIncome ?? null))
       throw new Error("Selected benefit evidence differs from authenticated replay");
+    if (canonicalSerialize(withdrawals.get(point.periodStart.slice(0, 7)) ?? null) !== canonicalSerialize(point.retirementPayments ?? null))
+      throw new Error("Selected distribution differs from authenticated replay");
     if (catalogs && !equalCapabilities(canonical === undefined ? null : transport.capabilities(canonical), point.outputCapabilities ?? null))
       throw new Error("Mismatched output capability qualification");
     if (!catalogs && Object.values(point.outputCapabilities ?? {}).some(output => output.diagnostics.some((item: import("./forecastDiagnosticTransport.js").ForecastTaxDiagnostic) => item.projectedLaw !== undefined)))

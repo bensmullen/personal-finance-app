@@ -62,6 +62,12 @@ const verifyPremiumSelection = (model: PortableModelEnvelope, inventory: Selecte
       request.period.start !== context.simulationStart.slice(0, 10) || request.period.endExclusive !== context.simulationEnd.slice(0, 10))
     return invalidPremium("Health quote catalog must cover the exact selected household and horizon.");
   const rows = objects(model, "Insurance").filter(row => row.insurance_type === "health");
+  const links = objects(model, "CoverageLink");
+  const linkedSalaries = new Map<string, string>();
+  if (links.length !== (model.objects.CoverageLink ?? []).length ||
+      new Set(links.map(link => link.policy)).size !== links.length ||
+      links.some(link => link.version !== 1 || !rows.some(row => row.insurance_id === link.policy)))
+    return invalidPremium("Review the saved paycheck and employer links for each health policy.");
   if (rows.length !== policies.length || policies.length !== request.coverages.length ||
       new Set(policies.map(row => row.policyId)).size !== policies.length ||
       new Set(policies.map(row => row.coverageId)).size !== policies.length)
@@ -89,6 +95,21 @@ const verifyPremiumSelection = (model: PortableModelEnvelope, inventory: Selecte
         !Money.parse(row.premium, context.baseCurrency).equals(coverage.quote[policy.premiumBasis]) ||
         ![coverage.quote.source, coverage.route.evidence, ...coverage.eligibility.map(row => row.evidence)].every(known))
       return invalidPremium("Canonical health policy, quote, owner, schedule or BANK original differs from the selected coverage.");
+    const link = links.find(item => item.policy === policy.policyId);
+    if (link) {
+      // The simple policy editor records the member cost. Its contextual
+      // links can constrain selection but cannot supply a wage or a quote.
+      if (policy.premiumBasis !== "member" || link.employer !== undefined &&
+          (typeof link.employer !== "string" || !/^(?:0|[1-9]\d{0,14})(?:\.\d{1,2})?$/.test(link.employer) ||
+            !Money.parse(link.employer, context.baseCurrency).equals(coverage.quote.employer)))
+        return invalidPremium("Review your share and the employer share against the insurer quote.");
+      if (coverage.route.kind === "pretax_payroll") {
+        if (typeof link.salary !== "string" || !objects(model, "Income").some(income =>
+          income.income_id === link.salary && income.owner_id === coverage.route.payerId && income.income_type === "salary"))
+          return invalidPremium("Choose the covered payer’s salary for the payroll premium.");
+        linkedSalaries.set(coverage.id, link.salary);
+      } else if (link.salary !== undefined) return invalidPremium("A bank premium cannot also use payroll.");
+    }
   }
   if (!request.coordination.every(row => known(row.evidence))) return invalidPremium("Health coverage coordination is not verified at the selected cutoff.");
   const quoted = proposePremiums(request);
@@ -128,6 +149,7 @@ const verifyPremiumSelection = (model: PortableModelEnvelope, inventory: Selecte
   for (const wage of payrollPremiums) {
     const proposal = quoted.proposals.find(proposal => proposal.operationId === wage.premiumOperationId);
     if (!proposal || proposal.expectedSettlementRoute.kind !== "pretax_payroll" || !wage.source.health ||
+        linkedSalaries.has(proposal.coverageId) && linkedSalaries.get(proposal.coverageId) !== wage.incomeId ||
         wage.context.personId !== proposal.payerId || wage.context.eventAt.slice(0, 10) !== proposal.effectiveAt)
       return invalidPremium("Selected payroll premium does not bind the quoted member and occurrence.");
     const original = qualifyHouseholdPayrollHealth(wage.source.health, { ...wage.context, runId: context.runId, asOf: context.asOf,

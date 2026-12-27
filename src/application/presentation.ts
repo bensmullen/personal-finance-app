@@ -1,5 +1,10 @@
-import { decimal } from "../values/index.js";
+import { decimal, RoundingPolicy } from "../values/index.js";
 import type { JsonObject, PersonalDraft } from "./personalMvp.js";
+
+/** Display only. Keep the original amount for evidence and computations. */
+export function displayUsdCents(value: string): string {
+  return decimal(value).toFixed(RoundingPolicy.currency(2, "half_even"));
+}
 
 /** Exact conversions for percentage controls; no authoritative rates are rounded. */
 export function percentageToRate(value: string): string {

@@ -1,5 +1,6 @@
 "use client";
 
+import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
 import { useEffect, useRef, useState } from "react";
 import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPersonalPurchasePlans, getPayrollContributionPlans, type getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
@@ -17,7 +18,7 @@ import { EligibilitySummary } from "./authoring/EligibilitySummary.js";
 import { canRepairEntityField, type EditorField } from "./authoring/entityRepair.js";
 export { canRepairEntityField } from "./authoring/entityRepair.js";
 
-export interface EntityRepair { readonly objectType: PersonalObjectType; readonly objectId: string; readonly field: string; readonly token: string; }
+export interface EntityRepair { readonly objectType: PersonalObjectType; readonly objectId: string; readonly field: string; readonly token: string; readonly createWith?: JsonObject; }
 const randomId = () => crypto.randomUUID();
 const internalReference = (field: EditorField) => field.type === "object" || Boolean(field.ref && referenceTargets(field.ref).length === 0);
 const FIELD_HELP: Record<string, string> = {
@@ -224,6 +225,7 @@ function ObjectEditor({
   const editingId = editing ? objectId(type, editing) : undefined;
   useEffect(() => {
     if (repairTarget?.objectType !== type) return;
+    if (repairTarget.createWith) { add(repairTarget.createWith); return; }
     const item = objectEntries(draft, type).find(value => objectId(type, value) === repairTarget.objectId && (!accountId || value.account_id === accountId));
     if (item) { initialEditing.current = item; setCreating(false); setEditing(item); }
   }, [repairTarget]);
@@ -266,7 +268,7 @@ function ObjectEditor({
     if (editing && JSON.stringify(editing) !== JSON.stringify(initialEditing.current)) setConfirmDiscard(true);
     else close();
   };
-  const add = () => {
+  const add = (suggestions?: JsonObject) => {
     const id = randomId();
     const initial: Record<string, string | boolean | number | readonly string[]> = { [descriptor.idField]: id };
     for (const [name, field] of Object.entries(fields)) {
@@ -281,9 +283,15 @@ function ObjectEditor({
     if (type === "Investment" && accountId) initial.account_id = accountId;
     setCreating(true);
     setCreationError("");
-    initialEditing.current = initial;
-    setEditing(initial);
+    const proposed = { ...initial, ...suggestions };
+    initialEditing.current = proposed;
+    setEditing(proposed);
   };
+  const treasury = type === "Investment" && editing?.investment_type === "bond" && ["tips", "series_ee"].includes(String(editing.instrument_subtype));
+  const pricing = type === "Investment" && editing && canPriceOpening(draft, editing);
+  const quote = String(editing?.openingUnitPrice ?? editing?.price ?? "");
+  const applyQuote = (candidate: PersonalDraft, id: string) => pricing && (quote || editing?.opening_price_source === "user_forecast")
+    ? withOpeningUnitPrice(candidate, id, quote) : candidate;
   const create = () => {
     if (!editing) return;
     const missing = Object.entries(fields).filter(([name, field]) => name !== descriptor.idField && !field.derived && field.required && (editing[name] === undefined || editing[name] === null || editing[name] === ""));
@@ -291,8 +299,13 @@ function ObjectEditor({
       setCreationError("Complete the required facts: " + missing.map(([name]) => entityField(name)?.label ?? name.replaceAll("_", " ")).join(", "));
       return;
     }
-    try { const next = addPersonalObject(draft, type, objectId(type, editing), editing); setDraft(next); close(); }
-    catch (failure) { setCreationError(authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
+    try {
+      const id = objectId(type, editing);
+      const next = addPersonalObject(draft, type, id, editing);
+      setDraft(treasury ? completeTreasuryOpening(next, id, String(editing.statementLot ?? ""), String(editing.statementValue ?? "")) : applyQuote(next, id));
+      close();
+    }
+    catch (failure) { setCreationError((treasury || pricing) && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
   };
   const saveField = (
     field: string,
@@ -319,13 +332,13 @@ function ObjectEditor({
     if (creating) { create(); return; }
     const original = values.find(item => objectId(type, item) === editingId);
     const patch = Object.fromEntries(Object.entries(editing).filter(([name, value]) => name !== descriptor.idField && (fields[name]?.mutable || original?.[name] === undefined) && value !== original?.[name]));
-    try { setDraft(patchPersonalObject(draft, type, editingId!, patch)); close(); }
-    catch (failure) { setCreationError(authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
+    try { setDraft(applyQuote(patchPersonalObject(draft, type, editingId!, patch), editingId!)); close(); }
+    catch (failure) { setCreationError(pricing && failure instanceof Error ? failure.message : authoringFailure(failure)); setTechnicalError(failure instanceof Error ? failure.message : String(failure)); }
   };
   const incompatibleFields = type === "Investment" && editing ? Object.keys(fields).filter(name => !investmentFieldApplies(name, editing)) : [];
   const editableFields = Object.keys(fields).filter((name) =>
     name !== "filing_status" && name !== descriptor.idField && !fields[name]!.derived && !internalReference(fields[name]!) && !incompatibleFields.includes(name));
-  const commonFields = editableFields.filter((name) => entityField(name, type)?.disclosure === "common" || type === "Investment" && name === "instrument_subtype" || (creating && entityField(name, type) && fields[name]!.required && !fields[name]!.mutable));
+  const commonFields = editableFields.filter((name) => entityField(name, type)?.disclosure === "common" || type === "Investment" && name === "instrument_subtype" || treasury && ["acquisition_date", "cost_basis"].includes(name) || (creating && entityField(name, type) && fields[name]!.required && !fields[name]!.mutable));
   const secondaryFields = editableFields.filter((name) => entityField(name, type) && !commonFields.includes(name));
   const expertFields: string[] = [];
   const managedFields = Object.keys(fields).filter((name) => name === "filing_status" || internalReference(fields[name]!) || (!entityField(name, type) && name !== descriptor.idField));
@@ -347,7 +360,7 @@ function ObjectEditor({
           <p>Review names, amounts, and relationships. Model details are available inside each item.</p>
           {type === "Asset" && <p>Use Investments & retirement for securities and positions in investment accounts. Property & other assets is for standalone real estate, vehicles, businesses, personal property, and other non-security resources. Do not duplicate cash or securities here.</p>}
         </div>
-        {!mirror && <button className="primary" onClick={add}>
+        {!mirror && <button className="primary" onClick={() => add()}>
           + Add {type}
         </button>}
       </div>
@@ -380,7 +393,7 @@ function ObjectEditor({
                 <ObjectEditor type="Investment" draft={draft} setDraft={setDraft} metadata={metadata} setNotice={setNotice} currency={currency} section={section} accountId={objectId("Account", item)} selectedScenarioId={selectedScenarioId} onContributions={onContributions} repairTarget={repairTarget} />
               </details>}
               {type === "Investment" && !mirror && <details><summary>Edit projected return</summary><ProjectedReturn investment={item} draft={draft} setDraft={setDraft} selectedScenarioId={selectedScenarioId} /></details>}
-              {type === "Investment" && !mirror && <details><summary>Activity & transfers for {objectLabel("Investment", item)}</summary><DomainMechanicsPanel key={objectId(type, item)} scope="investment" holdingId={objectId(type, item)} draft={draft} setDraft={setDraft} /></details>}
+              {type === "Investment" && !mirror && <details data-activity={objectId(type, item)}><summary>Activity & transfers for {objectLabel("Investment", item)}</summary><DomainMechanicsPanel key={objectId(type, item)} scope="investment" holdingId={objectId(type, item)} draft={draft} setDraft={setDraft} /></details>}
               {(type === "Income" || type === "Expense") && onOpenOwner && <>
                 {linkedGrowthAssumption(draft, item) ? <button type="button" onClick={() => onOpenOwner("Assumption", String(linkedGrowthAssumption(draft, item)!.assumption_id))}>
                   {type === "Income" ? "Review pay growth" : "Review spending growth"} · {formatRate(linkedGrowthAssumption(draft, item)!.value)}
@@ -456,6 +469,40 @@ function ObjectEditor({
                 />
               ))}
             </div>
+            {pricing && <fieldset>
+              <legend>Opening value for this forecast</legend>
+              <p>Enter the price of one unit at forecast start. Even an empty destination needs a price before a transfer. Leave it blank if unknown.</p>
+              <FieldShell fieldKey="price" required={editing.opening_price_source === "user_forecast"} presentation={{
+                key: "price", label: "Opening unit price", format: "money", state: "optional", disclosure: "common",
+                unit: "USD per unit", semanticFamily: "investment.holding", semanticBinding: "price", semanticScope: editingId!,
+                source: "Your forecast assumption", dependencies: ["account_id", "quantity"],
+                description: "Opening value equals the number of units times this price.", example: "100.00",
+                why: "This values the holding without recording a purchase.", suggestion: "Use a known price for the opening date."
+              }}>
+                <input value={quote} inputMode="decimal" autoComplete="off" onChange={event => saveField("openingUnitPrice", event.target.value)} />
+              </FieldShell>
+              <small>Forecast assumption only. This does not establish cost basis or an issuer quote.</small>
+            </fieldset>}
+            {creating && treasury && <fieldset>
+              <legend>Opening custody statement</legend>
+              <p>Use one unit per lot. The statement’s opening value is separate from your cost basis. Without matching issuer records this holding can prevent a forecast.</p>
+              {(["statementValue", "statementLot"] as const).map(key => {
+                const price = key === "statementValue";
+                const field: FinancialField = {
+                  key, label: price ? "Opening statement value" : "Custodian lot reference", format: price ? "money" : "text",
+                  state: "required", disclosure: "advanced", unit: price ? "USD" : "Lot reference",
+                  semanticFamily: "investment.holding", semanticBinding: price ? "price" : "tax_lots.id", semanticScope: editingId!,
+                  source: "Custody statement", dependencies: ["account_id", "quantity", "cost_basis", "acquisition_date"],
+                  description: price ? "Value of this one lot at forecast start." : "The lot identifier on your statement. Never enter a password or account number.",
+                  example: price ? "250.00" : "Lot-1", why: "Matches a single position to the custodian’s record.",
+                  suggestion: "Leave the holding unrecorded if unknown.",
+                };
+                return <FieldShell key={key} fieldKey={key} presentation={field} required>
+                  <input value={String(editing[key] ?? "")} inputMode={price ? "decimal" : "text"} autoComplete="off" maxLength={120} onChange={event => saveField(key, event.target.value)} />
+                </FieldShell>;
+              })}
+            </fieldset>}
+            {treasury && !creating && <p>Opening statement value · {formatExactMoney(editing.market_value, "USD")} · {Array.isArray(editing.tax_lots) && editing.tax_lots.length === 1 ? "One lot recorded" : "Review custody lots at source"}</p>}
             <details>
               <summary>Additional financial details</summary>
               <p className="muted">Dates, classifications, and relationships relevant to this item.</p>
@@ -606,7 +653,7 @@ function RawFieldControl({ fieldName, field, value, draft, currency, entityType,
   </div>;
   const required = field.required;
   const domainOptions: Readonly<Record<string, readonly { value: string; label: string }[]>> = {
-    instrument_subtype: [{ value: "treasury_bill", label: "Treasury bill · discount, held to maturity" }, { value: "treasury_note", label: "Treasury note · par, fixed coupon" }, { value: "treasury_bond", label: "Treasury bond · par, fixed coupon" }, { value: "cd", label: "Certificate of deposit · one year or less" }, { value: "long_equity_call", label: "Long listed equity call" }],
+    instrument_subtype: [{ value: "tips", label: "Inflation-protected Treasury (TIPS)" }, { value: "series_ee", label: "Series EE savings bond" }, { value: "treasury_bill", label: "Treasury bill · discount, held to maturity" }, { value: "treasury_note", label: "Treasury note · par, fixed coupon" }, { value: "treasury_bond", label: "Treasury bond · par, fixed coupon" }, { value: "cd", label: "Certificate of deposit · one year or less" }, { value: "long_equity_call", label: "Long listed equity call" }],
     interest_convention: [{ value: "effective_annual_monthly", label: "Effective annual / APY · monthly cash credit" }, { value: "nominal_annual_simple", label: "Nominal annual simple · fixed coupon / CD interest" }],
     crediting_frequency: [{ value: "monthly", label: "Monthly (CD)" }, { value: "semiannual", label: "Every six months (Treasury / CD)" }, { value: "annual", label: "Annual (CD)" }],
   };
