@@ -368,7 +368,7 @@
       "read_only_surfaces": [
         "Plan → Assumptions"
       ],
-      "resolution_policy": "edit beside linked salary; other Assumptions view is read-only deep link",
+      "resolution_policy": "Edit the named linked rate beside salary. New plan presets in Planning assumptions update only their generated scenario rates. All other mirrors open the existing owner.",
       "delivery_gate": "U1"
     },
     {

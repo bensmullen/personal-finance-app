@@ -1,4 +1,5 @@
 "use client";
+import { reviewPlanning } from "../src/application/planningReview.js";
 import { RecordLink, RecordLinks, RecoveryNavigation } from "./authoring/ErrorLogs.js";
 import { exactDiagnosticTargets } from "./authoring/diagnosticTargets.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
@@ -264,7 +265,8 @@ function ObjectEditor({
     });
     return () => cancelAnimationFrame(frame);
   }, [editingId, repairTarget, type]);
-  const values = objectEntries(draft, type).filter((item) => belongsToNetWorthSection(draft, type, item, section) && (!accountId || item.account_id === accountId));
+  const presets = type === "Assumption" && mirror ? reviewPlanning(draft)?.config?.starterIds : undefined;
+  const values = objectEntries(draft, type).filter((item) => !presets?.includes(String(item.assumption_id)) && belongsToNetWorthSection(draft, type, item, section) && (!accountId || item.account_id === accountId));
   const descriptor = metadata[type];
   const fields = descriptor.fields as Record<string, EditorField>;
   const close = () => { setEditing(undefined); setCreating(false); setCreationError(""); setTechnicalError(""); setConfirmDiscard(false); onClose?.(); };
@@ -358,6 +360,7 @@ function ObjectEditor({
     setDraft(result.draft);
     setEditing(undefined);
   };
+  if (presets?.length && !values.length) return null;
   return (
     <section>
       {!contextOnly && <>

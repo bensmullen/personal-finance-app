@@ -3,8 +3,9 @@ import { describe, expect, it } from "vitest";
 import { newPlanning } from "../src/application/scenarioPlanning.js";
 import { scenarioStarters } from "../src/application/forecastSetup.js";
 import { ENTITY_FIELD_INVENTORY, U1_INVENTORY } from "../ui/authoring/fieldContract.js";
-import { WORKFLOW_FIELD_OWNERS } from "../ui/authoring/fieldOwnership.js";
-import { goals, requestFamily, type Goal } from "../src/application/planningRequests.js";
+import { WORKFLOW_FIELD_OWNERS, entityFieldOwner } from "../ui/authoring/fieldOwnership.js";
+import { createFlagshipHouseholdDraft } from "../src/application/personalMvp.js";
+import { goals, requestQuestions, requestFamily, type Goal } from "../src/application/planningRequests.js";
 
 const read = (path: string) => readFileSync(new URL("../" + path, import.meta.url), "utf8");
 const inventory = JSON.parse(read("docs/specs/verification/u1-planning-audit.json")) as {
@@ -27,12 +28,38 @@ describe("Planning assumption and question coverage", () => {
     }
     for (const goal of Object.keys(goals)) expect(inventory.families[requestFamily(goal as Goal)]?.questionsByKey?.length).toBeGreaterThan(0);
     expect(inventory.workflow).toEqual(WORKFLOW_FIELD_OWNERS);
+    for (const binding of Object.values(WORKFLOW_FIELD_OWNERS)) expect(inventory.families[binding],binding).toBeDefined();
+    for (const [context,fields] of Object.entries(ENTITY_FIELD_INVENTORY)) for (const field of fields) {
+      for (const variant of ["checking","roth_401k","salary_growth","expense_growth","market_return","other"]) {
+        const owner = entityFieldOwner(context, field, variant, variant);
+        expect(owner && inventory.families[owner], context + "." + field).toBeTruthy();
+      }
+    }
     expect(inventory.entityFields).toEqual(ENTITY_FIELD_INVENTORY);
     expect(inventory.fieldContract).toEqual(U1_INVENTORY.fields);
   });
+  it("audits conditional questions for every request type, including payment and no-election branches", () => {
+    const draft = createFlagshipHouseholdDraft();
+    const model = { ...draft, objects: { ...draft.objects,
+      Account: [{ account_id:"plan", account_type:"457b", currency:"USD", owner_id:"person" }],
+      Household: [{ household_id:"home", members:["person","other"] }],
+      Person: [{ person_id:"person", household_id:"home" },{person_id:"other", household_id:"home"}],
+      Liability: [{ liability_id:"loan", owner_id:"person", liability_type:"auto", rate_type:"fixed", payment_frequency:"monthly" }],
+      Investment: [{ investment_id:"ee", investment_type:"bond", instrument_subtype:"series_ee" }] } };
+    for (const goal of Object.keys(goals) as Goal[]) {
+      const keys = new Set<string>();
+      const kinds = ["","spousal","basis","conversion","contribution","qualified","roth","redemption","extra","enrolled","claim","elect","none"];
+      for (const kind of kinds) for (const route of ["bank","payroll"]) {
+        const answers = { account:"plan", person:"person", loan:"loan", holding:"ee", kind, route, payer:"employee",
+          amount:"10", repeat:"monthly", form:"joint" };
+        for (const field of requestQuestions(model, goal, answers)) keys.add(field.key);
+      }
+      expect([...keys].sort(),goal).toEqual(inventory.families[requestFamily(goal)]!.questionsByKey!.slice().sort());
+    }
+  });
   it("fails on a new, removed or rebound input site, including conditional JSX", () => {
     const sites: Record<string, string[][]> = {};
-    for (const file of readdirSync(new URL("../ui/", import.meta.url), { recursive: true })) {
+    for (const file of readdirSync(new URL("../ui/", import.meta.url), { recursive: true, encoding: "utf8" }).map(String)) {
       if (!file.endsWith(".tsx")) continue;
       const path = "ui/" + file;
       for (const [, tag, attributes] of read(path).matchAll(/<(input|select|textarea|FinancialInput|PercentageInput)\b([^>]*?)(?=\s+on\w+=|>|\/>)/g)) {

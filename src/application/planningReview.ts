@@ -6,11 +6,11 @@ import { deriveCanonicalRetirementBindings } from "./compiler/retirementAuthorin
 import { nextUtcDate, objects, utcDate, type CanonicalObject } from "./compiler/shared.js";
 import { durablePayrollAllocations } from "./compiler/payrollAuthoring.js";
 import { annualOccurrences, type PayStream } from "./annualPay.js";
-import { compensation, workplaceGroups, type Workplace } from "./planCompensation.js";
-import { payOverrides, planning, type Planning } from "./scenarioPlanning.js";
+import { ambiguousSalary, compensation, workplaceGroups, type Workplace } from "./planCompensation.js";
+import { currentPlan, payOverrides, planning, type Planning } from "./scenarioPlanning.js";
 import { resolveAnnualFinancialFact } from "./financialFacts.js";
 import { deriveD1ContributionCapacity } from "../rules/contribution2026.js";
-import { currentPlan } from "./forecastSetup.js";
+
 
 /** A pay preview needs no settlement bank, tax setup or election. Reuse the
  * compiler's rate, event admission, inclusive final date and occurrence path. */
@@ -21,6 +21,9 @@ function preview(model: Model, plan: CanonicalObject, income: CanonicalObject, c
     income.frequency !== "monthly" || typeof income.amount !== "string" || money(income.amount).isNegative() ||
     objects(model, "Income").filter(i => i.income_id === id).length !== 1 ||
     objects(model, "Person").filter(person => person.person_id === owner).length !== 1) return;
+  const person = objects(model,"Person").find(p => p.person_id === owner);
+  if (!objects(model,"Household").some(h => h.household_id === person?.household_id &&
+      Array.isArray(h.members) && h.members.includes(owner))) return;
   const selected = { object: plan, id: scenario };
   const growth = resolveGrowth(model, income, "Income", selected);
   if (growth.status !== "compiled") return;
@@ -28,6 +31,12 @@ function preview(model: Model, plan: CanonicalObject, income: CanonicalObject, c
   if (income.related_event_id != null && !retirement) {
     const event = objects(model, "Event").find(e => e.event_id === income.related_event_id);
     if (!event || validateSalaryActivation(model, income, event, selected, [owner]).status !== "compiled") return;
+  }
+  if (retirement) {
+    const events = objects(model,"Event").filter(e => e.event_id === income.related_event_id);
+    const event = events[0];
+    if (events.length !== 1 || !event || event.probability_model_id != null || event.trigger_condition != null ||
+        event.duration_days != null || event.end_date != null || (Array.isArray(event.dependencies) && event.dependencies.length)) return;
   }
   const stop = retirement && utcDate(retirement.baselineDate);
   return { id: domainId("income", id), ownerId: domainId("person", owner), start, ...(stop ? { stop } : {}), ...(end ? { end } : {}),
@@ -58,9 +67,12 @@ export function planningReview(model: Model) {
     const stream = streams.find(s => s.id === incomeId);
     if (!stream || !plan || !start || !end || year < first || year > last) return;
     const row = annualOccurrences(stream, String(plan.scenario_id), year, start, end);
-    return { amount: row.total.amount.toString(), original: row.original.amount.toString(), count: row.occurrences.length,
+    const override = config?.overrides.find(o => o.year === year && o.incomeId === incomeId);
+    return { status: override ? "user_overridden" as const : "derived" as const, scenarioId: String(plan.scenario_id),
+      year, incomeId, personId: String(stream.ownerId), ruleVersion: "D1:P03:P08:monthly/v2",
+      amount: row.total.amount.toString(), original: row.original.amount.toString(), count: row.occurrences.length,
       rate: stream.growthRate.value.toString(), periodic: stream.growthRate.convention.basis === RateBasis.Periodic,
-      override: config?.overrides.find(o => o.year === year && o.incomeId === incomeId) };
+      override };
   }
   function eligible(group: Workplace, year: number) {
     const person = objects(model, "Person").find(p => p.person_id === group.personId);
@@ -68,8 +80,7 @@ export function planningReview(model: Model) {
     const scope = { personId: group.personId, householdId: String(person.household_id), sponsorId: group.sponsorId, taxYear: year };
     const source = resolveAnnualFinancialFact(model, "eligiblePlanCompensation", scope);
     if (source.status === "true_conflict") return;
-    const ambiguous = groups.some(g => g.personId === group.personId && (g.salaryIds.length === 0 ||
-      g.sponsorId !== group.sponsorId && g.salaryIds.some(id => group.salaryIds.includes(id))));
+    const ambiguous = ambiguousSalary(groups, group);
     const modeled = config && !ambiguous && source.status === "missing" ? compensation(model, streams, group, year, config) : undefined;
     const amount = modeled?.amount ?? source.value;
     if (typeof amount !== "string") return;

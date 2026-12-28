@@ -1845,7 +1845,10 @@ const compileCashFlowSources = (
     for (const row of assumptions?.overrides ?? []) {
       const source = incomes.find(i => i.income_id === row.incomeId);
       if (!source) return invalidResult("PAY_OVERRIDE_SOURCE_MISSING", "Remove the missing salary override in Planning assumptions.", "Income", row.incomeId);
-      payOverrides(model, source, assumptions);
+      try { payOverrides(model, source, assumptions); }
+      catch {
+        return invalidResult("PAY_OVERRIDE_STALE", "Salary changed. Review the affected year in Planning assumptions.", "Income", row.incomeId);
+      }
     }
   } catch (error) {
     return invalidResult("PLANNING_ASSUMPTION_INVALID", error instanceof Error ? error.message : "Review Planning assumptions.", "Scenario", selected.id);

@@ -40,7 +40,7 @@ export interface SourceQualifiedContributionYear {
   readonly character: ContributionCharacter;
   readonly effectiveStart: string;
   readonly effectiveEnd: string;
-  readonly status: "known" | "missing" | "true_conflict";
+  readonly status: "known" | "modeled" | "missing" | "true_conflict";
   readonly facts: D1ContributionFacts;
   readonly sources: readonly { readonly id: string; readonly field: string; readonly ruleVersion: string; readonly provenance?: "observed" | "legacy_snapshot" | "commitment" | "calculated" | "assumption" }[];
   readonly problems: readonly string[];

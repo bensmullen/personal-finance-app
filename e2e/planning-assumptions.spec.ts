@@ -15,6 +15,7 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await page.getByRole("button",{name:"Finish setup",exact:true}).click();
     await navigateOwner(page,"Plan","Current Plan");
     await expect(page.getByLabel("Use projected current-law scenario",{exact:true})).toBeChecked();
+    await expect(page.getByRole("region",{name:"Planning assumptions",exact:true})).toHaveCount(0);
     await page.screenshot({path:info.outputPath("compact.png"),fullPage:true});
     const review = page.getByRole("button",{name:"Review assumptions",exact:true});
     if (width === 390) await review.tap(); else await review.press("Enter");
@@ -23,7 +24,17 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await expect(pane.getByLabel("Wage growth",{exact:true})).toHaveValue("3");
     await expect(pane.getByLabel("Nominal expense growth",{exact:true})).toHaveValue("2.5");
     await page.screenshot({path:info.outputPath("defaults.png"),fullPage:true});
-    await pane.getByRole("button",{name:"Override 2026",exact:true}).click();
+    await pane.screenshot({path:info.outputPath("assumptions-pane.png")});
+    await info.attach("preselected controls", { body: await pane.ariaSnapshot(), contentType:"text/plain" });
+    await expect(pane).toContainText("72,984.71 USD");
+    await expect(pane).toContainText("75,174.24 USD");
+    const trigger = pane.getByRole("button",{name:"Override 2026",exact:true});
+    await trigger.click();
+    await pane.getByLabel("Monthly gross override",{exact:true}).fill("100");
+    await page.keyboard.press("Escape");
+    await expect(trigger).toBeFocused();
+    await expect(pane).toContainText("72,984.71 USD");
+    await trigger.click();
     await pane.getByLabel("Monthly gross override",{exact:true}).fill("5000");
     await pane.getByLabel("Reason for override",{exact:true}).fill("Part time");
     await pane.getByRole("button",{name:"Save override",exact:true}).click();
@@ -31,9 +42,15 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await expect(pane).toContainText("Manually overridden");
     await page.addStyleTag({content:"html { font-size: 200% }"});
     await page.screenshot({path:info.outputPath("override-200.png"),fullPage:true});
+    await pane.locator("table").screenshot({path:info.outputPath("pay-200.png")});
     expect(await pane.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
     await pane.getByRole("button",{name:"Return to calculated",exact:true}).click();
     await expect(pane).not.toContainText("Manually overridden");
+    await page.getByRole("button",{name:"Undo last local edit",exact:true}).click();
+    await expect(pane).toContainText("Manually overridden");
+    await expect(pane).toContainText("75,174.24 USD");
+    await pane.getByRole("button",{name:"Return to calculated",exact:true}).click();
+    await expect(pane).toContainText("72,984.71 USD");
   });
 
   test("legacy example preserves its settings and recovers Roth payroll with modeled pay", async ({ page }, info) => {
@@ -57,9 +74,12 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await page.screenshot({path:info.outputPath("preserved.png"),fullPage:true});
     await pane.getByRole("button",{name:"Model 401(k) pay from base salary",exact:true}).click();
     await expect(pane.getByLabel("401(k) plan pay",{exact:true})).toHaveValue("base");
+    await expect(pane).toContainText("Modeled assumption");
+    await page.screenshot({path:info.outputPath("base-plan-pay.png"),fullPage:true});
     await pane.getByLabel("401(k) plan pay",{exact:true}).selectOption("bonus");
     await expect(pane).toContainText("No supported monthly component");
     await page.screenshot({path:info.outputPath("alternatives.png"),fullPage:true});
+    await pane.locator("fieldset").first().screenshot({path:info.outputPath("plan-options.png")});
     await pane.getByRole("button",{name:"Cancel",exact:true}).click();
     await expectForecastWindow(page,"2026-01-01","2027-01-01",12);
     await navigateOwner(page,"Net Worth","Investments & retirement");
@@ -67,5 +87,6 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     const capacity = page.getByRole("region",{name:"Contribution capacity"});
     await expect(capacity.getByRole("row").filter({hasText:"24500"}).getByRole("cell").nth(4)).toHaveText("2716.71");
     await page.screenshot({path:info.outputPath("recovered-roth.png"),fullPage:true});
+    await capacity.screenshot({path:info.outputPath("roth-capacity.png")});
   });
 });

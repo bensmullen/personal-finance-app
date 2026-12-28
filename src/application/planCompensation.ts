@@ -22,8 +22,11 @@ export function workplaceGroups(links: readonly { incomeId: string; policy: Cont
     else match.salaryIds = [...new Set([...match.salaryIds, incomeId])].sort();
   }
   // A salary assigned to different sponsors has no unambiguous modeled scope.
-  return groups.map(group => groups.some(other => other !== group && other.personId === group.personId &&
-    other.salaryIds.some(id => group.salaryIds.includes(id))) ? { ...group, salaryIds: [] } : group);
+  return groups;
+}
+export function ambiguousSalary(groups: readonly Workplace[], group: Workplace) {
+  return groups.some(other => other.sponsorId !== group.sponsorId && other.personId === group.personId &&
+    other.salaryIds.some(id => group.salaryIds.includes(id)));
 }
 
 export function compensation(model: Model, streams: readonly PayStream[], group: Workplace, year: number, config: Planning) {
@@ -37,8 +40,8 @@ export function compensation(model: Model, streams: readonly PayStream[], group:
     JSON.stringify([...choice.salaryIds].sort()) !== JSON.stringify([...group.salaryIds].sort())) return;
   const extras = choice?.componentIds ?? [];
   if (policy !== "base" && !extras.length || policy === "base" && extras.length) return;
-  const included = [...group.salaryIds, ...extras];
-  if (new Set(included).size !== included.length) return;
+  const included = policy === "custom" ? [...extras] : [...group.salaryIds, ...extras];
+  if (new Set(included).size !== included.length || !group.salaryIds.every(id => streams.some(s => s.id === id && s.ownerId === group.personId))) return;
   let total = Money.zero(USD);
   for (const id of included) {
     const sources = objects(model, "Income").filter(i => i.income_id === id);
@@ -65,7 +68,7 @@ export function modeledPlanPolicies(model: Model, input: CompiledCashFlow["input
   return (policy: ContributionPolicy): ContributionPolicy => {
     const sponsorId = planKey(policy);
     const group = groups.find(g => g.sponsorId === sponsorId && g.personId === policy.personId);
-    if (!group || !policy.character.endsWith("_401k")) return policy;
+    if (!group || !policy.character.endsWith("_401k") || ambiguousSalary(groups, group)) return policy;
     const derive = (year: number) => {
       const key = JSON.stringify([policy.personId, sponsorId, year]);
       if (!cache.has(key)) cache.set(key, compensation(model, streams, group, year, config));
@@ -79,7 +82,7 @@ export function modeledPlanPolicies(model: Model, input: CompiledCashFlow["input
       if (!pay) return row;
       const facts = { ...row.facts, eligiblePlanCompensation: money(pay.amount, USD) };
       if (deriveD1ContributionCapacity("401k_additions", facts).status !== "complete") return row;
-      return { ...row, status: "known" as const, facts, problems: [], sources: [...row.sources, ...pay.included.map(id => ({
+      return { ...row, status: "modeled" as const, facts, problems: [], sources: [...row.sources, ...pay.included.map(id => ({
         id, field: "eligiblePlanCompensation", ruleVersion: "modeled-pay/v1:" + pay.policy, provenance: "assumption" as const,
       }))] };
     });

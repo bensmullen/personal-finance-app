@@ -33,13 +33,13 @@ export type Planning = {
 export const newPlanning = (): Planning => ({
   adapter: planningAdapter, defaultPay: "base", projectedLaw: true, overrides: [], plans: [], starterIds: [],
 });
-const root = (model: Model) => {
+export const currentPlan = (model: Model) => {
   const roots = objects(model, "Scenario").filter(s => s.enabled === true && s.base_scenario_id == null);
   return roots.length === 1 ? roots[0] : undefined;
 };
 const record = (v: JsonValue | undefined): v is CanonicalObject => !!v && typeof v === "object" && !Array.isArray(v);
 const entries = (model: Model) => objects(model, "PrimitiveInstance").filter(p =>
-  record(p.parameters) && p.parameters.adapter === planningAdapter && p.scenario_id === root(model)?.scenario_id);
+  record(p.parameters) && p.parameters.adapter === planningAdapter && p.scenario_id === currentPlan(model)?.scenario_id);
 const id = (v: unknown) => typeof v === "string" && UUID.test(v);
 const ids = (v: unknown) => Array.isArray(v) && v.every(id) && v.length === new Set(v).size;
 const year = (v: number) => Number.isSafeInteger(v) && v >= 1 && v <= 9998;
@@ -76,13 +76,13 @@ export function planning(model: Model): Planning | undefined {
   const rows = entries(model);
   if (!rows.length) return undefined;
   const row = rows[0]!;
-  if (rows.length !== 1 || !root(model) || row.enabled !== false || row.primitive_id !== "P03" ||
+  if (rows.length !== 1 || !currentPlan(model) || row.enabled !== false || row.primitive_id !== "P03" ||
       row.start_date != null || row.end_date != null || !record(row.input_bindings) || Object.keys(row.input_bindings).length ||
       !id(row.primitive_instance_id) || objects(model,"PrimitiveInstance").filter(p => p.primitive_instance_id === row.primitive_instance_id).length !== 1) return invalid();
   return validate(row.parameters as Planning);
 }
 export function savePlanning(model: Model, config: Planning, makeId: () => string): Model {
-  const scenario = root(model);
+  const scenario = currentPlan(model);
   if (!scenario) throw new Error("Choose one Current Plan first.");
   planning(model);
   const old = entries(model)[0], key = old?.primitive_instance_id ?? makeId();
@@ -120,7 +120,7 @@ export function changeOverride(model: Model, incomeId: string, year: number, edi
   if (edit) {
     const income = objects(model, "Income").find(row => row.income_id === incomeId);
     if (!income || income.income_type !== "salary" || income.gross_or_net !== "gross" || income.frequency !== "monthly" ||
-      year < Number(String(root(model)?.start_date).slice(0, 4)) || year + "-01-01" >= String(root(model)?.end_date)) return invalid();
+      year < Number(String(currentPlan(model)?.start_date).slice(0, 4)) || year + "-01-01" >= String(currentPlan(model)?.end_date)) return invalid();
     overrides.push({ ...edit, year, incomeId, personId: String(income.owner_id), basis: payBasis(model, income) });
   }
   return savePlanning(model, { ...config, overrides }, makeId);

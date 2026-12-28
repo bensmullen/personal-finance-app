@@ -1,6 +1,8 @@
 import { addPersonalObject, type PersonalDraft, type JsonObject } from "./personalMvp.js";
-import { utcDate, UUID } from "./compiler/shared.js";
-import { decimal } from "../values/index.js";
+import { currentPlan, newPlanning, planning, savePlanning } from "./scenarioPlanning.js";
+import { objects, utcDate, UUID } from "./compiler/shared.js";
+import { retirementProposals, birthdayAtAge } from "./forecastReadiness.js";
+import { decimal, money, Money, USD } from "../values/index.js";
 
 const isObject = (value: unknown): value is JsonObject => value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -51,7 +53,10 @@ export function acceptPlanningStarters(model: PersonalDraft, values: PlanningSta
     // Rates are shared facts; executable identities belong to each source.
     const primitives = [...(next.objects.PrimitiveInstance ?? [])];
     const entries = (next.objects[collection] ?? []).map(item => {
-      if (!isObject(item) || item[link] != null || (collection === "Income" && item.income_type !== "salary") || (collection === "Investment" && item.investment_type !== "fund")) return item;
+      if (!isObject(item) || item[link] != null ||
+          (collection === "Income" && (item.income_type !== "salary" || item.gross_or_net !== "gross")) ||
+          (collection === "Investment" ? item.investment_type !== "fund" || item.instrument_subtype != null || item.expected_return != null
+            : item.frequency !== "monthly")) return item;
       const primitiveId = id();
       if (!UUID.test(primitiveId) || primitives.filter(isObject).some(existing => String(existing.primitive_instance_id).toLowerCase() === primitiveId.toLowerCase())) throw new Error("Starting point requires a unique primitive identity.");
       primitives.push({ primitive_instance_id: primitiveId, primitive_id: primitive, input_bindings: { rate: assumptionId }, parameters: {}, scenario_id: plan.scenario_id!, enabled: true });
@@ -62,10 +67,7 @@ export function acceptPlanningStarters(model: PersonalDraft, values: PlanningSta
   return next;
 }
 
-export function currentPlan(model: PersonalDraft): JsonObject | undefined {
-  const roots = (model.objects.Scenario ?? []).filter(isObject).filter(item => item.enabled === true && item.base_scenario_id == null);
-  return roots.length === 1 ? roots[0] : undefined;
-}
+export { currentPlan };
 
 export function simulationWindowProblem(model: PersonalDraft, start: string, end: string): string | undefined {
   if (!utcDate(start) || !utcDate(end) || start >= end) return "Choose valid Simulation dates with end after start.";
@@ -146,8 +148,6 @@ export function normalizePersonalInput(raw: string, kind: "money" | "decimal" | 
   } catch { return fail("This amount cannot be represented exactly."); }
 }
 
-import { newPlanning, planning, savePlanning } from "./scenarioPlanning.js";
-import { objects } from "./compiler/shared.js";
 
 export const scenarioStarters = { inflation: "0.025", wages: "0.03", portfolio: "0.05", reserveMonths: "6" } as const;
 const categories = { inflation: "inflation", wages: "salary_growth", portfolio: "market_return", reserveMonths: "other" } as const;
@@ -164,7 +164,19 @@ export function starterValues(model: PersonalDraft): PlanningStarters {
 /** Called by guided setup only. A loaded model never passes through initialization. */
 export function initializePlanning(model: PersonalDraft, makeId: () => string) {
   if (planning(model)) return model;
-  const next = acceptPlanningStarters(model, scenarioStarters, makeId);
+  let next = acceptPlanningStarters(model, scenarioStarters, makeId);
+  const plan = currentPlan(next)!;
+  const start = String(plan.start_date);
+  for (const proposal of retirementProposals(next, start)) {
+    const person = objects(next, "Person").find(p => p.person_id === proposal.personId);
+    const adult = birthdayAtAge(String(person?.date_of_birth), 18);
+    const member = objects(next,"Household").some(h => h.household_id === person?.household_id &&
+      Array.isArray(h.members) && h.members.includes(proposal.personId));
+    const salaries = objects(next,"Income").filter(i => i.owner_id === proposal.personId && i.income_type === "salary");
+    if (!adult || adult > start || !member || proposal.date >= String(plan.end_date) ||
+        salaries.length !== proposal.incomeIds.length || salaries.some(row => row.gross_or_net !== "gross" || row.frequency !== "monthly")) continue;
+    next = acceptRetirementProposal(next, proposal.personId, proposal.date, proposal.incomeIds.map(makeId));
+  }
   const previous = new Set(objects(model, "Assumption").map(item => item.assumption_id));
   const starterIds = objects(next, "Assumption").filter(item => !previous.has(item.assumption_id)).map(item => String(item.assumption_id));
   return savePlanning(next, { ...newPlanning(), starterIds }, makeId);
@@ -210,7 +222,7 @@ export function reviseStarters(model: PersonalDraft, values: PlanningStarters, m
 /** Only new sources created in this scenario inherit an applicable preset. */
 export function attachPlanningRate(model: PersonalDraft, type: string, sourceId: string, makeId: () => string) {
   const config = planning(model), plan = currentPlan(model);
-  if (!config || !plan || !["Income","Expense","Investment"].includes(type)) return model;
+  if (!config?.starterIds.length || !plan || !["Income","Expense","Investment"].includes(type)) return model;
   const key = type === "Investment" ? "return_model_id" : "growth_model_id";
   const idField = type.toLowerCase() + "_id";
   const source = objects(model,type).find(item => item[idField] === sourceId);
@@ -223,4 +235,26 @@ export function attachPlanningRate(model: PersonalDraft, type: string, sourceId:
   return { ...model, objects: { ...model.objects, [type]: objects(model,type).map(item => item === source ? { ...source, [key]: id } : item),
     PrimitiveInstance: [...objects(model,"PrimitiveInstance"), { primitive_instance_id: id, primitive_id: type === "Investment" ? "P23" : "P08",
       scenario_id: plan.scenario_id!, enabled: true, parameters: {}, input_bindings: { rate: assumption.assumption_id! } }] } };
+}
+
+/** Target at the recorded monthly spending level. No presumed savings,
+ * transfers, inflation forecast or classification of unspecified expenses. */
+export function reserveTarget(model: PersonalDraft, months: string) {
+  if (!/^\d+$/.test(months)) return;
+  const expenses = objects(model,"Expense");
+  const start = currentPlan(model)?.start_date;
+  if (!expenses.length || typeof start !== "string" || !utcDate(start) ||
+      expenses.some(row => !utcDate(row.start_date) || row.end_date != null && !utcDate(row.end_date))) return;
+  const active = expenses.filter(row => typeof row.start_date === "string" && row.start_date.slice(0,7) <= start.slice(0,7) &&
+    (row.end_date == null || String(row.end_date) >= start));
+  if (active.some(row => !["essential","discretionary"].includes(String(row.essentiality)))) return;
+  const essentials = active.filter(row => row.essentiality === "essential");
+  if (!essentials.length) return;
+  let total = Money.zero(USD);
+  for (const row of essentials) {
+    if (row.frequency !== "monthly" || typeof row.amount !== "string" || !/^\d+(\.\d{1,2})?$/.test(row.amount) ||
+      row.related_event_id != null || row.currency != null && row.currency !== "USD" || !utcDate(row.start_date)) return;
+    total = total.plus(money(row.amount));
+  }
+  return { monthly: total.amount.toString(), goal: total.times(decimal(months)).amount.toString() };
 }

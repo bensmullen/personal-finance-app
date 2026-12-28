@@ -774,3 +774,13 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   .planning-assumptions tr { border-top: 1px solid #a9bcb6; padding-block: .65rem; }
   .planning-assumptions :is(th,td) { padding: .15rem 0; }
 }
+.planning-assumptions h2 { scroll-margin-top: 9rem; }
+.planning-assumptions h3 { font-size: 1.1rem; font-weight: 600; padding-top: 1rem; border-top: 1px solid #d8e3dc; }
+.planning-assumptions button { background: #f1f7f4; border: 1px solid #c4d9cf; border-radius: .6rem; padding: .45rem .75rem; color: #155f58; }
+.planning-assumptions button:hover { background: #def0e7; }
+.planning-assumptions button:focus-visible { outline: 3px solid #155f58; outline-offset: 2px; }
+.planning-assumptions .starting-points { margin-top: 1.25rem; box-shadow: none; }
+.planning-assumptions td button { border-color: transparent; background: transparent; text-decoration: underline; padding-inline: 0; margin: 0; }
+.planning-assumptions td form { padding: .6rem; border-radius: .5rem; background: #f1f7f4; }
+.planning-assumptions td form button { padding-inline: .55rem; }
+.planning-assumptions td form button:first-of-type { color: white; background: #155f58; text-decoration: none; }

@@ -120,7 +120,7 @@ import { mortgageFinalPaymentDate, mortgagePaymentCount } from "../src/applicati
 import { contributionFactSources } from "../src/application/financialFacts.js";
 import { planning, savePlanning, planPayChoices } from "../src/application/scenarioPlanning.js";
 import { reviewPlanning } from "../src/application/planningReview.js";
-import { PlanningAssumptions } from "./forecast/PlanningAssumptions.js";
+import { IncomeProjectionSummary, PlanningAssumptions } from "./forecast/PlanningAssumptions.js";
 import { initializePlanning, currentPlan, normalizePersonalInput, simulationWindowProblem, replaceCurrentPlanHorizon, acceptRetirementProposal } from "../src/application/forecastSetup.js";
 import { age90Horizon, retirementProposals, resolveForecastReadiness } from "../src/application/forecastReadiness.js";
 import { ForecastSetupSuggestions } from "./forecast/ForecastSetupSuggestions.js";
@@ -1005,6 +1005,7 @@ export function PersonalFinanceApp() {
   };
 
   const act = (action: RecoveryAction) => {
+    if (action.kind === "assumptions") { openAssumptions(); return; }
     if (action.kind === "retry") {
       document.getElementById("forecast-help")?.focus();
       runHouseholdForecast();
@@ -1152,7 +1153,7 @@ export function PersonalFinanceApp() {
             coverage={<section className="forecast-coverage" data-requested-end={sessionSettings.simulationEnd} data-modeled-status={interactive.baseline.stale || interactive.baseline.pending ? "stale" : householdForecast?.status ?? "not_run"}>
               <p>Requested: {sessionSettings.simulationStart} → <strong>{sessionSettings.simulationEnd}</strong> (exclusive). Requested coverage is not computed coverage.</p>
               <p>{interactive.baseline.stale || interactive.baseline.pending ? (interactive.baseline.pending ? "Updating · retained values are not the current forecast." : "Out of date — not current") : householdForecast && householdForecast.status !== "unavailable" ? `Engine status: ${householdForecast.status}. Computed through ${householdForecast.reachedThrough ?? "unavailable"} (exclusive).` : "No supported forecast is available yet."}</p>
-              <p>As of {sessionSettings.asOf}; data cutoff {sessionSettings.dataCutoff}. No observed account history is included. Future tax law uses an explicitly accepted nominal carry-forward scenario; benefits, withdrawals and property appreciation are not assumed.</p>
+              <p>As of {sessionSettings.asOf}; data cutoff {sessionSettings.dataCutoff}. No observed account history is included. {lawAccepted ? "Current law is projected nominally. Future law is assumed." : "Projected current law is off."} Benefits and withdrawals require separate elections.</p>
               {draft.modelId === "90000000-0000-4000-8000-000000000001" && <details><summary>Synthetic example scope</summary><p>Recorded bank cash, workplace and taxable holdings, a home at recorded cost and a funded fixed mortgage. Retirement spending uses recorded cash. Salary begins {String(objectEntries(draft, "Income")[0]?.start_date ?? "not recorded")}; no earlier paycheck is assumed. Philadelphia payroll elections and annual filing assumptions are explicitly synthetic. Retirement: {getPersonalRetirementPlans(draft).map(plan => `${plan.label} · ${plan.date}`).join("; ")}.</p></details>}
               {newPlanStarters && <button data-context-route onClick={() => navigateFromOverview("Plan", "Assumptions")}>Review optional starting points</button>}
               {(!interactive.available || setupChangesPending || settingsProblem) && <button data-context-route onClick={() => settingsProblem ? openForecastDates() : openForecastSetup(setupMissing[0])}>{settingsProblem ? "Review forecast dates" : "Review setup"}</button>}
@@ -1506,6 +1507,11 @@ export function PersonalFinanceApp() {
             />
             </>
           )}
+          {primary === "Plan" && subnav === "Assumptions" && <PlanningAssumptions key={replacementIdentity} model={draft} apply={updateCanonicalModel}
+            edit={(objectType, objectId) => setEntityRepair({ objectType, objectId, field: "", token: randomId() })}
+            route={section => navigate(section === "Spending" ? "Money" : section === "Investments & retirement" ? "Net Worth" : "Plan", section)}
+            law={lawAccepted} starters={newPlanStarters} dismiss={() => setNewPlanStarters(false)} />}
+          {primary === "Money" && subnav === "Income" && <IncomeProjectionSummary model={draft} change={openAssumptions} />}
           {EDITORS[subnav] &&
             !(primary === "Net Worth" && subnav === "Debt") && (
               <div id={subnav === "Investments & retirement" ? "investment-sources" : undefined}>
@@ -1529,10 +1535,6 @@ export function PersonalFinanceApp() {
               </div>
             )}
           {primary === "Money" && subnav === "Income" && <><IncomeReceivingAccount draft={draft} value={cashFlowExecutionAccountId} onChange={setCashFlowExecutionAccountId} /><PaycheckAuthoring draft={draft} setDraft={updateCanonicalModel} /><AnnualFactsOwner draft={draft} owner="income" /></>}
-          {primary === "Plan" && subnav === "Assumptions" && <PlanningAssumptions key={replacementIdentity} model={draft} apply={updateCanonicalModel}
-            edit={(objectType, objectId) => setEntityRepair({ objectType, objectId, field: "", token: randomId() })}
-            route={section => navigate(section === "Spending" ? "Money" : section === "Investments & retirement" ? "Net Worth" : "Plan", section)}
-            law={lawAccepted} starters={newPlanStarters} dismiss={() => setNewPlanStarters(false)} />}
           {primary === "Settings" && subnav === "Household & People" && <AnnualFactsOwner draft={draft} owner="people" />}
           {primary === "Money" && subnav === "Spending" && <MonthlyEvidence draft={draft} forecast={householdForecast} mode="spending" />}
           {primary === "Net Worth" && subnav === "Investments & retirement" && <>

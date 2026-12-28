@@ -426,10 +426,10 @@
     "income.payroll_calendar": {
       "default": "monthly scenario",
       "alternatives": "Existing contract or dated event",
-      "classification": "still true user input",
+      "classification": "optional override",
       "questions": [
-        1,
-        1
+        0,
+        0
       ],
       "visibility": "owner when applicable",
       "oracle": "u1bForecastReadiness.test.ts",
@@ -624,7 +624,7 @@
         0
       ],
       "visibility": "owner when applicable",
-      "oracle": "d1DomainMechanics.test.ts",
+      "oracle": "u1bForecastReadiness.test.ts",
       "journey": "personal-mvp.spec.ts"
     },
     "investment.purchase": {
@@ -649,7 +649,7 @@
       ],
       "visibility": "on request",
       "oracle": "d1ContributionExecution.test.ts",
-      "journey": "personal-mvp.spec.ts"
+      "journey": "planning-assumptions.spec.ts"
     },
     "employer.plan_terms": {
       "default": "unknown",
@@ -784,7 +784,7 @@
       "journey": "personal-mvp.spec.ts"
     },
     "life.retirement": {
-      "default": "age 65 working adult proposal",
+      "default": "age 65 for an eligible new working adult",
       "alternatives": "Other date, dismiss or explicit event",
       "classification": "optional override",
       "questions": [
@@ -834,26 +834,26 @@
     "plan.assumption_index": {
       "default": "six months reserve goal",
       "alternatives": "Custom months or omit, no transfer",
-      "classification": "calculated",
+      "classification": "optional override",
       "questions": [
-        0,
+        1,
         0
       ],
       "visibility": "result and owner link",
-      "oracle": "u1bForecastReadiness.test.ts",
-      "journey": "personal-mvp.spec.ts"
+      "oracle": "scenarioPlanning.test.ts",
+      "journey": "planning-assumptions.spec.ts"
     },
     "tax.rules": {
       "default": "project current law nominally in new scenario",
       "alternatives": "Disable or use authoritative covered years",
-      "classification": "still true user input",
+      "classification": "optional override",
       "questions": [
         1,
         0
       ],
       "visibility": "owner when applicable",
       "oracle": "u1AnnualFilingStatus.test.ts",
-      "journey": "personal-mvp.spec.ts"
+      "journey": "planning-assumptions.spec.ts"
     },
     "tax.withholding": {
       "default": "unknown",
@@ -1529,8 +1529,8 @@
       0
     ],
     "method": [
-      "optional override",
-      1,
+      "optional override on new payroll",
+      0,
       0
     ],
     "excess": [
@@ -1539,16 +1539,14 @@
       0
     ],
     "payrollSalary": [
-      "still true user input",
+      "calculated when only one compatible gross salary",
       1,
-      0,
-      "sole compatible salary only"
+      0
     ],
     "taxYear": [
-      "calculated",
-      1,
+      "optional override on new payroll",
       0,
-      "initial forecast year, historical scope remains explicit"
+      0
     ],
     "age": [
       "calculated",
@@ -1562,23 +1560,32 @@
       "only for aligned original terms"
     ],
     "setupHorizon": [
-      "still true user input",
+      "still true user input without DOB",
       1,
-      1,
-      "no DOB at guided setup"
+      1
     ],
     "planKey": [
-      "still true user input",
+      "still true user input for a new sponsor",
       1,
       1
     ],
     "payrollRate": [
-      "still true user input",
+      "still true user input when elected",
       1,
       1
     ],
     "payrollAmount": [
+      "still true user input for fixed amount",
+      1,
+      1
+    ],
+    "setupStart": [
       "still true user input",
+      1,
+      1
+    ],
+    "owner_id": [
+      "still true user input for ambiguous ownership",
       1,
       1
     ]
@@ -2398,5 +2405,53 @@
         "view"
       ]
     ]
-  }
+  },
+  "scriptedJourneys": [
+    {
+      "scenario": "New plan, one monthly salary, one eligible fund, one recurring expense and an explicitly chosen time horizon",
+      "script": "e2e/planning-assumptions.spec.ts",
+      "before": [
+        "setupName",
+        "setupIncome",
+        "setupCash",
+        "setupAsset",
+        "setupDebt",
+        "setupSpending",
+        "setupStart",
+        "setupHorizon",
+        "wage growth",
+        "spending growth",
+        "generic return",
+        "reserve months",
+        "projected law"
+      ],
+      "after": [
+        "setupName",
+        "setupIncome",
+        "setupCash",
+        "setupAsset",
+        "setupDebt",
+        "setupSpending",
+        "setupStart",
+        "setupHorizon"
+      ],
+      "qualification": "Same modeled settings. Before, a user had to opt into each proposal for its effect. Navigation and separate missing source facts excluded."
+    },
+    {
+      "scenario": "Roth payroll from an existing holding with one compatible gross salary, 2026 and 2027, with independent prerequisites met",
+      "script": "test/scenarioPlanning.test.ts",
+      "before": [
+        "payrollSalary",
+        "planKey",
+        "payrollRate",
+        "2026 plan compensation",
+        "2027 plan compensation"
+      ],
+      "after": [
+        "planKey",
+        "payrollRate"
+      ],
+      "qualification": "Two years of the same employer plan. Counts are manual value decisions. No new election until explicit Save. Existing plans still require a modeling choice."
+    }
+  ]
 }
