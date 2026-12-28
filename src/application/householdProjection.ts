@@ -1,3 +1,4 @@
+import { modeledPlanPolicies } from "./planCompensation.js";
 import { ValidationError, createPerformanceSession, type PerformanceObserver, type PerformanceSession, type ValidationIssue } from "../diagnostics/index.js";
 import { contributionCapacityReadModel } from "./compiler/contributionReadModel.js";
 import { mortgageFundingContext } from "./compiler/mortgageFundingPresentation.js";
@@ -441,7 +442,10 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
     simulationEnd: template.simulationEnd, baseCurrency: template.baseCurrency,
   } });
-  return { ...executable, cashFlowInput: { ...executable.cashFlowInput, incomes: executable.cashFlowInput.incomes.map(stream => {
+  const resolvePolicy = modeledPlanPolicies(model, executable.cashFlowInput);
+  return { ...executable, cashFlowInput: { ...executable.cashFlowInput, incomes: executable.cashFlowInput.incomes.map(income => {
+    const stream = income.payrollContributions?.length ? { ...income, payrollContributions: income.payrollContributions.map(allocation =>
+      ({ ...allocation, policy: resolvePolicy(allocation.policy) })) } : income;
     const binding = readModeledIncomeBinding(stream.modeledPayroll);
     if (binding === undefined) return stream;
     const bank = executable.reconciledOpeningState.accounts[stream.depositAccountId]!;

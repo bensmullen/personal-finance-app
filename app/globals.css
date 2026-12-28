@@ -753,3 +753,24 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 .field-shell .local-failure { font-size: .875rem; }
 .field-shell .local-failure .recovery-row p { flex-basis: 100%; }
 .field-shell .local-failure button { background: transparent; border: none; color: #155f58; text-decoration: underline; padding: .25rem; min-height: 44px; }
+
+.planning-assumptions { min-width: 0; max-width: 100%; overflow-wrap: anywhere; container-type: inline-size; }
+.planning-assumptions :is(h3,h4) { margin: 1.25rem 0 .5rem; }
+.planning-assumptions :is(fieldset,form,section) { min-inline-size: 0; max-width: 100%; }
+.planning-assumptions fieldset { border: 1px solid #a9bcb6; border-radius: .8rem; padding: 1rem; margin: .75rem 0; }
+.planning-assumptions legend { max-width: 100%; font-weight: 600; }
+.planning-assumptions :is(button,select,input) { max-width: 100%; min-width: 0; min-height: 44px; white-space: normal; }
+.planning-assumptions button { margin: .25rem .3rem .25rem 0; }
+.planning-assumptions input[type=checkbox] { width: 1.2rem; vertical-align: middle; }
+.planning-assumptions table { width: 100%; min-width: 0; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.planning-assumptions caption { text-align: left; font-weight: 600; padding: .7rem 0; }
+.planning-assumptions :is(th,td) { white-space: normal; text-align: left; padding: .6rem .25rem; vertical-align: top; }
+.planning-assumptions th:first-child { width: 18%; }
+.planning-assumptions td button { display: block; }
+@container (max-width: 35rem) {
+  .planning-assumptions :is(table,tbody,tr,th,td,caption) { display: block; width: auto; }
+  .planning-assumptions th:first-child { width: auto; }
+  .planning-assumptions thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .planning-assumptions tr { border-top: 1px solid #a9bcb6; padding-block: .65rem; }
+  .planning-assumptions :is(th,td) { padding: .15rem 0; }
+}

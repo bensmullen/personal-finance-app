@@ -6,6 +6,7 @@ import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
 import { useContext, useEffect, useRef, useState } from "react";
 import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPersonalPurchasePlans, getPayrollContributionPlans, type getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
+import { attachPlanningRate } from "../src/application/forecastSetup.js";
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
 import { PercentageInput } from "./forecast/PercentageInput.js";
 import { GuidedFields } from "./authoring/GuidedFields.js";
@@ -283,6 +284,7 @@ function ObjectEditor({
         initial[name] = value;
       }
     }
+    if (type === "Income") Object.assign(initial, { frequency: "monthly", gross_or_net: "gross", income_type: "salary" });
     if (type === "Investment" && accountId) initial.account_id = accountId;
     setCreating(true);
     setCreationError("");
@@ -304,7 +306,7 @@ function ObjectEditor({
     }
     try {
       const id = objectId(type, editing);
-      const next = addPersonalObject(draft, type, id, editing);
+      const next = attachPlanningRate(addPersonalObject(draft, type, id, editing), type, id, () => crypto.randomUUID());
       setDraft(treasury ? completeTreasuryOpening(next, id, String(editing.statementLot ?? ""), String(editing.statementValue ?? "")) : applyQuote(next, id));
       close();
     }

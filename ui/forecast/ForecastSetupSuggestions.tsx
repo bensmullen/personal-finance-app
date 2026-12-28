@@ -2,9 +2,9 @@ import { EditorFailure } from "../authoring/LocalFailure.js";
 import { useState } from "react";
 import type { PersonalDraft, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { age90Horizon } from "../../src/application/forecastReadiness.js";
-import { acceptPlanningStarters, currentPlan, replaceCurrentPlanHorizon, type PlanningStarters } from "../../src/application/forecastSetup.js";
+import { starterValues, reviseStarters, currentPlan, replaceCurrentPlanHorizon, type PlanningStarters } from "../../src/application/forecastSetup.js";
 import { objects } from "../../src/application/compiler/shared.js";
-import { percentageToRate } from "../entityPresentation.js";
+import { percentageToRate, rateToPercentage } from "../entityPresentation.js";
 import { FieldShell } from "../authoring/FieldShell.js";
 import { financialField, entityField } from "../authoring/fieldContract.js";
 
@@ -35,15 +35,17 @@ export function ForecastSetupSuggestions({ model, settings, apply }: { model: Pe
 }
 
 export function PlanningStartingPoints({ model, apply, dismiss }: { model: PersonalDraft; apply: (model: PersonalDraft) => void; dismiss: () => void }) {
-  const [values, setValues] = useState({ inflation: "2.5", wages: "3", portfolio: "5", reserveMonths: "6" });
+  const saved = starterValues(model);
+  const [values, setValues] = useState({ inflation: rateToPercentage(saved.inflation), wages: rateToPercentage(saved.wages),
+    portfolio: rateToPercentage(saved.portfolio), reserveMonths: saved.reserveMonths ?? "" });
   const [omitted, setOmitted] = useState<string[]>([]), [error, setError] = useState("");
   return <section className="panel starting-points" aria-label="Optional planning starting points"><h2>Planning starting points</h2>
-    <p>Suggested starting point — edit or dismiss. Apply once for this new plan. Existing sourced assumptions and contract-specific links take priority.</p>
-    {([ ["inflation", "Nominal expense growth", "% annually"], ["wages", "Wage growth", "% annually"], ["portfolio", "Generic portfolio return", "% annually"], ["reserveMonths", "Essential-expense reserve goal", "months; goal only, no cash transfer"] ] as const).filter(([key]) => !omitted.includes(key)).map(([key, label, unit]) => <div key={key}><FieldShell fieldKey="value" presentation={{ ...entityField("value", "Assumption", undefined, true, values[key], key === "reserveMonths" ? "months" : "effective annual rate", undefined, ({ inflation: "inflation", wages: "salary_growth", portfolio: "market_return", reserveMonths: "other" })[key])!, label, unit, format: key === "reserveMonths" ? "integer" : "percent", source: "Optional new-plan proposal; requires explicit acceptance" }}><input aria-label={label} value={values[key]} onChange={event => setValues(previous => ({ ...previous, [key]: event.target.value }))} /></FieldShell><small>Suggested starting point — edit or dismiss · {unit}</small><button type="button" onClick={() => setOmitted(previous => [...previous, key])}>Dismiss {label.toLowerCase()}</button></div>)}
+    <p>Modeled assumptions for linked sources. Changes affect every source sharing that rate. Dismiss a preset to remove its modeled effect.</p>
+    {([ ["inflation", "Nominal expense growth", "% annually"], ["wages", "Wage growth", "% annually"], ["portfolio", "Generic portfolio return", "% annually"], ["reserveMonths", "Essential-expense reserve goal", "months; goal only, no cash transfer"] ] as const).filter(([key, value]) => !omitted.includes(key) && !!value).map(([key, label, unit]) => <div key={key}><FieldShell fieldKey="value" presentation={{ ...entityField("value", "Assumption", undefined, true, values[key], key === "reserveMonths" ? "months" : "effective annual rate", undefined, ({ inflation: "inflation", wages: "salary_growth", portfolio: "market_return", reserveMonths: "other" })[key])!, label, unit, format: key === "reserveMonths" ? "integer" : "percent", source: "Current Plan modeled assumption" }}><input aria-label={label} value={values[key]} onChange={event => setValues(previous => ({ ...previous, [key]: event.target.value }))} /></FieldShell><small>Scenario only · {unit}</small><button type="button" onClick={() => setOmitted(previous => [...previous, key])}>Dismiss {label.toLowerCase()}</button></div>)}
     <button type="button" onClick={() => { try {
-      const accepted: PlanningStarters = Object.fromEntries(Object.entries(values).filter(([key]) => !omitted.includes(key)).map(([key, value]) => [key, key === "reserveMonths" ? value : percentageToRate(value)]));
-      apply(acceptPlanningStarters(model, accepted, () => crypto.randomUUID())); dismiss();
+      const accepted: PlanningStarters = Object.fromEntries(Object.entries(values).filter(([key, value]) => !omitted.includes(key) && !!value).map(([key, value]) => [key, key === "reserveMonths" ? value : percentageToRate(value)]));
+      apply(reviseStarters(model, accepted, () => crypto.randomUUID())); dismiss();
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Review the suggested values."); } }}>Apply accepted starting points</button>
-    <button type="button" onClick={dismiss}>Dismiss all starting points</button>{error && <EditorFailure site="plan-start" operation="Plan starting values" problem={error} action="Review plan starting values" />}
+    <button type="button" onClick={dismiss}>Cancel</button>{error && <EditorFailure site="plan-start" operation="Plan starting values" problem={error} action="Review plan starting values" />}
   </section>;
 }
