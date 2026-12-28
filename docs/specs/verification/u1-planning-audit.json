@@ -1,0 +1,2457 @@
+{
+  "version": 1,
+  "join": "Family key joins u1-fact-ownership.json for scope, upstream dependencies, canonical authority, formula and write owner. Entity variants use entityFieldOwner. Operation subtypes join authored_domain_operation_kinds and ui_fact_bindings. Question fields are conditional unions, not simultaneous prompts.",
+  "measurement": "Questions count explicit value decisions per applicable scope on the new scenario default path. A missing source needs one answer per independent field, a known same-scope source needs none. Counts are scripted expectations, not user research. Optional elections are counted only if begun. UI controls inherit their family unless specified below.",
+  "authority": "Scenario defaults never supply an observed fact, election, prior usage, published rule or payment. Unsupported or conflicting evidence cannot supply a calculated value.",
+  "families": {
+    "plan.draw_schedule": {
+      "default": "none",
+      "alternatives": "Explicit once or monthly cash draw",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "account",
+        "date",
+        "amount",
+        "withholding",
+        "bank",
+        "repeat",
+        "end"
+      ]
+    },
+    "plan.premium_schedule": {
+      "default": "none",
+      "alternatives": "Explicit once or monthly budget",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "amount",
+        "bank",
+        "date",
+        "repeat",
+        "end"
+      ]
+    },
+    "plan.social_request": {
+      "default": "none",
+      "alternatives": "Own, spousal or survivor claim for review",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "kind",
+        "worker",
+        "date",
+        "start",
+        "amount",
+        "quoted",
+        "dollars",
+        "withholding",
+        "deduction"
+      ]
+    },
+    "plan.pension_request": {
+      "default": "none",
+      "alternatives": "Single or joint, leave unknown if undecided",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "sponsor",
+        "form",
+        "date",
+        "survivor",
+        "amount",
+        "quoted",
+        "dollars",
+        "withholding"
+      ]
+    },
+    "plan.withdrawal_request": {
+      "default": "none",
+      "alternatives": "Explicit liquid distribution request",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "account",
+        "date",
+        "amount",
+        "bank",
+        "withholding"
+      ]
+    },
+    "plan.workplace_request": {
+      "default": "none",
+      "alternatives": "Employee or employer, evidenced plan family",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "account",
+        "family",
+        "payer",
+        "salary",
+        "date",
+        "amount",
+        "sponsor",
+        "position"
+      ]
+    },
+    "plan.ira_request": {
+      "default": "none",
+      "alternatives": "Basis, contribution, conversion or rollover",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "kind",
+        "person",
+        "date",
+        "amount",
+        "account",
+        "bank",
+        "destination"
+      ]
+    },
+    "plan.education_request": {
+      "default": "none",
+      "alternatives": "Qualified, institution, nonqualified, Roth or transfer",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "account",
+        "beneficiary",
+        "kind",
+        "expense",
+        "destination",
+        "bank",
+        "date",
+        "amount"
+      ]
+    },
+    "plan.treasury_request": {
+      "default": "none",
+      "alternatives": "TIPS or Series EE terms and dated action",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "holding",
+        "kind",
+        "date",
+        "bank",
+        "recognized"
+      ]
+    },
+    "debt.fixed_loan_schedule": {
+      "default": "reuse maturity",
+      "alternatives": "Original term and optional extra principal",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "loan",
+        "date",
+        "count",
+        "bank",
+        "priority",
+        "amount",
+        "extraDate"
+      ]
+    },
+    "plan.debt_request": {
+      "default": "none",
+      "alternatives": "Statement, scheduled payment, extra or draw",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "loan",
+        "kind",
+        "date",
+        "bank",
+        "amount",
+        "priority"
+      ]
+    },
+    "plan.coverage_request": {
+      "default": "none",
+      "alternatives": "Payroll or bank premium request",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "route",
+        "bank",
+        "salary",
+        "date",
+        "end",
+        "amount",
+        "provider",
+        "employer",
+        "insured"
+      ]
+    },
+    "plan.medicare_request": {
+      "default": "none",
+      "alternatives": "Decline, enrolled or unknown",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "date",
+        "kind",
+        "part",
+        "amount",
+        "route",
+        "bank"
+      ]
+    },
+    "plan.fsa_request": {
+      "default": "none",
+      "alternatives": "Decline, elect or claim",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "planningRequests.test.ts",
+      "journey": "planning-goals.spec.ts",
+      "questionsByKey": [
+        "person",
+        "kind",
+        "date",
+        "salary",
+        "amount",
+        "employer",
+        "expense",
+        "bank"
+      ]
+    },
+    "household.membership": {
+      "default": "unknown",
+      "alternatives": "Recorded household and membership",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "person.identity": {
+      "default": "unknown",
+      "alternatives": "Named person and employment status",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1FactResolution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "person.birthdate": {
+      "default": "unknown",
+      "alternatives": "Recorded calendar date",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1FactResolution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "person.age_year_end": {
+      "default": "calculated",
+      "alternatives": "Repair birth date",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "u1FactResolution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "person.residence": {
+      "default": "unknown",
+      "alternatives": "Recorded jurisdiction and dated move",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1FactResolution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "tax.filing_status": {
+      "default": "unknown",
+      "alternatives": "Scoped filing evidence or explicit annual assumption",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "health.coverage": {
+      "default": "unknown",
+      "alternatives": "Dated eligibility and family allocation",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.employer": {
+      "default": "unknown",
+      "alternatives": "Name and exact employment binding",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.pay_contract": {
+      "default": "monthly gross scenario",
+      "alternatives": "Actual contract, supported dated job change",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.growth": {
+      "default": "3% effective annual",
+      "alternatives": "Zero, signed custom or temporary pay override",
+      "classification": "optional override",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "scenarioPlanning.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "income.payroll_calendar": {
+      "default": "monthly scenario",
+      "alternatives": "Existing contract or dated event",
+      "classification": "optional override",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.receiving_bank": {
+      "default": "reuse authorized",
+      "alternatives": "Named eligible execution bank",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.annual_pay": {
+      "default": "calculated",
+      "alternatives": "Monthly replacement in one year or return to calculated",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "scenarioPlanning.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "income.prior_sponsor_wages": {
+      "default": "unknown",
+      "alternatives": "Complete same-employer prior-year evidence",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.ira_compensation": {
+      "default": "unknown",
+      "alternatives": "Qualified compensation or annual worksheet",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "tax.roth_magi": {
+      "default": "unknown",
+      "alternatives": "Roth-specific worksheet",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "tax.deduction_magi": {
+      "default": "unknown",
+      "alternatives": "Deduction worksheet and plan coverage",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "income.retirement_end": {
+      "default": "reuse dated end",
+      "alternatives": "Linked retirement or independent contract end",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "spend.recurring": {
+      "default": "unknown",
+      "alternatives": "Recorded amount and period",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "spend.inflation": {
+      "default": "2.5% effective annual",
+      "alternatives": "Zero or custom linked rate",
+      "classification": "optional override",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "spend.funding": {
+      "default": "reuse authorized",
+      "alternatives": "Named eligible payment bank",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "bank.cash_account": {
+      "default": "unknown",
+      "alternatives": "Recorded dated opening cash",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "bank.interest": {
+      "default": "no added interest",
+      "alternatives": "Recorded rate and credit convention",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.account": {
+      "default": "unknown",
+      "alternatives": "Recorded account and wrapper",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.holding": {
+      "default": "unknown",
+      "alternatives": "Recorded instrument, lots, basis and subtype terms",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.valuation": {
+      "default": "calculated when compatible",
+      "alternatives": "Qualified valuation or matching price",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.return": {
+      "default": "5% effective annual generic fund only",
+      "alternatives": "Zero or custom linked holding return",
+      "classification": "optional override",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.purchase": {
+      "default": "none",
+      "alternatives": "One time or monthly with explicit bank",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1ContributionExecution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.payroll": {
+      "default": "none",
+      "alternatives": "Percent method on start, fixed or confirmed employer match",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1ContributionExecution.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "employer.plan_terms": {
+      "default": "unknown",
+      "alternatives": "Dated evidence for Roth or match",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "employer.eligible_pay": {
+      "default": "base salary only in new scenario",
+      "alternatives": "Linked bonus, commission, overtime, custom subset or verified annual only",
+      "classification": "calculated",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "scenarioPlanning.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "investment.past_usage": {
+      "default": "unknown",
+      "alternatives": "Source-confirmed history including explicit zero",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "d1ContributionExecution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.annual_eligibility": {
+      "default": "calculated, reject excess",
+      "alternatives": "Auto-cap with known limit",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "d1ContributionExecution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.contribution_projection": {
+      "default": "calculated by year",
+      "alternatives": "Evidenced annual facts or incomplete",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "d1ContributionExecution.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "debt.mortgage_contract": {
+      "default": "unknown",
+      "alternatives": "Contract and independent current balance",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "d1MortgageLifecycle.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "debt.mortgage_schedule": {
+      "default": "calculated when aligned",
+      "alternatives": "Enter original remaining term where necessary",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "d1MortgageLifecycle.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "debt.mortgage_funding": {
+      "default": "reuse authorized",
+      "alternatives": "Explicit eligible account and order",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "d1MortgageLifecycle.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "debt.extra_refinance": {
+      "default": "none",
+      "alternatives": "Extra principal or refinance event",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1MortgageLifecycle.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "property.asset": {
+      "default": "unknown",
+      "alternatives": "Sourced cost and owner",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "property.valuation": {
+      "default": "flat supported value",
+      "alternatives": "Dated valuation if supported",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "life.retirement": {
+      "default": "age 65 for an eligible new working adult",
+      "alternatives": "Other date, dismiss or explicit event",
+      "classification": "optional override",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "plan.horizon": {
+      "default": "age 90 selected adult proposal",
+      "alternatives": "Custom age or explicit dates",
+      "classification": "optional override",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "plan.projection_year": {
+      "default": "calculated",
+      "alternatives": "Select display year only",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "plan.forecast_options": {
+      "default": "monthly deterministic",
+      "alternatives": "Explicit funding order for contention",
+      "classification": "still true user input",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "plan.assumption_index": {
+      "default": "six months reserve goal",
+      "alternatives": "Custom months or omit, no transfer",
+      "classification": "optional override",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "scenarioPlanning.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "tax.rules": {
+      "default": "project current law nominally in new scenario",
+      "alternatives": "Disable or use authoritative covered years",
+      "classification": "optional override",
+      "questions": [
+        1,
+        0
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "planning-assumptions.spec.ts"
+    },
+    "tax.withholding": {
+      "default": "unknown",
+      "alternatives": "Actual paycheck evidence only",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "tax.settlement": {
+      "default": "unknown",
+      "alternatives": "Explicit route, date and permission",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1AnnualFilingStatus.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "money.paycheck_view": {
+      "default": "calculated",
+      "alternatives": "Select available period",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "u1MonthlyMoney.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "money.networth": {
+      "default": "calculated",
+      "alternatives": "Select available period",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "u1MonthlyMoney.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.sale": {
+      "default": "none",
+      "alternatives": "Dated sale, specific lots and settlement",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.option_exercise": {
+      "default": "none",
+      "alternatives": "Linked option, contracts and cash source",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.income_distribution": {
+      "default": "none",
+      "alternatives": "Dated qualified or ordinary dividend or interest",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.dividend_reinvestment": {
+      "default": "none",
+      "alternatives": "Single linked reinvestment",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.retirement_conversion": {
+      "default": "none",
+      "alternatives": "Explicit same-plan Roth conversion",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.retirement_rollover": {
+      "default": "none",
+      "alternatives": "Direct or mixed with linked destinations",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "investment.indirect_rollover": {
+      "default": "none",
+      "alternatives": "Linked receipt and deposit events",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "d1DomainMechanics.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "insurance.term_life_policy": {
+      "default": "unknown",
+      "alternatives": "Sourced parties and dates",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1InsuranceOwnership.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "insurance.term_life_premium": {
+      "default": "unknown",
+      "alternatives": "Contracted premium and payment account",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1InsuranceOwnership.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "insurance.term_life_benefit": {
+      "default": "unknown",
+      "alternatives": "Contract face amount and deposit account",
+      "classification": "source-only blocker",
+      "questions": [
+        1,
+        1
+      ],
+      "visibility": "owner when applicable",
+      "oracle": "u1InsuranceOwnership.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "life.death_event": {
+      "default": "none",
+      "alternatives": "Explicit dated stress case",
+      "classification": "still true user input",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "on request",
+      "oracle": "u1bForecastReadiness.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    },
+    "insurance.benefit_payout": {
+      "default": "calculated only if triggered",
+      "alternatives": "Review coverage and scheduled event",
+      "classification": "calculated",
+      "questions": [
+        0,
+        0
+      ],
+      "visibility": "result and owner link",
+      "oracle": "u1InsuranceOwnership.test.ts",
+      "journey": "personal-mvp.spec.ts"
+    }
+  },
+  "workflow": {
+    "setupName": "household.membership",
+    "household_type": "household.membership",
+    "formation_date": "household.membership",
+    "members": "household.membership",
+    "owner_id": "person.identity",
+    "first_name": "person.identity",
+    "last_name": "person.identity",
+    "household_id": "person.identity",
+    "employment_status": "person.identity",
+    "date_of_birth": "person.birthdate",
+    "age": "person.age_year_end",
+    "primary_jurisdiction": "person.residence",
+    "residence_jurisdiction": "person.residence",
+    "filing_status": "tax.filing_status",
+    "filingStatus": "tax.filing_status",
+    "livesWithSpouse": "tax.filing_status",
+    "rothMagi": "tax.roth_magi",
+    "deductionMagi": "tax.deduction_magi",
+    "covered": "tax.deduction_magi",
+    "spouseCovered": "tax.deduction_magi",
+    "hsaFullYearEligible": "health.coverage",
+    "hsaCoverage": "health.coverage",
+    "hsaFamilyAllocation": "health.coverage",
+    "taxableCompensation": "income.ira_compensation",
+    "priorYearSponsorWages": "income.prior_sponsor_wages",
+    "salaryOverride": "income.annual_pay",
+    "overrideReason": "income.annual_pay",
+    "setupIncome": "income.pay_contract",
+    "gross_or_net": "income.pay_contract",
+    "income_type": "income.pay_contract",
+    "cashAccount": "income.receiving_bank",
+    "setupSpending": "spend.recurring",
+    "essentiality": "spend.recurring",
+    "payment_account_id": "spend.funding",
+    "setupCash": "bank.cash_account",
+    "quantity": "investment.holding",
+    "price": "investment.holding",
+    "investment_type": "investment.holding",
+    "symbol": "investment.holding",
+    "acquisition_date": "investment.holding",
+    "tax_treatment": "investment.holding",
+    "account_id": "investment.holding",
+    "instrument_subtype": "investment.holding",
+    "face_value": "investment.holding",
+    "coupon_rate": "investment.holding",
+    "crediting_frequency": "investment.holding",
+    "funding_account_id": "investment.holding",
+    "settlement_account_id": "investment.holding",
+    "underlying_investment_id": "investment.holding",
+    "strike_price": "investment.holding",
+    "expiration_date": "investment.holding",
+    "contract_multiplier": "investment.holding",
+    "lotHolding": "investment.holding",
+    "lotDate": "investment.holding",
+    "lotUnits": "investment.holding",
+    "lotBasis": "investment.holding",
+    "unvested": "investment.holding",
+    "market_value": "investment.valuation",
+    "return": "investment.return",
+    "purchaseInvestment": "investment.purchase",
+    "purchaseFunding": "investment.purchase",
+    "purchaseAmount": "investment.purchase",
+    "purchaseDate": "investment.purchase",
+    "purchaseFrequency": "investment.purchase",
+    "purchaseOrder": "investment.purchase",
+    "payrollDestination": "investment.payroll",
+    "payrollSalary": "investment.payroll",
+    "character": "investment.payroll",
+    "method": "investment.payroll",
+    "payrollAmount": "investment.payroll",
+    "payrollRate": "investment.payroll",
+    "matchCap": "investment.payroll",
+    "payrollPriority": "investment.payroll",
+    "vested": "investment.payroll",
+    "vestDate": "investment.payroll",
+    "forfeitDate": "investment.payroll",
+    "excess": "investment.annual_eligibility",
+    "taxYear": "investment.annual_eligibility",
+    "annualFacts": "investment.contribution_projection",
+    "historicalHolding": "investment.past_usage",
+    "ytdDate": "investment.past_usage",
+    "ytdTotal": "investment.past_usage",
+    "ytdOrdinary": "investment.past_usage",
+    "ytdConfirmed": "investment.past_usage",
+    "planKey": "employer.plan_terms",
+    "planHasRoth": "employer.plan_terms",
+    "eligiblePlanCompensation": "employer.eligible_pay",
+    "payPolicy": "employer.eligible_pay",
+    "payComponent": "employer.eligible_pay",
+    "payYear": "employer.eligible_pay",
+    "payYearOnly": "employer.eligible_pay",
+    "totalPayments": "debt.mortgage_contract",
+    "setupDebt": "debt.mortgage_contract",
+    "principal": "debt.mortgage_contract",
+    "current_balance": "debt.mortgage_contract",
+    "interest_rate": "debt.mortgage_contract",
+    "origination_date": "debt.mortgage_contract",
+    "rate_type": "debt.mortgage_contract",
+    "payment_frequency": "debt.mortgage_contract",
+    "maturity_date": "debt.mortgage_contract",
+    "collateral_id": "debt.mortgage_contract",
+    "paymentAnchor": "debt.mortgage_funding",
+    "mortgageFunding": "debt.mortgage_funding",
+    "settlementPriority": "debt.mortgage_funding",
+    "extra_payment": "debt.extra_refinance",
+    "setupAsset": "property.asset",
+    "asset_type": "property.asset",
+    "acquisition_cost": "property.asset",
+    "liquidity_class": "property.asset",
+    "valuation_method": "property.valuation",
+    "retirementIncome": "life.retirement",
+    "retirementDate": "life.retirement",
+    "setupStart": "plan.horizon",
+    "setupHorizon": "plan.horizon",
+    "planStart": "plan.horizon",
+    "planEnd": "plan.horizon",
+    "simulationStart": "plan.horizon",
+    "simulationEnd": "plan.horizon",
+    "horizon": "plan.horizon",
+    "timestep": "plan.horizon",
+    "enabled": "plan.horizon",
+    "baseCurrency": "plan.forecast_options",
+    "asOf": "plan.forecast_options",
+    "dataCutoff": "plan.forecast_options",
+    "cashOrder": "plan.forecast_options",
+    "investmentOwner": "plan.forecast_options",
+    "debtOwner": "plan.forecast_options",
+    "taxPayment": "tax.settlement",
+    "taxRefund": "tax.settlement",
+    "taxDate": "tax.settlement",
+    "taxPriority": "tax.settlement",
+    "taxConfirm": "tax.settlement",
+    "moneyMonth": "money.paycheck_view"
+  },
+  "entityFields": {
+    "Household": [
+      "name",
+      "household_type",
+      "formation_date",
+      "members",
+      "primary_jurisdiction"
+    ],
+    "Person": [
+      "first_name",
+      "last_name",
+      "date_of_birth",
+      "household_id",
+      "employment_status",
+      "residence_jurisdiction"
+    ],
+    "Account": [
+      "name",
+      "account_type",
+      "owner_id",
+      "institution",
+      "currency",
+      "opening_date",
+      "opening_balance",
+      "liquidity_class",
+      "tax_treatment",
+      "interest_rate",
+      "interest_convention",
+      "first_credit_date"
+    ],
+    "Income": [
+      "owner_id",
+      "income_type",
+      "source",
+      "amount",
+      "frequency",
+      "start_date",
+      "end_date",
+      "tax_character",
+      "gross_or_net"
+    ],
+    "Expense": [
+      "owner_id",
+      "category",
+      "amount",
+      "frequency",
+      "start_date",
+      "end_date",
+      "essentiality",
+      "payment_account_id"
+    ],
+    "Asset": [
+      "name",
+      "asset_type",
+      "owner_id",
+      "account_id",
+      "acquisition_date",
+      "acquisition_cost",
+      "valuation_method",
+      "liquidity_class"
+    ],
+    "Liability": [
+      "name",
+      "liability_type",
+      "owner_id",
+      "principal",
+      "current_balance",
+      "interest_rate",
+      "rate_type",
+      "payment_frequency",
+      "extra_payment",
+      "origination_date",
+      "maturity_date",
+      "collateral_id",
+      "tax_treatment"
+    ],
+    "Investment": [
+      "account_id",
+      "investment_type",
+      "symbol",
+      "quantity",
+      "tax_treatment",
+      "instrument_subtype",
+      "acquisition_date",
+      "cost_basis",
+      "after_tax_basis",
+      "face_value",
+      "maturity_date",
+      "coupon_rate",
+      "interest_convention",
+      "crediting_frequency",
+      "first_credit_date",
+      "settlement_account_id",
+      "funding_account_id",
+      "underlying_investment_id",
+      "strike_price",
+      "expiration_date",
+      "contract_multiplier"
+    ],
+    "Assumption": [
+      "name",
+      "category",
+      "value",
+      "unit",
+      "start_date",
+      "end_date",
+      "source",
+      "scenario_id"
+    ],
+    "Scenario": [
+      "name",
+      "description",
+      "start_date",
+      "end_date",
+      "timestep",
+      "enabled"
+    ]
+  },
+  "fieldContract": [
+    "termOwner",
+    "termInsured",
+    "termBeneficiary",
+    "termPremiumBank",
+    "termBenefitBank",
+    "termPremium",
+    "termBenefit",
+    "termStart",
+    "termEnd",
+    "deathPolicy",
+    "deathPlan",
+    "deathDate",
+    "deathEnabled",
+    "moneyMonth",
+    "setupName",
+    "setupIncome",
+    "setupCash",
+    "setupAsset",
+    "setupDebt",
+    "setupSpending",
+    "setupHorizon",
+    "setupStart",
+    "operation",
+    "operationDate",
+    "operationMortgage",
+    "operationAmount",
+    "operationOrder",
+    "operationHolding",
+    "operationFunding",
+    "operationUnits",
+    "operationAcceptance",
+    "operationDestination",
+    "samePlan",
+    "rothDestination",
+    "linkedDistribution",
+    "replacementCash",
+    "dividendCharacter",
+    "specificLot",
+    "lotHolding",
+    "lotDate",
+    "lotUnits",
+    "lotBasis",
+    "historicalHolding",
+    "ytdDate",
+    "ytdTotal",
+    "ytdOrdinary",
+    "ytdConfirmed",
+    "gross_or_net",
+    "tax_character",
+    "tax_treatment",
+    "rate_type",
+    "valuation_method",
+    "liquidity_class",
+    "filing_status",
+    "members",
+    "interest_convention",
+    "first_credit_date",
+    "instrument_subtype",
+    "face_value",
+    "coupon_rate",
+    "crediting_frequency",
+    "funding_account_id",
+    "settlement_account_id",
+    "underlying_investment_id",
+    "strike_price",
+    "expiration_date",
+    "contract_multiplier",
+    "name",
+    "first_name",
+    "last_name",
+    "date_of_birth",
+    "household_type",
+    "formation_date",
+    "household_id",
+    "employment_status",
+    "scenario_id",
+    "timestep",
+    "owner_id",
+    "primary_jurisdiction",
+    "residence_jurisdiction",
+    "source",
+    "income_type",
+    "amount",
+    "frequency",
+    "start_date",
+    "end_date",
+    "category",
+    "essentiality",
+    "payment_account_id",
+    "account_type",
+    "institution",
+    "opening_balance",
+    "currency",
+    "opening_date",
+    "asset_type",
+    "acquisition_date",
+    "acquisition_cost",
+    "liability_type",
+    "principal",
+    "current_balance",
+    "interest_rate",
+    "payment_frequency",
+    "extra_payment",
+    "origination_date",
+    "maturity_date",
+    "collateral_id",
+    "investment_type",
+    "account_id",
+    "symbol",
+    "quantity",
+    "price",
+    "market_value",
+    "cost_basis",
+    "after_tax_basis",
+    "value",
+    "unit",
+    "description",
+    "enabled",
+    "return",
+    "cashAccount",
+    "investmentOwner",
+    "debtOwner",
+    "paymentAnchor",
+    "totalPayments",
+    "mortgageFunding",
+    "settlementPriority",
+    "planStart",
+    "planEnd",
+    "simulationStart",
+    "simulationEnd",
+    "baseCurrency",
+    "asOf",
+    "dataCutoff",
+    "cashOrder",
+    "horizon",
+    "purchaseInvestment",
+    "purchaseFunding",
+    "purchaseAmount",
+    "purchaseDate",
+    "purchaseFrequency",
+    "purchaseOrder",
+    "age",
+    "taxableCompensation",
+    "filingStatus",
+    "rothMagi",
+    "deductionMagi",
+    "covered",
+    "spouseCovered",
+    "livesWithSpouse",
+    "excess",
+    "annualFacts",
+    "payrollDestination",
+    "payrollSalary",
+    "character",
+    "method",
+    "payrollAmount",
+    "payrollRate",
+    "matchCap",
+    "payrollPriority",
+    "salaryOverride",
+    "overrideReason",
+    "payYear",
+    "payYearOnly",
+    "payPolicy",
+    "payComponent",
+    "planKey",
+    "vested",
+    "unvested",
+    "vestDate",
+    "forfeitDate",
+    "taxYear",
+    "eligiblePlanCompensation",
+    "planHasRoth",
+    "priorYearSponsorWages",
+    "hsaFullYearEligible",
+    "hsaCoverage",
+    "hsaFamilyAllocation",
+    "taxPayment",
+    "taxRefund",
+    "taxDate",
+    "taxPriority",
+    "taxConfirm",
+    "retirementIncome",
+    "retirementDate"
+  ],
+  "fieldExceptions": {
+    "annualFacts": [
+      "removed",
+      1,
+      0
+    ],
+    "eligiblePlanCompensation": [
+      "optional override",
+      1,
+      0
+    ],
+    "salaryOverride": [
+      "optional override",
+      0,
+      0
+    ],
+    "overrideReason": [
+      "optional override",
+      0,
+      0
+    ],
+    "payPolicy": [
+      "optional override",
+      0,
+      0
+    ],
+    "payComponent": [
+      "optional override",
+      0,
+      0
+    ],
+    "payYearOnly": [
+      "optional override",
+      0,
+      0
+    ],
+    "payYear": [
+      "calculated",
+      0,
+      0
+    ],
+    "method": [
+      "optional override on new payroll",
+      0,
+      0
+    ],
+    "excess": [
+      "optional override",
+      0,
+      0
+    ],
+    "payrollSalary": [
+      "calculated when only one compatible gross salary",
+      1,
+      0
+    ],
+    "taxYear": [
+      "optional override on new payroll",
+      0,
+      0
+    ],
+    "age": [
+      "calculated",
+      0,
+      0
+    ],
+    "totalPayments": [
+      "calculated",
+      0,
+      0,
+      "only for aligned original terms"
+    ],
+    "setupHorizon": [
+      "still true user input without DOB",
+      1,
+      1
+    ],
+    "planKey": [
+      "still true user input for a new sponsor",
+      1,
+      1
+    ],
+    "payrollRate": [
+      "still true user input when elected",
+      1,
+      1
+    ],
+    "payrollAmount": [
+      "still true user input for fixed amount",
+      1,
+      1
+    ],
+    "setupStart": [
+      "still true user input",
+      1,
+      1
+    ],
+    "owner_id": [
+      "still true user input for ambiguous ownership",
+      1,
+      1
+    ]
+  },
+  "context": {
+    "entity": "entityFields × entityFieldOwner including account type and assumption category",
+    "annual": "annualFieldOwners by field, year and legal scope",
+    "request": "questionsByKey per requestFamily",
+    "operation": "operationBindings by OPERATION_OWNERS and registry subtype",
+    "term": "TERM_BINDINGS per policy",
+    "setup": "setupFieldKeys by wizard step",
+    "control": "FieldShell and PercentageInput inherit caller",
+    "scenario": "scenario-specific assumption for the selected income, spending or investment owner",
+    "view": "period or result selection only",
+    "technical": "import, lookup, provider selection or execution metadata, no financial writer"
+  },
+  "controls": {
+    "ui/EntityEditor.tsx": [
+      [
+        "PercentageInput",
+        "\"Projected annual return\"",
+        "investment.return"
+      ],
+      [
+        "input",
+        "{quote}",
+        "investment.valuation"
+      ],
+      [
+        "input",
+        "{String(editing[key] ?? \"\")}",
+        "investment.holding"
+      ],
+      [
+        "select",
+        "{label}",
+        "entity"
+      ],
+      [
+        "input",
+        "{label}",
+        "entity"
+      ],
+      [
+        "select",
+        "{label}",
+        "entity"
+      ],
+      [
+        "select",
+        "{label}",
+        "entity"
+      ],
+      [
+        "select",
+        "{label}",
+        "entity"
+      ],
+      [
+        "PercentageInput",
+        "{label}",
+        "entity"
+      ],
+      [
+        "input",
+        "{label}",
+        "entity"
+      ]
+    ],
+    "ui/PersonalFinanceApp.tsx": [
+      [
+        "input",
+        "{publishedAlternativeId}",
+        "technical"
+      ],
+      [
+        "FinancialInput",
+        "{setupFieldKeys[current.field]}",
+        "setup"
+      ],
+      [
+        "FinancialInput",
+        "\"setupStart\"",
+        "plan.horizon"
+      ],
+      [
+        "select",
+        "\"Liability window starting\"",
+        "view"
+      ],
+      [
+        "select",
+        "\"Mortgage\"",
+        "view"
+      ],
+      [
+        "select",
+        "\"Forecast scope\"",
+        "technical"
+      ],
+      [
+        "input",
+        "{settings.asOf}",
+        "technical"
+      ],
+      [
+        "input",
+        "{`${settings.simulationStart}",
+        "technical"
+      ],
+      [
+        "select",
+        "{ownerId}",
+        "plan.forecast_options"
+      ],
+      [
+        "select",
+        "{liabilityConfig.ownerId}",
+        "plan.forecast_options"
+      ],
+      [
+        "input",
+        "{profile.paymentAnchor}",
+        "debt.mortgage_funding"
+      ],
+      [
+        "input",
+        "{profile.totalPayments}",
+        "debt.mortgage_contract"
+      ],
+      [
+        "select",
+        "\"Mortgage payment account\"",
+        "debt.mortgage_funding"
+      ],
+      [
+        "input",
+        "{profile.settlementPriority}",
+        "debt.mortgage_funding"
+      ],
+      [
+        "select",
+        "\"Income receiving account\"",
+        "income.receiving_bank"
+      ],
+      [
+        "select",
+        "{incomeId}",
+        "tax.withholding"
+      ],
+      [
+        "select",
+        "{accountId}",
+        "tax.withholding"
+      ],
+      [
+        "select",
+        "{jurisdiction}",
+        "tax.withholding"
+      ],
+      [
+        "input",
+        "{start}",
+        "tax.withholding"
+      ],
+      [
+        "input",
+        "{end}",
+        "tax.withholding"
+      ],
+      [
+        "select",
+        "{method}",
+        "tax.withholding"
+      ],
+      [
+        "input",
+        "{amount}",
+        "tax.withholding"
+      ],
+      [
+        "input",
+        "{provenance}",
+        "tax.withholding"
+      ],
+      [
+        "input",
+        "{confirmed}",
+        "tax.withholding"
+      ],
+      [
+        "select",
+        "\"Income target\"",
+        "income.growth"
+      ],
+      [
+        "select",
+        "\"Expense target\"",
+        "spend.inflation"
+      ],
+      [
+        "PercentageInput",
+        "\"Annual growth / return\"",
+        "scenario"
+      ],
+      [
+        "select",
+        "\"Major asset owner\"",
+        "property.asset"
+      ],
+      [
+        "input",
+        "\"Major asset name\"",
+        "property.asset"
+      ],
+      [
+        "input",
+        "\"Major asset value\"",
+        "property.valuation"
+      ],
+      [
+        "input",
+        "\"Major debt amount\"",
+        "debt.mortgage_contract"
+      ],
+      [
+        "PercentageInput",
+        "\"Major debt annual rate\"",
+        "debt.mortgage_contract"
+      ],
+      [
+        "input",
+        "\"Major debt payment anchor\"",
+        "debt.mortgage_contract"
+      ],
+      [
+        "input",
+        "\"Major debt total payments\"",
+        "debt.mortgage_contract"
+      ],
+      [
+        "select",
+        "\"Major debt funding account\"",
+        "debt.mortgage_funding"
+      ],
+      [
+        "input",
+        "\"Major debt settlement priority\"",
+        "debt.mortgage_funding"
+      ],
+      [
+        "select",
+        "\"Retirement plan\"",
+        "life.retirement"
+      ],
+      [
+        "input",
+        "\"New retirement date\"",
+        "life.retirement"
+      ],
+      [
+        "select",
+        "\"Investment target\"",
+        "investment.return"
+      ],
+      [
+        "select",
+        "\"Liability target\"",
+        "debt.extra_refinance"
+      ],
+      [
+        "input",
+        "\"Extra principal amount\"",
+        "debt.extra_refinance"
+      ],
+      [
+        "input",
+        "\"Extra principal date\"",
+        "debt.extra_refinance"
+      ],
+      [
+        "select",
+        "\"Extra principal funding account\"",
+        "debt.extra_refinance"
+      ],
+      [
+        "select",
+        "\"Funding scope\"",
+        "plan.forecast_options"
+      ],
+      [
+        "select",
+        "\"Funding target\"",
+        "plan.forecast_options"
+      ],
+      [
+        "select",
+        "\"Funding account to add\"",
+        "plan.forecast_options"
+      ],
+      [
+        "input",
+        "\"Base currency\"",
+        "technical"
+      ],
+      [
+        "input",
+        "{settings.asOf}",
+        "technical"
+      ],
+      [
+        "input",
+        "{settings.dataCutoff}",
+        "technical"
+      ],
+      [
+        "input",
+        "{settings.simulationStart}",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "{settings.simulationEnd}",
+        "plan.horizon"
+      ],
+      [
+        "select",
+        "\"Same-time cash-flow order\"",
+        "plan.forecast_options"
+      ],
+      [
+        "input",
+        "{ resolved.request ? `${resolved.request.months}",
+        "view"
+      ],
+      [
+        "input",
+        "\"Current plan start\"",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "\"Current plan end\"",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "\"Simulation start\"",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "\"Simulation end\"",
+        "plan.horizon"
+      ],
+      [
+        "select",
+        "\"Purchase investment\"",
+        "investment.purchase"
+      ],
+      [
+        "select",
+        "\"Purchase funding account\"",
+        "investment.purchase"
+      ],
+      [
+        "input",
+        "{amount}",
+        "investment.purchase"
+      ],
+      [
+        "input",
+        "{date}",
+        "investment.purchase"
+      ],
+      [
+        "select",
+        "\"Purchase frequency\"",
+        "investment.purchase"
+      ],
+      [
+        "input",
+        "{order}",
+        "investment.purchase"
+      ],
+      [
+        "select",
+        "\"Excess contribution policy\"",
+        "investment.annual_eligibility"
+      ],
+      [
+        "input",
+        "{fields[key] ?? \"\"}",
+        "annual"
+      ],
+      [
+        "select",
+        "{label}",
+        "annual"
+      ],
+      [
+        "select",
+        "\"Payroll destination\"",
+        "investment.payroll"
+      ],
+      [
+        "select",
+        "\"Payroll salary\"",
+        "investment.payroll"
+      ],
+      [
+        "select",
+        "\"Payroll contribution character\"",
+        "investment.payroll"
+      ],
+      [
+        "select",
+        "\"Payroll contribution method\"",
+        "investment.payroll"
+      ],
+      [
+        "input",
+        "\"Payroll contribution amount\"",
+        "investment.payroll"
+      ],
+      [
+        "PercentageInput",
+        "\"Payroll contribution rate\"",
+        "investment.payroll"
+      ],
+      [
+        "PercentageInput",
+        "\"Match compensation cap rate\"",
+        "investment.payroll"
+      ],
+      [
+        "input",
+        "{priority}",
+        "investment.payroll"
+      ],
+      [
+        "input",
+        "{planKey}",
+        "employer.plan_terms"
+      ],
+      [
+        "PercentageInput",
+        "\"Owned share of future employer contributions\"",
+        "investment.payroll"
+      ],
+      [
+        "input",
+        "\"Opening unvested employer units\"",
+        "investment.holding"
+      ],
+      [
+        "input",
+        "{vestDate}",
+        "investment.payroll"
+      ],
+      [
+        "input",
+        "{forfeitDate}",
+        "investment.payroll"
+      ],
+      [
+        "select",
+        "\"When a contribution exceeds the limit\"",
+        "investment.annual_eligibility"
+      ],
+      [
+        "input",
+        "{fields[key] ?? \"\"}",
+        "annual"
+      ],
+      [
+        "select",
+        "{fields[key] ?? \"\"}",
+        "annual"
+      ],
+      [
+        "select",
+        "\"Historical holding\"",
+        "investment.past_usage"
+      ],
+      [
+        "input",
+        "{planKey}",
+        "employer.plan_terms"
+      ],
+      [
+        "input",
+        "{date}",
+        "investment.past_usage"
+      ],
+      [
+        "input",
+        "{`${label}",
+        "investment.past_usage"
+      ],
+      [
+        "input",
+        "{`${label}",
+        "investment.past_usage"
+      ],
+      [
+        "input",
+        "{confirmed}",
+        "investment.past_usage"
+      ],
+      [
+        "FinancialInput",
+        "\"retirementDate\"",
+        "life.retirement"
+      ],
+      [
+        "select",
+        "{selected?.incomeId ?? \"\"}",
+        "life.retirement"
+      ],
+      [
+        "input",
+        "{date}",
+        "life.retirement"
+      ],
+      [
+        "input",
+        "{lawAccepted}",
+        "tax.rules"
+      ],
+      [
+        "select",
+        "\"Baseline retirement income\"",
+        "life.retirement"
+      ],
+      [
+        "select",
+        "\"Baseline canonical retirement event\"",
+        "life.retirement"
+      ],
+      [
+        "input",
+        "\"Baseline retirement date\"",
+        "life.retirement"
+      ],
+      [
+        "input",
+        "{publisherId}",
+        "technical"
+      ],
+      [
+        "input",
+        "{runId}",
+        "technical"
+      ],
+      [
+        "input",
+        "file",
+        "technical"
+      ],
+      [
+        "input",
+        "{lookup}",
+        "technical"
+      ]
+    ],
+    "ui/authoring/FieldShell.tsx": [
+      [
+        "input",
+        "{`Alternate date for ${field.label}",
+        "control"
+      ],
+      [
+        "select",
+        "{value}",
+        "control"
+      ],
+      [
+        "input",
+        "{value}",
+        "control"
+      ]
+    ],
+    "ui/authoring/FinancialFactEditors.tsx": [
+      [
+        "select",
+        "{meta.label}",
+        "annual"
+      ],
+      [
+        "input",
+        "{meta.label}",
+        "annual"
+      ],
+      [
+        "select",
+        "\"Annual facts person\"",
+        "annual"
+      ],
+      [
+        "input",
+        "\"Annual facts year\"",
+        "annual"
+      ],
+      [
+        "select",
+        "\"Annual facts employer plan\"",
+        "annual"
+      ]
+    ],
+    "ui/authoring/InsuranceSection.tsx": [
+      [
+        "select",
+        "{terms[key]}",
+        "term"
+      ],
+      [
+        "input",
+        "{terms[key]}",
+        "term"
+      ],
+      [
+        "select",
+        "{scenario}",
+        "life.death_event"
+      ],
+      [
+        "input",
+        "{date}",
+        "life.death_event"
+      ],
+      [
+        "input",
+        "{enabled}",
+        "life.death_event"
+      ]
+    ],
+    "ui/authoring/PlanningGoals.tsx": [
+      [
+        "select",
+        "{value}",
+        "request"
+      ],
+      [
+        "input",
+        "{value}",
+        "request"
+      ]
+    ],
+    "ui/forecast/DomainMechanicsPanel.tsx": [
+      [
+        "input",
+        "{label}",
+        "operation"
+      ],
+      [
+        "select",
+        "{label}",
+        "operation"
+      ],
+      [
+        "select",
+        "\"Activity type\"",
+        "operation"
+      ],
+      [
+        "PercentageInput",
+        "\"Replacement nominal annual rate\"",
+        "debt.extra_refinance"
+      ],
+      [
+        "input",
+        "{fields.acceptance === \"yes\"}",
+        "operation"
+      ],
+      [
+        "input",
+        "{fields.samePlan === \"yes\"}",
+        "investment.retirement_conversion"
+      ]
+    ],
+    "ui/forecast/ForecastSetupSuggestions.tsx": [
+      [
+        "input",
+        "{selected.includes(String(person.person_id))}",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "\"Target age\"",
+        "plan.horizon"
+      ],
+      [
+        "input",
+        "{label}",
+        "plan.assumption_index"
+      ]
+    ],
+    "ui/forecast/MonthlyMoneyPanel.tsx": [
+      [
+        "select",
+        "{`${mode}",
+        "view"
+      ]
+    ],
+    "ui/forecast/MortgageAmortization.tsx": [
+      [
+        "select",
+        "\"Selected liability month\"",
+        "view"
+      ],
+      [
+        "select",
+        "\"Selected mortgage month\"",
+        "view"
+      ]
+    ],
+    "ui/forecast/PercentageInput.tsx": [
+      [
+        "input",
+        "{label}",
+        "control"
+      ]
+    ],
+    "ui/forecast/PlanEffects.tsx": [
+      [
+        "select",
+        "{point?.periodStart.slice(0, 7) ?? \"\"}",
+        "view"
+      ]
+    ],
+    "ui/forecast/PlanningAssumptions.tsx": [
+      [
+        "input",
+        "\"monthly\"",
+        "income.annual_pay"
+      ],
+      [
+        "input",
+        "\"reason\"",
+        "income.annual_pay"
+      ],
+      [
+        "select",
+        "{policy}",
+        "employer.eligible_pay"
+      ],
+      [
+        "input",
+        "{links.includes(String(c.income_id))}",
+        "employer.eligible_pay"
+      ],
+      [
+        "input",
+        "{single}",
+        "employer.eligible_pay"
+      ],
+      [
+        "select",
+        "{year}",
+        "employer.eligible_pay"
+      ]
+    ],
+    "ui/forecast/RetirementIncomeChart.tsx": [
+      [
+        "select",
+        "{month.start}",
+        "view"
+      ],
+      [
+        "input",
+        "{adult.selected}",
+        "view"
+      ]
+    ],
+    "ui/forecast/TaxSettlementControls.tsx": [
+      [
+        "FinancialInput",
+        "\"taxPayment\"",
+        "tax.settlement"
+      ],
+      [
+        "FinancialInput",
+        "\"taxRefund\"",
+        "tax.settlement"
+      ],
+      [
+        "FinancialInput",
+        "\"taxDate\"",
+        "tax.settlement"
+      ],
+      [
+        "FinancialInput",
+        "\"taxPriority\"",
+        "tax.settlement"
+      ],
+      [
+        "input",
+        "{`Confirm ${item.jurisdiction}",
+        "tax.settlement"
+      ]
+    ],
+    "ui/forecast/charts/FinancialChart.tsx": [
+      [
+        "select",
+        "{granularity}",
+        "view"
+      ],
+      [
+        "select",
+        "{monthly.points[startIndex]?.periodStart ?? \"\"}",
+        "view"
+      ],
+      [
+        "select",
+        "{active?.periodStart ?? \"\"}",
+        "view"
+      ]
+    ]
+  },
+  "scriptedJourneys": [
+    {
+      "scenario": "New plan, one monthly salary, one eligible fund, one recurring expense and an explicitly chosen time horizon",
+      "script": "e2e/planning-assumptions.spec.ts",
+      "before": [
+        "setupName",
+        "setupIncome",
+        "setupCash",
+        "setupAsset",
+        "setupDebt",
+        "setupSpending",
+        "setupStart",
+        "setupHorizon",
+        "wage growth",
+        "spending growth",
+        "generic return",
+        "reserve months",
+        "projected law"
+      ],
+      "after": [
+        "setupName",
+        "setupIncome",
+        "setupCash",
+        "setupAsset",
+        "setupDebt",
+        "setupSpending",
+        "setupStart",
+        "setupHorizon"
+      ],
+      "qualification": "Same modeled settings. Before, a user had to opt into each proposal for its effect. Navigation and separate missing source facts excluded."
+    },
+    {
+      "scenario": "Roth payroll from an existing holding with one compatible gross salary, 2026 and 2027, with independent prerequisites met",
+      "script": "test/scenarioPlanning.test.ts",
+      "before": [
+        "payrollSalary",
+        "planKey",
+        "payrollRate",
+        "2026 plan compensation",
+        "2027 plan compensation"
+      ],
+      "after": [
+        "planKey",
+        "payrollRate"
+      ],
+      "qualification": "Two years of the same employer plan. Counts are manual value decisions. No new election until explicit Save. Existing plans still require a modeling choice."
+    }
+  ]
+}

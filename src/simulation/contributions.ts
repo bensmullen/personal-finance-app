@@ -20,6 +20,7 @@ export interface ContributionLimitBinding {
   readonly includedCharacters: readonly string[];
 }
 export interface ContributionPolicy {
+  readonly modeledPlanPay?: { readonly policy: string; readonly incomeIds: readonly string[] };
   readonly forecastLawPolicy?: "projected_current_law";
   readonly character: ContributionCharacter;
   readonly personId: string;
@@ -39,7 +40,7 @@ export interface SourceQualifiedContributionYear {
   readonly character: ContributionCharacter;
   readonly effectiveStart: string;
   readonly effectiveEnd: string;
-  readonly status: "known" | "missing" | "true_conflict";
+  readonly status: "known" | "modeled" | "missing" | "true_conflict";
   readonly facts: D1ContributionFacts;
   readonly sources: readonly { readonly id: string; readonly field: string; readonly ruleVersion: string; readonly provenance?: "observed" | "legacy_snapshot" | "commitment" | "calculated" | "assumption" }[];
   readonly problems: readonly string[];
@@ -99,6 +100,8 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
     return { id: domainId("tax-rule", contributionRuleIdAt(binding.ruleId, basePolicy, at)), kind: "annual_contribution_limit", target: binding.target, bucketKey: binding.bucketKey, includedCharacters: binding.includedCharacters,
       effectiveFrom: instant(`${policy.facts.taxYear}-01-01T00:00:00.000Z`), effectiveUntil: instant(`${policy.facts.taxYear + 1}-01-01T00:00:00.000Z`), calendarYear: policy.facts.taxYear, calendar: "utc", annualLimit: capacity.capacity,
       capacityFacts: { lawVersion: capacity.lawVersion, kind: binding.kind,
+        ...(policy.modeledPlanPay && policy.facts.taxYear === basePolicy.facts.taxYear && binding.kind === "401k_additions"
+          ? { planCompensationBasis: "modeled-pay/v1:" + policy.modeledPlanPay.policy, planIncomeIds: JSON.stringify(policy.modeledPlanPay.incomeIds) } : {}),
         ...(policy.facts.lawProjection === undefined ? {} : { provenance: policy.facts.lawProjection, baseRuleId: binding.ruleId, baseYear: "2026", projectedYear: String(policy.facts.taxYear), projectionPolicy: "nominal_statutory_law", annualFacts: basePolicy.facts.taxYear === policy.facts.taxYear ? "explicit_year_facts" : "source_qualified_year_facts",
           annualFactSources: JSON.stringify(basePolicy.annualFacts?.filter(row => row.year === policy.facts.taxYear && row.bucketKey === binding.bucketKey).flatMap(row => row.sources) ?? []) }),
         ...Object.fromEntries(Object.entries(policy.facts).filter(([, value]) => value !== undefined).map(([key, value]) => [key, typeof value === "boolean" ? value : value instanceof Money ? `${value.amount.toString()} ${value.currency.code}` : String(value)])) } };

@@ -1,3 +1,4 @@
+import { planning, payOverrides } from "../scenarioPlanning.js";
 import { createFundingPolicy, fundingPolicyId } from "../../funding/index.js";
 import { ValidationError } from "../../diagnostics/index.js";
 import { domainId } from "../../identity/index.js";
@@ -1838,6 +1839,20 @@ const compileCashFlowSources = (
     insufficientFundsBehavior: "unfunded",
   });
 
+  let assumptions: ReturnType<typeof planning>;
+  try {
+    assumptions = planning(model);
+    for (const row of assumptions?.overrides ?? []) {
+      const source = incomes.find(i => i.income_id === row.incomeId);
+      if (!source) return invalidResult("PAY_OVERRIDE_SOURCE_MISSING", "Remove the missing salary override in Planning assumptions.", "Income", row.incomeId);
+      try { payOverrides(model, source, assumptions); }
+      catch {
+        return invalidResult("PAY_OVERRIDE_STALE", "Salary changed. Review the affected year in Planning assumptions.", "Income", row.incomeId);
+      }
+    }
+  } catch (error) {
+    return invalidResult("PLANNING_ASSUMPTION_INVALID", error instanceof Error ? error.message : "Review Planning assumptions.", "Scenario", selected.id);
+  }
   const compiledIncomes: VerticalSlice2Input["incomes"][number][] = [];
   let payroll: ReturnType<typeof durablePayrollAllocations>;
   let payrollBalances: ReturnType<typeof payrollOpeningBalances>;
@@ -1882,6 +1897,7 @@ const compileCashFlowSources = (
           anchor: start,
           invalidDayPolicy: "skip",
         }),
+        ...payOverrides(model, stream, assumptions),
         growthRate: growth.value.rate,
         growthBaseAt: start,
         ...(activationEventId === undefined ? {} : { activationEventId }),

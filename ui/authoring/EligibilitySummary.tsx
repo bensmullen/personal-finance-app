@@ -1,4 +1,6 @@
 "use client";
+import { reviewPlanning } from "../../src/application/planningReview.js";
+import { planKey } from "../../src/application/planCompensation.js";
 import { getPersonalPurchasePlans, getPayrollContributionPlans, getHistoricalContributionScopes, type PersonalDraft } from "../../src/application/personalMvp.js";
 import { objectEntries, referenceLabel } from "../entityPresentation.js";
 import { financialField } from "./fieldContract.js";
@@ -12,9 +14,13 @@ export function EligibilitySummary({ draft, accountId, investmentId, review }: {
     const holdings = objectEntries(draft, "Investment");
     const rows = policies.filter(row => investmentId ? row.investmentId === investmentId : holdings.some(holding => holding.account_id === accountId && holding.investment_id === row.investmentId));
     if (!rows.length) return null;
+    const reviewModel = reviewPlanning(draft);
     const history = getHistoricalContributionScopes(draft);
     return <details className="financial-section"><summary>Saved annual eligibility</summary><p>Read-only annual facts from their named source editors; contribution schedules do not own separate copies.</p>{rows.map(row => <section key={`${row.kind}:${row.investmentId}`} aria-label={`Eligibility for ${referenceLabel(draft, "Investment", row.investmentId)}`}><strong>Future {row.policy.character.replaceAll("_", " ")} · {referenceLabel(draft, "Investment", row.investmentId)}</strong><p>{referenceLabel(draft, "Person", row.policy.personId)} · {row.policy.facts.taxYear} · {row.policy.limits.find(limit => limit.kind === "401k_additions")?.bucketKey.slice("401k_additions:".length) ?? "Personal annual allowance"}</p><dl>{Object.entries(factFields).filter(([key]) => applies(key, row.policy.character)).map(([key, field]) => {
       const value = row.policy.facts[key as keyof typeof row.policy.facts];
+      const group = key === "eligiblePlanCompensation" && reviewModel?.groups.find(g => g.personId === row.policy.personId && g.sponsorId === planKey(row.policy));
+      const planPay = group && reviewModel?.eligible(group, row.policy.facts.taxYear);
+      if (planPay && planPay.policy) return <div key={key}><dt>{financialField(field).label}</dt><dd>{planPay.amount} USD · Modeled assumption</dd></div>;
       return <div key={key}><dt>{financialField(field).label}</dt><dd>{value === undefined ? "Not recorded · capacity may need review" : typeof value === "object" ? `${value.amount.toString()} USD` : typeof value === "boolean" ? value ? "Yes" : "No" : String(value).replaceAll("_", " ")}</dd></div>;
     })}</dl>{history.filter(scope => scope.investmentId === row.investmentId).map(scope => <p key={scope.id}>Prior-history scope · {scope.policy.facts.taxYear}. Review Contributions already made this year in Investments & retirement. Different employers and years stay distinct.</p>)}{review && <button type="button" onClick={() => review(row.investmentId, row.kind)}>Review/edit eligibility for {referenceLabel(draft, "Investment", row.investmentId)}</button>}</section>)}</details>;
   } catch {

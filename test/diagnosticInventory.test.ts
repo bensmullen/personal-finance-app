@@ -25,7 +25,7 @@ test("notification owners and rule producers require an explicit inventory entry
     "authoring/LocalFailure", "authoring/PlanningGoals", "calm/CalmPresentation", "forecast/CashAllocation",
     "forecast/DomainMechanicsPanel", "forecast/ForecastSetupSuggestions", "forecast/HouseholdChart",
     "forecast/LoanSetupSuggestions", "forecast/MonthlyMoneyPanel", "forecast/MortgageAmortization",
-    "forecast/PlanEffects", "forecast/RetirementIncomeChart", "forecast/charts/FinancialChart", "forecast/details",
+    "forecast/PlanEffects", "forecast/PlanningAssumptions", "forecast/RetirementIncomeChart", "forecast/charts/FinancialChart", "forecast/details",
   ].map(path => "ui/" + path + ".tsx").sort());
   const producers = [], categories = new Set<string>();
   for (const file of sources("src",".ts")) {
@@ -103,9 +103,10 @@ const announcements: Record<string,Record<string,string>> = {
     "authoring/InsuranceSection": "discard-policy discard-event",
     "authoring/LocalFailure": "inline-repair",
     "authoring/PlanningGoals": "request-summary",
+    "forecast/PlanningAssumptions": "salary-override plan-pay assumption-source payroll-election",
   },
   status: {
-    "PersonalFinanceApp": "setup-stale model-notice investment-outlook forecast-lifecycle debt-balance mortgage-window forecast-boundary cash-trajectory standalone-stale standalone-cancel history-saved usage-scope usage-saved capacity provider-selection record-lookup trace-lookup",
+    "PersonalFinanceApp": "setup-stale model-notice investment-outlook forecast-lifecycle debt-balance mortgage-window forecast-boundary cash-trajectory standalone-stale standalone-cancel modeled-pay history-saved usage-scope usage-saved capacity provider-selection record-lookup trace-lookup",
     "authoring/ForecastHelp": "recovery-state undo-result",
     "authoring/PlanningGoals": "request-saved",
     "calm/CalmPresentation": "membership calculation-progress",

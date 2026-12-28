@@ -120,7 +120,7 @@ interface MonthlyStreamBase<Id extends IncomeId | ExpenseId> {
 }
 
 export interface RecurringIncomeStream extends MonthlyStreamBase<IncomeId>,
-  Pick<CurrentIncomeStream, "modeledPayroll" | "householdWageSource" | "employmentEvents" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
+  Pick<CurrentIncomeStream, "modeledMonthlyPay" | "modeledPayroll" | "householdWageSource" | "employmentEvents" | "payrollContributions" | "payrollWithholding" | "payrollTaxCreditAccountId"> {
   readonly depositAccountId: AccountId;
   readonly growthRate: Rate;
   readonly growthBaseAt: Instant;
@@ -713,8 +713,12 @@ const runVerticalSlice2Internal = <Metadata extends Partial<Pick<VerticalSlice2R
           const month = utcCalendarMonthDifference(stream.growthBaseAt, candidate.scheduledAt);
           const baseTraces = mergeTraceRefs(traces(`income:${stream.id}:base`, `income:${stream.id}:salary-growth-assumption`, `income:${stream.id}:growth:${month}`), stream.sourceTraceRefs)!;
           const growth = evaluatePrimitive({ primitiveId: "P08", input: { initial: stream.baseMonthlyAmount, rate: stream.growthRate }, parameters: { category: "recurring_occurrence_amount", timeBasis: growthTimeBasis(stream.growthRate, month) }, priorState: null, context: primitiveContext(request, stream.id, stream.primitiveIds.growth, candidate.scheduledAt, "income-growth", baseTraces) });
-          const recurrenceTraces = [...baseTraces, ...traces(`income:${stream.id}:recurrence`)];
-          const recurrence = evaluatePrimitive({ primitiveId: "P03", input: { amount: growth.output.value }, parameters: { schedule: stream.recurrence }, priorState: null, context: { ...primitiveContext(request, stream.id, stream.primitiveIds.recurrence, candidate.scheduledAt, "income-recognition", recurrenceTraces), period: targetPeriod } });
+          const override = stream.modeledMonthlyPay?.[candidate.scheduledAt.slice(0, 4)];
+          if (override !== undefined && (!stream.modeledPayroll || stream.householdWageSource))
+            invalidInput("Only modeled salary can be overridden", `incomes.${stream.id}`);
+          const effectivePay = override === undefined ? growth.output.value : new Money(decimal(override), request.input.baseCurrency);
+          const recurrenceTraces = [...baseTraces, ...(override === undefined ? [] : traces(`income:${stream.id}:modeled-override:${candidate.scheduledAt.slice(0, 4)}`)), ...traces(`income:${stream.id}:recurrence`)];
+          const recurrence = evaluatePrimitive({ primitiveId: "P03", input: { amount: effectivePay }, parameters: { schedule: stream.recurrence }, priorState: null, context: { ...primitiveContext(request, stream.id, stream.primitiveIds.recurrence, candidate.scheduledAt, "income-recognition", recurrenceTraces), period: targetPeriod } });
           const occurrence = recurrence.output.occurrences.find((value) => value.scheduledAt === candidate.scheduledAt)!;
           const amount = postedMoney(occurrence.value, request.input.baseCurrency);
           if (!amount.isPositive()) continue;

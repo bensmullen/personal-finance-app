@@ -1,6 +1,6 @@
 import { validatePersonalDraft, type PersonalDraft } from "./personalMvp.js";
 import type { PersonalHouseholdSessionExecutionConfiguration } from "./householdProjection.js";
-import { currentPlan } from "./forecastSetup.js";
+import { currentPlan } from "./scenarioPlanning.js";
 import { objects, utcDate } from "./compiler/shared.js";
 import { durablePayrollWithholding } from "./compiler/payrollWithholding.js";
 import { mortgageRemainingSchedule } from "./compiler/liabilities.js";

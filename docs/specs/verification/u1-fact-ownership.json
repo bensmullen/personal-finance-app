@@ -3,6 +3,7 @@
   "status": "normative architecture inventory; application implementation not yet complete",
   "source_of_truth_rule": "Exactly one normal-user write owner per scoped semantic fact. The canonical model/financial engine remains economic authority. Other pages only read and deep-link.",
   "scope_note": "Classify every rendered U1 normal/advanced field, including insurance, investment transactions and life-event operations, under its semantic family before release. New controls require controlled registry update.",
+  "planning_audit": "u1-planning-audit.json",
   "records": [
     {
       "id": "plan.draw_schedule",
@@ -367,7 +368,7 @@
       "read_only_surfaces": [
         "Plan → Assumptions"
       ],
-      "resolution_policy": "edit beside linked salary; other Assumptions view is read-only deep link",
+      "resolution_policy": "Edit the named linked rate beside salary. New plan presets in Planning assumptions update only their generated scenario rates. All other mirrors open the existing owner.",
       "delivery_gate": "U1"
     },
     {
@@ -422,7 +423,7 @@
         "Net Worth → Investments & retirement",
         "Taxes workspace (#102)"
       ],
-      "resolution_policy": "derive only for fully supported salary periods and basis; otherwise unknown/recorded evidence",
+      "resolution_policy": "P03/P08 scheduled gross, posted cents and effective events. A scenario override replaces active monthly pay only for its year. Unsupported periods or basis remain unknown.",
       "delivery_gate": "U1"
     },
     {
@@ -743,7 +744,7 @@
         "Money → Income",
         "Plan → Current Plan"
       ],
-      "resolution_policy": "not automatically gross salary unless confirmed plan defines entire modeled wage basis",
+      "resolution_policy": "Actual eligibility requires real same-scope plan evidence. Under PFA-UX-021 new scenarios model base salary only by default. An explicit component policy may replace this for the person, sponsor/plan and year. Prefer scoped evidence and reject conflicts. Forecast-only amounts never become actual pay or posting authority.",
       "delivery_gate": "U1"
     },
     {

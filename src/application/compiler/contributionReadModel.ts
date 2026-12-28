@@ -1,3 +1,7 @@
+import type { CompiledCashFlow } from "./cashFlow.js";
+import { reviewPlanning } from "../planningReview.js";
+import { planKey } from "../planCompensation.js";
+import { money } from "../../values/index.js";
 import { contributionYearEvidence, type ContributionOrigin } from "../../simulation/contributionEvidence.js";
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
 import type { AuthoritativeState } from "../../state/index.js";
@@ -11,6 +15,7 @@ import { historicalContributionScopes } from "./contributionHistoryScopes.js";
 
 export interface ContributionCapacityReadModel {
   readonly failure?: ReturnType<typeof contributionYearEvidence> & { readonly stage: "capacity" | "opening" };
+  readonly modeledCompensation?: boolean;
   readonly provenance?: "projected_current_law";
   readonly lawVersion?: string;
   readonly accountId: string; readonly year: number; readonly bucketIdentity: string; readonly categories: readonly string[];
@@ -18,9 +23,11 @@ export interface ContributionCapacityReadModel {
   readonly openingUsage?: string; readonly forecastUsage?: string;
 }
 /** Capacity uses the same law facts and committed ledger as execution, never the account balance. */
-export const contributionCapacityReadModel = (model: PortableModelEnvelope, state?: AuthoritativeState): readonly ContributionCapacityReadModel[] => {
+export const contributionCapacityReadModel = (model: PortableModelEnvelope, state?: AuthoritativeState, execution?: CompiledCashFlow["input"]): readonly ContributionCapacityReadModel[] => {
+  const effective = new Map(execution?.incomes.flatMap(i => (i.payrollContributions ?? []).map(a => [a.id, a.policy] as const)));
+  const review = !execution && !state ? reviewPlanning(model) : undefined;
   const plans = [...historicalContributionScopes(model).map(item => ({ ...item, accountId: "", origin: { positionId: item.investmentId, allocationId: item.id } })), ...durablePersonalPurchaseInstructions(model).flatMap(item => item.contribution === undefined ? [] : [{ accountId: String(item.contribution.limits.find(binding => binding.target.targetType === "account")?.target.targetId ?? ""), investmentId: item.investmentId, origin: { positionId: item.investmentId, fundingId: String(item.sourceCashAccountId) }, policy: item.contribution }]),
-    ...durablePayrollAllocations(model).map(item => ({ accountId: String(item.allocation.accountId), investmentId: String(item.allocation.positionId), origin: { positionId: String(item.allocation.positionId), allocationId: item.allocation.id, incomeId: item.incomeId }, policy: item.allocation.policy }))];
+    ...durablePayrollAllocations(model).map(item => ({ accountId: String(item.allocation.accountId), investmentId: String(item.allocation.positionId), origin: { positionId: String(item.allocation.positionId), allocationId: item.allocation.id, incomeId: item.incomeId }, policy: effective.get(item.allocation.id) ?? item.allocation.policy }))];
   const rows = new Map<string, ContributionCapacityReadModel>();
   let opening: AuthoritativeState["contributions"];
   let openingDiagnostic: OpeningUsageFailure | undefined;
@@ -35,7 +42,12 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
       ? { ...plan.origin, allocationId: investment.contribution_model_id } : plan.origin;
     for (const binding of plan.policy.limits.filter(item => item.includedCharacters.includes(plan.policy.character))) {
       const year = plan.policy.facts.taxYear, identity = `${binding.target.targetType}:${binding.target.targetId}:${binding.bucketKey}:${year}`;
-      const capacity = deriveD1ContributionCapacity(binding.kind, plan.policy.facts);
+      const group = binding.kind === "401k_additions" && "incomeId" in plan.origin && !plan.policy.facts.eligiblePlanCompensation
+        ? review?.groups.find(g => g.personId === plan.policy.personId && g.sponsorId === planKey(plan.policy)) : undefined;
+      const preview = group && review?.eligible(group, year);
+      const modeled = binding.kind === "401k_additions" && !!(plan.policy.modeledPlanPay || preview?.policy);
+      const capacity = deriveD1ContributionCapacity(binding.kind, preview?.policy
+        ? { ...plan.policy.facts, eligiblePlanCompensation: money(preview.amount) } : plan.policy.facts);
       const ledger = Object.values(state?.contributions ?? opening ?? {});
       const sum = (entries: typeof ledger) => entries.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === identity)).reduce((total, bucket) => total.plus(bucket.amount), Money.zero(USD));
       const used = sum(ledger), prior = sum(ledger.filter(entry => entry.source === "opening")), forecast = sum(ledger.filter(entry => entry.source !== "opening"));
@@ -50,7 +62,7 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
           ...(stage === "opening" ? openingDiagnostic?.relatedIds ?? [] : [])])] };
       };
       rows.set(`${accountId}:${identity}`, capacity.status === "incomplete" ? { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, failure: failure("capacity"), diagnostics: capacity.diagnostics }
-        : { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, annualLimit: capacity.capacity.amount.toString(), ...(!usageKnown || openingDiagnostic ? {} : { openingUsage: prior.amount.toString(), forecastUsage: forecast.amount.toString(), yearToDate: used.amount.toString(), remaining: used.compare(capacity.capacity) >= 0 ? "0" : capacity.capacity.minus(used).amount.toString() }), ...(!usageKnown || openingDiagnostic ? { failure: failure("opening"), diagnostics: [openingDiagnostic?.message.split(":")[0] ?? "OPENING_CONTRIBUTION_USAGE_REQUIRED"] } : { diagnostics: [] }) });
+        : { accountId, year, bucketIdentity: identity, ...(modeled ? { modeledCompensation: true } : {}), categories: binding.includedCharacters, annualLimit: capacity.capacity.amount.toString(), ...(!usageKnown || openingDiagnostic ? {} : { openingUsage: prior.amount.toString(), forecastUsage: forecast.amount.toString(), yearToDate: used.amount.toString(), remaining: used.compare(capacity.capacity) >= 0 ? "0" : capacity.capacity.minus(used).amount.toString() }), ...(!usageKnown || openingDiagnostic ? { failure: failure("opening"), diagnostics: [openingDiagnostic?.message.split(":")[0] ?? "OPENING_CONTRIBUTION_USAGE_REQUIRED"] } : { diagnostics: [] }) });
     }
   }
   for (const account of objects(model, "Account")) if (["traditional_ira", "roth_ira", "traditional_401k", "roth_401k", "hsa", "hsa_investment"].includes(String(account.account_type)) && ![...rows.values()].some(row => row.accountId === account.account_id)) {
@@ -67,6 +79,7 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
     const year = Number(entry.at.slice(0, 4));
     const used = projectedUsage.get(bucket.identity)!;
     rows.set(`${entry.accountId}:${bucket.identity}`, { accountId: entry.accountId, year, bucketIdentity: bucket.identity,
+      ...(String(bucket.facts?.annualFactSources).includes("modeled-pay/v1:") ? { modeledCompensation: true } : {}),
       categories: plans.flatMap(plan => plan.policy.limits).find(binding => `${binding.target.targetType}:${binding.target.targetId}:${binding.bucketKey}:${year}` === bucket.identity)?.includedCharacters ?? [entry.character],
       annualLimit: bucket.annualLimit.amount.toString(), openingUsage: "0", forecastUsage: used.amount.toString(), yearToDate: used.amount.toString(), remaining: used.compare(bucket.annualLimit) >= 0 ? "0" : bucket.annualLimit.minus(used).amount.toString(), diagnostics: [], provenance: "projected_current_law", lawVersion: String(bucket.facts.lawVersion) });
   }

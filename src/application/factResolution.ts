@@ -86,5 +86,5 @@ export function futureContributionFactBoundary(scope: FactScope, holdingId: stri
   return { semanticId: "investment.contribution_projection", scope, status: "unsupported", sources: [],
     dependencies: ["income.annual_pay", "employer.eligible_pay", "tax.roth_magi", "health.coverage"],
     repair: { owner: "Net Worth → Investments & retirement", entityType: "Investment", entityId: holdingId, field: "contribution_model_id" },
-    reason: "Year-by-year eligibility is not supported yet. Review supported-year results; salary growth cannot establish future eligible pay, tax income or health coverage." };
+    reason: "Review dated eligibility at the source. A modeled pay scenario can estimate 401(k) additions only. Salary growth cannot establish actual eligible pay, tax income or health coverage." };
 }

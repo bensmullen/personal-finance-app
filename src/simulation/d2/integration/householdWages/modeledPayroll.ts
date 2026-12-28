@@ -5,7 +5,7 @@ import { sha256 } from "../../../../rules/tax/t1b/contentIdentity.js";
 import { evaluatePrimitive, primitiveEvaluationContext } from "../../../../primitives/index.js";
 import { generatedOccurrenceKey } from "../../../../identity/index.js";
 import { instant, utcCalendarMonthDifference, utcMonthlyOccurrences, type Instant, type Period } from "../../../../time/index.js";
-import { Money, RateBasis, RoundingPolicy } from "../../../../values/index.js";
+import { Money, decimal, RateBasis, RoundingPolicy } from "../../../../values/index.js";
 import { failValidation, issueCodes } from "../../../../diagnostics/index.js";
 
 /** Portable address; neither source authentication nor a D2 original. */
@@ -119,7 +119,9 @@ export function modeledPayrollOccurrence(binding: ModeledPayrollOccurrence, bank
     priorState: null, context: primitiveEvaluationContext({ period: { start: context.simulationStart, end: context.simulationEnd },
       evaluationInstant: at, scenarioId: context.scenarioId, primitiveInstanceId: stream.primitiveIds.growth,
       economicTargetId: stream.id, semanticEffectType: "income-growth" }) });
-  const gross = new Money(evaluated.output.value.amount.round(RoundingPolicy.currency(context.baseCurrency.minorUnitScale, "half_up")), context.baseCurrency);
+  const override = stream.modeledMonthlyPay?.[at.slice(0, 4)];
+  if (override !== undefined && source.nonSalaryType !== undefined) reject();
+  const gross = new Money((override === undefined ? evaluated.output.value.amount : decimal(override)).round(RoundingPolicy.currency(context.baseCurrency.minorUnitScale, "half_up")), context.baseCurrency);
   if (!gross.equals(binding.gross) || binding.occurrenceId !== generatedOccurrenceKey({ scenarioId: context.scenarioId,
     primitiveInstanceId: stream.primitiveIds.recurrence, scheduledAt: at, semanticEffectType: "income-recognition", economicTargetId: stream.id })) reject();
   if (source.nonSalaryType !== undefined) return undefined;

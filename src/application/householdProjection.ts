@@ -1,3 +1,4 @@
+import { modeledPlanPolicies } from "./planCompensation.js";
 import { ValidationError, createPerformanceSession, type PerformanceObserver, type PerformanceSession, type ValidationIssue } from "../diagnostics/index.js";
 import { contributionCapacityReadModel } from "./compiler/contributionReadModel.js";
 import { mortgageFundingContext } from "./compiler/mortgageFundingPresentation.js";
@@ -441,7 +442,10 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
     simulationEnd: template.simulationEnd, baseCurrency: template.baseCurrency,
   } });
-  return { ...executable, cashFlowInput: { ...executable.cashFlowInput, incomes: executable.cashFlowInput.incomes.map(stream => {
+  const resolvePolicy = modeledPlanPolicies(model, executable.cashFlowInput);
+  return { ...executable, cashFlowInput: { ...executable.cashFlowInput, incomes: executable.cashFlowInput.incomes.map(income => {
+    const stream = income.payrollContributions?.length ? { ...income, payrollContributions: income.payrollContributions.map(allocation =>
+      ({ ...allocation, policy: resolvePolicy(allocation.policy) })) } : income;
     const binding = readModeledIncomeBinding(stream.modeledPayroll);
     if (binding === undefined) return stream;
     const bank = executable.reconciledOpeningState.accounts[stream.depositAccountId]!;
@@ -1101,6 +1105,7 @@ const toReadModel = (
   modeledPayroll?: ModeledPayrollReplayBasis,
   openingMode?: HouseholdProjectionCompilerRequest["openingMode"],
   observeSelection?: () => void,
+  executionCash?: CompiledHouseholdProjection["cashFlowInput"],
 ): PersonalHouseholdForecastReadModel => {
   const opening = deriveHouseholdClosingMetrics(
     compiled.reconciledOpeningState,
@@ -1282,7 +1287,7 @@ const toReadModel = (
     ),
     points: Object.freeze(points),
     ...(compiled.projectedLaw === undefined ? {} : { projectedLaw: compiled.projectedLaw }),
-    contributionCapacities: contributionCapacityReadModel(model, result.state),
+    contributionCapacities: contributionCapacityReadModel(model, result.state, executionCash),
     contingentPositions: Object.freeze(Object.values(result.state.contingentPositions ?? {}).map(entry => ({ positionId: String(entry.positionId), accountId: String(result.state.positions[entry.positionId]!.accountId), value: moneyDto(result.state.positions[entry.positionId]!.price.times(entry.quantity.amount)) }))),
     liquidityShortfalls: Object.freeze(
       points.flatMap((point) => point.liquidityShortfalls),
@@ -1485,6 +1490,7 @@ const executeInternal = (
         modeledPayroll,
         compiler.openingMode,
         observeSelection,
+        executable.cashFlowInput,
       )),
     };
   } catch (error) {

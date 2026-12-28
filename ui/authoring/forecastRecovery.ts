@@ -21,6 +21,7 @@ export type RecoveryAction =
   | { kind: "activity"; eventId: string; holdingId: string; field: string }
   | { kind: "schedule"; id: string; goal:"draw"|"premium"; field: string }
   | { kind: "review" }
+  | { kind: "assumptions" }
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
   | { kind: "filing"; personId: string; year: string }
@@ -71,6 +72,12 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
   const code = d.code ?? "";
   const category = d.category ?? "";
   const year = d.taxYear;
+  if (code === "PAY_OVERRIDE_STALE" || code === "PAY_OVERRIDE_SOURCE_MISSING")
+    return { group: fix, problem: code === "PAY_OVERRIDE_STALE" ? "The salary behind a pay override changed." : "The salary behind a pay override is missing.",
+      remedy: "Review the affected year and update or remove its override.", action: { kind: "assumptions" } };
+  if (code === "PLANNING_ASSUMPTION_INVALID")
+    return { group: fix, problem: "The saved planning configuration is invalid or duplicated.",
+      remedy: "Import the corrected plan with one set of assumptions.", action: { kind: "import" } };
   if (code === "RULE_INPUT_INVALID" || code === "CONTRIBUTION_LIMIT_APPLIED" || category === "contribution_annual_facts" && d.requirement)
     return ruleRecovery(d, draft);
   const tax = taxProblem(d);
