@@ -23,6 +23,8 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await expect(pane).toContainText("Base salary only");
     await expect(pane.getByLabel("Wage growth",{exact:true})).toHaveValue("3");
     await expect(pane.getByLabel("Nominal expense growth",{exact:true})).toHaveValue("2.5");
+    await pane.locator("tbody tr").first().evaluate(row => row.scrollIntoView({ block:"center" }));
+    await page.screenshot({path:info.outputPath("salary-viewport.png")});
     await page.screenshot({path:info.outputPath("defaults.png"),fullPage:true});
     await pane.screenshot({path:info.outputPath("assumptions-pane.png")});
     await info.attach("preselected controls", { body: await pane.ariaSnapshot(), contentType:"text/plain" });
@@ -40,7 +42,12 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await pane.getByRole("button",{name:"Save override",exact:true}).click();
     await expect(pane).toContainText("60,000 USD");
     await expect(pane).toContainText("Manually overridden");
+    const paySize = () => pane.locator("tbody td strong").first().evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+    const normal = await paySize();
     await page.addStyleTag({content:"html { font-size: 200% }"});
+    expect(await paySize()).toBeCloseTo(2 * normal);
+    await pane.locator("tbody tr").first().evaluate(row => row.scrollIntoView({ block:"center" }));
+    await page.screenshot({path:info.outputPath("override-viewport-200.png")});
     await page.screenshot({path:info.outputPath("override-200.png"),fullPage:true});
     await pane.locator("table").screenshot({path:info.outputPath("pay-200.png")});
     expect(await pane.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
@@ -86,7 +93,14 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await openFinancialSection(page,"Annual contribution allowance");
     const capacity = page.getByRole("region",{name:"Contribution capacity"});
     await expect(capacity.getByRole("row").filter({hasText:"24500"}).getByRole("cell").nth(4)).toHaveText("2716.71");
+    const combined = capacity.getByRole("row").filter({hasText:"Modeled plan pay"});
+    await expect(combined.getByRole("cell").nth(2)).toHaveText("54334.04");
+    await expect(combined.getByRole("cell").nth(6)).toHaveText("51617.33");
+    await combined.evaluate(row => row.scrollIntoView({ block:"center" }));
     await page.screenshot({path:info.outputPath("recovered-roth.png"),fullPage:true});
     await capacity.screenshot({path:info.outputPath("roth-capacity.png")});
+    if (width === 390) expect(await capacity.locator(".table-scroll").evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+    await combined.evaluate(row => row.scrollIntoView({ block:"center" }));
+    await page.screenshot({path:info.outputPath("combined-limit-viewport.png")});
   });
 });

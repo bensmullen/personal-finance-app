@@ -4000,8 +4000,27 @@ function ContributionCapacityPanel({ draft, forecast }: { draft: PersonalDraft; 
   }
   const context = { operation: "Annual contribution allowance", ...(currentForecast && currentForecast.status !== "unavailable"
     ? { request: baseline?.requestId, run: baseline?.submittedRunId, status: baseline?.lifecycle } : {}) };
-  return <section className="panel" aria-label="Contribution capacity"><h2>Annual contribution capacity</h2><p>Modeled YTD combines authoritative opening usage and committed forecast contributions across every account sharing a bucket.</p>
-    <div className="table-scroll"><table><thead><tr><th>Account / year</th><th>Shared categories</th><th>Annual USD limit</th><th>Opening YTD</th><th>Forecast usage</th><th>Modeled YTD</th><th>Remaining</th></tr></thead><tbody>{rows.map(row => <tr key={`${row.accountId}:${row.bucketIdentity}`}><td>{objectLabel("Account", objectEntries(draft, "Account").find(item => item.account_id === row.accountId) ?? {})} / {row.bucketIdentity === "unconfigured" ? "No year selected" : row.year}{row.modeledCompensation && <p>Modeled plan pay</p>}{row.provenance === "projected_current_law" && <p>Projected current law · {row.lawVersion}</p>}</td><td>{row.categories.map(value => value.replaceAll("_", " ")).join(", ")}</td><td>{row.annualLimit ?? "Incomplete"}{row.diagnostics.length > 0 && <CapacityFailure row={row} draft={draft} context={context} />}</td><td>{row.openingUsage ?? "Unknown"}</td><td>{row.forecastUsage ?? "Run plan"}</td><td>{row.yearToDate ?? "Incomplete"}</td><td>{row.remaining ?? "Incomplete"}</td></tr>)}</tbody></table></div>
+  const headings = ["Account / year", "Shared categories", "Annual USD limit", "Opening YTD", "Forecast usage", "Modeled YTD", "Remaining"] as const;
+  return <section className="panel annual-capacity" aria-label="Contribution capacity">
+    <h2>Annual contribution capacity</h2>
+    <p>Modeled YTD combines authoritative opening usage and committed forecast contributions across every account sharing a bucket.</p>
+    <div className="table-scroll"><table role="table" aria-label="Contribution limits and usage">
+      <thead role="rowgroup"><tr role="row">{headings.map(title => <th role="columnheader" scope="col" key={title}>{title}</th>)}</tr></thead>
+      <tbody role="rowgroup">{rows.map(row => <tr role="row" key={`${row.accountId}:${row.bucketIdentity}`}>
+        <td role="cell" data-heading={headings[0]}>{objectLabel("Account", objectEntries(draft, "Account").find(item => item.account_id === row.accountId) ?? {})} / {row.bucketIdentity === "unconfigured" ? "No year selected" : row.year}
+          {row.modeledCompensation && <p>Modeled plan pay</p>}
+          {row.provenance === "projected_current_law" && <p>Projected current law · {row.lawVersion}</p>}
+        </td>
+        <td role="cell" data-heading={headings[1]}>{row.categories.map(value => value.replaceAll("_", " ")).join(", ")}</td>
+        <td role="cell" data-heading={headings[2]}>{row.annualLimit ?? "Incomplete"}
+          {row.diagnostics.length > 0 && <CapacityFailure row={row} draft={draft} context={context} />}
+        </td>
+        <td role="cell" data-heading={headings[3]}>{row.openingUsage ?? "Unknown"}</td>
+        <td role="cell" data-heading={headings[4]}>{row.forecastUsage ?? "Run plan"}</td>
+        <td role="cell" data-heading={headings[5]}>{row.yearToDate ?? "Incomplete"}</td>
+        <td role="cell" data-heading={headings[6]}>{row.remaining ?? "Incomplete"}</td>
+      </tr>)}</tbody>
+    </table></div>
     {!currentForecast && forecast && <p>Forecast usage will appear when a forecast reflects the current plan. The limits and opening usage shown here use your current saved facts.</p>}
     {currentForecast && currentForecast.status !== "unavailable" && currentForecast.contingentPositions.map(item => <p key={item.positionId}>Unvested contingent plan value: {item.value.amount} {item.value.currency}; excluded from owned net worth.</p>)}
   </section>;

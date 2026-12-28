@@ -94,7 +94,7 @@ function GroupPolicy({ model, apply, group, review, year }: Editor & { group: Wo
     } catch { setError("Check this plan’s dates and employer group."); }
   }
   return <fieldset><legend>{label(model, group)} · {year}</legend>
-    <p>{pay ? <><strong>{usd(pay.amount)}</strong> · {pay.policy ? "Modeled assumption" : pay.status === "known" ? "Recorded annual fact" : "Confirmed annual assumption"}
+    <p>{dirty && <>Saved result · {planPayChoices[saved]} · </>}{pay ? <><strong>{usd(pay.amount)}</strong> · {pay.policy ? "Modeled assumption" : pay.status === "known" ? "Recorded annual fact" : "Confirmed annual assumption"}
       {pay.capacity && <> · Combined limit before usage {usd(pay.capacity)}{year > 2026 && " · Projected current law"}</>}</> :
       "Plan pay not established. Review salary links and annual sources."}</p>
     <FieldShell fieldKey="payPolicy"><select value={policy} onChange={e => {
@@ -159,11 +159,11 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
           <button type="button" onClick={() => edit("Income", id)}>Edit salary</button>
           {growth && <button type="button" onClick={() => edit("Assumption", String(growth.assumption_id))}>Edit growth</button>}
           {firstPay ? <><p>Calculated from {usd(String(source.amount))} monthly · {formatRate(firstPay.rate)} {firstPay.periodic ? "monthly" : "annual"} growth · from {String(source.start_date)}</p>
-            <table><caption>Projected annual salary · {name}</caption><thead><tr><th>Year</th><th>Gross pay</th><th>Scenario</th></tr></thead>
-              <tbody>{years.map((y, i) => {
+            <table role="table"><caption>Projected annual salary · {name}</caption><thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Year</th><th scope="col" role="columnheader">Gross pay</th><th scope="col" role="columnheader">Scenario</th></tr></thead>
+              <tbody role="rowgroup">{years.map((y, i) => {
                 const row = data[i]!;
-                return <tr key={y}><th scope="row">{y}</th><td><strong>{usd(row.amount)}</strong> · {row.count} {row.count === 1 ? "payment" : "payments"}</td>
-                  <td>{row.override ? <>Manually overridden · {row.override.reason} · Calculated {usd(row.original)}</> : "Calculated"}
+                return <tr role="row" key={y}><th role="rowheader" scope="row">{y}</th><td role="cell"><strong>{usd(row.amount)}</strong> · {row.count} {row.count === 1 ? "payment" : "payments"}</td>
+                  <td role="cell">{row.override ? <>Manually overridden · {row.override.reason} · Calculated {usd(row.original)}</> : "Calculated"}
                     {(row.count > 0 || row.override) && <Override law={law} incomeId={id} model={model} apply={apply} year={y} review={review} />}</td></tr>;
               })}</tbody></table></> : <><p>Gross projection unavailable. Check monthly gross pay, linked growth, dates and overrides.</p>
             {config?.overrides.filter(o => o.incomeId === id).map(o => <Override law={law} key={o.year} incomeId={id} model={model} apply={apply} year={o.year} review={review} />)}</>}

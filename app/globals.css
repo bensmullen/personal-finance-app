@@ -784,3 +784,19 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 .planning-assumptions td form { padding: .6rem; border-radius: .5rem; background: #f1f7f4; }
 .planning-assumptions td form button { padding-inline: .55rem; }
 .planning-assumptions td form button:first-of-type { color: white; background: #155f58; text-decoration: none; }
+/* Keep the monetary values and year labels responsive to text resizing. */
+.planning-assumptions table, .annual-capacity table { font-size: .9375rem; line-height: 1.45; }
+.planning-assumptions th, .annual-capacity th { font-size: .8125rem; color: #455c54; }
+.planning-assumptions :is(button,input,select,table), .annual-capacity table { scroll-margin-block: 7rem; }
+.planning-assumptions .starting-points > div > small { display: block; }
+.annual-capacity { min-width: 0; container-type: inline-size; }
+.annual-capacity :is(td,th) { white-space: normal; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+@container (max-width: 55rem) {
+  .annual-capacity :is(table,tbody,tr,td) { display: block; width: 100%; min-width: 0; }
+  .annual-capacity thead { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .annual-capacity tr { border-top: 2px solid #a9bcb6; padding-block: .7rem; }
+  .annual-capacity td { padding: .4rem 0; }
+  .annual-capacity td:first-child { font-weight: 600; }
+  .annual-capacity td p { margin: .15rem 0; }
+  .annual-capacity td::before { content: attr(data-heading) / ""; display: block; color: #455c54; font-size: .8125rem; }
+}
