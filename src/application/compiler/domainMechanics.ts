@@ -27,12 +27,20 @@ const date = (value: unknown, message: string): string => {
 };
 export interface DomainCompilerRequest { readonly baseCurrency: string; readonly asOf: string; readonly simulationStart: string; readonly simulationEnd: string; readonly executionOwnerId: string; readonly scenarioId?: string }
 export interface CompiledDomainMechanics { readonly openingState: AuthoritativeState; readonly input: DomainMechanicsInput; readonly participant: HouseholdKernelParticipant }
+export class OpeningLotError extends Error {
+  constructor(readonly field: "lotAcquired" | "lotQuantity" | "lotBasis" | "identity" | "holding", message: string) {
+    super(message);
+  }
+}
 export const authorOpeningInvestmentLot = (model: PortableModelEnvelope, investmentId: string, lot: DomainLot): PortableModelEnvelope => {
-  if (!UUID.test(lot.id) || !utcDate(lot.acquired) || !EXACT_DECIMAL.test(lot.quantity) || !decimal(lot.quantity).isPositive() || !EXACT_DECIMAL.test(lot.basis) || decimal(lot.basis).isNegative()) throw new Error("Enter a valid acquisition date, positive units and nonnegative exact lot basis.");
+  if (!UUID.test(lot.id)) throw new OpeningLotError("identity","The new lot identifier is invalid. Retry with a fresh identifier.");
+  if (!utcDate(lot.acquired)) throw new OpeningLotError("lotAcquired","Enter the purchase date from the lot record.");
+  if (!EXACT_DECIMAL.test(lot.quantity) || !decimal(lot.quantity).isPositive()) throw new OpeningLotError("lotQuantity","Enter positive opening units as an exact decimal.");
+  if (!EXACT_DECIMAL.test(lot.basis) || decimal(lot.basis).isNegative()) throw new OpeningLotError("lotBasis","Enter the exact nonnegative cost basis for this lot.");
   const investment = objects(model, "Investment").find(item => item.investment_id === investmentId);
-  if (!investment) throw new Error("Choose an investment for this opening lot.");
+  if (!investment) throw new OpeningLotError("holding","Choose an investment for this opening lot.");
   const prior = Array.isArray(investment.tax_lots) ? investment.tax_lots : [];
-  if (prior.some(item => record(item) && item.id === lot.id)) throw new Error("Opening lot identity already exists.");
+  if (prior.some(item => record(item) && item.id === lot.id)) throw new OpeningLotError("identity","Opening lot identity already exists. Retry with a fresh identifier.");
   return { ...model, objects: { ...model.objects, Investment: objects(model, "Investment").map(item => item === investment ? { ...item, tax_lots: [...prior, { ...lot }] } : item) } };
 };
 const accountKinds: Readonly<Record<string, AccountKind>> = { checking: "checking", savings: "savings", cash: "cash", taxable_brokerage: "brokerage", traditional_401k: "retirement", roth_401k: "retirement", traditional_ira: "retirement", roth_ira: "retirement", "403b": "retirement", "457b": "retirement" };

@@ -1,8 +1,8 @@
 import { readFileSync, readdirSync } from "node:fs";
 import { expect, test } from "vitest";
 import { createFlagshipHouseholdDraft } from "../src/application/personalMvp.js";
-import { validatePersonalModelJson } from "../src/application/modelPortability.js";
-import { importCause } from "../ui/authoring/importCause.js";
+import { exportPersonalModelJson, validatePersonalModelJson } from "../src/application/modelPortability.js";
+import { importCause, importField } from "../ui/authoring/importCause.js";
 import { explain } from "../ui/authoring/forecastRecovery.js";
 import { payrollCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
 
@@ -60,8 +60,63 @@ test("file inspection distinguishes malformed data and missing versions without 
   const causes = (json: string) => validatePersonalModelJson(json).issues.map(importCause);
   expect(causes("{")[0]).toContain("not valid JSON");
   expect(causes("{}")[0]).toContain("Model format");
-  const invalid = causes(JSON.stringify({...model, PRIVATE_FILE_CONTENT: true, objects: {Account: null}}));
+  const invalid = causes(JSON.stringify({...JSON.parse(exportPersonalModelJson(model)), PRIVATE_FILE_CONTENT: true, objects: {Account: null, Income: {}, PRIVATE_COLLECTION: null}}));
   expect(invalid.join(" ")).toContain("unsupported top-level field");
   expect(invalid.join(" ")).toContain("not a list");
-  expect(invalid.join(" ")).not.toContain("PRIVATE_FILE_CONTENT");
+  expect(invalid.join(" ")).toContain("Account records");
+  expect(invalid.join(" ")).toContain("Income records");
+  expect(invalid.join(" ")).not.toContain("PRIVATE_");
+  expect(importField("objects.Account.secret")).toBeUndefined();
+});
+
+// Stable names for individual announcement sites. Match the entire multiset,
+// including repeated sites within a component. New or copied alerts need their
+// own entry even when they appear in a file already covered by the inventory.
+const announcements: Record<string,Record<string,string>> = {
+  alert: {
+    "EntityEditor": "discard-record",
+    "PersonalFinanceApp": "saved-facts cash-shortfall comparison-shortfall forecast-cutoff household-shortfalls summary-shortfalls standalone-shortfalls",
+    "authoring/FieldShell": "field-summary",
+    "authoring/FinancialFactEditors": "discard-annual",
+    "authoring/InsuranceSection": "discard-policy discard-event",
+    "authoring/LocalFailure": "inline-repair",
+    "authoring/PlanningGoals": "request-summary",
+  },
+  status: {
+    "PersonalFinanceApp": "setup-stale model-notice investment-outlook forecast-lifecycle debt-balance mortgage-window forecast-boundary cash-trajectory standalone-stale standalone-cancel history-saved usage-scope usage-saved capacity provider-selection record-lookup trace-lookup",
+    "authoring/ForecastHelp": "recovery-state undo-result",
+    "authoring/PlanningGoals": "request-saved",
+    "calm/CalmPresentation": "membership calculation-progress",
+    "forecast/CashAllocation": "allocation-coverage spending-excess",
+    "forecast/DomainMechanicsPanel": "activity-saved",
+    "forecast/HouseholdChart": "household-stale household-coverage household-series",
+    "forecast/MonthlyMoneyPanel": "monthly-basis scheduled-coverage",
+    "forecast/MortgageAmortization": "mortgage-ending mortgage-funding mortgage-hidden mortgage-reconciliation mortgage-month",
+    "forecast/PlanEffects": "activity-basis activity-progress",
+    "forecast/RetirementIncomeChart": "replacement-run retirement-coverage retirement-unavailable",
+    "forecast/charts/FinancialChart": "periods-unavailable keyboard-period hidden-series stale-series active-period",
+    "forecast/details": "page-number",
+  },
+};
+test("every individual alert or announcement is registered, including additional emitters in existing files", () => {
+  const files = [...sources("ui",".tsx"), ...sources("app",".tsx")];
+  for (const [role, inventory] of Object.entries(announcements)) {
+    const expected = Object.entries(inventory).flatMap(([path,names]) => names.split(" ").map(name => "ui/" + path + ".tsx " + name));
+    const found = files.flatMap(path => [...readFileSync(path,"utf8").matchAll(/role=["'](status|alert)["'](?: data-notification="([^"]+)")?/g)]
+      .filter(match => match[1] === role).map(match => path + " " + (match[2] ?? "unregistered")));
+    expect(found.sort()).toEqual(expected.sort());
+  }
+});
+
+test("the shared error surfaces require cause, action, target and investigation access", () => {
+  const local = readFileSync("ui/authoring/LocalFailure.tsx","utf8");
+  const global = readFileSync("ui/authoring/ForecastHelp.tsx","utf8");
+  expect(local).toContain("repair(event.currentTarget)");
+  expect(local).toContain(">{problem}</span>");
+  expect(local).toContain(">Error Logs</button>");
+  expect(global).toContain("issue.problem");
+  expect(global).toContain("issue.remedy");
+  expect(global).toContain("<RecordLinks");
+  expect(global).toContain("<RecoveryButton");
+  expect(global).toContain("<ErrorLogs");
 });

@@ -28,7 +28,7 @@ export function CashAllocation({ draft, detail, review, setup, controls }: {
         {view.remainder && <span className="paycheck-unallocated" style={{ width: `${view.percent(detail.unallocated)}%`, flexBasis: "auto" }} title={`Unverified remainder: ${amount(detail.unallocated)}`} />}
       </div>
       {view.overflow && <small>All known categories shown on the total-use scale; this is not a 100%-income allocation.</small>}
-    </figure> : <p role="status">{!view?.coherent ? "Comparison graphic unavailable: source amounts or transaction coverage cannot be reconciled." : "No positive income basis or categorized posted uses for a comparison graphic."} Exact available evidence is below.</p>}
+    </figure> : <p role="status" data-notification="allocation-coverage">{!view?.coherent ? "Comparison graphic unavailable: source amounts or transaction coverage cannot be reconciled." : "No positive income basis or categorized posted uses for a comparison graphic."} Exact available evidence is below.</p>}
     {view?.knownUsesOnly && <p className="chart-status" role="note">Zero modeled income ({amount(detail.denominator)}) · not a paycheck-funded allocation.</p>}
     {controls && <div className="cash-month-controls">{controls}</div>}
     <p className="chart-status" role="note">Discretionary Income — unavailable</p>
@@ -36,7 +36,7 @@ export function CashAllocation({ draft, detail, review, setup, controls }: {
       {" "}<button type="button" onClick={setup}>Review tax coverage & setup</button></p>
     <CashDetailsContent><p>{view?.overflow ? `Known uses · scale ${amount(view.scale)}` : `Income basis · ${amount(detail.denominator)}`}{view?.knownUsesOnly && ` · Zero modeled income (${amount(detail.denominator)}) · not a paycheck-funded allocation`}</p><p>Income and posted uses for the same month · source-backed comparison. This does not identify which paycheck funded a payment. Savings, borrowing or sale proceeds may also support cash uses. Unverified comparison remainder · not disposable income: {amount(detail.unallocated)}. This arithmetic remainder is the income basis less known uses, not verified leftover income. {withholdingDescription}.</p></CashDetailsContent>
     <CashDetailsContent><p>Income, withholding and funding are not fully reconciled; the income comparison cannot establish a spendable after-tax remainder.</p></CashDetailsContent>
-    {view?.overflow && <p className="cash-excess" role="status"><strong>Uses exceeding this income basis: {amount(detail.additionalFunding)}</strong><br />Additional funding not attributed. This amount is outside the income comparison; its funding source is not established.</p>}
+    {view?.overflow && <p className="cash-excess" role="status" data-notification="spending-excess"><strong>Uses exceeding this income basis: {amount(detail.additionalFunding)}</strong><br />Additional funding not attributed. This amount is outside the income comparison; its funding source is not established.</p>}
     <ul className="paycheck-legend" aria-label="Known uses and comparison remainder">{categories.map((item, index) => <li key={item.id}>
       <span aria-hidden="true" className={`paycheck-key paycheck-${item.kind}`}>{index + 1}</span>
       <span><strong>{item.label}</strong> · {amount(item.amount)}

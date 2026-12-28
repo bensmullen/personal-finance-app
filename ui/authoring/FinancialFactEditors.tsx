@@ -70,7 +70,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
       <small>Saved once · {resolved.repair.owner}</small>
       {field === "filingStatus" && <p role="note">One household filing status for all of {scope.taxYear}. Tax calculations and IRA eligibility use this same annual fact.</p>}
       {futureAssumption && <small>Future-year planning assumption · saving explicitly confirms {scope.taxYear} only.</small>}
-      {resolved.status === "true_conflict" && <p role="alert">Recorded sources disagree on this fact for {scope.taxYear}. Confirm the correct value below to reconcile the listed sources.</p>}
+      {resolved.status === "true_conflict" && <EditorFailure operation={meta.label + " · " + scope.taxYear} problem="Recorded sources disagree. Confirm the correct value to reconcile the listed sources." action="Review annual value" />}
       {!!resolved.sources.length && <details open={resolved.status === "true_conflict"}><summary>Recorded sources</summary><ul>{resolved.sources.map(source => <li key={source.id}>{source.label}: {factLabel(field, source.value)}</li>)}</ul></details>}
       {field === "ageAtYearEnd" ? <><p>Age on December 31: {original || "Date of birth needed"}. This is calculated from the person's recorded birth date.</p><p>Update the person's date of birth in Household & People; annual age has no independent edit.</p></> :
         <form onSubmit={event => {
@@ -87,7 +87,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
           {error && <EditorFailure operation={meta.label + " · " + scope.taxYear} problem={error} action="Review annual fact" />}
           <button className="primary" type="submit" disabled={!!problem}>Confirm & save fact</button>
         </form>}
-      {discard && <section role="alert"><p>Discard unsaved changes?</p><button onClick={close}>Discard changes</button><button autoFocus onClick={() => setDiscard(false)}>Continue editing</button></section>}
+      {discard && <section role="alert" data-notification="discard-annual"><p>Discard unsaved changes?</p><button onClick={close}>Discard changes</button><button autoFocus onClick={() => setDiscard(false)}>Continue editing</button></section>}
     </aside>
   </div>;
 }

@@ -79,9 +79,11 @@ describe("authoritative state and atomic posting", () => {
     const missingAccount = createIndexedExecutionState(base);
     delete missingAccount.accounts[OTHER_ACCOUNT];
     expect(() => validateAuthoritativeState(missingAccount)).toThrow("Invalid committed contribution");
+    expect(() => validateAuthoritativeState(missingAccount)).toThrow("contribution account is missing");
     const changedCurrency = createIndexedExecutionState(base);
     changedCurrency.accounts[OTHER_ACCOUNT]!.cash = money("5", Currency.of("EUR"));
     expect(() => validateAuthoritativeState(changedCurrency)).toThrow("Invalid committed contribution");
+    expect(() => validateAuthoritativeState(changedCurrency)).toThrow("account currencies differ");
     const missingPosition = createIndexedExecutionState(base);
     delete missingPosition.positions[POSITION];
     expect(() => validateAuthoritativeState(missingPosition)).toThrow("Invalid contingent workplace position");
@@ -91,6 +93,7 @@ describe("authoritative state and atomic posting", () => {
     const changedContribution = createIndexedExecutionState(base);
     changedContribution.contributions!.original = { ...changedContribution.contributions!.original!, amount: money("-1") };
     expect(() => validateAuthoritativeState(changedContribution)).toThrow("Invalid committed contribution");
+    expect(() => validateAuthoritativeState(changedContribution)).toThrow("recorded contribution is negative");
     expect(base.contributions!.original!.amount.equals(money("1"))).toBe(true);
     expect(base.contingentPositions![POSITION]!.carryingValue.equals(money("5"))).toBe(true);
   });

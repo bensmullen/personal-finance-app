@@ -30,7 +30,7 @@ export function PlanEffects(props: Props) {
   const money = (value: string) => formatExactMoney(value, point?.cash.currency);
   return <details className="policy-actions" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{investing ? "Review contributions and transfers by month" : "Review income and withdrawals by month"}</summary>
-    {!points.length ? <p role="status">{pending ? "Calculating your forecast…" : "No current month available. Check forecast setup and any funding or source warnings."}</p> :
+    {!points.length ? <p role="status" data-notification="activity-basis">{pending ? "Calculating your forecast…" : "No current month available. Check forecast setup and any funding or source warnings."}</p> :
       <>
         <label className="plan-month">Forecast month to review
           <select value={point?.periodStart.slice(0, 7) ?? ""} onChange={event => setMonth(event.target.value)}>
@@ -38,7 +38,7 @@ export function PlanEffects(props: Props) {
             {points.map(row => <option key={row.periodStart}>{row.periodStart.slice(0, 7)}</option>)}
           </select>
         </label>
-        {error ? <LocalFailure operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem="The worker could not confirm this month’s records. Check the source status before relying on amounts." repair={refresh} action="Try again" />
+        {error ? <LocalFailure operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem={error} repair={refresh} action="Try again" />
           : point && prior && (detail ? <>
             <p>Simulation · {result?.status === "incomplete" ? "Partial forecast. Check missing tax or source details before relying on these figures." : "Based on your current plan."}</p>
             <dl>
@@ -59,7 +59,7 @@ export function PlanEffects(props: Props) {
             <SourceActivity draft={draft} point={point} detail={detail} debt={false} />
             {!investing && !detail.modeledPensions?.length && !detail.modeledPayments?.some(row => row.to) &&
               !detail.benefits?.length && !detail.retirementDistributions?.length && <p>No retirement payment identified for this month.</p>}
-          </> : <p role="status">Checking monthly activity…</p>)}
+          </> : <p role="status" data-notification="activity-progress">Checking monthly activity…</p>)}
       </>}
   </details>;
 }

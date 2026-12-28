@@ -78,8 +78,8 @@ export function FieldShell({ fieldKey, children, required = false, error, hint, 
       {datePreview?.ok ? <p>Preview: {datePreview.canonical} · {datePreview.unit}. <button type="button" onClick={() => { applyCanonical(datePreview.canonical); setAlternateDate(""); }}>Use normalized date</button></p> : datePreview && <LocalFailure operation={field.label + " · alternate date"} problem={datePreview.reason}
         action="Correct date" repair={() => focusRepair(document.getElementById(id + "-alternate"))} />}
     </details>}
-    {problem && <div className="field-error" id={`${id}-error`}>
-      <LocalFailure operation={field.label} problem={problem} action={"Correct " + field.label.toLowerCase()}
+    {problem && <div className="field-error">
+      <LocalFailure descriptionId={`${id}-error`} operation={field.label} problem={problem} action={"Correct " + field.label.toLowerCase()}
         repair={() => focusRepair(document.getElementById(id))} reference={[field.semanticFamily,field.semanticBinding,field.unit].filter(Boolean).join(" · ")} />
     </div>}
   </div>;
@@ -97,7 +97,7 @@ export function FinancialInput({ fieldKey, value, onChange, options, required = 
 /** Workflow-local summary uses the same rendered field errors, not a second validator. */
 export function RepairSummary({ errors }: { errors: readonly { target: string; message: string }[] }) {
   if (!errors.length) return null;
-  return <section className="repair-summary" role="alert" aria-label="Plan needs attention"><strong>Complete these choices before forecasting</strong><ul>{errors.map(item => <li key={item.target}><button type="button" onClick={() => focusRepair(document.querySelector<HTMLElement>(`[data-repair="${CSS.escape(item.target)}"]`))}>{item.message}</button></li>)}</ul></section>;
+  return <section className="repair-summary" role="alert" data-notification="field-summary" aria-label="Plan needs attention"><strong>Complete these choices before forecasting</strong><ul>{errors.map(item => <li key={item.target}><button type="button" onClick={() => focusRepair(document.querySelector<HTMLElement>(`[data-repair="${CSS.escape(item.target)}"]`))}>{item.message}</button></li>)}</ul></section>;
 }
 const SECTION_PURPOSES: Readonly<Record<string, string>> = {
   "Annual eligibility facts": "These details help estimate how much you may contribute to retirement and health accounts each year.",

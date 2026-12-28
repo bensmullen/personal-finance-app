@@ -49,7 +49,7 @@ export const taxCauses: Readonly<Record<string,string>> = {
 export function taxProblem(d: DisplayDiagnostic) {
   const category = d.category ?? "";
   if (d.entityType !== "tax_capability" || !Object.hasOwn(taxCauses,category)) return;
-  const jurisdiction = d.jurisdiction === "US:FEDERAL" ? "Federal" : d.jurisdiction?.replace(/^US:/,"").replaceAll(":"," ");
+  const jurisdiction = d.jurisdiction === "US:NY" || d.jurisdiction === "US-NY" ? "New York" : d.jurisdiction === "US:FEDERAL" ? "Federal" : d.jurisdiction?.replace(/^US:/,"").replaceAll(":"," ");
   const cause = d.requirement && /^[a-zA-Z][a-zA-Z ,.-]{5,140}$/.test(d.requirement) ? d.requirement : taxCauses[category];
   return [jurisdiction,d.taxYear,cause].filter(Boolean).join(" · ");
 }

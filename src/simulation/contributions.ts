@@ -69,7 +69,14 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
   const basePolicy = policy;
   const incomplete = projectedContributionDiagnostics(policy, at);
   policy = contributionPolicyAt(policy, at);
-  if (state.accounts[accountId]?.ownerId !== policy.personId) return invalid("Contribution must reach its contributor's own account", "owner_id");
+  const account = state.accounts[accountId];
+  if (!account) return invalid("The contribution account is missing", "account_id");
+  if (account.ownerId !== policy.personId) {
+    const evidence = contributionEvidence(policy, accountId, at, origin);
+    const message = "Contribution must reach its contributor's own account";
+    failValidation({ ...evidence, at, fieldPath: "owner_id", message, requirement: message, entityType: "contribution",
+      severity: "error", code: issueCodes.ruleInputInvalid, relatedIds: [...new Set([...evidence.relatedIds, ...(account.ownerId ? [account.ownerId] : [])])] });
+  }
   if (policy.facts.taxYear !== Number(at.slice(0, 4))) return invalid("Contribution facts do not cover this UTC year", "taxYear");
   if (requested.isNegative() || requested.currency.code !== "USD") return invalid("Contribution requests must be nonnegative USD amounts", "requested");
   if (incomplete.length) return Object.freeze({ requested, accepted: Money.zero(requested.currency), excess: requested, policy: policy.excessPolicy, buckets: [], applications: [], incompleteFacts: incomplete.map(item => item.message) });
@@ -165,14 +172,15 @@ export const employerContributionCandidate = (state: AuthoritativeState, input: 
   readonly id: string; readonly at: Instant; readonly accountId: AccountId; readonly positionId: PositionId;
   readonly origin?: ContributionOrigin; readonly requested: Money; readonly vestedFraction: string; readonly policy: ContributionPolicy; readonly quantityRounding: RoundingPolicy;
 }): { readonly state: AuthoritativeState; readonly transaction: AccountingTransaction; readonly decision: ContributionBucketDecision } => {
-  const invalid = (message: string): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid,
+  const invalid = (message: string, limits?: readonly string[]): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid,
     entityType: "contribution", message, requirement: message, at: input.at,
+    ...(limits?.length ? { ruleKind: limits.join(", ") } : {}),
     ...contributionEvidence(input.policy, input.accountId, input.at, input.origin ?? { positionId: input.positionId }) });
   if (input.policy.character !== "employer_401k" && input.policy.character !== "employer_hsa") return invalid("Employer contribution character required");
   const fraction = decimal(input.vestedFraction);
   if (fraction.isNegative() || fraction.compare(decimal("1")) > 0 || input.policy.character === "employer_hsa" && !fraction.equals(decimal("1"))) return invalid("Unsupported employer vesting fraction");
   const decision = decideContribution(state, input.policy, input.accountId, input.at, input.requested, input.origin ?? { positionId: input.positionId });
-  if (decision.accepted.isZero()) return invalid("Employer contribution exceeds capacity");
+  if (decision.accepted.isZero()) return invalid("Employer contribution exceeds capacity", decision.limitingKinds);
   const position = state.positions[input.positionId];
   if (!position || position.accountId !== input.accountId || !position.price.isPositive()) return invalid("Employer destination requires a positive executable position price");
   const owned = decision.accepted.times(fraction).round(RoundingPolicy.currency(decision.accepted.currency.minorUnitScale, "half_even"));

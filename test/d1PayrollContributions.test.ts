@@ -316,6 +316,16 @@ describe("contribution rejection evidence before posting", () => {
     expect(reject({ ...item.policy, personId: id(99) })).toMatchObject({ fieldPath: "owner_id", personId: id(99) });
     expect(reject({ ...item.policy, limits: [] })).toMatchObject({ fieldPath: "limits" });
   });
+  it("records only binding limits before all-or-nothing rejection", () => {
+    const under = policy("roth_401k", { eligiblePlanCompensation: money("1000") });
+    const decide = (amount: string, plan = under) => decideContribution(state,plan,item.accountId,at,money(amount),origin);
+    expect(decide("1000").limitingKinds).toBeUndefined();
+    expect(decide("1000.01").limitingKinds).toEqual(["401k_additions"]);
+    expect(decide("24500.01",item.policy).limitingKinds).toEqual(["401k_elective"]);
+    expect(decide("24500.01").limitingKinds?.slice().sort()).toEqual(["401k_additions","401k_elective"]);
+    expect(decide("1000.01").accepted.isZero()).toBe(true);
+    expect(Object.keys(state.contributions ?? {})).toEqual([]);
+  });
   it("separates incompatible facts from missing law", () => {
     const next = instant("2027-01-15T00:00:00.000Z");
     expect(reject(item.policy, next)).toMatchObject({ fieldPath: "taxYear", factsYear: "2026", taxYear: "2027" });

@@ -14,6 +14,8 @@ export interface CommittedContributionUsage {
   readonly amount: Money;
 }
 export interface ContributionBucketDecision {
+  /** Rejection evidence only, before the all-or-nothing policy zeros every bucket. */
+  readonly limitingKinds?: readonly string[];
   readonly incompleteFacts?: readonly string[];
   readonly requested: Money;
   readonly accepted: Money;
@@ -36,7 +38,8 @@ export const evaluateContributionBuckets = (
   }
   if (new Set(resolved.map(binding => binding.resolvedAt)).size !== 1) throw new Error("CONTRIBUTION_LIMIT_INSTANT_MISMATCH");
   const identities = new Set<string>();
-  const applications = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id))).map(binding => {
+  const ordered = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id)));
+  const applications = ordered.map(binding => {
     const rule = resolvedRuleValue(binding, "annual_contribution_limit");
     const key = contributionBucketIdentity(rule);
     if (identities.has(key)) throw new Error("CONTRIBUTION_LIMIT_BUCKET_AMBIGUOUS");
@@ -60,9 +63,16 @@ export const evaluateContributionBuckets = (
   const accepted = policy === "reject" && !maximum.equals(requested) ? Money.zero(requested.currency) : maximum;
   const finalApplications = applications.map(application => Object.freeze({ ...application, result: Object.freeze({ ...application.result, accepted, excess: requested.minus(accepted),
     decision: accepted.equals(requested) ? "allowed" as const : accepted.isPositive() ? "partially_allowed" as const : "rejected" as const }) }));
+  const limitingKinds = accepted.isZero() && requested.isPositive() && policy === "reject"
+    ? applications.flatMap((application, index) => {
+      const ceiling = qualifications[application.ruleId]?.maximumAccepted ?? application.result.accepted;
+      const kind = ordered[index]!.rule.capacityFacts?.kind;
+      return ceiling.compare(requested) < 0 && typeof kind === "string" ? [kind] : [];
+    }) : [];
   return Object.freeze({ requested, accepted, excess: requested.minus(accepted), policy,
+    ...(limitingKinds.length ? { limitingKinds: Object.freeze(limitingKinds) } : {}),
     applications: Object.freeze(finalApplications), buckets: Object.freeze(finalApplications.map((application, index) => {
-      const rule = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id)))[index]!.rule;
+      const rule = ordered[index]!.rule;
       const consumedAmount = qualifications[rule.id] === undefined ? accepted : accepted.compare(qualifications[rule.id]!.qualifyingCeiling) < 0 ? accepted : qualifications[rule.id]!.qualifyingCeiling;
       if (consumedAmount.compare(application.result.remainingBefore) > 0) throw new Error("CONTRIBUTION_QUALIFICATION_INVALID");
       return Object.freeze({ ...application.result, accepted, excess: requested.minus(accepted),

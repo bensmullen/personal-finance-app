@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { createContext, useId, useLayoutEffect, useRef, useState } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import type { DisplayDiagnostic } from "../entityPresentation.js";
 import { diagnosticTargets, type DiagnosticTarget } from "./diagnosticTargets.js";
@@ -6,6 +6,7 @@ import type { RecoveryAction, RecoveryIssue } from "./forecastRecovery.js";
 import { AnnualRepair, AnnualFilingRepair } from "./FinancialFactEditors.js";
 
 type Navigation = { draft: PersonalDraft; act: (action: RecoveryAction) => void };
+export const RecoveryNavigation = createContext<Navigation["act"] | undefined>(undefined);
 export function RecordLink({ target, act }: Pick<Navigation,"act"> & { target: DiagnosticTarget }) {
   if (target.type === "Unresolved reference") return <span>{target.label}. <button type="button" onClick={() => act({ kind: "import" })}>Reconcile records</button></span>;
   if (target.objectType) return <button type="button" onClick={() => act({ kind: "entity", target })}>{target.label}</button>;

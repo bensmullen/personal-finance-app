@@ -73,15 +73,15 @@ export function RetirementIncomeChart({ draft, forecast, asOf, start, end, stale
     </section>
     <section id="planning-resources" aria-label="Available planning resources"><h2>Available investment resources</h2>
       {!supported && <ForecastProgress pending={pending} retained={!!forecast} />}
-      {supported && (lifecycle === "error" || lifecycle === "cancelled" || lifecycle === "unsupported") && <p role="status">{lifecycle === "error" ? "Replacement forecast failed." : lifecycle === "cancelled" ? "Replacement forecast cancelled." : "Replacement forecast unsupported."} Retained results belong to the previous successful run.</p>}
-      {supported ? <><p role="status">{stale ? "Out of date retained forecast. " : ""}Supported results end before {supported.reachedThrough?.slice(0, 10) ?? "unknown"}; requested end {end}. {supported.requestedHorizon.end.slice(0, 10) !== end && "The retained run has a different requested horizon."} {supported.stoppedAt && `Forecast stopped at ${supported.stoppedAt.slice(0, 10)}.`}</p>
+      {supported && (lifecycle === "error" || lifecycle === "cancelled" || lifecycle === "unsupported") && <p role="status" data-notification="replacement-run">{lifecycle === "error" ? "Replacement forecast failed." : lifecycle === "cancelled" ? "Replacement forecast cancelled." : "Replacement forecast unsupported."} Retained results belong to the previous successful run.</p>}
+      {supported ? <><p role="status" data-notification="retirement-coverage">{stale ? "Out of date retained forecast. " : ""}Supported results end before {supported.reachedThrough?.slice(0, 10) ?? "unknown"}; requested end {end}. {supported.requestedHorizon.end.slice(0, 10) !== end && "The retained run has a different requested horizon."} {supported.stoppedAt && `Forecast stopped at ${supported.stoppedAt.slice(0, 10)}.`}</p>
         <HouseholdChart forecast={supported} cashFlowOnly={false} investing stale={stale} pending={pending} calm />
         <details className="calm-disclosure"><summary>Coverage and projected law dates</summary><div>
           <p>Future tax and benefit coverage is conditional. Investment balances do not prove retirement income or sufficient funding through age 90.</p>
           {[...new Map((supported.projectedLaw ?? []).map(item => [`${item.jurisdiction}:${item.from}:${item.until}`, item])).values()].map(item => <p key={`${item.jurisdiction}:${item.from}:${item.until}`}>{item.jurisdiction}: projected {item.baseYear} law from {item.from.slice(0, 10)} to {item.until.slice(0, 10)} (exclusive).</p>)}
           <p>Review precise limitations in Status &amp; Actions → Forecast details.</p>
         </div></details>
-      </> : <p role="status">{lifecycle === "error" ? "Forecast failed." : lifecycle === "cancelled" ? "Forecast cancelled." : lifecycle === "unsupported" ? "Forecast unsupported." : "No supported forecast yet."} Review forecast setup below; no income or balance path has been substituted.</p>}
+      </> : <p role="status" data-notification="retirement-unavailable">{lifecycle === "error" ? "Forecast failed." : lifecycle === "cancelled" ? "Forecast cancelled." : lifecycle === "unsupported" ? "Forecast unsupported." : "No supported forecast yet."} Review forecast setup below; no income or balance path has been substituted.</p>}
     </section>
     <details className="calm-disclosure"><summary>Plan setup and source owners</summary><div><p>Retirement dates: Plan → Life Events. Requested horizon: Plan → Current Plan. Holdings: Investing. Precise forecast sources and diagnostics: Status &amp; Actions.</p><a href="#forecast-setup">Review forecast setup</a></div></details>
   </section>;

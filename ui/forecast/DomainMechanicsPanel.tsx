@@ -1,4 +1,5 @@
 "use client";
+import { OpeningLotError } from "../../src/application/compiler/domainMechanics.js";
 import { EditorFailure } from "../authoring/LocalFailure.js";
 import { useState } from "react";
 import { authorDomainOperation, authorOpeningInvestmentLot, authorMortgageRefinance, authorMortgageExtra, type AuthoredDomainOperation, type PersonalDraft, type JsonObject } from "../../src/application/personalMvp.js";
@@ -38,6 +39,7 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
     return account?.account_type === "traditional_401k" ? ["conversion", "direct_rollover", "mixed_rollover", "indirect_distribution", "indirect_deposit"].includes(value)
       : ["traditional_ira", "roth_401k"].includes(String(account?.account_type)) && value === "direct_rollover";
   });
+  const [lotFailure, setLotFailure] = useState<OpeningLotError>();
   const [failure, setFailure] = useState("");
   const [kind, setKind] = useState<string>(available[0]?.[0] ?? "sale"), [fields, setFields] = useState<Record<string, string>>({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", amount: "", order: "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" }), [message, setMessage] = useState("");
   const [editingEvent, setEditingEvent] = useState<string>();
@@ -120,7 +122,7 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
       {["sale", "call_exercise"].includes(kind) && <p>Lots use FIFO within this holding/account unless selected below.</p>}
       {["sale", "call_exercise"].includes(kind) && select("lotIds", "Specific opening lot (optional)", (draft.objects.Investment ?? []).filter(record).filter(item => item.investment_id === fields.holdingId).flatMap(item => Array.isArray(item.tax_lots) ? item.tax_lots.filter(record).map(lot => ({ id: String(lot.id), label: String(lot.acquired) + " · " + String(lot.quantity) + " units · basis " + String(lot.basis) })) : item.acquisition_date != null ? [{ id: String(item.investment_id) + ":opening", label: String(item.acquisition_date) + " · opening lot" }] : []))}
     </>}
-    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" />}{message && <p role="status">{message}</p>}
+    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" />}{message && <p role="status" data-notification="activity-saved">{message}</p>}
     {editingEvent && <button onClick={() => { setEditingEvent(undefined); setFailure(""); setMessage(""); setFields({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", amount: "", order: "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" }); }}>Finish editing / new activity</button>}
     <ul>{savedRows.map(row => <li key={String(row.event.event_id)}>{String(row.event.name)} · {String(row.event.start_date)}
       {scope === "investment" && available.some(([value]) => value === row.terms.kind) && <button onClick={() => {
@@ -130,7 +132,16 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
       <button onClick={() => setDraft({ ...draft, objects: { ...draft.objects, Event: events.map(item => item === row.event ? { ...item, enabled: item.enabled !== true } : item) } })}>{row.event.enabled === true ? "Disable" : "Enable"}</button></li>)}</ul>
     {scope === "investment" && <details><summary>Opening investment lots</summary><p>Enter each opening purchase lot with its actual acquisition date and economic cost basis. The lot units must reconcile to the investment's opening quantity; prior contribution usage is separate.</p>
       {select("lotHolding", "Opening lot investment", investments)}{text("lotAcquired", "Lot acquisition date", "date")}{text("lotQuantity", "Opening lot units")}{text("lotBasis", "Opening lot cost basis")}
-      <button onClick={() => { try { setDraft(authorOpeningInvestmentLot(draft, holdingId ?? "", { id: crypto.randomUUID(), acquired: fields.lotAcquired ?? "", quantity: fields.lotQuantity ?? "", basis: fields.lotBasis ?? "" })); setFailure(""); setMessage("Opening lot saved. Complete all lots before forecasting."); } catch (error) { setMessage(""); setFailure(authoringFailure(error)); } }}>Add opening lot</button>
+      <button data-lot-save="" onClick={() => { try { setDraft(authorOpeningInvestmentLot(draft, holdingId ?? "", { id: crypto.randomUUID(), acquired: fields.lotAcquired ?? "", quantity: fields.lotQuantity ?? "", basis: fields.lotBasis ?? "" })); setLotFailure(undefined); setMessage("Opening lot saved. Complete all lots before forecasting."); }
+        catch (error) {
+          setMessage("");
+          setLotFailure(error instanceof OpeningLotError ? error : new OpeningLotError("identity","The lot was not saved. Retry this lot and report a repeated failure."));
+        } }}>Add opening lot</button>
+      {lotFailure && <EditorFailure operation={"Opening lot · " + (investments.find(row => row.id === holdingId)?.label ?? "Investment")}
+        problem={lotFailure.message} action={lotFailure.field === "identity" ? "Review lot submission" : "Review opening lot"}
+        reference={lotFailure.field} selector={lotFailure.field === "lotBasis" ? '[aria-label="Opening lot cost basis"]' :
+          lotFailure.field === "lotQuantity" ? '[aria-label="Opening lot units"]' : lotFailure.field === "lotAcquired" ?
+            '[aria-label="Lot acquisition date"]' : "[data-lot-save]"} />}
       <ul>{(draft.objects.Investment ?? []).filter(record).filter(item => item.investment_id === fields.lotHolding).flatMap(item => Array.isArray(item.tax_lots) ? item.tax_lots.filter(record).map(lot => <li key={String(lot.id)}>{String(lot.acquired)} · {String(lot.quantity)} units · basis {String(lot.basis)} <button onClick={() => setDraft({ ...draft, objects: { ...draft.objects, Investment: (draft.objects.Investment ?? []).filter(record).map(investment => investment === item ? { ...investment, tax_lots: (item.tax_lots as readonly JsonObject[]).filter(prior => prior !== lot) } : investment) } })}>Remove lot</button></li>) : [])}</ul>
     </details>}
   </section></GuidedFields>;

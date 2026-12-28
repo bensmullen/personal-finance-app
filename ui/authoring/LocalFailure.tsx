@@ -2,9 +2,9 @@ import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
 /** Keep local failures beside the unsaved editor. No snapshots of draft data,
  * file contents, exception objects or financial evidence enter this view. */
-export function LocalFailure({ operation, problem, action, repair, reference, children }: {
+export function LocalFailure({ operation, problem, action, repair, reference, descriptionId, children }: {
   operation: string; problem: string; action: string; repair: (button: HTMLButtonElement) => void;
-  reference?: string | undefined; children?: ReactNode;
+  reference?: string | undefined; descriptionId?: string; children?: ReactNode;
 }) {
   const id = useId();
   const [open, setOpen] = useState(false);
@@ -12,8 +12,8 @@ export function LocalFailure({ operation, problem, action, repair, reference, ch
   useLayoutEffect(() => { if (open) panel.current?.focus(); }, [open]);
   const close = () => { setOpen(false); opener.current?.focus(); };
   return <div className="local-failure">
-    <div role="alert" aria-label={operation} className="recovery-row">
-      <p><strong>{operation}</strong> · {problem}</p>
+    <div role="alert" data-notification="inline-repair" className="recovery-row">
+      <p><strong>{operation}</strong> · <span id={descriptionId}>{problem}</span></p>
       <button type="button" className="calm-action" onClick={event => repair(event.currentTarget)}>{action}</button>
       {children}
     </div>

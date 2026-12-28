@@ -110,10 +110,70 @@ test("a known annual limit rejects an excessive payroll request and opens that a
   const form = await roth(page, "40", "Synthetic Tools");
   await supply(page, "1000");
   await expect(priority(page)).toContainText("exceeds the remaining annual allowance", { timeout: 30_000 });
+  await expect(priority(page)).toContainText("for plan additions");
   await priority(page).getByRole("button", { name: "Fix this" }).click();
   const rate = form.getByLabel("Payroll contribution rate", { exact: true });
   await expect(rate).toBeFocused();
   await rate.fill("1");
   await form.getByRole("button", { name: "Save payroll contribution" }).click();
   await expectForecastWindow(page, "2026-01-01", "2027-01-01", 12);
+});
+
+test("import checks distinguish simultaneous canonical collection failures and hide arbitrary keys", async ({ page },info) => {
+  const { createFlagshipHouseholdDraft, exportPersonalModelJson } = await import("../src/application/personalMvp.js");
+  const model = JSON.parse(exportPersonalModelJson(createFlagshipHouseholdDraft()));
+  await page.goto("/");
+  await page.getByRole("button", { name: "Use synthetic example", exact: true }).click();
+  await page.getByRole("button",{ name: "Settings", exact: true }).click();
+  await page.getByRole("button",{ name: "Import / Export", exact: true }).click();
+  const file = page.locator('input[type="file"]');
+  const inspect = (text: string) => file.setInputFiles({ name: "model.json", mimeType: "application/json", buffer: Buffer.from(text) });
+  await inspect(JSON.stringify({...model, objects:{Account: {}, Income: false, PRIVATE_COLLECTION: null}}));
+  for (const name of ["Account","Income"]) {
+    const pane = page.locator(".local-failure").filter({hasText: name + " records · The collection is not a list"});
+    await expect(pane.getByRole("button",{ name: "Choose corrected file" })).toBeVisible();
+    const logs = pane.getByRole("button",{ name: "Error Logs" });
+    await logs.press("Enter");
+    await pane.getByText("Technical evidence").click();
+    await expect(pane).toContainText("objects." + name);
+    await page.keyboard.press("Escape");
+    await expect(logs).toBeFocused();
+  }
+  await expect(page.locator("body")).not.toContainText("PRIVATE_COLLECTION");
+  await page.screenshot({ path: info.outputPath("import-collections.png"), fullPage:true });
+  await inspect("{");
+  await expect(page.getByRole("alert").filter({hasText: "not valid JSON"})).toBeVisible();
+  await expect(page.getByText(/The collection is not a list/)).toHaveCount(0);
+  await expect(page.getByRole("button",{name:"Import into session"})).toHaveCount(0);
+  await inspect(JSON.stringify(model));
+  await expect(page.getByRole("button",{name:"Import into session"})).toBeVisible();
+  await expect(page.getByText(/not valid JSON/)).toHaveCount(0);
+});
+
+test("opening lot errors stay with their holding, date, units and basis", async ({page},info) => {
+  await page.goto("/");
+  await page.getByRole("button",{name:"Use synthetic example",exact:true}).click();
+  await navigateOwner(page,"Net Worth","Investments & retirement");
+  for (const summary of await page.locator(".account-holdings > summary").all())
+    if (await summary.locator("..").getAttribute("open") === null) await summary.click();
+  const panel = page.locator("[data-source-holding]").first();
+  const section = panel.locator("xpath=ancestor::details[1]");
+  if (await section.getAttribute("open") === null) await section.locator(":scope > summary").click();
+  await panel.getByText("Opening investment lots",{exact:true}).click();
+  const lot = panel.locator("details").filter({has: page.getByText("Opening investment lots",{exact:true})}).last();
+  for (const [name, problem, value] of [
+    ["Lot acquisition date","purchase date","2025-01-03"], ["Opening lot units","positive opening units","1"],
+    ["Opening lot cost basis","nonnegative cost basis","0.01"],
+  ] as const) {
+    await lot.getByText("Add opening lot",{exact:true}).click();
+    const error = lot.locator(".local-failure").filter({hasText:problem});
+    await expect(error).toContainText("Opening lot ·");
+    await expect(error.getByRole("button",{name:"Error Logs"})).toBeVisible();
+    await error.getByRole("button",{name:"Review opening lot"}).click();
+    const field = lot.getByLabel(name,{exact:true});
+    await expect(field).toBeFocused();
+    await field.fill(value);
+  }
+  await expect(lot.getByLabel("Lot acquisition date",{exact:true})).toHaveValue("2025-01-03");
+  await lot.screenshot({path:info.outputPath("opening-lot.png")});
 });

@@ -222,7 +222,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
       requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
         section.current?.querySelector<HTMLElement>('[data-repair],h2')));
     }} />}
-    {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
+    {message && <p role="status" data-notification="request-saved">{message} Use Save or Export to keep changes.</p>}
     {!request ? <>
       <details className="goal-actions">
         <summary>What would you like to plan?</summary>
@@ -319,7 +319,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <AnswersSummary draft={draft} request={request} />
         <p>{impact[request.goal]} Forecast window {settings.simulationStart} to {settings.simulationEnd} exclusive. Data cutoff {settings.dataCutoff}.</p>
         {!loan && paymentDate && (paymentDate < settings.simulationStart || paymentDate >= settings.simulationEnd) &&
-          <p role="alert">Outside this forecast. <button onClick={() => visit("setup")}>Review dates</button></p>}
+          <LocalFailure operation={goals[request.goal][1]} problem="Outside this forecast." action="Review dates" repair={() => visit("setup")} />}
       </> : <>
         {request.goal === "draw" && request.answers.account && <p>Opening retirement cash · {formatExactMoney(objectEntries(draft, "Account").find(row => row.account_id === request.answers.account)?.opening_balance, "USD")}. Check available cash before scheduling repeat withdrawals.</p>}
         {request.goal === "workplace" && <p>Choose a 403(b), governmental 457(b), SEP or SIMPLE IRA. For a federal Thrift Savings Plan, choose Other and confirm the plan. Check tax treatment under Additional financial details.</p>}
@@ -329,7 +329,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
             <button key={String(row.investment_id)} onClick={() => edit("Investment", String(row.investment_id))}>Review {objectLabel("Investment", row)}</button>)}
           <button onClick={() => edit("Investment", "", { account_id: request.answers.account! })}>Add a holding to this 529</button>
         </div>}
-        {attempted && Object.keys(errors).length > 0 && <div className="repair-summary" role="alert">
+        {attempted && Object.keys(errors).length > 0 && <div className="repair-summary" role="alert" data-notification="request-summary">
           <strong>Check these answers before continuing</strong>
           <ul>{questions.filter(q => errors[q.key]).map(q => <li key={q.key}>
             <button onClick={() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + request.goal + "." + q.key + '"]'))}>{q.label} · {errors[q.key]}</button>

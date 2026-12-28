@@ -69,7 +69,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
   return <>
     <div className="forecast-tools">
     <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (blocked ? ' attention' : '')} aria-label="Forecast recovery" role="region">
-      <span role="status" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}
+      <span role="status" data-notification="recovery-state" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}
         {partial && !open && <span className="partial-reason">{partial.problem} {partial.remedy}</span>}
       </span>
       {partial && !open && partial.action && <RecoveryButton draft={draft} act={act} action={partial.action} />}
@@ -103,6 +103,6 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
       </>}
     </section>
     {open && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
-    <div role="status" className="undo-feedback">{feedback}</div>
+    <div role="status" data-notification="undo-result" className="undo-feedback">{feedback}</div>
   </>;
 }

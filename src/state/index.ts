@@ -3693,8 +3693,26 @@ function validateState(state: AuthoritativeState, transactionId?: string, source
       .flatMap(c => c.after === undefined ? [] : [[c.key, c.after as T] as const]);
   for (const [id, entry] of resourceEntries("contributions", state.contributions ?? {}, accountReferenceChanged)) {
     const account = state.accounts[entry.accountId];
-    if (id !== entry.id || entry.amount.isNegative() || account === undefined || !entry.amount.currency.equals(account.cash.currency) || entry.buckets.some(bucket => bucket.amount.isNegative() || !bucket.amount.currency.equals(entry.amount.currency) || !bucket.annualLimit.currency.equals(entry.amount.currency) || bucket.annualLimit.isNegative() || bucket.amount.compare(entry.amount) > 0) || entry.eligibleDeduction !== undefined && (entry.eligibleDeduction.isNegative() || entry.eligibleDeduction.compare(entry.amount) > 0))
-      failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Invalid committed contribution ledger entry", entityType: "contribution", entityId: id });
+    const invalid = (fieldPath: string, requirement: string): never => failValidation({
+      severity: "error", code: issueCodes.ruleInputInvalid, entityType: "contribution", entityId: id,
+      operation: "Committed contribution", requirement, fieldPath, message: "Invalid committed contribution ledger entry. " + requirement,
+      personId: entry.personId, accountId: entry.accountId, at: entry.at, taxYear: entry.at.slice(0,4), character: entry.character,
+      relatedIds: [entry.accountId, entry.personId, ...(entry.incomeId ? [entry.incomeId] : [])],
+    });
+    if (id !== entry.id) invalid("id", "The ledger key differs from the contribution identifier");
+    if (entry.amount.isNegative()) invalid("amount", "The recorded contribution is negative");
+    if (account === undefined) invalid("accountId", "The contribution account is missing");
+    else if (!entry.amount.currency.equals(account.cash.currency)) invalid("amount.currency", "The contribution and account currencies differ");
+    for (const [index, bucket] of entry.buckets.entries()) {
+      const path = "buckets." + index;
+      if (bucket.amount.isNegative()) invalid(path + ".amount", "Recorded annual usage is negative");
+      if (!bucket.amount.currency.equals(entry.amount.currency)) invalid(path + ".amount", "Annual usage and contribution currencies differ");
+      if (!bucket.annualLimit.currency.equals(entry.amount.currency)) invalid(path + ".annualLimit", "Annual limit and contribution currencies differ");
+      if (bucket.annualLimit.isNegative()) invalid(path + ".annualLimit", "The annual limit is negative");
+      if (bucket.amount.compare(entry.amount) > 0) invalid(path + ".amount", "Annual usage exceeds the recorded contribution");
+    }
+    if (entry.eligibleDeduction?.isNegative()) invalid("eligibleDeduction", "The deduction is negative");
+    if (entry.eligibleDeduction && entry.eligibleDeduction.compare(entry.amount) > 0) invalid("eligibleDeduction", "The deduction exceeds the recorded contribution");
   }
   for (const [id, entry] of resourceEntries("contingentPositions", state.contingentPositions ?? {}, positionReferenceChanged)) {
     const position = state.positions[id];

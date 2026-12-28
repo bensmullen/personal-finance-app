@@ -86,6 +86,10 @@ describe("Personal-MVP application facade", () => {
     const result = deletePersonalObject(model, "Person", person.person_id!);
     expect(result.deleted).toBe(false);
     expect(result.draft).toBe(model);
+    expect(result.referringRecords).toEqual(expect.arrayContaining([
+      { type: "Household", id: (model.objects.Household![0] as Record<string,string>).household_id },
+      { type: "Income", id: (model.objects.Income![0] as Record<string,string>).income_id },
+    ]));
     expect(result.references.some((path) => path.includes("Household"))).toBe(
       true,
     );

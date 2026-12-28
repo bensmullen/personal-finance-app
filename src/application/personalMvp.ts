@@ -111,6 +111,7 @@ export interface DeleteResult {
   readonly draft: PersonalDraft;
   readonly deleted: boolean;
   readonly references: readonly string[];
+  readonly referringRecords?: readonly { readonly type: string; readonly id?: string }[];
 }
 export interface MoneyReadModel {
   readonly exact: string;
@@ -532,8 +533,11 @@ const findReferences = (
   draft: PersonalDraft,
   id: string,
   omitted: JsonValue,
-): readonly string[] => {
+) => {
   const references: string[] = [];
+  const referringRecords: { type: string; id?: string }[] = [];
+  const managed: Record<string,string> = { Event: "event_id", PrimitiveInstance: "primitive_instance_id",
+    TaxRule: "tax_rule_id", Plan: "plan_id", Insurance: "insurance_id", InsurancePolicy: "policy_id" };
   const visit = (value: JsonValue, path: string): void => {
     if (value === omitted) return;
     if (value === id) references.push(path);
@@ -545,11 +549,18 @@ const findReferences = (
       );
   };
   Object.entries(draft.objects).forEach(([collection, values]) =>
-    values.forEach((value, index) =>
-      visit(value, `objects.${collection}.${index}`),
-    ),
+    values.forEach((value, index) => {
+      const before = references.length;
+      visit(value, `objects.${collection}.${index}`);
+      if (before === references.length) return;
+      const type = PERSONAL_OBJECT_TYPES.find(name => name === collection);
+      const key = type ? descriptorFor(type).idField : Object.hasOwn(managed,collection) ? managed[collection] : undefined;
+      const recordId = key && asObject(value)?.[key];
+      referringRecords.push({ type: type ?? (key ? collection : "Managed record"),
+        ...(typeof recordId === "string" && recordId ? { id: recordId } : {}) });
+    }),
   );
-  return Object.freeze(references);
+  return { references, referringRecords };
 };
 
 export const deletePersonalObject = (
@@ -565,9 +576,9 @@ export const deletePersonalObject = (
   );
   if (target === undefined)
     throw new Error(`${type} ${canonicalId} was not found`);
-  const references = findReferences(draft, canonicalId, target);
+  const { references, referringRecords } = findReferences(draft, canonicalId, target);
   if (references.length > 0)
-    return deepFreeze({ draft, deleted: false, references });
+    return deepFreeze({ draft, deleted: false, references, referringRecords });
   return deepFreeze({
     draft: withObjects(draft, {
       ...draft.objects,

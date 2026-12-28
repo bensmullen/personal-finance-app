@@ -48,12 +48,15 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
 }) => {
   const origin = (item: PayrollContributionAllocation) => ({ positionId: item.positionId, allocationId: item.id,
     incomeId: input.incomeId, method: item.calculation.kind });
-  const invalid = (message: string, item?: PayrollContributionAllocation): never => failValidation({
+  const invalid = (message: string, item?: PayrollContributionAllocation, limits?: readonly string[]): never => failValidation({
     severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "payroll_contribution",
-    at: input.at, requirement: message, ...(item
+    at: input.at, requirement: message,
+    ...(limits?.length ? { ruleKind: limits.join(", "), fieldPath: item?.calculation.kind === "fixed" ? "amount" : "rate" } : {}),
+    ...(item
       ? contributionEvidence(item.policy, item.accountId, input.at, origin(item))
       : { entityId: input.incomeId, operation: "payroll", taxYear: input.at.slice(0, 4),
         relatedIds: [...new Set([input.depositAccountId, ...(input.ownerId ? [input.ownerId] : []),
+          ...(input.withholding ?? []).map(election => election.id),
           ...input.allocations.flatMap(a => [a.id, a.accountId, a.positionId, a.policy.personId])])] }),
   });
   if (input.householdWage?.source.version === "household-wage-source/v2") input = { ...input, householdWage: {
@@ -117,7 +120,7 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested, origin(allocation));
     if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at, { ...origin(allocation), accountId: allocation.accountId })); continue; }
     appliedRuleIds.push(...decision.buckets.flatMap(bucket => [bucket.ruleId, ...(typeof bucket.facts.baseRuleId === "string" ? [domainId("tax-rule", bucket.facts.baseRuleId)] : [])]));
-    if (requested.isPositive() && decision.accepted.isZero() && allocation.policy.excessPolicy === "reject") return invalid("Employee payroll contribution exceeds statutory capacity", allocation);
+    if (requested.isPositive() && decision.accepted.isZero() && allocation.policy.excessPolicy === "reject") return invalid("Employee payroll contribution exceeds statutory capacity", allocation, decision.limitingKinds);
     if (decision.accepted.isZero()) continue;
     employee = employee.plus(decision.accepted);
     if (employee.compare(input.gross) > 0) return invalid("Employee contributions exceed gross payroll cash compensation", allocation);

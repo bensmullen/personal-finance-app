@@ -34,12 +34,22 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
   const targets = diagnosticTargets(draft, d);
   const has = (id: string | undefined, type: string) => targets.some(item => item.type === type && item.id === id);
   const payroll = d.positionId && has(d.positionId,"Investment") && has(d.allocationId,"PrimitiveInstance") && has(d.incomeId,"Income");
+  if (d.fieldPath === "owner_id" && d.entityType === "contribution") return {
+    group: external, problem: prefix + "The destination account does not identify the contributor as its owner.",
+    remedy: "Verify both owners. Reconcile the saved account relationship before trying again.", action: { kind: "import" } };
+  if (requirement === "Applicable catch-up deferrals must be Roth" && payroll && d.positionId) return {
+    group: "Fix now", problem: prefix + "This catch-up amount requires a Roth deferral.",
+    remedy: "Reduce the traditional deferral to the ordinary allowance.",
+    action: { kind: "allocation", investmentId: d.positionId, field: d.method === "fixed" ? "payrollAmount" : "payrollRate" } };
   const limit = requirement === "Employee payroll contribution exceeds statutory capacity" || requirement === "Employer contribution exceeds capacity" || d.code === "CONTRIBUTION_LIMIT_APPLIED";
   const gross = requirement === "Employee contributions exceed gross payroll cash compensation";
   if (limit || gross || d.fieldPath === "taxYear") {
     const term = d.fieldPath === "taxYear";
+    const rules: Record<string,string> = { "401k_additions": "plan additions", "401k_elective": "employee deferrals",
+      hsa_individual: "individual HSA contributions", hsa_family: "family HSA contributions" };
+    const constraints = d.ruleKind?.split(", ").map(key => rules[key]).filter(Boolean).join(" and ");
     const problem = prefix + (term ? `The saved facts cover ${d.factsYear ?? "another year"}.` :
-      gross ? "Contributions exceed gross pay." : "The request exceeds the remaining annual allowance.");
+      gross ? "Contributions exceed gross pay." : "The request exceeds the remaining annual allowance" + (constraints ? " for " + constraints : "") + ".");
     if (payroll && d.positionId && !term) return { group: "Fix now", problem, remedy: "Reduce this paycheck contribution.",
       action: { kind: "allocation", investmentId: d.positionId, field: d.method === "fixed" ? "payrollAmount" : "payrollRate" } };
     if (!term && d.positionId && has(d.positionId,"Investment") && !d.incomeId)
@@ -64,7 +74,7 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
       const label = financialField(annualFieldOwners[actual].fieldKey).label;
       const reason = requirement.endsWith("_EXCESS") ? "exceeds the family limit" : resolved.status === "true_conflict" ? "has conflicting sources" :
         actual === "hsaFullYearEligible" && resolved.value === false ? "is not met" : "is not established";
-      return { group: "Fix now", problem: prefix + label + " " + reason + ".", remedy: "Check this year’s records.",
+      return { group: "Fix now", problem: prefix + label + " " + reason + ".", remedy: actual === "eligiblePlanCompensation" ? "Confirm eligible pay from the plan record." : "Check this year’s records.",
         action: { kind: "annual", field: actual, scope } };
     }
     return { group: external, problem: prefix + financialField(annualFieldOwners[field].fieldKey).label + " has no unique verified scope.",

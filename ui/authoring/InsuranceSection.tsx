@@ -76,7 +76,7 @@ function PolicyEditor({ draft, setDraft, policyId, close }: Props & { policyId: 
       <button type="submit" className="primary" disabled={Object.keys(problems).length > 0}>Save term-life policy</button><button className="ghost" type="button" onClick={cancel}>Cancel policy edit</button>
       {message && <EditorFailure operation="Term life coverage" problem={message} action="Review term life coverage" />}
       {technical && <details><summary>Technical details</summary><pre>{technical}</pre></details>}
-      {discard && <div role="alert"><p>There are unsaved policy changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
+      {discard && <div role="alert" data-notification="discard-policy"><p>There are unsaved policy changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
     </form>
   </section>;
 }
@@ -99,7 +99,7 @@ export function InsuredDeathEditor({ draft, setDraft, policyId, close }: Props &
       <button className="primary" type="submit" disabled={!!problem || !scenario}>Save life event</button><button type="button" onClick={cancel}>Cancel life event edit</button>
       {message && <EditorFailure operation="Insured death scenario" problem={message} action="Review insured death scenario" />}
       {technical && <details><summary>Technical details</summary><pre>{technical}</pre></details>}
-      {discard && <div role="alert"><p>There are unsaved life-event changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
+      {discard && <div role="alert" data-notification="discard-event"><p>There are unsaved life-event changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
     </form>
   </section>;
 }
