@@ -62,6 +62,7 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await expect(priority(page)).not.toContainText(/RULE_INPUT|PLAN_COMPENSATION|90000000-/);
     await page.evaluate(() => window.scrollTo(0,0));
     await page.screenshot({ path: info.outputPath("roth-blocked.png"), fullPage: true });
+    await page.locator(".priority-pane").screenshot({ path: info.outputPath("cause.png") });
     const records = priority(page).locator(".record-group > summary");
     if (width === 390) await records.tap();
     else await records.press("Enter");
@@ -79,6 +80,7 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await expect(panel.getByRole("button", { name: "RETIREMENT-DEMO" })).toBeVisible();
     await panel.getByText("Technical evidence", { exact: true }).first().click();
     await expect(panel).toContainText("PLAN_COMPENSATION_REQUIRED");
+    await panel.screenshot({ path: info.outputPath("investigation.png") });
     await page.screenshot({ path: info.outputPath("roth-logs.png"), fullPage: true });
     await page.keyboard.press("Escape");
     await expect(logs).toBeFocused();
@@ -99,6 +101,7 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     // Each monthly paycheck is rounded to cents before applying 5%.
     const usageCents = 45000 + 45111 + 45222 + 45334 + 45446 + 45558;
     await expect(table.getByRole("row").filter({ hasText: "24500" }).getByRole("cell").nth(4)).toHaveText(String(Math.floor(usageCents / 100)) + "." + usageCents % 100);
+    await table.screenshot({ path: info.outputPath("usage.png") });
     await page.screenshot({ path: info.outputPath("roth-corrected.png"), fullPage: true });
   });
 });

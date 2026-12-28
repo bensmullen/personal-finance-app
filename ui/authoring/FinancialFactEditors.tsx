@@ -1,5 +1,5 @@
-import { EditorFailure } from "./LocalFailure.js";
 "use client";
+import { EditorFailure } from "./LocalFailure.js";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { annualFieldOwners, annualFieldsFor, resolveAnnualFinancialFact, recordAnnualFinancialFact, contributionFactSources, authoredAnnualFacts, type AnnualField } from "../../src/application/financialFacts.js";
 import type { FactScope } from "../../src/application/factResolution.js";

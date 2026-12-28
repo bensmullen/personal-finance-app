@@ -1,5 +1,5 @@
-import { EditorFailure } from "./authoring/LocalFailure.js";
 "use client";
+import { EditorFailure } from "./authoring/LocalFailure.js";
 
 import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
 import { useEffect, useRef, useState } from "react";

@@ -1,5 +1,5 @@
-import { LocalFailure } from "./LocalFailure.js";
 "use client";
+import { LocalFailure } from "./LocalFailure.js";
 
 import * as React from "react";
 import { useRef, useState } from "react";

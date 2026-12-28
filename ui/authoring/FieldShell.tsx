@@ -1,5 +1,5 @@
-import { LocalFailure } from "./LocalFailure.js";
 "use client";
+import { LocalFailure } from "./LocalFailure.js";
 import { cloneElement, useId, useState, useEffect, type ChangeEvent, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type ReactNode } from "react";
 import { financialField, fieldProblem, type FinancialField } from "./fieldContract.js";
 import { normalizePersonalInput } from "../forecast/PersonalInputNormalizer.js";

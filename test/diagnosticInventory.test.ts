@@ -2,7 +2,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { expect, test } from "vitest";
 import { createFlagshipHouseholdDraft } from "../src/application/personalMvp.js";
 import { validatePersonalModelJson } from "../src/application/modelPortability.js";
-import { importCause } from "../ui/authoring/ImportFailures.js";
+import { importCause } from "../ui/authoring/importCause.js";
 import { explain } from "../ui/authoring/forecastRecovery.js";
 import { payrollCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
 

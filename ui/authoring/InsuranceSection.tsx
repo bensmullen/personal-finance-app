@@ -1,5 +1,5 @@
-import { EditorFailure } from "./LocalFailure.js";
 "use client";
+import { EditorFailure } from "./LocalFailure.js";
 import { useState } from "react";
 import { InsuranceAuthoringError, authorTermLifePolicy, authorInsuredDeathScenario, unlinkPolicyDeathScenario, termLifeProblems, type TermLifeTerms } from "../../src/application/insuranceAuthoring.js";
 import type { PersonalDraft, JsonObject } from "../../src/application/personalMvp.js";

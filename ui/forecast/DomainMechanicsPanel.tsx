@@ -1,5 +1,5 @@
-import { EditorFailure } from "../authoring/LocalFailure.js";
 "use client";
+import { EditorFailure } from "../authoring/LocalFailure.js";
 import { useState } from "react";
 import { authorDomainOperation, authorOpeningInvestmentLot, authorMortgageRefinance, authorMortgageExtra, type AuthoredDomainOperation, type PersonalDraft, type JsonObject } from "../../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel } from "../entityPresentation.js";
