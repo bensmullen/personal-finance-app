@@ -119,7 +119,7 @@ describe("reviewed metadata projection", () => {
   it("allocates D1 and D2 directly from authenticated issue metadata without a register row", () => {
     const report = traceability({ imported, observations: read(), authority: "issue_metadata", resolveDecision, admitted: new Map() });
     expect(report.status).toBe("LIVE_METADATA_TRACEABILITY_NON_AUTHORIZING");
-    expect(report.snapshot.registry.stage_gates.D1_U1.required_issue_numbers).toEqual([120, 4001]);
+    expect(report.snapshot.registry.stage_gates.D1_U1.required_issue_numbers).toEqual([...register.stage_gates.D1_U1.required_issue_numbers, 4001]);
     expect(report.snapshot.registry.stage_gates.D2.required_issue_numbers).toEqual([
       ...register.stage_gates.D2.required_issue_numbers, 4002,
     ]);
