@@ -16,7 +16,11 @@ are reproducible test choices. The PM's exact dollar inputs were unavailable.
   stopped at the July 2026 paycheck with “Annual pay eligible for this plan
   is not established.” Both errors did not appear at the same time here.
 - [After entering 2026 plan pay](https://github.com/bensmullen/personal-finance-app/actions/runs/52368681827/job/161979963517)
-  the test listens for future-year worker requirements and inspects Error Logs.
+  the browser trace captured 24 PLAN_COMPENSATION_REQUIRED years (2027–2050)
+  and 11 ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED years (2040–2050).
+  The 2027 pay message was visible. The script then timed out seeking Error Logs
+  inside the original blocking pane after it moved. The Roth count comes from
+  the worker response in artifact 18080308865, not a second dialog screenshot.
 
 ## Interaction measurement
 
