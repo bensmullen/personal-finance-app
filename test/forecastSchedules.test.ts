@@ -1,3 +1,5 @@
+import { explain } from "../ui/authoring/forecastRecovery.js";
+import { diagnosticTargets } from "../ui/authoring/diagnosticTargets.js";
 import { expect, it } from "vitest";
 import { changeRequest, planningRequests, withOpeningUnitPrice, type Request } from "../src/application/planningRequests.js";
 import { compileDomainMechanics } from "../src/application/compiler/domainMechanics.js";
@@ -100,6 +102,10 @@ it("moves a cent with explicit zero withholding, retries once and rejects a late
   const committed = canonicalSerialize(after.state);
   expect(canonicalSerialize(executeDomainOperation(after, input, first!).state)).toBe(committed);
   expect(() => executeDomainOperation(after, input, { ...second!, amount: "800.02" })).toThrow();
+  expect(() => executeDomainOperation(after,input,{...second!,amount:"800.02"})).toThrow(expect.objectContaining({
+    issues:[expect.objectContaining({code:"MODELED_WITHDRAWAL_UNFUNDED", entityId:draw.id,
+      operationId:second!.id, fieldPath:"amount", at:second!.at,relatedIds:expect.arrayContaining([family.checking,account])})],
+  }));
   expect(canonicalSerialize(after.state)).toBe(committed);
   expect(executeDomainOperation(after, input, second!).state.accounts[account]!.cash).toEqual(money("800"));
 });
@@ -114,4 +120,20 @@ it("derives an exact opening value without overwriting an imported quote or basi
   expect(() => withOpeningUnitPrice(priced, family.retirementInvestment, "80")).toThrow();
   expect(() => withOpeningUnitPrice(priced, target, "0")).toThrow();
   expect(() => withOpeningUnitPrice(priced, target, "80.001")).toThrow();
+});
+
+it("returns every rejected payment field to its own schedule and keeps the account scope", () => {
+  const saved = changeRequest(model,draw);
+  const damaged = {...saved,objects:{...saved.objects,ForecastSchedule:[{
+    id:draw.id,version:1,goal:draw.goal,answers:{...draw.answers,amount:"800.03",bank:account,withholding:""},
+  }]}};
+  const result = compileDomainMechanics(damaged,{baseCurrency:"USD",asOf:"2026-01-01",simulationStart:"2026-01-01",
+    simulationEnd:"2026-04-01",executionOwnerId:family.person});
+  expect(result.status).toBe("unsupported");
+  expect(result.diagnostics.map(d => d.fieldPath).sort()).toEqual(["amount","bank","withholding"]);
+  for (const item of result.diagnostics) {
+    expect(item.entityId).toBe(draw.id);
+    expect(diagnosticTargets(damaged,item).map(t=>t.type)).toEqual(["ForecastSchedule","Account"]);
+    expect(explain(item,damaged,true).action).toEqual({kind:"schedule",id:draw.id,goal:"draw",field:item.fieldPath});
+  }
 });

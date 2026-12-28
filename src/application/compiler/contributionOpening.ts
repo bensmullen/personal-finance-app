@@ -16,7 +16,10 @@ import { resolveAnnualPolicyCopies } from "../contributionFactResolution.js";
 const ADAPTER = "d1-opening-contribution-usage/v1";
 const SNAPSHOT_ID = "d1c60000-0000-4000-8000-000000000001";
 const record = (value: JsonValue | undefined): value is CanonicalObject => typeof value === "object" && value !== null && !Array.isArray(value);
-const fail = (message: string): never => { throw new Error(message); };
+export class OpeningUsageFailure extends Error {
+  constructor(message: string, readonly relatedIds: readonly string[] = []) { super(message); }
+}
+const fail = (message: string, relatedIds?: readonly string[]): never => { throw new OpeningUsageFailure(message,relatedIds); };
 const exact = (value: JsonValue | undefined) => typeof value === "string" && EXACT_DECIMAL.test(value) && !money(value, USD).isNegative() && money(value, USD).amount.fitsScale(2) ? money(value, USD) : fail("OPENING_USAGE_AMOUNT_INVALID");
 const identity = (policy: ContributionPolicy, kind: D1CapacityKind, key: string) => `${kind === "hsa_family" ? "household" : "person"}:${kind === "hsa_family" ? policy.householdId : policy.personId}:${key}:${policy.facts.taxYear}`;
 const scopeConfirmation = (option: { investmentId: string; policy: ContributionPolicy }) => canonicalSerialize({ investmentId: option.investmentId, policy: { ...option.policy, limits: [...option.policy.limits].sort((a, b) => a.ruleId.localeCompare(b.ruleId)) } });
@@ -48,7 +51,7 @@ export const openingContributionOptions = (model: PortableModelEnvelope) => {
     if (previous && resolveAnnualPolicyCopies(option.investmentId, [
       { id: "existing", label: "Earlier eligibility source", policy: previous.policy },
       { id: "candidate", label: "Contribution eligibility source", policy: option.policy },
-    ]).status !== "known") return fail("HISTORICAL_SCOPE_CONFLICT");
+    ]).status !== "known") return fail("HISTORICAL_SCOPE_CONFLICT",[option.accountId,option.investmentId,option.policy.personId]);
     // Retain the first compatible copy, including historical confirmation
     // identity. Do not overwrite it with future-only assumption metadata.
     if (!previous) unique.set(key, option);
@@ -66,11 +69,11 @@ export const unrepresentedHistoricalAccounts = (model: PortableModelEnvelope, ye
 };
 const requireRepresentableHistory = (model: PortableModelEnvelope, year: number) => {
   const missing = unrepresentedHistoricalAccounts(model, year);
-  if (missing.length) return fail(`OPENING_USAGE_SCOPE_REQUIRED: Define historical legal scope and annual facts for ${missing.map(account => String(account.account_id)).join(", ")} before confirming all prior usage.`);
+  if (missing.length) return fail(`OPENING_USAGE_SCOPE_REQUIRED: Define historical legal scope and annual facts for ${missing.map(account => String(account.account_id)).join(", ")} before confirming all prior usage.`, missing.map(row=>String(row.account_id)));
   for (const option of openingContributionOptions(model).filter(row => row.policy.facts.taxYear === year)) {
     for (const binding of option.policy.limits) {
       const capacity = deriveD1ContributionCapacity(binding.kind, option.policy.facts);
-      if (capacity.status !== "complete") return fail(`OPENING_USAGE_SCOPE_INCOMPLETE: ${capacity.diagnostics.join(", ")}`);
+      if (capacity.status !== "complete") return fail(`OPENING_USAGE_SCOPE_INCOMPLETE: ${capacity.diagnostics.join(", ")}`, [option.accountId,option.investmentId,option.policy.personId]);
     }
   }
 };
@@ -126,6 +129,7 @@ export const compileOpeningContributionUsage = (model: PortableModelEnvelope, st
   if (!options.length && !snapshot(model)) return { contributions, accounts };
   const item = snapshot(model), params = item?.parameters;
   const required = [...new Set(options.flatMap(option => option.policy.limits.map(binding => identity(option.policy, binding.kind, binding.bucketKey))))].sort();
+  const affected = () => [...new Set(options.flatMap(option => [option.accountId,option.investmentId,option.policy.personId,option.policy.householdId]))];
   const missingFacts = [...new Set(options.flatMap(option => {
     const person = objects(model, "Person").find(row => row.person_id === option.policy.personId);
     const name = [person?.first_name, person?.last_name].filter(value => typeof value === "string").join(" ") || "contributor";
@@ -133,18 +137,18 @@ export const compileOpeningContributionUsage = (model: PortableModelEnvelope, st
   }))];
   if (!item) {
     if (start === `${year}-01-01`) return { contributions, accounts };
-    return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Confirm prior ${year} YTD usage before ${start}: ${missingFacts.join(", ")}; unknown usage cannot be treated as zero.`);
+    return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Confirm prior ${year} YTD usage before ${start}: ${missingFacts.join(", ")}; unknown usage cannot be treated as zero.`,affected());
   }
   const saved = savedOpeningContributionUsage(model)!;
   const root = objects(model, "Scenario").filter(row => row.enabled === true && row.base_scenario_id == null);
   if (!record(params) || item.enabled !== true || item.primitive_id !== "P03" || root.length !== 1 || item.scenario_id !== root[0]!.scenario_id || item.start_date != null || item.end_date != null || !record(item.input_bindings) || Object.keys(item.input_bindings).length || !Array.isArray(params.confirmedBuckets)) return fail("OPENING_USAGE_SNAPSHOT_INVALID");
   if (saved.asOf.slice(0, 4) !== start.slice(0, 4)) {
     if (start === `${year}-01-01`) return { contributions, accounts };
-    return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Supply ${year} prior YTD history.`);
+    return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Supply ${year} prior YTD history.`,affected());
   }
   requireRepresentableHistory(model, year);
   const confirmedBuckets = params.confirmedBuckets;
-  if (saved.asOf !== start || required.some(key => !confirmedBuckets.includes(key))) return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Confirm complete prior YTD usage at forecast boundary ${start} for all current scopes.`);
+  if (saved.asOf !== start || required.some(key => !confirmedBuckets.includes(key))) return fail(`OPENING_CONTRIBUTION_USAGE_REQUIRED: Confirm complete prior YTD usage at forecast boundary ${start} for all current scopes.`,affected());
   if (params.confirmedScopes !== undefined ? !Array.isArray(params.confirmedScopes) || options.some(option => !Array.isArray(params.confirmedScopes) || !params.confirmedScopes.includes(scopeConfirmation(option))) : historicalContributionScopes(model).length > 0) return fail("OPENING_CONTRIBUTION_USAGE_REQUIRED: Reconfirm prior history after adding or changing historical scopes.");
   const at = instant(new Date(Date.parse(`${start}T00:00:00.000Z`) - 1).toISOString());
   const entries = params.entries;

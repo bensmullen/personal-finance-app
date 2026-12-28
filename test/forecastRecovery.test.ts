@@ -120,3 +120,24 @@ test("missing source authority remains distinct within a shared code and cannot 
   expect(rows.map(row=>row.problem)).toEqual(["original","signer","tax or premium","custodian","health"].map(part=>expect.stringContaining(part)));
   expect(rows.every(row=>row.action.kind==="sources" && !row.problem.includes("PRIVATE"))).toBe(true);
 });
+
+test("a malformed saved ID identifies its requirement and record without turning a bad value into a link", () => {
+  const records = draft.objects.Income!.map(row => ({...row as object,income_id:"PRIVATE_BAD_ID", owner_id:"PRIVATE_OWNER"}));
+  const model = {...draft,objects:{...draft.objects,Income:records}};
+  const issues = validatePersonalDraft(model);
+  const rows = forecastRecovery({...base,draft:model,issues}).filter(row => row.evidence?.operation==="Saved model validation");
+  const ownId = rows.find(row=>row.evidence?.fieldPath==="income_id")!;
+  expect(ownId.problem).toMatch(/Income 1 .*Income identifier must be a valid UUID/);
+  expect(ownId.evidence).toMatchObject({recordIndex:0,requirement:"income id must be a UUID"});
+  expect(ownId.action.kind).toBe("import");
+  expect(rows.find(row=>row.evidence?.fieldPath==="owner_id")?.problem).toContain("Owner must be a valid UUID");
+  expect(JSON.stringify(rows)).not.toContain("PRIVATE");
+});
+
+test("same tax finding stays separate by comparison leg and run", () => {
+  const item = {entityType:"tax_capability", category:"rule_selection", taxYear:"2026", jurisdiction:"US:NY", requirement:"RULE_NOT_ACTIVE"};
+  const primary = {...item,comparisonLeg:0,comparisonRunId:"first"};
+  const alternate = {...primary,comparisonLeg:1};
+  const rows = forecastRecovery({...base,diagnostics:[primary,alternate,primary,{...alternate,comparisonRunId:"second"}]});
+  expect(rows.map(r=>[r.evidence?.comparisonLeg,r.evidence?.comparisonRunId])).toEqual([[0,"first"],[1,"first"],[1,"second"]]);
+});

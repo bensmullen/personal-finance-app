@@ -28,7 +28,7 @@ function indexFor(draft: PersonalDraft) {
   for (const type of PERSONAL_OBJECT_TYPES) for (const item of objectEntries(draft, type)) {
     add(item, { id: objectId(type, item), type, objectType: type, label: safeLabel(objectLabel(type, item), type), editable: false });
   }
-  for (const [type, key] of [["Event","event_id"],["PrimitiveInstance","primitive_instance_id"],["TaxRule","tax_rule_id"],
+  for (const [type, key] of [["EventEffect","event_effect_id"],["ForecastSchedule","id"],["Event","event_id"],["PrimitiveInstance","primitive_instance_id"],["TaxRule","tax_rule_id"],
     ["Plan","plan_id"],["Insurance","insurance_id"],["InsurancePolicy","policy_id"]] as const) {
     for (const item of draft.objects[type] ?? []) {
       if (!record(item)) continue;
@@ -43,7 +43,7 @@ function indexFor(draft: PersonalDraft) {
         adapter === "d1-historical-contribution-scope/v1" ? "Prior contributions" :
         adapter === "u1-scoped-financial-fact/v1" ? "Annual financial fact" : "Managed calculation relationship";
       const label = safeLabel(item.name, rule ?? (type === "TaxRule" ? "Recorded tax rule" : type === "Event" ? "Saved plan activity" :
-        type === "PrimitiveInstance" ? managed : type));
+        type === "PrimitiveInstance" ? managed : type === "ForecastSchedule" ? item.goal === "draw" ? "Scheduled withdrawal" : "Scheduled premium" : type === "EventEffect" ? "Activity effect" : type));
       const dates = [item.effective_date ?? item.start_date, item.expiration_date ?? item.end_date]
         .filter(value => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value)).join(" to ");
       add(item, { id, type, label, editable: false, description: [type === "TaxRule" ? "Read-only rule" :
@@ -73,6 +73,9 @@ export function exactDiagnosticTargets(draft: PersonalDraft, id: string, fieldPa
 export function diagnosticTargets(draft: PersonalDraft, diagnostic: DisplayDiagnostic): readonly DiagnosticTarget[] {
   const ids = new Set([diagnostic.entityId, ...(diagnostic.relatedIds ?? []), diagnostic.ruleId,
     diagnostic.personId, diagnostic.accountId, diagnostic.positionId, diagnostic.allocationId, diagnostic.incomeId, diagnostic.householdId]);
+  // A generated comparison scenario need not be a saved Scenario record.
+  if (diagnostic.scenarioId && indexFor(draft).get(diagnostic.scenarioId)?.some(entry=>entry.target.type==="Scenario"))
+    ids.add(diagnostic.scenarioId);
   return [...ids].flatMap(id => {
     if (!id) return [];
     const salary = diagnostic.category === "payroll_source_unsupported" && id === diagnostic.entityId

@@ -1,4 +1,4 @@
-import { payrollCauses, purchaseCauses } from "./diagnosticCauses.js";
+import { historyCauses, payrollCauses, purchaseCauses } from "./diagnosticCauses.js";
 import type { PayrollContributionPlan } from "../../src/application/personalMvp.js";
 import { annualFieldOwners, type AnnualField } from "../../src/application/financialFacts.js";
 import { financialField } from "./fieldContract.js";
@@ -11,6 +11,7 @@ export function payrollCharacters(accountType: unknown): readonly PayrollContrib
 }
 export function authoringFailure(error: unknown): string {
   const text = error instanceof Error ? error.message : "";
+  if (Object.hasOwn(historyCauses,text)) return historyCauses[text]!;
   if (Object.hasOwn(purchaseCauses, text)) return purchaseCauses[text]!;
   if (Object.hasOwn(payrollCauses, text)) return payrollCauses[text]!;
   if (text.startsWith("ANNUAL_FACT_CONFLICT:")) {

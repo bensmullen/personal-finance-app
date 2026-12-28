@@ -61,6 +61,7 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     expect(evidence.join(" ")).toContain("RULE_INPUT_INVALID contribution PLAN_COMPENSATION_REQUIRED 2026 facts 401k_additions 90000000-0000-4000-8000-000000000009 90000000-0000-4000-8000-000000000005");
     await expect(priority(page)).not.toContainText(/RULE_INPUT|PLAN_COMPENSATION|90000000-/);
     await page.evaluate(() => window.scrollTo(0,0));
+    await page.screenshot({ path: info.outputPath("first-screen.png") });
     await page.screenshot({ path: info.outputPath("roth-blocked.png"), fullPage: true });
     await page.locator(".priority-pane").screenshot({ path: info.outputPath("cause.png") });
     const records = priority(page).locator(".record-group > summary");
@@ -85,10 +86,13 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await page.keyboard.press("Escape");
     await expect(logs).toBeFocused();
     await annual(page).press("Enter");
+    await expect(dialog(page).getByLabel("Annual pay eligible for this plan",{exact:true})).toBeFocused();
+    await dialog(page).screenshot({path:info.outputPath("annual-owner.png")});
     await page.keyboard.press("Escape");
     await expect(annual(page)).toBeFocused();
     if (width === 390) {
       await page.addStyleTag({ content: "html {font-size:200%}" });
+      await page.locator(".priority-pane").screenshot({path:info.outputPath("cause-200.png")});
       await page.screenshot({ path: info.outputPath("roth-200.png"), fullPage: true });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     }

@@ -131,3 +131,27 @@ export const payrollCauses: Readonly<Record<string,string>> = {
   WORKPLACE_EVENT_COMPLEXITY_UNSUPPORTED: "The saved workplace event is not a supported scheduled event.",
   WORKPLACE_EVENT_BINDING_INVALID: "The workplace event needs a valid vesting or forfeiture link.",
 };
+
+export const historyCauses: Readonly<Record<string,string>> = {
+  OPENING_CONTRIBUTION_USAGE_REQUIRED: "Prior usage is unconfirmed at the forecast start.",
+  OPENING_USAGE_ACCOUNT_REQUIRED: "The contribution account is missing.",
+  OPENING_USAGE_AMOUNT_INVALID: "Prior contributions require a nonnegative amount in dollars and cents.",
+  OPENING_USAGE_BOUNDARY_INVALID: "Enter the date when this forecast starts.",
+  OPENING_USAGE_CATCHUP_INVALID: "The catch-up split exceeds the allowance or uses an ineligible contribution type.",
+  OPENING_USAGE_CHARACTER_INVALID: "The prior contribution type does not match the account.",
+  OPENING_USAGE_CONFIRMATION_REQUIRED: "Confirm all prior contributions, including zero amounts.",
+  OPENING_USAGE_DUPLICATE_IDENTITY: "Two prior contributions share an identifier.",
+  OPENING_USAGE_DUPLICATE_PATH: "The same prior contribution category is recorded twice.",
+  OPENING_USAGE_ENTRIES_INVALID: "Prior contributions are not stored as a list.",
+  OPENING_USAGE_ENTRY_INVALID: "A prior contribution lacks a valid entry or holding identifier.",
+  OPENING_USAGE_ID_COLLISION: "The prior contribution identifier already belongs to another record.",
+  OPENING_USAGE_PATH_REQUIRED: "A prior contribution has no matching holding and contribution category.",
+  OPENING_USAGE_ROOT_REQUIRED: "Prior contributions need one active base plan.",
+  OPENING_USAGE_SCOPE_CHANGED: "The contribution facts changed after the last confirmation.",
+  OPENING_USAGE_SCOPE_INCOMPLETE: "Eligibility is unverified for the prior contribution year.",
+  OPENING_USAGE_SCOPE_REQUIRED: "Define the historical account or employer plan for each missing holding.",
+  OPENING_USAGE_SNAPSHOT_AMBIGUOUS: "Multiple saved histories cover the same opening.",
+  OPENING_USAGE_SNAPSHOT_INVALID: "The saved history does not match the active plan or its opening.",
+  OPENING_USAGE_SPLIT_INVALID: "The ordinary portion cannot exceed the total. January 1 requires zero prior usage.",
+  HISTORICAL_SCOPE_CONFLICT: "Prior and future eligibility disagree for this holding and year.",
+};

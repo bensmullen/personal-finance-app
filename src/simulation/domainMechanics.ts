@@ -33,6 +33,7 @@ export interface DomainOperation {
   readonly taxFacts: RecognizedTaxEconomics["facts"];
   readonly sourceRefs?: readonly string[];
   readonly generated?: boolean;
+  readonly scheduleId?: string;
 }
 export interface DomainMechanicsInput { readonly currency: string; readonly holdings: readonly DomainHolding[]; readonly operations: readonly DomainOperation[] }
 interface DomainRuntime {
@@ -72,6 +73,19 @@ export const longTermHolding = (acquired: string, disposed: string): boolean =>
 
 /** All effects and basis changes are returned as one isolated candidate. */
 export const executeDomainOperation = (opening: OperationState, input: DomainMechanicsInput, operation: DomainOperation): OperationState & { readonly facts: HouseholdOperationFacts } => {
+  try { return executeActivity(opening,input,operation); }
+  catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    const scope = operationScope(operation,input);
+    throw new ValidationError(error.issues.map(issue => ({
+      entityId: operation.scheduleId ?? operation.id, operationId: operation.id, at: operation.at, operation: scope.operation,
+      ...(operation.scheduleId && ["DOMAIN_INSUFFICIENT_CASH","MODELED_WITHDRAWAL_UNFUNDED"].includes(issue.code) ? {fieldPath:"amount"} : {}),
+      ...issue, relatedIds: [...new Set([...scope.relatedIds,...(issue.relatedIds ?? [])])],
+    })));
+  }
+};
+
+const executeActivity = (opening: OperationState, input: DomainMechanicsInput, operation: DomainOperation): OperationState & { readonly facts: HouseholdOperationFacts } => {
   const currency = Currency.of(input.currency), zero = Money.zero(currency), rounding = new RoundingPolicy(currency.minorUnitScale, "half_even");
   const at = instant(operation.at), amount = Money.parse(operation.amount, currency);
   if (amount.isNegative() || !amount.amount.fitsScale(currency.minorUnitScale)) fail("DOMAIN_AMOUNT_INVALID", "Use nonnegative money at cash settlement precision.");
@@ -254,8 +268,9 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
       }
       post("estimate", legs);
       // Unknown basis cannot be treated as either fully taxable or fully exempt.
-      taxDiagnostics.push(taxDiagnostic("modeled_distribution_character",
-        "Withdrawal cash and estimated federal withholding only. Taxable basis, qualification and additional taxes are unresolved.", undefined, operation.id));
+      taxDiagnostics.push({ ...taxDiagnostic("modeled_distribution_character",
+        "Withdrawal cash and estimated federal withholding only. Taxable basis, qualification and additional taxes are unresolved.", undefined, operation.scheduleId ?? operation.id),
+        ...operationScope(operation,input), operationId:operation.id, at, taxYear:at.slice(0,4) });
       break;
     }
     case "insurance_premium": {
@@ -357,17 +372,7 @@ export const createDomainMechanicsParticipant = (configuration: DomainMechanicsI
       descriptor: { id: "domain:" + operation.id, domain: "domain_mechanics", operationClass: "domain_mechanics:" + operation.kind, sequencingInstant: instant(operation.at),
         dependsOn: [...input.operations.filter(other => other.at === operation.at && (other.order < operation.order || other.order === operation.order && (other.generated || operation.generated) && other.id < operation.id)).map(other => "domain:" + other.id), ...work.filter(item => item.sequencingInstant === operation.at && item.operationClass === "cash_income_settlement").map(item => item.id)].sort(),
         resourceAccesses: domainCashAccesses(input, operation), traceRefs: (operation.sourceRefs ?? []).map(ref => calculationTraceRef(calculationTraceId(ref))) },
-      execute: opening => {
-        try { return executeDomainOperation(opening, input, operation); }
-        catch (error) {
-          if (!(error instanceof ValidationError)) throw error;
-          const scope = operationScope(operation,input);
-          throw new ValidationError(error.issues.map(issue => ({
-            entityId: operation.id, operationId: operation.id, at: operation.at, operation: scope.operation,
-            ...issue, relatedIds: [...new Set([...scope.relatedIds,...(issue.relatedIds ?? [])])],
-          })));
-        }
-      },
+      execute: opening => executeDomainOperation(opening,input,operation),
     })) }),
   } satisfies HouseholdKernelParticipant);
   ownedDomainMechanicsParticipants.add(participant);

@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
-import { ErrorLogs, RecordLinks, reviewEvidence, type LogContext } from "./ErrorLogs.js";
+import { ErrorLogs, RecordLinks, comparisonLabel, reviewEvidence, type LogContext } from "./ErrorLogs.js";
 import { AnnualRepair, AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { groups, type RecoveryAction, type RecoveryIssue } from "./forecastRecovery.js";
 import type { LocalUndo } from "./localEdit.js";
@@ -13,6 +13,8 @@ function actionLabel(action: RecoveryAction) {
   switch (action.kind) {
     case "comparison": return "Review comparison";
     case "review": return "Review evidence";
+    case "activity":
+    case "schedule":
     case "allocation":
     case "entity": return "Fix this";
     case "paycheck": return "Review paycheck";
@@ -33,8 +35,8 @@ export function RecoveryButton({ action, draft, act, evidence }: HelpProps & { a
     <button type="button" className="calm-action" onClick={event => action.kind === "review" ? reviewEvidence(event.currentTarget,evidence) : act(action)}>{actionLabel(action)}</button>;
 }
 export function Correction({ issue, draft, act, priority = false }: HelpProps & { issue: RecoveryIssue; priority?: boolean }) {
-  return <div className={priority ? "calm-blocker" : "recovery-row"} role={priority ? "alert" : undefined} aria-label={priority ? "Priority correction" : undefined}>
-    <p><strong>{issue.problem}</strong> {issue.remedy}</p>
+  return <div className={priority ? "calm-blocker" : "recovery-row"} role={priority ? "alert" : undefined} data-notification="priority-correction" aria-label={priority ? "Priority correction" : undefined}>
+    <p><strong>{comparisonLabel(issue.evidence)}{issue.problem}</strong> {issue.remedy}</p>
     {issue.action && <RecoveryButton key={issue.action.kind} draft={draft} act={act} action={issue.action} evidence={issue.evidence} />}
     <RecordLinks draft={draft} act={act} evidence={issue.evidence} />
   </div>;

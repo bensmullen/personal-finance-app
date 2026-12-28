@@ -4,7 +4,7 @@ import { createFlagshipHouseholdDraft } from "../src/application/personalMvp.js"
 import { exportPersonalModelJson, validatePersonalModelJson } from "../src/application/modelPortability.js";
 import { importCause, importField } from "../ui/authoring/importCause.js";
 import { explain } from "../ui/authoring/forecastRecovery.js";
-import { payrollCauses, purchaseCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
+import { historyCauses, payrollCauses, purchaseCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
 
 function sources(root: string, extension: string): string[] {
   return readdirSync(root, { withFileTypes: true }).flatMap(file => {
@@ -20,7 +20,7 @@ test("notification owners and rule producers require an explicit inventory entry
   const surfaces = [...sources("ui",".tsx"), ...sources("app",".tsx")].filter(file =>
     /role=["'](?:alert|status)["']|set\w*(?:Error|Notice|Message)\(|aria-invalid|\.error\b|\.diagnostics\b|<(?:LocalFailure|EditorFailure)\b/.test(readFileSync(file,"utf8")));
   expect(surfaces.sort()).toEqual([
-    "EntityEditor", "PersonalFinanceApp", "authoring/FieldShell", "authoring/FinancialFactEditors",
+    "EntityEditor", "PersonalFinanceApp", "authoring/ErrorLogs", "authoring/FieldShell", "authoring/FinancialFactEditors",
     "authoring/ForecastHelp", "authoring/GuidedFields", "authoring/ImportFailures", "authoring/InsuranceSection",
     "authoring/LocalFailure", "authoring/PlanningGoals", "calm/CalmPresentation", "forecast/CashAllocation",
     "forecast/DomainMechanicsPanel", "forecast/ForecastSetupSuggestions", "forecast/HouseholdChart",
@@ -45,6 +45,8 @@ test("notification owners and rule producers require an explicit inventory entry
     for (const match of source.matchAll(/(?:fail|new Error)\("([A-Z0-9_]+)"/g))
       expect(Object.hasOwn(purchaseCauses,match[1]!) || Object.hasOwn(payrollCauses,match[1]!),match[1]).toBe(true);
   }
+  for (const match of readFileSync("src/application/compiler/contributionOpening.ts","utf8").matchAll(/\bOPENING_[A-Z_]+/g))
+    expect(Object.hasOwn(historyCauses,match[0]),match[0]).toBe(true);
   const routed = new Set([...Object.keys(taxCauses), "payment_funding","settlement_timing","wage_gross_to_net_withholding",
     "payroll_source_unsupported","projected_current_law","contribution_annual_facts","residence_jurisdiction_periods",
     "work_service_jurisdiction_allocations","filing_status","filing_status_conflict","filing_status_missing"]);
@@ -56,6 +58,13 @@ test.each(Object.entries(taxCauses))("tax boundary %s keeps its year and jurisdi
   expect(result.problem).toBe("Federal · 2027 · " + reason);
   expect(result.action?.kind).toBe(category === "opening_tax_year" ? "setup" : "review");
   expect(result.remedy).toBeTruthy();
+});
+test.each(Object.entries(historyCauses))("prior usage %s has its own verified reason", (requirement,reason) => {
+  const cause = explain({code:"OPENING_CONTRIBUTION_USAGE_INCOMPLETE",requirement,taxYear:"2026"},model,true);
+  expect(cause.problem).toBe("2026 · " + reason);
+  if (requirement === "OPENING_USAGE_SCOPE_REQUIRED") expect(cause.action).toEqual({kind:"setup",target:"historicalHolding"});
+  if (requirement === "OPENING_USAGE_BOUNDARY_INVALID") expect(cause.action).toEqual({kind:"setup",target:"ytdDate"});
+  if (requirement === "OPENING_USAGE_DUPLICATE_IDENTITY") expect(cause.action.kind).toBe("import");
 });
 test.each(Object.entries(purchaseCauses))("saved purchase %s keeps its rejected requirement", (code,reason) => {
   const issue = explain({code},model,true);
@@ -89,6 +98,7 @@ const announcements: Record<string,Record<string,string>> = {
     "EntityEditor": "discard-record",
     "PersonalFinanceApp": "saved-facts cash-shortfall comparison-shortfall forecast-cutoff household-shortfalls summary-shortfalls standalone-shortfalls",
     "authoring/FieldShell": "field-summary",
+    "authoring/ForecastHelp": "priority-correction",
     "authoring/FinancialFactEditors": "discard-annual",
     "authoring/InsuranceSection": "discard-policy discard-event",
     "authoring/LocalFailure": "inline-repair",
@@ -114,7 +124,8 @@ test("every individual alert or announcement is registered, including additional
   const files = [...sources("ui",".tsx"), ...sources("app",".tsx")];
   for (const [role, inventory] of Object.entries(announcements)) {
     const expected = Object.entries(inventory).flatMap(([path,names]) => names.split(" ").map(name => "ui/" + path + ".tsx " + name));
-    const found = files.flatMap(path => [...readFileSync(path,"utf8").matchAll(/role=["'](status|alert)["'](?: data-notification="([^"]+)")?/g)]
+    const found = files.flatMap(path => [...readFileSync(path,"utf8")
+      .replace(/role=\{[^}]*?["'](alert|status)["'][^}]*?\}/g,'role="$1"').matchAll(/role=["'](status|alert)["'](?: data-notification="([^"]+)")?/g)]
       .filter(match => match[1] === role).map(match => path + " " + (match[2] ?? "unregistered")));
     expect(found.sort()).toEqual(expected.sort());
   }

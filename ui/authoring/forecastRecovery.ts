@@ -1,4 +1,7 @@
-import { payrollCauses, purchaseCauses, taxProblem } from "./diagnosticCauses.js";
+import { activityChoices } from "./activityChoices.js";
+import { domainActivities } from "../../src/application/investmentActivity.js";
+import { forecastSchedules } from "../../src/application/compiler/forecastSchedules.js";
+import { historyCauses, payrollCauses, purchaseCauses, taxProblem } from "./diagnosticCauses.js";
 import type { AnnualField } from "../../src/application/financialFacts.js";
 import type { FactScope } from "../../src/application/factResolution.js";
 import { ruleRecovery } from "./ruleRecovery.js";
@@ -8,12 +11,14 @@ import { currentPlan } from "../../src/application/forecastSetup.js";
 import { objectEntries, type DisplayDiagnostic } from "../entityPresentation.js";
 import { diagnosticSummary } from "./diagnosticSummary.js";
 import { diagnosticTargets, type DiagnosticTarget } from "./diagnosticTargets.js";
-import { entityField } from "./fieldContract.js";
+import { entityField, financialField } from "./fieldContract.js";
 
 export type RecoveryAction =
   | { kind: "annual"; field: AnnualField; scope: FactScope }
   | { kind: "allocation"; investmentId: string; field: string }
   | { kind: "comparison"; field: string }
+  | { kind: "activity"; eventId: string; holdingId: string; field: string }
+  | { kind: "schedule"; id: string; goal:"draw"|"premium"; field: string }
   | { kind: "review" }
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
@@ -72,12 +77,45 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     remedy: category === "opening_tax_year" ? "Start on January 1 to include the full year." :
       "Use recorded balances. Verify tax coverage before relying on after-tax totals.",
     action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
+  if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.requirement && Object.hasOwn(historyCauses,d.requirement)) {
+    const problem = [year,historyCauses[d.requirement]].filter(Boolean).join(" · ");
+    if (["OPENING_USAGE_SCOPE_REQUIRED","OPENING_USAGE_SCOPE_INCOMPLETE","HISTORICAL_SCOPE_CONFLICT"].includes(d.requirement))
+      return {group:fix,problem,remedy:"Check historical eligibility for this year.",action:setup("historicalHolding")};
+    if (["OPENING_CONTRIBUTION_USAGE_REQUIRED","OPENING_USAGE_BOUNDARY_INVALID","OPENING_USAGE_SCOPE_CHANGED","OPENING_USAGE_CONFIRMATION_REQUIRED"].includes(d.requirement))
+      return {group:fix,problem,remedy:"Check the boundary and confirm prior totals, including zero.",action:setup("ytdDate")};
+    return {group:external,problem,remedy:"Reconcile the saved history before importing corrections.",action:{kind:"import"}};
+  }
   if (Object.hasOwn(purchaseCauses,code) || Object.hasOwn(payrollCauses,code))
     return {group: external, problem: purchaseCauses[code] ?? payrollCauses[code]!,
       remedy: "Reconcile the saved contribution policy with its source before importing corrections.", action:{kind:"import"}};
-  if (d.entityType === "domain_mechanics" && d.requirement && d.operation)
-    return {group: external, problem: [d.operation,d.at?.slice(0,10),d.requirement].filter(Boolean).join(" · "),
-      remedy: "Review the saved activity before using later balances.", action:{kind:"review"}};
+  if ((d.entityType === "domain_mechanics" || code === "D1B_DOMAIN_UNSUPPORTED") && d.requirement) {
+    const targets = diagnosticTargets(draft,d);
+    const owner = targets.find(row => row.id === d.entityId);
+    const problem = [owner?.objectType ? owner.label : d.operation, d.at?.slice(0,10),d.requirement].filter(Boolean).join(" · ");
+    if (owner?.type === "ForecastSchedule" && d.fieldPath) {
+      const schedule = forecastSchedules(draft).find(row => row.id === owner.id);
+      if (schedule) return {group:fix,problem,remedy:"Correct the estimate and apply it again.",
+        action:{kind:"schedule",id:schedule.id,goal:schedule.goal,field:d.fieldPath}};
+    }
+    if (owner?.type === "Event") {
+      const activity = domainActivities(draft).find(row => row.event.event_id === owner.id);
+      const holdingId = activity?.terms.holdingId;
+      const holdings = objectEntries(draft,"Investment").filter(row => row.investment_id === holdingId);
+      const accounts = objectEntries(draft,"Account").filter(row => row.account_id === holdings[0]?.account_id);
+      if (typeof holdingId === "string" && holdings.length === 1 && accounts.length === 1 &&
+          activityChoices("investment",holdings[0],accounts[0]).available.some(([kind]) => kind === activity?.terms.kind)) {
+        const fields: Record<string,string> = { DOMAIN_QUANTITY_UNAVAILABLE:"operationUnits",DOMAIN_QUANTITY_REQUIRED:"operationUnits",
+          DOMAIN_OPTION_CONTRACTS_INVALID:"operationUnits", DOMAIN_LOT_DATE_INVALID:"operationDate", DOMAIN_OPTION_EXPIRATION_INVALID:"operationDate",
+          DOMAIN_INSUFFICIENT_CASH:activity?.terms.kind === "call_exercise" ? "operationUnits" : "operationAmount",
+          DOMAIN_AMOUNT_INVALID:"operationAmount",DOMAIN_PURCHASE_PRICE_MISMATCH:"operationAmount",DOMAIN_REINVESTMENT_PRICE_MISMATCH:"operationUnits",
+          DOMAIN_FUNDING_ACCOUNT_UNSUPPORTED:"operationFunding",DOMAIN_RETIREMENT_DESTINATION_REQUIRED:"operationDestination" };
+        const field = d.fieldPath ?? fields[code];
+        if (field) return {group:fix,problem,remedy:"Check the scheduled " + financialField(field).label.toLowerCase() + ".",
+          action:{kind:"activity",eventId:owner.id,holdingId,field}};
+      }
+    }
+    return {group:external, problem, remedy:"Verify the original terms. Import corrections for read-only activity.", action:{kind:"import"}};
+  }
   if (code === "PAYROLL_CONTRIBUTION_UNSUPPORTED") return { group: external,
     problem: d.message === "PAYROLL_GROSS_SALARY_OWNER_REQUIRED" && d.requirement && /^[A-Za-z ]+$/.test(d.requirement)
       ? d.requirement + "." : Object.hasOwn(payrollCauses, d.message ?? "") ? payrollCauses[d.message!]! : "The saved payroll policy could not be compiled.",
@@ -276,12 +314,16 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
   }
   for (const issue of issues) {
     const key = JSON.stringify([issue.objectType, issue.objectId, issue.recordIndex, issue.field, issue.message]);
-    const evidence = { operation: "Saved model validation", ...(issue.objectId ? { entityId: issue.objectId } : {}),
+    const evidence = { operation: "Saved model validation",
+      ...(issue.requirement ? { requirement:issue.message, code:"FIELD_" + issue.requirement.toUpperCase() } : {}),
+      ...(issue.recordIndex !== undefined ? {recordIndex:issue.recordIndex} : {}), ...(issue.objectId ? { entityId: issue.objectId } : {}),
       ...(issue.objectType ? { entityType: issue.objectType } : {}), ...(issue.field ? { fieldPath: issue.field } : {}) };
     if (seen.has(key)) continue;
     const target = issue.objectId ? diagnosticTargets(draft, { entityId: issue.objectId, ...(issue.field ? { fieldPath: issue.field } : {}) })[0] : undefined;
-    const label = issue.field && issue.objectType ? entityField(issue.field, issue.objectType)?.label : undefined;
-    const reason = issue.message.includes("required") ? "is missing" : issue.message.includes("decimal") ? "needs an exact decimal" : "has an invalid reference";
+    const readableField = issue.field?.replace(/_id$/, " identifier").replaceAll("_"," ").replace(/^./, letter => letter.toUpperCase());
+    const label = issue.field && issue.objectType ? entityField(issue.field, issue.objectType)?.label ?? readableField : readableField;
+    const reason = issue.requirement === "required" ? "is missing" : issue.requirement === "decimal" ? "needs an exact decimal" :
+      issue.requirement === "uuid" ? "must be a valid UUID" : "failed validation";
     const name = !target?.objectType && issue.recordIndex !== undefined ? (issue.objectType ?? "Record") + " " + (issue.recordIndex + 1) :
       plain(target?.label ?? "Saved plan", "Saved plan");
     const problem = name + " · " + (label ?? "Recorded fact") + " " + reason + ".";
@@ -335,7 +377,7 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
 
 /** Allow-list the identity. Never traverse law catalogs, source books or histories. */
 export function diagnosticIdentity(d: Diagnostic) {
-  return JSON.stringify([d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear,
+  return JSON.stringify([d.recordIndex, d.comparisonLeg, d.comparisonRunId, d.scenarioId, d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear,
     [...new Set(d.relatedIds ?? [])].sort(), d.operation, d.at, d.character, d.sponsorId, d.ruleId, d.ruleKind,
     d.factsYear, d.requirement, d.message, d.severity, d.personId, d.householdId, d.positionId, d.accountId, d.fundingId,
     d.operationId, d.allocationId, d.incomeId, d.method, d.effectiveFrom, d.effectiveUntil, [...new Set(d.affectedOutputs ?? [])].sort()]);

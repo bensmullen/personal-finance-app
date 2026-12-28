@@ -251,7 +251,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
           {row.answers.date! >= settings.simulationEnd || (row.answers.end ? row.answers.end <= settings.simulationStart : row.answers.date! < settings.simulationStart)
             ? <button onClick={() => visit("setup")}>Outside forecast · review dates</button>
             : <button className="primary" onClick={() => visit("cash", (row.answers.date! < settings.simulationStart ? settings.simulationStart : row.answers.date!).slice(0, 7))}>See payment and balances</button>}
-          <button onClick={() => open(row)}>Edit estimate</button>
+          <button data-edit-schedule={row.id} onClick={() => open(row)}>Edit estimate</button>
           {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of estimate</button>
             <button onClick={() => setDeleting("")}>Keep estimate</button></> : <button onClick={() => setDeleting(row.id)}>Remove estimate</button>}
         </div>

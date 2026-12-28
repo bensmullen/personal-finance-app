@@ -4,7 +4,7 @@ import { financialField } from "./fieldContract.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import type { DisplayDiagnostic } from "../entityPresentation.js";
 import { diagnosticTargets, type DiagnosticTarget } from "./diagnosticTargets.js";
-import type { RecoveryAction, RecoveryIssue } from "./forecastRecovery.js";
+import { diagnosticIdentity, type RecoveryAction, type RecoveryIssue } from "./forecastRecovery.js";
 import { AnnualRepair, AnnualFilingRepair } from "./FinancialFactEditors.js";
 
 type Navigation = { draft: PersonalDraft; act: (action: RecoveryAction) => void };
@@ -34,8 +34,11 @@ export type LogContext = {
   start?: string; end?: string; cutoff?: string; stale?: boolean; operation?: string;
 };
 const token = (text?: string) => text && /^[A-Za-z0-9_.:/-]{1,100}$/.test(text) ? text : undefined;
+export function comparisonLabel(d?:DisplayDiagnostic) {
+  return d?.comparisonLeg === undefined ? "" : d.comparisonLeg === 0 ? "Current plan · " : "Alternative " + d.comparisonLeg + " · ";
+}
 export function TechnicalFields({ evidence: d }: { evidence: DisplayDiagnostic }) {
-  return <span className="technical-fields"><code>{[d.code, d.category, d.entityType, d.fieldPath, d.ruleKind, d.requirement, d.entityId, d.ruleId, d.method, d.operationId, d.fundingId, d.allocationId, d.personId, d.incomeId, d.accountId, d.positionId, d.householdId,
+  return <span className="technical-fields"><code>{[d.code, d.comparisonRunId, d.scenarioId, d.category, d.entityType, d.fieldPath, d.ruleKind, d.requirement, d.entityId, d.ruleId, d.method, d.operationId, d.fundingId, d.allocationId, d.personId, d.incomeId, d.accountId, d.positionId, d.householdId,
     ...(d.relatedIds ?? []), ...(d.affectedOutputs ?? [])].map(token).filter(Boolean).join(" · ")}</code></span>;
 }
 function AnnualEvidence({ draft, act, action }: Navigation & { action: Extract<RecoveryAction, {kind:"annual"}> }) {
@@ -72,7 +75,7 @@ export function ErrorLogs({ items, draft, act, context = {} }: Navigation & { it
     if (!trigger) return;
     const review = (event: Event) => {
       const { evidence, control } = (event as CustomEvent).detail;
-      const index = items.findIndex(row => row.evidence === evidence);
+      const index = items.findIndex(row => row.evidence === evidence || evidence && row.evidence && diagnosticIdentity(row.evidence) === diagnosticIdentity(evidence));
       if (index < 0 && evidence) return;
       origin.current = control;
       setLimit(size => Math.max(size,index+1));
@@ -105,8 +108,9 @@ export function ErrorLogs({ items, draft, act, context = {} }: Navigation & { it
       <details><summary>Request identifiers</summary>Request {context.request ?? "not submitted"} · Submitted run <code>{token(context.run) ?? "not identified"}</code></details>
       {items.slice(0,limit).map(({ evidence: d, action, problem, remedy, group, key }, index) =>
         <article key={key ?? index} tabIndex={-1} data-selected={index === selected}>
-          <h4>{problem}</h4>
+          <h4>{comparisonLabel(d)}{problem}</h4>
           <p>{group} · {d?.operation ?? d?.entityType ?? context.operation ?? "Forecast setup"} {d?.at?.slice(0,10)}</p>
+          {d?.operation === "Saved model validation" && <p>{d.entityType} {d.recordIndex === undefined ? "" : "record " + (d.recordIndex+1)} · {d.requirement}</p>}
           <p>{remedy}</p>
           <p>Rule or fact · {d?.ruleKind?.replaceAll("_"," ") ?? d?.category?.replaceAll("_"," ") ?? d?.fieldPath?.replaceAll("_"," ") ?? (action?.kind === "setup" ? action.target : "not identified")}
             {d?.taxYear && " · " + d.taxYear}{d?.jurisdiction && " · " + d.jurisdiction}</p>

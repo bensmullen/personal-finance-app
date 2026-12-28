@@ -4,7 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { ImportFailures } from "./authoring/ImportFailures.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
-import { ErrorLogs, RecordLink, RecordLinks, RecoveryNavigation, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
+import { ErrorLogs, RecordLink, RecordLinks, RecoveryNavigation, comparisonLabel, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
 import { ForecastHelp, Correction, RecoveryButton } from "./authoring/ForecastHelp.js";
 import { diagnosticIdentity, explain, forecastRecovery, membershipIssue, settingsTarget, type RecoveryIssue, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
@@ -989,6 +989,25 @@ export function PersonalFinanceApp() {
     }
     if (!returnTo) returnControl.current = document.activeElement as HTMLElement | null;
     setReturnTo(previous => previous ?? { primary, subnav });
+    if (action.kind === "schedule" || action.kind === "activity") {
+      const scheduled = action.kind === "schedule";
+      if (scheduled && action.goal === "premium") navigate("Money","Insurance & coverage");
+      else if (scheduled) navigate("Plan","Current Plan");
+      else navigate("Net Worth","Investments & retirement");
+      requestAnimationFrame(() => {
+        const selector = scheduled ? `[data-edit-schedule="${CSS.escape(action.id)}"]` :
+          `[data-activity="${CSS.escape(action.holdingId)}"] [data-edit-activity="${CSS.escape(action.eventId)}"]`;
+        const edit = document.querySelector<HTMLButtonElement>(selector);
+        const editor = edit?.closest(scheduled ? ".planning-goals" : "[data-activity]");
+        if (!edit || !editor) return;
+        edit.click();
+        requestAnimationFrame(() => {
+          const field = scheduled ? action.goal + "." + action.field : action.field;
+          focusRepair(editor.querySelector<HTMLElement>(`[data-financial-field="${CSS.escape(field)}"] :is(input,select)`));
+        });
+      });
+      return;
+    }
     if (action.kind === "allocation") {
       const kind = action.field === "purchaseAmount" ? "personal" : "payroll";
       setContributionTarget({ kind, investmentId: action.investmentId });
@@ -997,6 +1016,11 @@ export function PersonalFinanceApp() {
         const root = document.getElementById(kind + "-contributions");
         focusRepair(root?.querySelector<HTMLElement>(`[data-financial-field="${action.field}"] :is(input,select)`) ?? root?.querySelector("select"));
       });
+      return;
+    }
+    if (action.kind === "setup" && ["historicalHolding","ytdDate"].includes(action.target)) {
+      navigate("Net Worth","Investments & retirement");
+      requestAnimationFrame(()=>focusRepair(document.querySelector<HTMLElement>(`[data-financial-field="${action.target}"] :is(input,select)`)));
       return;
     }
     if (action.kind === "setup") { openForecastSetup({ target: action.target, message: "" }); return; }
@@ -1695,7 +1719,7 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
   const repairablePayroll = state.lifecycle === "incomplete" && firstDiagnostic?.entityType === "tax_capability" && "category" in firstDiagnostic && firstDiagnostic.category === "payroll_source_unsupported";
   const summary = firstDiagnostic && diagnosticSummary(firstDiagnostic, diagnosticModel);
   const { act } = useContext(FinancialResultModels);
-  const scoped = firstDiagnostic && diagnosticModel && (firstDiagnostic.code === "CONTRIBUTION_LIMIT_APPLIED" || firstDiagnostic.code === "RULE_INPUT_INVALID" || firstDiagnostic.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED" || firstDiagnostic.entityType === "tax_capability" && !repairablePayroll && !blocked)
+  const scoped = firstDiagnostic && diagnosticModel && (firstDiagnostic.code === "D1B_DOMAIN_UNSUPPORTED" || firstDiagnostic.operation === "Published source selection" || firstDiagnostic.entityType === "domain_mechanics" || firstDiagnostic.code === "CONTRIBUTION_LIMIT_APPLIED" || firstDiagnostic.code === "RULE_INPUT_INVALID" || firstDiagnostic.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED" || firstDiagnostic.entityType === "tax_capability" && !repairablePayroll && !blocked)
     ? explain(firstDiagnostic, diagnosticModel, blocked) : undefined;
   const content = <>
     <strong>{label} · {state.pending ? "Running" : state.lifecycle === "error" ? "Failed" : state.stale || setupChanged ? "Update needed" : state.lifecycle === "completed" ? "Ready" : state.lifecycle === "incomplete" ? "Partially modeled" : state.lifecycle === "unsupported" ? "Unsupported" : state.lifecycle === "idle" ? "Needs setup" : forecastContextLabel(state)}</strong>
@@ -3462,10 +3486,10 @@ function DiagnosticList({
   }, [diagnostics, draft]);
   const render = (row: typeof items[number], index: number) => {
     const d = row.evidence;
-    const scoped = d.operation === "Published source selection" || d.entityType === "domain_mechanics" || d.entityType === "tax_capability" || d.code === "CONTRIBUTION_LIMIT_APPLIED" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
+    const scoped = d.code === "D1B_DOMAIN_UNSUPPORTED" || d.operation === "Published source selection" || d.entityType === "domain_mechanics" || d.entityType === "tax_capability" || d.code === "CONTRIBUTION_LIMIT_APPLIED" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
     const summary = scoped ? row : diagnosticSummary(d,draft);
     return <section key={row.key} data-diagnostic-root={index}>
-      <p>{d.at && d.category !== "rule_selection" && <time dateTime={d.at}>{d.at.slice(0,10)} · </time>}{summary.problem}</p><p>{summary.remedy}</p>
+      <p>{comparisonLabel(d)}{d.at && d.category !== "rule_selection" && <time dateTime={d.at}>{d.at.slice(0,10)} · </time>}{summary.problem}</p><p>{summary.remedy}</p>
       {d.category === "contribution_annual_facts" && <p>{diagnosticSummary(d,draft).problem}</p>}
       {draft && act && row.action && row.action.kind !== "entity" && <RecoveryButton draft={draft} act={act} action={row.action} evidence={d} />}
       {draft && <DiagnosticReferences targets={diagnosticTargets(draft,d)} />}
@@ -3751,6 +3775,7 @@ function OpeningContributionUsageAuthoring({ draft, setDraft }: { draft: Persona
   useEffect(() => {
     if (previousScope.current !== scopeIdentity) { setConfirmed(false); setScopeNotice("Eligibility scopes changed. Your totals are preserved; review the named scopes and confirm all prior usage again."); previousScope.current = scopeIdentity; }
   }, [scopeIdentity]);
+  const {act} = useContext(FinancialResultModels);
   const readiness = getOpeningContributionReadiness(draft, date);
   const prerequisite = available.error || readiness.reason;
   const matching = options.filter(option => option.policy.facts.taxYear === Number(date.slice(0, 4)));
@@ -3771,9 +3796,13 @@ function OpeningContributionUsageAuthoring({ draft, setDraft }: { draft: Persona
         {split && <label>Prior YTD amount excluding catch-up<input aria-label={`${label} prior YTD amount excluding catch-up`} value={value.ordinary} onChange={event => { setFields({ ...fields, [key]: { ...value, ordinary: event.target.value } }); setConfirmed(false); }} /></label>}</fieldset>;
     })}
     <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} />I confirm all prior YTD usage in these shared scopes is known, including zero for omitted categories.</label>
-    <p id="prior-usage-next-step" role={prerequisite ? "alert" : "note"}>{nextStep}{readiness.missingAccountIds.length > 0 && ` Accounts: ${readiness.missingAccountIds.map(id => referenceLabel(draft, "Account", id)).join(", ")}.`}</p>
-    {prerequisite && <button type="button" onClick={() => focusRepair(document.querySelector<HTMLElement>('#historical-eligibility [data-financial-field="historicalHolding"] select'))}>Review historical eligibility</button>}
-    {prerequisite && <details><summary>Technical details</summary><pre>{prerequisite}</pre></details>}
+    {prerequisite ? <LocalFailure operation={"Prior usage" + (date ? " · " + date.slice(0,4) : "")} descriptionId="prior-usage-next-step"
+      problem={nextStep} reference={/^[A-Z_]{2,90}$/.test(prerequisite) ? prerequisite : undefined}
+      action={prerequisite === "OPENING_USAGE_BOUNDARY_INVALID" ? "Review forecast boundary" : "Review historical eligibility"}
+      repair={() => focusRepair(document.querySelector<HTMLElement>(prerequisite === "OPENING_USAGE_BOUNDARY_INVALID"
+        ? '[data-financial-field="ytdDate"] input' : '#historical-eligibility [data-financial-field="historicalHolding"] select'))}>
+      {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:readiness.missingAccountIds}} />}
+    </LocalFailure> : <p id="prior-usage-next-step" role="note">{nextStep}</p>}
     <button type="button" aria-describedby="prior-usage-next-step" disabled={!confirmed || !date || !!prerequisite || amountsInvalid} onClick={event => {
       try { const next = authorOpeningContributionUsage(draft, { asOf: date, allPriorUsageKnown: true, entries: options.filter(option => option.policy.facts.taxYear === Number(date.slice(0, 4))).map(option => {
         const key = `${option.policy.facts.taxYear}:${option.investmentId}:${option.character}`, value = fields[key] ?? { amount: "0", ordinary: "0" };

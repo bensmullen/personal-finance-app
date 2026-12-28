@@ -9,7 +9,7 @@ import { PurchasePolicyFailure, durablePersonalPurchaseInstructions, personalPur
 import { PayrollPolicyFailure, payrollPolicyDiagnostic, supportsD1SpouseHsaScope } from "./payrollAuthoring.js";
 import type { ContributionPolicy } from "../../simulation/contributions.js";
 import { openingUnvestedQuantity } from "./workplaceOpening.js";
-import { compileOpeningContributionUsage } from "./contributionOpening.js";
+import { compileOpeningContributionUsage, OpeningUsageFailure } from "./contributionOpening.js";
 import {
   createPrimitiveRuntimeStateStore,
   type PrimitiveRuntimeStateStore,
@@ -1696,7 +1696,14 @@ export const compileInvestments = (
 
   let openingUsage: ReturnType<typeof compileOpeningContributionUsage>;
   try { openingUsage = compileOpeningContributionUsage(model, request.simulationStart); }
-  catch (error) { return unsupportedResult("OPENING_CONTRIBUTION_USAGE_INCOMPLETE", String(error), "contribution"); }
+  catch (error) {
+    if (!(error instanceof OpeningUsageFailure)) return unsupportedResult("OPENING_CONTRIBUTION_USAGE_INCOMPLETE", String(error), "contribution");
+    const requirement = error.message.split(":")[0]!;
+    return {status:"unsupported",diagnostics:[{
+      ...capability("OPENING_CONTRIBUTION_USAGE_INCOMPLETE",String(error),CAPABILITY,"contribution"),
+      operation:"Prior contribution usage", requirement, relatedIds:error.relatedIds, at:request.simulationStart, taxYear:request.simulationStart.slice(0,4),
+    }]};
+  }
   const input: VerticalSlice3Input = Object.freeze({
     householdId: domainId("household", household.value.householdId), ownerId: domainId("person", ownerId), baseCurrency: currency,
     valuationAccountingPolicy: "economic_only", ruleCatalog: Object.freeze([]),

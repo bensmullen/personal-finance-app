@@ -4,6 +4,10 @@ export * from "./performance.js";
 
 /** Bounded causal coordinates. Never copy source records or input fingerprints. */
 export interface FailureScope {
+  readonly recordIndex?: number;
+  readonly comparisonLeg?: number;
+  readonly comparisonRunId?: string;
+  readonly scenarioId?: string;
   readonly taxYear?: string;
   readonly jurisdiction?: string;
   readonly operation?: string;
