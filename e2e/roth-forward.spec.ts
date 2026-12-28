@@ -89,6 +89,9 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
       await row.evaluate(el=>el.scrollIntoView({block:"center"}));
       await page.screenshot({path:info.outputPath("posted-"+year+".png")});
     }
+    expect(usage2050()).toBe("10963.98");
+    await expect(elective.filter({hasText:"/ 2050"}).getByRole("cell").nth(2)).toHaveText("24500");
+    await expect(elective.filter({hasText:"/ 2050"}).getByRole("cell").nth(6)).toHaveText("13536.02");
     const measurement = metrics.find(row=>row.months===300);
     expect(measurement).toMatchObject({rows:50,last:usage2050(),workplaceErrors:0});
     expect(measurement!.capacityBytes).toBeLessThan(50 * 1024);

@@ -119,6 +119,7 @@ import { EditorHub } from "./EntityEditor.js";
 import { mortgageFinalPaymentDate, mortgagePaymentCount } from "../src/application/compiler/liabilities.js";
 import { contributionFactSources } from "../src/application/financialFacts.js";
 import { planning, savePlanning, planPayChoices } from "../src/application/scenarioPlanning.js";
+import { workplaceRecords } from "../src/application/planCompensation.js";
 import { reviewPlanning } from "../src/application/planningReview.js";
 import { IncomeProjectionSummary, PlanningAssumptions } from "./forecast/PlanningAssumptions.js";
 import { initializePlanning, currentPlan, normalizePersonalInput, simulationWindowProblem, replaceCurrentPlanHorizon, acceptRetirementProposal } from "../src/application/forecastSetup.js";
@@ -3747,7 +3748,10 @@ function PayrollReadiness({ draft, character, scope, investmentId, incomeId, acc
   const origin = { positionId:investmentId, incomeId, accountId, personId:scope.personId, ...(scope.householdId ? {householdId:scope.householdId} : {}),
     character, taxYear:String(scope.taxYear), ...(scope.sponsorId ? {sponsorId:scope.sponsorId} : {}) };
   try {
-    const facts = read(character, scope);
+    const annual = read(character, scope);
+    const facts = character.endsWith("_401k") && scope.sponsorId && scope.householdId
+      ? workplaceRecords(draft, { personId: scope.personId, sponsorId: scope.sponsorId, salaryIds: [incomeId] }, scope.householdId, annual)
+      : annual;
     const { eligiblePlanCompensation: _pay, planHasRoth: _feature, ...otherFacts } = facts;
     // Use the same resolved choices as the summary. Verified-only choices
     // exclude a dated assumption even when the underlying record exists.

@@ -1,5 +1,5 @@
 import type { PortableModelEnvelope as Model } from "../model/modelVersion.js";
-import type { ContributionPolicy } from "../simulation/contributions.js";
+import type { ContributionPolicy, SourceQualifiedContributionYear } from "../simulation/contributions.js";
 import type { CompiledCashFlow } from "./compiler/cashFlow.js";
 import { Money, USD, money } from "../values/index.js";
 import { objects, utcDate } from "./compiler/shared.js";
@@ -76,6 +76,25 @@ export function modeledRoth(model: Model, streams: readonly PayStream[], group: 
   return { value: roth === "yes", from: feature?.firstYear ?? Number(start.slice(0,4)), scenarioId: String(plan.scenario_id) };
 }
 
+/** Apply the identical evidence boundary to authored values and parsed Money.
+ * Neither source-only settings nor prior sponsor history can use estimates. */
+export function workplaceRecords<T extends { taxYear: number; eligiblePlanCompensation?: unknown;
+  planHasRoth?: boolean; priorYearSponsorWages?: unknown }>(
+  model: Model, group: Workplace, householdId: string, source: T, config = planning(model) ?? newPlanning(),
+  sources?: SourceQualifiedContributionYear["sources"],
+) {
+  const facts = { ...source };
+  const scope = { personId: group.personId, householdId, sponsorId: group.sponsorId, taxYear: facts.taxYear };
+  const choice = workplaceChoice(config, group, facts.taxYear);
+  const assumed = (field: "eligiblePlanCompensation" | "planHasRoth" | "priorYearSponsorWages") =>
+    sources ? sources.some(s => s.field === field) && sources.every(s => s.field !== field || s.provenance === "assumption")
+      : resolveAnnualFinancialFact(model, field, scope).status === "assumed";
+  if (choice.policy === "verified" && assumed("eligiblePlanCompensation")) delete facts.eligiblePlanCompensation;
+  if (choice.roth === "verified" && assumed("planHasRoth")) delete facts.planHasRoth;
+  if (assumed("priorYearSponsorWages")) delete facts.priorYearSponsorWages;
+  return facts;
+}
+
 /** Enrich only the modeled salary copy. No changes to annual evidence,
  * historical usage, provider wages, or the user's saved election. */
 export function modeledPlanPolicies(model: Model, input: CompiledCashFlow["input"], effectiveScenario?: string) {
@@ -99,36 +118,23 @@ export function modeledPlanPolicies(model: Model, input: CompiledCashFlow["input
       const assumption = modeledRoth(model, streams, group, year, config);
       return assumption && { ...assumption, scenarioId: effectiveScenario ?? assumption.scenarioId };
     };
-    const facts = { ...policy.facts };
-    const scope = { personId: group.personId, householdId: policy.householdId, sponsorId: group.sponsorId, taxYear: facts.taxYear };
-    const choice = workplaceChoice(config, group, facts.taxYear);
-    const assumed = (field: "eligiblePlanCompensation" | "planHasRoth" | "priorYearSponsorWages") =>
-      resolveAnnualFinancialFact(model, field, scope).status === "assumed";
-    if (choice.policy === "verified" && assumed("eligiblePlanCompensation")) delete facts.eligiblePlanCompensation;
-    if (choice.roth === "verified" && assumed("planHasRoth")) delete facts.planHasRoth;
-    if (assumed("priorYearSponsorWages")) delete facts.priorYearSponsorWages;
+    const facts = { ...workplaceRecords(model, group, policy.householdId, policy.facts, config) };
     const base = facts.eligiblePlanCompensation === undefined ? derive(facts.taxYear) : undefined;
     const roth = facts.planHasRoth === undefined ? feature(facts.taxYear) : undefined;
     if (base) facts.eligiblePlanCompensation = money(base.amount, USD);
     if (roth) facts.planHasRoth = roth.value;
     const annualFacts = policy.annualFacts?.map(row => {
       if (row.status === "true_conflict" || row.sponsorId !== sponsorId) return row;
-      const facts = { ...row.facts };
-      const choice = workplaceChoice(config, group, row.year);
+      const facts = { ...workplaceRecords(model, group, policy.householdId, row.facts, config, row.sources) };
       const sources = [...row.sources];
-      const assumed = (field: string) => sources.some(s => s.field === field) &&
-        sources.every(s => s.field !== field || s.provenance === "assumption");
       const elective = row.bucketKey === "401k_elective";
       if (elective) {
-        if (assumed("priorYearSponsorWages")) delete facts.priorYearSponsorWages;
-        if (choice.roth === "verified" && assumed("planHasRoth")) delete facts.planHasRoth;
         const roth = facts.planHasRoth === undefined ? feature(row.year) : undefined;
         if (roth) {
           facts.planHasRoth = roth.value;
           sources.push({ field: "planHasRoth", id: roth.scenarioId, ruleVersion: "modeled-roth/v1:" + roth.from, provenance: "assumption" });
         }
       } else if (row.bucketKey === "401k_additions:" + sponsorId) {
-        if (choice.policy === "verified" && assumed("eligiblePlanCompensation")) delete facts.eligiblePlanCompensation;
         const pay = facts.eligiblePlanCompensation === undefined ? derive(row.year) : undefined;
         if (pay) {
           facts.eligiblePlanCompensation = money(pay.amount, USD);

@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createFlagshipHouseholdDraft, exportPersonalModelJson, importPersonalModelJson, patchPersonalObject, type PersonalDraft } from "../src/application/personalMvp.js";
 import { GOLDEN_HOUSEHOLD_IDS as ids } from "../src/application/goldenHousehold.js";
 import { objects } from "../src/application/compiler/shared.js";
-import { changeOverride, newPlanning, planning, savePlanning } from "../src/application/scenarioPlanning.js";
+import { changeOverride, editWorkplace, newPlanning, planning, savePlanning } from "../src/application/scenarioPlanning.js";
 import { planningReview } from "../src/application/planningReview.js";
 import { resolveAnnualFinancialFact, recordAnnualFinancialFact } from "../src/application/financialFacts.js";
 import { reserveTarget, initializePlanning } from "../src/application/forecastSetup.js";
@@ -53,6 +53,13 @@ describe("Scenario pay is never annual evidence", () => {
     const withBonus = { ...draft, objects: { ...draft.objects, Income: [...objects(draft,"Income"),
       { ...objects(draft,"Income")[0]!, income_id: bonusId, income_type: "bonus", amount: "250", related_event_id: null, growth_model_id: null }] } };
     expect(planningReview(withBonus).eligible(group,2026)).toMatchObject({ amount: "54000", capacity: "54000", status: "modeled" });
+    const addBonus = editWorkplace(newPlanning(),group,2028,{single:false,pay:{policy:"bonus",componentIds:[bonusId]}});
+    const custom = editWorkplace(addBonus,group,2030,{single:false,pay:{policy:"custom",componentIds:[bonusId]}});
+    const choices = planningReview(savePlanning(withBonus,custom,key));
+    expect([2027,2028,2029,2030,2050].map(y=>choices.eligible(group,y)?.amount))
+      .toEqual(["108000","111000","111000","3000","3000"]);
+    expect(planningReview(savePlanning(withBonus,editWorkplace(custom,group,2030),key)).eligible(group,2050)?.amount).toBe("111000");
+    expect(planningReview(savePlanning(draft,custom,key)).eligible(group,2028)).toBeUndefined();
     const policy = { ...group, componentIds: [bonusId], firstYear: 2026, lastYear: 2026, policy: "bonus" as const };
     const extra = savePlanning(withBonus, { ...newPlanning(), plans: [policy] }, key);
     expect(planningReview(extra).eligible(group,2026)?.amount).toBe("55500");
@@ -141,6 +148,12 @@ it("separates workers, concurrent jobs, partial years and a month-end skip", () 
   expect(view.eligible({ ...b, personId:owner },2026)).toBeUndefined();
   expect(view.eligible({ ...b, personId:owner, salaryIds:[another] },2026)?.amount).toBe("1000");
   expect(view.eligible({ ...b, salaryIds:[second,second] },2026)).toBeUndefined();
+  const scoped = planningReview(savePlanning(joined,editWorkplace(newPlanning(),b,2026,{single:false,roth:"no"}),key));
+  expect(scoped.roth(b,2026)?.value).toBe(false);
+  expect(scoped.roth(b,2027)).toBeUndefined();
+  expect(scoped.roth(group,2026)?.value).toBe(true);
+  expect(scoped.roth({...b,personId:owner,salaryIds:[another]},2026)?.value).toBe(true);
+  expect(scoped.roth({...b,salaryIds:[ids.income]},2026)).toBeUndefined();
   const verifiedOnly = savePlanning(joined, { ...newPlanning(), plans: [{ ...b, policy:"verified",
     componentIds:[],firstYear:2026,lastYear:2026 }] },key);
   expect(planningReview(verifiedOnly).eligible(b,2026)).toBeUndefined();

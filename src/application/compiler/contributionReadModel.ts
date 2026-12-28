@@ -1,7 +1,6 @@
 import type { CompiledCashFlow } from "./cashFlow.js";
-import { resolveAnnualFinancialFact } from "../financialFacts.js";
 import { reviewPlanning } from "../planningReview.js";
-import { planKey } from "../planCompensation.js";
+import { planKey, workplaceRecords } from "../planCompensation.js";
 import { money } from "../../values/index.js";
 import { contributionYearEvidence, type ContributionOrigin } from "../../simulation/contributionEvidence.js";
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
@@ -51,13 +50,11 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
       const roth = group && plan.policy.character === "roth_401k" ? review?.roth(group, year) : undefined;
       const modeledRoth = binding.kind === "401k_elective" && (plan.policy.modeledRoth || roth?.status === "modeled");
       const modeled = binding.kind === "401k_additions" && !!(plan.policy.modeledPlanPay || preview?.policy);
-      const facts = { ...plan.policy.facts };
+      const facts = group ? { ...workplaceRecords(model, group, plan.policy.householdId, plan.policy.facts, review?.config) }
+        : { ...plan.policy.facts };
       if (group) {
         if (preview) facts.eligiblePlanCompensation = money(preview.amount);
         else delete facts.eligiblePlanCompensation;
-        if (resolveAnnualFinancialFact(model,"priorYearSponsorWages", { personId: group.personId,
-            householdId: plan.policy.householdId, taxYear: year, sponsorId: group.sponsorId }).status === "assumed")
-          delete facts.priorYearSponsorWages;
         if (plan.policy.character === "roth_401k") {
           if (roth?.value !== undefined) facts.planHasRoth = roth.value;
           else delete facts.planHasRoth;

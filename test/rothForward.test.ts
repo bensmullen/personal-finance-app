@@ -12,6 +12,7 @@ import { calculationFingerprint } from "../src/application/interactiveForecast.j
 import { executeForecastWorkerRequest } from "../ui/forecast/execute.js";
 import { householdEvidenceProof } from "../src/application/mortgageChartData.js";
 import { integratedId } from "./fixtures/d1IntegratedHousehold.js";
+import { taxBalanceIds } from "../src/state/index.js";
 import { money } from "../src/values/index.js";
 
 const group = { personId: ids.person, sponsorId: "Example sponsor", salaryIds: [ids.income] };
@@ -111,15 +112,21 @@ describe("501 · scenario-scoped workplace choices", () => {
       Investment: objects(draft,"Investment").map(i=>i.investment_id === ids.retirementInvestment ?
         {...i,tax_treatment:"tax_deferred"} : i),
     } };
-    const traditional = authorPayrollContributionPlan(account, {
+    const election = (planHasRoth?: boolean) => authorPayrollContributionPlan(account, {
       primitiveId: integratedId(512), investmentId: ids.retirementInvestment, incomeId: ids.income,
       priority: 10, character: "traditional_401k", calculation: { kind: "percent", rate: "0.05" },
-      planKey: group.sponsorId, facts: { taxYear: 2026, planHasRoth:true }, vestedFraction: "1", excessPolicy: "reject",
+      planKey: group.sponsorId, facts: { taxYear: 2026, ...(planHasRoth === undefined ? {} : { planHasRoth }) },
+      vestedFraction: "1", excessPolicy: "reject",
     });
-    const row = contributionCapacityReadModel(traditional).find(r=>r.bucketIdentity.includes("401k_elective"));
-    expect(row?.annualLimit).toBeUndefined();
-    expect(row?.diagnostics).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
-    expect(JSON.stringify(run(traditional).diagnostics)).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
+    const assumedNo = recordAnnualFinancialFact(election(),{id:integratedId(513),field:"planHasRoth",scope,
+      value:false,provenance:"assumption",reconciledSources:[]});
+    const verified = editWorkplace(newPlanning(),group,2026,{single:false,roth:"verified"});
+    for (const traditional of [election(true), savePlanning(assumedNo,verified,key)]) {
+      const row = contributionCapacityReadModel(traditional).find(r=>r.bucketIdentity.includes("401k_elective"));
+      expect(row?.annualLimit).toBeUndefined();
+      expect(row?.diagnostics).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
+      expect(JSON.stringify(run(traditional).diagnostics)).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
+    }
   },30000);
 
   it("keeps no election and zero election cash identical, including tax", () => {
@@ -188,6 +195,10 @@ describe("501 · scenario-scoped workplace choices", () => {
     const july = actual.periods[6]!.transactions.find(tx=>tx.type === "payroll_income")!;
     expect(july.legs.find(l=>l.type === "asset" && l.entityId === ids.retirementInvestment)?.amount.amount.toString()).toBe("450");
     // 9,000 gross less 2,520 federal, 276.30 PA, 336.15 local and 450 Roth.
+    for (const [authority,withheld] of [["US:FEDERAL","2520"],["US:PA","276.3"],["US:PA:PHILADELPHIA:WAGE","336.15"]] as const) {
+      const id = taxBalanceIds(authority, "2026").creditPositionId;
+      expect(july.legs.find(l=>l.type === "asset" && l.entityId === id)?.amount.amount.toString()).toBe(withheld);
+    }
     expect(july.legs.find(l=>l.type === "cash" && l.accountId === ids.checking)?.amount.amount.toString()).toBe("5417.55");
     expect(july.legs.find(l=>l.type === "income")?.amount.amount.toString()).toBe("9000");
     const entries = Object.values(actual.state.contributions ?? {});
