@@ -86,7 +86,7 @@ describe("issue-backed roadmap traceability", () => {
     expect(new Set(ids).size).toBe(ids.length);
     for (const id of [100, 101, 102, 105, 120, 146, 147, 148, 149]) expect(ids).toContain(id);
     for (const id of [94, 99, 103, 104]) expect(ids).not.toContain(id);
-    expect(registry.stage_gates.D1_U1?.required_issue_numbers).toEqual([120]);
+    expect(registry.stage_gates.D1_U1?.required_issue_numbers).toEqual([120, 498]);
     expect(registry.stage_gates.D2?.required_issue_numbers).toEqual([114, 146, 147, 148, 149, 202, 203, 204, 276, 277, 278, 279, 280, 285, 286, 331, 332, 336, 340, 348, 350, 426, 439, 453, 460, 469, 470, 478, 483, 489, 493]);
     const lifecycle = registry.issues.find(row => row.issue_number === 469)!;
     expect(lifecycle.owner_stage).toBe("D2-D-retirement-IRA-529-lifecycle");
@@ -120,6 +120,11 @@ describe("issue-backed roadmap traceability", () => {
     expect(forecastRecovery.blocking_gate).toBe("D2");
     expect(forecastRecovery.depends_on).toEqual([]);
     expect(registry.issues.find(row => row.issue_number === 120)?.depends_on).toContain(493);
+    const derivedFacts = registry.issues.find(row => row.issue_number === 498)!;
+    expect(derivedFacts.owner_stage).toBe("U1B-forecast-derived-financial-facts-and-overrides");
+    expect(derivedFacts.blocking_gate).toBe("D1_U1");
+    expect(derivedFacts.depends_on).toEqual([]);
+    expect(registry.issues.find(row => row.issue_number === 120)?.depends_on).toContain(498);
     expect(registry.issues.find(row => row.issue_number === 149)?.depends_on).toContain(493);
     expect(mergedProof.depends_on).not.toContain(469);
     expect(lifecycle.depends_on).not.toContain(470);
