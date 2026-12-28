@@ -1,6 +1,6 @@
 "use client";
 import { LocalFailure } from "./LocalFailure.js";
-import { cloneElement, useId, useState, useEffect, type ChangeEvent, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type ReactNode } from "react";
+import { cloneElement, useRef, useLayoutEffect, useId, useState, useEffect, type ChangeEvent, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type ReactNode } from "react";
 import { financialField, fieldProblem, type FinancialField } from "./fieldContract.js";
 import { normalizePersonalInput } from "../forecast/PersonalInputNormalizer.js";
 
@@ -95,9 +95,44 @@ export function FinancialInput({ fieldKey, value, onChange, options, required = 
   </FieldShell>;
 }
 /** Workflow-local summary uses the same rendered field errors, not a second validator. */
-export function RepairSummary({ errors }: { errors: readonly { target: string; message: string }[] }) {
+type FieldIssue = { target: string; message: string };
+function revealField(button: HTMLButtonElement, target: string) {
+  // Resolve relative to the originating form. Similar editors can have
+  // identical labels and repair keys on the same page.
+  const selector = `[data-repair="${CSS.escape(target)}"]`;
+  for (let node = button.parentElement; node; node = node.parentElement) {
+    const controls = node.querySelectorAll<HTMLElement>(selector);
+    if (controls.length > 1) return;
+    if (controls.length === 1) { focusRepair(controls[0]); return; }
+  }
+}
+export function FieldLogs({errors}: {errors: readonly FieldIssue[]}) {
+  const [open,setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null), panel = useRef<HTMLElement>(null);
+  const id = useId();
+  useLayoutEffect(() => { if (open) panel.current?.focus(); },[open]);
+  const close = () => { setOpen(false); button.current?.focus(); };
+  return <div className="error-log">
+    <button type="button" ref={button} aria-controls={id} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>Error Logs</button>
+    {open && <section id={id} tabIndex={-1} ref={panel} aria-label="Input validation" onKeyDown={event => {
+      if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); close(); }
+    }}>
+      <button type="button" onClick={close}>Close logs</button>
+      <h4>Input validation</h4>
+      <p>These checks apply to the open form before submission. No calculation was requested by this check.</p>
+      <ul>{errors.map(item => <li key={item.target}><button type="button" onClick={event => revealField(event.currentTarget,item.target)}>{item.message}</button></li>)}</ul>
+    </section>}
+  </div>;
+}
+export function RepairSummary({ errors }: { errors: readonly FieldIssue[] }) {
   if (!errors.length) return null;
-  return <section className="repair-summary" role="alert" data-notification="field-summary" aria-label="Plan needs attention"><strong>Complete these choices before forecasting</strong><ul>{errors.map(item => <li key={item.target}><button type="button" onClick={() => focusRepair(document.querySelector<HTMLElement>(`[data-repair="${CSS.escape(item.target)}"]`))}>{item.message}</button></li>)}</ul></section>;
+  return <>
+    <section className="repair-summary" role="alert" data-notification="field-summary" aria-label="Plan needs attention">
+      <strong>Complete these choices before forecasting</strong>
+      <ul>{errors.map(item => <li key={item.target}><button type="button" onClick={event => revealField(event.currentTarget,item.target)}>{item.message}</button></li>)}</ul>
+    </section>
+    <FieldLogs errors={errors} />
+  </>;
 }
 const SECTION_PURPOSES: Readonly<Record<string, string>> = {
   "Annual eligibility facts": "These details help estimate how much you may contribute to retirement and health accounts each year.",

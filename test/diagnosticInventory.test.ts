@@ -4,7 +4,7 @@ import { createFlagshipHouseholdDraft } from "../src/application/personalMvp.js"
 import { exportPersonalModelJson, validatePersonalModelJson } from "../src/application/modelPortability.js";
 import { importCause, importField } from "../ui/authoring/importCause.js";
 import { explain } from "../ui/authoring/forecastRecovery.js";
-import { payrollCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
+import { payrollCauses, purchaseCauses, taxCauses } from "../ui/authoring/diagnosticCauses.js";
 
 function sources(root: string, extension: string): string[] {
   return readdirSync(root, { withFileTypes: true }).flatMap(file => {
@@ -40,6 +40,11 @@ test("notification owners and rule producers require an explicit inventory entry
   ].map(path => "src/" + path + ".ts").sort());
   for (const match of readFileSync("src/application/compiler/payrollAuthoring.ts","utf8").matchAll(/fail\("([^"]+)"/g))
     expect(Object.hasOwn(payrollCauses,match[1]!),match[1]).toBe(true);
+  for (const file of ["personalPurchases","contributionAuthoring"]) {
+    const source = readFileSync("src/application/compiler/" + file + ".ts","utf8");
+    for (const match of source.matchAll(/(?:fail|new Error)\("([A-Z0-9_]+)"/g))
+      expect(Object.hasOwn(purchaseCauses,match[1]!) || Object.hasOwn(payrollCauses,match[1]!),match[1]).toBe(true);
+  }
   const routed = new Set([...Object.keys(taxCauses), "payment_funding","settlement_timing","wage_gross_to_net_withholding",
     "payroll_source_unsupported","projected_current_law","contribution_annual_facts","residence_jurisdiction_periods",
     "work_service_jurisdiction_allocations","filing_status","filing_status_conflict","filing_status_missing"]);
@@ -51,6 +56,11 @@ test.each(Object.entries(taxCauses))("tax boundary %s keeps its year and jurisdi
   expect(result.problem).toBe("Federal · 2027 · " + reason);
   expect(result.action?.kind).toBe(category === "opening_tax_year" ? "setup" : "review");
   expect(result.remedy).toBeTruthy();
+});
+test.each(Object.entries(purchaseCauses))("saved purchase %s keeps its rejected requirement", (code,reason) => {
+  const issue = explain({code},model,true);
+  expect(issue.problem).toBe(reason);
+  expect(issue.action.kind).toBe("import");
 });
 test.each(Object.entries(payrollCauses))("saved policy %s keeps its actual compiler rejection", (message, reason) => {
   const issue = explain({code: "PAYROLL_CONTRIBUTION_UNSUPPORTED",message},model,true);

@@ -109,3 +109,14 @@ test("rejected IRA purchase targets the holding amount and never substitutes a d
   expect(explain({...rejection,positionId:investmentId},model,true).action).toEqual({kind:"allocation",investmentId,field:"purchaseAmount"});
   expect(explain(rejection,model,true).action).toEqual({kind:"import"});
 });
+
+test("missing source authority remains distinct within a shared code and cannot route to a personal fact", () => {
+  const diagnostics = ["original","bank_signer","law","legal_authority","health_inventory"].map(requirement => ({
+    operation:"Published source selection",code:"HOUSEHOLD_SOURCE_SET_INCOMPLETE",requirement,
+    householdId: GOLDEN_HOUSEHOLD_IDS.household,message:"PRIVATE_ORIGINAL",
+  }));
+  const rows = forecastRecovery({...base,diagnostics:[...diagnostics,...diagnostics]});
+  expect(new Set(rows.map(row=>row.problem)).size).toBe(5);
+  expect(rows.map(row=>row.problem)).toEqual(["original","signer","tax or premium","custodian","health"].map(part=>expect.stringContaining(part)));
+  expect(rows.every(row=>row.action.kind==="sources" && !row.problem.includes("PRIVATE"))).toBe(true);
+});

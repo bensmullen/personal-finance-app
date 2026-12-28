@@ -10,7 +10,7 @@ import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSett
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
 import { PlanEffects } from "../forecast/PlanEffects.js";
 import { AnnualFactsReview, AnnualFilingRepair } from "./FinancialFactEditors.js";
-import { FieldShell, focusRepair } from "./FieldShell.js";
+import { FieldLogs, FieldShell, focusRepair } from "./FieldShell.js";
 import type { FinancialField } from "./fieldContract.js";
 
 type Props = {
@@ -335,6 +335,9 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
             <button onClick={() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + request.goal + "." + q.key + '"]'))}>{q.label} · {errors[q.key]}</button>
           </li>)}</ul>
         </div>}
+        {attempted && Object.keys(errors).length > 0 && <FieldLogs errors={questions.filter(q => errors[q.key]).map(q => ({
+          target: request.goal + "." + q.key, message: q.label + " · " + errors[q.key],
+        }))} />}
         {questions.filter(q => !q.advanced).map(field)}
         {questions.some(q => q.advanced) && <details><summary>Review details</summary>{questions.filter(q => q.advanced).map(field)}</details>}
       </>}

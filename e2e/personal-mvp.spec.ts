@@ -640,6 +640,64 @@ test("D1 plan dates and a funded mortgage payoff preserve contractual maturity",
   expect(errors).toEqual([]);
 });
 
+test("a rejected IRA purchase returns to the original schedule, funding account and amount", async ({page},info) => {
+  test.setTimeout(120_000);
+  await importDraft(page, importPersonalModelJson(await readFile(new URL("../test/fixtures/d1-integrated-uat-model.json", import.meta.url), "utf8")));
+  await runIntegratedHistoricalForecast(page);
+  await page.getByRole("button", { name: "Investing", exact: true }).click();
+  await page.getByRole("button", { name: "Investments & retirement", exact: true }).click();
+  await openReturnDetails(page);
+  await page.getByRole("button",{name:"Manage contributions to IRA-DEMO", exact:true}).first().click();
+  const purchases = page.getByRole("region",{name:"Saved investment purchases"});
+  const amount = purchases.getByLabel("Purchase amount",{exact:true});
+  await amount.fill("8000");
+  await purchases.getByLabel("Excess contribution policy",{exact:true}).selectOption("reject");
+  await purchases.getByRole("button",{name:"Save investment purchase",exact:true}).click();
+  const alert = page.getByRole("alert",{name:"Priority correction"});
+  await expect(alert).toContainText("Roth IRA contribution · 2026",{timeout:30_000});
+  await expect(alert).toContainText("exceeds the remaining annual allowance");
+  await alert.locator(".record-group > summary").click();
+  await expect(alert.getByRole("button",{name:"Investment purchase",exact:true})).toBeVisible();
+  await expect(alert.getByRole("button",{name:"IRA-DEMO",exact:true})).toBeVisible();
+  await alert.screenshot({path:info.outputPath("ira-rejection.png")});
+  await alert.getByRole("button",{name:"Fix this"}).press("Enter");
+  await expect(amount).toBeFocused();
+  await expect(amount).toHaveValue(/^8000(\.00)?$/);
+  await expect(purchases.getByLabel("Purchase investment",{exact:true})).toHaveValue("d1cc0000-0000-4000-8000-000000000002");
+  await expect(purchases.getByLabel("Purchase funding account",{exact:true})).toHaveValue("90000000-0000-4000-8000-000000000013");
+  await amount.fill("500");
+  await purchases.getByRole("button",{name:"Save investment purchase",exact:true}).click();
+  await expect(alert).toHaveCount(0);
+  await expect(page.locator('.forecast-status[aria-label="Household forecast status"]')).toHaveAttribute("data-lifecycle","incomplete",{timeout:30_000});
+});
+
+test("comparison tax evidence opens its own investigation and returns keyboard focus", async ({page},info) => {
+  test.setTimeout(120_000);
+  await loadExample(page);
+  await useShortHorizon(page);
+  await page.getByRole("button",{name:"What If?",exact:true}).click();
+  await page.getByLabel("New retirement date",{exact:true}).fill("2026-02-01");
+  await page.getByRole("button",{name:"Compare retirement date"}).click();
+  const status = page.getByRole("status",{name:"Household comparison status"});
+  await expect(status).toHaveAttribute("data-lifecycle","incomplete",{timeout:30_000});
+  const guidance = status.locator(".forecast-guidance");
+  const first = status.locator(".forecast-primary-guidance").getByRole("button",{name:"Review evidence"});
+  if (!(await first.count())) {
+    await guidance.locator(":scope > summary").click();
+    const more = guidance.locator(".capability > details > summary").filter({hasText:"more scoped limitations"});
+    if (await more.count()) await more.click();
+  }
+  const review = status.getByRole("button",{name:"Review evidence"}).first();
+  await review.press("Enter");
+  const panel = status.getByRole("region",{name:"Error investigation"});
+  await expect(panel).toContainText("Household comparison");
+  await expect(panel.locator("article:focus")).toHaveCount(1);
+  await expect(page.locator(".priority-pane .error-log section")).toHaveCount(0);
+  await panel.locator("article:focus").screenshot({path:info.outputPath("comparison-evidence.png")});
+  await page.keyboard.press("Escape");
+  await expect(review).toBeFocused();
+});
+
 test("D1 IRA and HSA edits preserve annual eligibility gaps and visible economic consequences", async ({ page }) => {
   test.setTimeout(120_000);
   page.setDefaultTimeout(10_000);

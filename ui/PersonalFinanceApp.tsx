@@ -4,9 +4,9 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { ImportFailures } from "./authoring/ImportFailures.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
-import { ErrorLogs, RecordLink, RecoveryNavigation, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
+import { ErrorLogs, RecordLink, RecordLinks, RecoveryNavigation, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
 import { ForecastHelp, Correction, RecoveryButton } from "./authoring/ForecastHelp.js";
-import { diagnosticIdentity, explain, forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
+import { diagnosticIdentity, explain, forecastRecovery, membershipIssue, settingsTarget, type RecoveryIssue, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
 import { canonicalId, resolveHouseholdScope, ownerInScope } from "../src/application/compiler/shared.js";
 import { CashChartDetails, CalmAction, CalmDisclosure, CalmMetric, CalmPageHeader, CalmPanel, ContextDisclosure, SharedContextRibbon, ResponsiveContextActions, StatusIndicator, forecastContextLabel, ForecastChartPending } from "./calm/CalmPresentation.js";
@@ -114,7 +114,7 @@ import {
 } from "./persistence/indexedDbPersonalModelStore.js";
 
 import { useInteractiveForecast, useForecastEvidence, useStandaloneForecast } from "./forecast/useInteractiveForecast.js";
-import { EditorHub, canRepairEntityField } from "./EntityEditor.js";
+import { EditorHub } from "./EntityEditor.js";
 import { mortgageFinalPaymentDate, mortgagePaymentCount } from "../src/application/compiler/liabilities.js";
 import { currentPlan, normalizePersonalInput, simulationWindowProblem, replaceCurrentPlanHorizon, acceptRetirementProposal } from "../src/application/forecastSetup.js";
 import { age90Horizon, retirementProposals, resolveForecastReadiness } from "../src/application/forecastReadiness.js";
@@ -1178,21 +1178,7 @@ export function PersonalFinanceApp() {
           </section>}
           {issues.length > 0 && <section className="repair-summary" role="alert" data-notification="saved-facts" aria-label="Saved plan needs attention">
             <strong>Recorded financial facts need attention</strong>
-            <ul>{Array.from(new Map(issues.map(issue => [JSON.stringify([issue.objectType,issue.objectId,issue.recordIndex,issue.field,issue.message]), issue])).values()).map((issue, index) => {
-              const presentation = issue.field ? financialFieldOrUndefined(issue.field, issue.objectType) : undefined;
-              const type = issue.objectType;
-              const item = type && issue.objectId && exactDiagnosticTargets(draft,issue.objectId).length === 1
-                ? objectEntries(draft, type).find(value => objectId(type, value) === issue.objectId) : undefined;
-              const name = type && item ? objectLabel(type, item) : "Saved plan";
-              const repairable = type && item && issue.field && canRepairEntityField(type, issue.field, Object.entries(metadata[type].fields).find(([name]) => name === issue.field)?.[1], item[issue.field], draft);
-              return <li key={index}>{name} · {presentation?.label ?? "Recorded relationship"}: {repairable ? issue.message + ". Correct this value." : "This recorded fact needs correction. Import corrected records; it cannot be edited here."}
-                {!repairable && <button onClick={() => { navigate("Settings"); setSubnav("Import / Export"); }}>Import corrected records</button>}
-                {repairable && presentation && type && issue.objectId && <button onClick={() => {
-                  setEntityRepair({ objectType: type, objectId: issue.objectId!, field: issue.field!, token: randomId() });
-                }}>Review {presentation.label.toLowerCase()}</button>}
-              </li>;
-            })}</ul>
-            <ErrorLogs draft={draft} act={act} items={recovery.filter(row => row.evidence?.operation === "Saved model validation")} context={{operation: "Saved model validation"}} />
+            <SavedFactIssues draft={draft} act={act} items={recovery} />
           </section>}
           </details>
           {["Overview", "What If?", "Compare Plans", "Cash Flow"].includes(primary === "Overview" ? primary : subnav) && planningRequests(draft).length > 0 &&
@@ -1432,7 +1418,7 @@ export function PersonalFinanceApp() {
             />
           )}
           {primary === "Settings" && subnav === "Technical diagnostics" && (
-            <TechnicalDiagnostics draft={draft} issues={issues} />
+            <TechnicalDiagnostics draft={draft} issues={recovery.filter(row => row.evidence?.operation === "Saved model validation")} />
           )}
           {primary === "Plan" && subnav === "What If?" && (
             <>
@@ -3476,7 +3462,7 @@ function DiagnosticList({
   }, [diagnostics, draft]);
   const render = (row: typeof items[number], index: number) => {
     const d = row.evidence;
-    const scoped = d.entityType === "tax_capability" || d.code === "CONTRIBUTION_LIMIT_APPLIED" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
+    const scoped = d.operation === "Published source selection" || d.entityType === "domain_mechanics" || d.entityType === "tax_capability" || d.code === "CONTRIBUTION_LIMIT_APPLIED" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
     const summary = scoped ? row : diagnosticSummary(d,draft);
     return <section key={row.key} data-diagnostic-root={index}>
       <p>{d.at && d.category !== "rule_selection" && <time dateTime={d.at}>{d.at.slice(0,10)} · </time>}{summary.problem}</p><p>{summary.remedy}</p>
@@ -3984,6 +3970,7 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   onChange: (value: HouseholdSourceSetAddress | undefined) => void;
   diagnostics: PersonalHouseholdForecastReadModel["diagnostics"];
 }) {
+  const {model, act, baseline} = useContext(FinancialResultModels);
   const [open, setOpen] = useState(value !== undefined);
   const [publisherId, setPublisherId] = useState(value?.publisherId ?? "");
   const [runId, setRunId] = useState(value?.runId ?? "");
@@ -3998,6 +3985,8 @@ function HouseholdSources({ value, onChange, diagnostics }: {
   const issues = diagnostics?.filter(issue => issue.code.startsWith("HOUSEHOLD_SOURCE_") ||
     issue.code.startsWith("HOUSEHOLD_MEDICARE_") || issue.code.startsWith("MEDICARE_ROUTE_") ||
     issue.code.startsWith("RETIREMENT_HISTORY_") || issue.code === "RETIREMENT_FUNDED_RMD_ROUTE_UNSUPPORTED") ?? [];
+  const rows = model ? [...new Map(issues.map(issue => [diagnosticIdentity(issue),issue])).entries()]
+    .map(([key,evidence]) => ({...explain(evidence,model,true),key,evidence})) : [];
   return <details id="published-sources" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Published financial sources</summary>
     <p>Actual funded required minimum distributions are unsupported. A forecast cannot verify a custodian withdrawal or bank payment.</p>
@@ -4011,8 +4000,13 @@ function HouseholdSources({ value, onChange, diagnostics }: {
       <button type="button" disabled={address === undefined} onClick={() => onChange(address)}>Use source set</button>
       {value && <button type="button" onClick={() => onChange(undefined)}>Clear source selection</button>}
     </div>
-    {value && issues.length > 0 && <ul aria-label="Source availability">{issues.map(issue =>
-      <li key={issue.code}><strong>{issue.code.includes("UNSUPPORTED") ? "Unsupported" : issue.code.includes("INCOMPLETE") ? "Incomplete" : "Unavailable"}</strong> {issue.message}</li>)}</ul>}
+    {value && model && act && rows.length > 0 && <>
+      <ul aria-label="Source availability">{rows.map(row => <li key={row.key}>
+        <Correction issue={row} draft={model} act={act} />
+      </li>)}</ul>
+      <ErrorLogs items={rows} draft={model} act={act} context={{operation:"Published source selection",
+        run: value.runId, request:baseline?.requestId,status:baseline?.lifecycle}} />
+    </>}
   </details>;
 }
 
@@ -4600,16 +4594,30 @@ function Portability({
     </>
   );
 }
+function SavedFactIssues({draft,act,items}: {draft: PersonalDraft; act: (action:RecoveryAction) => void; items: readonly RecoveryIssue[]}) {
+  const rows = items.filter(row => row.evidence?.operation === "Saved model validation");
+  return <>
+    <ul>{rows.map(({key, problem, remedy, action, evidence}) => {
+      const target = action.kind === "entity" ? action.target : undefined;
+      const label = target?.field && target.objectType && financialFieldOrUndefined(target.field,target.objectType)?.label;
+      return <li key={key}>{problem} {remedy}
+        <button type="button" onClick={() => act(action)}>{target ? "Review " + (label || "field").toLowerCase() : "Import corrected records"}</button>
+        <RecordLinks draft={draft} act={act} evidence={evidence} />
+      </li>;
+    })}</ul>
+    <ErrorLogs draft={draft} act={act} items={rows} context={{operation:"Saved model validation"}} />
+  </>;
+}
 function TechnicalDiagnostics({
   draft,
   issues,
 }: {
   draft: PersonalDraft;
-  issues: readonly any[];
+  issues: readonly RecoveryIssue[];
 }) {
   const [lookup, setLookup] = useState("");
   const [traceTargets, setTraceTargets] = useState<readonly DiagnosticTarget[]>([]), [traceMessage, setTraceMessage] = useState("");
-  const { baseline } = useContext(FinancialResultModels);
+  const { baseline, act } = useContext(FinancialResultModels);
   const result = baseline?.lastGoodResult;
   const knownRefs = result && "points" in result ? result.points.flatMap(point => point.traceRefs).filter(ref => ref.traceId === lookup.trim()) : [];
   const targets = lookup.trim() ? exactDiagnosticTargets(draft, lookup.trim()) : [];
@@ -4656,12 +4664,8 @@ function TechnicalDiagnostics({
         </div>
         <p>Execution placement: browser Worker financial execution and browser main thread interaction; local Node is captured by the benchmark command; server/cloud is not implemented and not measured. Local/browser execution is not metered.</p>
         <h2>Detailed validation</h2>
-        {issues.length ? (
-          issues.map((issue, index) => (
-            <p className="validation" key={index}>
-              {issue.objectType} · {issue.field}: {issue.message}
-            </p>
-          ))
+        {issues.length && act ? (
+          <SavedFactIssues draft={draft} act={act} items={issues} />
         ) : (
           <p>No editor validation issues.</p>
         )}

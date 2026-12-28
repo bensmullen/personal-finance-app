@@ -130,6 +130,8 @@ export interface OwnedCashTransfer extends ScheduledOperation {
   readonly amount: Money;
 }
 export interface InvestmentPurchase extends ScheduledOperation {
+  /** Canonical P03 policy, distinct from the generated execution schedule. */
+  readonly contributionModelId?: string;
   readonly id: PurchaseId;
   readonly sourceCashAccountId: AccountId;
   readonly destinationAccountId: AccountId;
@@ -1341,7 +1343,7 @@ export const executePreparedVerticalSlice3Operation = (
   }
   const contribution = operation.kind === "purchase" ? operation.operation.contribution : undefined;
   const purchase = operation.kind === "purchase" ? operation.operation : undefined;
-  const origin = purchase && { allocationId: purchase.schedulePrimitiveId, operationId: purchase.id, positionId: purchase.targetPositionId, accountId: purchase.destinationAccountId, fundingId: purchase.sourceCashAccountId };
+  const origin = purchase && { ...(purchase.contributionModelId ? { allocationId: purchase.contributionModelId } : {}), operationId: purchase.id, positionId: purchase.targetPositionId, accountId: purchase.destinationAccountId, fundingId: purchase.sourceCashAccountId };
   const contributionDecision = contribution !== undefined && purchase !== undefined ? decideContribution(state, contribution, purchase.destinationAccountId, operation.descriptor.sequencingInstant, purchase.amount, origin) : undefined;
   const contributionApplications = contributionDecision?.applications.map(application => Object.freeze({ ...application, result: application.result.accepted })) ?? [];
   summary?.traces(contributionApplications.flatMap(application => application.traceRefs ?? []));

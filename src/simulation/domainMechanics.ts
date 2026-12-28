@@ -48,7 +48,7 @@ const operationScope = (operation: DomainOperation, input: DomainMechanicsInput)
   const ids = [...holdings,...accounts,operation.cashAccountId,operation.sourceAccountId,operation.linkedOperationId];
   return { operation: operation.kind.replaceAll("_"," "), relatedIds: [...new Set(ids.filter((id): id is string => !!id))] };
 };
-const fail = (code: string, message: string): never => { throw new ValidationError({ severity: "error", code, message, entityType: "domain_mechanics" }); };
+const fail = (code: string, message: string): never => { throw new ValidationError({ severity: "error", code, message, requirement: message, entityType: "domain_mechanics" }); };
 const precision = new RoundingPolicy(18, "half_even");
 const q = (value: string) => Quantity.parse(value, SHARE);
 const openingRuntime = (input: DomainMechanicsInput): DomainRuntime => ({

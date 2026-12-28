@@ -1,4 +1,4 @@
-import { payrollCauses, taxProblem } from "./diagnosticCauses.js";
+import { payrollCauses, purchaseCauses, taxProblem } from "./diagnosticCauses.js";
 import type { AnnualField } from "../../src/application/financialFacts.js";
 import type { FactScope } from "../../src/application/factResolution.js";
 import { ruleRecovery } from "./ruleRecovery.js";
@@ -72,6 +72,12 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     remedy: category === "opening_tax_year" ? "Start on January 1 to include the full year." :
       "Use recorded balances. Verify tax coverage before relying on after-tax totals.",
     action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
+  if (Object.hasOwn(purchaseCauses,code) || Object.hasOwn(payrollCauses,code))
+    return {group: external, problem: purchaseCauses[code] ?? payrollCauses[code]!,
+      remedy: "Reconcile the saved contribution policy with its source before importing corrections.", action:{kind:"import"}};
+  if (d.entityType === "domain_mechanics" && d.requirement && d.operation)
+    return {group: external, problem: [d.operation,d.at?.slice(0,10),d.requirement].filter(Boolean).join(" · "),
+      remedy: "Review the saved activity before using later balances.", action:{kind:"review"}};
   if (code === "PAYROLL_CONTRIBUTION_UNSUPPORTED") return { group: external,
     problem: d.message === "PAYROLL_GROSS_SALARY_OWNER_REQUIRED" && d.requirement && /^[A-Za-z ]+$/.test(d.requirement)
       ? d.requirement + "." : Object.hasOwn(payrollCauses, d.message ?? "") ? payrollCauses[d.message!]! : "The saved payroll policy could not be compiled.",
@@ -89,13 +95,35 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     const [field,problem] = comparison[code]!;
     return {group: fix,problem,remedy: "Review " + field.toLowerCase() + " and compare again.",action:{kind:"comparison",field}};
   }
+  const sourceRequirement: Record<string,string> = {
+    original: "A published original or complete household inventory is missing.",
+    bank_signer: "The bank has no independently authorized signer for these records.",
+    law: "The required tax or premium rules are unpublished for this period.",
+    legal_authority: "Verified plan, custodian or legal authority is missing.",
+    health_inventory: "The health publication does not cover every household member.",
+    loan_payment_account: "The saved loan payment accounts disagree with the lender and bank records.",
+    cash_priority: "The publisher and forecast specify different cash priorities.",
+    legacy_heloc: "This legacy credit line has no supported servicing and replay route.",
+    legacy_ira: "This legacy IRA lacks a verified posting route.",
+    "529_plan_transfer": "This 529 transfer lacks a verified posting route.",
+  };
+  if (d.operation === "Published source selection" && d.requirement && Object.hasOwn(sourceRequirement,d.requirement))
+    return {group:external,problem:sourceRequirement[d.requirement]!, action:sources,
+      remedy:"Keep recorded balances. Ask the provider to verify this publication."};
   const publication: Record<string, string> = {
+    HOUSEHOLD_MEDICARE_SELECTION_INCOMPLETE: "The Medicare publication lacks a complete household month selection.",
+    HOUSEHOLD_MEDICARE_SELECTION_MISMATCH: "The selected Medicare events differ from the published months.",
+    RETIREMENT_HISTORY_INCOMPLETE: "Retirement history lacks a complete record of activity and revisions since commencement.",
+    RETIREMENT_HISTORY_SOURCE_CHANGED: "The retirement publisher changed the selected records or authority during the run.",
+    RETIREMENT_HISTORY_GUARD_UNSUPPORTED: "The publisher cannot verify that the retirement history is still current.",
+    RETIREMENT_HISTORY_PUBLISHER_UNAVAILABLE: "The selected retirement history provider is unavailable.",
+    HOUSEHOLD_SOURCE_PUBLISHER_UNAVAILABLE: "The selected provider is unavailable. This worker has no registered publisher for it.",
     HOUSEHOLD_SOURCE_ADDRESS_INVALID: "The publisher or run reference is malformed.",
     HOUSEHOLD_SOURCE_RUN_REQUIRED: "The publication needs a run reference.",
     HOUSEHOLD_SOURCE_RUN_MISMATCH: "The selected publication belongs to a different run.",
     HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED: "The provider has not published this scenario.",
     HOUSEHOLD_SOURCE_COMPARISON_INCOMPATIBLE: "The plans do not share compatible published evidence.",
-    HOUSEHOLD_SOURCE_SELECTION_CONFLICT: "The selected financial sources conflict.",
+    HOUSEHOLD_SOURCE_SELECTION_CONFLICT: "The forecast combines a saved source set with separately selected originals.",
     HOUSEHOLD_SOURCE_SELECTION_CHANGED: "Published sources changed during calculation.",
     HOUSEHOLD_SOURCE_HOUSEHOLD_UNSUPPORTED: "The provider does not cover this household.",
     HOUSEHOLD_SOURCE_HISTORICAL_BASIS_UNSUPPORTED: "The provider cannot verify this historical basis.",
@@ -144,7 +172,7 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     remedy: "Choose payment and refund accounts.", action: setup("taxSetup") };
   if (category === "settlement_timing") return { group: fix,
     problem: [d.jurisdiction?.replace("US:FEDERAL","Federal").replace("US:NY","New York"),year,"The final tax settlement date is missing."].filter(Boolean).join(" · "),
-    remedy: "Confirm the payment or refund date.", action: setup("taxSetup") };
+    remedy: "Confirm the payment or refund date.", action: setup(d.jurisdiction ? "tax:" + d.jurisdiction + ":date" : "taxSetup") };
   if (category === "contribution_annual_facts") return { group: partial, problem: "Contribution eligibility is missing for " + (year ?? "this year") + ".",
     remedy: "Affected contributions were skipped. Check the annual income, plan and coverage records for that year.", action: { kind: "contributions" } };
   if (code === "PAYROLL_WITHHOLDING_INVALID") return { group: fix, problem: plain(d.message ?? "", "") || "The paycheck election could not be verified.",
