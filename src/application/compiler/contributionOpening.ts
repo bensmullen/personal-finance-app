@@ -1,3 +1,4 @@
+import { contributionYearEvidence } from "../../simulation/contributionEvidence.js";
 import type { JsonValue, PortableModelEnvelope } from "../../model/modelVersion.js";
 import type { AuthoritativeState, ContributionState } from "../../state/index.js";
 import type { ContributionPolicy, ContributionCharacter } from "../../simulation/contributions.js";
@@ -17,7 +18,15 @@ const ADAPTER = "d1-opening-contribution-usage/v1";
 const SNAPSHOT_ID = "d1c60000-0000-4000-8000-000000000001";
 const record = (value: JsonValue | undefined): value is CanonicalObject => typeof value === "object" && value !== null && !Array.isArray(value);
 export class OpeningUsageFailure extends Error {
-  constructor(message: string, readonly relatedIds: readonly string[] = []) { super(message); }
+  constructor(message: string, readonly relatedIds: readonly string[] = [],
+    readonly causes: readonly (Omit<ReturnType<typeof contributionYearEvidence>,"character"> & { requirement: string })[] = []) { super(message); }
+  diagnostics(start: string, capability: string) {
+    const common = { code: "OPENING_CONTRIBUTION_USAGE_INCOMPLETE", message: this.message, capability,
+      entityType: "contribution", operation: "Prior contribution usage", at: start,
+      taxYear: start.slice(0,4), requirement: this.message.split(":")[0]!, relatedIds: this.relatedIds };
+    return this.causes.length ? this.causes.map(scope => ({ ...common, ...scope, operation: common.operation,
+      fieldPath: "OPENING_USAGE_SCOPE_INCOMPLETE" })) : [common];
+  }
 }
 const fail = (message: string, relatedIds?: readonly string[]): never => { throw new OpeningUsageFailure(message,relatedIds); };
 const exact = (value: JsonValue | undefined) => typeof value === "string" && EXACT_DECIMAL.test(value) && !money(value, USD).isNegative() && money(value, USD).amount.fitsScale(2) ? money(value, USD) : fail("OPENING_USAGE_AMOUNT_INVALID");
@@ -70,16 +79,30 @@ export const unrepresentedHistoricalAccounts = (model: PortableModelEnvelope, ye
 const requireRepresentableHistory = (model: PortableModelEnvelope, year: number) => {
   const missing = unrepresentedHistoricalAccounts(model, year);
   if (missing.length) return fail(`OPENING_USAGE_SCOPE_REQUIRED: Define historical legal scope and annual facts for ${missing.map(account => String(account.account_id)).join(", ")} before confirming all prior usage.`, missing.map(row=>String(row.account_id)));
+  const causes = new Map<string, OpeningUsageFailure["causes"][number]>();
   for (const option of openingContributionOptions(model).filter(row => row.policy.facts.taxYear === year)) {
     for (const binding of option.policy.limits) {
       const capacity = deriveD1ContributionCapacity(binding.kind, option.policy.facts);
-      if (capacity.status !== "complete") return fail(`OPENING_USAGE_SCOPE_INCOMPLETE: ${capacity.diagnostics.join(", ")}`, [option.accountId,option.investmentId,option.policy.personId]);
+      if (capacity.status !== "complete") for (const requirement of capacity.diagnostics) {
+        const scope = contributionYearEvidence(option.policy, option.accountId, String(year), {positionId:option.investmentId}, binding);
+        // History options include hypothetical characters. Do not attribute
+        // the prerequisite to an election that may never have been made.
+        const { character: _character, ...shared } = scope;
+        const key = JSON.stringify([option.investmentId, binding.ruleId, requirement]);
+        causes.set(key,{ ...shared, requirement });
+      }
     }
+  }
+  if (causes.size) {
+    const rows = [...causes.values()];
+    const reasons = rows[0]!.requirement;
+    throw new OpeningUsageFailure("OPENING_USAGE_SCOPE_INCOMPLETE: " + reasons,
+      [...new Set(rows.flatMap(row => row.relatedIds))], rows);
   }
 };
 
 /** Authoring read model of existing prerequisites; no usage or economics is posted. */
-export const openingContributionReadiness = (model: PortableModelEnvelope, boundary: string): { readonly ready: boolean; readonly reason?: string; readonly missingAccountIds: readonly string[] } => {
+export const openingContributionReadiness = (model: PortableModelEnvelope, boundary: string): { readonly ready: boolean; readonly reason?: string; readonly diagnostics?: ReturnType<OpeningUsageFailure["diagnostics"]>; readonly missingAccountIds: readonly string[] } => {
   if (!utcDate(boundary)) return { ready: false, reason: "OPENING_USAGE_BOUNDARY_INVALID", missingAccountIds: [] };
   const year = Number(boundary.slice(0, 4));
   try {
@@ -87,7 +110,9 @@ export const openingContributionReadiness = (model: PortableModelEnvelope, bound
     if (missingAccountIds.length) return { ready: false, reason: "OPENING_USAGE_SCOPE_REQUIRED", missingAccountIds };
     requireRepresentableHistory(model, year);
     return { ready: true, missingAccountIds: [] };
-  } catch (failure) { return { ready: false, reason: failure instanceof Error ? failure.message : "OPENING_USAGE_SCOPE_INCOMPLETE", missingAccountIds: [] }; }
+  } catch (failure) { return { ready: false,
+    ...(failure instanceof OpeningUsageFailure && failure.causes.length ? { diagnostics: failure.diagnostics(boundary,"prior_usage") } : {}),
+    reason: failure instanceof Error ? failure.message : "OPENING_USAGE_SCOPE_INCOMPLETE", missingAccountIds: [] }; }
 };
 
 export interface OpeningContributionUsageEntry {

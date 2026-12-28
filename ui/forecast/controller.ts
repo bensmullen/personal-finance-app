@@ -272,6 +272,15 @@ export interface ForecastView extends ForecastState<ForecastWorkerResult> {
 /** Each instance owns one supersession channel. Baseline and comparison use separate instances. */
 export class ForecastController {
   #state: ForecastView = initialForecastState();
+  // Keep one immutable reference only for a failed, still-current comparison.
+  // It is never part of the public view, evidence log, or persisted model.
+  #failedComparison?: Exclude<ForecastSubmission, {operation:"baseline_forecast"}> | undefined;
+  retryComparison(): void {
+    const input = this.#failedComparison;
+    if (!input || this.#state.lifecycle !== "error") return;
+    const runIdentity = input.request.compiler.originalSourceSet?.runId ?? crypto.randomUUID();
+    this.submit({...input, request:{...input.request,runIdentity}, performanceContext:{...input.performanceContext,runId:runIdentity}},true);
+  }
   #sequence = 0;
   #worker: ForecastWorkerPort | undefined;
   #timer: unknown;
@@ -287,6 +296,7 @@ export class ForecastController {
   get state(): ForecastView { return this.#state; }
   #publish(state: ForecastView): void { this.#state = state; this.changed(state); }
   #stop(): void {
+    this.#failedComparison = undefined;
     if (this.#timer !== undefined) this.scheduler.clear(this.#timer);
     this.#timer = undefined;
     try { this.#worker?.terminate(); } catch { /* Supersession suppression remains authoritative. */ }
@@ -331,15 +341,16 @@ export class ForecastController {
         return;
       }
       this.#publish({ ...this.#state, cacheState: input.operation === "baseline_forecast" ? "miss" : undefined });
+      const fail = (reason: string) => {
+        if (!isCurrentForecastResponse(this.#state, message)) return;
+        this.#stop();
+        if (input.operation !== "baseline_forecast") this.#failedComparison = input;
+        this.#publish(settledForecastState(this.#state, "error", undefined, reason));
+      };
       try {
         const worker = this.makeWorker();
         this.#worker = worker;
         let sentAt: number | undefined;
-        const fail = (reason: string) => {
-          if (!isCurrentForecastResponse(this.#state, message)) return;
-          this.#stop();
-          this.#publish(settledForecastState(this.#state, "error", undefined, reason));
-        };
         worker.onerror = (event) => { event.preventDefault(); fail("The forecast worker stopped without a result."); };
         worker.onmessageerror = () => fail("The browser could not decode the forecast response.");
         worker.onmessage = ({ data }) => {
@@ -353,19 +364,16 @@ export class ForecastController {
             resources: { metering: "not_metered", structuralCounters: { workerResponsesReceived: 1 } } });
           for (const record of data.records) this.#record(record);
           if (data.outcome === "error") {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, data.error.message));
+            fail("Unexpected household execution error.");
             return;
           }
           const result = data.result;
           if (!forecastResultCatalogsValid(result)) {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, "Forecast source qualifications do not match. Recalculate to retry."));
+            fail("Forecast source qualifications do not match. Recalculate to retry.");
             return;
           }
           if (input.operation === "baseline_forecast" && "points" in result && "scope" in result && !baselineResultMatchesRequest(result, input.request)) {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, "Forecast periods do not match the requested window. Recalculate to retry."));
+            fail("Forecast periods do not match the requested window. Recalculate to retry.");
             return;
           }
           const good = isCacheableBaseline(result.status);
@@ -404,8 +412,8 @@ export class ForecastController {
           ...(sentAt !== undefined && postedAt !== undefined && postedAt >= sentAt ? { durationMs: postedAt - sentAt } : {}),
           resources: { metering: "not_metered", structuralCounters: { workerRequestsPosted: 1 } } });
       } catch {
-        this.#stop();
-        this.#publish(settledForecastState(this.#state, "error", undefined, "Worker execution is unavailable. Recalculate to retry."));
+        fail(this.#worker ? "Worker execution is unavailable. The browser could not send the request."
+          : "Worker execution is unavailable. The browser could not start a worker.");
       }
     };
     if (immediate) run();

@@ -19,9 +19,19 @@ export function domainActivities(model: PersonalDraft): readonly SavedDomainActi
   }
   return rows;
 }
+/** The distribution owns an indirect deposit. A missing or duplicated
+ * relationship cannot identify an editable holding. */
+export function activityHoldingId(rows: readonly SavedDomainActivity[], row: SavedDomainActivity) {
+  if (row.terms.kind !== "indirect_deposit") return row.terms.holdingId;
+  const link = row.terms.linkedOperationId;
+  if (typeof link !== "string" || !link) return undefined;
+  const matches = rows.filter(item => item.event.event_id === link);
+  return matches.length === 1 && matches[0]!.terms.kind === "indirect_distribution"
+    ? matches[0]!.terms.holdingId : undefined;
+}
 export function holdingDomainActivities(model: PersonalDraft, holdingId: string): readonly SavedDomainActivity[] {
   const rows = domainActivities(model);
-  return rows.filter(row => row.terms.holdingId === holdingId || row.terms.kind === "indirect_deposit" && rows.some(distribution => distribution.event.event_id === row.terms.linkedOperationId && distribution.terms.kind === "indirect_distribution" && distribution.terms.holdingId === holdingId));
+  return rows.filter(row => activityHoldingId(rows,row) === holdingId);
 }
 /** Contract arithmetic only; D1 still validates funding, lots and settlement. */
 export function callExerciseAmount(model: PersonalDraft, holdingId: string, contracts: string): string | undefined {

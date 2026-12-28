@@ -44,12 +44,18 @@ interface DomainRuntime {
   readonly receipts: Readonly<Record<string, { readonly at: string; readonly gross: string; readonly received: string; readonly accountId: string }>>;
 }
 const operationScope = (operation: DomainOperation, input: DomainMechanicsInput) => {
-  const holdings = [operation.holdingId, operation.destinationHoldingId, operation.rothHoldingId];
+  const links = operation.kind === "indirect_deposit" && operation.linkedOperationId
+    ? input.operations.filter(row => row.id === operation.linkedOperationId && row.kind === "indirect_distribution") : [];
+  const distribution = links.length === 1 ? links[0] : undefined;
+  const holdings = [operation.holdingId, operation.destinationHoldingId, operation.rothHoldingId, distribution?.holdingId];
   const accounts = input.holdings.filter(item => holdings.includes(item.id)).map(item => item.accountId);
-  const ids = [...holdings,...accounts,operation.cashAccountId,operation.sourceAccountId,operation.linkedOperationId];
+  const ids = [...holdings,...accounts,distribution?.cashAccountId,operation.cashAccountId,operation.sourceAccountId,operation.linkedOperationId];
   return { operation: operation.kind.replaceAll("_"," "), relatedIds: [...new Set(ids.filter((id): id is string => !!id))] };
 };
-const fail = (code: string, message: string): never => { throw new ValidationError({ severity: "error", code, message, requirement: message, entityType: "domain_mechanics" }); };
+const fail = (code: string, message: string, fieldPath?: string): never => {
+  throw new ValidationError({ severity: "error", code, message, requirement: message, entityType: "domain_mechanics",
+    ...(fieldPath ? {fieldPath} : {}) });
+};
 const precision = new RoundingPolicy(18, "half_even");
 const q = (value: string) => Quantity.parse(value, SHARE);
 const openingRuntime = (input: DomainMechanicsInput): DomainRuntime => ({
@@ -153,8 +159,10 @@ const executeActivity = (opening: OperationState, input: DomainMechanicsInput, o
   const addLot = (id: string, units: Quantity, cost: Money) => {
     lots[id] = [...(lots[id] ?? []), { id: operation.id + ":lot", acquired: at.slice(0, 10), quantity: units.amount.toString(), basis: cost.amount.toString() }];
   };
-  const fund = (id: string | undefined, value: Money) => {
+  const fund = (id: string | undefined, value: Money, replacement = false) => {
     const account = cash(id, true);
+    if (replacement && account.cash.compare(value) < 0)
+      fail("DOMAIN_INSUFFICIENT_CASH", "The replacement account cannot cover the rollover withholding.", "operationFunding");
     if (account.cash.compare(value) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "The selected checking/savings account cannot fund this operation.");
     return account;
   };
@@ -334,8 +342,8 @@ const executeActivity = (opening: OperationState, input: DomainMechanicsInput, o
       if (at.slice(0, 4) !== receipt.at.slice(0, 4)) fail("DOMAIN_CROSS_YEAR_INDIRECT_UNSUPPORTED", "A cross-tax-year deposit requires prior-year tax revision semantics.");
       const gross = Money.parse(receipt.gross, currency), received = Money.parse(receipt.received, currency), replacement = Money.parse(operation.replacementAmount ?? "0", currency);
       if (!amount.isPositive() || amount.compare(gross) > 0 || replacement.isNegative() || amount.minus(replacement).isNegative() || amount.minus(replacement).compare(received) > 0) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Deposit received proceeds plus explicit replacement cash, up to the gross distribution.");
-      const participant = fund(receipt.accountId, amount.minus(replacement)), source = replacement.isPositive() ? fund(operation.sourceAccountId, replacement) : undefined;
-      if (source?.id === participant.id && participant.cash.compare(amount) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "Combined proceeds and replacement cash exceed available cash.");
+      const participant = fund(receipt.accountId, amount.minus(replacement)), source = replacement.isPositive() ? fund(operation.sourceAccountId, replacement, true) : undefined;
+      if (source?.id === participant.id && participant.cash.compare(amount) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "Combined proceeds and replacement cash exceed available cash.", "operationFunding");
       post("deposit", [retireDestination(operation.destinationHoldingId, amount), cashLeg(participant.id, amount.minus(replacement), "credit", true), ...(source ? [cashLeg(source.id, replacement, "credit", true)] : [])]);
       tax("traditionalDistributions", amount.negated());
       if (amount.compare(gross) < 0) taxDiagnostics.push(taxDiagnostic("early_distribution_additional_tax", "The unreplaced distribution requires additional-tax eligibility and rule coverage.", undefined, operation.id));

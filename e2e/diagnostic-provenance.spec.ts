@@ -96,6 +96,15 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
       await page.screenshot({ path: info.outputPath("roth-200.png"), fullPage: true });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     }
+    await openFinancialSection(page, "Annual contribution allowance");
+    const allowance = page.getByRole("region", { name: "Contribution capacity" });
+    const missing = allowance.locator('[data-notification="capacity"]').filter({ hasText: "Annual pay eligible for this plan is not established" });
+    await expect(missing).toHaveCount(1);
+    const fromAllowance = missing.getByRole("button", { name: /Review 2026 annual pay eligible for this plan · Synthetic Tools/ });
+    await fromAllowance.click();
+    await expect(dialog(page).getByLabel("Annual pay eligible for this plan", { exact: true })).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(fromAllowance).toBeFocused();
     await supply(page, "54000");
     await expectForecastWindow(page, "2026-01-01", "2027-01-01", 12);
     await expect(form.getByLabel("Payroll contribution rate", { exact: true })).toHaveValue("5");

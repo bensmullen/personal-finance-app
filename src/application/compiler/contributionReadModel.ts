@@ -1,3 +1,4 @@
+import { contributionYearEvidence, type ContributionOrigin } from "../../simulation/contributionEvidence.js";
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
 import type { AuthoritativeState } from "../../state/index.js";
 import { deriveD1ContributionCapacity } from "../../rules/contribution2026.js";
@@ -5,10 +6,11 @@ import { Money, USD } from "../../values/index.js";
 import { durablePersonalPurchaseInstructions } from "./personalPurchases.js";
 import { durablePayrollAllocations } from "./payrollAuthoring.js";
 import { objects } from "./shared.js";
-import { compileOpeningContributionUsage, savedOpeningContributionUsage } from "./contributionOpening.js";
+import { OpeningUsageFailure, compileOpeningContributionUsage, savedOpeningContributionUsage } from "./contributionOpening.js";
 import { historicalContributionScopes } from "./contributionHistoryScopes.js";
 
 export interface ContributionCapacityReadModel {
+  readonly failure?: ReturnType<typeof contributionYearEvidence> & { readonly stage: "capacity" | "opening" };
   readonly provenance?: "projected_current_law";
   readonly lawVersion?: string;
   readonly accountId: string; readonly year: number; readonly bucketIdentity: string; readonly categories: readonly string[];
@@ -17,18 +19,20 @@ export interface ContributionCapacityReadModel {
 }
 /** Capacity uses the same law facts and committed ledger as execution, never the account balance. */
 export const contributionCapacityReadModel = (model: PortableModelEnvelope, state?: AuthoritativeState): readonly ContributionCapacityReadModel[] => {
-  const plans = [...historicalContributionScopes(model).map(item => ({ ...item, accountId: "" })), ...durablePersonalPurchaseInstructions(model).flatMap(item => item.contribution === undefined ? [] : [{ accountId: String(item.contribution.limits.find(binding => binding.target.targetType === "account")?.target.targetId ?? ""), investmentId: item.investmentId, policy: item.contribution }]),
-    ...durablePayrollAllocations(model).map(item => ({ accountId: String(item.allocation.accountId), investmentId: String(item.allocation.positionId), policy: item.allocation.policy }))];
+  const plans = [...historicalContributionScopes(model).map(item => ({ ...item, accountId: "", origin: { positionId: item.investmentId, allocationId: item.id } })), ...durablePersonalPurchaseInstructions(model).flatMap(item => item.contribution === undefined ? [] : [{ accountId: String(item.contribution.limits.find(binding => binding.target.targetType === "account")?.target.targetId ?? ""), investmentId: item.investmentId, origin: { positionId: item.investmentId, fundingId: String(item.sourceCashAccountId) }, policy: item.contribution }]),
+    ...durablePayrollAllocations(model).map(item => ({ accountId: String(item.allocation.accountId), investmentId: String(item.allocation.positionId), origin: { positionId: String(item.allocation.positionId), allocationId: item.allocation.id, incomeId: item.incomeId }, policy: item.allocation.policy }))];
   const rows = new Map<string, ContributionCapacityReadModel>();
   let opening: AuthoritativeState["contributions"];
-  let openingDiagnostic: string | undefined;
+  let openingDiagnostic: OpeningUsageFailure | undefined;
   try {
     const saved = savedOpeningContributionUsage(model);
     opening = saved === undefined ? undefined : compileOpeningContributionUsage(model, saved.asOf).contributions;
-  } catch (error) { openingDiagnostic = String(error); }
+  } catch (error) { openingDiagnostic = error instanceof OpeningUsageFailure ? error : new OpeningUsageFailure("OPENING_USAGE_UNVERIFIED"); }
   for (const plan of plans) {
     const investment = objects(model, "Investment").find(value => value.investment_id === plan.investmentId);
     const accountId = plan.accountId || String(investment?.account_id ?? "");
+    const origin: ContributionOrigin = "fundingId" in plan.origin && typeof investment?.contribution_model_id === "string"
+      ? { ...plan.origin, allocationId: investment.contribution_model_id } : plan.origin;
     for (const binding of plan.policy.limits.filter(item => item.includedCharacters.includes(plan.policy.character))) {
       const year = plan.policy.facts.taxYear, identity = `${binding.target.targetType}:${binding.target.targetId}:${binding.bucketKey}:${year}`;
       const capacity = deriveD1ContributionCapacity(binding.kind, plan.policy.facts);
@@ -36,8 +40,17 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
       const sum = (entries: typeof ledger) => entries.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === identity)).reduce((total, bucket) => total.plus(bucket.amount), Money.zero(USD));
       const used = sum(ledger), prior = sum(ledger.filter(entry => entry.source === "opening")), forecast = sum(ledger.filter(entry => entry.source !== "opening"));
       const usageKnown = state !== undefined || opening !== undefined;
-      rows.set(`${accountId}:${identity}`, capacity.status === "incomplete" ? { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, diagnostics: capacity.diagnostics }
-        : { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, annualLimit: capacity.capacity.amount.toString(), ...(!usageKnown || openingDiagnostic ? {} : { openingUsage: prior.amount.toString(), forecastUsage: forecast.amount.toString(), yearToDate: used.amount.toString(), remaining: used.compare(capacity.capacity) >= 0 ? "0" : capacity.capacity.minus(used).amount.toString() }), diagnostics: openingDiagnostic ? [openingDiagnostic] : usageKnown ? [] : ["Supply authoritative prior YTD usage for a mid-year start, or run a January 1 forecast."] });
+      // A shared bucket may be used by more than one holding. Keep the
+      // actual participants, including any scopes rejected by opening validation.
+      const failure = (stage: "opening" | "capacity") => {
+        const scope = contributionYearEvidence(plan.policy, accountId, String(year), origin, binding);
+        const previous = rows.get(`${accountId}:${identity}`)?.failure;
+        return { ...scope, stage, relatedIds: [...new Set([...scope.relatedIds,
+          ...(previous?.relatedIds ?? []), ...(previous?.allocationId ? [previous.allocationId] : []),
+          ...(stage === "opening" ? openingDiagnostic?.relatedIds ?? [] : [])])] };
+      };
+      rows.set(`${accountId}:${identity}`, capacity.status === "incomplete" ? { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, failure: failure("capacity"), diagnostics: capacity.diagnostics }
+        : { accountId, year, bucketIdentity: identity, categories: binding.includedCharacters, annualLimit: capacity.capacity.amount.toString(), ...(!usageKnown || openingDiagnostic ? {} : { openingUsage: prior.amount.toString(), forecastUsage: forecast.amount.toString(), yearToDate: used.amount.toString(), remaining: used.compare(capacity.capacity) >= 0 ? "0" : capacity.capacity.minus(used).amount.toString() }), ...(!usageKnown || openingDiagnostic ? { failure: failure("opening"), diagnostics: [openingDiagnostic?.message.split(":")[0] ?? "OPENING_CONTRIBUTION_USAGE_REQUIRED"] } : { diagnostics: [] }) });
     }
   }
   for (const account of objects(model, "Account")) if (["traditional_ira", "roth_ira", "traditional_401k", "roth_401k", "hsa", "hsa_investment"].includes(String(account.account_type)) && ![...rows.values()].some(row => row.accountId === account.account_id)) {

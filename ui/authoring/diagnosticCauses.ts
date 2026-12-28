@@ -153,5 +153,5 @@ export const historyCauses: Readonly<Record<string,string>> = {
   OPENING_USAGE_SNAPSHOT_AMBIGUOUS: "Multiple saved histories cover the same opening.",
   OPENING_USAGE_SNAPSHOT_INVALID: "The saved history does not match the active plan or its opening.",
   OPENING_USAGE_SPLIT_INVALID: "The ordinary portion cannot exceed the total. January 1 requires zero prior usage.",
-  HISTORICAL_SCOPE_CONFLICT: "Prior and future eligibility disagree for this holding and year.",
+  HISTORICAL_SCOPE_CONFLICT: "Prior and future eligibility for the same holding and year disagree.",
 };

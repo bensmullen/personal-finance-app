@@ -206,6 +206,23 @@ describe("D1-B independent financial effects (opening bank 10000, wrapper 0, hol
     } });
     expect(result.state.contributions).toEqual(before.state.contributions); expect(statements(result)).toEqual({ income: "0", expense: "0", gain: "0", loss: "0" }); balanced(result);
   });
+  it("attributes an unfunded replacement to the deposit and linked distribution without posting it", () => {
+    const replacement = id(70);
+    const original = operation("indirect_distribution", { amount:"1000",cashAccountId: bank });
+    const deposit = operation("indirect_deposit", {id:id(11), linkedOperationId:original.id, amount:"1000",
+      replacementAmount:"200",sourceAccountId:replacement,destinationHoldingId:destination});
+    const configuration = {...input({...holding(),afterTaxBasis:"0"}), operations:[original,deposit]};
+    const before = opening();
+    const initial = {...before, state:{...before.state,accounts:{...before.state.accounts,
+      [replacement]:{...before.state.accounts[bank]!,id:domainId("account",replacement),cash:money("199.99",USD)}}}};
+    const receipt = executeDomainOperation(initial,configuration,original);
+    const snapshot = JSON.stringify(receipt);
+    expect(() => executeDomainOperation(receipt,configuration,deposit)).toThrow(expect.objectContaining({
+      issues:[expect.objectContaining({code:"DOMAIN_INSUFFICIENT_CASH",entityId:deposit.id,fieldPath:"operationFunding",
+        relatedIds:expect.arrayContaining([original.id,bank,replacement,position,destination])})]
+    }));
+    expect(JSON.stringify(receipt)).toBe(snapshot);
+  });
   it("preserves 20% withholding as a credit and redeposits gross principal using explicit replacement cash", () => {
     const configuration = input({ ...holding(), afterTaxBasis: "0" }), before = opening();
     const receipt = executeDomainOperation(before, configuration, operation("indirect_distribution", { amount: "1000", cashAccountId: bank }));

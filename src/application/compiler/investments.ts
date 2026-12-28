@@ -1698,11 +1698,7 @@ export const compileInvestments = (
   try { openingUsage = compileOpeningContributionUsage(model, request.simulationStart); }
   catch (error) {
     if (!(error instanceof OpeningUsageFailure)) return unsupportedResult("OPENING_CONTRIBUTION_USAGE_INCOMPLETE", String(error), "contribution");
-    const requirement = error.message.split(":")[0]!;
-    return {status:"unsupported",diagnostics:[{
-      ...capability("OPENING_CONTRIBUTION_USAGE_INCOMPLETE",String(error),CAPABILITY,"contribution"),
-      operation:"Prior contribution usage", requirement, relatedIds:error.relatedIds, at:request.simulationStart, taxYear:request.simulationStart.slice(0,4),
-    }]};
+    return { status: "unsupported", diagnostics: error.diagnostics(request.simulationStart, CAPABILITY) };
   }
   const input: VerticalSlice3Input = Object.freeze({
     householdId: domainId("household", household.value.householdId), ownerId: domainId("person", ownerId), baseCurrency: currency,

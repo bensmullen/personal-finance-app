@@ -671,6 +671,37 @@ test("a rejected IRA purchase returns to the original schedule, funding account 
   await expect(page.locator('.forecast-status[aria-label="Household forecast status"]')).toHaveAttribute("data-lifecycle","incomplete",{timeout:30_000});
 });
 
+test("a failed comparison retries its own request and keeps the baseline intact", async ({page},info) => {
+  test.setTimeout(120_000);
+  await loadExample(page);
+  await useShortHorizon(page);
+  await page.getByRole("button",{name:"What If?",exact:true}).click();
+  await page.getByLabel("New retirement date",{exact:true}).fill("2026-02-01");
+  await page.evaluate(() => {
+    const send = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function(message:any, options?:any) {
+      if (message.operation !== "scenario_comparison") return send.call(this,message,options);
+      Worker.prototype.postMessage = send;
+      send.call(this,{ ...message,uncloneable:()=>{} },{});
+    };
+  });
+  await page.getByRole("button",{name:"Compare retirement date"}).click();
+  const status = page.getByRole("status",{name:"Household comparison status"});
+  await expect(status).toHaveAttribute("data-lifecycle","error");
+  await expect(status).toContainText("The browser could not send this calculation request.");
+  const baseline = page.locator('.forecast-status[aria-label="Household forecast status"]');
+  const before = await baseline.getAttribute("data-request-id");
+  const logs = status.getByRole("button",{name:"Error Logs"});
+  await logs.press("Enter");
+  await expect(status.getByRole("region",{name:"Household comparison investigation"})).toBeFocused();
+  await status.screenshot({path:info.outputPath("comparison-retry.png")});
+  await page.keyboard.press("Escape");
+  await expect(logs).toBeFocused();
+  await status.getByRole("button",{name:"Retry comparison"}).click();
+  await expect(status).toHaveAttribute("data-lifecycle","incomplete",{timeout:30_000});
+  expect(await baseline.getAttribute("data-request-id")).toBe(before);
+});
+
 test("comparison tax evidence opens its own investigation and returns keyboard focus", async ({page},info) => {
   test.setTimeout(120_000);
   await loadExample(page);

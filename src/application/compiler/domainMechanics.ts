@@ -305,7 +305,15 @@ export const compileDomainMechanics = (model: PortableModelEnvelope, request: Do
       if (terms.lotIds != null && (!Array.isArray(terms.lotIds) || terms.lotIds.some(id => typeof id !== "string"))) throw new ActivityRequirement("Lot selection must contain explicit lot identities.");
       if (kind === "reinvest_dividend" && !["ordinary", "qualified"].includes(String(terms.dividendCharacter))) throw new ActivityRequirement("Choose ordinary or qualified dividend character explicitly before reinvesting.");
       if (["purchase", "call_exercise"].includes(kind)) bank(terms.cashAccountId);
-      if (terms.sourceAccountId != null) bank(terms.sourceAccountId);
+      if (terms.sourceAccountId != null) {
+        try { bank(terms.sourceAccountId); }
+        catch (error) {
+          if (kind === "indirect_deposit" && error instanceof ActivityRequirement)
+            return { status:"unsupported", diagnostics:[{...capability("D1B_DOMAIN_UNSUPPORTED",error.message,"domain_mechanics"),
+              ...failureOwner, requirement:error.message, operation:"Check replacement funding", at, fieldPath:"operationFunding"}] };
+          throw error;
+        }
+      }
       if (kind.includes("rollover") || kind === "conversion" || kind === "indirect_distribution" || kind === "indirect_deposit") {
         if (terms.eligibility !== (kind === "indirect_distribution" || kind === "indirect_deposit" ? "eligible_owned_participant" : "eligible_owned_direct") || terms.destinationAcceptance !== true) throw new ActivityRequirement("Retirement operations require explicit eligibility and plan/destination acceptance; RMD, hardship, inherited, corrective and special distributions are unavailable.");
         const sourceInvestment = kind === "indirect_deposit" ? undefined : lookup(terms.holdingId, investments, "Choose the owned retirement source.");

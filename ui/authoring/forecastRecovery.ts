@@ -1,5 +1,5 @@
 import { activityChoices } from "./activityChoices.js";
-import { domainActivities } from "../../src/application/investmentActivity.js";
+import { activityHoldingId, domainActivities } from "../../src/application/investmentActivity.js";
 import { forecastSchedules } from "../../src/application/compiler/forecastSchedules.js";
 import { historyCauses, payrollCauses, purchaseCauses, taxProblem } from "./diagnosticCauses.js";
 import type { AnnualField } from "../../src/application/financialFacts.js";
@@ -77,6 +77,10 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     remedy: category === "opening_tax_year" ? "Start on January 1 to include the full year." :
       "Use recorded balances. Verify tax coverage before relying on after-tax totals.",
     action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
+  if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.fieldPath === "OPENING_USAGE_SCOPE_INCOMPLETE")
+    return ruleRecovery(d, draft);
+  if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.requirement === "OPENING_USAGE_UNVERIFIED")
+    return {group:external,problem:"The saved opening usage could not be verified.",remedy:"Reconcile history with the source and import corrected records.",action:{kind:"import"}};
   if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.requirement && Object.hasOwn(historyCauses,d.requirement)) {
     const problem = [year,historyCauses[d.requirement]].filter(Boolean).join(" · ");
     if (["OPENING_USAGE_SCOPE_REQUIRED","OPENING_USAGE_SCOPE_INCOMPLETE","HISTORICAL_SCOPE_CONFLICT"].includes(d.requirement))
@@ -98,8 +102,10 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
         action:{kind:"schedule",id:schedule.id,goal:schedule.goal,field:d.fieldPath}};
     }
     if (owner?.type === "Event") {
-      const activity = domainActivities(draft).find(row => row.event.event_id === owner.id);
-      const holdingId = activity?.terms.holdingId;
+      const rows = domainActivities(draft);
+      const matches = rows.filter(row => row.event.event_id === owner.id);
+      const activity = matches.length === 1 ? matches[0] : undefined;
+      const holdingId = activity && activityHoldingId(rows,activity);
       const holdings = objectEntries(draft,"Investment").filter(row => row.investment_id === holdingId);
       const accounts = objectEntries(draft,"Account").filter(row => row.account_id === holdings[0]?.account_id);
       if (typeof holdingId === "string" && holdings.length === 1 && accounts.length === 1 &&
@@ -107,9 +113,11 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
         const fields: Record<string,string> = { DOMAIN_QUANTITY_UNAVAILABLE:"operationUnits",DOMAIN_QUANTITY_REQUIRED:"operationUnits",
           DOMAIN_OPTION_CONTRACTS_INVALID:"operationUnits", DOMAIN_LOT_DATE_INVALID:"operationDate", DOMAIN_OPTION_EXPIRATION_INVALID:"operationDate",
           DOMAIN_INSUFFICIENT_CASH:activity?.terms.kind === "call_exercise" ? "operationUnits" : "operationAmount",
+          DOMAIN_ROLLOVER_RECEIPT_REQUIRED:"linkedDistribution", DOMAIN_ROLLOVER_DEPOSIT_INVALID:"replacementCash",
           DOMAIN_AMOUNT_INVALID:"operationAmount",DOMAIN_PURCHASE_PRICE_MISMATCH:"operationAmount",DOMAIN_REINVESTMENT_PRICE_MISMATCH:"operationUnits",
           DOMAIN_FUNDING_ACCOUNT_UNSUPPORTED:"operationFunding",DOMAIN_RETIREMENT_DESTINATION_REQUIRED:"operationDestination" };
-        const field = d.fieldPath ?? fields[code];
+        const field = d.fieldPath && ["operationFunding","operationOrder","operationDate","operationUnits","operationAmount","operationAcceptance","operationDestination"].includes(d.fieldPath)
+          ? d.fieldPath : Object.hasOwn(fields,code) ? fields[code] : undefined;
         if (field) return {group:fix,problem,remedy:"Check the scheduled " + financialField(field).label.toLowerCase() + ".",
           action:{kind:"activity",eventId:owner.id,holdingId,field}};
       }
@@ -159,7 +167,7 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     HOUSEHOLD_SOURCE_ADDRESS_INVALID: "The publisher or run reference is malformed.",
     HOUSEHOLD_SOURCE_RUN_REQUIRED: "The publication needs a run reference.",
     HOUSEHOLD_SOURCE_RUN_MISMATCH: "The selected publication belongs to a different run.",
-    HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED: "The provider has not published this scenario.",
+    HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED: "The publisher has no matching source set for this alternative, model and forecast basis.",
     HOUSEHOLD_SOURCE_COMPARISON_INCOMPATIBLE: "The plans do not share compatible published evidence.",
     HOUSEHOLD_SOURCE_SELECTION_CONFLICT: "The forecast combines a saved source set with separately selected originals.",
     HOUSEHOLD_SOURCE_SELECTION_CHANGED: "Published sources changed during calculation.",
@@ -289,6 +297,19 @@ export function membershipIssue(draft: PersonalDraft): RecoveryIssue | undefined
     action: record && target ? { kind: "entity", target } : { kind: "people" }, ...(evidence ? { evidence } : {}) };
 }
 
+export function workerProblem(message?: string) {
+  switch (message) {
+    case "Forecast periods do not match the requested window. Recalculate to retry.": return "Returned periods differ from the requested window.";
+    case "Forecast source qualifications do not match. Recalculate to retry.": return "The worker returned mismatched source qualifications.";
+    case "Worker execution is unavailable. The browser could not start a worker.": return "The browser could not start a calculation worker.";
+    case "Worker execution is unavailable. The browser could not send the request.": return "The browser could not send this calculation request.";
+    case "The browser could not decode the forecast response.":
+    case "The forecast worker exceeded the calculation deadline.":
+    case "The forecast worker stopped without a result.": return message;
+    default: return "The worker stopped without identifying the failed calculation.";
+  }
+}
+
 /** One pass over current evidence. Keep source books, results and raw messages out of the recovery state. */
 export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
   const { draft, settings, settingsProblem, issues, missing, pending, available, lifecycle } = input;
@@ -341,13 +362,7 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
       remedy: "Review and apply the plan setup. If this continues, keep your model and report the technical details.", action: setup("apply") });
     else if (failed || (blocked && !input.diagnostics.length)) add("worker", { group: fix,
       problem: lifecycle === "cancelled" ? "Calculation was cancelled." :
-        input.workerMessage?.startsWith("Forecast periods") ? "Returned periods differ from the requested window." :
-        input.workerMessage?.startsWith("Forecast source") ? "The worker returned mismatched source qualifications." :
-        input.workerMessage?.startsWith("Worker execution") ? "The browser could not start or send the forecast." :
-        input.workerMessage === "The browser could not decode the forecast response." ||
-        input.workerMessage === "The forecast worker exceeded the calculation deadline." ||
-        input.workerMessage === "The forecast worker stopped without a result." ? input.workerMessage :
-        "The worker stopped without identifying the failed calculation.",
+        workerProblem(input.workerMessage),
       remedy: "Retry with these inputs. If it stops again, keep your model and report the technical details.", action: { kind: "retry" } });
     else {
       for (const d of input.diagnostics) {
