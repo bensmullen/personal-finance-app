@@ -6,8 +6,8 @@ import { deriveCanonicalRetirementBindings } from "./compiler/retirementAuthorin
 import { nextUtcDate, objects, utcDate, type CanonicalObject } from "./compiler/shared.js";
 import { durablePayrollAllocations } from "./compiler/payrollAuthoring.js";
 import { annualOccurrences, type PayStream } from "./annualPay.js";
-import { ambiguousSalary, compensation, workplaceGroups, type Workplace } from "./planCompensation.js";
-import { currentPlan, payOverrides, planning, type Planning } from "./scenarioPlanning.js";
+import { ambiguousSalary, compensation, modeledRoth, workplaceGroups, type Workplace } from "./planCompensation.js";
+import { currentPlan, newPlanning, workplaceChoice, payOverrides, planning, type Planning } from "./scenarioPlanning.js";
 import { resolveAnnualFinancialFact } from "./financialFacts.js";
 import { deriveD1ContributionCapacity } from "../rules/contribution2026.js";
 
@@ -74,6 +74,19 @@ export function planningReview(model: Model) {
       rate: stream.growthRate.value.toString(), periodic: stream.growthRate.convention.basis === RateBasis.Periodic,
       override };
   }
+  const settings = config ?? newPlanning();
+  function roth(group: Workplace, year: number) {
+    const person = objects(model, "Person").find(p => p.person_id === group.personId);
+    if (!person || !group.sponsorId.trim() || payrollProblem || !Number.isInteger(year) || year < first || year > last) return;
+    const scope = { personId: group.personId, householdId: String(person.household_id), sponsorId: group.sponsorId, taxYear: year };
+    const source = resolveAnnualFinancialFact(model, "planHasRoth", scope);
+    const choice = workplaceChoice(settings, group, year);
+    if (source.status === "true_conflict") return { status: source.status, value: undefined, scope };
+    if (typeof source.value === "boolean" && (source.status === "known" || choice.roth !== "verified"))
+      return { status: source.status, value: source.value, scope };
+    const assumption = !ambiguousSalary(groups, group) && modeledRoth(model, streams, group, year, settings);
+    if (assumption) return { status: "modeled" as const, value: assumption.value, scope };
+  }
   function eligible(group: Workplace, year: number) {
     const person = objects(model, "Person").find(p => p.person_id === group.personId);
     if (!person || !group.sponsorId.trim() || payrollProblem || !Number.isInteger(year) || year < 2026 || year > 9998) return;
@@ -81,7 +94,8 @@ export function planningReview(model: Model) {
     const source = resolveAnnualFinancialFact(model, "eligiblePlanCompensation", scope);
     if (source.status === "true_conflict") return;
     const ambiguous = ambiguousSalary(groups, group);
-    const modeled = config && !ambiguous && source.status === "missing" ? compensation(model, streams, group, year, config) : undefined;
+    if (source.status === "assumed" && workplaceChoice(settings, group, year).policy === "verified") return;
+    const modeled = !ambiguous && source.status === "missing" ? compensation(model, streams, group, year, settings) : undefined;
     const amount = modeled?.amount ?? source.value;
     if (typeof amount !== "string") return;
     const capacity = deriveD1ContributionCapacity("401k_additions", { taxYear: year, eligiblePlanCompensation: money(amount),
@@ -89,7 +103,7 @@ export function planningReview(model: Model) {
     return { amount, status: modeled ? "modeled" as const : source.status, policy: modeled?.policy,
       capacity: capacity.status === "complete" ? capacity.capacity.amount.toString() : undefined, scope };
   }
-  return { config, groups, payrollProblem, salaries, components, first, last, annual, eligible };
+  return { config, groups, payrollProblem, salaries, components, first, last, annual, eligible, roth };
 }
 
 export function reviewPlanning(model: Model) {

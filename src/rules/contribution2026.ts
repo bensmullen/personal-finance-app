@@ -37,7 +37,7 @@ export type ContributionCharacter = "traditional_ira" | "roth_ira" | "traditiona
 export const contributionCharacters = (kind: D1CapacityKind): readonly ContributionCharacter[] => kind === "ira_shared" ? ["traditional_ira", "roth_ira"] : kind === "roth_ira" ? ["roth_ira"] : kind === "401k_elective" ? ["traditional_401k", "roth_401k"] : kind === "401k_additions" ? ["traditional_401k", "roth_401k", "after_tax_401k", "employer_401k"] : ["employee_hsa", "employer_hsa"];
 export type D1Capacity =
   | { readonly status: "incomplete"; readonly kind: D1CapacityKind; readonly diagnostics: readonly string[] }
-  | { readonly status: "complete"; readonly kind: D1CapacityKind; readonly capacity: Money; readonly ordinaryCapacity: Money; readonly catchupCapacity: Money; readonly rothCatchupRequired?: boolean; readonly lawVersion: string; readonly facts: D1ContributionFacts };
+  | { readonly status: "complete"; readonly kind: D1CapacityKind; readonly capacity: Money; readonly ordinaryCapacity: Money; readonly catchupCapacity: Money; readonly rothCatchupRequired?: boolean; readonly catchupPending?: boolean; readonly lawVersion: string; readonly facts: D1ContributionFacts };
 const min = (a: Money, b: Money): Money => a.compare(b) < 0 ? a : b;
 const zero = () => Money.zero(USD);
 const amount = (value: string) => money(value, USD);
@@ -54,7 +54,7 @@ const phaseout = (base: Money, magi: Money, bounds: readonly string[]): Money =>
   return min(base, reduced.isPositive() && reduced.compare(amount("200")) < 0 ? amount("200") : reduced);
 };
 
-export const deriveD1ContributionCapacity = (kind: D1CapacityKind, facts: D1ContributionFacts, sharedIraUsed = zero()): D1Capacity => {
+export const deriveD1ContributionCapacity = (kind: D1CapacityKind, facts: D1ContributionFacts, sharedIraUsed = zero(), allowOrdinaryOnly = false): D1Capacity => {
   const incomplete = (...diagnostics: string[]): D1Capacity => Object.freeze({ status: "incomplete", kind, diagnostics: Object.freeze(diagnostics) });
   if (facts.taxYear !== 2026 && !(facts.taxYear > 2026 && facts.lawProjection === "projected_current_law")) return incomplete("CONTRIBUTION_LAW_YEAR_UNAVAILABLE");
   if (kind !== "401k_additions" && kind !== "hsa_family" && (!Number.isSafeInteger(facts.ageAtYearEnd) || facts.ageAtYearEnd! < 0)) return incomplete("CONTRIBUTION_AGE_REQUIRED");
@@ -70,6 +70,11 @@ export const deriveD1ContributionCapacity = (kind: D1CapacityKind, facts: D1Cont
   }
   if (kind === "401k_elective") {
     const catchup = age < 50 ? zero() : amount(age >= 60 && age <= 63 ? D1_CONTRIBUTION_LAW_2026.higherCatchup401k : D1_CONTRIBUTION_LAW_2026.catchup401k);
+    // Only the modeled payroll path may use ordinary room while catch-up
+    // characterization is pending. Never infer a wage, threshold or election.
+    if (allowOrdinaryOnly && catchup.isPositive() && facts.planHasRoth === true && facts.priorYearSponsorWages === undefined) {
+      return Object.freeze({ ...complete(amount(D1_CONTRIBUTION_LAW_2026.elective401k), catchup), catchupPending: true });
+    }
     if (catchup.isPositive() && (facts.planHasRoth === undefined || facts.planHasRoth && !validMoney(facts.priorYearSponsorWages))) return incomplete("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
     return complete(amount(D1_CONTRIBUTION_LAW_2026.elective401k), catchup, catchup.isPositive() && facts.planHasRoth === true && facts.priorYearSponsorWages!.compare(amount(D1_CONTRIBUTION_LAW_2026.rothCatchupWageThreshold)) > 0);
   }
@@ -110,3 +115,14 @@ export const deriveD1ContributionCapacity = (kind: D1CapacityKind, facts: D1Cont
       : ["married_joint", "qualifying_surviving_spouse"].includes(facts.filingStatus) ? D1_CONTRIBUTION_LAW_2026.deductionPhaseout.jointCovered : D1_CONTRIBUTION_LAW_2026.deductionPhaseout.singleCovered;
   return complete(phaseout(iraMaximum, facts.deductionMagi, bounds));
 };
+
+/** A statutory ceiling alone does not authorize a Roth election. */
+export function workplaceCapacity(kind: D1CapacityKind, facts: D1ContributionFacts, character: ContributionCharacter,
+  modeled = false): D1Capacity {
+  if (kind === "401k_elective" && character === "roth_401k" &&
+      (facts.planHasRoth === false || modeled && facts.planHasRoth !== true)) {
+    return { status: "incomplete", kind, diagnostics: [facts.planHasRoth === false
+      ? "ROTH_FEATURE_UNAVAILABLE" : "ROTH_FEATURE_REQUIRED"] };
+  }
+  return deriveD1ContributionCapacity(kind, facts, undefined, modeled && character === "roth_401k");
+}

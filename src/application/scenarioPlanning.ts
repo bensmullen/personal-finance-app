@@ -21,6 +21,13 @@ export type PlanPay = {
   firstYear: number;
   lastYear: number;
 };
+export const rothChoices = { yes: "Yes", no: "No", verified: "Verified plan terms only" } as const;
+export type WorkplaceKey = Pick<PlanPay, "personId" | "sponsorId" | "salaryIds">;
+export type WorkplaceChange = WorkplaceKey & {
+  firstYear: number;
+  pay?: Pick<PlanPay, "policy" | "componentIds"> & { single: boolean };
+  roth?: { value: keyof typeof rothChoices; single: boolean };
+};
 export type PayOverride = { incomeId: string; personId: string; year: number; monthly: string; reason: string; basis: string };
 export type Planning = {
   adapter: typeof planningAdapter;
@@ -28,6 +35,7 @@ export type Planning = {
   projectedLaw: boolean;
   overrides: readonly PayOverride[];
   plans: readonly PlanPay[];
+  changes?: readonly WorkplaceChange[];
   starterIds: readonly string[];
 };
 export const newPlanning = (): Planning => ({
@@ -47,7 +55,7 @@ const invalid = (): never => { throw new Error("Review conflicting or invalid Pl
 
 const only = (row: object, fields: string[]) => Object.keys(row).every(key => fields.includes(key));
 function validate(value: Planning) {
-  if (!only(value, ["adapter","defaultPay","projectedLaw","overrides","plans","starterIds"])) return invalid();
+  if (!only(value, ["adapter","defaultPay","projectedLaw","overrides","plans","starterIds","changes"])) return invalid();
   if (value.adapter !== planningAdapter || !["base", "verified"].includes(value.defaultPay) || typeof value.projectedLaw !== "boolean" ||
       !ids(value.starterIds) || !Array.isArray(value.overrides) || !Array.isArray(value.plans)) return invalid();
   const seen = new Set<string>();
@@ -67,7 +75,79 @@ function validate(value: Planning) {
           (other.sponsorId === item.sponsorId || other.componentIds.some((id: string) => item.componentIds.includes(id))) &&
           other.firstYear <= item.lastYear && other.lastYear >= item.firstYear)) return invalid();
   }
+  if (value.changes !== undefined && !Array.isArray(value.changes)) return invalid();
+  const starts = new Set<number>();
+  const keys = new Set<string>();
+  for (const item of value.changes ?? []) {
+    if (!item || !only(item, ["personId","sponsorId","salaryIds","firstYear","pay","roth"]) ||
+        !id(item.personId) || typeof item.sponsorId !== "string" || !item.sponsorId.trim() ||
+        !ids(item.salaryIds) || !item.salaryIds.length || !year(item.firstYear) ||
+        item.roth === undefined && item.pay === undefined ||
+        item.roth !== undefined && (!item.roth || !only(item.roth, ["value","single"]) || typeof item.roth.single !== "boolean" ||
+          typeof item.roth.value !== "string" || !Object.hasOwn(rothChoices, item.roth.value))) return invalid();
+    if (item.pay !== undefined) {
+      const p = item.pay;
+      if (!p || !only(p, ["policy","componentIds","single"]) || typeof p.single !== "boolean" || typeof p.policy !== "string" || !Object.hasOwn(planPayChoices, p.policy) ||
+          !ids(p.componentIds) || (p.policy === "base" || p.policy === "verified") !== (p.componentIds.length === 0)) return invalid();
+    }
+    const key = JSON.stringify([item.personId,item.sponsorId,item.firstYear]);
+    if (keys.has(key)) return invalid();
+    keys.add(key);
+    starts.add(item.firstYear);
+    if (item.pay?.single) starts.add(item.firstYear + 1);
+  }
+  // Only a boundary can change the assignment of a component to a sponsor.
+  if (starts.size) {
+    const groups = new Map<string, WorkplaceKey>();
+    for (const item of [...value.plans, ...(value.changes ?? [])]) {
+      groups.set(JSON.stringify([item.personId, item.sponsorId]), item);
+      starts.add(item.firstYear);
+      if ("lastYear" in item) starts.add(item.lastYear + 1);
+    }
+    for (const at of starts) {
+      const assigned = new Set<string>();
+      for (const group of groups.values()) {
+        for (const component of workplaceChoice(value, group, at).pay?.componentIds ?? []) {
+          if (assigned.has(component)) return invalid();
+          assigned.add(component);
+        }
+      }
+    }
+  }
   return value;
+}
+
+const matches = (a: WorkplaceKey, b: WorkplaceKey) => a.personId === b.personId && a.sponsorId === b.sponsorId;
+export const sameSalaries = (a: WorkplaceKey, b: WorkplaceKey) =>
+  JSON.stringify([...a.salaryIds].sort()) === JSON.stringify([...b.salaryIds].sort());
+
+/** Resolve the two choices independently. Editing one never freezes the other.
+ * Legacy bounded pay choices retain their original inclusive end dates. */
+export function workplaceChoice(config: Planning, group: WorkplaceKey, year: number) {
+  const legacy = config.plans.find(p => matches(p, group) && p.firstYear <= year && year <= p.lastYear);
+  const applicable = (config.changes ?? []).filter(p => matches(p, group) && p.firstYear <= year).sort((a,b) => b.firstYear - a.firstYear);
+  const change = applicable.find(p => p.pay && (!p.pay.single || year === p.firstYear));
+  const pay = change?.pay && (!legacy || legacy.firstYear <= change.firstYear) ? { ...change, ...change.pay } : legacy;
+  const feature = applicable.find(p => p.roth && (!p.roth.single || year === p.firstYear));
+  const roth: keyof typeof rothChoices = feature?.roth?.value ?? "yes";
+  return { pay, policy: pay?.policy ?? config.defaultPay, feature, roth,
+    current: applicable.find(p => p.firstYear === year) };
+}
+
+export function editWorkplace(config: Planning, group: WorkplaceKey, firstYear: number,
+  edit?: { single: boolean; pay?: Pick<PlanPay, "policy" | "componentIds">; roth?: keyof typeof rothChoices }): Planning {
+  const current = workplaceChoice(config, group, firstYear).current;
+  const changes = (config.changes ?? []).filter(p => !matches(p, group) || p.firstYear !== firstYear);
+  if (edit) {
+    // An edit to one field must not change the other field's end date or
+    // silently bind an existing choice to a different job.
+    if (current && !sameSalaries(current, group)) return invalid();
+    const pay = edit.pay ? { ...edit.pay, single: edit.single } : current?.pay;
+    const roth = edit.roth ? { value: edit.roth, single: edit.single } : current?.roth;
+    changes.push({ personId: group.personId, sponsorId: group.sponsorId, salaryIds: [...group.salaryIds], firstYear,
+      ...(pay && { pay }), ...(roth && { roth }) });
+  }
+  return validate({ ...config, changes });
 }
 
 /** Disabled adapter follows the existing annual-fact transport convention.
@@ -115,7 +195,7 @@ export function payOverrides(model: Model, income: CanonicalObject, config: Plan
 }
 
 export function changeOverride(model: Model, incomeId: string, year: number, edit: { monthly: string; reason: string } | undefined, makeId: () => string, projectedLaw = false) {
-  const config = planning(model) ?? { ...newPlanning(), defaultPay: "verified" as const, projectedLaw };
+  const config = planning(model) ?? { ...newPlanning(), projectedLaw };
   const overrides = config.overrides.filter(row => row.incomeId !== incomeId || row.year !== year);
   if (edit) {
     const income = objects(model, "Income").find(row => row.income_id === incomeId);

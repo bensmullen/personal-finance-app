@@ -800,3 +800,17 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   .annual-capacity td p { margin: .15rem 0; }
   .annual-capacity td::before { content: attr(data-heading) / ""; display: block; color: #455c54; font-size: .8125rem; }
 }
+
+.workplace-summary {
+  min-width: 0;
+  padding: .85rem 1rem;
+  border-inline-start: .25rem solid #287361;
+  background: #f1f7f4;
+  color: #153c34;
+  overflow-wrap: anywhere;
+  font-size: 1rem;
+}
+.workplace-summary p { margin: .35rem 0; font-variant-numeric: tabular-nums; }
+.workplace-summary small { display: block; font-size: .9rem; line-height: 1.5; }
+.workplace-summary button { margin-top: .5rem; min-height: 44px; white-space: normal; }
+.planning-assumptions fieldset select { font-size: 1rem; width: 100%; }

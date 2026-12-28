@@ -60,7 +60,7 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await expect(pane).toContainText("72,984.71 USD");
   });
 
-  test("legacy example preserves its settings and recovers Roth payroll with modeled pay", async ({ page }, info) => {
+  test("legacy example preselects modeled pay and Roth without setup", async ({ page }, info) => {
     test.setTimeout(150_000);
     await page.goto("/");
     await page.getByRole("button",{name:"Use synthetic example",exact:true}).click();
@@ -74,12 +74,11 @@ for (const width of [1440,390]) test.describe("Scenario assumptions " + width, (
     await form.getByLabel("Payroll contribution rate",{exact:true}).fill("5");
     await form.getByLabel("Employer / plan group",{exact:true}).fill("Example sponsor");
     await form.getByRole("button",{name:"Save payroll contribution",exact:true}).click();
-    await expect(page.getByRole("alert",{name:"Priority correction"})).toContainText("Annual pay eligible for this plan is not established",{timeout:30000});
-    await navigateOwner(page,"Plan","Assumptions");
+    await expect(form).toContainText("Plan pay: Base salary only · Modeled");
+    await expect(form).toContainText("Roth feature: Yes · Assumed");
+    await form.getByRole("button",{name:"Review assumptions",exact:true}).click();
     const pane = page.getByRole("region",{name:"Planning assumptions",exact:true});
-    await expect(pane).toContainText("Existing plan preserved");
-    await page.screenshot({path:info.outputPath("preserved.png"),fullPage:true});
-    await pane.getByRole("button",{name:"Model 401(k) pay from base salary",exact:true}).click();
+    await expect(pane.getByLabel("Roth availability",{exact:true})).toHaveValue("yes");
     await expect(pane.getByLabel("401(k) plan pay",{exact:true})).toHaveValue("base");
     await expect(pane).toContainText("Modeled assumption");
     await page.screenshot({path:info.outputPath("base-plan-pay.png"),fullPage:true});

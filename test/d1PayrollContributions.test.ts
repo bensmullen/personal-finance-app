@@ -305,6 +305,25 @@ describe("contribution rejection evidence before posting", () => {
     }
     throw new Error("Missing rejection");
   };
+  it("does not admit modeled workplace policies on a provider-backed paycheck", () => {
+    const marked = { ...item, policy: { ...item.policy, modeledWorkplace: true as const } };
+    expect(() => payroll(state,[marked])).toThrow(/Modeled workplace assumptions require a forecast salary/);
+    expect(Object.keys(state.contributions ?? {})).toHaveLength(0);
+  });
+  it("uses only ordinary modeled room without prior wages, including the last cent", () => {
+    const plan = { ...policy("roth_401k", { ageAtYearEnd: 60, planHasRoth: true }), modeledWorkplace: true as const };
+    const first = decideContribution(state, plan, item.accountId, at, money("24499.99"), origin);
+    const next = recordContribution(state, plan, item.accountId, id(705), at, first);
+    const cent = decideContribution(next, plan, item.accountId, at, money("0.01"), origin);
+    expect(cent.accepted).toEqual(money("0.01"));
+    expect(cent.buckets.find(b => b.bucketIdentity.includes("401k_elective"))?.facts.catchupPending).toBe(true);
+    expect(() => decideContribution(next, plan, item.accountId, at, money("0.02"), origin)).toThrow(/ROTH_CATCHUP_PRIOR_WAGES_REQUIRED/);
+    expect(Object.keys(next.contributions!)).toHaveLength(1);
+    const verified = { ...plan, facts: { ...plan.facts, priorYearSponsorWages: money("150000.01") } };
+    expect(decideContribution(next, verified, item.accountId, at, money("11250.01"), origin).accepted).toEqual(money("11250.01"));
+    expect(decideContribution(next, verified, item.accountId, at, money("11250.02"), origin).accepted.isZero()).toBe(true);
+    expect(reject({ ...plan, facts: { ...plan.facts, planHasRoth: false } })).toMatchObject({ requirement: "ROTH_FEATURE_UNAVAILABLE" });
+  });
   it("distinguishes the actual missing eligible pay rule from catch-up wages", () => {
     const { eligiblePlanCompensation: _pay, ...without } = facts;
     expect(reject({ ...item.policy, facts: without })).toMatchObject({ requirement: "PLAN_COMPENSATION_REQUIRED",

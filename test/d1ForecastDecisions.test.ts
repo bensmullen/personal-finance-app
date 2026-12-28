@@ -24,6 +24,7 @@ import { recognizedGrossTaxableBaseEligibilityKey } from "../src/rules/tax/recog
 import { createD1IntegratedHousehold, d1IntegratedCompilerRequest, integratedId, integratedIds } from "./fixtures/d1IntegratedHousehold.js";
 import { contributionFactSources, annualFieldOwners, annualFieldsFor, recordAnnualFinancialFact, annualFactScope, type AnnualField } from "../src/application/financialFacts.js";
 import { factScopeKey } from "../src/application/factResolution.js";
+import { newPlanning, savePlanning } from "../src/application/scenarioPlanning.js";
 import { withContributionYearSchedule } from "../src/application/contributionYearFacts.js";
 
 // Synthetic explicit annual records, not a runtime base-year carry-forward rule.
@@ -161,7 +162,8 @@ describe("Issue 80 resolved forecast decisions", () => {
   }, 105_000);
 
   it("does not reuse near-threshold Roth MAGI or workplace/HSA annual facts as modeled salary grows", () => {
-    let model = createD1IntegratedHousehold();
+    // Exercise real annual evidence with hypothetical pay explicitly disabled.
+    let model = savePlanning(createD1IntegratedHousehold(), { ...newPlanning(), defaultPay: "verified" }, () => integratedId(8800));
     model = patchPersonalObject(model, "Income", golden.income, { amount: "13500" });
     model = patchPersonalObject(model, "Assumption", golden.salaryGrowthAssumption, { value: "0.20" });
     model = authorPersonalPurchasePlan(model, { primitiveId: integratedId(30), investmentId: integratedIds.ira, sourceCashAccountId: golden.savings, amount: "500", frequency: "monthly", date: "2026-01-10", order: 10, excessPolicy: "auto_cap", contributionFacts: { taxYear: 2026, ageAtYearEnd: 36, taxableCompensation: "162000", filingStatus: "single", rothMagi: "162000" } });

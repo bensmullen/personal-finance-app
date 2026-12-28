@@ -26,6 +26,9 @@ async function roth(page: Page, rate: string, sponsor: string) {
   await navigateOwner(page, "Plan", "Current Plan");
   await page.getByLabel("Simulation end", { exact: true }).fill("2027-01-01");
   await expectForecastWindow(page, "2026-01-01", "2027-01-01", 12);
+  // Explicit verified-only remains the source-required negative branch.
+  await navigateOwner(page, "Plan", "Assumptions");
+  await page.getByRole("button", { name: "Require verified plan pay", exact: true }).click();
   await navigateOwner(page, "Net Worth", "Investments & retirement");
   await page.getByRole("button", { name: "Manage contributions to RETIREMENT-DEMO", exact: true }).first().click();
   const form = page.getByRole("region", { name: "Saved payroll contributions" });

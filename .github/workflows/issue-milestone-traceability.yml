@@ -43,6 +43,7 @@ jobs:
         run: node tools/roadmap/verify-issue-stage-register.mjs --offline-shadow > legacy-shadow.json
       - name: Compare live issues with legacy obligations
         env:
+          TRACE_ISSUE_NUMBER: ${{ github.event.issue.number }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node tools/roadmap/verify-issue-stage-register.mjs --live-shadow > live-shadow.json
       - uses: actions/upload-artifact@v4
