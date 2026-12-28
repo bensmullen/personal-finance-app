@@ -1,6 +1,6 @@
 # Application UX & Financial Comprehension
 
-**Version:** 0.1.14-draft
+**Version:** 0.1.15-draft
 **Status:** Post-PR21 capability outline
 **Requirement prefix:** PFA-UX
 
@@ -145,6 +145,8 @@ For substantial visual changes, the pre-implementation visual contract SHALL inc
 U1 acceptance SHALL require product-owner task-based UAT without a technical click-by-click instruction script. Representative goals SHALL include authoring personal and payroll contributions, editing income and assumptions, configuring mortgage and horizon, setting up/running a forecast, fixing an invalid input, and interpreting a partially modeled tax result.
 
 Automated browser verification SHALL cover the same normal-user routes, including accessible help, missing-field highlighting and direct repair navigation, cross-field contradiction handling, no unexpected console/page errors, and readable desktop/narrow layouts. New-plan UAT SHALL additionally cover age-90 and retirement-age-65 default proposals, one-year-earlier/later edits, multi-adult reference selection, prior-saved override preservation, older-than-65/90 cases, missing DOB, and an 18-year-old planning beyond 40 years, with no unsupported financial claims. Expandable detail controls SHALL be keyboard and touch usable; text SHALL NOT wrap into one-character columns, obscure primary actions, or overflow controls at supported viewport sizes. A green implementation/unit suite alone does not constitute accepted UX.
+
+**UX acceptance verification:** Apply the [UX Quality and AI Audit Contract](../../development/ux-quality-ai-audit-contract.md) to substantial UI journeys and material shared behavior. It defines law-to-check traceability, independent rendered/goal-based assessment, exact-head evidence, severity and same-task repair disposition for these existing requirements. UX-Q identifiers are verification checks, not competing controlled financial requirements. Missing required observations are not PASS; automated AI enforcement requires separate qualification. Independent financial acceptance and PM-only UAT/merge remain mandatory.
 
 ### PFA-UX-021 — One authoritative financial fact and one natural editor
 
