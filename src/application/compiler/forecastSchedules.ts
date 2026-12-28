@@ -67,14 +67,19 @@ export function scheduleProblems(model: PortableModelEnvelope, { id, goal, answe
   return errors;
 }
 
+export class ScheduleFailure extends Error {
+  constructor(readonly issues: readonly {message:string; schedule?: Schedule; field?:string}[]) {
+    super(issues[0]!.message);
+  }
+}
+
 export function checkedSchedules(model: PortableModelEnvelope) {
   const rows = forecastSchedules(model);
   if (model.objects.ForecastSchedule !== undefined && !Array.isArray(model.objects.ForecastSchedule) ||
       rows.length !== (model.objects.ForecastSchedule ?? []).length || new Set(rows.map(row => row.id)).size !== rows.length)
-    throw new Error("Review imported forecast schedules for damaged or duplicate entries.");
-  for (const row of rows) {
-    const error = Object.values(scheduleProblems(model, row))[0];
-    if (error) throw new Error(error);
-  }
+    throw new ScheduleFailure([{message:"Review imported forecast schedules for damaged or duplicate entries."}]);
+  const issues = rows.flatMap(schedule => Object.entries(scheduleProblems(model,schedule))
+    .map(([field,message]) => ({schedule,field,message})));
+  if (issues.length) throw new ScheduleFailure(issues);
   return rows;
 }

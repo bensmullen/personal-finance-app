@@ -5,7 +5,7 @@ import { money, Currency } from "../../values/index.js";
 import { authoredContributionRules, compileContributionPolicy, parseContributionFacts, type AuthoredContributionFacts } from "./contributionAuthoring.js";
 import { canonicalSerialize } from "../../simulation/run.js";
 import { normalizeContributionLimitRuleIds } from "./contributionBindings.js";
-import { PAYROLL_ADAPTER, durablePayrollAllocations } from "./payrollAuthoring.js";
+import { PAYROLL_ADAPTER, durablePayrollAllocations, PayrollPolicyFailure } from "./payrollAuthoring.js";
 
 const record = (value: JsonValue | undefined): value is Readonly<Record<string, JsonValue>> => typeof value === "object" && value !== null && !Array.isArray(value);
 const VERSION = "d1-personal-purchase/v1";
@@ -15,10 +15,15 @@ export const personalPurchaseInstructionId = (id: string): string => {
   return `d1c10000-0000-4000-8000-${(hash & 0xffffffffffffn).toString(16).padStart(12, "0")}`;
 };
 
+export class PurchasePolicyFailure extends Error {
+  constructor(message: string, readonly investmentId: string, readonly relatedIds: readonly string[]) { super(message); }
+}
+
 /** P03 owns recurrence; the linked adapter supplies the explicit VS3 funding policy. */
 export const durablePersonalPurchaseInstructions = (model: PortableModelEnvelope): readonly InvestmentPurchaseExecutionInstruction[] => Object.freeze(objects(model, "Investment").flatMap(investment => {
   if (investment.contribution_model_id == null) return [];
   const primitive = objects(model, "PrimitiveInstance").find(item => canonicalId(item, "primitive_instance_id") === String(investment.contribution_model_id).toLowerCase());
+  try {
   if (primitive && record(primitive.parameters) && primitive.parameters.adapter === PAYROLL_ADAPTER) { durablePayrollAllocations(model); return []; }
   if (!primitive || primitive.primitive_id !== "P03" || primitive.enabled !== true || !record(primitive.parameters) || primitive.parameters.adapter !== VERSION || !record(primitive.input_bindings)) throw new Error("INVESTMENT_CONTRIBUTION_MODEL_UNSUPPORTED");
   if (primitive.start_date != null || primitive.end_date != null) throw new Error("PERSONAL_PURCHASE_PRIMITIVE_DATES_UNSUPPORTED");
@@ -46,6 +51,13 @@ export const durablePersonalPurchaseInstructions = (model: PortableModelEnvelope
   else throw new Error("PERSONAL_PURCHASE_SCHEDULE_UNSUPPORTED");
   const instruction: InvestmentPurchaseExecutionInstruction = { id: personalPurchaseInstructionId(String(primitive.primitive_instance_id)), investmentId: String(investment.investment_id), sourceCashAccountId: source.toLowerCase(), amount, order, schedule: executionSchedule, quantityRounding: { scale: 12, mode: "half_even" }, ...(contribution === undefined ? {} : { contribution }) };
   return [instruction];
+  } catch (error) {
+    if (error instanceof PayrollPolicyFailure) throw error;
+    const funding = primitive && record(primitive.input_bindings) ? primitive.input_bindings.source_cash_account_id : undefined;
+    const related = [investment.account_id, investment.owner_id, investment.contribution_model_id, funding, primitive?.scenario_id];
+    throw new PurchasePolicyFailure(error instanceof Error ? error.message : "INVESTMENT_CONTRIBUTION_MODEL_UNSUPPORTED",
+      String(investment.investment_id), related.filter((id): id is string => typeof id === "string" && UUID.test(id)));
+  }
 }));
 
 export interface PersonalPurchasePlan {

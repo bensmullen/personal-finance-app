@@ -241,6 +241,10 @@ describe("D1 prior YTD statutory usage", () => {
     expect(() => compileOpeningContributionUsage(model, "2026-07-01")).toThrow("OPENING_CONTRIBUTION_USAGE_REQUIRED");
     expect(compileCashFlow(model, cashRequest("2026-07-01")).status).toBe("unsupported");
     expect(compileInvestments(model, investmentsRequest("2026-07-01")).status).toBe("unsupported");
+    expect(contributionCapacityReadModel(model)).toContainEqual(expect.objectContaining({
+      diagnostics: ["OPENING_CONTRIBUTION_USAGE_REQUIRED"],
+      failure: expect.objectContaining({stage:"opening",taxYear:"2026",personId:ids.person,ruleKind:"401k_additions"})
+    }));
     expect(contributionCapacityReadModel(model).every(row => row.yearToDate === undefined && row.remaining === undefined && row.diagnostics.length > 0)).toBe(true);
     expect(compileOpeningContributionUsage(model, "2026-01-01").contributions).toEqual({});
     const confirmed = authorOpeningContributionUsage(model, { asOf: "2026-07-01", allPriorUsageKnown: true, entries: [] });

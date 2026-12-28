@@ -1,3 +1,4 @@
+import { explain } from "../ui/authoring/forecastRecovery.js";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { OPERATION_OWNERS, TERM_BINDINGS, operationBindings } from "../ui/authoring/activityOwnership.js";
@@ -55,6 +56,17 @@ describe("U1 rendered-control ownership guard", () => {
     const { holdingId: _source, ...depositTerms } = plan;
     const deposit = authorDomainOperation(distribution, { ...depositTerms, eventId: id(7), effectId: id(8), primitiveId: id(9), kind: "indirect_deposit", destinationHoldingId: ids.brokerageInvestment, linkedOperationId: id(4) });
     expect(holdingDomainActivities(deposit, ids.retirementInvestment).map(row => row.terms.kind)).toEqual(["indirect_distribution", "indirect_deposit"]);
+    const supported = {...deposit, objects:{...deposit.objects,Account:objects(deposit,"Account").map(item=>
+      item.account_id === ids.retirementAccount ? {...item,account_type:"traditional_401k"} : item)}};
+    const rejected = {entityId:id(7), entityType:"domain_mechanics", code:"DOMAIN_INSUFFICIENT_CASH",
+      requirement:"The replacement account cannot cover the rollover withholding.",fieldPath:"operationFunding"};
+    expect(explain(rejected,supported,true).action).toEqual({kind:"activity",holdingId:ids.retirementInvestment,eventId:id(7),field:"operationFunding"});
+    for (const field of ["operationAmount","replacementCash"]) {
+      const issue = {...rejected,code:"DOMAIN_ROLLOVER_DEPOSIT_INVALID",fieldPath:field};
+      expect(explain(issue,supported,true).action).toEqual({kind:"activity",holdingId:ids.retirementInvestment,eventId:id(7),field});
+    }
+    const unlinked = {...supported, objects:{...supported.objects, Event:objects(deposit,"Event").filter(item=>item.event_id!==id(4))}};
+    expect(explain(rejected,unlinked,true).action.kind).toBe("import");
     expect(holdingDomainActivities(deposit, ids.brokerageInvestment).map(row => row.terms.kind)).toEqual(["sale"]);
   });
   it("suggests exact exercise cash from contract terms, never from a guessed return", () => {

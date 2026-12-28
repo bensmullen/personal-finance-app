@@ -1,3 +1,4 @@
+import { explain } from "../ui/authoring/forecastRecovery.js";
 import { describe, expect, it } from "vitest";
 import { createGoldenHouseholdDraft, authorHistoricalContributionScope, authorPayrollContributionPlan, authorOpeningContributionUsage, getOpeningContributionReadiness, getOpeningContributionUsage, exportPersonalModelJson, importPersonalModelJson, patchPersonalObject } from "../src/application/personalMvp.js";
 import { GOLDEN_HOUSEHOLD_IDS as ids } from "../src/application/goldenHousehold.js";
@@ -32,6 +33,11 @@ describe("U1 owner follow-up read models", () => {
     const incomplete = authorHistoricalContributionScope(original, { id: "d1940000-0000-4000-8000-000000000001", investmentId: ids.retirementInvestment, planKey: "Example employer", facts: { taxYear: 2026 } });
     const readiness = getOpeningContributionReadiness(incomplete, "2026-07-01");
     expect(readiness.ready).toBe(false);
+    const pay = readiness.diagnostics?.find(row => row.requirement === "PLAN_COMPENSATION_REQUIRED");
+    expect(pay).toMatchObject({fieldPath:"OPENING_USAGE_SCOPE_INCOMPLETE", taxYear:"2026", ruleKind:"401k_additions",
+      personId:ids.person, accountId:ids.retirementAccount, positionId:ids.retirementInvestment, sponsorId:"Example employer"});
+    expect(explain(pay!,incomplete,true)).toMatchObject({problem:expect.stringMatching(/Annual pay eligible/),
+      action:{kind:"annual",field:"eligiblePlanCompensation",scope:{sponsorId:"Example employer",taxYear:2026}}});
     expect(authoringFailure(new Error(readiness.reason))).toMatch(/annual pay eligible/);
     const model = history();
     expect(getOpeningContributionReadiness(model, "2026-07-01").ready).toBe(true);

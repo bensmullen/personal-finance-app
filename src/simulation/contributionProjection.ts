@@ -1,3 +1,4 @@
+import { contributionEvidence, type ContributionOrigin } from "./contributionEvidence.js";
 import type { ContributionPolicy } from "./contributions.js";
 import type { Instant } from "../time/index.js";
 import { domainId } from "../identity/index.js";
@@ -43,7 +44,7 @@ export function contributionRuleIdAt(baseRuleId: string, policy: ContributionPol
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20)}`;
 }
 
-export function projectedContributionDiagnostics(policy: ContributionPolicy, at: Instant) {
+export function projectedContributionDiagnostics(policy: ContributionPolicy, at: Instant, origin?: ContributionOrigin & { accountId: string }) {
   const projected = contributionPolicyAt(policy, at);
   if (projected.facts.lawProjection !== "projected_current_law") return [];
   const kinds = policy.limits.filter(binding => binding.includedCharacters.includes(policy.character)).map(binding => binding.kind);
@@ -52,5 +53,6 @@ export function projectedContributionDiagnostics(policy: ContributionPolicy, at:
     const capacity = deriveD1ContributionCapacity(kind, projected.facts);
     return capacity.status === "incomplete" ? capacity.diagnostics : [];
   })])];
-  return missing.length ? [{ ...taxDiagnostic("contribution_annual_facts", `${projected.facts.taxYear} ${policy.character.replaceAll("_", " ")} capacity/tax treatment is incomplete: ${missing.join(", ")}. Future contributions are not executed. Review that year's named income, employer, tax or health-coverage source; base-year facts are not reused automatically.`, "US:FEDERAL", policy.personId), taxYear: String(projected.facts.taxYear) }] : [];
+  return missing.map(requirement => ({ ...taxDiagnostic("contribution_annual_facts", `${projected.facts.taxYear} ${policy.character.replaceAll("_", " ")} capacity/tax treatment is incomplete: ${requirement}. Future contributions are not executed. Review that year's named income, employer, tax or health-coverage source; base-year facts are not reused automatically.`, "US:FEDERAL", policy.personId), taxYear: String(projected.facts.taxYear),
+    ...(origin ? contributionEvidence(projected, origin.accountId, at, origin) : {}), requirement, fieldPath: "facts" }));
 }

@@ -95,6 +95,7 @@ import {
   type VerticalSlice2RunInput,
 } from "./verticalSlice2.js";
 import { markIraCapacityWork, type HouseholdWorkDescriptor } from "./intraperiodScheduler.js";
+import { contributionEvidence } from "./contributionEvidence.js";
 import { decideContribution, recordContribution, type ContributionPolicy } from "./contributions.js";
 import { projectedContributionDiagnostics } from "./contributionProjection.js";
 import type { TaxCapabilityDiagnostic } from "./tax/contracts.js";
@@ -129,6 +130,8 @@ export interface OwnedCashTransfer extends ScheduledOperation {
   readonly amount: Money;
 }
 export interface InvestmentPurchase extends ScheduledOperation {
+  /** Canonical P03 policy, distinct from the generated execution schedule. */
+  readonly contributionModelId?: string;
   readonly id: PurchaseId;
   readonly sourceCashAccountId: AccountId;
   readonly destinationAccountId: AccountId;
@@ -1340,14 +1343,19 @@ export const executePreparedVerticalSlice3Operation = (
   }
   const contribution = operation.kind === "purchase" ? operation.operation.contribution : undefined;
   const purchase = operation.kind === "purchase" ? operation.operation : undefined;
-  const contributionDecision = contribution !== undefined && purchase !== undefined ? decideContribution(state, contribution, purchase.destinationAccountId, operation.descriptor.sequencingInstant, purchase.amount) : undefined;
+  const origin = purchase && { ...(purchase.contributionModelId ? { allocationId: purchase.contributionModelId } : {}), operationId: purchase.id, positionId: purchase.targetPositionId, accountId: purchase.destinationAccountId, fundingId: purchase.sourceCashAccountId };
+  const contributionDecision = contribution !== undefined && purchase !== undefined ? decideContribution(state, contribution, purchase.destinationAccountId, operation.descriptor.sequencingInstant, purchase.amount, origin) : undefined;
   const contributionApplications = contributionDecision?.applications.map(application => Object.freeze({ ...application, result: application.result.accepted })) ?? [];
   summary?.traces(contributionApplications.flatMap(application => application.traceRefs ?? []));
   if (contributionDecision?.accepted.isZero()) {
-    if (contributionDecision.policy === "reject" && !contributionDecision.incompleteFacts) failValidation({ severity: "error", code: issueCodes.contributionLimitApplied, message: "Contribution exceeds its applicable statutory capacity; select auto-cap explicitly to permit a partial amount.", entityType: "contribution", entityId: purchase!.id });
+    if (contributionDecision.policy === "reject" && !contributionDecision.incompleteFacts) failValidation({ severity: "error", code: issueCodes.contributionLimitApplied, message: "Contribution exceeds its applicable statutory capacity; select auto-cap explicitly to permit a partial amount.", entityType: "contribution",
+      ...contributionEvidence(contribution!, purchase!.destinationAccountId, operation.descriptor.sequencingInstant, origin),
+      at: operation.descriptor.sequencingInstant, fieldPath: "purchaseAmount",
+      requirement: "Personal purchase exceeds statutory capacity",
+      ...(contributionDecision.limitingKinds?.length ? { ruleKind: contributionDecision.limitingKinds.join(", ") } : {}) });
     const next = cloneAuthoritativeState(state);
     if (operation.descriptor.occurrenceIdentity !== undefined) registerAuthoritativeIdentity(next.identities, "generatedOccurrenceKeys", operation.descriptor.occurrenceIdentity);
-    return Object.freeze({ state: next, primitiveState, effects: Object.freeze([]), transactions: Object.freeze([]), contributionPrincipal: Money.zero(input.baseCurrency), fees: Money.zero(input.baseCurrency), ruleApplications: Object.freeze(contributionApplications), unrealizedGain: Money.zero(input.baseCurrency), ...(contributionDecision.incompleteFacts ? { taxDiagnostics: projectedContributionDiagnostics(contribution!, operation.descriptor.sequencingInstant) } : {}) });
+    return Object.freeze({ state: next, primitiveState, effects: Object.freeze([]), transactions: Object.freeze([]), contributionPrincipal: Money.zero(input.baseCurrency), fees: Money.zero(input.baseCurrency), ruleApplications: Object.freeze(contributionApplications), unrealizedGain: Money.zero(input.baseCurrency), ...(contributionDecision.incompleteFacts ? { taxDiagnostics: projectedContributionDiagnostics(contribution!, operation.descriptor.sequencingInstant, origin) } : {}) });
   }
   const filtered: VerticalSlice3Input = Object.freeze({
     ...input,

@@ -84,8 +84,11 @@ const recurringRetirementDiagnostics: Record<RecurringRetirementReadiness["reaso
 };
 const recurringRetirementAccountTypes = new Set(["traditional_ira", "sep_ira", "simple_ira", "traditional_401k", "403b", "457b"]);
 
-function unavailable(code: string, message: string): never {
-  throw new ValidationError({ severity: "error", code, message, entityType: "household_projection" });
+function unavailable(code: string, message: string, scope: {
+  readonly requirement?: string; readonly householdId?: string; readonly accountId?: string;
+  readonly personId?: string; readonly relatedIds?: readonly string[];
+} = {}): never {
+  throw new ValidationError({ severity: "error", code, message, entityType: "household_projection", operation: "Published source selection", ...scope });
 }
 
 export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, compiler: Compiler,
@@ -115,9 +118,9 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     return unavailable("HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED",
       "The publisher has no matching source set for this alternative, model and forecast basis. Compare plans requires a publication for each scenario on the selected run.");
   if (!selection || selection.status === "incomplete")
-    return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource[selection?.missing ?? "original"]);
+    return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource[selection?.missing ?? "original"], { householdId, requirement: selection?.missing ?? "original" });
   if (selection.status === "unsupported")
-    return unavailable("HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED", unsupportedSource[selection.route]);
+    return unavailable("HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED", unsupportedSource[selection.route], { householdId, requirement: selection.route });
 
   const sources = immutableConfiguration(selection.sources);
   if (sources.recurringRetirementHistory !== undefined) {
@@ -127,7 +130,9 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
       recurringRetirementAccountTypes.has(String(account.account_type)));
     const reason = address?.householdId === householdId && memberIds.includes(address.personId) && ownsAccount
       ? assessRecurringRetirementHistory(address, context).reason : "scope_mismatch";
-    return unavailable(...recurringRetirementDiagnostics[reason]);
+    return unavailable(...recurringRetirementDiagnostics[reason], { householdId, requirement: reason,
+      ...(address?.householdId === householdId && memberIds.includes(address.personId) && ownsAccount
+        ? {personId: address.personId, accountId: address.accountId} : {}) });
   }
 
   const { medicareMonths, consumerDebtSources, consumerLoanProfiles, benefitSources, fsaCashSource, fixedIncomeSources,
@@ -135,7 +140,7 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
     iraContributionSource, iraCloseoutSource, openingMode, contentionPolicy } = sources;
   if (fsaCashSource?.version === "fsa-cash-run-reference/v1")
     return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE",
-      "A saved health selection requires a published run inventory with complete household member coverage.");
+      "A saved health selection requires a published run inventory with complete household member coverage.", { householdId, requirement: "health_inventory" });
   let benefits: Compiler["benefitSources"] = benefitSources;
   if (medicareMonths !== undefined) {
     const published = readMedicareRouteRunScope(context);
@@ -154,18 +159,22 @@ export function resolveHouseholdOriginalSources(model: PortableModelEnvelope, co
   const lifecycleSelected = hasSelectedLifecycleSource({ retirementCashSource, educationCashSource, educationRothSource,
     workplaceCashSource, iraConversionSource, iraContributionSource, iraCloseoutSource });
   if (!benefits && !fsaCashSource && !fixedIncomeSources?.length && !consumerDebtSources?.length && !lifecycleSelected)
-    return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource.original);
+    return unavailable("HOUSEHOLD_SOURCE_SET_INCOMPLETE", missingSource.original, { householdId, requirement: "original" });
   if (consumerDebtSources?.length && !compiler.liabilities)
     return unavailable("HOUSEHOLD_DEBT_SETUP_REQUIRED", "Review debt setup to use the selected lender and BANK originals.");
   const fixedDebt = new Map(consumerDebtSources?.filter(source => source.family === "auto" || source.family === "student")
     .map(source => [source.liabilityId, source.bankAccountId]));
-  if (consumerLoanProfiles?.some(profile => fixedDebt.get(profile.liabilityId) !== profile.fundingAccountId))
+  const conflicts = consumerLoanProfiles?.filter(profile => fixedDebt.get(profile.liabilityId) !== profile.fundingAccountId);
+  if (conflicts?.length)
     return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
-      "The selected fixed-loan profiles must match independently selected debt and payment accounts.");
+      "The selected fixed-loan profiles must match independently selected debt and payment accounts.", {
+        householdId, requirement: "loan_payment_account",
+        relatedIds: [...new Set(conflicts.flatMap(row => [row.liabilityId,row.fundingAccountId,fixedDebt.get(row.liabilityId)]).filter((id): id is string => !!id))],
+      });
   if (contentionPolicy !== undefined && compiler.contentionPolicy !== undefined &&
       canonicalSerialize(contentionPolicy) !== canonicalSerialize(compiler.contentionPolicy))
     return unavailable("HOUSEHOLD_SOURCE_SELECTION_CONFLICT",
-      "The source set's cash priority conflicts with the selected forecast priority.");
+      "The source set's cash priority conflicts with the selected forecast priority.", { householdId, requirement: "cash_priority" });
 
   const { originalSourceSet: _address, forecastLawPolicy, ...base } = compiler;
   // The historical B1 contract is a debt-and-opening-cash run.

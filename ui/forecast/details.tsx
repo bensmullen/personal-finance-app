@@ -19,7 +19,7 @@ export function ForecastDetails<T>({ result, rows, label, children }: {
     {expanded && <div id={detailId}>
       <div className="forecast-pagination">
         <button disabled={page === 0} onClick={() => setPagination({ result, page: page - 1 })}>Previous page</button>
-        <span role="status">Page {page + 1} of {count} · at most 24 rows per page</span>
+        <span role="status" data-notification="page-number">Page {page + 1} of {count} · at most 24 rows per page</span>
         <button disabled={page + 1 >= count} onClick={() => setPagination({ result, page: page + 1 })}>Next page</button>
       </div>
       {children(forecastPage(rows, page))}

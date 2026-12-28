@@ -67,6 +67,8 @@ export interface StandaloneWorkerPort {
   terminate(): void;
 }
 export interface StandaloneView {
+  readonly requestId?: number;
+  readonly scope?: string;
   readonly pending: boolean;
   readonly stale: boolean;
   readonly result?: PersonalForecastReadModel;
@@ -96,27 +98,29 @@ export class StandaloneController {
   run(model: PersonalDraft, request: ForecastRequest): void {
     this.#stop();
     const requestId = this.#sequence;
-    this.#publish({ ...this.#view, pending: true, stale: this.#view.result !== undefined, error: undefined, cancelled: false });
-    const fail = () => {
+    this.#publish({ ...this.#view, requestId, scope: request.scope, pending: true, stale: this.#view.result !== undefined, error: undefined, cancelled: false });
+    const fail = (error: string) => {
       if (requestId !== this.#sequence) return;
       this.#stop();
-      this.#publish({ ...this.#view, pending: false, error: "Standalone forecast could not be calculated. Run the forecast again to retry." });
+      this.#publish({ ...this.#view, pending: false, error: error + " Run the forecast again to retry." });
     };
     try {
       const worker = this.makeWorker(); this.#worker = worker;
-      worker.onerror = event => { event.preventDefault(); fail(); };
-      worker.onmessageerror = fail;
+      worker.onerror = event => { event.preventDefault(); fail("The browser worker stopped without returning a result."); };
+      worker.onmessageerror = () => fail("The browser could not decode the forecast response.");
       worker.onmessage = ({ data }) => {
         if (requestId !== this.#sequence) return;
-        if (data.operation !== "standalone_forecast" || data.requestId !== requestId) { fail(); return; }
-        if (data.outcome === "error" || data.result.scope !== request.scope || data.result.simulationStart !== request.simulationStart || data.result.simulationEnd !== request.simulationEnd) { fail(); return; }
-        if (data.result.status === "completed" && ("points" in data.result ? data.result.points.length : data.result.liabilityPeriodTotals.length) !== request.months) { fail(); return; }
+        if (data.operation !== "standalone_forecast" || data.requestId !== requestId) { fail("The worker response belongs to a different request."); return; }
+        if (data.outcome === "error") { fail("The standalone calculation ended without identifying a failed rule."); return; }
+        if (data.result.scope !== request.scope) { fail("The response covers a different financial scope."); return; }
+        if (data.result.simulationStart !== request.simulationStart || data.result.simulationEnd !== request.simulationEnd) { fail("The returned dates differ from the requested period."); return; }
+        if (data.result.status === "completed" && ("points" in data.result ? data.result.points.length : data.result.liabilityPeriodTotals.length) !== request.months) { fail("The completed response does not include the requested months."); return; }
         this.#stop();
         this.#publish({ pending: false, stale: false, result: data.result, durationMs: data.durationMs });
       };
-      this.#timer = this.scheduler.set(fail, 60_000);
+      this.#timer = this.scheduler.set(() => fail("The standalone calculation exceeded one minute."), 60_000);
       worker.postMessage({ operation: "standalone_forecast", requestId, model, request });
-    } catch { fail(); }
+    } catch { fail("The browser could not start or send the standalone request."); }
   }
   invalidate(): void { this.#stop(); this.#publish({ ...this.#view, pending: false, stale: this.#view.result !== undefined, error: undefined, cancelled: false }); }
   cancel(): void { this.#stop(); this.#publish({ ...this.#view, pending: false, stale: this.#view.result !== undefined, cancelled: true }); }
@@ -257,6 +261,7 @@ export class EvidenceController {
 }
 export type ForecastSubmission = ForecastWorkerRequest extends infer R ? R extends ForecastWorkerRequest ? Omit<R, "requestId"> : never : never;
 export interface ForecastView extends ForecastState<ForecastWorkerResult> {
+  readonly submittedRunId?: string | undefined;
   readonly latestResult?: ForecastWorkerResult | undefined;
   readonly resultModel?: ForecastWorkerRequest["model"] | undefined;
   readonly resultRequest?: ForecastWorkerRequest["request"] | undefined;
@@ -267,6 +272,15 @@ export interface ForecastView extends ForecastState<ForecastWorkerResult> {
 /** Each instance owns one supersession channel. Baseline and comparison use separate instances. */
 export class ForecastController {
   #state: ForecastView = initialForecastState();
+  // Keep one immutable reference only for a failed, still-current comparison.
+  // It is never part of the public view, evidence log, or persisted model.
+  #failedComparison?: Exclude<ForecastSubmission, {operation:"baseline_forecast"}> | undefined;
+  retryComparison(): void {
+    const input = this.#failedComparison;
+    if (!input || this.#state.lifecycle !== "error") return;
+    const runIdentity = input.request.compiler.originalSourceSet?.runId ?? crypto.randomUUID();
+    this.submit({...input, request:{...input.request,runIdentity}, performanceContext:{...input.performanceContext,runId:runIdentity}},true);
+  }
   #sequence = 0;
   #worker: ForecastWorkerPort | undefined;
   #timer: unknown;
@@ -282,6 +296,7 @@ export class ForecastController {
   get state(): ForecastView { return this.#state; }
   #publish(state: ForecastView): void { this.#state = state; this.changed(state); }
   #stop(): void {
+    this.#failedComparison = undefined;
     if (this.#timer !== undefined) this.scheduler.clear(this.#timer);
     this.#timer = undefined;
     try { this.#worker?.terminate(); } catch { /* Supersession suppression remains authoritative. */ }
@@ -312,7 +327,7 @@ export class ForecastController {
     this.#stop();
     const requestId = ++this.#sequence;
     const message = { ...input, requestId } as ForecastWorkerRequest;
-    this.#publish({ ...pendingForecastState(this.#state, requestId, input.fingerprint), latestResult: undefined, cacheState: undefined, performanceContext: undefined });
+    this.#publish({ ...pendingForecastState(this.#state, requestId, input.fingerprint), submittedRunId: input.request.runIdentity, latestResult: undefined, cacheState: undefined, performanceContext: undefined });
     const run = () => {
       this.#timer = undefined;
       if (!isCurrentForecastResponse(this.#state, message)) return;
@@ -326,17 +341,18 @@ export class ForecastController {
         return;
       }
       this.#publish({ ...this.#state, cacheState: input.operation === "baseline_forecast" ? "miss" : undefined });
+      const fail = (reason: string) => {
+        if (!isCurrentForecastResponse(this.#state, message)) return;
+        this.#stop();
+        if (input.operation !== "baseline_forecast") this.#failedComparison = input;
+        this.#publish(settledForecastState(this.#state, "error", undefined, reason));
+      };
       try {
         const worker = this.makeWorker();
         this.#worker = worker;
         let sentAt: number | undefined;
-        const fail = () => {
-          if (!isCurrentForecastResponse(this.#state, message)) return;
-          this.#stop();
-          this.#publish(settledForecastState(this.#state, "error", undefined, "Unexpected Worker error. Recalculate to retry."));
-        };
-        worker.onerror = (event) => { event.preventDefault(); fail(); };
-        worker.onmessageerror = fail;
+        worker.onerror = (event) => { event.preventDefault(); fail("The forecast worker stopped without a result."); };
+        worker.onmessageerror = () => fail("The browser could not decode the forecast response.");
         worker.onmessage = ({ data }) => {
           if (data.operation !== message.operation || !isCurrentForecastResponse(this.#state, data)) return;
           const receivedAt = this.#now();
@@ -348,19 +364,16 @@ export class ForecastController {
             resources: { metering: "not_metered", structuralCounters: { workerResponsesReceived: 1 } } });
           for (const record of data.records) this.#record(record);
           if (data.outcome === "error") {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, data.error.message));
+            fail("Unexpected household execution error.");
             return;
           }
           const result = data.result;
           if (!forecastResultCatalogsValid(result)) {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, "Forecast source qualifications do not match. Recalculate to retry."));
+            fail("Forecast source qualifications do not match. Recalculate to retry.");
             return;
           }
           if (input.operation === "baseline_forecast" && "points" in result && "scope" in result && !baselineResultMatchesRequest(result, input.request)) {
-            this.#stop();
-            this.#publish(settledForecastState(this.#state, "error", undefined, "Forecast periods do not match the requested window. Recalculate to retry."));
+            fail("Forecast periods do not match the requested window. Recalculate to retry.");
             return;
           }
           const good = isCacheableBaseline(result.status);
@@ -390,7 +403,7 @@ export class ForecastController {
         // postMessage's full boundary is not reliably separable into serialization vs enqueue.
         // Mark unmeasured, never attribute the roundtrip or financial work to transport.
         this.#record({ phase: "transport.serialization", availability: "not_measured", context });
-        this.#timer = this.scheduler.set(fail, FORECAST_DEADLINE_MS);
+        this.#timer = this.scheduler.set(() => fail("The forecast worker exceeded the calculation deadline."), FORECAST_DEADLINE_MS);
         sentAt = this.#now();
         worker.postMessage(message);
         const postedAt = this.#now();
@@ -399,8 +412,8 @@ export class ForecastController {
           ...(sentAt !== undefined && postedAt !== undefined && postedAt >= sentAt ? { durationMs: postedAt - sentAt } : {}),
           resources: { metering: "not_metered", structuralCounters: { workerRequestsPosted: 1 } } });
       } catch {
-        this.#stop();
-        this.#publish(settledForecastState(this.#state, "error", undefined, "Worker execution is unavailable. Recalculate to retry."));
+        fail(this.#worker ? "Worker execution is unavailable. The browser could not send the request."
+          : "Worker execution is unavailable. The browser could not start a worker.");
       }
     };
     if (immediate) run();

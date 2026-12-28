@@ -1,5 +1,6 @@
 "use client";
 
+import { LocalFailure } from "../authoring/LocalFailure.js";
 import * as React from "react";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
@@ -29,7 +30,7 @@ export function PlanEffects(props: Props) {
   const money = (value: string) => formatExactMoney(value, point?.cash.currency);
   return <details className="policy-actions" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>{investing ? "Review contributions and transfers by month" : "Review income and withdrawals by month"}</summary>
-    {!points.length ? <p role="status">{pending ? "Calculating your forecast…" : "No current month available. Check forecast setup and any funding or source warnings."}</p> :
+    {!points.length ? <p role="status" data-notification="activity-basis">{pending ? "Calculating your forecast…" : "No current month available. Check forecast setup and any funding or source warnings."}</p> :
       <>
         <label className="plan-month">Forecast month to review
           <select value={point?.periodStart.slice(0, 7) ?? ""} onChange={event => setMonth(event.target.value)}>
@@ -37,7 +38,7 @@ export function PlanEffects(props: Props) {
             {points.map(row => <option key={row.periodStart}>{row.periodStart.slice(0, 7)}</option>)}
           </select>
         </label>
-        {error ? <p role="alert">Unable to confirm this month. Review any changed sources. <button onClick={refresh}>Try again</button></p>
+        {error ? <LocalFailure site="activity-evidence" operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem={error} repair={refresh} action="Try again" />
           : point && prior && (detail ? <>
             <p>Simulation · {result?.status === "incomplete" ? "Partial forecast. Check missing tax or source details before relying on these figures." : "Based on your current plan."}</p>
             <dl>
@@ -58,7 +59,7 @@ export function PlanEffects(props: Props) {
             <SourceActivity draft={draft} point={point} detail={detail} debt={false} />
             {!investing && !detail.modeledPensions?.length && !detail.modeledPayments?.some(row => row.to) &&
               !detail.benefits?.length && !detail.retirementDistributions?.length && <p>No retirement payment identified for this month.</p>}
-          </> : <p role="status">Checking monthly activity…</p>)}
+          </> : <p role="status" data-notification="activity-progress">Checking monthly activity…</p>)}
       </>}
   </details>;
 }

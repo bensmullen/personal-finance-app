@@ -108,6 +108,7 @@ export function useInteractiveForecast(model: PersonalDraft | undefined, configu
     },
     // Retirement comparison can supply its explicitly bound baseline configuration.
     compare: (submission: Exclude<ForecastSubmission, { operation: "baseline_forecast" }>) => comparisonChannel.submit(submission, true),
+    retryComparison: () => comparisonChannel.retryComparison(),
     invalidateComparison: () => comparisonChannel.invalidate("Run a comparison for the new published alternative."),
     compareInputs: compare, input };
 }

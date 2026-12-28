@@ -33,6 +33,7 @@ export interface DomainOperation {
   readonly taxFacts: RecognizedTaxEconomics["facts"];
   readonly sourceRefs?: readonly string[];
   readonly generated?: boolean;
+  readonly scheduleId?: string;
 }
 export interface DomainMechanicsInput { readonly currency: string; readonly holdings: readonly DomainHolding[]; readonly operations: readonly DomainOperation[] }
 interface DomainRuntime {
@@ -42,7 +43,19 @@ interface DomainRuntime {
   readonly completedOperationIds?: readonly string[];
   readonly receipts: Readonly<Record<string, { readonly at: string; readonly gross: string; readonly received: string; readonly accountId: string }>>;
 }
-const fail = (code: string, message: string): never => { throw new ValidationError({ severity: "error", code, message, entityType: "domain_mechanics" }); };
+const operationScope = (operation: DomainOperation, input: DomainMechanicsInput) => {
+  const links = operation.kind === "indirect_deposit" && operation.linkedOperationId
+    ? input.operations.filter(row => row.id === operation.linkedOperationId && row.kind === "indirect_distribution") : [];
+  const distribution = links.length === 1 ? links[0] : undefined;
+  const holdings = [operation.holdingId, operation.destinationHoldingId, operation.rothHoldingId, distribution?.holdingId];
+  const accounts = input.holdings.filter(item => holdings.includes(item.id)).map(item => item.accountId);
+  const ids = [...holdings,...accounts,distribution?.cashAccountId,operation.cashAccountId,operation.sourceAccountId,operation.linkedOperationId];
+  return { operation: operation.kind.replaceAll("_"," "), relatedIds: [...new Set(ids.filter((id): id is string => !!id))] };
+};
+const fail = (code: string, message: string, fieldPath?: string): never => {
+  throw new ValidationError({ severity: "error", code, message, requirement: message, entityType: "domain_mechanics",
+    ...(fieldPath ? {fieldPath} : {}) });
+};
 const precision = new RoundingPolicy(18, "half_even");
 const q = (value: string) => Quantity.parse(value, SHARE);
 const openingRuntime = (input: DomainMechanicsInput): DomainRuntime => ({
@@ -66,6 +79,19 @@ export const longTermHolding = (acquired: string, disposed: string): boolean =>
 
 /** All effects and basis changes are returned as one isolated candidate. */
 export const executeDomainOperation = (opening: OperationState, input: DomainMechanicsInput, operation: DomainOperation): OperationState & { readonly facts: HouseholdOperationFacts } => {
+  try { return executeActivity(opening,input,operation); }
+  catch (error) {
+    if (!(error instanceof ValidationError)) throw error;
+    const scope = operationScope(operation,input);
+    throw new ValidationError(error.issues.map(issue => ({
+      entityId: operation.scheduleId ?? operation.id, operationId: operation.id, at: operation.at, operation: scope.operation,
+      ...(operation.scheduleId && ["DOMAIN_INSUFFICIENT_CASH","MODELED_WITHDRAWAL_UNFUNDED"].includes(issue.code) ? {fieldPath:"amount"} : {}),
+      ...issue, relatedIds: [...new Set([...scope.relatedIds,...(issue.relatedIds ?? [])])],
+    })));
+  }
+};
+
+const executeActivity = (opening: OperationState, input: DomainMechanicsInput, operation: DomainOperation): OperationState & { readonly facts: HouseholdOperationFacts } => {
   const currency = Currency.of(input.currency), zero = Money.zero(currency), rounding = new RoundingPolicy(currency.minorUnitScale, "half_even");
   const at = instant(operation.at), amount = Money.parse(operation.amount, currency);
   if (amount.isNegative() || !amount.amount.fitsScale(currency.minorUnitScale)) fail("DOMAIN_AMOUNT_INVALID", "Use nonnegative money at cash settlement precision.");
@@ -127,14 +153,16 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
     ({ type: "asset", posting, amount: value, entityId: domainId("position", id), quantity });
   const tax = (field: keyof ReturnType<typeof emptyTaxIncome>, value: Money, exempt = false) => {
     const priorFact = taxEconomics.pop();
-    taxEconomics.push({ sourceId: operation.id, at, income: { ...(priorFact?.income ?? emptyTaxIncome()), [field]: value }, allocation: "1", facts: operation.taxFacts, traceRefs: traces, ...(exempt ? { exemptStateLocalInterest: value } : {}) });
+    taxEconomics.push({ sourceId: operation.id, operationScope: operationScope(operation,input), at, income: { ...(priorFact?.income ?? emptyTaxIncome()), [field]: value }, allocation: "1", facts: operation.taxFacts, traceRefs: traces, ...(exempt ? { exemptStateLocalInterest: value } : {}) });
   };
   const requirePosition = () => position ?? fail("DOMAIN_POSITION_MISSING", "The selected holding is unavailable in committed state.");
   const addLot = (id: string, units: Quantity, cost: Money) => {
     lots[id] = [...(lots[id] ?? []), { id: operation.id + ":lot", acquired: at.slice(0, 10), quantity: units.amount.toString(), basis: cost.amount.toString() }];
   };
-  const fund = (id: string | undefined, value: Money) => {
+  const fund = (id: string | undefined, value: Money, replacement = false) => {
     const account = cash(id, true);
+    if (replacement && account.cash.compare(value) < 0)
+      fail("DOMAIN_INSUFFICIENT_CASH", "The replacement account cannot cover the rollover withholding.", "operationFunding");
     if (account.cash.compare(value) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "The selected checking/savings account cannot fund this operation.");
     return account;
   };
@@ -248,8 +276,9 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
       }
       post("estimate", legs);
       // Unknown basis cannot be treated as either fully taxable or fully exempt.
-      taxDiagnostics.push(taxDiagnostic("modeled_distribution_character",
-        "Withdrawal cash and estimated federal withholding only. Taxable basis, qualification and additional taxes are unresolved.", undefined, operation.id));
+      taxDiagnostics.push({ ...taxDiagnostic("modeled_distribution_character",
+        "Withdrawal cash and estimated federal withholding only. Taxable basis, qualification and additional taxes are unresolved.", undefined, operation.scheduleId ?? operation.id),
+        ...operationScope(operation,input), operationId:operation.id, at, taxYear:at.slice(0,4) });
       break;
     }
     case "insurance_premium": {
@@ -259,7 +288,7 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
     case "death_benefit": {
       const destination = cash(operation.cashAccountId, true);
       post("benefit", [{ type: "cash", posting: "debit", amount, accountId: destination.id, cashFlowClass: "operating" }, { type: "income", posting: "credit", amount }]);
-      taxEconomics.push({ sourceId: operation.id, at, income: emptyTaxIncome(), allocation: "1", facts: operation.taxFacts, traceRefs: traces, excludedFederalTermLifeBenefit: amount });
+      taxEconomics.push({ sourceId: operation.id, operationScope: operationScope(operation,input), at, income: emptyTaxIncome(), allocation: "1", facts: operation.taxFacts, traceRefs: traces, excludedFederalTermLifeBenefit: amount });
       for (const jurisdiction of operation.taxFacts.residenceJurisdictions) if (jurisdiction !== "US:FEDERAL")
         taxDiagnostics.push(taxDiagnostic("term_life_state_exclusion", "Federal lump-sum death-benefit exclusion is supported; this destination jurisdiction needs explicit death-benefit tax coverage.", jurisdiction, operation.id));
       break;
@@ -312,9 +341,14 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
       }
       if (at.slice(0, 4) !== receipt.at.slice(0, 4)) fail("DOMAIN_CROSS_YEAR_INDIRECT_UNSUPPORTED", "A cross-tax-year deposit requires prior-year tax revision semantics.");
       const gross = Money.parse(receipt.gross, currency), received = Money.parse(receipt.received, currency), replacement = Money.parse(operation.replacementAmount ?? "0", currency);
-      if (!amount.isPositive() || amount.compare(gross) > 0 || replacement.isNegative() || amount.minus(replacement).isNegative() || amount.minus(replacement).compare(received) > 0) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Deposit received proceeds plus explicit replacement cash, up to the gross distribution.");
-      const participant = fund(receipt.accountId, amount.minus(replacement)), source = replacement.isPositive() ? fund(operation.sourceAccountId, replacement) : undefined;
-      if (source?.id === participant.id && participant.cash.compare(amount) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "Combined proceeds and replacement cash exceed available cash.");
+      if (!amount.isPositive()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "The rollover deposit must be positive.", "operationAmount");
+      if (amount.compare(gross) > 0) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "The rollover deposit exceeds the gross distribution.", "operationAmount");
+      if (replacement.isNegative()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Replacement cash cannot be negative.", "replacementCash");
+      if (amount.minus(replacement).isNegative()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Replacement cash exceeds the rollover deposit.", "replacementCash");
+      if (amount.minus(replacement).compare(received) > 0)
+        fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Received proceeds and replacement cash do not cover the deposit.", "replacementCash");
+      const participant = fund(receipt.accountId, amount.minus(replacement)), source = replacement.isPositive() ? fund(operation.sourceAccountId, replacement, true) : undefined;
+      if (source?.id === participant.id && participant.cash.compare(amount) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "Combined proceeds and replacement cash exceed available cash.", "operationFunding");
       post("deposit", [retireDestination(operation.destinationHoldingId, amount), cashLeg(participant.id, amount.minus(replacement), "credit", true), ...(source ? [cashLeg(source.id, replacement, "credit", true)] : [])]);
       tax("traditionalDistributions", amount.negated());
       if (amount.compare(gross) < 0) taxDiagnostics.push(taxDiagnostic("early_distribution_additional_tax", "The unreplaced distribution requires additional-tax eligibility and rule coverage.", undefined, operation.id));
@@ -351,7 +385,7 @@ export const createDomainMechanicsParticipant = (configuration: DomainMechanicsI
       descriptor: { id: "domain:" + operation.id, domain: "domain_mechanics", operationClass: "domain_mechanics:" + operation.kind, sequencingInstant: instant(operation.at),
         dependsOn: [...input.operations.filter(other => other.at === operation.at && (other.order < operation.order || other.order === operation.order && (other.generated || operation.generated) && other.id < operation.id)).map(other => "domain:" + other.id), ...work.filter(item => item.sequencingInstant === operation.at && item.operationClass === "cash_income_settlement").map(item => item.id)].sort(),
         resourceAccesses: domainCashAccesses(input, operation), traceRefs: (operation.sourceRefs ?? []).map(ref => calculationTraceRef(calculationTraceId(ref))) },
-      execute: opening => executeDomainOperation(opening, input, operation),
+      execute: opening => executeDomainOperation(opening,input,operation),
     })) }),
   } satisfies HouseholdKernelParticipant);
   ownedDomainMechanicsParticipants.add(participant);

@@ -1783,6 +1783,8 @@ const compareHouseholds = (
       request.baseline.request,
       baselineResolved,
     );
+    const baselineIssues = baseline.read.diagnostics.map(issue => Object.freeze({...issue,
+      comparisonLeg:0, comparisonRunId:request.baseline.request.runIdentity, scenarioId:baselineId}));
     if (
       baseline.result === undefined ||
       baseline.context === undefined ||
@@ -1792,7 +1794,7 @@ const compareHouseholds = (
         status: "unavailable",
         baselineName: request.baseline.name,
         alternatives: Object.freeze([]),
-        diagnostics: baseline.read.diagnostics,
+        diagnostics: Object.freeze(baselineIssues),
         ...(baseline.read.status === "unavailable" && baseline.read.executionError ? { executionError: true as const } : {}),
         message:
           baseline.read.status === "unavailable"
@@ -1810,13 +1812,15 @@ const compareHouseholds = (
     };
     const diagnosticCatalogs: ForecastCatalogTable[] = baseline.read.diagnosticCatalogs ? [baseline.read.diagnosticCatalogs] : [];
     const diagnostics: HouseholdDiagnostic[] = [
-      ...baseline.read.diagnostics,
+      ...baselineIssues,
     ];
     let overall: "completed" | "incomplete" = baseline.result.status;
-    for (const item of request.alternatives) {
+    for (const [index,item] of request.alternatives.entries()) {
       const id = item.scenarioId ?? baselineId;
       const resolved = resolveScenario(catalog, id);
       const alternative = execute(item.model, item.request, resolved);
+      const alternativeIssues = alternative.read.diagnostics.map(issue => Object.freeze({...issue,
+        comparisonLeg:index+1, comparisonRunId:item.request.runIdentity, scenarioId:id}));
       if (
         alternative.result === undefined ||
         alternative.context === undefined ||
@@ -1828,7 +1832,7 @@ const compareHouseholds = (
           alternatives: Object.freeze([]),
           diagnostics: Object.freeze([
             ...diagnostics,
-            ...alternative.read.diagnostics,
+            ...alternativeIssues,
           ]),
           ...(alternative.read.status === "unavailable" && alternative.read.executionError ? { executionError: true as const } : {}),
           message:
@@ -1926,7 +1930,7 @@ const compareHouseholds = (
         baseline.result.status === "incomplete"
       )
         overall = "incomplete";
-      diagnostics.push(...alternative.read.diagnostics);
+      diagnostics.push(...alternativeIssues);
       if (alternative.read.diagnosticCatalogs) {
         const table = alternative.read.diagnosticCatalogs;
         const existing = diagnosticCatalogs.find(candidate => candidate.source.runId === table.source.runId && candidate.source.inputFingerprint === table.source.inputFingerprint);

@@ -101,6 +101,8 @@ export type PersonalDraft = PortableModelEnvelope;
 export type JsonObject = Readonly<Record<string, JsonValue>>;
 
 export interface EditorIssue {
+  readonly requirement?: "required" | "decimal" | "uuid";
+  readonly recordIndex?: number;
   readonly severity: "error" | "warning";
   readonly message: string;
   readonly objectType?: PersonalObjectType;
@@ -111,6 +113,7 @@ export interface DeleteResult {
   readonly draft: PersonalDraft;
   readonly deleted: boolean;
   readonly references: readonly string[];
+  readonly referringRecords?: readonly { readonly type: string; readonly id?: string }[];
 }
 export interface MoneyReadModel {
   readonly exact: string;
@@ -532,8 +535,11 @@ const findReferences = (
   draft: PersonalDraft,
   id: string,
   omitted: JsonValue,
-): readonly string[] => {
+) => {
   const references: string[] = [];
+  const referringRecords: { type: string; id?: string }[] = [];
+  const managed: Record<string,string> = { Event: "event_id", PrimitiveInstance: "primitive_instance_id",
+    TaxRule: "tax_rule_id", Plan: "plan_id", Insurance: "insurance_id", InsurancePolicy: "policy_id" };
   const visit = (value: JsonValue, path: string): void => {
     if (value === omitted) return;
     if (value === id) references.push(path);
@@ -545,11 +551,18 @@ const findReferences = (
       );
   };
   Object.entries(draft.objects).forEach(([collection, values]) =>
-    values.forEach((value, index) =>
-      visit(value, `objects.${collection}.${index}`),
-    ),
+    values.forEach((value, index) => {
+      const before = references.length;
+      visit(value, `objects.${collection}.${index}`);
+      if (before === references.length) return;
+      const type = PERSONAL_OBJECT_TYPES.find(name => name === collection);
+      const key = type ? descriptorFor(type).idField : Object.hasOwn(managed,collection) ? managed[collection] : undefined;
+      const recordId = key && asObject(value)?.[key];
+      referringRecords.push({ type: type ?? (key ? collection : "Managed record"),
+        ...(typeof recordId === "string" && recordId ? { id: recordId } : {}) });
+    }),
   );
-  return Object.freeze(references);
+  return { references, referringRecords };
 };
 
 export const deletePersonalObject = (
@@ -565,9 +578,9 @@ export const deletePersonalObject = (
   );
   if (target === undefined)
     throw new Error(`${type} ${canonicalId} was not found`);
-  const references = findReferences(draft, canonicalId, target);
+  const { references, referringRecords } = findReferences(draft, canonicalId, target);
   if (references.length > 0)
-    return deepFreeze({ draft, deleted: false, references });
+    return deepFreeze({ draft, deleted: false, references, referringRecords });
   return deepFreeze({
     draft: withObjects(draft, {
       ...draft.objects,
@@ -587,24 +600,27 @@ export const validatePersonalDraft = (
   const issues: EditorIssue[] = [];
   for (const type of PERSONAL_OBJECT_TYPES) {
     const descriptor = descriptorFor(type);
-    for (const object of entries(draft, type)) {
+    for (const [recordIndex,object] of entries(draft, type).entries()) {
       const rawObjectId = object[descriptor.idField];
       const objectId =
-        typeof rawObjectId === "string" ? rawObjectId : undefined;
+        typeof rawObjectId === "string" && UUID.test(rawObjectId) ? rawObjectId : undefined;
       for (const [fieldName, field] of Object.entries(descriptor.fields)) {
         const value = object[fieldName];
         if (
           field.required &&
           !field.derived &&
           (value === undefined || value === null || value === "")
-        )
+        ) {
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} is required`,
-            objectType: type,
+            requirement: "required", objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });
+          // Absence has no value whose precision or identifier format can be checked.
+          continue;
+        }
         if (
           value !== undefined &&
           value !== null &&
@@ -616,7 +632,7 @@ export const validatePersonalDraft = (
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} must be an exact decimal string`,
-            objectType: type,
+            requirement: "decimal", objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });
@@ -629,7 +645,7 @@ export const validatePersonalDraft = (
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} must be a UUID`,
-            objectType: type,
+            requirement: "uuid", objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });

@@ -5,11 +5,11 @@ import {
 } from "../../lineage/index.js";
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
 import { normalizeContributionLimitRuleIds } from "./contributionBindings.js";
-import { durablePersonalPurchaseInstructions, personalPurchaseInstructionId } from "./personalPurchases.js";
-import { supportsD1SpouseHsaScope } from "./payrollAuthoring.js";
+import { PurchasePolicyFailure, durablePersonalPurchaseInstructions, personalPurchaseInstructionId } from "./personalPurchases.js";
+import { PayrollPolicyFailure, payrollPolicyDiagnostic, supportsD1SpouseHsaScope } from "./payrollAuthoring.js";
 import type { ContributionPolicy } from "../../simulation/contributions.js";
 import { openingUnvestedQuantity } from "./workplaceOpening.js";
-import { compileOpeningContributionUsage } from "./contributionOpening.js";
+import { compileOpeningContributionUsage, OpeningUsageFailure } from "./contributionOpening.js";
 import {
   createPrimitiveRuntimeStateStore,
   type PrimitiveRuntimeStateStore,
@@ -905,7 +905,11 @@ export const compileInvestments = (
     if (request.purchaseInstructions.some(item => item.contribution !== undefined)) return unsupportedResult("CONTRIBUTION_CANONICAL_POLICY_REQUIRED", "Tax-advantaged contributions must use their durable canonical policy rather than a session instruction.", "InvestmentPurchaseExecutionInstruction");
     request = { ...request, purchaseInstructions: [...request.purchaseInstructions, ...durablePersonalPurchaseInstructions(model)] };
   } catch (error) {
-    return unsupportedResult(error instanceof Error ? error.message : "INVESTMENT_CONTRIBUTION_MODEL_UNSUPPORTED", "The durable purchase policy is unsupported or incomplete.", "Investment");
+    if (error instanceof PayrollPolicyFailure) return {status:"unsupported", diagnostics:[payrollPolicyDiagnostic(error,CAPABILITY)]};
+    return unsupportedResult(error instanceof Error ? error.message : "INVESTMENT_CONTRIBUTION_MODEL_UNSUPPORTED",
+      "The durable purchase policy is unsupported or incomplete.", "Investment",
+      error instanceof PurchasePolicyFailure ? error.investmentId : undefined, "contribution_model_id",
+      error instanceof PurchasePolicyFailure ? error.relatedIds : undefined);
   }
   const allInstructions = [
     ...request.transferInstructions.map((item) => ({
@@ -1622,6 +1626,7 @@ export const compileInvestments = (
         destinationAccountId: domainId("account", accountId),
         targetPositionId: domainId("position", investmentId),
         ...(typeof investment.contribution_model_id === "string" && personalPurchaseInstructionId(investment.contribution_model_id) === id ? {
+          ...(item.contribution === undefined ? {} : { contributionModelId: investment.contribution_model_id }),
           sourceTraceRefs: Object.freeze([calculationTraceRef(calculationTraceId(`compiler:canonical:PrimitiveInstance:${investment.contribution_model_id}`))]),
         } : {}),
         amount: exactMoney(item.amount, currency)!,
@@ -1691,7 +1696,10 @@ export const compileInvestments = (
 
   let openingUsage: ReturnType<typeof compileOpeningContributionUsage>;
   try { openingUsage = compileOpeningContributionUsage(model, request.simulationStart); }
-  catch (error) { return unsupportedResult("OPENING_CONTRIBUTION_USAGE_INCOMPLETE", String(error), "contribution"); }
+  catch (error) {
+    if (!(error instanceof OpeningUsageFailure)) return unsupportedResult("OPENING_CONTRIBUTION_USAGE_INCOMPLETE", String(error), "contribution");
+    return { status: "unsupported", diagnostics: error.diagnostics(request.simulationStart, CAPABILITY) };
+  }
   const input: VerticalSlice3Input = Object.freeze({
     householdId: domainId("household", household.value.householdId), ownerId: domainId("person", ownerId), baseCurrency: currency,
     valuationAccountingPolicy: "economic_only", ruleCatalog: Object.freeze([]),

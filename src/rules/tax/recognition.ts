@@ -13,11 +13,13 @@ export const recognizeTaxLegalBases = (rule: TaxCoreRule, income: TaxIncomeFacts
   readonly additionalTaxBases?: Readonly<Record<string, Money>>;
 } => {
   if (rule.income?.basis !== "explicit_taxable_base") return {};
+  const scope = { entityType: "tax_calculation", operation: "tax recognition", entityId: rule.id,
+    ruleId: rule.id, jurisdiction: rule.jurisdiction, effectiveFrom: rule.effectiveFrom, effectiveUntil: rule.effectiveUntil };
   if (facts.eligibility?.[recognizedGrossTaxableBaseEligibilityKey(rule.jurisdiction)] !== true) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid,
-    message: `Legal taxable-base recognition for ${rule.jurisdiction} requires an explicit authoritative equality fact; no federal/coarse base is substituted.`, entityType: "tax_calculation" });
+    message: `Legal taxable-base recognition for ${rule.jurisdiction} requires an explicit authoritative equality fact; no federal/coarse base is substituted.`, ...scope, fieldPath: "taxableBaseEquality" });
   const gross = income.wages.plus(income.taxableInterest).plus(income.ordinaryDividends).plus(income.qualifiedDividends).plus(income.shortTermGains).plus(income.longTermGains)
     .plus(income.traditionalDistributions.minus(income.traditionalDistributionBasisRecovered)).plus(income.taxableRothDistributions);
-  if (rule.income.maximumAdjustedGrossIncome !== undefined && facts.eligibility?.[recognizedGrossAgiEligibilityKey(rule.jurisdiction)] !== true) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: `Explicit legal AGI recognition for ${rule.jurisdiction} is missing.`, entityType: "tax_calculation" });
+  if (rule.income.maximumAdjustedGrossIncome !== undefined && facts.eligibility?.[recognizedGrossAgiEligibilityKey(rule.jurisdiction)] !== true) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: `Explicit legal AGI recognition for ${rule.jurisdiction} is missing.`, ...scope, fieldPath: "adjustedGrossIncomeEquality" });
   // Additional legal categories have no generic mapping. Their missing bases stay explicit.
   return { explicitTaxableBase: gross, ...(rule.income.maximumAdjustedGrossIncome === undefined ? {} : { adjustedGrossIncome: gross }) };
 };

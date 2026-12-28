@@ -450,7 +450,8 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
             filing?.status === "true_conflict"
               ? `Filing status sources disagree for ${year}: ${filing.sources.map(source => `${source.label} (${source.value.replaceAll("_", " ")})`).join("; ")}. Confirm the annual status in Household & People.`
               : `Filing status is not established for ${year}. Confirm that year's status in Household & People.`,
-            undefined, filing?.repairPersonId), taxYear: year });
+            undefined, filing?.repairPersonId), taxYear: year,
+            ...(filing ? { relatedIds: [...new Set([filing.householdId, ...filing.sources.map(source => source.id)])] } : {}) });
           for (const entry of contributions) if (entry.character === "traditional_ira" && entry.eligibleDeduction === undefined) diagnostics.push(taxDiagnostic("ira_deduction_eligibility", "Traditional IRA deductibility requires explicit MAGI and workplace/spouse coverage facts.", "US:FEDERAL", entry.id));
           if (context.baseCurrency.code !== "USD") diagnostics.push(taxDiagnostic("currency", "The T1A law catalog requires USD bases and payments."));
           if (input.simulationStart !== undefined && input.simulationStart.slice(0, 4) === year && !input.simulationStart.startsWith(`${year}-01-01T00:00:00.000Z`)) diagnostics.push(taxDiagnostic("opening_tax_year", "A partial-year opening lacks prior recognized economics and payment credits."));
@@ -509,7 +510,17 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                 group.entries.push(economic); groups.set(key, group);
               } catch (error) {
                 if (!(error instanceof ValidationError)) throw error;
-                diagnostics.push(taxDiagnostic("rule_selection", error.message, jurisdiction));
+                for (const issue of error.issues) diagnostics.push({
+                  ...taxDiagnostic("rule_selection", issue.message, jurisdiction, economic.sourceId),
+                  taxYear: year, operation: "Tax rule selection", requirement: issue.code,
+                  ...(economic.operationScope ? { operation: economic.operationScope.operation, operationId: economic.sourceId, at: economic.at } : {}),
+                  ...(sources.has(economic.sourceId) ? { incomeId: economic.sourceId } : {}),
+                  ...(issue.fieldPath ? {fieldPath: issue.fieldPath} : {}),
+                  ...(issue.ruleId ? {ruleId: issue.ruleId} : {}),
+                  relatedIds: [...new Set([...(economic.operationScope?.relatedIds ?? []),
+                    ...[economic.retirementBenefit?.personId, economic.fixedIncome?.personId, economic.iraCloseout?.personId, sources.get(economic.sourceId)?.ownerId].filter((id): id is string => !!id),
+                    ...(issue.entityId ? [issue.entityId] : []), ...(issue.relatedIds ?? [])])],
+                });
               }
             }
           }
@@ -664,7 +675,15 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
               ruleTraces.push(...application.traceRefs, ...group.entries.flatMap(entry => entry.traceRefs), ...filingTraces);
             } catch (error) {
               if (!(error instanceof ValidationError)) throw error;
-              diagnostics.push(taxDiagnostic("legal_base_or_component", error.message, group.jurisdiction));
+              for (const issue of error.issues) diagnostics.push({
+                ...taxDiagnostic("legal_base_or_component", issue.message, group.jurisdiction, issue.entityId),
+                taxYear: year, operation: issue.operation ?? "Tax calculation", requirement: issue.requirement ?? issue.code,
+                ...(issue.fieldPath ? { fieldPath: issue.fieldPath } : {}),
+                ...(issue.ruleId ? { ruleId: issue.ruleId } : {}),
+                ...(issue.effectiveFrom ? { effectiveFrom: issue.effectiveFrom } : {}),
+                ...(issue.effectiveUntil ? { effectiveUntil: issue.effectiveUntil } : {}),
+                relatedIds: [...new Set([...group.entries.map(entry => entry.sourceId), ...(issue.relatedIds ?? [])])].sort(),
+              });
             }
           }
           for (const receipt of prior.payrollEvidence ?? []) for (const credit of receipt.credits) {
@@ -676,8 +695,11 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
           }
           const account = input.refundAccountId ?? input.fundingPolicy?.orderedSources[0]?.accountId;
           if (!account || !input.fundingPolicy) diagnostics.push(taxDiagnostic("payment_funding", "Explicit tax funding and refund account are required."));
-          const uniqueDiagnostics = [...new Map(diagnostics.map(value => [diagnosticKey(value), value])).values()];
-          for (const jurisdiction of totals.keys()) if (!(input.settlements ?? []).some(item => item.taxYear === year && item.jurisdiction === jurisdiction)) uniqueDiagnostics.push(taxDiagnostic("settlement_timing", "An explicit tax-year final settlement/refund date is required; no filing/payment date is inferred.", jurisdiction));
+          const uniqueDiagnostics = [...new Map(diagnostics.map(value => {
+            const dated = value.taxYear ? value : { ...value, taxYear: year };
+            return [diagnosticKey(dated), dated] as const;
+          })).values()];
+          for (const jurisdiction of totals.keys()) if (!(input.settlements ?? []).some(item => item.taxYear === year && item.jurisdiction === jurisdiction)) uniqueDiagnostics.push({ ...taxDiagnostic("settlement_timing", "An explicit tax-year final settlement/refund date is required; no filing/payment date is inferred.", jurisdiction), taxYear: year });
           // Standalone tax payments never prove a gross-to-net paycheck. Each
           // wage occurrence needs its own executed, source-bound receipt under
           // both verified and explicitly projected law.
@@ -690,7 +712,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
           // Partial supported liabilities are never presented as the full tax amount.
           // Missing law/input semantics leave economic state intact, while complete sources remain observable.
           if (!account || !input.fundingPolicy || context.baseCurrency.code !== "USD") return { ...opening, runtime: withYear(runtime, year, { ...prior, diagnostics: uniqueDiagnostics }), facts: { diagnostics: capabilityDiagnostics, outputCapabilities: taxOutputCapabilities(capabilityDiagnostics, selection) } };
-          if (!state.accounts[account!]) throw new ValidationError({ severity: "error", code: "TAX_ACCOUNT_MISSING", message: "Tax account does not resolve in the current realization.", entityType: "tax_execution" });
+          if (!state.accounts[account!]) throw new ValidationError({ severity: "error", code: "TAX_ACCOUNT_MISSING", message: "Tax account does not resolve in the current realization.", entityType: "tax_execution", entityId: account, taxYear: year, at });
           const nextLiabilities = { ...prior.liabilities };
           const nextPaymentRefs = { ...prior.paymentTraceRefs };
           const jurisdictions = [...new Set([...totals.keys(), ...Object.keys(prior.liabilities), ...(prior.payrollEvidence ?? []).flatMap(item => item.credits.map(credit => credit.jurisdiction)), ...benefitCredits.flatMap(entry => entry.retirementBenefit!.withholdingJurisdictions), ...(instruction === undefined ? [] : [instruction.jurisdiction]), ...(finalSettlement === undefined ? [] : [finalSettlement.jurisdiction])])].sort();

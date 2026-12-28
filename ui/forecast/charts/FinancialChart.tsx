@@ -192,7 +192,7 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   </div>;
   return <figure className="forecast-figure financial-chart" aria-label={kind === "wealth" ? "Household financial outlook chart" : title} aria-busy={pending}>
     <figcaption><h3 id={`${id}-title`}>{title}</h3></figcaption>
-    {pending ? <div className="chart chart-pending" aria-busy="true"><ForecastProgress pending label="Calculating Forecast" /></div> : !points.length ? <p className={calmWealth ? "calm-empty" : undefined} role="status">{calmWealth ? "No future periods are available. The recorded opening position is separate from a projected path." : "No modeled periods available. The opening snapshot is not projected history."}</p> : <>
+    {pending ? <div className="chart chart-pending" aria-busy="true"><ForecastProgress pending label="Calculating Forecast" /></div> : !points.length ? <p className={calmWealth ? "calm-empty" : undefined} role="status" data-notification="periods-unavailable">{calmWealth ? "No future periods are available. The recorded opening position is separate from a projected path." : "No modeled periods available. The opening snapshot is not projected history."}</p> : <>
       <div className="chart" ref={chartRef}
         onPointerMove={() => setInteraction("pointer")} onPointerDown={() => setInteraction("pointer")} onPointerLeave={() => setInteraction(null)}
         onClick={() => setInteraction("pointer")}
@@ -228,14 +228,14 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
               <Line key={`${item.key}_${index}`} className={`chart-line-${item.key}-${run.incomplete ? "incomplete" : "complete"}`} dataKey={(row: { index: number; source: ForecastChartPeriod }) => row.index >= run.start && row.index <= run.end ? chartCoordinate(row.source.metrics[item.key]) : null} yAxisId="balance" type="linear" stroke={item.color} strokeWidth={2} strokeOpacity={run.incomplete ? 0.5 : 1} strokeDasharray={item.dash} dot={() => <g />} activeDot={false} connectNulls={false} isAnimationActive={false} />))}
           </ComposedChart>
         </ResponsiveContainer>
-        {keyboardPoint && <div className="chart-keyboard-readout" role="status"><AnchoredPeriod x={keyboardX} point={keyboardPoint} series={plotted} stale={stale || pending} /></div>}
+        {keyboardPoint && <div className="chart-keyboard-readout" role="status" data-notification="keyboard-period"><AnchoredPeriod x={keyboardX} point={keyboardPoint} series={plotted} stale={stale || pending} /></div>}
       </div>
     </>}
     {!pending && kind === "investing" && singleBalance && plotted.length > 0 && <p className="chart-axis-note">
       Investment value at the close of {readablePeriod(points[0]!)} · {exactChartValue(points[0]!.metrics.totalInvestmentValue)}
     </p>}
     {points.length > 0 && <>{legend}{controls}</>}
-    {!pending && <div className="chart-status">{!plotted.length && <p role="status">All series hidden. Choose a legend item to show it again; exact values remain below.</p>}{partial && <p role="note">Partial coverage · gaps are unavailable.</p>}{stale && <p role="status">Out of date retained result</p>}{precisionOmitted && <p role="note">Some amounts exceed chart display precision. Exact values remain in Chart Details.</p>}</div>}
+    {!pending && <div className="chart-status">{!plotted.length && <p role="status" data-notification="hidden-series">All series hidden. Choose a legend item to show it again; exact values remain below.</p>}{partial && <p role="note">Partial coverage · gaps are unavailable.</p>}{stale && <p role="status" data-notification="stale-series">Out of date retained result</p>}{precisionOmitted && <p role="note">Some amounts exceed chart display precision. Exact values remain in Chart Details.</p>}</div>}
     <CashChartDetails title={title}><section aria-label={`${title} chart details`}>
       <p>Forecast, not account history · {source.currency}. Axis positions and compact hover amounts are approximate; tables and selected values retain exact source amounts.</p>
       {kind === "cash" && <p>(Including cash in investment accounts)</p>}
@@ -244,7 +244,7 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
       <p>{kind === "statement" ? "Income and expenses when recognized; not bank receipts/disbursements or disposable wages." : "Balances are period-closing stocks."} {kind === "cash" && "Bars show signed change in the same all-account cash balance, not salary less expenses. Positive changes are green, negative changes are red, zero is neutral. Faded bars mark incomplete values or partial years; unavailable values leave gaps. Partial years are not annualized."}</p>
       {calmWealth && <p className="chart-axis-note">{granularity === "annual" ? "Annual" : "Monthly"} closing balances ({source.currency}). Axis labels and positions are approximate; readouts are exact.</p>}
       {children}
-      {active && <div className="chart-selected" role="status" aria-label={`${title} exact selected period`}><ExactPeriod point={active} series={series} readable={calm && kind !== "wealth"} /></div>}
+      {active && <div className="chart-selected" role="status" data-notification="active-period" aria-label={`${title} exact selected period`}><ExactPeriod point={active} series={series} readable={calm && kind !== "wealth"} /></div>}
       {points.length > 0 && <details className="chart-table"><summary>Show exact chart data · {points.length} {granularity === "annual" ? points.length === 1 ? "year" : "years" : points.length === 1 ? "month" : "months"}</summary>
         <div className="table-scroll" role="region" aria-label={`${title} exact data`} tabIndex={0}><table><caption>{title} · {stale ? "out of date retained result" : "modeled projection"} · current displayed range</caption><thead><tr><th scope="col">Projected period [start, end)</th>{series.map(item => <th scope="col" key={item.key}>{item.label}</th>)}</tr></thead><tbody>{points.map(point => <tr key={point.periodStart}><th scope="row">{chartPeriodLabel(point)}</th>{series.map(item => <td key={item.key}>{exactChartValue(point.metrics[item.key], item.key === "totalModeledCashChange")}</td>)}</tr>)}</tbody></table></div>
       </details>}

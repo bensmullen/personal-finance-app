@@ -134,7 +134,10 @@ export interface HouseholdTaxInput {
   readonly settlements?: readonly TaxSettlementInstruction[];
   readonly diagnostics: readonly TaxCapabilityDiagnostic[];
 }
-export interface TaxCapabilityDiagnostic {
+import type { FailureScope } from "../../diagnostics/index.js";
+export interface TaxCapabilityDiagnostic extends FailureScope {
+  readonly relatedIds?: readonly string[];
+  readonly fieldPath?: string;
   readonly projectedLaw?: ProjectedTaxLawQualification;
   readonly taxYear?: string;
   readonly severity: "warning";
@@ -213,6 +216,7 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  readonly operationScope?: { readonly operation: string; readonly relatedIds: readonly string[] };
   readonly federalOnly?: true;
   readonly iraCloseout?: { readonly personId: string; readonly taxYear: number; readonly sourceId: string; readonly remainingBasis: Money;
     /** Annual principal allocations of committed conversions. Separate original law and

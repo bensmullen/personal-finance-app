@@ -1,7 +1,10 @@
 "use client";
+import { RecordLink, RecordLinks, RecoveryNavigation } from "./authoring/ErrorLogs.js";
+import { exactDiagnosticTargets } from "./authoring/diagnosticTargets.js";
+import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 
 import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPersonalPurchasePlans, getPayrollContributionPlans, type getPersonalEditorMetadata, type JsonObject, type PersonalDraft, type PersonalObjectType } from "../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
 import { PercentageInput } from "./forecast/PercentageInput.js";
@@ -342,10 +345,12 @@ function ObjectEditor({
   const secondaryFields = editableFields.filter((name) => entityField(name, type) && !commonFields.includes(name));
   const expertFields: string[] = [];
   const managedFields = Object.keys(fields).filter((name) => name === "filing_status" || internalReference(fields[name]!) || (!entityField(name, type) && name !== descriptor.idField));
+  const act = useContext(RecoveryNavigation);
+  const [blocked, setBlocked] = useState<{ item: JsonObject; result: ReturnType<typeof deletePersonalObject> }>();
   const remove = (item: JsonObject) => {
     const result = deletePersonalObject(draft, type, objectId(type, item));
     if (!result.deleted) {
-      setNotice("Cannot delete: other model records still refer to this item. Review its relationships before deleting.");
+      setBlocked({ item, result });
       return;
     }
     setDraft(result.draft);
@@ -406,6 +411,21 @@ function ObjectEditor({
               {!mirror && <button className="danger-link" aria-describedby={`${type}-${objectId(type, item)}-label`} onClick={() => remove(item)}>
                 Delete
               </button>}
+              {act && blocked?.item === item && blocked.result.draft === draft && <LocalFailure site="delete-record" operation={"Delete " + objectLabel(type,item)}
+                problem="Other records still refer to this item. Keep it until those links are reconciled."
+                action="Keep record" repair={button => {
+                  focusRepair(button.closest("article")?.querySelector<HTMLElement>(".card-main"));
+                  setBlocked(undefined);
+                }}>
+                <details className="record-group"><summary>Review {blocked.result.referringRecords?.length} referring records</summary>
+                  <div className="record-links">{[ { id: objectId(type,item), type }, ...(blocked.result.referringRecords ?? []) ].map((row,index) => {
+                    const matches = row.id ? exactDiagnosticTargets(draft,row.id) : [];
+                    const target = matches.length === 1 && matches[0]?.type === row.type ? matches[0] : undefined;
+                    return target ? <RecordLink key={index} target={target} act={act} /> :
+                      <button key={index} type="button" onClick={() => act({kind: "import"})}>{row.type} identity unresolved · Review import</button>;
+                  })}</div>
+                </details>
+              </LocalFailure>}
             </article>
           ))}
         </div>
@@ -442,7 +462,7 @@ function ObjectEditor({
                 ×
               </button>
             </div>
-            {confirmDiscard && <section role="alert" aria-label="Unsaved changes"><p>Discard unsaved changes?</p><button type="button" onClick={close}>Discard changes</button><button type="button" autoFocus onClick={() => setConfirmDiscard(false)}>Continue editing</button></section>}
+            {confirmDiscard && <section role="alert" data-notification="discard-record" aria-label="Unsaved changes"><p>Discard unsaved changes?</p><button type="button" onClick={close}>Discard changes</button><button type="button" autoFocus onClick={() => setConfirmDiscard(false)}>Continue editing</button></section>}
             {creating && <p>Choose creation-time facts before adding this record. Once set, these facts cannot be overwritten.</p>}
             {type === "Assumption" && <p role="note">Shared source: {assumptionOwners(draft, editingId!).map(owner => `${owner.label} · ${owner.surface}`).join("; ") || "Recorded assumption"}. All linked views use this saved value.</p>}
             {(type === "Investment" || type === "Account") && <p role="note">{RETIREMENT_LIMITATION}</p>}
@@ -563,8 +583,8 @@ function ObjectEditor({
               <button type="submit" className="primary" disabled={editorProblems.length > 0}>{creating ? `Create ${type}` : "Save changes"}</button>
               <button type="button" className="secondary" onClick={dismiss}>Cancel</button>
             </div>}
-            {creationError && <p className="field-error" role="alert">{creationError}</p>}
-            {technicalError && <details><summary>Technical save details</summary><pre>{technicalError}</pre></details>}
+            {creationError && <EditorFailure site="create-record" operation={"Save " + type} problem={creationError} action="Review entry" />}
+            {/^[A-Z][A-Z0-9_]{2,99}$/.test(technicalError) && <details><summary>Technical save details</summary><pre>{technicalError}</pre></details>}
             </form>
             <details>
               <summary>Entity IDs</summary>
@@ -592,6 +612,7 @@ function ObjectEditor({
   );
 }
 function ContextualContributions({ item, type, draft, open }: { item: JsonObject; type: "Investment" | "Account"; draft: PersonalDraft; open: (id: string, kind: "personal" | "payroll") => void }) {
+  const act = useContext(RecoveryNavigation);
   const account = type === "Account" ? item : objectEntries(draft, "Account").find(account => account.account_id === item.account_id);
   const kind = ["traditional_401k", "roth_401k", "hsa", "hsa_investment"].includes(String(account?.account_type)) ? "payroll"
     : ["traditional_ira", "roth_ira", "taxable_brokerage"].includes(String(account?.account_type)) ? "personal" : undefined;
@@ -611,7 +632,17 @@ function ContextualContributions({ item, type, draft, open }: { item: JsonObject
       })}
       {!holdings.length && <p>Add a supported holding in this account before scheduling contributions.</p>}
     </section>;
-  } catch (failure) { return <div><p role="alert">Saved contributions need review. Reconcile the annual facts in Investments & retirement.</p><details><summary>Technical details</summary><pre>{failure instanceof Error ? failure.message : String(failure)}</pre></details></div>; }
+  } catch (failure) {
+    const owner = failure instanceof Error && "investmentId" in failure && typeof failure.investmentId === "string" ? failure.investmentId : undefined;
+    const ids = failure instanceof Error && "relatedIds" in failure && Array.isArray(failure.relatedIds)
+      ? failure.relatedIds.filter((id): id is string => typeof id === "string") : [];
+    if (!holdings.some(holding => holding.investment_id === owner || ids.includes(String(holding.investment_id))))
+      return <small>Contribution summary unavailable. <button type="button" onClick={() => act?.({kind:"contributions"})}>Review saved schedules</button></small>;
+    return <LocalFailure site="read-contributions" operation="Read saved contributions" problem={authoringFailure(failure)}
+      action="Review corrected model import" repair={() => act?.({kind: "import"})}>
+      {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:owner ? [owner,...ids] : ids}} />}
+    </LocalFailure>;
+  }
 }
 
 function FieldControl(props: Parameters<typeof RawFieldControl>[0] & { repairKey?: string; error?: string | undefined; accountType?: unknown; assumptionCategory?: unknown }) {

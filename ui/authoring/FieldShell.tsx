@@ -1,5 +1,6 @@
 "use client";
-import { cloneElement, useId, useState, useEffect, type ChangeEvent, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type ReactNode } from "react";
+import { LocalFailure } from "./LocalFailure.js";
+import { cloneElement, useRef, useLayoutEffect, useId, useState, useEffect, type ChangeEvent, type ReactElement, type InputHTMLAttributes, type SelectHTMLAttributes, type ReactNode } from "react";
 import { financialField, fieldProblem, type FinancialField } from "./fieldContract.js";
 import { normalizePersonalInput } from "../forecast/PersonalInputNormalizer.js";
 
@@ -40,14 +41,17 @@ export function commitAtControl(control: HTMLElement, commit: () => void) {
     control.focus({ preventScroll: true });
   });
 }
-export function FieldShell({ fieldKey, children, required = false, error, hint, repairKey, presentation }: {
-  fieldKey: string; children: Control; required?: boolean; error?: string | undefined; hint?: string; repairKey?: string | undefined; presentation?: FinancialField | undefined;
+export function FieldShell({ fieldKey, children, required = false, requiredOnSubmit = false, error, hint, repairKey, presentation }: {
+  fieldKey: string; children: Control; required?: boolean; requiredOnSubmit?: boolean; error?: string | undefined; hint?: string; repairKey?: string | undefined; presentation?: FinancialField | undefined;
 }) {
   const field = presentation ?? financialField(fieldKey), id = useId();
   const [alternateDate, setAlternateDate] = useState("");
   if (field.disclosure !== "technical" && !field.semanticFamily) throw new Error(`Missing financial ownership binding: ${fieldKey}`);
   const readOnly = children.props.readOnly || field.state === "read-only" || field.state === "derived";
-  const state = field.state === "derived" ? "derived" : readOnly ? "read-only" : required ? "required" : "optional";
+  // An optional subtask can have mandatory inputs without making every
+  // empty subtask an error before the user tries to submit it.
+  const mandatory = !readOnly && (required || requiredOnSubmit);
+  const state = field.state === "derived" ? "derived" : readOnly ? "read-only" : mandatory ? "required" : "optional";
   const value = financialControlValue(fieldKey, children.props);
   const problem = readOnly ? undefined : error ?? fieldProblem(field, value, required);
   const normalization = !readOnly && children.type === "input" && typeof value === "string" && ["money", "decimal", "percent"].includes(field.format)
@@ -68,15 +72,19 @@ export function FieldShell({ fieldKey, children, required = false, error, hint, 
     <div className="field-heading"><label htmlFor={id}>{field.label}<FieldStateCue state={state} /></label>
       <details className="field-help"><summary role="button" aria-label={`Help for ${field.label}`} aria-description={help} title={help}>?</summary><div role="note">{help}</div></details>
     </div>
-    {cloneElement(children, { id, required: !readOnly && required && (children.props.type !== "checkbox" || confirmationField(fieldKey)), "aria-required": !readOnly && required, "aria-label": children.props["aria-label"] ?? field.label, "aria-invalid": !!problem,
+    {cloneElement(children, { id, required: mandatory && (children.props.type !== "checkbox" || confirmationField(fieldKey)), "aria-required": mandatory, "aria-label": children.props["aria-label"] ?? field.label, "aria-invalid": !!problem,
       "aria-describedby": `${id}-hint${problem ? ` ${id}-error` : ""}`, ...({ "data-repair": repairKey ?? fieldKey } as object) })}
     <small id={`${id}-hint`}>{hint ?? field.unit} · {state === "derived" ? "Calculated" : state === "read-only" ? "Read-only" : state === "required" ? "Required" : "Optional"}</small>
     {normalization?.ok && normalization.canonical !== value && <div className="normalization-preview" role="note">Preview: {normalization.canonical} {normalization.unit}. <button type="button" onClick={() => applyCanonical(normalization.canonical)}>Use normalized value</button></div>}
     {!readOnly && field.format === "date" && <details className="date-entry"><summary>Enter another date format</summary><label htmlFor={`${id}-alternate`}>Unambiguous full date</label><input id={`${id}-alternate`} aria-label={`Alternate date for ${field.label}`} value={alternateDate} onChange={event => setAlternateDate(event.target.value)} placeholder="31/12/2026 or 2026-12-31" />
       <small>Day/month order must be unambiguous. Month/year entry is supported only for forecast boundaries that require the first day of the month.</small>
-      {datePreview?.ok ? <p>Preview: {datePreview.canonical} · {datePreview.unit}. <button type="button" onClick={() => { applyCanonical(datePreview.canonical); setAlternateDate(""); }}>Use normalized date</button></p> : datePreview && <p role="alert">{datePreview.reason}</p>}
+      {datePreview?.ok ? <p>Preview: {datePreview.canonical} · {datePreview.unit}. <button type="button" onClick={() => { applyCanonical(datePreview.canonical); setAlternateDate(""); }}>Use normalized date</button></p> : datePreview && <LocalFailure site="date-preview" operation={field.label + " · alternate date"} problem={datePreview.reason}
+        action="Correct date" repair={() => focusRepair(document.getElementById(id + "-alternate"))} />}
     </details>}
-    {problem && <p className="field-error" role="alert" id={`${id}-error`}>{problem}</p>}
+    {problem && <div className="field-error">
+      <LocalFailure site="field-check" descriptionId={`${id}-error`} operation={field.label} problem={problem} action={"Correct " + field.label.toLowerCase()}
+        repair={() => focusRepair(document.getElementById(id))} reference={[field.semanticFamily,field.semanticBinding,field.unit].filter(Boolean).join(" · ")} />
+    </div>}
   </div>;
 }
 export function FinancialInput({ fieldKey, value, onChange, options, required = false, error, repairKey, readOnly = false }: {
@@ -90,9 +98,44 @@ export function FinancialInput({ fieldKey, value, onChange, options, required = 
   </FieldShell>;
 }
 /** Workflow-local summary uses the same rendered field errors, not a second validator. */
-export function RepairSummary({ errors }: { errors: readonly { target: string; message: string }[] }) {
+type FieldIssue = { target: string; message: string };
+function revealField(button: HTMLButtonElement, target: string) {
+  // Resolve relative to the originating form. Similar editors can have
+  // identical labels and repair keys on the same page.
+  const selector = `[data-repair="${CSS.escape(target)}"]`;
+  for (let node = button.parentElement; node; node = node.parentElement) {
+    const controls = node.querySelectorAll<HTMLElement>(selector);
+    if (controls.length > 1) return;
+    if (controls.length === 1) { focusRepair(controls[0]); return; }
+  }
+}
+export function FieldLogs({errors}: {errors: readonly FieldIssue[]}) {
+  const [open,setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null), panel = useRef<HTMLElement>(null);
+  const id = useId();
+  useLayoutEffect(() => { if (open) panel.current?.focus(); },[open]);
+  const close = () => { setOpen(false); button.current?.focus(); };
+  return <div className="error-log">
+    <button type="button" ref={button} aria-controls={id} aria-expanded={open} onClick={() => open ? close() : setOpen(true)}>Error Logs</button>
+    {open && <section id={id} tabIndex={-1} ref={panel} aria-label="Input validation" onKeyDown={event => {
+      if (event.key === "Escape") { event.stopPropagation(); event.preventDefault(); close(); }
+    }}>
+      <button type="button" onClick={close}>Close logs</button>
+      <h4>Input validation</h4>
+      <p>These checks apply to the open form before submission. No calculation was requested by this check.</p>
+      <ul>{errors.map(item => <li key={item.target}><button type="button" onClick={event => revealField(event.currentTarget,item.target)}>{item.message}</button></li>)}</ul>
+    </section>}
+  </div>;
+}
+export function RepairSummary({ errors }: { errors: readonly FieldIssue[] }) {
   if (!errors.length) return null;
-  return <section className="repair-summary" role="alert" aria-label="Plan needs attention"><strong>Complete these choices before forecasting</strong><ul>{errors.map(item => <li key={item.target}><button type="button" onClick={() => focusRepair(document.querySelector<HTMLElement>(`[data-repair="${CSS.escape(item.target)}"]`))}>{item.message}</button></li>)}</ul></section>;
+  return <>
+    <section className="repair-summary" role="alert" data-notification="field-summary" aria-label="Plan needs attention">
+      <strong>Complete these choices before forecasting</strong>
+      <ul>{errors.map(item => <li key={item.target}><button type="button" onClick={event => revealField(event.currentTarget,item.target)}>{item.message}</button></li>)}</ul>
+    </section>
+    <FieldLogs errors={errors} />
+  </>;
 }
 const SECTION_PURPOSES: Readonly<Record<string, string>> = {
   "Annual eligibility facts": "These details help estimate how much you may contribute to retirement and health accounts each year.",

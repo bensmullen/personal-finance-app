@@ -1,7 +1,7 @@
 import { GOLDEN_HOUSEHOLD_IDS } from "../src/application/goldenHousehold.js";
 import { expect, test } from "vitest";
-import { createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
-import { forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
+import { createGoldenHouseholdDraft, createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
+import { explain, forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo } from "../ui/authoring/localEdit.js";
 import { normalizePersonalInput } from "../src/application/forecastSetup.js";
 
@@ -79,4 +79,65 @@ test("missing paycheck withholding points to the existing paycheck writer", () =
   const [issue] = forecastRecovery({ ...base, diagnostics: [{ ...payroll, category: "wage_gross_to_net_withholding", taxYear: "2026" }] });
   expect(issue?.action?.kind).toBe("paycheck");
   expect(issue?.problem).toContain("2026");
+});
+
+test("an exact annual repair never substitutes a different person, sponsor or year", () => {
+  const d = { code: "RULE_INPUT_INVALID", operation: "payroll contribution", entityType: "contribution",
+    requirement: "PLAN_COMPENSATION_REQUIRED", personId: GOLDEN_HOUSEHOLD_IDS.person,
+    householdId: GOLDEN_HOUSEHOLD_IDS.household, character: "roth_401k", sponsorId: "North", taxYear: "2026" };
+  const rows = forecastRecovery({ ...base, diagnostics: [d, d, { ...d, taxYear: "2027" }, { ...d, sponsorId: "South" }] });
+  expect(rows).toHaveLength(3);
+  expect(rows.map(row => row.action)).toEqual([["North",2026],["North",2027],["South",2026]].map(([sponsorId,taxYear]) =>
+    ({ kind: "annual", field: "eligiblePlanCompensation", scope: { personId: d.personId, householdId: d.householdId, sponsorId, taxYear } })));
+  const ambiguous = { ...draft, objects: { ...draft.objects, Person: [...draft.objects.Person!, ...draft.objects.Person!] } };
+  for (const model of [ambiguous, { ...draft, objects: { ...draft.objects, Person: [] } }]) {
+    expect(explain(d,model,true).action?.kind).toBe("import");
+    expect(forecastRecovery({ ...base, draft: model, diagnostics: [d] })[0]?.action?.kind).toBe("import");
+  }
+});
+test("unidentified facts stay unattributed and private worker text is not recovery copy", () => {
+  const rows = forecastRecovery({ ...base, diagnostics: [{ code: "RULE_INPUT_INVALID", message: "PRIVATE_ACCOUNT_" + income }] });
+  expect(rows[0]?.problem).toContain("did not identify");
+  expect(rows[0]?.problem).not.toContain(income);
+  expect(rows[0]?.action?.kind).toBe("review");
+});
+
+test("rejected IRA purchase targets the holding amount and never substitutes a date edit", () => {
+  const model = createGoldenHouseholdDraft();
+  const rejection = {code: "CONTRIBUTION_LIMIT_APPLIED", character: "traditional_ira", fieldPath: "purchaseAmount", taxYear: "2026"};
+  const investmentId = GOLDEN_HOUSEHOLD_IDS.brokerageInvestment;
+  expect(explain({...rejection,positionId:investmentId},model,true).action).toEqual({kind:"allocation",investmentId,field:"purchaseAmount"});
+  expect(explain(rejection,model,true).action).toEqual({kind:"import"});
+});
+
+test("missing source authority remains distinct within a shared code and cannot route to a personal fact", () => {
+  const diagnostics = ["original","bank_signer","law","legal_authority","health_inventory"].map(requirement => ({
+    operation:"Published source selection",code:"HOUSEHOLD_SOURCE_SET_INCOMPLETE",requirement,
+    householdId: GOLDEN_HOUSEHOLD_IDS.household,message:"PRIVATE_ORIGINAL",
+  }));
+  const rows = forecastRecovery({...base,diagnostics:[...diagnostics,...diagnostics]});
+  expect(new Set(rows.map(row=>row.problem)).size).toBe(5);
+  expect(rows.map(row=>row.problem)).toEqual(["original","signer","tax or premium","custodian","health"].map(part=>expect.stringContaining(part)));
+  expect(rows.every(row=>row.action.kind==="sources" && !row.problem.includes("PRIVATE"))).toBe(true);
+});
+
+test("a malformed saved ID identifies its requirement and record without turning a bad value into a link", () => {
+  const records = draft.objects.Income!.map(row => ({...row as object,income_id:"PRIVATE_BAD_ID", owner_id:"PRIVATE_OWNER"}));
+  const model = {...draft,objects:{...draft.objects,Income:records}};
+  const issues = validatePersonalDraft(model);
+  const rows = forecastRecovery({...base,draft:model,issues}).filter(row => row.evidence?.operation==="Saved model validation");
+  const ownId = rows.find(row=>row.evidence?.fieldPath==="income_id")!;
+  expect(ownId.problem).toMatch(/Income 1 .*Income identifier must be a valid UUID/);
+  expect(ownId.evidence).toMatchObject({recordIndex:0,requirement:"income id must be a UUID"});
+  expect(ownId.action.kind).toBe("import");
+  expect(rows.find(row=>row.evidence?.fieldPath==="owner_id")?.problem).toContain("Owner must be a valid UUID");
+  expect(JSON.stringify(rows)).not.toContain("PRIVATE");
+});
+
+test("same tax finding stays separate by comparison leg and run", () => {
+  const item = {entityType:"tax_capability", category:"rule_selection", taxYear:"2026", jurisdiction:"US:NY", requirement:"RULE_NOT_ACTIVE"};
+  const primary = {...item,comparisonLeg:0,comparisonRunId:"first"};
+  const alternate = {...primary,comparisonLeg:1};
+  const rows = forecastRecovery({...base,diagnostics:[primary,alternate,primary,{...alternate,comparisonRunId:"second"}]});
+  expect(rows.map(r=>[r.evidence?.comparisonLeg,r.evidence?.comparisonRunId])).toEqual([[0,"first"],[1,"first"],[1,"second"]]);
 });

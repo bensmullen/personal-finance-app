@@ -2,7 +2,35 @@ export type ValidationSeverity = "error" | "warning" | "info";
 
 export * from "./performance.js";
 
-export interface ValidationIssue {
+/** Bounded causal coordinates. Never copy source records or input fingerprints. */
+export interface FailureScope {
+  readonly recordIndex?: number;
+  readonly comparisonLeg?: number;
+  readonly comparisonRunId?: string;
+  readonly scenarioId?: string;
+  readonly taxYear?: string;
+  readonly jurisdiction?: string;
+  readonly operation?: string;
+  readonly at?: string;
+  readonly factsYear?: string;
+  readonly character?: string;
+  readonly personId?: string;
+  readonly householdId?: string;
+  readonly sponsorId?: string;
+  readonly accountId?: string;
+  readonly positionId?: string;
+  readonly operationId?: string;
+  readonly fundingId?: string;
+  readonly allocationId?: string;
+  readonly incomeId?: string;
+  readonly method?: string;
+  readonly ruleId?: string;
+  readonly ruleKind?: string;
+  readonly requirement?: string;
+  readonly effectiveFrom?: string;
+  readonly effectiveUntil?: string;
+}
+export interface ValidationIssue extends FailureScope {
   readonly severity: ValidationSeverity;
   readonly code: string;
   readonly message: string;

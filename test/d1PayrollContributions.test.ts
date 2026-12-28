@@ -288,3 +288,47 @@ describe("signed statement postings", () => {
     expect(vertical.netIncome.amount.toString()).toBe("-60"); expect(direct.operatingCashFlow.isZero()).toBe(true);
   });
 });
+
+describe("contribution rejection evidence before posting", () => {
+  const item = allocation(7, "roth_401k", "10");
+  const state = opening([item]);
+  const origin = { allocationId: item.id, positionId: item.positionId, incomeId: golden.income, method: "fixed" };
+  const reject = (changed: ContributionPolicy, date = at) => {
+    try { decideContribution(state, changed, item.accountId, date, money("10"), origin); }
+    catch (error) {
+      expect(error).toMatchObject({ name: "ValidationError", issues: [expect.objectContaining({
+        code: "RULE_INPUT_INVALID", entityId: item.id, character: "roth_401k", operation: "payroll contribution",
+        taxYear: date.slice(0,4), at: date, relatedIds: expect.arrayContaining([item.positionId, golden.income, item.accountId]),
+      })] });
+      expect(Object.keys(state.contributions ?? {})).toEqual([]);
+      return (error as import("../src/diagnostics/index.js").ValidationError).issues[0];
+    }
+    throw new Error("Missing rejection");
+  };
+  it("distinguishes the actual missing eligible pay rule from catch-up wages", () => {
+    const { eligiblePlanCompensation: _pay, ...without } = facts;
+    expect(reject({ ...item.policy, facts: without })).toMatchObject({ requirement: "PLAN_COMPENSATION_REQUIRED",
+      ruleId: item.policy.limits[0]!.ruleId, ruleKind: "401k_additions", sponsorId: "sponsor" });
+    expect(reject(policy("roth_401k", { ageAtYearEnd: 56, planHasRoth: true }))).toMatchObject({
+      requirement: "ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED", ruleKind: "401k_elective" });
+  });
+  it("preserves owner mismatch and missing bucket without inventing a limit", () => {
+    expect(reject({ ...item.policy, personId: id(99) })).toMatchObject({ fieldPath: "owner_id", personId: id(99) });
+    expect(reject({ ...item.policy, limits: [] })).toMatchObject({ fieldPath: "limits" });
+  });
+  it("records only binding limits before all-or-nothing rejection", () => {
+    const under = policy("roth_401k", { eligiblePlanCompensation: money("1000") });
+    const decide = (amount: string, plan = under) => decideContribution(state,plan,item.accountId,at,money(amount),origin);
+    expect(decide("1000").limitingKinds).toBeUndefined();
+    expect(decide("1000.01").limitingKinds).toEqual(["401k_additions"]);
+    expect(decide("24500.01",item.policy).limitingKinds).toEqual(["401k_elective"]);
+    expect(decide("24500.01").limitingKinds?.slice().sort()).toEqual(["401k_additions","401k_elective"]);
+    expect(decide("1000.01").accepted.isZero()).toBe(true);
+    expect(Object.keys(state.contributions ?? {})).toEqual([]);
+  });
+  it("separates incompatible facts from missing law", () => {
+    const next = instant("2027-01-15T00:00:00.000Z");
+    expect(reject(item.policy, next)).toMatchObject({ fieldPath: "taxYear", factsYear: "2026", taxYear: "2027" });
+    expect(reject(policy("roth_401k", { taxYear: 2027 }), next)).toMatchObject({ requirement: "CONTRIBUTION_LAW_YEAR_UNAVAILABLE" });
+  });
+});

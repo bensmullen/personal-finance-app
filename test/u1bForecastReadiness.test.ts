@@ -116,6 +116,18 @@ describe("U1B sourced planning readiness", () => {
     workers[2]!.onmessage!({ data: deliver(2) });
     expect(controller.state).toMatchObject({ lifecycle: "completed", pending: false });
     expect(timers.size).toBe(0);
+    controller.submit({...submission,operation:"scenario_comparison",intents:[]},true);
+    const failed = workers.at(-1)!;
+    failed.onmessageerror!();
+    expect(controller.state.lifecycle).toBe("error");
+    controller.retryComparison();
+    expect(workers.at(-1)!.message).toMatchObject({operation:"scenario_comparison", intents:[]});
+    expect(workers.at(-1)!.message!.requestId).not.toBe(failed.message!.requestId);
+    workers.at(-1)!.onerror!({preventDefault() {}});
+    controller.invalidate();
+    const count = workers.length;
+    controller.retryComparison();
+    expect(workers).toHaveLength(count);
     controller.dispose();
   });
 

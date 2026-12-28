@@ -1,4 +1,5 @@
 "use client";
+import { LocalFailure } from "./LocalFailure.js";
 
 import * as React from "react";
 import { useRef, useState } from "react";
@@ -9,7 +10,7 @@ import type { JsonObject, PersonalDraft, PersonalObjectType, PersonalSessionSett
 import { formatExactMoney, objectEntries, objectLabel, referenceLabel } from "../entityPresentation.js";
 import { PlanEffects } from "../forecast/PlanEffects.js";
 import { AnnualFactsReview, AnnualFilingRepair } from "./FinancialFactEditors.js";
-import { FieldShell, focusRepair } from "./FieldShell.js";
+import { FieldLogs, FieldShell, focusRepair } from "./FieldShell.js";
 import type { FinancialField } from "./fieldContract.js";
 
 type Props = {
@@ -141,6 +142,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
   const [editingPolicy, setEditingPolicy] = useState(false);
   const [reviewed, setReviewed] = useState<PersonalDraft>();
   const [attempted, setAttempted] = useState(false);
+  const [failed, setFailed] = useState("");
   const [message, setMessage] = useState("");
   const [deleting, setDeleting] = useState("");
   const section = useRef<HTMLElement>(null);
@@ -154,7 +156,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
   const focus = () => requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>("h2")));
   const open = (next?: Request, policy = false) => {
     setEditingPolicy(policy);
-    setRequest(next); setAttempted(false); setReviewed(undefined); setMessage(""); setDeleting(""); focus();
+    setRequest(next); setAttempted(false); setReviewed(undefined); setMessage(""); setFailed(""); setDeleting(""); focus();
   };
   const submit = (row: Request, action: "save" | "remove" | "policy" | "correct" | "deletePolicy") => {
     try {
@@ -167,8 +169,17 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         action === "correct" ? "Policy updated. Check that the insurer records still match." :
         action === "policy" ? "Policy recorded. Forecast requires matching insurer evidence." :
         action === "remove" ? "Request removed from this model." : "Request added to your plan. It has no cash effect on its own.");
-    } catch (error) { setMessage(error instanceof Error ? error.message : "Review the request and try again."); }
+    } catch (error) { setMessage(""); setFailed(error instanceof Error ? error.message : "Review the request and try again."); }
   };
+  const savedProblems = (row: Request) => Object.entries(requestProblems(draft,row)).map(([key, problem]) => {
+    const question = requestQuestions(draft,row.goal,row.answers).find(q => q.key === key);
+    return <LocalFailure site="scheduled-question" key={key} operation={goals[row.goal][1] + " · " + (question?.label ?? "Linked record")}
+      problem={String(problem)} action="Review linked fact" repair={() => {
+        open(row); setAttempted(true);
+        requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + CSS.escape(row.goal + "." + key) + '"]') ??
+          section.current?.querySelector<HTMLElement>('h2')));
+      }} />;
+  });
   const questions = request ? requestQuestions(draft, request.goal, request.answers) : [];
   const errors = request ? requestProblems(draft, request, editingPolicy) : {};
   const paymentDate = request?.answers.start || request?.answers.date;
@@ -196,7 +207,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
       <RequestField request={request} question={q} error={attempted || id ? errors[q.key] : ""} update={value => {
         const changed = { ...answers, [q.key]: goal === "medicare" && q.key === "date" && value ? value.slice(0, 7) + "-01" : value };
         const next = applicableAnswers(draft, goal, changed, !!value && !!q.options);
-        setRequest({ ...request, answers: next }); setReviewed(undefined); setMessage("");
+        setRequest({ ...request, answers: next }); setReviewed(undefined); setMessage(""); setFailed("");
       }} />
       {q.owner && <div className="goal-tools">{id && q.options?.some(option => option.value === id) &&
         <button onClick={() => edit(q.owner!, id)}>Review {q.owner.toLowerCase()}</button>}
@@ -206,7 +217,12 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
   };
   return <section id={"plan-goals-" + area} tabIndex={-1} className="panel planning-goals" ref={section} aria-label={title}>
     <h2 tabIndex={-1}>{editingPolicy ? "Edit health policy" : request ? goals[request.goal][1] : title}</h2>
-    {message && <p role="status">{message} Use Save or Export to keep changes.</p>}
+    {failed && <LocalFailure site="save-request" operation={request ? goals[request.goal][1] : title} problem={failed} action="Review request" repair={() => {
+      setReviewed(undefined); setAttempted(true);
+      requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
+        section.current?.querySelector<HTMLElement>('[data-repair],h2')));
+    }} />}
+    {message && <p role="status" data-notification="request-saved">{message} Use Save or Export to keep changes.</p>}
     {!request ? <>
       <details className="goal-actions">
         <summary>What would you like to plan?</summary>
@@ -230,12 +246,12 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <summary>{row.goal === "draw" ? "Retirement withdrawal" : "Health premium budget"} · {formatExactMoney(row.answers.amount, "USD")} · {row.answers.repeat} from {row.answers.date}</summary>
         <AnswersSummary request={row} draft={draft} />
         <EvidenceGap request={row} />
-        {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked facts changed. Review the estimate before running the forecast.</p>}
+        {savedProblems(row)}
         <div className="controls">
           {row.answers.date! >= settings.simulationEnd || (row.answers.end ? row.answers.end <= settings.simulationStart : row.answers.date! < settings.simulationStart)
             ? <button onClick={() => visit("setup")}>Outside forecast · review dates</button>
             : <button className="primary" onClick={() => visit("cash", (row.answers.date! < settings.simulationStart ? settings.simulationStart : row.answers.date!).slice(0, 7))}>See payment and balances</button>}
-          <button onClick={() => open(row)}>Edit estimate</button>
+          <button data-edit-schedule={row.id} onClick={() => open(row)}>Edit estimate</button>
           {deleting === row.id ? <><button onClick={() => submit(row, "remove")}>Confirm removal of estimate</button>
             <button onClick={() => setDeleting("")}>Keep estimate</button></> : <button onClick={() => setDeleting(row.id)}>Remove estimate</button>}
         </div>
@@ -244,7 +260,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <summary>{referenceLabel(draft, "Liability", plan.answers.loan)} · modeled payment schedule</summary>
         <AnswersSummary draft={draft} request={plan} />
         <EvidenceGap request={plan} />
-        {Object.keys(requestProblems(draft, plan)).length > 0 && <p role="alert">The loan or account changed. Review the schedule before running.</p>}
+        {savedProblems(plan)}
         <div className="controls">
           <button onClick={() => open(plan)}>Edit schedule</button>
           <button onClick={() => focusRepair(document.getElementById("debt-report"))}>Go to debt report</button>
@@ -272,7 +288,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
               try {
                 commit(reopenCoverage(draft, policy.id));
                 open(policy);
-              } catch (error) { setMessage(error instanceof Error ? error.message : "Review the policy."); }
+              } catch (error) { setMessage(""); setFailed(error instanceof Error ? error.message : "Review the policy."); }
             }}>Move policy back to requests</button>
           </details> : <p>Review this policy with its original provider and import the corrected record. This editor preserves imported terms.</p>}
         </details>;
@@ -281,7 +297,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <summary id={"request-" + row.id}>{goals[row.goal][1]} · {row.answers.date} · {requestStatus(row.goal, row.answers)}</summary>
         <AnswersSummary draft={draft} request={row} />
         <EvidenceGap request={row} />
-        {Object.keys(requestProblems(draft, row)).length > 0 && <p role="alert">Linked details changed. Edit this request to resolve them.</p>}
+        {savedProblems(row)}
         <p>{impact[row.goal]} Only separate forecast evidence can show a payment.</p>
         <div className="controls">
           <button className="primary" onClick={() => open(row)}>Edit request</button>
@@ -303,7 +319,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <AnswersSummary draft={draft} request={request} />
         <p>{impact[request.goal]} Forecast window {settings.simulationStart} to {settings.simulationEnd} exclusive. Data cutoff {settings.dataCutoff}.</p>
         {!loan && paymentDate && (paymentDate < settings.simulationStart || paymentDate >= settings.simulationEnd) &&
-          <p role="alert">Outside this forecast. <button onClick={() => visit("setup")}>Review dates</button></p>}
+          <LocalFailure site="request-dates" operation={goals[request.goal][1]} problem="Outside this forecast." action="Review dates" repair={() => visit("setup")} />}
       </> : <>
         {request.goal === "draw" && request.answers.account && <p>Opening retirement cash · {formatExactMoney(objectEntries(draft, "Account").find(row => row.account_id === request.answers.account)?.opening_balance, "USD")}. Check available cash before scheduling repeat withdrawals.</p>}
         {request.goal === "workplace" && <p>Choose a 403(b), governmental 457(b), SEP or SIMPLE IRA. For a federal Thrift Savings Plan, choose Other and confirm the plan. Check tax treatment under Additional financial details.</p>}
@@ -313,12 +329,15 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
             <button key={String(row.investment_id)} onClick={() => edit("Investment", String(row.investment_id))}>Review {objectLabel("Investment", row)}</button>)}
           <button onClick={() => edit("Investment", "", { account_id: request.answers.account! })}>Add a holding to this 529</button>
         </div>}
-        {attempted && Object.keys(errors).length > 0 && <div className="repair-summary" role="alert">
+        {attempted && Object.keys(errors).length > 0 && <div className="repair-summary" role="alert" data-notification="request-summary">
           <strong>Check these answers before continuing</strong>
           <ul>{questions.filter(q => errors[q.key]).map(q => <li key={q.key}>
             <button onClick={() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + request.goal + "." + q.key + '"]'))}>{q.label} · {errors[q.key]}</button>
           </li>)}</ul>
         </div>}
+        {attempted && Object.keys(errors).length > 0 && <FieldLogs errors={questions.filter(q => errors[q.key]).map(q => ({
+          target: request.goal + "." + q.key, message: q.label + " · " + errors[q.key],
+        }))} />}
         {questions.filter(q => !q.advanced).map(field)}
         {questions.some(q => q.advanced) && <details><summary>Review details</summary>{questions.filter(q => q.advanced).map(field)}</details>}
       </>}

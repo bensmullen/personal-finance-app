@@ -1,4 +1,5 @@
 "use client";
+import { LocalFailure } from "../authoring/LocalFailure.js";
 import * as React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { requestObservations } from "../../src/application/requestObservations.js";
@@ -50,7 +51,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
   const debtTitle = debtDetails ? "Monthly debt payments" : "Monthly mortgage payments";
   const evidence = useForecastEvidence(forecast, draft, current, { operation: "monthly_evidence", startIndex: point ? points.indexOf(point) : -1, liabilityId: "" });
   const detail = evidence.detail;
-  const error = evidence.error ? "Monthly evidence could not be loaded. Records may have changed or been withdrawn. Review published sources and refresh the forecast." : "";
+  const error = evidence.error ? "Monthly evidence could not be loaded. " + evidence.error : "";
   useEffect(() => {
     const month = point?.periodStart.slice(0, 7);
     if (month && month !== (selectedMonth ?? selected)) (selectMonth ?? setSelected)(month);
@@ -86,7 +87,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
       })}
       <small>{point ? "Compare with the simulated activity below. A matching amount alone cannot confirm a request." : "This month was not reached. Check the forecast dates and any source or funding errors."}</small>
     </aside>}
-    {pending ? <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} /> : !current || !point ? <><p role="status">{!point ? "Monthly evidence unavailable. This breakdown needs a supported household forecast." : "Out of date · retained forecast. Monthly evidence needs an update before it can be presented as current."}</p>
+    {pending ? <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} /> : !current || !point ? <><p role="status" data-notification="monthly-basis">{!point ? "Monthly evidence unavailable. This breakdown needs a supported household forecast." : "Out of date · retained forecast. Monthly evidence needs an update before it can be presented as current."}</p>
       {mode !== "paycheck" && objectEntries(draft, "Liability").filter(value => value.liability_type === "mortgage").map(value => <p key={objectId("Liability", value)}>{referenceLabel(draft, "Liability", objectId("Liability", value))} · Payment not available. Review contractual terms and payment funding in Forecast setup.</p>)}
       <button type="button" onClick={setup}>Review forecast setup</button></> : <>
       <Evidence>
@@ -95,8 +96,8 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
       <CalmDisclosure title="Selected month dates and evidence"><p>Household forecast · {point.periodStart} to {point.periodEnd} (exclusive). This monthly comparison does not establish annual funding coverage.</p><button type="button" onClick={inspect}>Refresh selected month</button></CalmDisclosure>
       </Evidence>
       {!detail && !error && <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} />}
-      {scheduled && detail && !detail.modeledPayments?.length && <p role="status">No estimated payment appeared this month. Check the dates, available cash and forecast status.</p>}
-      {error && <><p role="alert">{error}</p><button type="button" onClick={inspect}>Retry selected month</button><button type="button" onClick={setup}>Review forecast setup</button></>}
+      {scheduled && detail && !detail.modeledPayments?.length && <p role="status" data-notification="scheduled-coverage">No estimated payment appeared this month. Check the dates, available cash and forecast status.</p>}
+      {error && <><LocalFailure site="monthly-evidence" operation={mode + " · " + point.periodStart.slice(0,7)} problem={error} action="Retry selected month" repair={inspect} /><button type="button" onClick={setup}>Review forecast setup</button></>}
       {detail && <>
         {mode !== "spending" && <Evidence><SourceActivity draft={draft} point={point} detail={detail} debt={mode === "debt"} /></Evidence>}
         {mode === "paycheck" && <>

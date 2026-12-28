@@ -1,4 +1,5 @@
 "use client";
+import { EditorFailure } from "./LocalFailure.js";
 import { useState } from "react";
 import { InsuranceAuthoringError, authorTermLifePolicy, authorInsuredDeathScenario, unlinkPolicyDeathScenario, termLifeProblems, type TermLifeTerms } from "../../src/application/insuranceAuthoring.js";
 import type { PersonalDraft, JsonObject } from "../../src/application/personalMvp.js";
@@ -73,9 +74,9 @@ function PolicyEditor({ draft, setDraft, policyId, close }: Props & { policyId: 
       <div className="form-grid">{(["owner", "insured", "beneficiary", "benefit", "start", "end"] as const).map(control)}</div>
       <h3>Premiums & benefit deposit</h3><div className="form-grid">{(["premium", "premiumAccount", "benefitAccount"] as const).map(control)}</div>
       <button type="submit" className="primary" disabled={Object.keys(problems).length > 0}>Save term-life policy</button><button className="ghost" type="button" onClick={cancel}>Cancel policy edit</button>
-      {message && <p role="alert">{message}</p>}
+      {message && <EditorFailure site="coverage" operation="Term life coverage" problem={message} action="Review term life coverage" />}
       {technical && <details><summary>Technical details</summary><pre>{technical}</pre></details>}
-      {discard && <div role="alert"><p>There are unsaved policy changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
+      {discard && <div role="alert" data-notification="discard-policy"><p>There are unsaved policy changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
     </form>
   </section>;
 }
@@ -96,9 +97,9 @@ export function InsuredDeathEditor({ draft, setDraft, policyId, close }: Props &
       <FieldShell fieldKey="deathDate" required error={problem} presentation={ownedField("deathDate", "life.death_event", "eventDate", policyId, "Scheduled canonical Event")}><input autoFocus type="date" value={date} onChange={event => setDate(event.target.value)} /></FieldShell>
       <FieldShell fieldKey="deathEnabled" presentation={ownedField("deathEnabled", "life.death_event", "enabled", policyId, "Scheduled canonical Event")}><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /></FieldShell>
       <button className="primary" type="submit" disabled={!!problem || !scenario}>Save life event</button><button type="button" onClick={cancel}>Cancel life event edit</button>
-      {message && <p role="alert">{message}</p>}
+      {message && <EditorFailure site="insured-death" operation="Insured death scenario" problem={message} action="Review insured death scenario" />}
       {technical && <details><summary>Technical details</summary><pre>{technical}</pre></details>}
-      {discard && <div role="alert"><p>There are unsaved life-event changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
+      {discard && <div role="alert" data-notification="discard-event"><p>There are unsaved life-event changes.</p><button type="button" onClick={close}>Discard changes</button><button type="button" onClick={() => setDiscard(false)}>Continue editing</button></div>}
     </form>
   </section>;
 }

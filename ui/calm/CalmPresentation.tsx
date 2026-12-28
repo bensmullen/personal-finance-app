@@ -94,7 +94,7 @@ export function SharedContextRibbon({ people, membershipReview, plan, activePers
       <h2>Household &amp; People</h2>
       <p>People open recorded profiles. Financial results stay household-wide.</p>
       <button type="button" aria-pressed={!activePerson} onClick={event => choose(event, onHousehold)}>Household</button>
-      {membershipReview && <p role="status">Needs review: {membershipReview}</p>}
+      {membershipReview && <p role="status" data-notification="membership">Needs review: {membershipReview}</p>}
       {people.length ? people.map(person => <button key={person.id} type="button" aria-pressed={person.id === activePerson} onClick={event => choose(event, () => onPerson(person.id))}>{person.label}</button>) : <p>No verified household members.</p>}
       <button type="button" onClick={event => choose(event, onPeople)}>Add / edit household &amp; people</button>
     </ContextDisclosure>
@@ -114,7 +114,7 @@ export function StatusIndicator({ name, status }: { name: string; status: string
 
 /** Only real worker/evidence pending boundaries mount this shared indicator. */
 export function ForecastProgress({ pending, retained = false, label }: { pending: boolean; retained?: boolean; label?: string }) {
-  return pending ? <p className="forecast-progress" role="status" aria-live="polite"><span aria-hidden="true" className="status-marker status-pending" />{label ?? (retained ? "Updating · retained results are out of date" : "Calculating forecast…")}</p> : null;
+  return pending ? <p className="forecast-progress" role="status" data-notification="calculation-progress" aria-live="polite"><span aria-hidden="true" className="status-marker status-pending" />{label ?? (retained ? "Updating · retained results are out of date" : "Calculating forecast…")}</p> : null;
 }
 
 /** Replaces a plot only at an actual forecast/evidence pending boundary. */

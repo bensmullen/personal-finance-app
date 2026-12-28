@@ -1,6 +1,6 @@
-import type { ValidationIssue } from "../../diagnostics/index.js";
+import type { FailureScope, ValidationIssue } from "../../diagnostics/index.js";
 
-export interface CapabilityDiagnostic {
+export interface CapabilityDiagnostic extends FailureScope {
   readonly code: string;
   readonly message: string;
   readonly capability: string;

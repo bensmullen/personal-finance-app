@@ -43,22 +43,25 @@ export interface HouseholdPayrollHealthProvider {
 }
 
 const householdProviders = new Map<string, HouseholdPayrollHealthProvider>();
-const incompleteHouseholdHealth = (): never => failValidation({
-  severity: "error", code: issueCodes.ruleInputInvalid, entityType: "payroll_health",
-  message: "HOUSEHOLD_PAYROLL_HEALTH_SOURCE_INCOMPLETE",
-});
-
 /** The independent publisher selects its active revision at the queried cutoff.
  * The archived digest binds that revision's exact occurrence data, including
  * legal bases, without storing the quote or legal inputs on each posting. */
 export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSource, context: HouseholdBankEventContext,
   composition?: "fsa_payroll") {
+  let requirement = "The payroll health original could not be read.";
+  const incompleteHouseholdHealth = (reason: string): never => {
+    requirement = reason;
+    return failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, entityType: "payroll_health",
+      operation: "payroll health deduction", at: context.eventAt, taxYear: context.eventAt.slice(0, 4),
+      entityId: context.personId, relatedIds: [context.householdId, context.bankAccountId],
+      message: "HOUSEHOLD_PAYROLL_HEALTH_SOURCE_INCOMPLETE", requirement });
+  };
   try {
     const provider = householdProviders.get(source.publisherId);
     const response = provider?.readActiveOriginal(immutableConfiguration({ sourceId: source.sourceId, context }));
     if (source.version !== "household-payroll-health-source/v1" || !response ||
         !same(response.context, context) || response.completeThrough !== context.dataCutoff)
-      return incompleteHouseholdHealth();
+      return incompleteHouseholdHealth("The payroll health publication does not establish coverage through the cutoff.");
     const original = immutableConfiguration(response.original);
     const { payroll, premiumRequest, legalBases, transaction } = original;
     const binding = payroll.source;
@@ -68,7 +71,7 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
         binding.householdId !== context.householdId || binding.ownerId !== context.personId ||
         binding.bankAccountId !== context.bankAccountId || binding.dueAt !== context.eventAt ||
         binding.transactionId !== context.eventId || context.direction !== "credit")
-      return incompleteHouseholdHealth();
+      return incompleteHouseholdHealth("The active payroll health revision does not match this bank event.");
     const proposals = proposePremiums(premiumRequest).proposals;
     const { intents } = inspectPayrollPremiumBindings({
       context, proposals, bindings: [binding],
@@ -77,19 +80,19 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
     const intent = intents[0];
     if (intents.length !== 1 || !intent ||
         intent.legalBaseCandidate.status !== "documented_conditional" && composition !== "fsa_payroll")
-      return incompleteHouseholdHealth();
+      return incompleteHouseholdHealth("The paycheck needs one verified premium deduction and its tax treatment.");
     const employeeAmount = intent.proposedCashPayDeduction.amount;
     const expenseId = domainId("expense", original.expenseId);
     const cash = payroll.transaction.legs.find(leg => leg.type === "cash");
     const net = (cash?.amount ?? Money.zero(payroll.gross.currency)).minus(employeeAmount);
-    if (net.isNegative()) return incompleteHouseholdHealth();
+    if (net.isNegative()) return incompleteHouseholdHealth("The premium exceeds remaining paycheck cash.");
     const expected = createAccountingTransaction({ ...payroll.transaction, legs: [
       ...payroll.transaction.legs.filter(leg => leg.type === "asset"),
       ...(employeeAmount.isZero() ? [] : [createAccountingLeg({ type: "expense", posting: "debit", amount: employeeAmount, entityId: expenseId })]),
       ...(cash && net.isPositive() ? [createAccountingLeg({ ...cash, amount: net })] : []),
       ...payroll.transaction.legs.filter(leg => leg.type === "income"),
     ] });
-    if (!same(expected, transaction)) return incompleteHouseholdHealth();
+    if (!same(expected, transaction)) return incompleteHouseholdHealth("The signed payment does not reconcile to the premium and net pay.");
     const reference: HouseholdEconomicOriginalReference = {
       version: "household-economic-original/v1", family: "payroll_health", publisherId: source.publisherId,
       sourceId: source.sourceId, revisionId: original.revisionId, digest: `sha256:${sha256(canonicalSerialize(original))}`,
@@ -111,7 +114,7 @@ export function qualifyHouseholdPayrollHealth(source: HouseholdPayrollHealthSour
       asOf: original.event.asOf, dataCutoff: original.event.dataCutoff,
     }, requiredFamilies: ["wage", "payroll_health"] as const });
   } catch {
-    return incompleteHouseholdHealth();
+    return incompleteHouseholdHealth(requirement);
   }
 }
 

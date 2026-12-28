@@ -17,5 +17,9 @@ export function EligibilitySummary({ draft, accountId, investmentId, review }: {
       const value = row.policy.facts[key as keyof typeof row.policy.facts];
       return <div key={key}><dt>{financialField(field).label}</dt><dd>{value === undefined ? "Not recorded · capacity may need review" : typeof value === "object" ? `${value.amount.toString()} USD` : typeof value === "boolean" ? value ? "Yes" : "No" : String(value).replaceAll("_", " ")}</dd></div>;
     })}</dl>{history.filter(scope => scope.investmentId === row.investmentId).map(scope => <p key={scope.id}>Prior-history scope · {scope.policy.facts.taxYear}. Review Contributions already made this year in Investments & retirement. Different employers and years stay distinct.</p>)}{review && <button type="button" onClick={() => review(row.investmentId, row.kind)}>Review/edit eligibility for {referenceLabel(draft, "Investment", row.investmentId)}</button>}</section>)}</details>;
-  } catch { return <p role="note">Saved eligibility needs review. Open the annual source facts and contribution history in Investments & retirement.</p>; }
+  } catch {
+    // Reading the collection can fail on a different holding. Its owner
+    // reports the scoped failure. Never accuse every visible account.
+    return null;
+  }
 }

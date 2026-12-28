@@ -56,3 +56,20 @@ export function resolveContributionYearSchedule(model: PortableModelEnvelope, po
 export function withContributionYearSchedule(model: PortableModelEnvelope, policy: ContributionPolicy, start: string, end: string, openingReference?: string): ContributionPolicy {
   return { ...withAnnualFilingStatus(model, policy, openingReference), forecastLawPolicy: "projected_current_law", annualFacts: resolveContributionYearSchedule(model, policy, start, end, openingReference) };
 }
+
+/** Advisory check for a draft election. It cannot establish usage, authorize a
+ * posting or project a year of law on the user's behalf. */
+export function payrollPrerequisiteDetails(character: string, values: import("./compiler/contributionAuthoring.js").AuthoredContributionFacts) {
+  const facts = parseContributionFacts({ ...values });
+  const kinds: import("../rules/contribution2026.js").D1CapacityKind[] = character.endsWith("_hsa")
+    ? ["hsa_individual"] : character === "traditional_401k" || character === "roth_401k"
+      ? ["401k_additions","401k_elective"] : ["401k_additions"];
+  return kinds.flatMap(kind => {
+    const capacity = deriveD1ContributionCapacity(kind, facts);
+    return capacity.status === "incomplete" ? capacity.diagnostics.map(requirement => ({ruleKind:kind, requirement})) : [];
+  });
+}
+
+export function payrollPrerequisites(...args: Parameters<typeof payrollPrerequisiteDetails>) {
+  return payrollPrerequisiteDetails(...args).map(item => item.requirement);
+}

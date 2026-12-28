@@ -45,6 +45,7 @@ export interface SourceQualifiedContributionYear {
   readonly problems: readonly string[];
 }
 const invalid = (message: string): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "contribution" });
+import { contributionEvidence, type ContributionOrigin } from "./contributionEvidence.js";
 const workplaceSharedCharacters: Readonly<Record<string, string>> = Object.freeze({
   workplace_original_employer_pretax: "employer_401k", workplace_original_employer_roth: "employer_401k",
   workplace_original_employee_pretax: "traditional_401k", workplace_original_employee_roth: "roth_401k",
@@ -61,30 +62,40 @@ const usage = (state: AuthoritativeState) => Object.values(state.contributions ?
 })));
 
 /** All applicable scope buckets are resolved before any financial candidate is posted. */
-export const decideContribution = (state: AuthoritativeState, policy: ContributionPolicy, accountId: string, at: Instant, requested: Money): ContributionBucketDecision => {
+export const decideContribution = (state: AuthoritativeState, policy: ContributionPolicy, accountId: string, at: Instant, requested: Money, origin?: ContributionOrigin): ContributionBucketDecision => {
+  const invalid = (message: string, fieldPath: string, binding?: ContributionLimitBinding): never =>
+    failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "contribution",
+      ...contributionEvidence(policy, accountId, at, origin, binding), at, fieldPath, requirement: message });
   const basePolicy = policy;
   const incomplete = projectedContributionDiagnostics(policy, at);
   policy = contributionPolicyAt(policy, at);
-  if (state.accounts[accountId]?.ownerId !== policy.personId) return invalid("Contribution must reach its contributor's own account");
-  if (policy.facts.taxYear !== Number(at.slice(0, 4))) return invalid("Contribution facts do not cover this UTC year");
-  if (requested.isNegative() || requested.currency.code !== "USD") return invalid("Contribution requests must be nonnegative USD amounts");
+  const account = state.accounts[accountId];
+  if (!account) return invalid("The contribution account is missing", "account_id");
+  if (account.ownerId !== policy.personId) {
+    const evidence = contributionEvidence(policy, accountId, at, origin);
+    const message = "Contribution must reach its contributor's own account";
+    failValidation({ ...evidence, at, fieldPath: "owner_id", message, requirement: message, entityType: "contribution",
+      severity: "error", code: issueCodes.ruleInputInvalid, relatedIds: [...new Set([...evidence.relatedIds, ...(account.ownerId ? [account.ownerId] : [])])] });
+  }
+  if (policy.facts.taxYear !== Number(at.slice(0, 4))) return invalid("Contribution facts do not cover this UTC year", "taxYear");
+  if (requested.isNegative() || requested.currency.code !== "USD") return invalid("Contribution requests must be nonnegative USD amounts", "requested");
   if (incomplete.length) return Object.freeze({ requested, accepted: Money.zero(requested.currency), excess: requested, policy: policy.excessPolicy, buckets: [], applications: [], incompleteFacts: incomplete.map(item => item.message) });
   const needed: D1CapacityKind[] = policy.character.endsWith("_ira") ? ["ira_shared", ...(policy.character === "roth_ira" ? ["roth_ira" as const] : [])]
     : policy.character.includes("401k") ? ["401k_additions", ...(["traditional_401k", "roth_401k"].includes(policy.character) ? ["401k_elective" as const] : [])]
       : ["hsa_individual", ...(policy.facts.hsaCoverage === "family" ? ["hsa_family" as const] : [])];
-  if (needed.some(kind => !policy.limits.some(binding => binding.kind === kind))) return invalid("Required statutory contribution bucket is missing");
+  if (needed.some(kind => !policy.limits.some(binding => binding.kind === kind))) return invalid("Required statutory contribution bucket is missing", "limits");
   const catalog: AnnualContributionLimitRule[] = policy.limits.filter(binding => binding.includedCharacters.includes(policy.character)).map(binding => {
-    if (!binding.bucketKey.trim()) return invalid("Contribution scope key is required");
-    if (binding.kind !== "401k_additions" && binding.bucketKey !== binding.kind) return invalid("Statutory participant/household scope keys cannot vary between accounts");
-    if (binding.kind === "401k_additions" && (!binding.bucketKey.startsWith("401k_additions:") || !binding.bucketKey.slice("401k_additions:".length).trim() || binding.target.targetType !== "person" || binding.target.targetId !== policy.personId)) return invalid("Annual additions require an explicit participant and plan/sponsor aggregation key");
+    if (!binding.bucketKey.trim()) return invalid("Contribution scope key is required", "bucketKey", binding);
+    if (binding.kind !== "401k_additions" && binding.bucketKey !== binding.kind) return invalid("Statutory participant/household scope keys cannot vary between accounts", "bucketKey", binding);
+    if (binding.kind === "401k_additions" && (!binding.bucketKey.startsWith("401k_additions:") || !binding.bucketKey.slice("401k_additions:".length).trim() || binding.target.targetType !== "person" || binding.target.targetId !== policy.personId)) return invalid("Annual additions require an explicit participant and plan/sponsor aggregation key", "planKey", binding);
     const characters = contributionCharacters(binding.kind);
-    if (binding.includedCharacters.length !== characters.length || characters.some(character => !binding.includedCharacters.includes(character))) return invalid("Statutory bucket must include all legally shared contribution characters");
-    if (["ira_shared", "roth_ira", "401k_elective", "hsa_individual"].includes(binding.kind) && (binding.target.targetType !== "person" || binding.target.targetId !== policy.personId)) return invalid("Participant statutory bucket must target the contributor");
-    if (binding.kind === "hsa_family" && (binding.target.targetType !== "household" || binding.target.targetId !== policy.householdId)) return invalid("Family HSA bucket must target the household");
+    if (binding.includedCharacters.length !== characters.length || characters.some(character => !binding.includedCharacters.includes(character))) return invalid("Statutory bucket must include all legally shared contribution characters", "includedCharacters", binding);
+    if (["ira_shared", "roth_ira", "401k_elective", "hsa_individual"].includes(binding.kind) && (binding.target.targetType !== "person" || binding.target.targetId !== policy.personId)) return invalid("Participant statutory bucket must target the contributor", "personId", binding);
+    if (binding.kind === "hsa_family" && (binding.target.targetType !== "household" || binding.target.targetId !== policy.householdId)) return invalid("Family HSA bucket must target the household", "householdId", binding);
     const capacity = deriveD1ContributionCapacity(binding.kind, policy.facts);
-    if (capacity.status !== "complete") return invalid(capacity.diagnostics.join(", "));
+    if (capacity.status !== "complete") return invalid(capacity.diagnostics.join(", "), "facts", binding);
     const bucket = `${binding.target.targetType}:${binding.target.targetId}:${binding.bucketKey}:${policy.facts.taxYear}`;
-    if (Object.values(state.contributions ?? {}).some(entry => entry.buckets.some(prior => prior.identity === bucket && !prior.annualLimit.equals(capacity.capacity)))) return invalid("Conflicting annual facts for the same committed statutory bucket");
+    if (Object.values(state.contributions ?? {}).some(entry => entry.buckets.some(prior => prior.identity === bucket && !prior.annualLimit.equals(capacity.capacity)))) return invalid("Conflicting annual facts for the same committed statutory bucket", "annualLimit", binding);
     return { id: domainId("tax-rule", contributionRuleIdAt(binding.ruleId, basePolicy, at)), kind: "annual_contribution_limit", target: binding.target, bucketKey: binding.bucketKey, includedCharacters: binding.includedCharacters,
       effectiveFrom: instant(`${policy.facts.taxYear}-01-01T00:00:00.000Z`), effectiveUntil: instant(`${policy.facts.taxYear + 1}-01-01T00:00:00.000Z`), calendarYear: policy.facts.taxYear, calendar: "utc", annualLimit: capacity.capacity,
       capacityFacts: { lawVersion: capacity.lawVersion, kind: binding.kind,
@@ -99,11 +110,11 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
   const used = (rule: AnnualContributionLimitRule) => committed.filter(entry => entry.bucketIdentity === contributionBucketIdentity(rule)).reduce((sum, entry) => sum.plus(entry.amount), Money.zero(requested.currency));
   const remaining = (capacity: Money, prior: Money) => prior.compare(capacity) >= 0 ? Money.zero(capacity.currency) : capacity.minus(prior);
   const min = (a: Money, b: Money) => a.compare(b) < 0 ? a : b;
-  const qualifications: Record<string, { maximumAccepted: Money; qualifyingCeiling: Money }> = {};
+  const qualifications: Record<string, { maximumAccepted: Money; qualifyingCeiling: Money; independentCapacity: Money }> = {};
   const elective = catalog.find(rule => rule.capacityFacts?.kind === "401k_elective");
   if (elective) {
     const capacity = deriveD1ContributionCapacity("401k_elective", policy.facts);
-    if (capacity.status !== "complete") return invalid("Elective-deferral facts are incomplete");
+    if (capacity.status !== "complete") return invalid("Elective-deferral facts are incomplete", "facts");
     const priorElective = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === contributionBucketIdentity(elective)));
     const ordinaryUsed = priorElective.reduce((sum, entry) => sum.plus(entry.buckets.find(bucket => bucket.identity.includes(":401k_additions:"))?.amount ?? entry.amount), Money.zero(requested.currency));
     const ordinaryRemaining = remaining(capacity.ordinaryCapacity, ordinaryUsed);
@@ -112,21 +123,23 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
       const additionsRemaining = remaining(rule.annualLimit, used(rule));
       const nonCatchup = min(additionsRemaining, ordinaryRemaining);
       const mandatoryRoth = capacity.rothCatchupRequired && policy.character === "traditional_401k";
-      if (mandatoryRoth && policy.excessPolicy === "reject" && requested.compare(nonCatchup) > 0) return invalid("Applicable catch-up deferrals must be Roth");
-      qualifications[rule.id] = { maximumAccepted: min(requested, mandatoryRoth ? nonCatchup : nonCatchup.plus(catchupRemaining)), qualifyingCeiling: nonCatchup };
+      if (mandatoryRoth && policy.excessPolicy === "reject" && requested.compare(nonCatchup) > 0) return invalid("Applicable catch-up deferrals must be Roth", "character");
+      qualifications[rule.id] = { maximumAccepted: min(requested, mandatoryRoth ? nonCatchup : nonCatchup.plus(catchupRemaining)), qualifyingCeiling: nonCatchup,
+        independentCapacity: additionsRemaining.plus(catchupRemaining) };
     }
   }
   const individual = catalog.find(rule => rule.capacityFacts?.kind === "hsa_individual");
   const family = catalog.find(rule => rule.capacityFacts?.kind === "hsa_family");
   if (individual && family) {
     const capacity = deriveD1ContributionCapacity("hsa_individual", policy.facts);
-    if (capacity.status !== "complete") return invalid("HSA eligibility facts are incomplete");
+    if (capacity.status !== "complete") return invalid("HSA eligibility facts are incomplete", "facts");
     const own = Object.values(state.contributions ?? {}).filter(entry => entry.personId === policy.personId && entry.at.slice(0, 4) === at.slice(0, 4) && entry.character.endsWith("_hsa"));
     const familyKey = contributionBucketIdentity(family);
     const ordinaryUsed = own.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === familyKey)).reduce((sum, bucket) => sum.plus(bucket.amount), Money.zero(requested.currency));
     const catchupUsed = used(individual).minus(ordinaryUsed);
     const ordinaryAvailable = min(remaining(capacity.ordinaryCapacity, ordinaryUsed), remaining(family.annualLimit, used(family)));
-    qualifications[family.id] = { maximumAccepted: min(requested, ordinaryAvailable.plus(remaining(capacity.catchupCapacity, catchupUsed))), qualifyingCeiling: ordinaryAvailable };
+    qualifications[family.id] = { maximumAccepted: min(requested, ordinaryAvailable.plus(remaining(capacity.catchupCapacity, catchupUsed))), qualifyingCeiling: ordinaryAvailable,
+      independentCapacity: remaining(family.annualLimit, used(family)).plus(remaining(capacity.catchupCapacity, catchupUsed)) };
   }
   return evaluateContributionBuckets(resolved, requested, policy.character, committed, policy.excessPolicy, qualifications);
 };
@@ -134,7 +147,9 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
 /** Returns a fresh committed ledger; rejected or failed financial work never calls this. */
 export const recordContribution = (state: AuthoritativeState, policy: ContributionPolicy, accountId: string, id: string, at: Instant, decision: ContributionBucketDecision, incomeId?: string): AuthoritativeState => {
   policy = contributionPolicyAt(policy, at);
-  if (state.contributions?.[id]) return invalid("Duplicate contribution identity");
+  if (state.contributions?.[id]) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid,
+    message: "Duplicate contribution identity", entityType: "contribution", operation: "record contribution",
+    entityId: id, at, taxYear: at.slice(0, 4), relatedIds: [accountId, policy.personId, ...(incomeId ? [incomeId] : [])] });
   if (decision.accepted.isZero()) return state;
   let eligibleDeduction: Money | undefined;
   if (policy.character === "traditional_ira") {
@@ -157,13 +172,17 @@ export const recordContribution = (state: AuthoritativeState, policy: Contributi
 /** One balanced, isolated employer-benefit posting; the full benefit is recognized once. */
 export const employerContributionCandidate = (state: AuthoritativeState, input: {
   readonly id: string; readonly at: Instant; readonly accountId: AccountId; readonly positionId: PositionId;
-  readonly requested: Money; readonly vestedFraction: string; readonly policy: ContributionPolicy; readonly quantityRounding: RoundingPolicy;
+  readonly origin?: ContributionOrigin; readonly requested: Money; readonly vestedFraction: string; readonly policy: ContributionPolicy; readonly quantityRounding: RoundingPolicy;
 }): { readonly state: AuthoritativeState; readonly transaction: AccountingTransaction; readonly decision: ContributionBucketDecision } => {
+  const invalid = (message: string, limits?: readonly string[]): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid,
+    entityType: "contribution", message, requirement: message, at: input.at,
+    ...(limits?.length ? { ruleKind: limits.join(", ") } : {}),
+    ...contributionEvidence(input.policy, input.accountId, input.at, input.origin ?? { positionId: input.positionId }) });
   if (input.policy.character !== "employer_401k" && input.policy.character !== "employer_hsa") return invalid("Employer contribution character required");
   const fraction = decimal(input.vestedFraction);
   if (fraction.isNegative() || fraction.compare(decimal("1")) > 0 || input.policy.character === "employer_hsa" && !fraction.equals(decimal("1"))) return invalid("Unsupported employer vesting fraction");
-  const decision = decideContribution(state, input.policy, input.accountId, input.at, input.requested);
-  if (decision.accepted.isZero()) return invalid("Employer contribution exceeds capacity");
+  const decision = decideContribution(state, input.policy, input.accountId, input.at, input.requested, input.origin ?? { positionId: input.positionId });
+  if (decision.accepted.isZero()) return invalid("Employer contribution exceeds capacity", decision.limitingKinds);
   const position = state.positions[input.positionId];
   if (!position || position.accountId !== input.accountId || !position.price.isPositive()) return invalid("Employer destination requires a positive executable position price");
   const owned = decision.accepted.times(fraction).round(RoundingPolicy.currency(decision.accepted.currency.minorUnitScale, "half_even"));

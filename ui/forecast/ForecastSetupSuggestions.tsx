@@ -1,3 +1,4 @@
+import { EditorFailure } from "../authoring/LocalFailure.js";
 import { useState } from "react";
 import type { PersonalDraft, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { age90Horizon } from "../../src/application/forecastReadiness.js";
@@ -29,7 +30,7 @@ export function ForecastSetupSuggestions({ model, settings, apply }: { model: Pe
           apply(next, target.end); setError("");
         } catch (failure) { setError(failure instanceof Error ? failure.message : "Review Current Plan dates."); }
       }}>Apply requested age target</button></> : <p>Select eligible planning adults with sourced birth dates and a 90th birthday after the run start. Otherwise choose Current Plan dates directly.</p>}
-    <button type="button" onClick={() => setDismissed(true)}>Dismiss age suggestion</button>{error && <p role="alert">{error}</p>}
+    <button type="button" onClick={() => setDismissed(true)}>Dismiss age suggestion</button>{error && <EditorFailure site="age-target" operation="Forecast age target" problem={error} action="Review forecast age target" selector='[aria-label="Target age"]' />}
   </section>;
 }
 
@@ -43,6 +44,6 @@ export function PlanningStartingPoints({ model, apply, dismiss }: { model: Perso
       const accepted: PlanningStarters = Object.fromEntries(Object.entries(values).filter(([key]) => !omitted.includes(key)).map(([key, value]) => [key, key === "reserveMonths" ? value : percentageToRate(value)]));
       apply(acceptPlanningStarters(model, accepted, () => crypto.randomUUID())); dismiss();
     } catch (failure) { setError(failure instanceof Error ? failure.message : "Review the suggested values."); } }}>Apply accepted starting points</button>
-    <button type="button" onClick={dismiss}>Dismiss all starting points</button>{error && <p role="alert">{error}</p>}
+    <button type="button" onClick={dismiss}>Dismiss all starting points</button>{error && <EditorFailure site="plan-start" operation="Plan starting values" problem={error} action="Review plan starting values" />}
   </section>;
 }

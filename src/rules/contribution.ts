@@ -14,6 +14,8 @@ export interface CommittedContributionUsage {
   readonly amount: Money;
 }
 export interface ContributionBucketDecision {
+  /** Rejection evidence only, before the all-or-nothing policy zeros every bucket. */
+  readonly limitingKinds?: readonly string[];
   readonly incompleteFacts?: readonly string[];
   readonly requested: Money;
   readonly accepted: Money;
@@ -27,7 +29,7 @@ export interface ContributionBucketDecision {
 export const evaluateContributionBuckets = (
   resolved: readonly ResolvedRule<"annual_contribution_limit">[], requested: Money, character: string,
   usage: readonly CommittedContributionUsage[], policy: "reject" | "auto_cap" = "reject",
-  qualifications: Readonly<Record<string, { readonly maximumAccepted: Money; readonly qualifyingCeiling: Money }>> = {},
+  qualifications: Readonly<Record<string, { readonly maximumAccepted: Money; readonly qualifyingCeiling: Money; readonly independentCapacity?: Money }>> = {},
 ): ContributionBucketDecision => {
   if (policy !== "reject" && policy !== "auto_cap") throw new Error("CONTRIBUTION_POLICY_INVALID");
   if (!resolved.length) throw new Error("CONTRIBUTION_LIMIT_BINDING_REQUIRED");
@@ -36,7 +38,8 @@ export const evaluateContributionBuckets = (
   }
   if (new Set(resolved.map(binding => binding.resolvedAt)).size !== 1) throw new Error("CONTRIBUTION_LIMIT_INSTANT_MISMATCH");
   const identities = new Set<string>();
-  const applications = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id))).map(binding => {
+  const ordered = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id)));
+  const applications = ordered.map(binding => {
     const rule = resolvedRuleValue(binding, "annual_contribution_limit");
     const key = contributionBucketIdentity(rule);
     if (identities.has(key)) throw new Error("CONTRIBUTION_LIMIT_BUCKET_AMBIGUOUS");
@@ -60,9 +63,19 @@ export const evaluateContributionBuckets = (
   const accepted = policy === "reject" && !maximum.equals(requested) ? Money.zero(requested.currency) : maximum;
   const finalApplications = applications.map(application => Object.freeze({ ...application, result: Object.freeze({ ...application.result, accepted, excess: requested.minus(accepted),
     decision: accepted.equals(requested) ? "allowed" as const : accepted.isPositive() ? "partially_allowed" as const : "rejected" as const }) }));
+  const limitingKinds = accepted.isZero() && requested.isPositive() && policy === "reject"
+    ? applications.flatMap((application, index) => {
+      // Combined acceptance can be limited by a different bucket. Attribute
+      // only a breach of this bucket after its own catch-up exclusion.
+      const qualification = qualifications[application.ruleId];
+      const ceiling = qualification?.independentCapacity ?? qualification?.maximumAccepted ?? application.result.accepted;
+      const kind = ordered[index]!.rule.capacityFacts?.kind;
+      return ceiling.compare(requested) < 0 && typeof kind === "string" ? [kind] : [];
+    }) : [];
   return Object.freeze({ requested, accepted, excess: requested.minus(accepted), policy,
+    ...(limitingKinds.length ? { limitingKinds: Object.freeze(limitingKinds) } : {}),
     applications: Object.freeze(finalApplications), buckets: Object.freeze(finalApplications.map((application, index) => {
-      const rule = [...resolved].sort((a, b) => String(a.rule.id).localeCompare(String(b.rule.id)))[index]!.rule;
+      const rule = ordered[index]!.rule;
       const consumedAmount = qualifications[rule.id] === undefined ? accepted : accepted.compare(qualifications[rule.id]!.qualifyingCeiling) < 0 ? accepted : qualifications[rule.id]!.qualifyingCeiling;
       if (consumedAmount.compare(application.result.remainingBefore) > 0) throw new Error("CONTRIBUTION_QUALIFICATION_INVALID");
       return Object.freeze({ ...application.result, accepted, excess: requested.minus(accepted),
@@ -95,10 +108,10 @@ export interface ContributionLimitDecision {
 export const evaluateAnnualContributionLimit = (resolved: ResolvedRule<"annual_contribution_limit">, requested: Money, usedBefore: Money): RuleApplication<ContributionLimitDecision> => {
   const rule = resolvedRuleValue(resolved, "annual_contribution_limit");
   const at = resolved.resolvedAt;
-  if (requested.isNegative()) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Requested contribution must be nonnegative", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "requested" });
-  if (usedBefore.isNegative()) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Prior contribution usage must be nonnegative", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "usedBefore" });
-  if (!requested.currency.equals(rule.annualLimit.currency)) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Requested contribution must use the rule currency", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "requested.currency" });
-  if (!usedBefore.currency.equals(rule.annualLimit.currency)) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Prior contribution usage must use the rule currency", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "usedBefore.currency" });
+  if (requested.isNegative()) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, operation: "annual contribution limit", at, taxYear: String(rule.calendarYear), ruleId: rule.id, relatedIds: [rule.target.targetId], message: "Requested contribution must be nonnegative", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "requested" });
+  if (usedBefore.isNegative()) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, operation: "annual contribution limit", at, taxYear: String(rule.calendarYear), ruleId: rule.id, relatedIds: [rule.target.targetId], message: "Prior contribution usage must be nonnegative", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "usedBefore" });
+  if (!requested.currency.equals(rule.annualLimit.currency)) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, operation: "annual contribution limit", at, taxYear: String(rule.calendarYear), ruleId: rule.id, relatedIds: [rule.target.targetId], message: "Requested contribution must use the rule currency", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "requested.currency" });
+  if (!usedBefore.currency.equals(rule.annualLimit.currency)) failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, operation: "annual contribution limit", at, taxYear: String(rule.calendarYear), ruleId: rule.id, relatedIds: [rule.target.targetId], message: "Prior contribution usage must use the rule currency", entityType: "financial_rule_application", entityId: rule.id, fieldPath: "usedBefore.currency" });
   const remainingBefore = usedBefore.compare(rule.annualLimit) >= 0 ? Money.zero(rule.annualLimit.currency) : rule.annualLimit.minus(usedBefore);
   const accepted = requested.compare(remainingBefore) > 0 ? remainingBefore : requested;
   const excess = requested.minus(accepted);
