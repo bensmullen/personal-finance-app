@@ -29,7 +29,7 @@ export interface ContributionBucketDecision {
 export const evaluateContributionBuckets = (
   resolved: readonly ResolvedRule<"annual_contribution_limit">[], requested: Money, character: string,
   usage: readonly CommittedContributionUsage[], policy: "reject" | "auto_cap" = "reject",
-  qualifications: Readonly<Record<string, { readonly maximumAccepted: Money; readonly qualifyingCeiling: Money }>> = {},
+  qualifications: Readonly<Record<string, { readonly maximumAccepted: Money; readonly qualifyingCeiling: Money; readonly independentCapacity?: Money }>> = {},
 ): ContributionBucketDecision => {
   if (policy !== "reject" && policy !== "auto_cap") throw new Error("CONTRIBUTION_POLICY_INVALID");
   if (!resolved.length) throw new Error("CONTRIBUTION_LIMIT_BINDING_REQUIRED");
@@ -65,7 +65,10 @@ export const evaluateContributionBuckets = (
     decision: accepted.equals(requested) ? "allowed" as const : accepted.isPositive() ? "partially_allowed" as const : "rejected" as const }) }));
   const limitingKinds = accepted.isZero() && requested.isPositive() && policy === "reject"
     ? applications.flatMap((application, index) => {
-      const ceiling = qualifications[application.ruleId]?.maximumAccepted ?? application.result.accepted;
+      // Combined acceptance can be limited by a different bucket. Attribute
+      // only a breach of this bucket after its own catch-up exclusion.
+      const qualification = qualifications[application.ruleId];
+      const ceiling = qualification?.independentCapacity ?? qualification?.maximumAccepted ?? application.result.accepted;
       const kind = ordered[index]!.rule.capacityFacts?.kind;
       return ceiling.compare(requested) < 0 && typeof kind === "string" ? [kind] : [];
     }) : [];

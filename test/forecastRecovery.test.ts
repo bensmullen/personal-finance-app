@@ -1,6 +1,6 @@
 import { GOLDEN_HOUSEHOLD_IDS } from "../src/application/goldenHousehold.js";
 import { expect, test } from "vitest";
-import { createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
+import { createGoldenHouseholdDraft, createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
 import { explain, forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo } from "../ui/authoring/localEdit.js";
 import { normalizePersonalInput } from "../src/application/forecastSetup.js";
@@ -100,4 +100,12 @@ test("unidentified facts stay unattributed and private worker text is not recove
   expect(rows[0]?.problem).toContain("did not identify");
   expect(rows[0]?.problem).not.toContain(income);
   expect(rows[0]?.action?.kind).toBe("review");
+});
+
+test("rejected IRA purchase targets the holding amount and never substitutes a date edit", () => {
+  const model = createGoldenHouseholdDraft();
+  const rejection = {code: "CONTRIBUTION_LIMIT_APPLIED", character: "traditional_ira", fieldPath: "purchaseAmount", taxYear: "2026"};
+  const investmentId = GOLDEN_HOUSEHOLD_IDS.brokerageInvestment;
+  expect(explain({...rejection,positionId:investmentId},model,true).action).toEqual({kind:"allocation",investmentId,field:"purchaseAmount"});
+  expect(explain(rejection,model,true).action).toEqual({kind:"import"});
 });

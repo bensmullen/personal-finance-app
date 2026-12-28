@@ -36,9 +36,14 @@ function indexFor(draft: PersonalDraft) {
       if (typeof id !== "string") continue;
       const limit = Array.isArray(item.contribution_limits) ? item.contribution_limits[0] : undefined;
       const rule = record(limit) ? limitNames[String(limit.kind)] : undefined;
-      const payroll = record(item.parameters) && item.parameters.adapter === "d1-payroll-contribution/v1";
+      const adapter = record(item.parameters) ? item.parameters.adapter : undefined;
+      const managed = adapter === "d1-payroll-contribution/v1" ? "Payroll contribution" :
+        adapter === "payroll-withholding/v1" ? "Paycheck withholding" :
+        adapter === "d1-personal-purchase/v1" ? "Investment purchase" :
+        adapter === "d1-historical-contribution-scope/v1" ? "Prior contributions" :
+        adapter === "u1-scoped-financial-fact/v1" ? "Annual financial fact" : "Managed calculation relationship";
       const label = safeLabel(item.name, rule ?? (type === "TaxRule" ? "Recorded tax rule" : type === "Event" ? "Saved plan activity" :
-        payroll ? "Payroll contribution" : type === "PrimitiveInstance" ? "Managed calculation relationship" : type));
+        type === "PrimitiveInstance" ? managed : type));
       const dates = [item.effective_date ?? item.start_date, item.expiration_date ?? item.end_date]
         .filter(value => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value)).join(" to ");
       add(item, { id, type, label, editable: false, description: [type === "TaxRule" ? "Read-only rule" :

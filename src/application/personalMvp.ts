@@ -101,6 +101,7 @@ export type PersonalDraft = PortableModelEnvelope;
 export type JsonObject = Readonly<Record<string, JsonValue>>;
 
 export interface EditorIssue {
+  readonly recordIndex?: number;
   readonly severity: "error" | "warning";
   readonly message: string;
   readonly objectType?: PersonalObjectType;
@@ -598,7 +599,7 @@ export const validatePersonalDraft = (
   const issues: EditorIssue[] = [];
   for (const type of PERSONAL_OBJECT_TYPES) {
     const descriptor = descriptorFor(type);
-    for (const object of entries(draft, type)) {
+    for (const [recordIndex,object] of entries(draft, type).entries()) {
       const rawObjectId = object[descriptor.idField];
       const objectId =
         typeof rawObjectId === "string" ? rawObjectId : undefined;
@@ -612,7 +613,7 @@ export const validatePersonalDraft = (
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} is required`,
-            objectType: type,
+            objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });
@@ -630,7 +631,7 @@ export const validatePersonalDraft = (
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} must be an exact decimal string`,
-            objectType: type,
+            objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });
@@ -643,7 +644,7 @@ export const validatePersonalDraft = (
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} must be a UUID`,
-            objectType: type,
+            objectType: type, recordIndex,
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });

@@ -38,6 +38,8 @@ test("notification owners and rule producers require an explicit inventory entry
     "rules/tax/recognition","simulation/contributions","simulation/d2/health/premiums/payrollBinding/index",
     "simulation/payrollContributions","state/index",
   ].map(path => "src/" + path + ".ts").sort());
+  for (const match of readFileSync("src/application/compiler/payrollAuthoring.ts","utf8").matchAll(/fail\("([^"]+)"/g))
+    expect(Object.hasOwn(payrollCauses,match[1]!),match[1]).toBe(true);
   const routed = new Set([...Object.keys(taxCauses), "payment_funding","settlement_timing","wage_gross_to_net_withholding",
     "payroll_source_unsupported","projected_current_law","contribution_annual_facts","residence_jurisdiction_periods",
     "work_service_jurisdiction_allocations","filing_status","filing_status_conflict","filing_status_missing"]);

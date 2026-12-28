@@ -13,6 +13,7 @@ import { entityField } from "./fieldContract.js";
 export type RecoveryAction =
   | { kind: "annual"; field: AnnualField; scope: FactScope }
   | { kind: "allocation"; investmentId: string; field: string }
+  | { kind: "comparison"; field: string }
   | { kind: "review" }
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
@@ -24,7 +25,7 @@ export type RecoveryIssue = {
   group: typeof groups[number];
   problem: string;
   remedy: string;
-  action?: RecoveryAction;
+  action: RecoveryAction;
   evidence?: DisplayDiagnostic;
 };
 type Diagnostic = DisplayDiagnostic & { readonly severity?: string };
@@ -72,8 +73,22 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
       "Use recorded balances. Verify tax coverage before relying on after-tax totals.",
     action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
   if (code === "PAYROLL_CONTRIBUTION_UNSUPPORTED") return { group: external,
-    problem: Object.hasOwn(payrollCauses, d.message ?? "") ? payrollCauses[d.message!]! : "The saved payroll policy could not be compiled.",
+    problem: d.message === "PAYROLL_GROSS_SALARY_OWNER_REQUIRED" && d.requirement && /^[A-Za-z ]+$/.test(d.requirement)
+      ? d.requirement + "." : Object.hasOwn(payrollCauses, d.message ?? "") ? payrollCauses[d.message!]! : "The saved payroll policy could not be compiled.",
     remedy: "Check the original plan terms before importing a corrected policy.", action: { kind: "import" } };
+  const comparison: Record<string,[string,string]> = {
+    RETIREMENT_DATE_INVALID: ["New retirement date", "The alternative retirement date is invalid."],
+    SCENARIO_RATE_INVALID: ["Annual growth / return","The alternative rate is not an exact percentage."],
+    SCENARIO_ASSUMPTION_VALUE_INVALID: ["Annual growth / return","The comparison assumption is invalid."],
+    SCENARIO_FUNDING_POLICY_INCOMPLETE: ["Funding target","The alternative has no complete payment route."],
+    SCENARIO_FUNDING_POLICY_INVALID: ["Funding account to add","The alternative funding order is invalid."],
+    EXTRA_PRINCIPAL_DATE_INVALID: ["Extra principal date","The proposed additional payment date is invalid."],
+    EXTRA_PRINCIPAL_AMOUNT_INVALID: ["Extra principal amount","The proposed additional payment amount is invalid."],
+  };
+  if (Object.hasOwn(comparison,code)) {
+    const [field,problem] = comparison[code]!;
+    return {group: fix,problem,remedy: "Review " + field.toLowerCase() + " and compare again.",action:{kind:"comparison",field}};
+  }
   const publication: Record<string, string> = {
     HOUSEHOLD_SOURCE_ADDRESS_INVALID: "The publisher or run reference is malformed.",
     HOUSEHOLD_SOURCE_RUN_REQUIRED: "The publication needs a run reference.",
@@ -125,8 +140,11 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
       remedy: "Check the first payment and original number of payments against the contract.", action: setup("mortgage:" + d.entityId + ":paymentAnchor") };
   if (/^RETIREMENT_BINDING/.test(code)) return { group: fix, problem: "The retirement date and selected income event do not match.",
     remedy: "Check the saved retirement event and its date. Import corrected records if the relationship is missing.", action: setup("retirementEvent") };
-  if (category === "payment_funding" || category === "settlement_timing") return { group: fix, problem: "Tax payments and refunds are incomplete.",
-    remedy: "Choose payment and refund accounts and confirm each settlement date.", action: setup("taxSetup") };
+  if (category === "payment_funding") return { group: fix, problem: "Tax payment and refund funding is missing for " + (year ?? "this year") + ".",
+    remedy: "Choose payment and refund accounts.", action: setup("taxSetup") };
+  if (category === "settlement_timing") return { group: fix,
+    problem: [d.jurisdiction?.replace("US:FEDERAL","Federal").replace("US:NY","New York"),year,"The final tax settlement date is missing."].filter(Boolean).join(" · "),
+    remedy: "Confirm the payment or refund date.", action: setup("taxSetup") };
   if (category === "contribution_annual_facts") return { group: partial, problem: "Contribution eligibility is missing for " + (year ?? "this year") + ".",
     remedy: "Affected contributions were skipped. Check the annual income, plan and coverage records for that year.", action: { kind: "contributions" } };
   if (code === "PAYROLL_WITHHOLDING_INVALID") return { group: fix, problem: plain(d.message ?? "", "") || "The paycheck election could not be verified.",
@@ -144,7 +162,7 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
   const problem = plain(summary.problem, "The forecast could not use a recorded input.");
   const remedy = plain(summary.remedy, "Review the affected records with the provider.");
   if (category.startsWith("filing_status")) {
-    if (category !== "filing_status" && year && /^\d{4}$/.test(year) && d.entityId && objectEntries(draft, "Person").some(item => item.person_id === d.entityId))
+    if (category !== "filing_status" && year && /^\d{4}$/.test(year) && Number(year) >= 2026 && Number(year) <= 9998 && d.entityId && diagnosticTargets(draft,d)[0]?.objectType === "Person")
       return { group: fix, problem, remedy, action: { kind: "filing", personId: d.entityId, year } };
     return { group: external, problem, remedy: "Import corrected annual filing records for this household.", action: { kind: "import" } };
   }
@@ -209,7 +227,7 @@ export function membershipIssue(draft: PersonalDraft): RecoveryIssue | undefined
 export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
   const { draft, settings, settingsProblem, issues, missing, pending, available, lifecycle } = input;
   const membership = membershipIssue(draft);
-  if (membership) return [membership];
+  if (membership && !issues.length) return [membership];
   const buckets: RecoveryIssue[][] = [[], [], []];
   const seen = new Set<string>();
   function add(key: string, issue: RecoveryIssue) {
@@ -217,6 +235,7 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
     seen.add(key);
     buckets[groups.indexOf(issue.group)]!.push({ ...issue, key });
   }
+  if (membership) add("membership", membership);
   if (settingsProblem) {
     const target = settingsTarget(draft, settings);
     const remedy = target === "plan" ? "Review Current Plan. If the plan is missing, import a model with one enabled plan." :
@@ -228,18 +247,21 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
     add(target, { group: fix, problem, remedy, action: setup(target) });
   }
   for (const issue of issues) {
-    const key = JSON.stringify([issue.objectType, issue.objectId, issue.field, issue.message]);
+    const key = JSON.stringify([issue.objectType, issue.objectId, issue.recordIndex, issue.field, issue.message]);
     const evidence = { operation: "Saved model validation", ...(issue.objectId ? { entityId: issue.objectId } : {}),
       ...(issue.objectType ? { entityType: issue.objectType } : {}), ...(issue.field ? { fieldPath: issue.field } : {}) };
     if (seen.has(key)) continue;
     const target = issue.objectId ? diagnosticTargets(draft, { entityId: issue.objectId, ...(issue.field ? { fieldPath: issue.field } : {}) })[0] : undefined;
     const label = issue.field && issue.objectType ? entityField(issue.field, issue.objectType)?.label : undefined;
     const reason = issue.message.includes("required") ? "is missing" : issue.message.includes("decimal") ? "needs an exact decimal" : "has an invalid reference";
-    const problem = plain(target?.label ?? "Saved plan", "Saved plan") + " · " + (label ?? "Recorded fact") + " " + reason + ".";
+    const name = !target?.objectType && issue.recordIndex !== undefined ? (issue.objectType ?? "Record") + " " + (issue.recordIndex + 1) :
+      plain(target?.label ?? "Saved plan", "Saved plan");
+    const problem = name + " · " + (label ?? "Recorded fact") + " " + reason + ".";
     add(key, target?.editable && target.objectType === issue.objectType ?
       { evidence, group: fix, problem, remedy: "Correct the recorded value and save changes to refresh the forecast.", action: { kind: "entity", target } } :
       { evidence, group: external, problem, remedy: "This fact cannot be overwritten here. Import corrected records from the original source.", action: { kind: "import" } });
   }
+  if (membership) return buckets.flat();
   for (const item of missing) add(JSON.stringify([item.target,item.message]), { group: fix, problem: plain(item.message, "Check forecast setup."),
     remedy: item.target === "lawScenario" ? "This is a forecast assumption. Leave it off if you do not accept it." : "The forecast waits for this choice.", action: item.target === "accounts" ? { kind: "accounts" } : setup(item.target) });
   if (!pending && !settingsProblem && !issues.length && !missing.length) {
@@ -287,6 +309,6 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
 export function diagnosticIdentity(d: Diagnostic) {
   return JSON.stringify([d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear,
     [...new Set(d.relatedIds ?? [])].sort(), d.operation, d.at, d.character, d.sponsorId, d.ruleId, d.ruleKind,
-    d.factsYear, d.requirement, d.message, d.severity, d.personId, d.householdId, d.positionId, d.accountId,
-    d.allocationId, d.incomeId, d.effectiveFrom, d.effectiveUntil]);
+    d.factsYear, d.requirement, d.message, d.severity, d.personId, d.householdId, d.positionId, d.accountId, d.fundingId,
+    d.operationId, d.allocationId, d.incomeId, d.method, d.effectiveFrom, d.effectiveUntil, [...new Set(d.affectedOutputs ?? [])].sort()]);
 }

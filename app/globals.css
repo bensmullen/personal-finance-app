@@ -540,12 +540,12 @@ main#main-content { padding: 24px 32px 64px; }
   .calm-shell .context-actions { color: #d9e8e3; }
   .context-actions .context-popover { position: fixed; top: auto; bottom: var(--status-panel-bottom, 12px); left: var(--status-panel-left); width: min(34rem, var(--status-panel-width)); max-width: var(--status-panel-width); max-height: var(--status-panel-height); }
   .calm-shell main#main-content { padding-top: 12px; }
-  .calm-page-header { margin-bottom: 12px; }
-  .calm-overview { gap: 12px; }
+  .calm-page-header { margin-bottom: 8px; }
+  .calm-overview { gap: 8px; }
   .calm-outlook { padding-block: 10px; }
   .calm-outlook .chart { margin-block: 6px; }
   .calm-metrics { margin-top: 0; }
-  .calm-metric { padding-block: 14px; }
+  .calm-metric { padding-block: 10px; }
   .calm-metric h3 { margin-bottom: 10px; }
 }
 @media (min-width: 1101px) {
@@ -711,7 +711,7 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   .forecast-undo { flex: 0 1 auto; max-width: 36%; padding-block: 0; border-bottom: 1px solid #ceded7; }
 }
 @media (max-width: 69.99rem) {
-  .forecast-help [role=status] span.partial-reason { display: none; }
+  .forecast-help:has(.partial-reason) { position: static; }
 }
 #forecast-issues { background: white; padding: 16px; overflow-wrap: anywhere; scroll-margin-top: 7rem; }
 #forecast-issues summary, .recovery-row button, .calm-blocker button { min-height: 44px; }

@@ -53,6 +53,11 @@ describe("D1 authoritative contribution execution", () => {
     const plan = { primitiveId: "d1c40000-0000-4000-8000-000000000002", investmentId: ids.brokerageInvestment, sourceCashAccountId: ids.checking, amount: "8000", frequency: "once" as const, date: "2026-01-10", order: 10, contributionFacts: facts };
     const rejected = run(authorPersonalPurchasePlan(base("traditional_ira"), plan));
     expect(rejected.status).toBe("incomplete");
+    expect(rejected.diagnostics).toContainEqual(expect.objectContaining({
+      code: "CONTRIBUTION_LIMIT_APPLIED", fieldPath: "purchaseAmount", taxYear: "2026",
+      positionId: ids.brokerageInvestment, accountId: ids.brokerageAccount,
+      allocationId: plan.primitiveId, fundingId: ids.checking, operationId: expect.any(String),
+    }));
     expect(rejected.state.accounts[ids.checking]!.cash.amount.toString()).toBe("20000");
     expect(Object.values(rejected.state.contributions ?? {})).toHaveLength(0);
     const authored = authorPersonalPurchasePlan(base("traditional_ira"), { ...plan, excessPolicy: "auto_cap" });

@@ -15,6 +15,8 @@ export interface FailureScope {
   readonly sponsorId?: string;
   readonly accountId?: string;
   readonly positionId?: string;
+  readonly operationId?: string;
+  readonly fundingId?: string;
   readonly allocationId?: string;
   readonly incomeId?: string;
   readonly method?: string;

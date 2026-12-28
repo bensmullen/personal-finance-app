@@ -54,6 +54,7 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
       action: { kind: "allocation", investmentId: d.positionId, field: d.method === "fixed" ? "payrollAmount" : "payrollRate" } };
     if (!term && d.positionId && has(d.positionId,"Investment") && !d.incomeId)
       return { group: "Fix now", problem, remedy: "Reduce the scheduled purchase.", action: { kind: "allocation", investmentId: d.positionId, field: "purchaseAmount" } };
+    if (!term) return { group: external, problem, remedy: "Reconcile the missing contribution schedule in the saved model.", action: { kind: "import" } };
     return { group: "Fix now", problem, remedy: "Review the simulation window against the recorded years.", action: { kind: "setup", target: "simulationStart" } };
   }
   if (requirement === "CONTRIBUTION_LAW_YEAR_UNAVAILABLE") return { group: external, problem: prefix + "Annual limits are unavailable.",
@@ -65,7 +66,7 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
   }
   const field = Object.hasOwn(annual, requirement) ? annual[requirement] : undefined;
   if (field) {
-    if (year && /^\d{4}$/.test(year) && d.personId && has(d.personId,"Person") && d.householdId && has(d.householdId,"Household")
+    if (year && /^\d{4}$/.test(year) && Number(year) >= 2026 && Number(year) <= 9998 && d.personId && has(d.personId,"Person") && d.householdId && has(d.householdId,"Household")
       && (!annualFieldOwners[field].sponsor || d.sponsorId)) {
       const scope = { personId: d.personId, householdId: d.householdId, taxYear: Number(year), ...(d.sponsorId ? { sponsorId: d.sponsorId } : {}) };
       const resolved = resolveAnnualFinancialFact(draft, field, scope);
@@ -80,7 +81,11 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
     return { group: external, problem: prefix + financialField(annualFieldOwners[field].fieldKey).label + " has no unique verified scope.",
       remedy: "Reconcile the person, plan and year with the source.", action: { kind: "import" } };
   }
-  const known = qualifications[requirement];
+  if (d.fieldPath === "taxableBaseEquality" || d.fieldPath === "adjustedGrossIncomeEquality") return {
+    group: external, problem: prefix + (d.fieldPath === "taxableBaseEquality" ?
+      "Taxable income has no verified gross-income basis." : "Adjusted gross income is unverified."),
+    remedy: "Use recorded balances. Ask the source owner to verify the tax basis.", action: {kind:"review"} };
+  const known = Object.hasOwn(qualifications,requirement) ? qualifications[requirement] : undefined;
   const readable = /^[a-zA-Z][a-zA-Z0-9 ()’,.'/:+-]{2,154}$/.test(requirement) && !/[a-f0-9]{8}-/i.test(requirement);
   const reason = known ?? (readable && d.entityType ? requirement.replace(/[.]?$/, ".") :
     "The evaluator did not identify the rejected fact" + (d.fieldPath ? " for " + d.fieldPath.replaceAll("_"," ") : "") + ".");

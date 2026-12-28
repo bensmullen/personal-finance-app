@@ -42,6 +42,12 @@ interface DomainRuntime {
   readonly completedOperationIds?: readonly string[];
   readonly receipts: Readonly<Record<string, { readonly at: string; readonly gross: string; readonly received: string; readonly accountId: string }>>;
 }
+const operationScope = (operation: DomainOperation, input: DomainMechanicsInput) => {
+  const holdings = [operation.holdingId, operation.destinationHoldingId, operation.rothHoldingId];
+  const accounts = input.holdings.filter(item => holdings.includes(item.id)).map(item => item.accountId);
+  const ids = [...holdings,...accounts,operation.cashAccountId,operation.sourceAccountId,operation.linkedOperationId];
+  return { operation: operation.kind.replaceAll("_"," "), relatedIds: [...new Set(ids.filter((id): id is string => !!id))] };
+};
 const fail = (code: string, message: string): never => { throw new ValidationError({ severity: "error", code, message, entityType: "domain_mechanics" }); };
 const precision = new RoundingPolicy(18, "half_even");
 const q = (value: string) => Quantity.parse(value, SHARE);
@@ -127,7 +133,7 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
     ({ type: "asset", posting, amount: value, entityId: domainId("position", id), quantity });
   const tax = (field: keyof ReturnType<typeof emptyTaxIncome>, value: Money, exempt = false) => {
     const priorFact = taxEconomics.pop();
-    taxEconomics.push({ sourceId: operation.id, at, income: { ...(priorFact?.income ?? emptyTaxIncome()), [field]: value }, allocation: "1", facts: operation.taxFacts, traceRefs: traces, ...(exempt ? { exemptStateLocalInterest: value } : {}) });
+    taxEconomics.push({ sourceId: operation.id, operationScope: operationScope(operation,input), at, income: { ...(priorFact?.income ?? emptyTaxIncome()), [field]: value }, allocation: "1", facts: operation.taxFacts, traceRefs: traces, ...(exempt ? { exemptStateLocalInterest: value } : {}) });
   };
   const requirePosition = () => position ?? fail("DOMAIN_POSITION_MISSING", "The selected holding is unavailable in committed state.");
   const addLot = (id: string, units: Quantity, cost: Money) => {
@@ -259,7 +265,7 @@ export const executeDomainOperation = (opening: OperationState, input: DomainMec
     case "death_benefit": {
       const destination = cash(operation.cashAccountId, true);
       post("benefit", [{ type: "cash", posting: "debit", amount, accountId: destination.id, cashFlowClass: "operating" }, { type: "income", posting: "credit", amount }]);
-      taxEconomics.push({ sourceId: operation.id, at, income: emptyTaxIncome(), allocation: "1", facts: operation.taxFacts, traceRefs: traces, excludedFederalTermLifeBenefit: amount });
+      taxEconomics.push({ sourceId: operation.id, operationScope: operationScope(operation,input), at, income: emptyTaxIncome(), allocation: "1", facts: operation.taxFacts, traceRefs: traces, excludedFederalTermLifeBenefit: amount });
       for (const jurisdiction of operation.taxFacts.residenceJurisdictions) if (jurisdiction !== "US:FEDERAL")
         taxDiagnostics.push(taxDiagnostic("term_life_state_exclusion", "Federal lump-sum death-benefit exclusion is supported; this destination jurisdiction needs explicit death-benefit tax coverage.", jurisdiction, operation.id));
       break;
@@ -351,7 +357,17 @@ export const createDomainMechanicsParticipant = (configuration: DomainMechanicsI
       descriptor: { id: "domain:" + operation.id, domain: "domain_mechanics", operationClass: "domain_mechanics:" + operation.kind, sequencingInstant: instant(operation.at),
         dependsOn: [...input.operations.filter(other => other.at === operation.at && (other.order < operation.order || other.order === operation.order && (other.generated || operation.generated) && other.id < operation.id)).map(other => "domain:" + other.id), ...work.filter(item => item.sequencingInstant === operation.at && item.operationClass === "cash_income_settlement").map(item => item.id)].sort(),
         resourceAccesses: domainCashAccesses(input, operation), traceRefs: (operation.sourceRefs ?? []).map(ref => calculationTraceRef(calculationTraceId(ref))) },
-      execute: opening => executeDomainOperation(opening, input, operation),
+      execute: opening => {
+        try { return executeDomainOperation(opening, input, operation); }
+        catch (error) {
+          if (!(error instanceof ValidationError)) throw error;
+          const scope = operationScope(operation,input);
+          throw new ValidationError(error.issues.map(issue => ({
+            entityId: operation.id, operationId: operation.id, at: operation.at, operation: scope.operation,
+            ...issue, relatedIds: [...new Set([...scope.relatedIds,...(issue.relatedIds ?? [])])],
+          })));
+        }
+      },
     })) }),
   } satisfies HouseholdKernelParticipant);
   ownedDomainMechanicsParticipants.add(participant);

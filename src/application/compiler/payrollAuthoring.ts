@@ -36,13 +36,13 @@ export const supportsD1SpouseHsaScope = (model: PortableModelEnvelope, members: 
 
 /** Keep the exact failing adapter scope across compiler catch boundaries. */
 export class PayrollPolicyFailure extends Error {
-  constructor(message: string, readonly investmentId: string, readonly relatedIds: readonly string[]) { super(message); }
+  constructor(message: string, readonly investmentId: string | undefined, readonly relatedIds: readonly string[], readonly requirement = message) { super(message); }
 }
 export function payrollPolicyDiagnostic(error: unknown, capability: string) {
   const message = error instanceof Error ? error.message : "Unsupported payroll policy";
   return { code: "PAYROLL_CONTRIBUTION_UNSUPPORTED", capability, message, entityType: "Investment",
-    operation: "Compile payroll contribution", requirement: message,
-    ...(error instanceof PayrollPolicyFailure ? { entityId: error.investmentId, relatedIds: error.relatedIds } : {}) };
+    operation: "Compile payroll contribution", requirement: error instanceof PayrollPolicyFailure ? error.requirement : message,
+    ...(error instanceof PayrollPolicyFailure ? { ...(error.investmentId ? {entityId: error.investmentId} : {}), relatedIds: error.relatedIds } : {}) };
 }
 
 /** A linked P03 adapter allocates actual gross payroll occurrences; it creates no independent cash schedule. */
@@ -50,6 +50,7 @@ export const durablePayrollAllocations = (model: PortableModelEnvelope): readonl
  const allocations = objects(model, "Investment").flatMap(investment => {
   const primitive = objects(model, "PrimitiveInstance").find(item => item.primitive_instance_id === investment.contribution_model_id);
   if (!primitive || !record(primitive.parameters) || primitive.parameters.adapter !== PAYROLL_ADAPTER) return [];
+  let rejectedRequirement: string | undefined;
   try {
     if (primitive.primitive_id !== "P03" || primitive.enabled !== true || primitive.start_date != null || primitive.end_date != null || !record(primitive.input_bindings)) return fail("PAYROLL_PRIMITIVE_UNSUPPORTED");
     const roots = objects(model, "Scenario").filter(item => item.enabled === true && item.base_scenario_id == null);
@@ -58,7 +59,18 @@ export const durablePayrollAllocations = (model: PortableModelEnvelope): readonl
     const incomeId = primitive.input_bindings.income_id;
     const income = objects(model, "Income").find(item => item.income_id === incomeId);
     const account = objects(model, "Account").find(item => item.account_id === investment.account_id);
-    if (typeof incomeId !== "string" || !UUID.test(incomeId) || !income || income.income_type !== "salary" || income.gross_or_net === "net" || !account || account.currency !== "USD" || income.owner_id !== account.owner_id || investment.owner_id != null && investment.owner_id !== account.owner_id) return fail("PAYROLL_GROSS_SALARY_OWNER_REQUIRED");
+    if (typeof incomeId !== "string" || !UUID.test(incomeId) || !income || income.income_type !== "salary" ||
+        income.gross_or_net === "net" || !account || account.currency !== "USD" || income.owner_id !== account.owner_id ||
+        investment.owner_id != null && investment.owner_id !== account.owner_id) {
+      rejectedRequirement = typeof incomeId !== "string" || !UUID.test(incomeId) ? "Missing salary identifier" :
+        !income ? "The selected salary is missing" :
+        income.income_type !== "salary" ? "The selected income is not a salary" :
+        income.gross_or_net === "net" ? "The salary records net pay only" :
+        !account ? "The destination account is missing" :
+        account.currency !== "USD" ? "The destination account is not in US dollars" :
+        income.owner_id !== account.owner_id ? "The salary and account owners differ" : "The holding and account owners differ";
+      return fail("PAYROLL_GROSS_SALARY_OWNER_REQUIRED");
+    }
     const policy = compileContributionPolicy(model, account, primitive.parameters.contribution);
     openingUnvestedQuantity(model, investment);
     const hsa = policy.character.endsWith("_hsa");
@@ -88,14 +100,28 @@ export const durablePayrollAllocations = (model: PortableModelEnvelope): readonl
     const income = record(primitive.input_bindings) ? primitive.input_bindings.income_id : undefined;
     const account = objects(model, "Account").filter(item => item.account_id === investment.account_id);
     const person = account.length === 1 ? account[0]?.owner_id : undefined;
-    throw new PayrollPolicyFailure(error instanceof Error ? error.message : "Unsupported payroll policy",
-      String(investment.investment_id), [primitive.primitive_instance_id, investment.account_id, income, person]
-        .filter((id): id is string => typeof id === "string"));
+    const salaries = objects(model,"Income").filter(row => row.income_id === income);
+    const salary = salaries.length === 1 ? salaries[0] : undefined;
+    const message = error instanceof Error ? error.message : "Unsupported payroll policy";
+    throw new PayrollPolicyFailure(message,
+      String(investment.investment_id), [primitive.primitive_instance_id, investment.account_id, income, person,
+        salary?.owner_id, investment.owner_id, primitive.scenario_id, investment.scenario_id]
+        .filter((id): id is string => typeof id === "string" && UUID.test(id)),rejectedRequirement);
   }
 });
  const events = allocations.flatMap(item => item.events);
- if (new Set(allocations.map(item => item.allocation.id)).size !== allocations.length) return fail("PAYROLL_POLICY_BINDING_AMBIGUOUS");
- if (new Set(events.map(event => event.eventId)).size !== events.length || events.some(event => events.some(other => other !== event && other.positionId === event.positionId && other.at === event.at))) return fail("WORKPLACE_EVENT_AMBIGUOUS");
+ const conflicts = <T>(items: readonly T[], key: (item:T) => string) => {
+   const counts = new Map<string,number>();
+   for (const row of items) counts.set(key(row), (counts.get(key(row)) ?? 0) + 1);
+   return items.filter(row => counts.get(key(row))! > 1);
+ };
+ const reused = conflicts(allocations,row => row.allocation.id);
+ if (reused.length) throw new PayrollPolicyFailure("PAYROLL_POLICY_BINDING_AMBIGUOUS",undefined,
+   [...new Set(reused.flatMap(({allocation,incomeId}) => [allocation.id,allocation.positionId,allocation.accountId,incomeId,allocation.policy.personId]))]);
+ const duplicateEvents = conflicts(events,row => row.eventId);
+ const simultaneous = conflicts(events,row => JSON.stringify([row.positionId,row.at]));
+ if (duplicateEvents.length || simultaneous.length) throw new PayrollPolicyFailure("WORKPLACE_EVENT_AMBIGUOUS",undefined,
+   [...new Set([...duplicateEvents,...simultaneous].flatMap(row => [row.eventId,row.positionId]))]);
  // Collection order is not payroll priority; preserve the explicit authored order.
  return allocations.sort((a, b) => a.allocation.priority - b.allocation.priority || a.allocation.id.localeCompare(b.allocation.id));
 };

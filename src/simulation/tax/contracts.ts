@@ -216,6 +216,7 @@ export const taxOutputCapabilities = (diagnostics: readonly TaxCapabilityDiagnos
   ]));
 };
 export interface RecognizedTaxEconomics {
+  readonly operationScope?: { readonly operation: string; readonly relatedIds: readonly string[] };
   readonly federalOnly?: true;
   readonly iraCloseout?: { readonly personId: string; readonly taxYear: number; readonly sourceId: string; readonly remainingBasis: Money;
     /** Annual principal allocations of committed conversions. Separate original law and

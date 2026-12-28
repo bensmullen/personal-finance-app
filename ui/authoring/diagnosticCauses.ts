@@ -46,15 +46,35 @@ export const taxCauses: Readonly<Record<string,string>> = {
   workplace_contribution_legal_base: "Workplace contributions lack an applicable wage-base rule.",
 };
 
+const taxRequirements: Record<string,string> = {
+  RULE_NOT_ACTIVE: "No active rule matches the filing and jurisdiction facts.",
+  RULE_AMBIGUOUS: "Multiple tax rules apply to the same period.",
+  RULE_REFERENCE_NOT_FOUND: "The referenced tax rule is absent from the catalog.",
+  RULE_TARGET_MISMATCH: "The rule does not cover the selected tax target.",
+  RULE_DEFINITION_INVALID: "The catalog cannot establish a valid tax rule binding.",
+  taxableBaseEquality: "The jurisdiction has no verified link between gross income and the legal taxable base.",
+  adjustedGrossIncomeEquality: "The jurisdiction has no verified adjusted gross income basis.",
+};
 export function taxProblem(d: DisplayDiagnostic) {
   const category = d.category ?? "";
   if (d.entityType !== "tax_capability" || !Object.hasOwn(taxCauses,category)) return;
   const jurisdiction = d.jurisdiction === "US:NY" || d.jurisdiction === "US-NY" ? "New York" : d.jurisdiction === "US:FEDERAL" ? "Federal" : d.jurisdiction?.replace(/^US:/,"").replaceAll(":"," ");
-  const cause = d.requirement && /^[a-zA-Z][a-zA-Z ,.-]{5,140}$/.test(d.requirement) ? d.requirement : taxCauses[category];
-  return [jurisdiction,d.taxYear,cause].filter(Boolean).join(" · ");
+  const key = [d.fieldPath,d.requirement].find(value => value && Object.hasOwn(taxRequirements,value));
+  const cause = key ? taxRequirements[key] :
+    d.requirement && /^[a-zA-Z][a-zA-Z ,.-]{5,140}$/.test(d.requirement) ? d.requirement : taxCauses[category];
+  return [jurisdiction,d.taxYear,d.operationId && d.operation,d.at?.slice(0,10),cause].filter(Boolean).join(" · ");
 }
 
 export const payrollCauses: Readonly<Record<string,string>> = {
+  CONTRIBUTION_RULE_ID_COLLISION: "The plan limit identifier already belongs to a different rule.",
+  PAYROLL_DESTINATION_REQUIRED: "The holding, account or owner is missing from the contribution destination.",
+  PAYROLL_EXISTING_POLICY_REQUIRES_SAME_ID: "This holding already has a different contribution policy.",
+  PAYROLL_MARKET_VALUE_INCONSISTENT: "The holding’s recorded market value differs from units times price.",
+  PAYROLL_OPENING_BALANCE_INVALID: "The payroll account balance or holding quantity is not an exact decimal.",
+  PAYROLL_POLICY_ID_COLLISION: "This contribution identifier already belongs to another policy.",
+  PAYROLL_POLICY_ID_INVALID: "The contribution policy identifier is invalid.",
+  WORKPLACE_EVENT_ID_COLLISION: "This event identifier already belongs to another activity.",
+  WORKPLACE_EVENT_INVALID: "The workplace event needs a valid identity and date.",
   PAYROLL_GROSS_SALARY_OWNER_REQUIRED: "The saved salary, owner and USD account do not form a valid payroll route.",
   PAYROLL_PRIMITIVE_UNSUPPORTED: "The saved payroll schedule is disabled or uses unsupported dates or bindings.",
   PAYROLL_ROOT_SCENARIO_REQUIRED: "Payroll requires a single active base scenario matching the holding.",

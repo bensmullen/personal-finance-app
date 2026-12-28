@@ -3,6 +3,7 @@ import type { Instant } from "../time/index.js";
 
 export interface ContributionOrigin {
   readonly positionId: string;
+  readonly operationId?: string;
   readonly allocationId?: string;
   readonly incomeId?: string;
   readonly fundingId?: string;

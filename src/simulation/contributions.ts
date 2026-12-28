@@ -110,7 +110,7 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
   const used = (rule: AnnualContributionLimitRule) => committed.filter(entry => entry.bucketIdentity === contributionBucketIdentity(rule)).reduce((sum, entry) => sum.plus(entry.amount), Money.zero(requested.currency));
   const remaining = (capacity: Money, prior: Money) => prior.compare(capacity) >= 0 ? Money.zero(capacity.currency) : capacity.minus(prior);
   const min = (a: Money, b: Money) => a.compare(b) < 0 ? a : b;
-  const qualifications: Record<string, { maximumAccepted: Money; qualifyingCeiling: Money }> = {};
+  const qualifications: Record<string, { maximumAccepted: Money; qualifyingCeiling: Money; independentCapacity: Money }> = {};
   const elective = catalog.find(rule => rule.capacityFacts?.kind === "401k_elective");
   if (elective) {
     const capacity = deriveD1ContributionCapacity("401k_elective", policy.facts);
@@ -124,7 +124,8 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
       const nonCatchup = min(additionsRemaining, ordinaryRemaining);
       const mandatoryRoth = capacity.rothCatchupRequired && policy.character === "traditional_401k";
       if (mandatoryRoth && policy.excessPolicy === "reject" && requested.compare(nonCatchup) > 0) return invalid("Applicable catch-up deferrals must be Roth", "character");
-      qualifications[rule.id] = { maximumAccepted: min(requested, mandatoryRoth ? nonCatchup : nonCatchup.plus(catchupRemaining)), qualifyingCeiling: nonCatchup };
+      qualifications[rule.id] = { maximumAccepted: min(requested, mandatoryRoth ? nonCatchup : nonCatchup.plus(catchupRemaining)), qualifyingCeiling: nonCatchup,
+        independentCapacity: additionsRemaining.plus(catchupRemaining) };
     }
   }
   const individual = catalog.find(rule => rule.capacityFacts?.kind === "hsa_individual");
@@ -137,7 +138,8 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
     const ordinaryUsed = own.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === familyKey)).reduce((sum, bucket) => sum.plus(bucket.amount), Money.zero(requested.currency));
     const catchupUsed = used(individual).minus(ordinaryUsed);
     const ordinaryAvailable = min(remaining(capacity.ordinaryCapacity, ordinaryUsed), remaining(family.annualLimit, used(family)));
-    qualifications[family.id] = { maximumAccepted: min(requested, ordinaryAvailable.plus(remaining(capacity.catchupCapacity, catchupUsed))), qualifyingCeiling: ordinaryAvailable };
+    qualifications[family.id] = { maximumAccepted: min(requested, ordinaryAvailable.plus(remaining(capacity.catchupCapacity, catchupUsed))), qualifyingCeiling: ordinaryAvailable,
+      independentCapacity: remaining(family.annualLimit, used(family)).plus(remaining(capacity.catchupCapacity, catchupUsed)) };
   }
   return evaluateContributionBuckets(resolved, requested, policy.character, committed, policy.excessPolicy, qualifications);
 };

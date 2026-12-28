@@ -513,7 +513,13 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                 for (const issue of error.issues) diagnostics.push({
                   ...taxDiagnostic("rule_selection", issue.message, jurisdiction, economic.sourceId),
                   taxYear: year, operation: "Tax rule selection", requirement: issue.code,
-                  ...(issue.entityId ? { relatedIds: [issue.entityId] } : {}),
+                  ...(economic.operationScope ? { operation: economic.operationScope.operation, operationId: economic.sourceId, at: economic.at } : {}),
+                  ...(sources.has(economic.sourceId) ? { incomeId: economic.sourceId } : {}),
+                  ...(issue.fieldPath ? {fieldPath: issue.fieldPath} : {}),
+                  ...(issue.ruleId ? {ruleId: issue.ruleId} : {}),
+                  relatedIds: [...new Set([...(economic.operationScope?.relatedIds ?? []),
+                    ...[economic.retirementBenefit?.personId, economic.fixedIncome?.personId, economic.iraCloseout?.personId, sources.get(economic.sourceId)?.ownerId].filter((id): id is string => !!id),
+                    ...(issue.entityId ? [issue.entityId] : []), ...(issue.relatedIds ?? [])])],
                 });
               }
             }
@@ -676,7 +682,7 @@ export const createHouseholdTaxParticipant = (configuration: HouseholdTaxInput):
                 ...(issue.ruleId ? { ruleId: issue.ruleId } : {}),
                 ...(issue.effectiveFrom ? { effectiveFrom: issue.effectiveFrom } : {}),
                 ...(issue.effectiveUntil ? { effectiveUntil: issue.effectiveUntil } : {}),
-                relatedIds: [...new Set(group.entries.map(entry => entry.sourceId))].sort(),
+                relatedIds: [...new Set([...group.entries.map(entry => entry.sourceId), ...(issue.relatedIds ?? [])])].sort(),
               });
             }
           }

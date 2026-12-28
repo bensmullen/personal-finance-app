@@ -4,7 +4,7 @@ import { zodResolver } from "@hookform/resolvers/zod";
 import { ImportFailures } from "./authoring/ImportFailures.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
-import { ErrorLogs, RecordLink, RecoveryNavigation, TechnicalFields } from "./authoring/ErrorLogs.js";
+import { ErrorLogs, RecordLink, RecoveryNavigation, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
 import { ForecastHelp, Correction, RecoveryButton } from "./authoring/ForecastHelp.js";
 import { diagnosticIdentity, explain, forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
@@ -987,13 +987,6 @@ export function PersonalFinanceApp() {
       setEntityRepair({ objectType: action.target.objectType, objectId: action.target.id, field: action.target.field ?? "", token: randomId() });
       return;
     }
-    if (action.kind === "review") {
-      const logs = document.activeElement?.closest(".capability, .priority-pane, .forecast-help")?.querySelector<HTMLButtonElement>(".error-log > button")
-        ?? document.querySelector<HTMLButtonElement>(".workspace > .error-log > button, .priority-pane .error-log > button");
-      if (logs?.getAttribute("aria-expanded") === "false") logs.click();
-      else focusRepair(logs?.parentElement?.querySelector<HTMLElement>("section"));
-      return;
-    }
     if (!returnTo) returnControl.current = document.activeElement as HTMLElement | null;
     setReturnTo(previous => previous ?? { primary, subnav });
     if (action.kind === "allocation") {
@@ -1012,6 +1005,7 @@ export function PersonalFinanceApp() {
       requestAnimationFrame(() => focusRepair(document.querySelector<HTMLElement>(selector)));
     };
     switch (action.kind) {
+      case "comparison": route("Plan", "What If?", `[aria-label="${CSS.escape(action.field)}"]`); break;
       case "people": route("Settings", "Household & People", "#main-content"); break;
       case "accounts": route("Money", "Accounts", '[data-add-record="Account"]'); break;
       case "paycheck": route("Money", "Income", '[data-repair="paycheckSalary"]'); break;
@@ -1184,7 +1178,7 @@ export function PersonalFinanceApp() {
           </section>}
           {issues.length > 0 && <section className="repair-summary" role="alert" data-notification="saved-facts" aria-label="Saved plan needs attention">
             <strong>Recorded financial facts need attention</strong>
-            <ul>{Array.from(new Map(issues.map(issue => [`${issue.objectType}:${issue.objectId}:${issue.field}`, issue])).values()).map((issue, index) => {
+            <ul>{Array.from(new Map(issues.map(issue => [JSON.stringify([issue.objectType,issue.objectId,issue.recordIndex,issue.field,issue.message]), issue])).values()).map((issue, index) => {
               const presentation = issue.field ? financialFieldOrUndefined(issue.field, issue.objectType) : undefined;
               const type = issue.objectType;
               const item = type && issue.objectId && exactDiagnosticTargets(draft,issue.objectId).length === 1
@@ -1715,7 +1709,7 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
   const repairablePayroll = state.lifecycle === "incomplete" && firstDiagnostic?.entityType === "tax_capability" && "category" in firstDiagnostic && firstDiagnostic.category === "payroll_source_unsupported";
   const summary = firstDiagnostic && diagnosticSummary(firstDiagnostic, diagnosticModel);
   const { act } = useContext(FinancialResultModels);
-  const scoped = firstDiagnostic && diagnosticModel && (firstDiagnostic.code === "RULE_INPUT_INVALID" || firstDiagnostic.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED" || firstDiagnostic.entityType === "tax_capability" && !repairablePayroll && !blocked)
+  const scoped = firstDiagnostic && diagnosticModel && (firstDiagnostic.code === "CONTRIBUTION_LIMIT_APPLIED" || firstDiagnostic.code === "RULE_INPUT_INVALID" || firstDiagnostic.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED" || firstDiagnostic.entityType === "tax_capability" && !repairablePayroll && !blocked)
     ? explain(firstDiagnostic, diagnosticModel, blocked) : undefined;
   const content = <>
     <strong>{label} · {state.pending ? "Running" : state.lifecycle === "error" ? "Failed" : state.stale || setupChanged ? "Update needed" : state.lifecycle === "completed" ? "Ready" : state.lifecycle === "incomplete" ? "Partially modeled" : state.lifecycle === "unsupported" ? "Unsupported" : state.lifecycle === "idle" ? "Needs setup" : forecastContextLabel(state)}</strong>
@@ -1738,7 +1732,8 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
             {("category" in firstDiagnostic && (firstDiagnostic.category === "payment_funding" || firstDiagnostic.category === "settlement_timing")) && <ForecastSetupLink target="taxSetup" />}</>}
       </>}
     </div>}
-    {diagnostics.length > 0 && <details className="forecast-guidance"><summary>Review forecast limitations</summary><DiagnosticList diagnostics={diagnostics} model={diagnosticModel} /></details>}
+    {diagnostics.length > 0 && <details className="forecast-guidance"><summary>Review forecast limitations</summary><DiagnosticList diagnostics={diagnostics} model={diagnosticModel}
+      context={{ operation: label, status: state.lifecycle, request: state.requestId, run: state.submittedRunId, stale: state.stale }} /></details>}
     <details><summary>Technical forecast details</summary>
       {compact && state.lifecycle === "error" && state.message && <p>{friendlyText(state.message)}</p>}
       <dl><dt>Lifecycle</dt><dd>{state.lifecycle}</dd><dt>Request</dt><dd>{state.requestId ?? "Not submitted"}</dd>
@@ -3451,10 +3446,12 @@ function DeferredDisclosure({ summary, children }: { summary: ReactNode; childre
 }
 
 function DiagnosticList({
+  context,
   diagnostics,
   fallback,
   model,
 }: {
+  context?: LogContext;
   diagnostics: readonly any[];
   fallback?: string;
   model?: PersonalDraft;
@@ -3474,17 +3471,17 @@ function DiagnosticList({
   const items = useMemo(() => {
     if (!draft) return [];
     const unique = new Map<string, (typeof groups)[number]["diagnostic"]>();
-    for (const item of diagnostics) unique.set(diagnosticIdentity(item), item);
+    for (const item of diagnostics) { const key = diagnosticIdentity(item); if (!unique.has(key)) unique.set(key, item); }
     return [...unique].map(([key, evidence]) => ({ ...explain(evidence, draft, true), evidence, key }));
   }, [diagnostics, draft]);
   const render = (row: typeof items[number], index: number) => {
     const d = row.evidence;
-    const scoped = d.entityType === "tax_capability" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
+    const scoped = d.entityType === "tax_capability" || d.code === "CONTRIBUTION_LIMIT_APPLIED" || d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
     const summary = scoped ? row : diagnosticSummary(d,draft);
     return <section key={row.key} data-diagnostic-root={index}>
-      <p>{summary.problem}</p><p>{summary.remedy}</p>
+      <p>{d.at && d.category !== "rule_selection" && <time dateTime={d.at}>{d.at.slice(0,10)} · </time>}{summary.problem}</p><p>{summary.remedy}</p>
       {d.category === "contribution_annual_facts" && <p>{diagnosticSummary(d,draft).problem}</p>}
-      {draft && act && row.action && row.action.kind !== "entity" && <RecoveryButton draft={draft} act={act} action={row.action} />}
+      {draft && act && row.action && row.action.kind !== "entity" && <RecoveryButton draft={draft} act={act} action={row.action} evidence={d} />}
       {draft && <DiagnosticReferences targets={diagnosticTargets(draft,d)} />}
     </section>;
   };
@@ -3495,7 +3492,7 @@ function DiagnosticList({
       {items[0] && render(items[0],0)}
       {items.length > 1 && <details><summary>Review {items.length - 1} more scoped limitations</summary>
         {items.slice(1).map((item,index) => render(item,index+1))}</details>}
-      {draft && act && <ErrorLogs draft={draft} act={act} items={items} context={{ operation: "Calculation details" }} />}
+      {draft && act && <ErrorLogs draft={draft} act={act} items={items} context={context ?? { operation: "Calculation details" }} />}
       <DeferredDisclosure summary="Technical diagnostic details">{() => <>
         {groups.map(group => <DeferredDisclosure key={group.key} summary={<>{group.diagnostic.code} · {group.diagnostic.category ?? group.diagnostic.entityType ?? "execution"} · {group.diagnostic.jurisdiction ?? "household"} · {group.occurrences} occurrences · {group.affectedOutputs.length} affected outputs</>}>{() => <>
           <p>{forecastDiagnosticMessage(group.diagnostic, model ?? currentModel)}</p>
