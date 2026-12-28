@@ -1,3 +1,6 @@
+import type { AnnualField } from "../../src/application/financialFacts.js";
+import type { FactScope } from "../../src/application/factResolution.js";
+import { ruleRecovery } from "./ruleRecovery.js";
 import { resolveHouseholdScope } from "../../src/application/compiler/shared.js";
 import type { EditorIssue, PersonalDraft, PersonalSessionSettings } from "../../src/application/personalMvp.js";
 import { currentPlan } from "../../src/application/forecastSetup.js";
@@ -7,12 +10,16 @@ import { diagnosticTargets, type DiagnosticTarget } from "./diagnosticTargets.js
 import { entityField } from "./fieldContract.js";
 
 export type RecoveryAction =
+  | { kind: "annual"; field: AnnualField; scope: FactScope }
+  | { kind: "allocation"; investmentId: string; field: string }
+  | { kind: "review" }
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
   | { kind: "filing"; personId: string; year: string }
   | { kind: "import" | "sources" | "retry" | "mortgage" | "contributions" | "funding" | "people" | "paycheck" | "accounts" };
 export const groups = ["Fix now", "Needs a provider or additional coverage", "Partial calculation"] as const;
 export type RecoveryIssue = {
+  key?: string;
   group: typeof groups[number];
   problem: string;
   remedy: string;
@@ -33,6 +40,7 @@ export type RecoveryInput = {
   diagnostics: readonly Diagnostic[];
   shortfalls: number;
   stopped: boolean;
+  workerMessage?: string | undefined;
 };
 const [fix, external, partial] = groups;
 const setup = (target: string): RecoveryAction => ({ kind: "setup", target });
@@ -50,14 +58,30 @@ export function settingsTarget(draft: PersonalDraft, settings: PersonalSessionSe
   return "simulationEnd";
 }
 
-function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): RecoveryIssue {
+export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): RecoveryIssue {
   const code = d.code ?? "";
   const category = d.category ?? "";
   const year = d.taxYear;
+  if (code === "RULE_INPUT_INVALID" || code === "CONTRIBUTION_LIMIT_APPLIED" || category === "contribution_annual_facts" && d.requirement)
+    return ruleRecovery(d, draft);
+  const publication: Record<string, string> = {
+    HOUSEHOLD_SOURCE_ADDRESS_INVALID: "The publisher or run reference is malformed.",
+    HOUSEHOLD_SOURCE_RUN_REQUIRED: "The publication needs a run reference.",
+    HOUSEHOLD_SOURCE_RUN_MISMATCH: "The selected publication belongs to a different run.",
+    HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED: "The provider has not published this scenario.",
+    HOUSEHOLD_SOURCE_COMPARISON_INCOMPATIBLE: "The plans do not share compatible published evidence.",
+    HOUSEHOLD_SOURCE_SELECTION_CONFLICT: "The selected financial sources conflict.",
+    HOUSEHOLD_SOURCE_SELECTION_CHANGED: "Published sources changed during calculation.",
+    HOUSEHOLD_SOURCE_HOUSEHOLD_UNSUPPORTED: "The provider does not cover this household.",
+    HOUSEHOLD_SOURCE_HISTORICAL_BASIS_UNSUPPORTED: "The provider cannot verify this historical basis.",
+    HOUSEHOLD_SOURCE_SET_INCOMPLETE: "The published set lacks required household records.",
+  };
+  if (Object.hasOwn(publication, code)) return { group: external, action: sources, problem: publication[code]!,
+    remedy: "Check the published run with the provider. Recorded balances remain available." };
   if (/RMD.*UNSUPPORTED/.test(code) || code === "HOUSEHOLD_SOURCE_ROUTE_UNSUPPORTED" && /RMD/.test(d.message ?? "")) return {
     group: external, action: sources, problem: "Actual required minimum distributions cannot be funded here.",
     remedy: "Keep using recorded balances. A projection cannot prove a withdrawal or bank settlement. Ask the provider for verified retirement and bank records." };
-  if (code === "HOUSEHOLD_SOURCE_SCENARIO_UNPUBLISHED" || code === "HOUSEHOLD_SOURCE_RUN_MISMATCH" || code === "RETIREMENT_HISTORY_SCOPE_MISMATCH")
+  if (code === "RETIREMENT_HISTORY_SCOPE_MISMATCH")
     return { group: external, action: sources, problem: "The published records do not cover this run or scenario.",
       remedy: "Check the published run, household, dates and cutoff with the provider. Recorded balances can still be reviewed." };
   if (/^(HOUSEHOLD_SOURCE_|RETIREMENT_HISTORY_|HOUSEHOLD_MEDICARE_|MEDICARE_ROUTE_)|PUBLISHER|SOURCE_(UNAVAILABLE|REVOKED|INCOMPLETE)|BANK_AUTHORITY/.test(code)) {
@@ -106,8 +130,6 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
         "Review the salary source. Net deposits require monthly gross pay and verified withholding for each jurisdiction.",
       action: { kind: "paycheck" } };
   }
-  if (code === "RULE_INPUT_INVALID") return { group: external, problem: "A calculation rule could not use the supplied facts.",
-    remedy: "Check the rule and affected year in technical details before importing verified corrections.", action: { kind: "import" } };
   const summary = diagnosticSummary(d, draft);
   const problem = plain(summary.problem, "The forecast could not use a recorded input.");
   const remedy = plain(summary.remedy, "Review the affected records with the provider.");
@@ -133,11 +155,11 @@ function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean): Recove
       return { group: fix, problem, remedy: "Review " + label + " for " + plain(target.label, target.objectType) + ". " + remedy, action: { kind: "entity", target } };
     }
   }
-  if (category === "projected_current_law") return { group: partial, problem, remedy };
+  if (category === "projected_current_law") return { group: partial, problem, remedy, action: { kind: "review" } };
   if (/UNSUPPORTED|UNAVAILABLE/.test(code) || blocking) return { group: external, problem,
     remedy: /below|retry/.test(remedy) ? "Check the records with their supplier. Keep your entries and import corrections only when verified." : remedy,
     action: { kind: "import" } };
-  return { group: partial, problem, remedy };
+  return { group: partial, problem, remedy, action: { kind: "review" } };
 }
 
 /** A broken membership link invalidates the choices derived from it. Diagnose
@@ -170,7 +192,7 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
   function add(key: string, issue: RecoveryIssue) {
     if (seen.has(key)) return;
     seen.add(key);
-    buckets[groups.indexOf(issue.group)]!.push(issue);
+    buckets[groups.indexOf(issue.group)]!.push({ ...issue, key });
   }
   if (settingsProblem) {
     const target = settingsTarget(draft, settings);
@@ -183,17 +205,19 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
     add(target, { group: fix, problem, remedy, action: setup(target) });
   }
   for (const issue of issues) {
-    const key = JSON.stringify([issue.objectType, issue.objectId, issue.field]);
+    const key = JSON.stringify([issue.objectType, issue.objectId, issue.field, issue.message]);
+    const evidence = { operation: "Saved model validation", ...(issue.objectId ? { entityId: issue.objectId } : {}),
+      ...(issue.objectType ? { entityType: issue.objectType } : {}), ...(issue.field ? { fieldPath: issue.field } : {}) };
     if (seen.has(key)) continue;
     const target = issue.objectId ? diagnosticTargets(draft, { entityId: issue.objectId, ...(issue.field ? { fieldPath: issue.field } : {}) })[0] : undefined;
     const label = issue.field && issue.objectType ? entityField(issue.field, issue.objectType)?.label : undefined;
     const reason = issue.message.includes("required") ? "is missing" : issue.message.includes("decimal") ? "needs an exact decimal" : "has an invalid reference";
     const problem = plain(target?.label ?? "Saved plan", "Saved plan") + " · " + (label ?? "Recorded fact") + " " + reason + ".";
     add(key, target?.editable && target.objectType === issue.objectType ?
-      { group: fix, problem, remedy: "Correct the recorded value and save changes to refresh the forecast.", action: { kind: "entity", target } } :
-      { group: external, problem, remedy: "This fact cannot be overwritten here. Import corrected records from the original source.", action: { kind: "import" } });
+      { evidence, group: fix, problem, remedy: "Correct the recorded value and save changes to refresh the forecast.", action: { kind: "entity", target } } :
+      { evidence, group: external, problem, remedy: "This fact cannot be overwritten here. Import corrected records from the original source.", action: { kind: "import" } });
   }
-  for (const item of missing) add(item.target, { group: fix, problem: plain(item.message, "Check forecast setup."),
+  for (const item of missing) add(JSON.stringify([item.target,item.message]), { group: fix, problem: plain(item.message, "Check forecast setup."),
     remedy: item.target === "lawScenario" ? "This is a forecast assumption. Leave it off if you do not accept it." : "The forecast waits for this choice.", action: item.target === "accounts" ? { kind: "accounts" } : setup(item.target) });
   if (!pending && !settingsProblem && !issues.length && !missing.length) {
     const failed = lifecycle === "error" || lifecycle === "cancelled";
@@ -201,20 +225,33 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
     if (!available) add("setup", { group: fix, problem: "The forecast request could not be prepared.",
       remedy: "Review and apply the plan setup. If this continues, keep your model and report the technical details.", action: setup("apply") });
     else if (failed || (blocked && !input.diagnostics.length)) add("worker", { group: fix,
-      problem: lifecycle === "cancelled" ? "Calculation was cancelled." : "Calculation stopped before a new forecast was available.",
+      problem: lifecycle === "cancelled" ? "Calculation was cancelled." :
+        input.workerMessage?.startsWith("Forecast periods") ? "Returned periods differ from the requested window." :
+        input.workerMessage?.startsWith("Forecast source") ? "The worker returned mismatched source qualifications." :
+        input.workerMessage?.startsWith("Worker execution") ? "The browser could not start or send the forecast." :
+        "The worker stopped without identifying the failed calculation.",
       remedy: "Retry with these inputs. If it stops again, keep your model and report the technical details.", action: { kind: "retry" } });
     else {
       for (const d of input.diagnostics) {
         // An explicitly accepted law projection is a basis disclosure in
         // Forecast details, not an error for each covered year.
         if (d.category === "projected_current_law" && lifecycle === "completed" && d.severity !== "error") continue;
-        const key = JSON.stringify([d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear, d.relatedIds, d.code === "RULE_INPUT_INVALID" ? d.message : undefined]);
+        const key = diagnosticIdentity(d);
         if (!seen.has(key)) add(key, { ...explain(d, draft, blocked), evidence: d });
       }
       if (input.shortfalls) add("shortfalls", { group: partial, problem: input.shortfalls + " modeled payments could not be fully funded.",
         remedy: "Review the payment accounts and available cash in the household forecast.", action: { kind: "funding" } });
-      if (!seen.size && lifecycle === "incomplete") add("partial", { group: partial, problem: "Some outputs could not be modeled.", remedy: "Use only the covered periods and outputs in forecast details." });
+      if (!seen.size && lifecycle === "incomplete") add("partial", { group: partial, problem: "Some outputs could not be modeled.", remedy: "Review covered periods before using totals.", action: { kind: "review" } });
     }
   }
   return buckets.flat();
+}
+
+
+/** Allow-list the identity. Never traverse law catalogs, source books or histories. */
+export function diagnosticIdentity(d: Diagnostic) {
+  return JSON.stringify([d.code, d.category, d.entityType, d.entityId, d.fieldPath, d.jurisdiction, d.taxYear,
+    [...new Set(d.relatedIds ?? [])].sort(), d.operation, d.at, d.character, d.sponsorId, d.ruleId, d.ruleKind,
+    d.factsYear, d.requirement, d.message, d.severity, d.personId, d.householdId, d.positionId, d.accountId,
+    d.allocationId, d.incomeId, d.effectiveFrom, d.effectiveUntil]);
 }

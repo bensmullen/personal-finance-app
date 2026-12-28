@@ -1,6 +1,8 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
+import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
+import { ErrorLogs, RecordLink, TechnicalFields } from "./authoring/ErrorLogs.js";
 import { ForecastHelp, Correction } from "./authoring/ForecastHelp.js";
 import { forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
@@ -305,6 +307,7 @@ export function PersonalFinanceApp() {
   const [mortgageMonth, setMortgageMonth] = useState("");
   const [mortgageLoan, setMortgageLoan] = useState("");
   const [cashReturn, setCashReturn] = useState(false);
+  const returnControl = useRef<HTMLElement | null>(null);
   const focusCashMonthOnReturn = useRef(false);
   useLayoutEffect(() => {
     if (!focusCashMonthOnReturn.current || primary !== "Money" || subnav !== "Cash Flow") return;
@@ -555,7 +558,7 @@ export function PersonalFinanceApp() {
     const { latestResult, pending, lifecycle } = interactive.baseline;
     const result = latestResult && "points" in latestResult ? latestResult : undefined;
     return forecastRecovery({ draft, issues, settings: sessionSettings, settingsProblem, missing: setupMissing,
-      available: interactive.available, pending, lifecycle, diagnostics: latestResult?.diagnostics ?? [],
+      available: interactive.available, pending, lifecycle, workerMessage: interactive.baseline.message, diagnostics: latestResult?.diagnostics ?? [],
       shortfalls: result?.liquidityShortfalls.length ?? 0, stopped: !!result?.stoppedAt });
   }, [draft, issues, sessionSettings, settingsProblem, setupMissing, interactive.available, interactive.baseline]);
 
@@ -951,10 +954,27 @@ export function PersonalFinanceApp() {
       return;
     }
     if (action.kind === "entity" && action.target.objectType) {
-      setEntityRepair({ objectType: action.target.objectType, objectId: action.target.id, field: action.target.field!, token: randomId() });
+      setEntityRepair({ objectType: action.target.objectType, objectId: action.target.id, field: action.target.field ?? "", token: randomId() });
       return;
     }
+    if (action.kind === "review") {
+      const logs = document.querySelector<HTMLButtonElement>(".error-log > button");
+      if (logs?.getAttribute("aria-expanded") === "false") logs.click();
+      else focusRepair(document.querySelector<HTMLElement>(".error-log > section"));
+      return;
+    }
+    if (!returnTo) returnControl.current = document.activeElement as HTMLElement | null;
     setReturnTo(previous => previous ?? { primary, subnav });
+    if (action.kind === "allocation") {
+      const kind = action.field === "purchaseAmount" ? "personal" : "payroll";
+      setContributionTarget({ kind, investmentId: action.investmentId });
+      navigate("Net Worth", "Investments & retirement");
+      requestAnimationFrame(() => {
+        const root = document.getElementById(kind + "-contributions");
+        focusRepair(root?.querySelector<HTMLElement>(`[data-financial-field="${action.field}"] :is(input,select)`) ?? root?.querySelector("select"));
+      });
+      return;
+    }
     if (action.kind === "setup") { openForecastSetup({ target: action.target, message: "" }); return; }
     const route = (owner: Primary, page: string, selector: string) => {
       navigate(owner, page);
@@ -974,7 +994,12 @@ export function PersonalFinanceApp() {
   const blocked = !interactive.available || setupChangesPending || ["error", "unsupported", "cancelled"].includes(interactive.baseline.lifecycle) ||
     (!interactive.baseline.pending && !!householdForecast && householdForecast.status !== "unavailable" && !!householdForecast.stoppedAt);
   const first = recovery[0];
-  const correction = first && blocked && <Correction priority issue={first} draft={draft} act={act} />;
+  const logContext = { status: interactive.baseline.lifecycle, stale: !!householdForecast && (interactive.baseline.stale || setupChangesPending),
+    request: interactive.available && !setupChangesPending ? interactive.baseline.requestId : undefined,
+    run: interactive.available && !setupChangesPending ? interactive.baseline.submittedRunId : undefined,
+    start: sessionSettings.simulationStart, end: sessionSettings.simulationEnd, cutoff: sessionSettings.dataCutoff };
+  const correction = first && blocked && <div className="priority-pane"><Correction priority issue={first} draft={draft} act={act} />
+    <ErrorLogs draft={draft} act={act} items={recovery} context={logContext} /></div>;
   const emptyOverview = primary === "Overview" && !householdForecast;
   const contextIdentity = sharedContextIdentity(draft, effectiveHouseholdExecution?.selectedRootScenarioId);
   return (
@@ -1061,9 +1086,9 @@ export function PersonalFinanceApp() {
         <button onClick={() => navigate("Settings", "Import / Export")}>Data Management</button>
       </nav>
       <div className="workspace">
-        <ForecastHelp key={replacementIdentity} draft={draft} act={act} items={recovery} blocked={blocked}
+        <ForecastHelp context={logContext} key={replacementIdentity} draft={draft} act={act} items={recovery} blocked={blocked}
           pending={interactive.baseline.pending} stale={!!householdForecast && (interactive.baseline.stale || setupChangesPending)}
-          technical={interactive.baseline.message ?? first?.evidence?.code ?? settingsProblem ?? issues[0]?.message}
+          technical={interactive.baseline.lifecycle === "error" ? interactive.baseline.message : first?.evidence?.code ?? settingsProblem}
           feedback={feedback} undo={undo && { summary: undo.summary, restore: () => {
             restoring.current = true;
             undo.restore();
@@ -1072,7 +1097,8 @@ export function PersonalFinanceApp() {
           back={returnTo && (() => {
             navigate(returnTo.primary, returnTo.subnav);
             setReturnTo(undefined);
-            requestAnimationFrame(() => focusRepair(document.getElementById("main-content")));
+            requestAnimationFrame(() => focusRepair(returnControl.current?.isConnected && returnControl.current.getClientRects().length
+              ? returnControl.current : document.getElementById("forecast-help")));
           })} />
         <nav className="subnav" aria-label={`${destination} sections`}>
           <p className="eyebrow">{destination}</p>
@@ -3629,10 +3655,11 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId }: 
     {character === "employer_401k" && <fieldset><legend>Optional full contingent reclassification</legend><p>These dates reclassify all then-current unvested value in this holding. Complex schedules and partial forfeiture are unsupported. A forfeiture date does not infer a salary end date; author the employment-income end separately.</p><label>Full vesting date<input type="date" value={vestDate} onChange={event => setVestDate(event.target.value)} /></label><label>Full contingent forfeiture date<input type="date" value={forfeitDate} onChange={event => setForfeitDate(event.target.value)} /></label></fieldset>}
     <FinancialSection title="Annual eligibility facts" open={!!investmentId}>{input("taxYear", "Payroll contribution year")}
       <AnnualFactsReview draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
+      <PayrollReadiness draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
     </FinancialSection>
     <label>When a contribution exceeds the limit<select aria-label="When a contribution exceeds the limit" value={excessPolicy} onChange={event => setExcessPolicy(event.target.value === "auto_cap" ? "auto_cap" : "reject")}><option value="reject">Stop and report the excess</option><option value="auto_cap">Reduce to the remaining allowance</option></select></label>
     <FieldHelp label="When a contribution exceeds the limit">Payroll excess policy chooses whether to reject an over-limit contribution or reduce it to the known remaining allowance. For example, if $100 remains and $150 is requested, reducing contributes $100. Missing eligibility facts still stay incomplete.</FieldHelp>
-    <button type="button" disabled={!investmentId || !incomeId || payrollInvalid || !characters.includes(character) || (!character.endsWith("_hsa") && !planKey)} onClick={() => {
+    <button type="button" disabled={!investmentId || !incomeId || payrollInvalid || !characters.includes(character) || (!character.endsWith("_hsa") && !planKey.trim())} onClick={() => {
       try { const investment = destinations.find(item => item.investment_id === investmentId)!;
         const existing = saved.plans.find(item => item.allocation.positionId === investmentId);
         setDraft(authorPayrollContributionPlan(draft, { primitiveId: typeof investment.contribution_model_id === "string" ? investment.contribution_model_id : randomId(), investmentId, incomeId, priority: Number(priority), character, calculation: kind === "fixed" ? { kind, amount } : kind === "percent" ? { kind, rate } : { kind, rate, compensationCapRate: capRate }, planKey, vestedFraction: character === "employer_401k" ? vested : "1", excessPolicy, ...(!character.endsWith("_hsa") ? { openingUnvestedQuantity: openingUnvested } : {}),

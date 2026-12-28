@@ -10,10 +10,6 @@ import { assertTaxBrackets, assertTaxMoney, immutableTaxData } from "./definitio
 const zero = (): Money => Money.zero(USD);
 const min = (a: Money, b: Money): Money => a.compare(b) < 0 ? a : b;
 const positive = (value: Money): Money => value.isNegative() ? zero() : value;
-function unsupported(message: string): never {
-  return failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: `Unsupported tax capability: ${message}`, entityType: "tax_calculation" });
-}
-
 /** Unrounded exact tax; bracket order is validated, never used as hidden precedence. */
 const bracketTax = (base: Money, brackets: readonly TaxBracket[]): Money => {
   if (brackets[0]!.baseTax !== undefined) {
@@ -75,8 +71,15 @@ const validateInput = (input: TaxCalculationInput): void => {
 /** Pure, scoped liability calculation: no recognition posting, funding, or state mutation. */
 export const applyTaxCoreRule = (resolved: ResolvedRule<"tax_core">, input: TaxCalculationInput): RuleApplication<TaxCoreResult> => {
   const rule = resolvedRuleValue(resolved, "tax_core");
+  const scope = { operation: "tax calculation", entityType: "tax_calculation", entityId: rule.id,
+    ruleId: rule.id, jurisdiction: rule.jurisdiction, effectiveFrom: rule.effectiveFrom,
+    effectiveUntil: rule.effectiveUntil, at: resolved.resolvedAt, taxYear: resolved.resolvedAt.slice(0, 4) };
+  function unsupported(requirement: string): never {
+    return failValidation({ ...scope, severity: "error", code: issueCodes.ruleInputInvalid,
+      message: `Unsupported tax capability: ${requirement}`, requirement });
+  }
   try { validateInput(input); }
-  catch (error) { failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: error instanceof Error ? error.message : "Invalid tax facts", entityType: "tax_calculation", entityId: rule.id }); }
+  catch (error) { failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: error instanceof Error ? error.message : "Invalid tax facts", ...scope, fieldPath: "tax facts" }); }
   if ((input.unsupportedConcepts?.length ?? 0) > 0) unsupported([...input.unsupportedConcepts!].sort().join(", "));
   if (rule.income === undefined && (input.explicitTaxableBase !== undefined || input.basicDeductionElection !== undefined)) unsupported("income-tax component missing");
   if (rule.payroll === undefined && input.employeeWages !== undefined) unsupported("employee payroll component missing");

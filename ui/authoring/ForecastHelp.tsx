@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
-import { AnnualFilingRepair } from "./FinancialFactEditors.js";
+import { ErrorLogs, RecordLinks, type LogContext } from "./ErrorLogs.js";
+import { AnnualRepair, AnnualFilingRepair } from "./FinancialFactEditors.js";
 import { groups, type RecoveryAction, type RecoveryIssue } from "./forecastRecovery.js";
 import type { LocalUndo } from "./localEdit.js";
 
@@ -10,6 +11,8 @@ type HelpProps = {
 };
 function actionLabel(action: RecoveryAction) {
   switch (action.kind) {
+    case "review": return "Review evidence";
+    case "allocation":
     case "entity": return "Fix this";
     case "paycheck": return "Review paycheck";
     case "people": return "Review household";
@@ -24,6 +27,7 @@ function actionLabel(action: RecoveryAction) {
   }
 }
 function RecoveryButton({ action, draft, act }: HelpProps & { action: RecoveryAction }) {
+  if (action.kind === "annual") return <AnnualRepair field={action.field} scope={action.scope} />;
   return action.kind === "filing" ? <AnnualFilingRepair draft={draft} personId={action.personId} year={action.year} /> :
     <button type="button" className="calm-action" onClick={() => act(action)}>{actionLabel(action)}</button>;
 }
@@ -31,11 +35,13 @@ export function Correction({ issue, draft, act, priority = false }: HelpProps & 
   return <div className={priority ? "calm-blocker" : "recovery-row"} role={priority ? "alert" : undefined} aria-label={priority ? "Priority correction" : undefined}>
     <p><strong>{issue.problem}</strong> {issue.remedy}</p>
     {issue.action && <RecoveryButton key={issue.action.kind} draft={draft} act={act} action={issue.action} />}
+    <RecordLinks draft={draft} act={act} evidence={issue.evidence} />
   </div>;
 }
 
-export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo, feedback, technical, back }: HelpProps & {
+export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo, feedback, technical, back, context }: HelpProps & {
   items: readonly RecoveryIssue[];
+  context: LogContext;
   stale: boolean;
   blocked: boolean;
   pending: boolean;
@@ -64,9 +70,10 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
     <div className="forecast-tools">
     <div id="forecast-help" tabIndex={-1} className={'forecast-help' + (blocked ? ' attention' : '')} aria-label="Forecast recovery" role="region">
       <span role="status" aria-atomic="true"><strong>{title}</strong>{stale && <span>Out of date — not current</span>}
-        {partial && !open && <span className="partial-reason">{partial.problem}</span>}
+        {partial && !open && <span className="partial-reason">{partial.problem} {partial.remedy}</span>}
       </span>
       {partial && !open && partial.action && <RecoveryButton draft={draft} act={act} action={partial.action} />}
+      {partial && !open && <RecordLinks draft={draft} act={act} evidence={partial.evidence} />}
       {first && <button type="button" aria-expanded={open} aria-controls="forecast-issues" onClick={() => {
         if (open) close();
         else setExpanded(true);
@@ -81,7 +88,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         {groups.map(group => {
           const rows = items.slice(0, limit).filter(item => item.group === group);
           return rows.length ? <section key={group}><h3>{group}</h3>
-            {rows.map((issue, index) => <Correction key={index} draft={draft} issue={issue} act={action => { if (action.kind !== "entity") close(); act(action); }} />)}
+            {rows.map((issue, index) => <Correction key={issue.key ?? index} draft={draft} issue={issue} act={act} />)}
           </section> : null;
         })}
         {items.length > limit && <button className="secondary" onClick={() => setLimit(count => count + 10)}>Show more issues</button>}
@@ -94,6 +101,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         </details>
       </>}
     </section>
+    {(open || partial) && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
     <div role="status" className="undo-feedback">{feedback}</div>
   </>;
 }

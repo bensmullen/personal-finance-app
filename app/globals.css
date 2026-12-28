@@ -724,3 +724,20 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
   .forecast-help [role=status] span { margin: 0; display: block; }
   .forecast-help button { flex: 0 1 auto; }
 }
+
+.error-log, .record-links, .record-group { min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-size: .875rem; line-height: 1.45; }
+.error-log > section { padding: 1rem; background: white; border: 1px solid var(--line); scroll-margin-top: 8rem; }
+.error-log article { border-top: 1px solid var(--line); padding-block: .5rem; }
+.error-log :is(p,h4) { margin-block: .35em; }
+.record-links { display: flex; flex-wrap: wrap; align-items: start; gap: .25rem .6rem; }
+.record-links :is(button,summary), .record-group > summary, .error-log :is(button,summary) {
+  cursor: pointer; min-height: 44px; background: transparent; border: none; color: #155f58; text-decoration: underline;
+  padding: .55rem .45rem; text-align: start; max-width: 100%; white-space: normal; overflow-wrap: anywhere;
+}
+.record-links details, .technical-fields, .calm-blocker > *, .recovery-row > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.error-log code { white-space: normal; overflow-wrap: anywhere; }
+.calm-blocker .calm-action, .recovery-row .calm-action { white-space: normal; max-width: 100%; }
+.workspace:has(#forecast-issues:not([hidden])) .priority-pane { display: none; }
+.priority-pane { min-width: 0; }
+.priority-pane .calm-blocker { margin-bottom: 0; }
+.workspace > .error-log { padding-inline: 1rem; }

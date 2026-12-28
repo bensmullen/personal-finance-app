@@ -3,7 +3,8 @@ import { isHouseholdCashAccount } from "../src/application/personalMvp.js";
 import { openingInvestmentAccountValues, displayUsdCents } from "../src/application/presentation.js";
 export { percentageToRate, rateToPercentage } from "../src/application/presentation.js";
 
-export interface DisplayDiagnostic {
+import type { FailureScope } from "../src/diagnostics/index.js";
+export interface DisplayDiagnostic extends FailureScope {
   readonly taxYear?: string;
   readonly code?: string;
   readonly message?: string;

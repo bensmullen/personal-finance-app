@@ -25,8 +25,8 @@ export interface PayrollContributionAllocation {
   readonly calculation: { readonly kind: "fixed"; readonly amount: Money } | { readonly kind: "percent"; readonly rate: string } | { readonly kind: "match"; readonly rate: string; readonly compensationCapRate: string };
   readonly vestedFraction: string;
 }
-const invalid = (message: string): never => failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "payroll_contribution" });
-const percent = (rate: string) => {
+import { contributionEvidence } from "./contributionEvidence.js";
+const percent = (rate: string, invalid: (message: string) => never) => {
   const value = decimal(rate);
   if (value.isNegative() || value.compare(decimal("1")) > 0) return invalid("Payroll percentage must be between zero and one");
   return value;
@@ -46,6 +46,16 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   readonly runContext?: import("./run.js").RunContext;
   readonly householdWage?: { readonly source: HouseholdWageSourceRef; readonly stream: WageStreamOriginal; readonly context: HouseholdBankEventContext; readonly period: Period };
 }) => {
+  const origin = (item: PayrollContributionAllocation) => ({ positionId: item.positionId, allocationId: item.id,
+    incomeId: input.incomeId, method: item.calculation.kind });
+  const invalid = (message: string, item?: PayrollContributionAllocation): never => failValidation({
+    severity: "error", code: issueCodes.ruleInputInvalid, message, entityType: "payroll_contribution",
+    at: input.at, requirement: message, ...(item
+      ? contributionEvidence(item.policy, item.accountId, input.at, origin(item))
+      : { entityId: input.incomeId, operation: "payroll", taxYear: input.at.slice(0, 4),
+        relatedIds: [...new Set([input.depositAccountId, ...(input.ownerId ? [input.ownerId] : []),
+          ...input.allocations.flatMap(a => [a.id, a.accountId, a.positionId, a.policy.personId])])] }),
+  });
   if (input.householdWage?.source.version === "household-wage-source/v2") input = { ...input, householdWage: {
     ...input.householdWage, source: selectHouseholdWageOccurrence(input.householdWage.source, input.at),
   } };
@@ -102,19 +112,19 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   const employers: PayrollContributionAllocation[] = [];
   for (const allocation of [...input.allocations].sort((a, b) => a.priority - b.priority)) {
     if (allocation.policy.character === "employer_401k" || allocation.policy.character === "employer_hsa") { employers.push(allocation); continue; }
-    if (!["traditional_401k", "roth_401k", "after_tax_401k", "employee_hsa"].includes(allocation.policy.character) || allocation.vestedFraction !== "1" || allocation.calculation.kind === "match") return invalid("Unsupported employee payroll contribution or vesting");
-    const requested = allocation.calculation.kind === "fixed" ? allocation.calculation.amount : input.gross.times(percent(allocation.calculation.rate)).round(rounding);
-    const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested);
-    if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at)); continue; }
+    if (!["traditional_401k", "roth_401k", "after_tax_401k", "employee_hsa"].includes(allocation.policy.character) || allocation.vestedFraction !== "1" || allocation.calculation.kind === "match") return invalid("Unsupported employee payroll contribution or vesting", allocation);
+    const requested = allocation.calculation.kind === "fixed" ? allocation.calculation.amount : input.gross.times(percent(allocation.calculation.rate, message => invalid(message, allocation))).round(rounding);
+    const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested, origin(allocation));
+    if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at, { ...origin(allocation), accountId: allocation.accountId })); continue; }
     appliedRuleIds.push(...decision.buckets.flatMap(bucket => [bucket.ruleId, ...(typeof bucket.facts.baseRuleId === "string" ? [domainId("tax-rule", bucket.facts.baseRuleId)] : [])]));
-    if (requested.isPositive() && decision.accepted.isZero() && allocation.policy.excessPolicy === "reject") return invalid("Employee payroll contribution exceeds statutory capacity");
+    if (requested.isPositive() && decision.accepted.isZero() && allocation.policy.excessPolicy === "reject") return invalid("Employee payroll contribution exceeds statutory capacity", allocation);
     if (decision.accepted.isZero()) continue;
     employee = employee.plus(decision.accepted);
-    if (employee.compare(input.gross) > 0) return invalid("Employee contributions exceed gross payroll cash compensation");
+    if (employee.compare(input.gross) > 0) return invalid("Employee contributions exceed gross payroll cash compensation", allocation);
     const position = candidate.positions[allocation.positionId];
-    if (!position || position.accountId !== allocation.accountId || !position.price.isPositive()) return invalid("Payroll destination requires an executable positive-price position");
+    if (!position || position.accountId !== allocation.accountId || !position.price.isPositive()) return invalid("Payroll destination requires an executable positive-price position", allocation);
     const quantity = new Quantity(decision.accepted.amount.dividedBy(position.price.amount, quantityRounding), position.quantity.unit);
-    if (!position.price.times(quantity.amount).round(rounding).equals(decision.accepted)) return invalid("Payroll units do not reconcile to principal");
+    if (!position.price.times(quantity.amount).round(rounding).equals(decision.accepted)) return invalid("Payroll units do not reconcile to principal", allocation);
     employeeLegs.push({ type: "asset", posting: "debit", entityId: allocation.positionId, amount: decision.accepted, quantity });
     candidate = recordContribution(candidate, allocation.policy, allocation.accountId, `${input.id}:${allocation.id}`, input.at, decision, input.incomeId);
     if (health !== undefined || fsa !== undefined) executedEmployeeContributions.push({ id: `${input.id}:${allocation.id}`,
@@ -204,14 +214,14 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
   for (const allocation of employers) {
     const calculation = allocation.calculation;
     const elective = matchedContributions.get(matchKey(allocation)) ?? Money.zero(input.gross.currency);
-    const eligible = calculation.kind === "match" ? input.gross.times(percent(calculation.compensationCapRate)).round(rounding) : input.gross;
+    const eligible = calculation.kind === "match" ? input.gross.times(percent(calculation.compensationCapRate, message => invalid(message, allocation))).round(rounding) : input.gross;
     const matched = elective.compare(eligible) < 0 ? elective : eligible;
-    const requested = calculation.kind === "fixed" ? calculation.amount : (calculation.kind === "match" ? matched : input.gross).times(percent(calculation.rate)).round(rounding);
+    const requested = calculation.kind === "fixed" ? calculation.amount : (calculation.kind === "match" ? matched : input.gross).times(percent(calculation.rate, message => invalid(message, allocation))).round(rounding);
     if (!requested.isPositive()) continue;
-    const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested);
-    if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at)); continue; }
+    const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested, origin(allocation));
+    if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at, { ...origin(allocation), accountId: allocation.accountId })); continue; }
     if (decision.accepted.isZero() && allocation.policy.excessPolicy === "auto_cap") continue;
-    const posted = employerContributionCandidate(candidate, { id: `${input.id}:${allocation.id}`, at: input.at, accountId: allocation.accountId, positionId: allocation.positionId, requested, vestedFraction: allocation.vestedFraction, policy: allocation.policy, quantityRounding });
+    const posted = employerContributionCandidate(candidate, { origin: origin(allocation), id: `${input.id}:${allocation.id}`, at: input.at, accountId: allocation.accountId, positionId: allocation.positionId, requested, vestedFraction: allocation.vestedFraction, policy: allocation.policy, quantityRounding });
     candidate = posted.state; transactions.push(posted.transaction);
   }
   const withholdingEvidence: PayrollWithholdingEvidence | undefined = elections.length === 0 && health === undefined && fsa === undefined ? undefined : {

@@ -53,7 +53,7 @@ export const resolveTaxCoreRule = (
   validateRuleCatalog(catalog);
   if (!["single", "married_joint", "married_separate", "head_of_household", "qualifying_surviving_spouse"].includes(filingStatus)
     || !Array.isArray(facts.residenceJurisdictions) || !Array.isArray(facts.workJurisdictions)) {
-    failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Tax selection requires explicit filing status, residence and work jurisdictions", entityType: "rule_binding" });
+    failValidation({ severity: "error", code: issueCodes.ruleInputInvalid, message: "Tax selection requires explicit filing status, residence and work jurisdictions", entityType: "rule_binding", operation: "tax selection", jurisdiction, at, taxYear: at.slice(0, 4) });
   }
   const candidates = catalog.filter((rule): rule is TaxCoreRule => rule.kind === "tax_core" && rule.jurisdiction === jurisdiction
     && (rule.filingStatus === "all" || rule.filingStatus === filingStatus)
@@ -63,8 +63,8 @@ export const resolveTaxCoreRule = (
       const fact = facts[condition.fact];
       return fact !== undefined && fact === condition.equals;
     }));
-  if (candidates.length === 0) failValidation({ severity: "error", code: issueCodes.ruleNotActive, message: `Unsupported tax coverage for ${jurisdiction}/${filingStatus} with supplied jurisdiction facts`, entityType: "rule_binding" });
+  if (candidates.length === 0) failValidation({ severity: "error", code: issueCodes.ruleNotActive, message: `Unsupported tax coverage for ${jurisdiction}/${filingStatus} with supplied jurisdiction facts`, entityType: "rule_binding", operation: "tax selection", jurisdiction, at, taxYear: at.slice(0, 4) });
   const targets = new Set(candidates.map((rule) => rule.target.targetId));
-  if (targets.size !== 1) failValidation({ severity: "error", code: issueCodes.ruleDefinitionInvalid, message: "A tax jurisdiction must have one stable catalog target identity", entityType: "rule_binding" });
+  if (targets.size !== 1) failValidation({ severity: "error", code: issueCodes.ruleDefinitionInvalid, message: "A tax jurisdiction must have one stable catalog target identity", entityType: "rule_binding", operation: "tax selection", jurisdiction, at, taxYear: at.slice(0, 4) });
   return resolveEffectiveRule(catalog, candidates.map((rule) => rule.id), "tax_core", candidates[0]!.target, at);
 };

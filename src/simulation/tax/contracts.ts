@@ -134,7 +134,10 @@ export interface HouseholdTaxInput {
   readonly settlements?: readonly TaxSettlementInstruction[];
   readonly diagnostics: readonly TaxCapabilityDiagnostic[];
 }
-export interface TaxCapabilityDiagnostic {
+import type { FailureScope } from "../../diagnostics/index.js";
+export interface TaxCapabilityDiagnostic extends FailureScope {
+  readonly relatedIds?: readonly string[];
+  readonly fieldPath?: string;
   readonly projectedLaw?: ProjectedTaxLawQualification;
   readonly taxYear?: string;
   readonly severity: "warning";

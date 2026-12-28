@@ -257,6 +257,7 @@ export class EvidenceController {
 }
 export type ForecastSubmission = ForecastWorkerRequest extends infer R ? R extends ForecastWorkerRequest ? Omit<R, "requestId"> : never : never;
 export interface ForecastView extends ForecastState<ForecastWorkerResult> {
+  readonly submittedRunId?: string | undefined;
   readonly latestResult?: ForecastWorkerResult | undefined;
   readonly resultModel?: ForecastWorkerRequest["model"] | undefined;
   readonly resultRequest?: ForecastWorkerRequest["request"] | undefined;
@@ -312,7 +313,7 @@ export class ForecastController {
     this.#stop();
     const requestId = ++this.#sequence;
     const message = { ...input, requestId } as ForecastWorkerRequest;
-    this.#publish({ ...pendingForecastState(this.#state, requestId, input.fingerprint), latestResult: undefined, cacheState: undefined, performanceContext: undefined });
+    this.#publish({ ...pendingForecastState(this.#state, requestId, input.fingerprint), submittedRunId: input.request.runIdentity, latestResult: undefined, cacheState: undefined, performanceContext: undefined });
     const run = () => {
       this.#timer = undefined;
       if (!isCurrentForecastResponse(this.#state, message)) return;

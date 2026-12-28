@@ -6,6 +6,7 @@ import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { FieldShell, captureEditorReturn, focusRepair } from "./FieldShell.js";
 import { financialField, fieldProblem } from "./fieldContract.js";
 import { referenceLabel, objectEntries } from "../entityPresentation.js";
+import { payrollPrerequisites } from "../../src/application/contributionYearFacts.js";
 import { authoringFailure } from "./contributionChoices.js";
 const OwnerEditor = createContext<(field: AnnualField, scope: FactScope) => void>(() => {});
 const OpeningReference = createContext<string | undefined>(undefined);
@@ -20,6 +21,12 @@ const choices: Partial<Record<AnnualField, readonly string[]>> = {
 };
 const filingLabels: Readonly<Record<string, string>> = { single: "Single", married_joint: "Married filing jointly", married_separate: "Married filing separately", head_of_household: "Head of household", qualifying_surviving_spouse: "Qualifying surviving spouse" };
 const factLabel = (field: AnnualField, value: unknown) => field === "filingStatus" ? filingLabels[String(value)] ?? "Status needs correction" : typeof value === "boolean" ? value ? "Yes" : "No" : String(value);
+export function AnnualRepair({ field, scope }: { field: AnnualField; scope: FactScope }) {
+  const open = useContext(OwnerEditor);
+  return <button type="button" className="calm-action" onClick={() => open(field, scope)}>
+    Review {scope.taxYear} {financialField(annualFieldOwners[field].fieldKey).label.toLowerCase()}{scope.sponsorId && ` · ${scope.sponsorId}`}
+  </button>;
+}
 export function AnnualFilingRepair({ draft, personId, year }: { draft: PersonalDraft; personId: string; year: string }) {
   const open = useContext(OwnerEditor);
   const person = objectEntries(draft, "Person").find(item => item.person_id === personId);
@@ -111,4 +118,28 @@ export function AnnualFactsOwner({ draft, owner }: { draft: PersonalDraft; owner
       return <div key={field}><dt>{meta.label}</dt><dd>{resolved.status === "true_conflict" ? "Conflicting sources" : resolved.value === undefined ? "Not established" : factLabel(field, resolved.value)}{resolved.status === "assumed" && <small>Confirmed annual assumption</small>} <button type="button" disabled={!scope.personId || !year || Number(year) < 2026 || !!annualFieldOwners[field].sponsor && !sponsorId} onClick={() => open(field, scope)}>Review {meta.label.toLowerCase()}</button></dd></div>;
     })}</dl>
   </details>;
+}
+
+
+export function PayrollReadiness({ draft, character, scope }: { draft: PersonalDraft; character: string; scope: FactScope }) {
+  const read = useAuthoredAnnualFacts(draft);
+  if (!scope.personId || !Number.isInteger(scope.taxYear) || scope.taxYear < 2026 || scope.taxYear > 9998 ||
+    (!character.endsWith("_hsa") && !scope.sponsorId?.trim())) return null;
+  try {
+    const facts = read(character, scope);
+    const issues = payrollPrerequisites(character, facts);
+    return <>{issues.map(reason => {
+      const field = reason === "PLAN_COMPENSATION_REQUIRED" ? "eligiblePlanCompensation" :
+        reason === "ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED" ? facts.planHasRoth ? "priorYearSponsorWages" : "planHasRoth" :
+        reason === "HSA_FULL_YEAR_ELIGIBILITY_AND_COVERAGE_REQUIRED" ? facts.hsaFullYearEligible ? "hsaCoverage" : "hsaFullYearEligible" :
+        reason.startsWith("HSA_FAMILY_ALLOCATION") ? "hsaFamilyAllocation" : undefined;
+      if (reason === "CONTRIBUTION_LAW_YEAR_UNAVAILABLE") return <p key={reason}>The {scope.taxYear} limit requires a supported forecast law selection. Check projected law in Current Plan.</p>;
+      return <div className="repair-summary" role="note" key={reason}>
+        <p>{scope.taxYear} · {authoringFailure(new Error(reason))}</p>
+        {field && <AnnualRepair field={field} scope={scope} />}
+      </div>;
+    })}</>;
+  } catch (error) {
+    return <p role="note">{authoringFailure(error)}</p>;
+  }
 }
