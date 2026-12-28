@@ -1,7 +1,7 @@
 import { GOLDEN_HOUSEHOLD_IDS } from "../src/application/goldenHousehold.js";
 import { expect, test } from "vitest";
 import { createFlagshipHouseholdDraft, patchPersonalObject, validatePersonalDraft, sessionSettingsFromHorizon } from "../src/application/personalMvp.js";
-import { forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
+import { explain, forecastRecovery, type RecoveryInput } from "../ui/authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo } from "../ui/authoring/localEdit.js";
 import { normalizePersonalInput } from "../src/application/forecastSetup.js";
 
@@ -91,6 +91,7 @@ test("an exact annual repair never substitutes a different person, sponsor or ye
     ({ kind: "annual", field: "eligiblePlanCompensation", scope: { personId: d.personId, householdId: d.householdId, sponsorId, taxYear } })));
   const ambiguous = { ...draft, objects: { ...draft.objects, Person: [...draft.objects.Person!, ...draft.objects.Person!] } };
   for (const model of [ambiguous, { ...draft, objects: { ...draft.objects, Person: [] } }]) {
+    expect(explain(d,model,true).action?.kind).toBe("import");
     expect(forecastRecovery({ ...base, draft: model, diagnostics: [d] })[0]?.action?.kind).toBe("import");
   }
 });

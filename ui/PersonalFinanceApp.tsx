@@ -1,10 +1,12 @@
 "use client";
 
 import { zodResolver } from "@hookform/resolvers/zod";
+import { ImportFailures } from "./authoring/ImportFailures.js";
+import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
 import { ErrorLogs, RecordLink, TechnicalFields } from "./authoring/ErrorLogs.js";
-import { ForecastHelp, Correction } from "./authoring/ForecastHelp.js";
-import { forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
+import { ForecastHelp, Correction, RecoveryButton } from "./authoring/ForecastHelp.js";
+import { diagnosticIdentity, explain, forecastRecovery, membershipIssue, settingsTarget, type RecoveryAction } from "./authoring/forecastRecovery.js";
 import { scalarUndo, sessionUndo, type LocalUndo } from "./authoring/localEdit.js";
 import { canonicalId, resolveHouseholdScope, ownerInScope } from "../src/application/compiler/shared.js";
 import { CashChartDetails, CalmAction, CalmDisclosure, CalmMetric, CalmPageHeader, CalmPanel, ContextDisclosure, SharedContextRibbon, ResponsiveContextActions, StatusIndicator, forecastContextLabel, ForecastChartPending } from "./calm/CalmPresentation.js";
@@ -141,6 +143,7 @@ import type { ForecastView } from "./forecast/controller.js";
 
 type FinancialExplanation = ReturnType<typeof resolveHouseholdExplanation>;
 const FinancialResultModels = createContext<{ model?: PersonalDraft; baseline?: ForecastView; comparison?: ForecastView;
+  act?: (action: RecoveryAction) => void;
   setupChangesPending?: boolean;
   reviewTarget?: (target: DiagnosticTarget) => void; reviewMortgageFunding?: (liabilityId: string) => void; importCorrection?: () => void;
   reviewContributions?: (investmentId?: string, kind?: "personal" | "payroll") => void;
@@ -396,6 +399,8 @@ export function PersonalFinanceApp() {
   }));
   const [fileReport, setFileReport] =
     useState<ReturnType<typeof validatePersonalModelJson>>();
+  const fileSelection = useRef(0);
+  const [fileFailure, setFileFailure] = useState("");
   const [pendingJson, setPendingJson] = useState("");
   const [notice, setNotice] = useState("");
   const [persistenceMode, setPersistenceMode] = useState<
@@ -628,7 +633,7 @@ export function PersonalFinanceApp() {
       }
       if (result.status === "recovery_required") {
         setNotice(
-          "Saved data is protected. Export its backup or delete it before saving this model.",
+          "Saved data is protected. Export its backup before saving this model.",
         );
         setSavedState(result.savedState);
         return;
@@ -927,24 +932,41 @@ export function PersonalFinanceApp() {
     setNotice("Model exported to a local file");
   };
   const readImport = async (file: File) => {
-    const json = await file.text();
-    setPendingJson(json);
-    setFileReport(validatePersonalModelJson(json));
+    const request = ++fileSelection.current;
+    setFileFailure("");
+    setPendingJson("");
+    setFileReport(undefined);
+    try {
+      const json = await file.text();
+      if (request !== fileSelection.current) return;
+      const report = validatePersonalModelJson(json);
+      setPendingJson(json);
+      setFileReport(report);
+    } catch {
+      if (request === fileSelection.current) setFileFailure("The browser could not read or inspect the selected file. Choose a readable local export.");
+    }
   };
   const importModel = () => {
-    replaceCanonicalModel(
-      importPersonalModelJson(pendingJson),
-      "Model imported into this session",
-    );
-    setFileReport(undefined);
+    try {
+      const next = importPersonalModelJson(pendingJson);
+      replaceCanonicalModel(next, "Model imported into this session");
+      setFileReport(undefined);
+      setPendingJson("");
+      setFileFailure("");
+    } catch {
+      setFileFailure("The inspected file failed model admission. Keep the open model and choose a corrected export.");
+    }
   };
   const migrate = () => {
-    const migrated = migratePersonalModelVersion(pendingJson);
-    setPendingJson(migrated);
-    setFileReport(validatePersonalModelJson(migrated));
-    setNotice(
-      "Migration prepared. Review compatibility, then import explicitly.",
-    );
+    try {
+      const migrated = migratePersonalModelVersion(pendingJson);
+      setPendingJson(migrated);
+      setFileReport(validatePersonalModelJson(migrated));
+      setFileFailure("");
+      setNotice("Migration prepared. Review compatibility, then import explicitly.");
+    } catch {
+      setFileFailure("The version conversion did not finish. Keep the original file and request a current export.");
+    }
   };
 
   const act = (action: RecoveryAction) => {
@@ -958,9 +980,10 @@ export function PersonalFinanceApp() {
       return;
     }
     if (action.kind === "review") {
-      const logs = document.querySelector<HTMLButtonElement>(".error-log > button");
+      const logs = document.activeElement?.closest(".capability, .priority-pane, .forecast-help")?.querySelector<HTMLButtonElement>(".error-log > button")
+        ?? document.querySelector<HTMLButtonElement>(".workspace > .error-log > button, .priority-pane .error-log > button");
       if (logs?.getAttribute("aria-expanded") === "false") logs.click();
-      else focusRepair(document.querySelector<HTMLElement>(".error-log > section"));
+      else focusRepair(logs?.parentElement?.querySelector<HTMLElement>("section"));
       return;
     }
     if (!returnTo) returnControl.current = document.activeElement as HTMLElement | null;
@@ -1004,7 +1027,7 @@ export function PersonalFinanceApp() {
   const contextIdentity = sharedContextIdentity(draft, effectiveHouseholdExecution?.selectedRootScenarioId);
   return (
     <FinancialFactEditors draft={draft} setDraft={updateCanonicalModel} openingReference={sessionSettings.asOf || sessionSettings.simulationStart}>
-    <FinancialResultModels.Provider value={{ model: draft, baseline: interactive.baseline, comparison: interactive.comparison, explanations, setupChangesPending,
+    <FinancialResultModels.Provider value={{ act, model: draft, baseline: interactive.baseline, comparison: interactive.comparison, explanations, setupChangesPending,
       reviewInsurance: policyId => { if (primary === "Money" && subnav === "Cash Flow") setCashReturn(true); setInsuranceTarget(policyId); navigate("Money"); setSubnav("Insurance & coverage"); requestAnimationFrame(() => focusRepair(document.querySelector<HTMLElement>('[data-authoring-scope="term-life-policy"] select'))); },
       reviewContributions: (investmentId, kind) => {
         if (primary === "Money" && subnav === "Cash Flow") setCashReturn(true);
@@ -1152,17 +1175,18 @@ export function PersonalFinanceApp() {
             <ul>{Array.from(new Map(issues.map(issue => [`${issue.objectType}:${issue.objectId}:${issue.field}`, issue])).values()).map((issue, index) => {
               const presentation = issue.field ? financialFieldOrUndefined(issue.field, issue.objectType) : undefined;
               const type = issue.objectType;
-              const item = type ? objectEntries(draft, type).find(value => objectId(type, value) === issue.objectId) : undefined;
+              const item = type && issue.objectId && exactDiagnosticTargets(draft,issue.objectId).length === 1
+                ? objectEntries(draft, type).find(value => objectId(type, value) === issue.objectId) : undefined;
               const name = type && item ? objectLabel(type, item) : "Saved plan";
               const repairable = type && item && issue.field && canRepairEntityField(type, issue.field, Object.entries(metadata[type].fields).find(([name]) => name === issue.field)?.[1], item[issue.field], draft);
-              return <li key={index}>{name} · {presentation?.label ?? "Recorded relationship"}: {repairable ? "Review this fact before relying on the forecast." : "This recorded fact needs correction. Import corrected records; it cannot be edited here."}
+              return <li key={index}>{name} · {presentation?.label ?? "Recorded relationship"}: {repairable ? issue.message + ". Correct this value." : "This recorded fact needs correction. Import corrected records; it cannot be edited here."}
                 {!repairable && <button onClick={() => { navigate("Settings"); setSubnav("Import / Export"); }}>Import corrected records</button>}
                 {repairable && presentation && type && issue.objectId && <button onClick={() => {
                   setEntityRepair({ objectType: type, objectId: issue.objectId!, field: issue.field!, token: randomId() });
                 }}>Review {presentation.label.toLowerCase()}</button>}
               </li>;
             })}</ul>
-            <details><summary>Technical saved-fact details</summary><pre>{JSON.stringify(issues, null, 2)}</pre></details>
+            <ErrorLogs draft={draft} act={act} items={recovery.filter(row => row.evidence?.operation === "Saved model validation")} context={{operation: "Saved model validation"}} />
           </section>}
           </details>
           {["Overview", "What If?", "Compare Plans", "Cash Flow"].includes(primary === "Overview" ? primary : subnav) && planningRequests(draft).length > 0 &&
@@ -1182,9 +1206,12 @@ export function PersonalFinanceApp() {
             </details>}
           {primary === "Plan" && subnav === "Compare Plans" && <ForecastStatus label="Household comparison" state={interactive.comparison} />}
 
+          {persistenceError && <LocalFailure operation="Browser storage" problem={persistenceError}
+            action="Export current model" repair={exportModel} />}
           {notice && (
             <div className="notice" role="status">
               <span>{notice}</span>
+              {notice.startsWith("Saved data is protected") && <button type="button" onClick={exportSavedBackup}>Back up protected data</button>}
               <button aria-label="Dismiss" onClick={() => setNotice("")}>
                 ×
               </button>
@@ -1276,7 +1303,7 @@ export function PersonalFinanceApp() {
                 forecast={forecast}
                 error={runSettingsError}
               />
-              <StandaloneStatus view={standalone.view} cancel={() => standalone.controller.cancel()} />
+              <StandaloneStatus retry={() => runForecast("liabilities")} view={standalone.view} cancel={() => standalone.controller.cancel()} />
             </div>
           )}
           {primary === "Plan" && subnav === "Current Plan" && (
@@ -1339,7 +1366,7 @@ export function PersonalFinanceApp() {
               <summary>Expert standalone forecasts</summary>
               <p>Inspect a supported scope independently. These results are separate from the reconciled household outlook.</p>
               <section aria-label="Standalone forecast drill-down">
-                <StandaloneStatus view={standalone.view} cancel={() => standalone.controller.cancel()} />
+                <StandaloneStatus retry={() => runForecast(forecastScope)} view={standalone.view} cancel={() => standalone.controller.cancel()} />
                 <Plan
                   forecastScope={forecastScope}
                   setScope={setForecastScope}
@@ -1381,7 +1408,7 @@ export function PersonalFinanceApp() {
           )}
           {primary === "Settings" && subnav === "Import / Export" && (
             <Portability
-              report={fileReport}
+              fileFailure={fileFailure} report={fileReport}
               fileRef={fileRef}
               readImport={readImport}
               importModel={importModel}
@@ -1668,6 +1695,9 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
   // established Income-field repair action without calling the whole run unsupported.
   const repairablePayroll = state.lifecycle === "incomplete" && firstDiagnostic?.entityType === "tax_capability" && "category" in firstDiagnostic && firstDiagnostic.category === "payroll_source_unsupported";
   const summary = firstDiagnostic && diagnosticSummary(firstDiagnostic, diagnosticModel);
+  const { act } = useContext(FinancialResultModels);
+  const scoped = firstDiagnostic && diagnosticModel && (firstDiagnostic.code === "RULE_INPUT_INVALID" || firstDiagnostic.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED")
+    ? explain(firstDiagnostic, diagnosticModel, blocked) : undefined;
   const content = <>
     <strong>{label} · {state.pending ? "Running" : state.lifecycle === "error" ? "Failed" : state.stale || setupChanged ? "Update needed" : state.lifecycle === "completed" ? "Ready" : state.lifecycle === "incomplete" ? "Partially modeled" : state.lifecycle === "unsupported" ? "Unsupported" : state.lifecycle === "idle" ? "Needs setup" : forecastContextLabel(state)}</strong>
     {state.pending && (ribbon ? <span>{state.lastGoodResult ? "Recalculating" : "Running"} {compact ? "your forecast" : "deterministic forecast"}…</span> : <ForecastProgress pending retained={!!state.lastGoodResult} />)}
@@ -1679,8 +1709,9 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
     {blocked && !summary && <span>Review the guidance below, correct the supported setup or import a supported model, then Update forecast.</span>}
     {state.message && !ribbon && !(blocked && summary) && (!compact || state.lifecycle === "error") && <span>{friendlyText(state.message)}</span>}
     {firstDiagnostic && summary && !state.pending && (!compact || blocked) && <div className="forecast-primary-guidance">
-      <p>{summary.problem}</p>
-      {(blocked || repairablePayroll) && <>
+      {scoped && firstDiagnostic && act && diagnosticModel ? <Correction draft={diagnosticModel} act={act} issue={{ ...scoped, evidence: firstDiagnostic }} />
+        : <p>{summary.problem}</p>}
+      {!scoped && (blocked || repairablePayroll) && <>
         <p>{summary.remedy}</p>
         {firstDiagnostic.code === "MORTGAGE_REFINANCE_UNSUPPORTED"
           ? <button type="button" onClick={reviewMortgageOperations}>Review saved refinance</button>
@@ -1690,11 +1721,11 @@ function ForecastStatus({ label, state, compact = false, setupChanged = false, u
     </div>}
     {diagnostics.length > 0 && <details className="forecast-guidance"><summary>Review forecast limitations</summary><DiagnosticList diagnostics={diagnostics} model={diagnosticModel} /></details>}
     <details><summary>Technical forecast details</summary>
-      {compact && state.message && <p>{friendlyText(state.message)}</p>}
+      {compact && state.lifecycle === "error" && state.message && <p>{friendlyText(state.message)}</p>}
       <dl><dt>Lifecycle</dt><dd>{state.lifecycle}</dd><dt>Request</dt><dd>{state.requestId ?? "Not submitted"}</dd>
         <dt>Cache</dt><dd>{state.cacheState ?? "Not applicable"}</dd>
-        <dt>Requested fingerprint</dt><dd>{state.fingerprint ?? "Not submitted"}</dd>
-        <dt>Result source fingerprint</dt><dd>{state.resultFingerprint ?? "No result"}</dd>
+        <dt>Requested run</dt><dd>{state.submittedRunId ?? "Not submitted"}</dd>
+        <dt>Result matches request</dt><dd>{!state.resultFingerprint ? "No result" : state.fingerprint === state.resultFingerprint ? "Yes" : "No"}</dd>
         <dt>Result run window (exclusive end)</dt><dd>{state.resultRequest?.compiler.cashFlow?.simulationStart ?? "Unavailable"} → {state.resultRequest?.compiler.cashFlow?.simulationEnd ?? "Unavailable"}</dd>
         {state.message && !state.latestResult?.diagnostics?.length && <><dt>Original diagnostic</dt><dd>{state.message}</dd></>}
       </dl>
@@ -2053,12 +2084,13 @@ function NetWorthOverview({
     </>
   );
 }
-function StandaloneStatus({ view, cancel }: { view: import("./forecast/controller.js").StandaloneView; cancel: () => void }) {
+function StandaloneStatus({ view, cancel, retry }: { retry: () => void; view: import("./forecast/controller.js").StandaloneView; cancel: () => void }) {
   return <section aria-label="Standalone calculation status" aria-busy={view.pending} data-state={view.pending ? "running" : view.error ? "error" : view.cancelled ? "cancelled" : view.stale ? "stale" : view.result?.status ?? "idle"}>
     {view.pending && <><ForecastProgress pending label="Calculating standalone forecast in a worker…" /><button onClick={cancel}>Cancel standalone forecast</button></>}
     {view.stale && <p role="status">The retained standalone result is out of date. Run the forecast to refresh it.</p>}
     {view.cancelled && <p role="status">Standalone forecast cancelled. Run the forecast to try again.</p>}
-    {view.error && <p role="alert">{view.error}</p>}
+    {view.error && <LocalFailure operation={`Standalone ${view.scope?.replaceAll("_"," ") ?? "forecast"}`} problem={view.error}
+      reference={`Request ${view.requestId}`} action="Retry standalone forecast" repair={retry} />}
     {view.durationMs !== undefined && !view.pending && !view.stale && <details><summary>Standalone execution timing</summary><p>Worker calculation: {Math.round(view.durationMs)} ms</p></details>}
   </section>;
 }
@@ -2404,7 +2436,7 @@ function PaycheckAuthoring({ draft, setDraft }: { draft: PersonalDraft; setDraft
         calculation: method === "fixed" ? { kind: "fixed", amount } : { kind: "percent_gross", rate: percentageToRate(amount) } }); setDraft(next); setConfirmed(false); setError(""); setEditing(undefined);
       } catch (failure) { setError(failure instanceof Error ? failure.message : "Review paycheck evidence."); }
     }}>Save accepted paycheck evidence</button>
-    {(error || saved.error) && <p role="alert">{error || saved.error}</p>}
+    {(error || saved.error) && <EditorFailure operation="Paycheck withholding" problem={error || saved.error} action="Review paycheck" />}
     <ul>{saved.plans.map(plan => <li key={plan.id}>{referenceLabel(draft, "Income", plan.incomeId)} · {plan.jurisdiction} · {plan.calculation.kind === "fixed" ? `${plan.calculation.amount.amount.toString()} USD` : `${rateToPercentage(plan.calculation.rate)}% of gross`} · {referenceLabel(draft, "Account", String(plan.depositAccountId))} · {plan.start.slice(0, 10)} → {plan.end?.slice(0, 10) ?? "open"}. Source: {plan.provenance} <button type="button" onClick={() => { setEditing(plan.id); setIncomeId(plan.incomeId); setAccountId(String(plan.depositAccountId)); setJurisdiction(plan.jurisdiction); setStart(plan.start.slice(0, 10)); setEnd(plan.end?.slice(0, 10) ?? ""); setMethod(plan.calculation.kind); setAmount(plan.calculation.kind === "fixed" ? plan.calculation.amount.amount.toString() : rateToPercentage(plan.calculation.rate)); setProvenance(plan.provenance); setConfirmed(false); }}>Review or edit paycheck evidence</button></li>)}</ul>
   </section>;
 }
@@ -3394,7 +3426,7 @@ function PlanHorizonSettings({ draft, settings, setSettings, setDraft, retiremen
     <label>Current plan end<input aria-label="Current plan end" type="date" value={end} readOnly={!setDraft} onChange={event => setEnd(event.target.value)} /></label>
     {setDraft ? <button disabled={!!proposedProblem} onClick={() => { try { setDraft(replaceCurrentPlanHorizon(draft, randomId(), start, end, { start: settings.simulationStart, end: settings.simulationEnd }, retirementDates)); setError(""); } catch (error) { setError(error instanceof Error ? error.message : "Plan dates could not be applied."); } }}>Apply Current Plan dates</button> : <p>Change plan dates under Plan → Current Plan.</p>}
     <p>Extending your plan makes a longer simulation window available. Simulation end remains your choice.</p>
-    {error && <p role="alert">{error}</p>}
+    {error && <EditorFailure operation="Current Plan" problem={error} action="Review plan dates" />}
     <p>Available simulation range: {String(plan?.start_date)} → {String(plan?.end_date)} (exclusive end).</p>
     {setSettings && <><label>Simulation start<input aria-label="Simulation start" type="date" min={String(plan?.start_date ?? "")} max={String(plan?.end_date ?? "")} value={settings.simulationStart} onChange={event => setSettings(prior => ({ ...prior, simulationStart: event.target.value }))} /></label>
       <label>Simulation end<input aria-label="Simulation end" type="date" min={settings.simulationStart} max={String(plan?.end_date ?? "")} value={settings.simulationEnd} onChange={event => setSettings(prior => ({ ...prior, simulationEnd: event.target.value }))} /></label></>}
@@ -3418,7 +3450,8 @@ function DiagnosticList({
   fallback?: string;
   model?: PersonalDraft;
 }) {
-  const currentModel = useContext(FinancialResultModels).model;
+  const { model: currentModel, act } = useContext(FinancialResultModels);
+  const draft = model ?? currentModel;
   const performanceScope = useContext(BrowserPerformanceScope);
   const groups = useMemo(() => {
     const started = browserNow();
@@ -3428,35 +3461,36 @@ function DiagnosticList({
       if (performanceScope?.active && started !== undefined && ended !== undefined) recordBrowserDuration("ui.diagnostic_grouping", ended - started, performanceScope.context);
     }
   }, [diagnostics, performanceScope?.context.runId]);
-  const summaries = useMemo(() => [...new Map(groups.map(group => [forecastDiagnosticMessage(group.diagnostic, model ?? currentModel), group])).entries()], [groups, model, currentModel]);
+  // Preserve each operation and record even when several share explanatory copy.
+  const items = useMemo(() => {
+    if (!draft) return [];
+    const unique = new Map<string, (typeof groups)[number]["diagnostic"]>();
+    for (const item of diagnostics) unique.set(diagnosticIdentity(item), item);
+    return [...unique].map(([key, evidence]) => ({ ...explain(evidence, draft, true), evidence, key }));
+  }, [diagnostics, draft]);
+  const render = (row: typeof items[number], index: number) => {
+    const d = row.evidence;
+    const scoped = d.code === "RULE_INPUT_INVALID" || d.code === "PAYROLL_CONTRIBUTION_UNSUPPORTED";
+    const summary = scoped ? row : diagnosticSummary(d,draft);
+    return <section key={row.key} data-diagnostic-root={index}>
+      <p>{summary.problem}</p><p>{summary.remedy}</p>
+      {draft && act && row.action && row.action.kind !== "entity" && <RecoveryButton draft={draft} act={act} action={row.action} />}
+      {draft && <DiagnosticReferences targets={diagnosticTargets(draft,d)} />}
+    </section>;
+  };
   return (
     <div className="capability">
       <strong>{diagnostics.length > 0 && diagnostics.every(item => item.entityType === "tax_capability") ? "Partially modeled · tax limitations" : "Forecast needs attention"}</strong>
-      {diagnostics.length === 0 ? (
-        <p>The forecast is unavailable. Review the original explanation in Technical diagnostic details; no more specific editor remedy is available.</p>
-      ) : (
-        summaries.slice(0, 1).map(([_message, group]) => (
-          <div key={group.key} data-diagnostic-root={group.key}>
-            <p>{diagnosticSummary(group.diagnostic, model ?? currentModel).problem}</p>
-            <p>{diagnosticSummary(group.diagnostic, model ?? currentModel).remedy}</p>
-            {(model ?? currentModel) && group.diagnostic.category?.startsWith("filing_status") && group.diagnostic.entityId && group.diagnostic.taxYear && <AnnualFilingRepair draft={(model ?? currentModel)!} personId={group.diagnostic.entityId} year={group.diagnostic.taxYear} />}
-            {(group.diagnostic.category === "payment_funding" || group.diagnostic.category === "settlement_timing") && <ForecastSetupLink target="taxSetup" />}
-            {(model ?? currentModel) && <DiagnosticReferences targets={diagnosticTargets((model ?? currentModel)!, group.diagnostic)} />}
-          </div>
-        ))
-      )}
-      {summaries.length > 1 && <details><summary>Review {summaries.length - 1} more scoped limitations</summary>{summaries.slice(1).map(([_message, group]) => <section key={group.key} data-diagnostic-root={group.key}>
-        <p>{diagnosticSummary(group.diagnostic, model ?? currentModel).problem}</p><p>{diagnosticSummary(group.diagnostic, model ?? currentModel).remedy}</p>
-        {(model ?? currentModel) && group.diagnostic.category?.startsWith("filing_status") && group.diagnostic.entityId && group.diagnostic.taxYear && <AnnualFilingRepair draft={(model ?? currentModel)!} personId={group.diagnostic.entityId} year={group.diagnostic.taxYear} />}
-        {(group.diagnostic.category === "payment_funding" || group.diagnostic.category === "settlement_timing") && <ForecastSetupLink target="taxSetup" />}
-        {(model ?? currentModel) && <DiagnosticReferences targets={diagnosticTargets((model ?? currentModel)!, group.diagnostic)} />}
-      </section>)}</details>}
+      {!items.length && <p>No calculation result or failed input was identified. Check the requested window and retry.</p>}
+      {items[0] && render(items[0],0)}
+      {items.length > 1 && <details><summary>Review {items.length - 1} more scoped limitations</summary>
+        {items.slice(1).map((item,index) => render(item,index+1))}</details>}
+      {draft && act && <ErrorLogs draft={draft} act={act} items={items} context={{ operation: "Calculation details" }} />}
       <DeferredDisclosure summary="Technical diagnostic details">{() => <>
         {groups.map(group => <DeferredDisclosure key={group.key} summary={<>{group.diagnostic.code} · {group.diagnostic.category ?? group.diagnostic.entityType ?? "execution"} · {group.diagnostic.jurisdiction ?? "household"} · {group.occurrences} occurrences · {group.affectedOutputs.length} affected outputs</>}>{() => <>
           <p>{forecastDiagnosticMessage(group.diagnostic, model ?? currentModel)}</p>
           {(model ?? currentModel) && <DiagnosticReferences targets={diagnosticTargets((model ?? currentModel)!, group.diagnostic)} />}
-          <pre>{JSON.stringify({ diagnostic: group.diagnostic, originalMessages: group.messages, affectedOutputs: group.affectedOutputs,
-            recordIds: [...new Set(diagnostics.filter(item => groupDiagnostics([item])[0]?.key === group.key).map(item => item.entityId).filter(Boolean))] }, null, 2)}</pre>
+          <pre><TechnicalFields evidence={group.diagnostic} />{group.diagnostic.category === "wage_gross_to_net_withholding" && group.diagnostic.message}</pre>
         </>}</DeferredDisclosure>)}
         {!groups.length && <pre>{fallback ?? "No richer diagnostic is available."}</pre>}
       </>}</DeferredDisclosure>
@@ -3469,11 +3503,11 @@ function ForecastSetupLink({ target }: { target?: string }) {
   return <button type="button" onClick={() => reviewTarget?.({ id: "", type: "Forecast setup", label: "Forecast setup", ...(target ? { field: target } : {}), editable: false })}>Review forecast setup</button>;
 }
 function DiagnosticReferences({ targets }: { targets: readonly DiagnosticTarget[] }) {
-  const { reviewTarget, importCorrection } = useContext(FinancialResultModels);
+  const { reviewTarget, importCorrection, act } = useContext(FinancialResultModels);
   if (!targets.length) return null;
   return <ul className="diagnostic-references">{targets.map(target => <li key={`${target.type}:${target.id}`}><strong>{target.type} · {target.label}</strong>{target.context && <span> · {target.context}</span>}
     {target.objectType && reviewTarget && <button type="button" onClick={() => reviewTarget(target)}>{target.editable ? `Review ${financialFieldOrUndefined(target.field!, target.objectType)?.label ?? "field"}` : "Open record"}</button>}
-    {target.type === "Event" && reviewTarget && <button type="button" onClick={() => reviewTarget(target)}>Review saved plan activity</button>}
+    {!target.objectType && act && <RecordLink target={target} act={act} />}
     {!target.editable && <small> {target.type === "Event" ? "Recorded activity is read-only here; review Current Plan or import corrected activity." : target.objectType ? "Recorded or managed facts may require corrected-model import." : "This reference cannot be edited here. Import corrected records or recreate the missing relationship through a supported authoring path."}</small>}
     {!target.editable && importCorrection && <button type="button" onClick={importCorrection}>Import corrected records</button>}
   </li>)}</ul>;
@@ -3488,7 +3522,11 @@ function AuthoringError({ reason, route }: { reason: string; route: "personal" |
     const candidate = target && region?.querySelector(`[data-financial-field="${target}"] :is(input, select)`) ? target : route === "personal" ? "purchaseInvestment" : "payrollDestination";
     setRepairTarget(region?.querySelector(`[data-financial-field="${candidate}"] :is(input, select)`) ? candidate : undefined);
   }, [target, route, reason]);
-  return <div ref={root}><p role="alert">{authoringFailure(new Error(reason))}</p>{repairTarget && <button type="button" onClick={() => focusRepair(root.current?.closest("section")?.querySelector<HTMLElement>(`[data-financial-field="${repairTarget}"] :is(input, select)`))}>Review {financialField(repairTarget).label.toLowerCase()}</button>}<details><summary>Technical details</summary><pre>{reason}</pre></details></div>;
+  return <div ref={root}><LocalFailure operation={route === "personal" ? "Investment purchase" : "Payroll contribution"}
+    problem={authoringFailure(new Error(reason))} reference={/^[A-Z_]{2,90}$/.test(reason) ? reason : undefined}
+    action={repairTarget ? "Review " + financialField(repairTarget).label.toLowerCase() : "Review contribution"}
+    repair={() => focusRepair(root.current?.closest("section")?.querySelector<HTMLElement>(repairTarget ?
+      `[data-financial-field="${repairTarget}"] :is(input, select)` : "select"))} /></div>;
 }
 function PersonalPurchaseAuthoring({ draft, setDraft, initialInvestmentId }: { draft: PersonalDraft; setDraft: (draft: PersonalDraft) => void; initialInvestmentId?: string }) {
   const annualFacts = useAuthoredAnnualFacts(draft);
@@ -3704,7 +3742,7 @@ function HistoricalContributionScopeAuthoring({ draft, setDraft }: { draft: Pers
         const next = authorHistoricalContributionScope(draft, { id: saved.find(item => item.investmentId === investmentId && item.policy.facts.taxYear === facts.taxYear)?.id ?? randomId(), investmentId, facts, ...(!hsa && !ira ? { planKey } : {}) });
         commitAtControl(event.currentTarget, () => { setDraft(next); setError(""); setSuccess(`Historical eligibility saved for ${objectLabel("Investment", holding ?? {})} · ${facts.taxYear}. Review and confirm prior totals below.`); });
       } catch (failure) { setError(failure instanceof Error ? failure.message : "Historical scope could not be saved"); }
-    }}>Save historical scope</button>{success && <p role="status">{success}</p>}{error && <><p role="alert">{authoringFailure(new Error(error))}</p><details><summary>Technical details</summary><pre>{error}</pre></details></>}
+    }}>Save historical scope</button>{success && <p role="status">{success}</p>}{error && <EditorFailure operation="Historical eligibility" problem={authoringFailure(new Error(error))} action="Review historical eligibility" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
   </fieldset></GuidedFields>;
 }
 
@@ -3749,7 +3787,7 @@ function OpeningContributionUsageAuthoring({ draft, setDraft }: { draft: Persona
         const prior = saved?.entries.find(item => item.investmentId === option.investmentId && item.character === option.character);
         return { id: prior?.id ?? randomId(), investmentId: option.investmentId, character: option.character, amount: value.amount, ordinaryAmount: value.ordinary };
       }) }); commitAtControl(event.currentTarget, () => { setDraft(next); setError(""); setSuccess(`Prior usage saved for ${date.slice(0, 4)} before ${date} across ${matching.length} contribution categories. Save the model to keep it in this browser.`); }); } catch (failure) { setSuccess(""); setError(failure instanceof Error ? failure.message : "Prior usage could not be saved"); }
-    }}>Save prior YTD usage</button>{success && <p role="status">{success}</p>}{error && <><p role="alert">{authoringFailure(new Error(error))}</p><details><summary>Technical details</summary><pre>{error}</pre></details></>}
+    }}>Save prior YTD usage</button>{success && <p role="status">{success}</p>}{error && <EditorFailure operation="Prior contributions" problem={authoringFailure(new Error(error))} action="Review prior contributions" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
     {saved && <details><summary>Saved prior usage · {saved.asOf.slice(0, 4)}</summary><p>Before {saved.asOf}; all prior usage confirmed, including zero for omitted categories.</p><ul>{saved.entries.map(entry => <li key={entry.id}>{referenceLabel(draft, "Investment", entry.investmentId)} · {entry.character.replaceAll("_", " ")} · {entry.amount} USD{entry.ordinaryAmount !== undefined && ` (${entry.ordinaryAmount} excluding catch-up)`}</li>)}</ul></details>}
   </section></GuidedFields>;
 }
@@ -3773,7 +3811,7 @@ function RetirementStartingPoint({ draft, proposal, apply }: { draft: PersonalDr
     <p>Suggested starting point — edit or dismiss. Accepting stops only this person's supported salary streams at the selected date. It does not claim benefits or authorize withdrawals.</p>
     <FinancialInput fieldKey="retirementDate" value={date} onChange={setDate} required />
     <button type="button" onClick={() => { try { apply(acceptRetirementProposal(draft, proposal.personId, date, proposal.incomeIds.map(() => randomId()))); setError(""); } catch (failure) { setError(failure instanceof Error ? failure.message : "Review Current Plan dates first."); } }}>Accept {proposal.name}'s retirement proposal</button>
-    <button type="button" onClick={() => setDismissed(true)}>Dismiss {proposal.name}'s retirement proposal</button>{error && <p role="alert">{error}</p>}
+    <button type="button" onClick={() => setDismissed(true)}>Dismiss {proposal.name}'s retirement proposal</button>{error && <EditorFailure operation={proposal.name + " · retirement"} problem={error} action="Review retirement date" selector='[data-financial-field="retirementDate"] input' />}
   </section>;
 }
 
@@ -3798,7 +3836,7 @@ function RetirementDateAuthoring({ draft, setDraft, asOf }: { draft: PersonalDra
       catch (failure) { setError(failure instanceof Error ? failure.message : "Retirement date could not be updated"); }
     }}>Save planned retirement date</button>
     {!plans.length && <p>No supported scheduled retirement event is linked to income in the baseline plan.</p>}
-    {error && <p role="alert">{error}</p>}
+    {error && <EditorFailure operation={selected?.label ?? "Planned retirement"} problem={error} action="Review retirement date" selector='input[aria-label="Planned retirement date"]' />}
   </section></GuidedFields>;
 }
 
@@ -4416,7 +4454,7 @@ function ForecastVisual({ forecast, draft }: { forecast: PersonalForecastReadMod
   );
 }
 function Portability({
-  report,
+  fileFailure, report,
   fileRef,
   readImport,
   importModel,
@@ -4449,11 +4487,7 @@ function Portability({
           </p>
         </section>
       )}
-      {persistenceError && (
-        <p className="field-error" role="alert">
-          {persistenceError}
-        </p>
-      )}
+
       <section className="action-grid">
         {persistenceMode === "enabled" && (
           <article className="panel">
@@ -4525,6 +4559,7 @@ function Portability({
               event.target.files?.[0] && readImport(event.target.files[0])
             }
           />
+          {fileFailure && <LocalFailure operation="File import" problem={fileFailure} action="Choose another file" repair={() => fileRef.current?.click()} />}
           {report && (
             <div className="compatibility">
               <strong>
@@ -4544,9 +4579,7 @@ function Portability({
                   {report.financialSpecificationCompatibility ?? "invalid"}
                 </dd>
               </dl>
-              {report.issues.map((issue: any) => (
-                <p key={issue.code + issue.fieldPath}>{issue.message}</p>
-              ))}
+              <ImportFailures report={report} choose={() => fileRef.current?.click()} migrate={migrate} />
               <div className="row">
                 {report.directlyImportable && (
                   <button className="primary" onClick={importModel}>

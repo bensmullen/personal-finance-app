@@ -95,8 +95,10 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await expect(form.getByLabel("Payroll contribution rate", { exact: true })).toHaveValue("5");
     await openFinancialSection(page, "Annual contribution allowance");
     const table = page.getByRole("region", { name: "Contribution capacity" });
-    // Six monthly paychecks starting July, each 5% of $9,000.
-    await expect(table.getByRole("row").filter({ hasText: "24500" }).getByRole("cell").nth(4)).toHaveText("2700");
+    // The example starts July at $9,000 with 3% effective annual growth.
+    // Each monthly paycheck is rounded to cents before applying 5%.
+    const usageCents = 45000 + 45111 + 45222 + 45334 + 45446 + 45558;
+    await expect(table.getByRole("row").filter({ hasText: "24500" }).getByRole("cell").nth(4)).toHaveText(String(Math.floor(usageCents / 100)) + "." + usageCents % 100);
     await page.screenshot({ path: info.outputPath("roth-corrected.png"), fullPage: true });
   });
 });

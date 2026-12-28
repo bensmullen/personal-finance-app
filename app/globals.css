@@ -741,3 +741,11 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 .priority-pane { min-width: 0; }
 .priority-pane .calm-blocker { margin-bottom: 0; }
 .workspace > .error-log { padding-inline: 1rem; }
+.forecast-help:has(.error-log > section, .record-group[open]),
+.forecast-tools:has(.error-log > section, .record-group[open]) { position: static; }
+.forecast-help .error-log:has(section), .forecast-help .record-group[open] { flex-basis: 100%; }
+.local-failure { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.local-failure .recovery-row { gap: .25rem; border: 0; padding: .25rem 0; }
+.field-shell .local-failure { font-size: .875rem; }
+.field-shell .local-failure .recovery-row p { flex-basis: 100%; }
+.field-shell .local-failure button { background: transparent; border: none; color: #155f58; text-decoration: underline; padding: .25rem; min-height: 44px; }

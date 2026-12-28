@@ -597,7 +597,7 @@ export const validatePersonalDraft = (
           field.required &&
           !field.derived &&
           (value === undefined || value === null || value === "")
-        )
+        ) {
           issues.push({
             severity: "error",
             message: `${fieldName.replaceAll("_", " ")} is required`,
@@ -605,6 +605,9 @@ export const validatePersonalDraft = (
             ...(objectId ? { objectId } : {}),
             field: fieldName,
           });
+          // Absence has no value whose precision or identifier format can be checked.
+          continue;
+        }
         if (
           value !== undefined &&
           value !== null &&

@@ -1,3 +1,4 @@
+import { LocalFailure } from "../authoring/LocalFailure.js";
 "use client";
 import * as React from "react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -96,7 +97,7 @@ export function MonthlyMoneyPanel({ draft, forecast, current, pending = false, m
       </Evidence>
       {!detail && !error && <ForecastChartPending title={mode === "paycheck" ? "Where modeled income goes" : "Monthly cash uses"} />}
       {scheduled && detail && !detail.modeledPayments?.length && <p role="status">No estimated payment appeared this month. Check the dates, available cash and forecast status.</p>}
-      {error && <><p role="alert">{error}</p><button type="button" onClick={inspect}>Retry selected month</button><button type="button" onClick={setup}>Review forecast setup</button></>}
+      {error && <><LocalFailure operation={mode + " · " + point.periodStart.slice(0,7)} problem={error} action="Retry selected month" repair={inspect} /><button type="button" onClick={setup}>Review forecast setup</button></>}
       {detail && <>
         {mode !== "spending" && <Evidence><SourceActivity draft={draft} point={point} detail={detail} debt={mode === "debt"} /></Evidence>}
         {mode === "paycheck" && <>

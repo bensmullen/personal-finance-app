@@ -1,3 +1,4 @@
+import { EditorFailure } from "./authoring/LocalFailure.js";
 "use client";
 
 import { canPriceOpening, completeTreasuryOpening, withOpeningUnitPrice } from "../src/application/planningRequests.js";
@@ -563,8 +564,8 @@ function ObjectEditor({
               <button type="submit" className="primary" disabled={editorProblems.length > 0}>{creating ? `Create ${type}` : "Save changes"}</button>
               <button type="button" className="secondary" onClick={dismiss}>Cancel</button>
             </div>}
-            {creationError && <p className="field-error" role="alert">{creationError}</p>}
-            {technicalError && <details><summary>Technical save details</summary><pre>{technicalError}</pre></details>}
+            {creationError && <EditorFailure operation={"Save " + type} problem={creationError} action="Review entry" />}
+            {/^[A-Z][A-Z0-9_]{2,99}$/.test(technicalError) && <details><summary>Technical save details</summary><pre>{technicalError}</pre></details>}
             </form>
             <details>
               <summary>Entity IDs</summary>

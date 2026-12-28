@@ -1,3 +1,4 @@
+import { payrollCauses } from "./diagnosticCauses.js";
 import type { PayrollContributionPlan } from "../../src/application/personalMvp.js";
 import { annualFieldOwners, type AnnualField } from "../../src/application/financialFacts.js";
 import { financialField } from "./fieldContract.js";
@@ -10,6 +11,7 @@ export function payrollCharacters(accountType: unknown): readonly PayrollContrib
 }
 export function authoringFailure(error: unknown): string {
   const text = error instanceof Error ? error.message : "";
+  if (Object.hasOwn(payrollCauses, text)) return payrollCauses[text]!;
   if (text.startsWith("ANNUAL_FACT_CONFLICT:")) {
     const [, field, year, ...names] = text.split(":");
     const owner = annualFieldOwners[field as AnnualField];
@@ -42,7 +44,7 @@ export function authoringFailure(error: unknown): string {
     if (text.includes("DESTINATION") || text.includes("OWNER")) return "Choose a compatible holding and gross salary belonging to the same person.";
     if (text.includes("MATCH") || text.includes("VESTING")) return "Review the employer contribution method and owned share; employee contributions cannot use employer matching.";
     if (text.includes("UNVESTED")) return "Unvested units must be a nonnegative subset of the holding's opening units.";
-    return "These choices could not be saved. Review the amount, dates, account relationships and annual facts. The original reason is in Technical details.";
+    return "The editor rejected this change without identifying a field. Keep the current records and report this operation for review.";
   }
-  return "Nothing was saved. Review the required facts and account relationships, then try again. The original reason is in Technical details.";
+  return "The save failed without a verified reason. Preserve the open entries and retry. Report this operation if it persists.";
 }

@@ -26,7 +26,7 @@ function actionLabel(action: RecoveryAction) {
     case "funding": return "Review shortfalls";
   }
 }
-function RecoveryButton({ action, draft, act }: HelpProps & { action: RecoveryAction }) {
+export function RecoveryButton({ action, draft, act }: HelpProps & { action: RecoveryAction }) {
   if (action.kind === "annual") return <AnnualRepair field={action.field} scope={action.scope} />;
   return action.kind === "filing" ? <AnnualFilingRepair draft={draft} personId={action.personId} year={action.year} /> :
     <button type="button" className="calm-action" onClick={() => act(action)}>{actionLabel(action)}</button>;
@@ -79,6 +79,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         else setExpanded(true);
       }}>{open ? "Hide issues" : items.length === 1 ? "Review 1 issue" : "See all " + items.length + " issues"}</button>}
       {back && <button type="button" onClick={back}>Back to forecast</button>}
+      {partial && !open && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
     </div>
     {undo && <div className="forecast-undo"><button type="button" onClick={undo.restore} aria-describedby="undo-summary">Undo last local edit</button>
       <span id="undo-summary">Revert {undo.summary}.</span></div>}
@@ -101,7 +102,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
         </details>
       </>}
     </section>
-    {(open || partial) && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
+    {open && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
     <div role="status" className="undo-feedback">{feedback}</div>
   </>;
 }

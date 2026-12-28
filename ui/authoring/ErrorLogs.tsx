@@ -22,8 +22,8 @@ export function RecordLinks({ draft, act, evidence, expanded = false }: Navigati
       <button key={target.id} type="button" onClick={() => act({ kind: "allocation", investmentId: evidence.positionId!, field: "payrollDestination" })}>
         {target.label}{evidence.sponsorId && " · " + evidence.sponsorId}</button>
       : <RecordLink key={target.id} target={target} act={act} />)}</div>;
-  return expanded || targets.length <= 2 ? links :
-    <details className="record-group"><summary>{targets.length} affected records</summary>{links}</details>;
+  return expanded ? links :
+    <details className="record-group"><summary>{targets.length} affected {targets.length === 1 ? "record" : "records"}</summary>{links}</details>;
 }
 
 export type LogContext = {
@@ -32,8 +32,8 @@ export type LogContext = {
 };
 const token = (text?: string) => text && /^[A-Za-z0-9_.:/-]{1,100}$/.test(text) ? text : undefined;
 export function TechnicalFields({ evidence: d }: { evidence: DisplayDiagnostic }) {
-  return <div className="technical-fields"><code>{[d.code, d.category, d.entityType, d.fieldPath, d.ruleKind, d.requirement, d.entityId, d.ruleId,
-    ...(d.relatedIds ?? []), ...(d.affectedOutputs ?? [])].map(token).filter(Boolean).join(" · ")}</code></div>;
+  return <span className="technical-fields"><code>{[d.code, d.category, d.entityType, d.fieldPath, d.ruleKind, d.requirement, d.entityId, d.ruleId,
+    ...(d.relatedIds ?? []), ...(d.affectedOutputs ?? [])].map(token).filter(Boolean).join(" · ")}</code></span>;
 }
 export function ErrorLogs({ items, draft, act, context = {} }: Navigation & { items: readonly RecoveryIssue[]; context?: LogContext }) {
   const [open, setOpen] = useState(false);

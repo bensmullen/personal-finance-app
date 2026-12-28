@@ -183,8 +183,21 @@ export function membershipIssue(draft: PersonalDraft): RecoveryIssue | undefined
     !household.members.some(id => String(id).toLowerCase() === evidence.entityId);
   const [target] = evidence ? diagnosticTargets(draft, omitted ?
     { entityId: String(household?.household_id), fieldPath: "members" } : evidence) : [];
+  const identityProblems: Record<string, string> = {
+    DUPLICATE_EXECUTABLE_IDENTITY: evidence?.fieldPath === "members" ? "The household lists the same member twice." : "Multiple records share the same identity.",
+    HOUSEHOLD_MEMBER_REFERENCE_NOT_FOUND: "A household member has no matching person record.",
+    CANONICAL_ID_INVALID: "A household or person record has no valid identifier.",
+    HOUSEHOLD_MEMBERS_EMPTY: "The household lists no members.",
+    HOUSEHOLD_MEMBERS_INVALID: "Household membership is not a list of people.",
+    HOUSEHOLD_MEMBER_REFERENCE_INVALID: "The household lists an invalid person identifier.",
+    HOUSEHOLD_MEMBERSHIP_CONTRADICTION: omitted ? "A person is missing from the household member list." : "A listed member does not point back to this household.",
+  };
+  if (evidence && (evidence.code === "HOUSEHOLD_MEMBER_REFERENCE_NOT_FOUND" || evidence.code === "CANONICAL_ID_INVALID" ||
+    evidence.code === "DUPLICATE_EXECUTABLE_IDENTITY" && evidence.fieldPath !== "members"))
+    return { group: external, problem: identityProblems[evidence.code]!, remedy: "Import the original household with distinct, matching person records.",
+      action: { kind: "import" }, evidence };
   const problem = evidence?.code === "HOUSEHOLD_SELECTION_AMBIGUOUS" ? "The forecast needs exactly one household." :
-    "Household membership is missing or inconsistent. The forecast cannot determine who owns the accounts.";
+    identityProblems[evidence?.code ?? ""] ?? "The household owner could not be verified.";
   const record = target && target.objectType && target.field && target.editable;
   return { group: fix, problem,
     remedy: record && target ? "Review the household link for " + plain(target.label, "this record") + " against your records." :
@@ -239,6 +252,9 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
         input.workerMessage?.startsWith("Forecast periods") ? "Returned periods differ from the requested window." :
         input.workerMessage?.startsWith("Forecast source") ? "The worker returned mismatched source qualifications." :
         input.workerMessage?.startsWith("Worker execution") ? "The browser could not start or send the forecast." :
+        input.workerMessage === "The browser could not decode the forecast response." ||
+        input.workerMessage === "The forecast worker exceeded the calculation deadline." ||
+        input.workerMessage === "The forecast worker stopped without a result." ? input.workerMessage :
         "The worker stopped without identifying the failed calculation.",
       remedy: "Retry with these inputs. If it stops again, keep your model and report the technical details.", action: { kind: "retry" } });
     else {

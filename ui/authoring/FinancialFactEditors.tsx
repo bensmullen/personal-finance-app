@@ -1,3 +1,4 @@
+import { EditorFailure } from "./LocalFailure.js";
 "use client";
 import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { annualFieldOwners, annualFieldsFor, resolveAnnualFinancialFact, recordAnnualFinancialFact, contributionFactSources, authoredAnnualFacts, type AnnualField } from "../../src/application/financialFacts.js";
@@ -83,7 +84,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
               : <input aria-label={meta.label} inputMode="decimal" placeholder={meta.example} value={value} onChange={event => setValue(event.target.value)} />}
           </FieldShell>
           <small>Save confirms this year and these named sources only. Original evidence and prior contribution totals are preserved.</small>
-          {error && <p role="alert">{error}</p>}
+          {error && <EditorFailure operation={meta.label + " · " + scope.taxYear} problem={error} action="Review annual fact" />}
           <button className="primary" type="submit" disabled={!!problem}>Confirm & save fact</button>
         </form>}
       {discard && <section role="alert"><p>Discard unsaved changes?</p><button onClick={close}>Discard changes</button><button autoFocus onClick={() => setDiscard(false)}>Continue editing</button></section>}

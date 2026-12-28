@@ -67,6 +67,8 @@ export interface StandaloneWorkerPort {
   terminate(): void;
 }
 export interface StandaloneView {
+  readonly requestId?: number;
+  readonly scope?: string;
   readonly pending: boolean;
   readonly stale: boolean;
   readonly result?: PersonalForecastReadModel;
@@ -96,27 +98,29 @@ export class StandaloneController {
   run(model: PersonalDraft, request: ForecastRequest): void {
     this.#stop();
     const requestId = this.#sequence;
-    this.#publish({ ...this.#view, pending: true, stale: this.#view.result !== undefined, error: undefined, cancelled: false });
-    const fail = () => {
+    this.#publish({ ...this.#view, requestId, scope: request.scope, pending: true, stale: this.#view.result !== undefined, error: undefined, cancelled: false });
+    const fail = (error: string) => {
       if (requestId !== this.#sequence) return;
       this.#stop();
-      this.#publish({ ...this.#view, pending: false, error: "Standalone forecast could not be calculated. Run the forecast again to retry." });
+      this.#publish({ ...this.#view, pending: false, error: error + " Run the forecast again to retry." });
     };
     try {
       const worker = this.makeWorker(); this.#worker = worker;
-      worker.onerror = event => { event.preventDefault(); fail(); };
-      worker.onmessageerror = fail;
+      worker.onerror = event => { event.preventDefault(); fail("The browser worker stopped without returning a result."); };
+      worker.onmessageerror = () => fail("The browser could not decode the forecast response.");
       worker.onmessage = ({ data }) => {
         if (requestId !== this.#sequence) return;
-        if (data.operation !== "standalone_forecast" || data.requestId !== requestId) { fail(); return; }
-        if (data.outcome === "error" || data.result.scope !== request.scope || data.result.simulationStart !== request.simulationStart || data.result.simulationEnd !== request.simulationEnd) { fail(); return; }
-        if (data.result.status === "completed" && ("points" in data.result ? data.result.points.length : data.result.liabilityPeriodTotals.length) !== request.months) { fail(); return; }
+        if (data.operation !== "standalone_forecast" || data.requestId !== requestId) { fail("The worker response belongs to a different request."); return; }
+        if (data.outcome === "error") { fail("The standalone calculation ended without identifying a failed rule."); return; }
+        if (data.result.scope !== request.scope) { fail("The response covers a different financial scope."); return; }
+        if (data.result.simulationStart !== request.simulationStart || data.result.simulationEnd !== request.simulationEnd) { fail("The returned dates differ from the requested period."); return; }
+        if (data.result.status === "completed" && ("points" in data.result ? data.result.points.length : data.result.liabilityPeriodTotals.length) !== request.months) { fail("The completed response does not include the requested months."); return; }
         this.#stop();
         this.#publish({ pending: false, stale: false, result: data.result, durationMs: data.durationMs });
       };
-      this.#timer = this.scheduler.set(fail, 60_000);
+      this.#timer = this.scheduler.set(() => fail("The standalone calculation exceeded one minute."), 60_000);
       worker.postMessage({ operation: "standalone_forecast", requestId, model, request });
-    } catch { fail(); }
+    } catch { fail("The browser could not start or send the standalone request."); }
   }
   invalidate(): void { this.#stop(); this.#publish({ ...this.#view, pending: false, stale: this.#view.result !== undefined, error: undefined, cancelled: false }); }
   cancel(): void { this.#stop(); this.#publish({ ...this.#view, pending: false, stale: this.#view.result !== undefined, cancelled: true }); }
@@ -331,13 +335,13 @@ export class ForecastController {
         const worker = this.makeWorker();
         this.#worker = worker;
         let sentAt: number | undefined;
-        const fail = () => {
+        const fail = (reason: string) => {
           if (!isCurrentForecastResponse(this.#state, message)) return;
           this.#stop();
-          this.#publish(settledForecastState(this.#state, "error", undefined, "Unexpected Worker error. Recalculate to retry."));
+          this.#publish(settledForecastState(this.#state, "error", undefined, reason));
         };
-        worker.onerror = (event) => { event.preventDefault(); fail(); };
-        worker.onmessageerror = fail;
+        worker.onerror = (event) => { event.preventDefault(); fail("The forecast worker stopped without a result."); };
+        worker.onmessageerror = () => fail("The browser could not decode the forecast response.");
         worker.onmessage = ({ data }) => {
           if (data.operation !== message.operation || !isCurrentForecastResponse(this.#state, data)) return;
           const receivedAt = this.#now();
@@ -391,7 +395,7 @@ export class ForecastController {
         // postMessage's full boundary is not reliably separable into serialization vs enqueue.
         // Mark unmeasured, never attribute the roundtrip or financial work to transport.
         this.#record({ phase: "transport.serialization", availability: "not_measured", context });
-        this.#timer = this.scheduler.set(fail, FORECAST_DEADLINE_MS);
+        this.#timer = this.scheduler.set(() => fail("The forecast worker exceeded the calculation deadline."), FORECAST_DEADLINE_MS);
         sentAt = this.#now();
         worker.postMessage(message);
         const postedAt = this.#now();

@@ -1,5 +1,6 @@
 "use client";
 
+import { LocalFailure } from "../authoring/LocalFailure.js";
 import * as React from "react";
 import type { PersonalHouseholdForecastReadModel } from "../../src/application/householdProjection.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
@@ -37,7 +38,7 @@ export function PlanEffects(props: Props) {
             {points.map(row => <option key={row.periodStart}>{row.periodStart.slice(0, 7)}</option>)}
           </select>
         </label>
-        {error ? <p role="alert">Unable to confirm this month. Review any changed sources. <button onClick={refresh}>Try again</button></p>
+        {error ? <LocalFailure operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem="The worker could not confirm this month’s records. Check the source status before relying on amounts." repair={refresh} action="Try again" />
           : point && prior && (detail ? <>
             <p>Simulation · {result?.status === "incomplete" ? "Partial forecast. Check missing tax or source details before relying on these figures." : "Based on your current plan."}</p>
             <dl>
