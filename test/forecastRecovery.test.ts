@@ -80,3 +80,23 @@ test("missing paycheck withholding points to the existing paycheck writer", () =
   expect(issue?.action?.kind).toBe("paycheck");
   expect(issue?.problem).toContain("2026");
 });
+
+test("an exact annual repair never substitutes a different person, sponsor or year", () => {
+  const d = { code: "RULE_INPUT_INVALID", operation: "payroll contribution", entityType: "contribution",
+    requirement: "PLAN_COMPENSATION_REQUIRED", personId: GOLDEN_HOUSEHOLD_IDS.person,
+    householdId: GOLDEN_HOUSEHOLD_IDS.household, character: "roth_401k", sponsorId: "North", taxYear: "2026" };
+  const rows = forecastRecovery({ ...base, diagnostics: [d, d, { ...d, taxYear: "2027" }, { ...d, sponsorId: "South" }] });
+  expect(rows).toHaveLength(3);
+  expect(rows.map(row => row.action)).toEqual([["North",2026],["North",2027],["South",2026]].map(([sponsorId,taxYear]) =>
+    ({ kind: "annual", field: "eligiblePlanCompensation", scope: { personId: d.personId, householdId: d.householdId, sponsorId, taxYear } })));
+  const ambiguous = { ...draft, objects: { ...draft.objects, Person: [...draft.objects.Person!, ...draft.objects.Person!] } };
+  for (const model of [ambiguous, { ...draft, objects: { ...draft.objects, Person: [] } }]) {
+    expect(forecastRecovery({ ...base, draft: model, diagnostics: [d] })[0]?.action?.kind).toBe("import");
+  }
+});
+test("unidentified facts stay unattributed and private worker text is not recovery copy", () => {
+  const rows = forecastRecovery({ ...base, diagnostics: [{ code: "RULE_INPUT_INVALID", message: "PRIVATE_ACCOUNT_" + income }] });
+  expect(rows[0]?.problem).toContain("did not identify");
+  expect(rows[0]?.problem).not.toContain(income);
+  expect(rows[0]?.action?.kind).toBe("review");
+});

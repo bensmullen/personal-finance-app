@@ -34,44 +34,64 @@ export const supportsD1SpouseHsaScope = (model: PortableModelEnvelope, members: 
   return members.every(member => policies.some(policy => policy.personId === member && policy.character.endsWith("_hsa") && policy.facts.hsaCoverage === "family" && policy.facts.hsaFullYearEligible === true));
 };
 
+/** Keep the exact failing adapter scope across compiler catch boundaries. */
+export class PayrollPolicyFailure extends Error {
+  constructor(message: string, readonly investmentId: string, readonly relatedIds: readonly string[]) { super(message); }
+}
+export function payrollPolicyDiagnostic(error: unknown, capability: string) {
+  const message = error instanceof Error ? error.message : "Unsupported payroll policy";
+  return { code: "PAYROLL_CONTRIBUTION_UNSUPPORTED", capability, message, entityType: "Investment",
+    operation: "Compile payroll contribution", requirement: message,
+    ...(error instanceof PayrollPolicyFailure ? { entityId: error.investmentId, relatedIds: error.relatedIds } : {}) };
+}
+
 /** A linked P03 adapter allocates actual gross payroll occurrences; it creates no independent cash schedule. */
 export const durablePayrollAllocations = (model: PortableModelEnvelope): readonly DurablePayrollAllocation[] => {
  const allocations = objects(model, "Investment").flatMap(investment => {
   const primitive = objects(model, "PrimitiveInstance").find(item => item.primitive_instance_id === investment.contribution_model_id);
   if (!primitive || !record(primitive.parameters) || primitive.parameters.adapter !== PAYROLL_ADAPTER) return [];
-  if (primitive.primitive_id !== "P03" || primitive.enabled !== true || primitive.start_date != null || primitive.end_date != null || !record(primitive.input_bindings)) return fail("PAYROLL_PRIMITIVE_UNSUPPORTED");
-  const roots = objects(model, "Scenario").filter(item => item.enabled === true && item.base_scenario_id == null);
-  if (roots.length !== 1 || primitive.scenario_id !== roots[0]!.scenario_id || investment.scenario_id != null && investment.scenario_id !== primitive.scenario_id) return fail("PAYROLL_ROOT_SCENARIO_REQUIRED");
-  if (Object.keys(primitive.parameters).some(key => !["adapter", "priority", "contribution", "calculation", "vestedFraction", "contingentEvents", "openingUnvestedQuantity"].includes(key)) || Object.keys(primitive.input_bindings).some(key => key !== "income_id")) return fail("PAYROLL_POLICY_FIELDS_UNSUPPORTED");
-  const incomeId = primitive.input_bindings.income_id;
-  const income = objects(model, "Income").find(item => item.income_id === incomeId);
-  const account = objects(model, "Account").find(item => item.account_id === investment.account_id);
-  if (typeof incomeId !== "string" || !UUID.test(incomeId) || !income || income.income_type !== "salary" || income.gross_or_net === "net" || !account || account.currency !== "USD" || income.owner_id !== account.owner_id || investment.owner_id != null && investment.owner_id !== account.owner_id) return fail("PAYROLL_GROSS_SALARY_OWNER_REQUIRED");
-  const policy = compileContributionPolicy(model, account, primitive.parameters.contribution);
-  openingUnvestedQuantity(model, investment);
-  const hsa = policy.character.endsWith("_hsa");
-  if (hsa ? !["hsa", "hsa_investment"].includes(String(account.account_type)) || account.tax_treatment !== "tax_free" : !["traditional_401k", "roth_401k"].includes(String(account.account_type))) return fail("PAYROLL_DESTINATION_CHARACTER_UNSUPPORTED");
-  if (!hsa && (policy.character === "traditional_401k" || policy.character === "after_tax_401k" || policy.character === "employer_401k") && account.account_type !== "traditional_401k" || policy.character === "roth_401k" && account.account_type !== "roth_401k") return fail("PAYROLL_DESTINATION_CHARACTER_MISMATCH");
-  if (!hsa && account.tax_treatment !== (account.account_type === "roth_401k" ? "tax_free" : "tax_deferred")) return fail("PAYROLL_DESTINATION_TAX_TREATMENT_MISMATCH");
-  const calculation = primitive.parameters.calculation;
-  if (!record(calculation)) return fail("PAYROLL_CALCULATION_REQUIRED");
-  const parsed: PayrollContributionAllocation["calculation"] = calculation.kind === "fixed" ? { kind: "fixed", amount: fixed(calculation.amount) }
-    : calculation.kind === "percent" ? { kind: "percent", rate: rate(calculation.rate) }
-      : calculation.kind === "match" ? { kind: "match", rate: rate(calculation.rate), compensationCapRate: rate(calculation.compensationCapRate) } : fail("PAYROLL_CALCULATION_UNSUPPORTED");
-  const priority = primitive.parameters.priority, fraction = rate(primitive.parameters.vestedFraction);
-  if (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < 0) return fail("PAYROLL_PRIORITY_REQUIRED");
-  const employer = policy.character.startsWith("employer_");
-  if (!employer && fraction !== "1" || policy.character === "employer_hsa" && fraction !== "1" || !employer && parsed.kind === "match") return fail("PAYROLL_VESTING_OR_MATCH_UNSUPPORTED");
-  if (investment.investment_type !== "equity" && investment.investment_type !== "fund" || typeof investment.price !== "string" || !EXACT_DECIMAL.test(investment.price) || !money(investment.price).isPositive()) return fail("PAYROLL_EXECUTABLE_POSITION_REQUIRED");
-  const eventBindings = primitive.parameters.contingentEvents ?? [];
-  if (!Array.isArray(eventBindings) || policy.character !== "employer_401k" && eventBindings.length > 0) return fail("WORKPLACE_EVENT_CHARACTER_UNSUPPORTED");
-  const events: WorkplaceReclassification[] = eventBindings.map(binding => {
-    if (!record(binding) || typeof binding.eventId !== "string" || binding.kind !== "vest" && binding.kind !== "forfeit") return fail("WORKPLACE_EVENT_BINDING_INVALID");
-    const event = objects(model, "Event").find(item => item.event_id === binding.eventId);
-    if (!event || event.enabled !== true || event.scenario_id !== primitive.scenario_id || event.trigger_type !== "scheduled" || event.trigger_condition != null || event.probability_model_id != null || event.end_date != null || !Array.isArray(event.effect_ids) || event.effect_ids.length > 0 || !Array.isArray(event.dependencies) || event.dependencies.length > 0 || typeof event.start_date !== "string" || !utcDate(event.start_date)) return fail("WORKPLACE_EVENT_COMPLEXITY_UNSUPPORTED");
-    return { eventId: binding.eventId, positionId: domainId("position", String(investment.investment_id)), at: utcDate(event.start_date)!, kind: binding.kind };
-  });
-  return [{ incomeId, events, allocation: { id: String(primitive.primitive_instance_id), priority, accountId: domainId("account", String(account.account_id)), positionId: domainId("position", String(investment.investment_id)), policy, calculation: parsed, vestedFraction: fraction } }];
+  try {
+    if (primitive.primitive_id !== "P03" || primitive.enabled !== true || primitive.start_date != null || primitive.end_date != null || !record(primitive.input_bindings)) return fail("PAYROLL_PRIMITIVE_UNSUPPORTED");
+    const roots = objects(model, "Scenario").filter(item => item.enabled === true && item.base_scenario_id == null);
+    if (roots.length !== 1 || primitive.scenario_id !== roots[0]!.scenario_id || investment.scenario_id != null && investment.scenario_id !== primitive.scenario_id) return fail("PAYROLL_ROOT_SCENARIO_REQUIRED");
+    if (Object.keys(primitive.parameters).some(key => !["adapter", "priority", "contribution", "calculation", "vestedFraction", "contingentEvents", "openingUnvestedQuantity"].includes(key)) || Object.keys(primitive.input_bindings).some(key => key !== "income_id")) return fail("PAYROLL_POLICY_FIELDS_UNSUPPORTED");
+    const incomeId = primitive.input_bindings.income_id;
+    const income = objects(model, "Income").find(item => item.income_id === incomeId);
+    const account = objects(model, "Account").find(item => item.account_id === investment.account_id);
+    if (typeof incomeId !== "string" || !UUID.test(incomeId) || !income || income.income_type !== "salary" || income.gross_or_net === "net" || !account || account.currency !== "USD" || income.owner_id !== account.owner_id || investment.owner_id != null && investment.owner_id !== account.owner_id) return fail("PAYROLL_GROSS_SALARY_OWNER_REQUIRED");
+    const policy = compileContributionPolicy(model, account, primitive.parameters.contribution);
+    openingUnvestedQuantity(model, investment);
+    const hsa = policy.character.endsWith("_hsa");
+    if (hsa ? !["hsa", "hsa_investment"].includes(String(account.account_type)) || account.tax_treatment !== "tax_free" : !["traditional_401k", "roth_401k"].includes(String(account.account_type))) return fail("PAYROLL_DESTINATION_CHARACTER_UNSUPPORTED");
+    if (!hsa && (policy.character === "traditional_401k" || policy.character === "after_tax_401k" || policy.character === "employer_401k") && account.account_type !== "traditional_401k" || policy.character === "roth_401k" && account.account_type !== "roth_401k") return fail("PAYROLL_DESTINATION_CHARACTER_MISMATCH");
+    if (!hsa && account.tax_treatment !== (account.account_type === "roth_401k" ? "tax_free" : "tax_deferred")) return fail("PAYROLL_DESTINATION_TAX_TREATMENT_MISMATCH");
+    const calculation = primitive.parameters.calculation;
+    if (!record(calculation)) return fail("PAYROLL_CALCULATION_REQUIRED");
+    const parsed: PayrollContributionAllocation["calculation"] = calculation.kind === "fixed" ? { kind: "fixed", amount: fixed(calculation.amount) }
+      : calculation.kind === "percent" ? { kind: "percent", rate: rate(calculation.rate) }
+        : calculation.kind === "match" ? { kind: "match", rate: rate(calculation.rate), compensationCapRate: rate(calculation.compensationCapRate) } : fail("PAYROLL_CALCULATION_UNSUPPORTED");
+    const priority = primitive.parameters.priority, fraction = rate(primitive.parameters.vestedFraction);
+    if (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < 0) return fail("PAYROLL_PRIORITY_REQUIRED");
+    const employer = policy.character.startsWith("employer_");
+    if (!employer && fraction !== "1" || policy.character === "employer_hsa" && fraction !== "1" || !employer && parsed.kind === "match") return fail("PAYROLL_VESTING_OR_MATCH_UNSUPPORTED");
+    if (investment.investment_type !== "equity" && investment.investment_type !== "fund" || typeof investment.price !== "string" || !EXACT_DECIMAL.test(investment.price) || !money(investment.price).isPositive()) return fail("PAYROLL_EXECUTABLE_POSITION_REQUIRED");
+    const eventBindings = primitive.parameters.contingentEvents ?? [];
+    if (!Array.isArray(eventBindings) || policy.character !== "employer_401k" && eventBindings.length > 0) return fail("WORKPLACE_EVENT_CHARACTER_UNSUPPORTED");
+    const events: WorkplaceReclassification[] = eventBindings.map(binding => {
+      if (!record(binding) || typeof binding.eventId !== "string" || binding.kind !== "vest" && binding.kind !== "forfeit") return fail("WORKPLACE_EVENT_BINDING_INVALID");
+      const event = objects(model, "Event").find(item => item.event_id === binding.eventId);
+      if (!event || event.enabled !== true || event.scenario_id !== primitive.scenario_id || event.trigger_type !== "scheduled" || event.trigger_condition != null || event.probability_model_id != null || event.end_date != null || !Array.isArray(event.effect_ids) || event.effect_ids.length > 0 || !Array.isArray(event.dependencies) || event.dependencies.length > 0 || typeof event.start_date !== "string" || !utcDate(event.start_date)) return fail("WORKPLACE_EVENT_COMPLEXITY_UNSUPPORTED");
+      return { eventId: binding.eventId, positionId: domainId("position", String(investment.investment_id)), at: utcDate(event.start_date)!, kind: binding.kind };
+    });
+    return [{ incomeId, events, allocation: { id: String(primitive.primitive_instance_id), priority, accountId: domainId("account", String(account.account_id)), positionId: domainId("position", String(investment.investment_id)), policy, calculation: parsed, vestedFraction: fraction } }];
+  } catch (error) {
+    const income = record(primitive.input_bindings) ? primitive.input_bindings.income_id : undefined;
+    const account = objects(model, "Account").filter(item => item.account_id === investment.account_id);
+    const person = account.length === 1 ? account[0]?.owner_id : undefined;
+    throw new PayrollPolicyFailure(error instanceof Error ? error.message : "Unsupported payroll policy",
+      String(investment.investment_id), [primitive.primitive_instance_id, investment.account_id, income, person]
+        .filter((id): id is string => typeof id === "string"));
+  }
 });
  const events = allocations.flatMap(item => item.events);
  if (new Set(allocations.map(item => item.allocation.id)).size !== allocations.length) return fail("PAYROLL_POLICY_BINDING_AMBIGUOUS");

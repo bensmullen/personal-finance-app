@@ -3,7 +3,7 @@ import { withContributionYearSchedule, withAnnualFilingStatus } from "../contrib
 import type { ContributionPolicy } from "../../simulation/contributions.js";
 import { compileDomainMechanics, hasDomainMechanics } from "./domainMechanics.js";
 import { compileMortgageLifecycle } from "./mortgageLifecycle.js";
-import { supportsD1SpouseHsaScope, durablePayrollAllocations } from "./payrollAuthoring.js";
+import { supportsD1SpouseHsaScope, durablePayrollAllocations, payrollPolicyDiagnostic } from "./payrollAuthoring.js";
 import { createWorkplaceEventParticipant } from "../../simulation/workplaceEvents.js";
 import { createPerformanceSession, type PerformanceObserver, type PerformanceSession } from "../../diagnostics/performance.js";
 import { canonicalSerialize } from "../../simulation/run.js";
@@ -292,7 +292,7 @@ const compileHouseholdProjectionInternal = (model: PortableModelEnvelope, reques
     if (owner.status !== "compiled") return owner;
   }
   let spouseHsaScope = false;
-  try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([capability("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "household_projection")]); }
+  try { spouseHsaScope = supportsD1SpouseHsaScope(model, scope.value.memberIds); } catch (error) { return unsupported([payrollPolicyDiagnostic(error, "household_projection")]); }
   // A cash withdrawal can cover a secondary member. Check that member after
   // the investment compiler validates the account opening and execution owner.
   if (scope.value.memberIds.length !== 1 && !spouseHsaScope && (request.liabilities?.consumerDebtSources?.length ?? 0) === 0 &&

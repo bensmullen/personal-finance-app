@@ -7,7 +7,7 @@ import {
 } from "../../lineage/index.js";
 import type { PortableModelEnvelope } from "../../model/modelVersion.js";
 import { deriveCanonicalRetirementBindings } from "./retirementAuthoring.js";
-import { durablePayrollAllocations, payrollOpeningBalances } from "./payrollAuthoring.js";
+import { durablePayrollAllocations, payrollOpeningBalances, payrollPolicyDiagnostic } from "./payrollAuthoring.js";
 import { durablePayrollWithholding } from "./payrollWithholding.js";
 import { compileOpeningContributionUsage } from "./contributionOpening.js";
 import {
@@ -1843,7 +1843,7 @@ const compileCashFlowSources = (
   let payrollBalances: ReturnType<typeof payrollOpeningBalances>;
   let openingUsage: ReturnType<typeof compileOpeningContributionUsage>;
   try { payroll = durablePayrollAllocations(model); payrollBalances = payrollOpeningBalances(model, payroll); openingUsage = compileOpeningContributionUsage(model, request.simulationStart); }
-  catch (error) { return unsupportedResult("PAYROLL_CONTRIBUTION_UNSUPPORTED", error instanceof Error ? error.message : "Unsupported payroll policy", "Investment"); }
+  catch (error) { return { status: "unsupported", diagnostics: [payrollPolicyDiagnostic(error, "cash_flow_forecast")] }; }
   for (const stream of [...incomes].sort((a, b) =>
     String(a.income_id).localeCompare(String(b.income_id)),
   )) {

@@ -148,7 +148,7 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     if ((fsa || composite) && (!original || canonicalSerialize(original.election) !== canonicalSerialize(election)))
       return invalid("Withholding election differs from the independent paycheck original");
     const amount = original?.amount ?? (election.calculation.kind === "fixed" ? election.calculation.amount
-      : input.gross.times(percent(election.calculation.rate)).round(rounding));
+      : input.gross.times(percent(election.calculation.rate, invalid)).round(rounding));
     if (amount.isNegative() || amount.currency.code !== "USD" || !amount.amount.fitsScale(2)) return invalid("Withholding requires posted nonnegative USD cents");
     const year = input.at.slice(0, 4);
     const traceRefs = [calculationTraceRef(calculationTraceId(`payroll:withholding:${election.id}:income:${input.incomeId}:owner:${election.ownerId}:employer:${election.employerId}:occurrence:${input.occurrenceId}:year:${year}:jurisdiction:${election.jurisdiction}:provenance:${election.provenance}`))];

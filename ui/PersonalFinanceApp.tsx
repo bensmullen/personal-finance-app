@@ -559,7 +559,7 @@ export function PersonalFinanceApp() {
     const result = latestResult && "points" in latestResult ? latestResult : undefined;
     return forecastRecovery({ draft, issues, settings: sessionSettings, settingsProblem, missing: setupMissing,
       available: interactive.available, pending, lifecycle, workerMessage: interactive.baseline.message, diagnostics: latestResult?.diagnostics ?? [],
-      shortfalls: result?.liquidityShortfalls.length ?? 0, stopped: !!result?.stoppedAt });
+      payments: result?.liquidityShortfalls ?? [], shortfalls: result?.liquidityShortfalls.length ?? 0, stopped: !!result?.stoppedAt });
   }, [draft, issues, sessionSettings, settingsProblem, setupMissing, interactive.available, interactive.baseline]);
 
   const replaceCanonicalModel = (next: PersonalDraft, message: string) => {

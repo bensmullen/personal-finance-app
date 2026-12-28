@@ -1,3 +1,4 @@
+import { payrollCauses, taxProblem } from "./diagnosticCauses.js";
 import type { AnnualField } from "../../src/application/financialFacts.js";
 import type { FactScope } from "../../src/application/factResolution.js";
 import { ruleRecovery } from "./ruleRecovery.js";
@@ -39,6 +40,7 @@ export type RecoveryInput = {
   lifecycle: string;
   diagnostics: readonly Diagnostic[];
   shortfalls: number;
+  payments?: readonly import("../../src/application/householdProjection.js").HouseholdLiquidityShortfallReadModel[];
   stopped: boolean;
   workerMessage?: string | undefined;
 };
@@ -64,6 +66,14 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
   const year = d.taxYear;
   if (code === "RULE_INPUT_INVALID" || code === "CONTRIBUTION_LIMIT_APPLIED" || category === "contribution_annual_facts" && d.requirement)
     return ruleRecovery(d, draft);
+  const tax = taxProblem(d);
+  if (tax) return { group: partial, problem: tax,
+    remedy: category === "opening_tax_year" ? "Start on January 1 to include the full year." :
+      "Use recorded balances. Verify tax coverage before relying on after-tax totals.",
+    action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
+  if (code === "PAYROLL_CONTRIBUTION_UNSUPPORTED") return { group: external,
+    problem: Object.hasOwn(payrollCauses, d.message ?? "") ? payrollCauses[d.message!]! : "The saved payroll policy could not be compiled.",
+    remedy: "Check the original plan terms before importing a corrected policy.", action: { kind: "import" } };
   const publication: Record<string, string> = {
     HOUSEHOLD_SOURCE_ADDRESS_INVALID: "The publisher or run reference is malformed.",
     HOUSEHOLD_SOURCE_RUN_REQUIRED: "The publication needs a run reference.",
@@ -119,7 +129,7 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     remedy: "Choose payment and refund accounts and confirm each settlement date.", action: setup("taxSetup") };
   if (category === "contribution_annual_facts") return { group: partial, problem: "Contribution eligibility is missing for " + (year ?? "this year") + ".",
     remedy: "Affected contributions were skipped. Check the annual income, plan and coverage records for that year.", action: { kind: "contributions" } };
-  if (code === "PAYROLL_WITHHOLDING_INVALID") return { group: fix, problem: "Saved paycheck elections are inconsistent.",
+  if (code === "PAYROLL_WITHHOLDING_INVALID") return { group: fix, problem: plain(d.message ?? "", "") || "The paycheck election could not be verified.",
     remedy: "Check the salary owner, receiving bank and effective dates. Import verified corrections for invalid saved records.", action: { kind: "paycheck" } };
   if (category === "wage_gross_to_net_withholding") {
     const salary = objectEntries(draft, "Income").find(item => item.income_id === d.entityId && item.income_type === "salary");
@@ -239,7 +249,16 @@ export function forecastRecovery(input: RecoveryInput): RecoveryIssue[] {
         const key = diagnosticIdentity(d);
         if (!seen.has(key)) add(key, { ...explain(d, draft, blocked), evidence: d });
       }
-      if (input.shortfalls) add("shortfalls", { group: partial, problem: input.shortfalls + " modeled payments could not be fully funded.",
+      for (const payment of input.payments ?? []) {
+        const source = payment.mortgageFunding;
+        const evidence = { operation: "Payment funding", at: payment.evaluatedAt, code: "FUNDING_SHORTFALL",
+          ...(source ? { entityId: source.liabilityId, relatedIds: source.fundingAccountIds } : {}) };
+        const purpose = payment.origin === "extra_principal" ? "Extra principal" : payment.origin === "required_debt_service" ? "Debt payment" : "Payment";
+        add(JSON.stringify([payment.evaluatedAt,payment.kind === "proposal" ? payment.claimId : payment.constraintId,payment.fundingPolicyId]),
+          { group: partial, problem: purpose + " on " + payment.evaluatedAt.slice(0,10) + " exceeds available funding.",
+            remedy: "Check modeled cash and payment sources.", evidence, action: { kind: "funding" } });
+      }
+      if (input.shortfalls && !input.payments?.length) add("shortfalls", { group: partial, problem: input.shortfalls + " modeled payments could not be fully funded.",
         remedy: "Review the payment accounts and available cash in the household forecast.", action: { kind: "funding" } });
       if (!seen.size && lifecycle === "incomplete") add("partial", { group: partial, problem: "Some outputs could not be modeled.", remedy: "Review covered periods before using totals.", action: { kind: "review" } });
     }

@@ -1,3 +1,4 @@
+export type { FailureScope } from "../diagnostics/index.js";
 import type { ProjectedCurrentLawAssumption, ProjectedTaxLawQualification, TaxCapabilityDiagnostic, TaxOutputCapabilities } from "../simulation/tax/contracts.js";
 
 declare const catalogReference: unique symbol;

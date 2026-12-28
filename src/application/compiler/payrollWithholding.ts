@@ -32,6 +32,14 @@ export const durablePayrollWithholding = (model: PortableModelEnvelope): readonl
     if (!record(primitive.parameters) || primitive.parameters.adapter !== WITHHOLDING_ADAPTER) continue;
     const parameters = primitive.parameters, bindings = primitive.input_bindings;
     const id = canonicalId(primitive, "primitive_instance_id");
+    function fail(message: string): never {
+      const refs = record(bindings) ? [bindings.income_id, bindings.deposit_account_id] : [];
+      const relatedIds = [id, parameters.ownerId, ...refs].filter((key): key is string => typeof key === "string" && UUID.test(key));
+      const source = refs[0];
+      throw new ValidationError({ severity: "error", code: "PAYROLL_WITHHOLDING_INVALID", message,
+        operation: "Validate withholding", entityType: "Income", relatedIds,
+        ...(typeof source === "string" && UUID.test(source) ? { entityId: source } : {}) });
+    }
     if (!id || objects(model, "PrimitiveInstance").filter(item => canonicalId(item, "primitive_instance_id") === id).length !== 1 || primitive.primitive_id !== "P03" || primitive.enabled !== true || !record(bindings)) fail("Withholding requires a unique enabled Income-linked P03 primitive.");
     if (roots.length !== 1 || primitive.scenario_id !== roots[0]!.scenario_id) fail("Withholding requires the active root scenario.");
     if (Object.keys(parameters).some(key => !["adapter", "ownerId", "employerId", "jurisdiction", "provenance", "userConfirmed", "calculation"].includes(key)) || Object.keys(bindings).some(key => !["income_id", "deposit_account_id"].includes(key))) fail("Unsupported withholding fields.");
@@ -66,6 +74,11 @@ export const durablePayrollWithholding = (model: PortableModelEnvelope): readonl
   for (let i = 0; i < result.length; i++) for (let j = i + 1; j < result.length; j++) {
     const a = result[i]!, b = result[j]!;
     if (a.incomeId !== b.incomeId) continue;
+    function fail(message: string): never {
+      throw new ValidationError({ severity: "error", code: "PAYROLL_WITHHOLDING_INVALID", message,
+        operation: "Compare withholding elections", entityType: "Income", entityId: a.incomeId,
+        relatedIds: [a.id,b.id,a.ownerId,b.ownerId,a.depositAccountId,b.depositAccountId] });
+    }
     if (a.depositAccountId !== b.depositAccountId) fail("One salary must retain one authorized receiving bank across its withholding elections.");
     if (a.jurisdiction === b.jurisdiction && a.start < (b.end ?? "9999-12-31") && b.start < (a.end ?? "9999-12-31")) fail("Overlapping withholding elections for the same Income and jurisdiction.");
   }
