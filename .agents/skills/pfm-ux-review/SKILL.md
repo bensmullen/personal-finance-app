@@ -7,7 +7,7 @@ description: Design, implement and independently evaluate PFM user journeys and 
 
 Use this skill for significant everyday/advanced financial authoring, planning,
 forecast and navigation journeys. Read only relevant UX capability specs
-(PFA-UX-015–023), ownership registry and existing UI. The PM controls
+(PFA-UX-015–024), the [UX Quality and AI Audit Contract](../../../docs/development/ux-quality-ai-audit-contract.md), ownership registry and existing UI. The PM controls
 consequential product vision, financial input authority, UAT and merges;
 **Codex owns ordinary interface design, implementation and architectural
 decisions**. Historical narrow `PFM_TASK_V3` grants, a required approved
@@ -29,8 +29,12 @@ pixel-perfect visual before each edit and one-publication Stop are retired.
    Coordinate concurrent owners before changing shared authoring registries.
 4. Inspect current exact-head GitHub CI, relevant test artifacts and actionable
    managed review; fix technical/UX defects and republish as needed. Independent
-   running-app visual evidence and uncoached PM UAT remain acceptance gates
-   where appropriate; JSX or green CI alone is not proof of usability.
+   running-app visual evidence, independent uncoached goal-based evaluation,
+   applicable UX-Q results and PM UAT remain distinct acceptance gates. Use
+   exact-head synthetic CI artifacts and qualified browser access; missing
+   required evidence is NOT OBSERVED, not PASS. JSX, screenshots alone, model
+   scores and green CI do not prove usability. Consolidate confirmed defects
+   on the original task; do not make the PM perform routine UX QA.
 5. Escalate only materially new journeys/strategic navigation, changed financial
    fact ownership, consequential user-facing financial/legal semantics, privacy/
    accessibility risk or incompatible concurrent writers. Don't stop for a
