@@ -39,6 +39,10 @@ acceptance or PM auto-merge.
 Heavy stress/stochastic validation remains a separately selected
 engineering-validation responsibility, not added unboundedly to ordinary CI.
 
+## User-experience acceptance
+
+For substantial UI journeys and material shared behavior apply the [UX Quality and AI Audit Contract](ux-quality-ai-audit-contract.md): scope-selected deterministic behavior/accessibility, independent rendered and uncoached goal-based evaluation, financial truth and exact-head evidence. Keep NOT OBSERVED distinct from FAIL and PASS. No automated AI gate or browser permission is activated by this policy. Preserve final PM UAT and independent financial acceptance.
+
 ## PM local-verification pause
 
 **Local Codex software verification attempts remain prohibited until the PM
