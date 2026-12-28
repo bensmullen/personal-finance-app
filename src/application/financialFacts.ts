@@ -126,6 +126,8 @@ export function recordAnnualFinancialFact(model: PortableModelEnvelope, input: {
   const existing = objects(model, "PrimitiveInstance").find(item => item.primitive_instance_id === input.id);
   if (existing) throw new Error("FINANCIAL_FACT_ID_COLLISION");
   const sources = resolveAnnualFinancialFact(model, input.field, input.scope, input.openingReference).sources;
+  if (annualFieldOwners[input.field].sponsor && input.provenance === "assumption" &&
+      sources.some(source => source.provenance !== "assumption")) throw new Error("WORKPLACE_RECORD_REQUIRES_SOURCE_CORRECTION");
   if (sources.some(source => !input.reconciledSources.includes(source.id))) throw new Error("FINANCIAL_FACT_CONFIRM_SOURCES_REQUIRED");
   const root = objects(model, "Scenario").find(item => item.enabled === true && item.base_scenario_id == null);
   if (!root) throw new Error("PAYROLL_ROOT_SCENARIO_REQUIRED");

@@ -122,7 +122,7 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     if (allocation.policy.character === "employer_401k" || allocation.policy.character === "employer_hsa") { employers.push(allocation); continue; }
     if (!["traditional_401k", "roth_401k", "after_tax_401k", "employee_hsa"].includes(allocation.policy.character) || allocation.vestedFraction !== "1" || allocation.calculation.kind === "match") return invalid("Unsupported employee payroll contribution or vesting", allocation);
     const requested = allocation.calculation.kind === "fixed" ? allocation.calculation.amount : input.gross.times(percent(allocation.calculation.rate, message => invalid(message, allocation))).round(rounding);
-    if (requested.isZero()) continue;
+    if (requested.isZero() && input.modeledPayroll && allocation.policy.modeledWorkplace) continue;
     const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested, origin(allocation));
     if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at, { ...origin(allocation), accountId: allocation.accountId })); continue; }
     appliedRuleIds.push(...decision.buckets.flatMap(bucket => [bucket.ruleId, ...(typeof bucket.facts.baseRuleId === "string" ? [domainId("tax-rule", bucket.facts.baseRuleId)] : [])]));

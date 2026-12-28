@@ -45,6 +45,8 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
   const meta = financialField(annualFieldOwners[field].fieldKey);
   const original = resolved.value === undefined ? "" : String(resolved.value);
   const futureAssumption = openingReference !== undefined && scope.taxYear > Number(openingReference.slice(0, 4));
+  const protectedRecord = futureAssumption && annualFieldOwners[field].sponsor &&
+    resolved.sources.some(source => source.provenance !== "assumption");
   const [value, setValue] = useState(original), [error, setError] = useState(""), [discard, setDiscard] = useState(false);
   const root = useRef<HTMLElement>(null);
   const dismiss = () => value === original ? close() : setDiscard(true);
@@ -68,10 +70,11 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
       <p>{referenceLabel(draft, "Person", scope.personId)} · {scope.taxYear}{scope.sponsorId && ` · ${scope.sponsorId}`}</p>
       <small>Saved once · {resolved.repair.owner}</small>
       {field === "filingStatus" && <p role="note">One household filing status for all of {scope.taxYear}. Tax calculations and IRA eligibility use this same annual fact.</p>}
-      {futureAssumption && <small>Future-year planning assumption · saving explicitly confirms {scope.taxYear} only.</small>}
+      {futureAssumption && !protectedRecord && <small>Future-year planning assumption · saving explicitly confirms {scope.taxYear} only.</small>}
       {resolved.status === "true_conflict" && <EditorFailure site="annual-conflict" operation={meta.label + " · " + scope.taxYear} problem="Recorded sources disagree. Confirm the correct value to reconcile the listed sources." action="Review annual value" />}
       {!!resolved.sources.length && <details open={resolved.status === "true_conflict"}><summary>Recorded sources</summary><ul>{resolved.sources.map(source => <li key={source.id}>{source.label}: {factLabel(field, source.value)}</li>)}</ul></details>}
-      {field === "ageAtYearEnd" ? <><p>Age on December 31: {original || "Date of birth needed"}. This is calculated from the person's recorded birth date.</p><p>Update the person's date of birth in Household & People; annual age has no independent edit.</p></> :
+      {protectedRecord ? <p>Review the recorded plan sources for {scope.taxYear}. A future-year assumption cannot replace these records. Import corrected records from the source.</p> :
+        field === "ageAtYearEnd" ? <><p>Age on December 31: {original || "Date of birth needed"}. This is calculated from the person's recorded birth date.</p><p>Update the person's date of birth in Household & People; annual age has no independent edit.</p></> :
         <form onSubmit={event => {
           event.preventDefault(); if (problem) return;
           try { setDraft(recordAnnualFinancialFact(draft, { id: crypto.randomUUID(), field, scope,
@@ -100,7 +103,7 @@ export function AnnualFactsReview({ draft, character, scope, modeledPay, modeled
       {field !== "ageAtYearEnd" && <button type="button" onClick={() => open(field, scope)}>{resolved.status === "true_conflict" ? "Reconcile" : "Review"} {meta.label.toLowerCase()}</button>}
       {field === "ageAtYearEnd" && <small>From date of birth · Household & People</small>}
     </dd></div>;
-  })}</dl><small>Each value belongs to its named source editor; this summary does not edit a second copy. Annual records apply to this year only. Scenario choices continue until changed.</small></details>;
+  })}</dl><small>Edit each value at its named source. Later years need their own dated facts.{character.endsWith("_401k") && " Modeled workplace choices continue until changed."}</small></details>;
 }
 export function AnnualFactsOwner({ draft, owner }: { draft: PersonalDraft; owner: "people" | "income" | "investment" }) {
   const open = useContext(OwnerEditor);

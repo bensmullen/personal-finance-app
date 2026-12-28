@@ -39,7 +39,7 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
   test.use({viewport:{width,height: width === 390 ? 844 : 900},hasTouch:width === 390});
   test("501 posts 2026 through 2050 without annual authoring",async({page},info)=>{
     test.setTimeout(180000);
-    const metrics: { months:number; capacityBytes:number; rows:number; last:string }[] = [];
+    const metrics: { months:number; capacityBytes:number; rows:number; last:string; workplaceErrors:number }[] = [];
     page.on("console",event => {
       if (event.text().startsWith("Roth metrics ")) metrics.push(JSON.parse(event.text().slice("Roth metrics ".length)));
     });
@@ -54,7 +54,8 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
             const rows = data.result?.contributionCapacities;
             if (rows?.some((r:any)=>r.modeledRoth)) console.info("Roth metrics " + JSON.stringify({
               months:data.result.points.length,capacityBytes:new TextEncoder().encode(JSON.stringify(rows)).length,
-              rows:rows.length,last:rows.find((r:any)=>r.year===2050 && r.modeledRoth)?.forecastUsage,
+              rows:rows.length,workplaceErrors:data.result.diagnostics.filter((d:any)=>/PLAN_COMPENSATION|ROTH_FEATURE|ROTH_CATCHUP/.test(d.requirement)).length,
+              last:rows.find((r:any)=>r.year===2050 && r.modeledRoth)?.forecastUsage,
             }));
           });
         }
@@ -63,7 +64,7 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
     });
     await electRoth(page,"2051-01-01");
     const summary = form(page).locator(".workplace-summary");
-    await summary.scrollIntoViewIfNeeded();
+    await summary.evaluate(el=>el.scrollIntoView({block:"center"}));
     await summary.screenshot({path:info.outputPath("election.png")});
     const actions = await showStatusActions(page);
     const status = actions.getByRole("status",{name:"Household forecast status"});
@@ -89,7 +90,7 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
       await page.screenshot({path:info.outputPath("posted-"+year+".png")});
     }
     const measurement = metrics.find(row=>row.months===300);
-    expect(measurement).toMatchObject({rows:50,last:usage2050()});
+    expect(measurement).toMatchObject({rows:50,last:usage2050(),workplaceErrors:0});
     expect(measurement!.capacityBytes).toBeLessThan(50 * 1024);
     await writeFile(info.outputPath("worker-summary.json"),JSON.stringify(measurement));
     await expect(elective.filter({hasText:"/ 2050"})).toContainText("Ordinary limit only");
@@ -108,9 +109,14 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
     await page.addStyleTag({content:"html {font-size:200%}"});
     await year.selectOption("2028");
     await roth.selectOption("verified");
-    await page.keyboard.press("Escape");
+    await roth.press("Escape");
     await expect(roth).toHaveValue("yes");
     await expect(pay).toBeFocused();
+    await roth.selectOption("no");
+    await panel.getByRole("button",{name:"Save from 2028"}).click();
+    const undo = page.getByRole("button",{name:"Undo last local edit",exact:true});
+    await undo.click();
+    await expect(roth).toHaveValue("yes");
     await roth.selectOption("no");
     await panel.getByRole("button",{name:"Save from 2028"}).click();
     await year.selectOption("2027");
@@ -127,7 +133,7 @@ for (const width of [1440,390]) test.describe("Existing synthetic Roth " + width
     await roth.evaluate(node=>node.scrollIntoView({block:"center"}));
     await page.screenshot({path:info.outputPath("roth-200.png")});
     expect(await panel.evaluate(el=>el.scrollWidth <= el.clientWidth + 1)).toBe(true);
-    await page.getByRole("button",{name:"Undo last local edit",exact:true}).click();
+    await undo.click();
     await expect(roth).toHaveValue("yes");
     await panel.getByRole("button",{name:"Return to contribution"}).click();
     await expect(review).toBeFocused();
@@ -208,5 +214,6 @@ for (const width of [1440,390]) test("New household selects modeled workplace as
   await expect(pane(page)).toContainText("72,984.71 USD");
   await pane(page).getByLabel("Plan pay year",{exact:true}).selectOption("2050");
   await expect(pane(page)).toContainText("Roth available — Yes · Planning assumption");
+  await expect(pane(page)).toContainText("148,362.9 USD");
   await pane(page).locator("fieldset").first().screenshot({path:info.outputPath("new-plan.png")});
 });

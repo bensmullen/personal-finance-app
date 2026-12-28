@@ -69,7 +69,7 @@ function GroupPolicy({ model, apply, group, review, year, law }: Editor & { grou
   const [roth, setRoth] = useState(choice.roth);
   const [links, setLinks] = useState<readonly string[]>(prior?.componentIds ?? []);
   const [error, setError] = useState("");
-  const [single, setSingle] = useState(choice.current?.single ?? false);
+  const [single, setSingle] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [payChanged, setPayChanged] = useState(false);
   const [rothChanged, setRothChanged] = useState(false);
@@ -82,9 +82,12 @@ function GroupPolicy({ model, apply, group, review, year, law }: Editor & { grou
     (policy !== "bonus" || c.income_type === "bonus"));
   const extras = policy !== "base" && policy !== "verified";
   const pay = review.eligible(group, year);
+  const payDuration = prior && ("lastYear" in prior ? prior.firstYear + "–" + prior.lastYear :
+    prior.single ? "only " + prior.firstYear : "from " + prior.firstYear);
+  const rothDuration = choice.feature && (choice.feature.roth?.single ? "only " : "from ") + choice.feature.firstYear;
   function cancel() {
     setPolicy(saved); setRoth(choice.roth); setLinks(prior?.componentIds ?? []);
-    setPayChanged(false); setRothChanged(false); setDirty(false); setSingle(choice.current?.single ?? false);
+    setPayChanged(false); setRothChanged(false); setDirty(false); setSingle(false);
     setError(""); focus();
   }
   function save(remove = false) {
@@ -96,8 +99,8 @@ function GroupPolicy({ model, apply, group, review, year, law }: Editor & { grou
     }
     try {
       const next = editWorkplace(config, group, year, remove ? undefined : {
-        single, ...(payChanged ? { pay: { policy, componentIds: selected } } : choice.current?.pay ? { pay: choice.current.pay } : {}),
-        ...(rothChanged || choice.current?.roth ? { roth } : {}),
+        single, ...(payChanged ? { pay: { policy, componentIds: selected } } : {}),
+        ...(rothChanged ? { roth } : {}),
       });
       apply(savePlanning(model, next, makeId));
       setDirty(false); setError("");
@@ -108,7 +111,8 @@ function GroupPolicy({ model, apply, group, review, year, law }: Editor & { grou
   return <fieldset ref={ref} id={"workplace-" + group.personId + "-" + encodeURIComponent(group.sponsorId)}
     onKeyDown={e => { if (dirty && e.key === "Escape") cancel(); }}>
     <legend>{label(model, group)} · {year}</legend>
-    <p>{single ? "Only " + year : "From " + year + " until changed"}, while this job and plan apply. Use gross pay before withholding.</p>
+    <p>Changes apply {dirty && single ? "only in " + year : "from " + year + " until changed"} while this job and plan apply. Use gross pay before withholding.</p>
+    {(payDuration || rothDuration) && <p>Saved choices · {[payDuration && "Plan pay " + payDuration, rothDuration && "Roth " + rothDuration].filter(Boolean).join(" · ")}</p>}
     {config.changes?.some(p => p.personId === group.personId && p.sponsorId === group.sponsorId) &&
       <p>Changed years · {config.changes.filter(p => p.personId === group.personId && p.sponsorId === group.sponsorId)
         .map(p => p.firstYear).sort((a,b) => a-b).join(", ")}. Select a changed year to edit or remove it.</p>}
@@ -143,6 +147,7 @@ function GroupPolicy({ model, apply, group, review, year, law }: Editor & { grou
     <details><summary>Annual plan records · {year}</summary>
       <AnnualRepair field="eligiblePlanCompensation" scope={scope} />
       <AnnualRepair field="planHasRoth" scope={scope} />
+      <AnnualRepair field="priorYearSponsorWages" scope={scope} />
     </details>
   </fieldset>;
 }

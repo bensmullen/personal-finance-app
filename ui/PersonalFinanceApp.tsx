@@ -558,9 +558,14 @@ export function PersonalFinanceApp() {
         [...new Set([...Object.keys(previous.draft.objects), ...Object.keys(draft.objects)])].every(key =>
           key === "PrimitiveInstance" || previous.draft!.objects[key] === draft.objects[key])) {
       const before = reviewPlanning(previous.draft)?.config, after = reviewPlanning(draft)?.config;
-      if (before && after && JSON.stringify(before) !== JSON.stringify(after)) {
+      const priorPrimitives = previous.draft.objects.PrimitiveInstance ?? [];
+      const newPrimitives = draft.objects.PrimitiveInstance ?? [];
+      const firstEdit = !before && after && newPrimitives.length === priorPrimitives.length + 1 &&
+        priorPrimitives.every((item, index) => newPrimitives[index] === item);
+      if ((before || firstEdit) && after && JSON.stringify(before) !== JSON.stringify(after)) {
+        const original = previous.draft;
         setUndo({ summary: "planning assumption", restore: () => {
-          updateCanonicalModel(savePlanning(draft, before, randomId));
+          updateCanonicalModel(original);
           setLawAccepted(previous.lawAccepted);
         } });
         return;
@@ -3732,7 +3737,7 @@ function contributionFieldHelp(key: string): string {
   return help[key] ?? "Use the recorded annual contribution fact in the displayed unit. The app needs this to apply the correct eligibility limit; unknown facts remain incomplete. For example select Single only when that is the established filing status for the contribution year.";
 }
 
-function PayrollReadiness({ draft, character, scope, investmentId, incomeId, accountId, modeledPay, modeledRoth }: { modeledRoth?: boolean | undefined; modeledPay?: string | undefined;
+function PayrollReadiness({ draft, character, scope, investmentId, incomeId, accountId, eligiblePay, rothAvailable }: { rothAvailable?: boolean | undefined; eligiblePay?: string | undefined;
   draft: PersonalDraft; character: string; scope: FactScope; investmentId: string; incomeId: string; accountId: string;
 }) {
   const { act } = useContext(FinancialResultModels);
@@ -3742,7 +3747,16 @@ function PayrollReadiness({ draft, character, scope, investmentId, incomeId, acc
   const origin = { positionId:investmentId, incomeId, accountId, personId:scope.personId, ...(scope.householdId ? {householdId:scope.householdId} : {}),
     character, taxYear:String(scope.taxYear), ...(scope.sponsorId ? {sponsorId:scope.sponsorId} : {}) };
   try {
-    const issues = payrollPrerequisiteDetails(character, { ...(modeledPay === undefined ? {} : { eligiblePlanCompensation: modeledPay }), ...(modeledRoth === undefined ? {} : { planHasRoth: modeledRoth }), ...read(character, scope) }, true).map(detail => {
+    const facts = read(character, scope);
+    const { eligiblePlanCompensation: _pay, planHasRoth: _feature, ...otherFacts } = facts;
+    // Use the same resolved choices as the summary. Verified-only choices
+    // exclude a dated assumption even when the underlying record exists.
+    const resolved = character === "roth_401k" ? {
+      ...otherFacts,
+      ...(eligiblePay === undefined ? {} : { eligiblePlanCompensation: eligiblePay }),
+      ...(rothAvailable === undefined ? {} : { planHasRoth: rothAvailable }),
+    } : character.endsWith("_401k") && eligiblePay !== undefined ? { ...facts, eligiblePlanCompensation: eligiblePay } : facts;
+    const issues = payrollPrerequisiteDetails(character, resolved, true).map(detail => {
       const evidence = {...origin,...detail,code:"RULE_INPUT_INVALID",entityType:"contribution",operation:"Check draft payroll eligibility"};
       return {...explain(evidence,draft,true),evidence};
     });
@@ -3774,7 +3788,7 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
   const [fields, setFields] = useState<Record<string, string>>({ taxYear: "2026" });
   const [excessPolicy, setExcessPolicy] = useState<"reject" | "auto_cap">("reject"); const [error, setError] = useState<ReturnType<typeof rejectedPolicy>>();
   const saved = useMemo(() => { try { return { plans: getPayrollContributionPlans(draft), error: undefined }; } catch (failure) { return { plans: [], error: rejectedPolicy(failure) }; } }, [draft]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     setError(undefined);
     setOpeningUnvested(getPayrollOpeningUnvestedUnits(draft, investmentId));
     const plan = saved.plans.find(item => item.allocation.positionId === investmentId); if (!plan) {
@@ -3859,7 +3873,7 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
     </div>}
     <FinancialSection title="Annual eligibility facts" open={!!investmentId && !pay?.policy}>{input("taxYear", "Payroll contribution year")}
       <AnnualFactsReview modeledRoth={modeledRoth} modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
-      <PayrollReadiness modeledRoth={modeledRoth} modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} investmentId={investmentId} incomeId={incomeId} accountId={String(destinationAccount?.account_id ?? "")} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
+      <PayrollReadiness rothAvailable={roth?.value} eligiblePay={pay?.amount} draft={draft} character={character} investmentId={investmentId} incomeId={incomeId} accountId={String(destinationAccount?.account_id ?? "")} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
     </FinancialSection>
     <label>When a contribution exceeds the limit<select aria-label="When a contribution exceeds the limit" value={excessPolicy} onChange={event => setExcessPolicy(event.target.value === "auto_cap" ? "auto_cap" : "reject")}><option value="reject">Stop and report the excess</option><option value="auto_cap">Reduce to the remaining allowance</option></select></label>
     <FieldHelp label="When a contribution exceeds the limit">Payroll excess policy chooses whether to reject an over-limit contribution or reduce it to the known remaining allowance. For example, if $100 remains and $150 is requested, reducing contributes $100. Missing eligibility facts still stay incomplete.</FieldHelp>
@@ -3879,7 +3893,6 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
         setDraft(authorPayrollContributionPlan(draft, { primitiveId: typeof investment.contribution_model_id === "string" ? investment.contribution_model_id : randomId(), investmentId, incomeId, priority: Number(priority), character, calculation: kind === "fixed" ? { kind, amount } : kind === "percent" ? { kind, rate } : { kind, rate, compensationCapRate: capRate }, planKey, vestedFraction: character === "employer_401k" ? vested : "1", excessPolicy, ...(!character.endsWith("_hsa") ? { openingUnvestedQuantity: openingUnvested } : {}),
           contingentEvents: character !== "employer_401k" ? [] : [...(vestDate ? [{ eventId: existing?.events.find(event => event.kind === "vest")?.eventId ?? randomId(), kind: "vest" as const, date: vestDate }] : []), ...(forfeitDate ? [{ eventId: existing?.events.find(event => event.kind === "forfeit")?.eventId ?? randomId(), kind: "forfeit" as const, date: forfeitDate }] : [])],
           facts })); setError(undefined);
-        setError(undefined);
       } catch (failure) { setError(rejectedPolicy(failure,{investmentId,year:fields.taxYear ?? "",ids:[incomeId,destinationAccount?.account_id,destinationAccount?.owner_id]})); }
     }}>Save payroll contribution</button>
     {error && <AuthoringError draft={draft} failure={error} route="payroll" />}

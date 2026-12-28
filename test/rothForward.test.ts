@@ -67,6 +67,23 @@ describe("501 · scenario-scoped workplace choices", () => {
     expect(() => savePlanning(draft,{...disabled,changes:[...disabled.changes!,...disabled.changes!]},key)).toThrow();
   });
 
+  it("keeps the duration of the other choice when editing the same starting year", () => {
+    const pay = { policy: "verified" as const, componentIds: [] };
+    const no = editWorkplace(newPlanning(),group,2028,{ single:false, roth:"no" });
+    const oneYearPay = editWorkplace(no,group,2028,{ single:true, pay });
+    expect(oneYearPay.changes).toHaveLength(1);
+    expect(workplaceChoice(oneYearPay,group,2028)).toMatchObject({policy:"verified",roth:"no"});
+    expect(workplaceChoice(oneYearPay,group,2050)).toMatchObject({policy:"base",roth:"no"});
+    const exception = editWorkplace(newPlanning(),group,2028,{single:true,roth:"no"});
+    const forwardPay = editWorkplace(exception,group,2028,{single:false,pay});
+    expect(workplaceChoice(forwardPay,group,2028)).toMatchObject({policy:"verified",roth:"no"});
+    expect(workplaceChoice(forwardPay,group,2029)).toMatchObject({policy:"verified",roth:"yes"});
+    const both = editWorkplace(no,group,2028,{single:false, pay});
+    const oneYearRoth = editWorkplace(both,group,2028,{ single:true, roth:"verified" });
+    expect(workplaceChoice(oneYearRoth,group,2028)).toMatchObject({policy:"verified",roth:"verified"});
+    expect(workplaceChoice(oneYearRoth,group,2050)).toMatchObject({policy:"verified",roth:"yes"});
+  });
+
   it("rejects invalid wage identity, unsupported cadence, net pay and ambiguous links", () => {
     const draft = elect(createFlagshipHouseholdDraft());
     const source = objects(draft,"Income")[0]!;
@@ -107,6 +124,8 @@ describe("501 · scenario-scoped workplace choices", () => {
   it("honors recorded No even before age 50 and invalidates replay on correction or withdrawal", () => {
     const model = elect(createFlagshipHouseholdDraft());
     const no = recordAnnualFinancialFact(model,{id:integratedId(503),field:"planHasRoth",scope,value:false,reconciledSources:[]});
+    expect(()=>recordAnnualFinancialFact(no,{id:integratedId(504),field:"planHasRoth",scope,value:true,
+      provenance:"assumption",reconciledSources:[integratedId(503)]})).toThrow(/SOURCE_CORRECTION/);
     const yes = recordAnnualFinancialFact(no,{id:integratedId(504),field:"planHasRoth",scope,value:true,reconciledSources:[integratedId(503)]});
     expect(planningReview(no).roth(group,2026)).toMatchObject({status:"known",value:false});
     expect(planningReview(no).roth(group,2027)).toMatchObject({status:"modeled",value:true});
@@ -123,6 +142,7 @@ describe("501 · scenario-scoped workplace choices", () => {
     const baseline = createFlagshipHouseholdDraft();
     const base = run(baseline);
     const draft = elect(baseline);
+    expect(importPersonalModelJson(exportPersonalModelJson(draft))).toEqual(draft);
     const forecast = run(draft);
     expect(forecast.status).toBe("completed");
     expect(forecast.contributionCapacities.find(r=>r.bucketIdentity.includes("401k_elective")))

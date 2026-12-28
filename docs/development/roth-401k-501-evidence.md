@@ -45,7 +45,8 @@ not a human usability score or an extrapolation of yearly click counts.
   Combined room after usage is $51,617.33.
 - The 2050 oracle independently grows months 282–293, rounds gross to cents
   and rounds each 5% contribution half to even. The projected additions
-  ceiling is $72,000. Without prior sponsor wages only ordinary deferrals
+  ceiling is $72,000. The two browser runs measured $10,963.98 of usage
+  and $61,036.02 remaining in the combined bucket. Without prior sponsor wages only ordinary deferrals
   are supported. The worker must release 300 periods and 50 annual bucket
   rows without manufacturing historical facts or payroll authorization.
 
@@ -53,4 +54,6 @@ See `test/rothForward.test.ts` for the worker, cold restore, journal and
 reference comparisons and `e2e/roth-forward.spec.ts` for the two viewports,
 200% text, keyboard, touch, persistence and source recovery. Use the exact
 implementation head's Actions results and browser artifacts to establish
-which checks passed. The reproduction jobs are diagnostic evidence only.
+which checks passed. On the first implementation run (52371056842),
+shards 2 and 5 each measured 23,204 bytes for the 50 capacity rows.
+The replay and interaction failures on that head require a fresh run. The reproduction jobs are diagnostic evidence only.
