@@ -9,7 +9,8 @@
       "blocking_transition": "Declare D1/U1B UI product accepted only after #120 uncoached PM UAT proves user journeys and financial forecast semantics end-to-end for integrated D1 and supported D2, with source handshakes owned by D2-D #149. Technical checkpoint merges do not imply acceptance.",
       "required_issue_numbers": [
         120,
-        498
+        498,
+        501
       ]
     },
     "D2": {
@@ -305,7 +306,8 @@
       "blocking_gate": "D1_U1",
       "depends_on": [
         493,
-        498
+        498,
+        501
       ],
       "spec_requirement_ids": [
         "PFA-DET-013",
@@ -1612,6 +1614,28 @@
         "PFA-UX-024"
       ],
       "scope": "PM UAT derived-state capability: remove repeat entry of supported projected annual salaries and other calculable onboarding/forecast facts, show provenance and reactive P03/P08 model results, permit scoped dated future overrides, derive 401(k) plan-eligible compensation only with established same-plan rules or explicit source-bounded modeling assumptions, protect missing authority/tax/RMD and final worker/reference. Original #498; final uncoached UAT #120 remains owner."
+    },
+    {
+      "issue_number": 501,
+      "owner_stage": "U1B-UAT-Roth-401k-modeled-plan-assumptions",
+      "blocking_gate": "D1_U1",
+      "depends_on": [
+        498
+      ],
+      "spec_requirement_ids": [
+        "PFA-DET-014",
+        "PFA-DET-015",
+        "PFA-UX-016",
+        "PFA-UX-017",
+        "PFA-UX-018",
+        "PFA-UX-019",
+        "PFA-UX-020",
+        "PFA-UX-021",
+        "PFA-UX-022",
+        "PFA-UX-023",
+        "PFA-UX-024"
+      ],
+      "scope": "PM UAT P1 after merged #500: preselect hypothetical Roth-plan Yes and base-gross-salary-only eligible pay for normal existing as well as new synthetic scenario contributions, then carry forward same-plan user assumptions across future years until explicit effective-dated change; preserve source-vs-model semantics, verified No and legal/tax/year boundaries, actual net-pay cash vs eligible compensation, and full calculation/worker/replay and browser acceptance."
     }
   ],
   "legacy_open_task_reconciliation": {
