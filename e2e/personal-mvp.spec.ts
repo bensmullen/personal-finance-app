@@ -1,7 +1,7 @@
 import { importDraft } from "./importDraft.js";
 import { expect, test } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import { clickFinancialDestination, openFinancialSection, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
+import { navigateOwner, clickFinancialDestination, openFinancialSection, saveCurrentModel, showReadiness, showForecastLimitations as showSourceForecastLimitations } from "./navigation.js";
 
 async function openRibbonForecast(page: import("@playwright/test").Page) {
   const more = page.getByRole("button", { name: "More", exact: true });
@@ -736,6 +736,17 @@ test("D1 IRA and HSA edits preserve annual eligibility gaps and visible economic
   page.on("console", message => { if (message.type() === "error") errors.push(message.text()); });
   page.on("pageerror", error => errors.push(error.message));
   await importDraft(page, importPersonalModelJson(await readFile(new URL("../test/fixtures/d1-integrated-uat-model.json", import.meta.url), "utf8")));
+  // This is the source-only negative case. The imported salary now supplies
+  // hypothetical workplace pay unless the user chooses verified records.
+  await navigateOwner(page, "Plan", "Assumptions");
+  const assumptions = page.getByRole("region", { name: "Planning assumptions", exact: true });
+  const planPay = assumptions.getByLabel("401(k) plan pay", { exact: true });
+  await expect(planPay).toHaveValue("base");
+  await assumptions.getByLabel("Plan pay year", { exact: true }).selectOption("2027");
+  await planPay.selectOption("verified");
+  await assumptions.getByRole("button", { name: "Save from 2027", exact: true }).click();
+  await assumptions.getByLabel("Plan pay year", { exact: true }).selectOption("2028");
+  await expect(planPay).toHaveValue("verified");
   await openSalaryFacts(page);
   const manage = async (accountName: string, symbol: string) => {
     await page.getByRole("button", { name: "Investing", exact: true }).click();

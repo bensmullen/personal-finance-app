@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { authorPayrollContributionPlan, createFlagshipHouseholdDraft, exportPersonalModelJson,
   importPersonalModelJson, patchPersonalObject, type PersonalDraft } from "../src/application/personalMvp.js";
 import { createGoldenExampleConfiguration, GOLDEN_HOUSEHOLD_IDS as ids } from "../src/application/goldenHousehold.js";
+import { contributionCapacityReadModel } from "../src/application/compiler/contributionReadModel.js";
 import { objects } from "../src/application/compiler/shared.js";
 import { planningReview } from "../src/application/planningReview.js";
 import { recordAnnualFinancialFact, resolveAnnualFinancialFact } from "../src/application/financialFacts.js";
@@ -100,6 +101,26 @@ describe("501 · scenario-scoped workplace choices", () => {
     expect(planningReview(assumed).roth(group,2026)).toBeUndefined();
     expect(planningReview(assumed).eligible(group,2026)?.amount).toBe("54334.04");
   });
+
+  it("requires prior wages in both preview and execution for a traditional deferral at age 50", () => {
+    const draft = createFlagshipHouseholdDraft();
+    const account = { ...draft, objects: { ...draft.objects,
+      Person: objects(draft,"Person").map(p=>p.person_id === ids.person ? {...p,date_of_birth:"1976-01-01"} : p),
+      Account: objects(draft,"Account").map(a=>a.account_id === ids.retirementAccount ?
+        {...a,account_type:"traditional_401k",tax_treatment:"tax_deferred"} : a),
+      Investment: objects(draft,"Investment").map(i=>i.investment_id === ids.retirementInvestment ?
+        {...i,tax_treatment:"tax_deferred"} : i),
+    } };
+    const traditional = authorPayrollContributionPlan(account, {
+      primitiveId: integratedId(512), investmentId: ids.retirementInvestment, incomeId: ids.income,
+      priority: 10, character: "traditional_401k", calculation: { kind: "percent", rate: "0.05" },
+      planKey: group.sponsorId, facts: { taxYear: 2026, planHasRoth:true }, vestedFraction: "1", excessPolicy: "reject",
+    });
+    const row = contributionCapacityReadModel(traditional).find(r=>r.bucketIdentity.includes("401k_elective"));
+    expect(row?.annualLimit).toBeUndefined();
+    expect(row?.diagnostics).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
+    expect(JSON.stringify(run(traditional).diagnostics)).toContain("ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED");
+  },30000);
 
   it("keeps no election and zero election cash identical, including tax", () => {
     const original = createFlagshipHouseholdDraft();

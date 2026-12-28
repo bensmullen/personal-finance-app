@@ -504,7 +504,11 @@ const runCompiledHouseholdProjectionInternal = (
   // Admit the same owned D1 extension through the reference scheduler.
   // Preserve the frozen built-in calculations and exclude arbitrary callbacks.
   const hasDomainWork = participants.some(isDomainMechanicsParticipant);
-  const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork);
+  // Forecast payroll with an elected plan also needs the compiler-owned
+  // tax close, even in a household with no other integrated participants.
+  const hasWorkplacePayroll = compiled.cashFlowInput?.incomes.some(stream =>
+    stream.modeledPayroll && stream.payrollContributions?.some(a => a.policy.character.endsWith("_401k")));
+  const hasIntegratedWork = Boolean(medicare || observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork || hasWorkplacePayroll);
   const additional = medicare === undefined ? participants.filter(participant =>
     isConsumerDebtOriginalParticipant(participant) || ownsHealth(participant) || ownsBenefit(participant) ||
     isDomainMechanicsParticipant(participant) || hasIntegratedWork && isCanonicalTaxParticipant(participant))
@@ -1072,7 +1076,7 @@ const runCompiledHouseholdProjectionInternal = (
           const includesFixedIncome = group.some(item => item.operationClass === "fixed_income:occurrence");
           const sourced = new Set(prepared.liabilities?.operations.filter(operation => operation.loan.originalSource !== undefined &&
             group.some(item => item.id === operation.descriptor.id)).map(operation => operation.descriptor.id));
-          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork && !hasDomainWork ? outcomeSignature(preview) :
+          const previewSignature = (preview: InstantExecution) => preview.debitDenials.size === 0 && medicare === undefined && !hasHealthWork && !hasBenefitWork && !hasDomainWork && !hasWorkplacePayroll ? outcomeSignature(preview) :
             canonicalSerialize({ denials: [...preview.debitDenials].sort(), outcome: outcomeSignature(preview, includesFixedIncome),
               ...(hasIntegratedWork ? { runtime: operationRuntime(preview.state), extensionFacts: includesFixedIncome
                 ? fixedIncomeExtensionSignature(preview.extensionFacts) : preview.extensionFacts } : {}) });
@@ -1446,7 +1450,7 @@ const runCompiledHouseholdProjectionInternal = (
             ...investmentPeriods.map((item) => item.traceRefs),
             ...liabilityPeriods.map((item) => item.traceRefs),
             extraPrincipalTraceRefs,
-            ...(observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork ? extensionFacts.map(fact => fact.traceRefs) : []),
+            ...(observeBoundDebt || hasHealthWork || hasBenefitWork || hasDomainWork || hasWorkplacePayroll ? extensionFacts.map(fact => fact.traceRefs) : []),
           ) ?? Object.freeze([]),
         ...(cashFlow === undefined ? {} : { cashFlow }),
         ...(investments === undefined ? {} : { investments }),

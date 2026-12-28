@@ -124,5 +124,5 @@ export function workplaceCapacity(kind: D1CapacityKind, facts: D1ContributionFac
     return { status: "incomplete", kind, diagnostics: [facts.planHasRoth === false
       ? "ROTH_FEATURE_UNAVAILABLE" : "ROTH_FEATURE_REQUIRED"] };
   }
-  return deriveD1ContributionCapacity(kind, facts, undefined, modeled);
+  return deriveD1ContributionCapacity(kind, facts, undefined, modeled && character === "roth_401k");
 }

@@ -55,15 +55,15 @@ export const contributionCapacityReadModel = (model: PortableModelEnvelope, stat
       if (group) {
         if (preview) facts.eligiblePlanCompensation = money(preview.amount);
         else delete facts.eligiblePlanCompensation;
+        if (resolveAnnualFinancialFact(model,"priorYearSponsorWages", { personId: group.personId,
+            householdId: plan.policy.householdId, taxYear: year, sponsorId: group.sponsorId }).status === "assumed")
+          delete facts.priorYearSponsorWages;
         if (plan.policy.character === "roth_401k") {
-          if (resolveAnnualFinancialFact(model,"priorYearSponsorWages", { personId: group.personId,
-              householdId: plan.policy.householdId, taxYear: year, sponsorId: group.sponsorId }).status === "assumed")
-            delete facts.priorYearSponsorWages;
           if (roth?.value !== undefined) facts.planHasRoth = roth.value;
           else delete facts.planHasRoth;
         }
       }
-      const capacity = workplaceCapacity(binding.kind, facts, plan.policy.character, !!group || plan.policy.modeledWorkplace);
+      const capacity = workplaceCapacity(binding.kind, facts, plan.policy.character, plan.policy.modeledWorkplace || (!!group && plan.policy.character === "roth_401k"));
       const limit = capacity.status === "complete" ? capacity.catchupPending ? capacity.ordinaryCapacity : capacity.capacity : undefined;
       const ledger = Object.values(state?.contributions ?? opening ?? {});
       const sum = (entries: typeof ledger) => entries.flatMap(entry => entry.buckets.filter(bucket => bucket.identity === identity)).reduce((total, bucket) => total.plus(bucket.amount), Money.zero(USD));
