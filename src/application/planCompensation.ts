@@ -1,6 +1,6 @@
 import type { PortableModelEnvelope as Model } from "../model/modelVersion.js";
 import type { ContributionPolicy } from "../simulation/contributions.js";
-import type { VerticalSlice2Input } from "../simulation/verticalSlice2.js";
+import type { CompiledCashFlow } from "./compiler/cashFlow.js";
 import { Money, USD, money } from "../values/index.js";
 import { objects, utcDate } from "./compiler/shared.js";
 import { annualOccurrences, compiledPayStreams, type PayStream } from "./annualPay.js";
@@ -21,7 +21,9 @@ export function workplaceGroups(links: readonly { incomeId: string; policy: Cont
     if (!match) groups.push({ personId: policy.personId, sponsorId, salaryIds: [incomeId] });
     else match.salaryIds = [...new Set([...match.salaryIds, incomeId])].sort();
   }
-  return groups;
+  // A salary assigned to different sponsors has no unambiguous modeled scope.
+  return groups.map(group => groups.some(other => other !== group && other.personId === group.personId &&
+    other.salaryIds.some(id => group.salaryIds.includes(id))) ? { ...group, salaryIds: [] } : group);
 }
 
 export function compensation(model: Model, streams: readonly PayStream[], group: Workplace, year: number, config: Planning) {
@@ -54,7 +56,7 @@ export function compensation(model: Model, streams: readonly PayStream[], group:
 
 /** Enrich ONLY the forecast copy after resolving scenario growth and events.
  * Legacy and historical policies, YTD usage and authorized source books stay untouched. */
-export function modeledPlanPolicies(model: Model, input: VerticalSlice2Input) {
+export function modeledPlanPolicies(model: Model, input: CompiledCashFlow["input"]) {
   const config = planning(model);
   if (!config) return (policy: ContributionPolicy) => policy;
   const groups = workplaceGroups(input.incomes.flatMap(i => (i.payrollContributions ?? []).map(a => ({ incomeId: i.id, policy: a.policy }))));

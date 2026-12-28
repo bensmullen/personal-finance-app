@@ -1,5 +1,5 @@
 "use client";
-import { currentPlan } from "../../src/application/forecastSetup.js";
+import { currentPlan, starterValues } from "../../src/application/forecastSetup.js";
 import { useMemo, useState, useRef } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { reviewPlanning, type planningReview } from "../../src/application/planningReview.js";
@@ -16,18 +16,20 @@ const makeId = () => crypto.randomUUID();
 const usd = (amount: string) => formatExactMoney(amount, "USD");
 const label = (model: PersonalDraft, group: Workplace) => referenceLabel(model, "Person", group.personId) + " · " + group.sponsorId;
 
-function Override({ model, apply, incomeId, year, review }: Editor & { incomeId: string; year: number; review: Review }) {
+function Override({ model, apply, incomeId, year, review, law }: Editor & { law: boolean; incomeId: string; year: number; review: Review }) {
   const prior = review.config?.overrides.find(o => o.incomeId === incomeId && o.year === year);
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState("");
+  const [monthly, setMonthly] = useState(prior?.monthly ?? "");
+  const [reason, setReason] = useState(prior?.reason ?? "");
   const trigger = useRef<HTMLButtonElement>(null);
   const close = () => { setEditing(false); setError(""); requestAnimationFrame(() => trigger.current?.focus()); };
   function commit(edit?: { monthly: string; reason: string }) {
-    try { apply(changeOverride(model, incomeId, year, edit, makeId)); close(); }
+    try { apply(changeOverride(model, incomeId, year, edit, makeId, law)); close(); }
     catch { setError("Enter monthly gross in dollars and cents and a short reason. Check that the salary is still active."); }
   }
   return <>
-    <button type="button" ref={trigger} aria-expanded={editing} onClick={() => setEditing(true)}>{prior ? "Edit override" : "Override"} {year}</button>
+    <button type="button" ref={trigger} aria-expanded={editing} onClick={() => { setMonthly(prior?.monthly ?? ""); setReason(prior?.reason ?? ""); setEditing(true); }}>{prior ? "Edit override" : "Override"} {year}</button>
     {prior && <button type="button" onClick={() => commit()}>Return to calculated</button>}
     {editing && <form onKeyDown={e => { if (e.key === "Escape") close(); }} onSubmit={e => {
       e.preventDefault();
@@ -35,11 +37,11 @@ function Override({ model, apply, incomeId, year, review }: Editor & { incomeId:
       commit({ monthly: String(values.get("monthly")).trim(), reason: String(values.get("reason")).trim() });
     }}>
       <p>Replace each scheduled paycheck in {year} only. Later years resume calculated pay.</p>
-      <FieldShell fieldKey="salaryOverride" required><input autoFocus name="monthly" defaultValue={prior?.monthly} inputMode="decimal" required /></FieldShell>
-      <FieldShell fieldKey="overrideReason" required><input name="reason" defaultValue={prior?.reason} maxLength={160} required /></FieldShell>
+      <FieldShell fieldKey="salaryOverride" required><input autoFocus name="monthly" value={monthly} onChange={event => setMonthly(event.target.value)} inputMode="decimal" required /></FieldShell>
+      <FieldShell fieldKey="overrideReason" required><input name="reason" value={reason} onChange={event => setReason(event.target.value)} maxLength={160} required /></FieldShell>
       <button>Save override</button><button type="button" onClick={close}>Cancel</button>
     </form>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert" data-notification="salary-override">{error}</p>}
   </>;
 }
 
@@ -49,7 +51,7 @@ function GroupPolicy({ model, apply, group, review, year }: Editor & { group: Wo
   const [policy, setPolicy] = useState<PlanPay["policy"]>(prior?.policy ?? config?.defaultPay ?? "verified");
   const [links, setLinks] = useState<readonly string[]>(prior?.componentIds ?? []);
   const [error, setError] = useState("");
-  const [single, setSingle] = useState(false);
+  const [single, setSingle] = useState(!!prior && prior.firstYear === prior.lastYear);
   const [dirty, setDirty] = useState(false);
   const linked = review.components.filter(c => c.owner_id === group.personId && c.gross_or_net === "gross" && c.frequency === "monthly" &&
     (policy !== "bonus" || c.income_type === "bonus"));
@@ -86,10 +88,12 @@ function GroupPolicy({ model, apply, group, review, year }: Editor & { group: Wo
         {String(c.source)} · {String(c.income_type)}</label>)}</>}
     {(dirty || !pay && saved !== "verified") && <>
       <label><input type="checkbox" data-financial-field="payYearOnly" checked={single} onChange={e => setSingle(e.target.checked)} /> Only {year}</label>
+      {!single && config.plans.some(p => p.personId === group.personId && p.sponsorId === group.sponsorId && p.firstYear === p.lastYear) &&
+        <p>Saving all years replaces this plan’s individual year choices.</p>}
       <button type="button" onClick={save}>Save for {single ? year : "all plan years"}</button>
-      <button type="button" onClick={() => { setPolicy(saved); setLinks(prior?.componentIds ?? []); setDirty(false); setSingle(false); setError(""); }}>Cancel</button>
+      <button type="button" onClick={() => { setPolicy(saved); setLinks(prior?.componentIds ?? []); setDirty(false); setSingle(!!prior && prior.firstYear === prior.lastYear); setError(""); }}>Cancel</button>
     </>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert" data-notification="plan-pay">{error}</p>}
     <AnnualRepair field="eligiblePlanCompensation" scope={{ personId: group.personId, householdId: String((model.objects.Person as readonly Record<string, unknown>[]).find(p => p.person_id === group.personId)?.household_id), taxYear: year, sponsorId: group.sponsorId }} />
   </fieldset>;
 }
@@ -104,7 +108,7 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
   const [showRates, setShowRates] = useState(starters);
   const [offset, setOffset] = useState(0);
   if (!review || !Number.isInteger(review.first) || !Number.isInteger(review.last) || review.last < review.first)
-    return <p role="alert">Review Current Plan dates and imported assumptions before projecting pay.</p>;
+    return <p role="alert" data-notification="assumption-source">Review Current Plan dates and imported assumptions before projecting pay.</p>;
   const { config, salaries, groups, first, last } = review;
   const year = selected && selected >= first && selected <= last ? selected : first;
   const begin = Math.min(first + offset, last);
@@ -113,14 +117,14 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
     <h2 id="planning-assumptions" tabIndex={-1}>Planning assumptions</h2>
     <p>Scenario estimates only. Recorded facts take priority. These choices do not confirm plan terms or move money.</p>
     {salaries.length > 0 && <><h3>Pay &amp; workplace plan</h3>
-      {!config && <><p>Existing plan preserved. Only recorded eligible pay is used.</p>
-        <button type="button" onClick={() => apply(savePlanning(model, { ...newPlanning(), projectedLaw: law }, makeId))}>Model 401(k) pay from base salary</button></>}
-      {config && !groups.length && <p>401(k) plan pay · {planPayChoices[config.defaultPay]} · Modeled assumption. No contribution elected here.</p>}
-      {review.payrollProblem && <p role="alert">Review the saved payroll election in Investing.</p>}
+      {(!config || config.defaultPay === "verified") && <><p>Existing plan preserved. Only recorded eligible pay is used.</p>
+        <button type="button" onClick={() => apply(savePlanning(model, { ...(config ?? newPlanning()), defaultPay: "base", projectedLaw: law }, makeId))}>Model 401(k) pay from base salary</button></>}
+      {config?.defaultPay === "base" && !groups.length && <p>401(k) plan pay · {planPayChoices[config.defaultPay]} · Modeled assumption. No contribution elected here.</p>}
+      {review.payrollProblem && <p role="alert" data-notification="payroll-election">Review the saved payroll election in Investing.</p>}
       {groups.length > 0 && config && <>
         <FieldShell fieldKey="payYear"><select value={year} onChange={e => setSelected(Number(e.target.value))}>
           {Array.from({ length: last - first + 1 }, (_, i) => <option key={i}>{first + i}</option>)}</select></FieldShell>
-        {groups.map(group => <GroupPolicy key={JSON.stringify([group.personId, group.sponsorId, year])} group={group} review={review} year={year} model={model} apply={apply} />)}
+        {groups.map(group => <GroupPolicy key={JSON.stringify([group.personId, group.sponsorId, year, config.plans])} group={group} review={review} year={year} model={model} apply={apply} />)}
       </>}
       {salaries.map(source => {
         const id = String(source.income_id), growth = linkedGrowthAssumption(model, source);
@@ -135,9 +139,9 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
                 const row = review.annual(id, y)!;
                 return <tr key={y}><th scope="row">{y}</th><td>{usd(row.amount)} · {row.count} payments</td>
                   <td>{row.override ? <>Manually overridden · {row.override.reason} · Calculated {usd(row.original)}</> : "Calculated"}
-                    {(row.count > 0 || row.override) && <Override incomeId={id} model={model} apply={apply} year={y} review={review} />}</td></tr>;
+                    {(row.count > 0 || row.override) && <Override law={law} incomeId={id} model={model} apply={apply} year={y} review={review} />}</td></tr>;
               })}</tbody></table></> : <><p>Gross projection unavailable. Check monthly gross pay, linked growth, dates and overrides.</p>
-            {config?.overrides.filter(o => o.incomeId === id).map(o => <Override key={o.year} incomeId={id} model={model} apply={apply} year={o.year} review={review} />)}</>}
+            {config?.overrides.filter(o => o.incomeId === id).map(o => <Override law={law} key={o.year} incomeId={id} model={model} apply={apply} year={o.year} review={review} />)}</>}
         </section>;
       })}
       {begin > first && <button onClick={() => setOffset(Math.max(0, offset - 10))}>Previous years</button>}
@@ -145,7 +149,7 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
     </>}
     {config?.overrides.filter(o => !salaries.some(s => s.income_id === o.incomeId)).map(o => <p key={o.incomeId + o.year}>Salary no longer available · {o.year}
       <button onClick={() => apply(changeOverride(model, o.incomeId, o.year, undefined, makeId))}>Remove override</button></p>)}
-    {!!config?.starterIds.length && (showRates ? <PlanningStartingPoints model={model} apply={apply} dismiss={() => { setShowRates(false); dismiss(); }} /> :
+    {!!config?.starterIds.length && (showRates ? <PlanningStartingPoints key={JSON.stringify(starterValues(model))} model={model} apply={apply} dismiss={() => { setShowRates(false); dismiss(); }} /> :
       <button onClick={() => setShowRates(true)}>Review rates &amp; reserve goal</button>)}
     {!!model.objects.Expense?.length && <><h3>Spending</h3><button onClick={() => route("Spending")}>Review spending growth &amp; funding</button></>}
     {!!model.objects.Investment?.length && <><h3>Investing</h3><button onClick={() => route("Investments & retirement")}>Review holdings &amp; elections</button></>}

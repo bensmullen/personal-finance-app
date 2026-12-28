@@ -68,7 +68,9 @@ export function planningReview(model: Model) {
     const scope = { personId: group.personId, householdId: String(person.household_id), sponsorId: group.sponsorId, taxYear: year };
     const source = resolveAnnualFinancialFact(model, "eligiblePlanCompensation", scope);
     if (source.status === "true_conflict") return;
-    const modeled = config && source.status === "missing" ? compensation(model, streams, group, year, config) : undefined;
+    const ambiguous = groups.some(g => g.personId === group.personId && (g.salaryIds.length === 0 ||
+      g.sponsorId !== group.sponsorId && g.salaryIds.some(id => group.salaryIds.includes(id))));
+    const modeled = config && !ambiguous && source.status === "missing" ? compensation(model, streams, group, year, config) : undefined;
     const amount = modeled?.amount ?? source.value;
     if (typeof amount !== "string") return;
     const capacity = deriveD1ContributionCapacity("401k_additions", { taxYear: year, eligiblePlanCompensation: money(amount),

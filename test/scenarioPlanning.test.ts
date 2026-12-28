@@ -61,3 +61,37 @@ describe("Scenario pay is never annual evidence", () => {
     expect(planningReview({ ...extra, objects: { ...extra.objects, Income: draft.objects.Income! } }).eligible(group,2026)).toBeUndefined();
   });
 });
+
+import { authorPayrollContributionPlan } from "../src/application/compiler/payrollAuthoring.js";
+import { createGoldenExampleConfiguration } from "../src/application/goldenHousehold.js";
+import { createHouseholdForecastRequest } from "../src/application/householdProjection.js";
+import { calculationFingerprint } from "../src/application/interactiveForecast.js";
+import { executeForecastWorkerRequest } from "../ui/forecast/execute.js";
+
+it("rebuilds only forecast additions on a fresh worker at 1, 12 and 24 months without accumulating annual originals", () => {
+  const elected = authorPayrollContributionPlan(model(), { primitiveId: integratedId(860), investmentId: ids.retirementInvestment,
+    incomeId: ids.income, priority: 10, planKey: group.sponsorId, character: "roth_401k", calculation: { kind: "percent", rate: "0.05" },
+    vestedFraction: "1", excessPolicy: "reject", facts: { taxYear: 2026 } });
+  const draft = changeOverride(elected, ids.income, 2027, { monthly: "5000", reason: "Reduced hours" }, key);
+  const original = exportPersonalModelJson(draft);
+  const bytes: number[] = [];
+  for (const [months, simulationEnd] of [[1,"2026-02-01"],[12,"2027-01-01"],[24,"2028-01-01"]] as const) {
+    const request = createHouseholdForecastRequest({ ...createGoldenExampleConfiguration(), simulationEnd, investmentPurchaseInstructions: [] }, ids.model);
+    const fingerprint = calculationFingerprint("baseline_forecast", draft, request);
+    const response = executeForecastWorkerRequest({ operation: "baseline_forecast", requestId: months, fingerprint, request,
+      model: importPersonalModelJson(original), performanceContext: { runId: request.runIdentity, dataClassification: "synthetic",
+        modelCounts: {}, executionLocation: "browser_worker", cacheState: "miss" } }, { now: () => performance.now() });
+    if (response.outcome !== "result" || !("points" in response.result)) throw new Error(JSON.stringify(response.outcome === "error" ? response.error : response.result));
+    const result = response.result;
+    expect(result.status, JSON.stringify(result.diagnostics)).toBe("completed");
+    expect(result.points).toHaveLength(months);
+    expect(result.contributionCapacities.find(row => row.year === 2026 && row.bucketIdentity.includes("401k_additions")))
+      .toMatchObject({ annualLimit: "54000", forecastUsage: months === 1 ? "0" : "2700", modeledCompensation: true });
+    if (months === 24) expect(result.contributionCapacities.find(row => row.year === 2027 && row.bucketIdentity.includes("401k_additions")))
+      .toMatchObject({ annualLimit: "60000", forecastUsage: "3000", provenance: "projected_current_law", modeledCompensation: true });
+    expect(resolveAnnualFinancialFact(draft,"eligiblePlanCompensation",scope).status).toBe("missing");
+    expect(exportPersonalModelJson(draft)).toEqual(original);
+    bytes.push(JSON.stringify(result.contributionCapacities).length);
+  }
+  expect(bytes[2]!).toBeLessThan(bytes[1]! * 3);
+}, 30000);

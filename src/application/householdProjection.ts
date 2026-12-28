@@ -1105,6 +1105,7 @@ const toReadModel = (
   modeledPayroll?: ModeledPayrollReplayBasis,
   openingMode?: HouseholdProjectionCompilerRequest["openingMode"],
   observeSelection?: () => void,
+  executionCash?: CompiledHouseholdProjection["cashFlowInput"],
 ): PersonalHouseholdForecastReadModel => {
   const opening = deriveHouseholdClosingMetrics(
     compiled.reconciledOpeningState,
@@ -1286,7 +1287,7 @@ const toReadModel = (
     ),
     points: Object.freeze(points),
     ...(compiled.projectedLaw === undefined ? {} : { projectedLaw: compiled.projectedLaw }),
-    contributionCapacities: contributionCapacityReadModel(model, result.state),
+    contributionCapacities: contributionCapacityReadModel(model, result.state, executionCash),
     contingentPositions: Object.freeze(Object.values(result.state.contingentPositions ?? {}).map(entry => ({ positionId: String(entry.positionId), accountId: String(result.state.positions[entry.positionId]!.accountId), value: moneyDto(result.state.positions[entry.positionId]!.price.times(entry.quantity.amount)) }))),
     liquidityShortfalls: Object.freeze(
       points.flatMap((point) => point.liquidityShortfalls),
@@ -1489,6 +1490,7 @@ const executeInternal = (
         modeledPayroll,
         compiler.openingMode,
         observeSelection,
+        executable.cashFlowInput,
       )),
     };
   } catch (error) {

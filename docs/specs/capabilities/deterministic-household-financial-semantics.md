@@ -62,6 +62,8 @@ Employer 401(k) matching/non-elective contributions and employer HSA contributio
 
 Applicable effective-dated employee, employer+employee, HSA, and IRA contribution limits/catch-ups SHALL be calculated from authoritative rule data and household facts rather than manually entered as magic constants.
 
+Under PFA-UX-021 the forecast worker MAY use scenario compensation solely for modeled annual additions. Rebuild it from the effective salary calendar, P08 growth, scoped overrides and selected components after resolving scenario changes. Apply the same currency rounding as paycheck recognition. Requalify the resulting payroll stream against the model, effective scenario, clock and request before release. Preserve modeled provenance and the separate projected-law qualification. No scenario amount establishes actual employer terms, prior-year wages, historical usage, MAGI, plan features, a tax election or a provider or BANK original. Source-qualified operations SHALL continue to require independent original evidence. Never persist projected additions as opening usage.
+
 ### PFA-DET-004 — Retirement-account conversions and IRA semantics
 
 The deterministic model SHALL support:

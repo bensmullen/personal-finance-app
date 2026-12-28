@@ -45,23 +45,26 @@ const ids = (v: unknown) => Array.isArray(v) && v.every(id) && v.length === new 
 const year = (v: number) => Number.isSafeInteger(v) && v >= 1 && v <= 9998;
 const invalid = (): never => { throw new Error("Review conflicting or invalid Planning assumptions before forecasting."); };
 
+const only = (row: object, fields: string[]) => Object.keys(row).every(key => fields.includes(key));
 function validate(value: Planning) {
+  if (!only(value, ["adapter","defaultPay","projectedLaw","overrides","plans","starterIds"])) return invalid();
   if (value.adapter !== planningAdapter || !["base", "verified"].includes(value.defaultPay) || typeof value.projectedLaw !== "boolean" ||
       !ids(value.starterIds) || !Array.isArray(value.overrides) || !Array.isArray(value.plans)) return invalid();
   const seen = new Set<string>();
   for (const item of value.overrides) {
-    if (!item || !id(item.incomeId) || !id(item.personId) || !year(item.year) ||
+    if (!item || !only(item, ["incomeId","personId","year","monthly","reason","basis"]) || !id(item.incomeId) || !id(item.personId) || !year(item.year) ||
         typeof item.monthly !== "string" || !/^(0|[1-9]\d*)(\.\d{1,2})?$/.test(item.monthly) ||
         typeof item.reason !== "string" || !item.reason.trim() || item.reason.length > 160 || typeof item.basis !== "string" ||
         seen.has(item.incomeId + item.year)) return invalid();
     seen.add(item.incomeId + item.year);
   }
-  for (const item of value.plans) {
-    if (!item || !id(item.personId) || typeof item.sponsorId !== "string" || !item.sponsorId.trim() ||
+  for (const [index, item] of value.plans.entries()) {
+    if (!item || !only(item, ["personId","sponsorId","salaryIds","componentIds","policy","firstYear","lastYear"]) || !id(item.personId) || typeof item.sponsorId !== "string" || !item.sponsorId.trim() ||
         !year(item.firstYear) || !year(item.lastYear) || item.firstYear > item.lastYear ||
         !ids(item.salaryIds) || !item.salaryIds.length || !ids(item.componentIds) ||
         typeof item.policy !== "string" || !Object.hasOwn(planPayChoices, item.policy) ||
-        value.plans.some(other => other !== item && other?.personId === item.personId && other.sponsorId === item.sponsorId &&
+        value.plans.slice(0,index).some(other => other.personId === item.personId &&
+          (other.sponsorId === item.sponsorId || other.componentIds.some((id: string) => item.componentIds.includes(id))) &&
           other.firstYear <= item.lastYear && other.lastYear >= item.firstYear)) return invalid();
   }
   return value;
@@ -74,7 +77,8 @@ export function planning(model: Model): Planning | undefined {
   if (!rows.length) return undefined;
   const row = rows[0]!;
   if (rows.length !== 1 || !root(model) || row.enabled !== false || row.primitive_id !== "P03" ||
-      row.start_date != null || row.end_date != null || !id(row.primitive_instance_id)) return invalid();
+      row.start_date != null || row.end_date != null || !record(row.input_bindings) || Object.keys(row.input_bindings).length ||
+      !id(row.primitive_instance_id) || objects(model,"PrimitiveInstance").filter(p => p.primitive_instance_id === row.primitive_instance_id).length !== 1) return invalid();
   return validate(row.parameters as Planning);
 }
 export function savePlanning(model: Model, config: Planning, makeId: () => string): Model {
@@ -110,8 +114,8 @@ export function payOverrides(model: Model, income: CanonicalObject, config: Plan
   return { modeledMonthlyPay: Object.fromEntries(rows.map(row => [row.year, row.monthly])) as Readonly<Record<string, string>> };
 }
 
-export function changeOverride(model: Model, incomeId: string, year: number, edit: { monthly: string; reason: string } | undefined, makeId: () => string) {
-  const config = planning(model) ?? { ...newPlanning(), defaultPay: "verified" as const, projectedLaw: false };
+export function changeOverride(model: Model, incomeId: string, year: number, edit: { monthly: string; reason: string } | undefined, makeId: () => string, projectedLaw = false) {
+  const config = planning(model) ?? { ...newPlanning(), defaultPay: "verified" as const, projectedLaw };
   const overrides = config.overrides.filter(row => row.incomeId !== incomeId || row.year !== year);
   if (edit) {
     const income = objects(model, "Income").find(row => row.income_id === incomeId);
