@@ -6,7 +6,7 @@ import { addPersonalObject, deletePersonalObject, patchPersonalObject, getPerson
 import { objectEntries, objectId, objectLabel, entitySummary, referenceLabel, referenceTargets, formatExactMoney, formatRate, isCashFlowPaymentAccount, belongsToNetWorthSection, linkedReturnAssumption, linkedGrowthAssumption, assumptionOwners, type NetWorthSection } from "./entityPresentation.js";
 import { PercentageInput } from "./forecast/PercentageInput.js";
 import { GuidedFields } from "./authoring/GuidedFields.js";
-import { FieldShell, RepairSummary, focusRepair } from "./authoring/FieldShell.js";
+import { FieldShell, RepairSummary, captureEditorReturn, focusRepair } from "./authoring/FieldShell.js";
 import { fieldProblem, effectiveAnnualReturnProblem, type FinancialField } from "./authoring/fieldContract.js";
 import { entityField } from "./authoring/fieldContract.js";
 import { authoringFailure } from "./authoring/contributionChoices.js";
@@ -231,12 +231,12 @@ function ObjectEditor({
   }, [repairTarget]);
   useEffect(() => {
     if (!editingId) return;
-    const opener = document.activeElement as HTMLElement | null;
+    const restoreFocus = captureEditorReturn();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     return () => {
       document.body.style.overflow = previousOverflow;
-      if (opener?.isConnected) opener.focus();
+      restoreFocus();
     };
   }, [editingId]);
   useEffect(() => {
@@ -360,7 +360,7 @@ function ObjectEditor({
           <p>Review names, amounts, and relationships. Model details are available inside each item.</p>
           {type === "Asset" && <p>Use Investments & retirement for securities and positions in investment accounts. Property & other assets is for standalone real estate, vehicles, businesses, personal property, and other non-security resources. Do not duplicate cash or securities here.</p>}
         </div>
-        {!mirror && <button className="primary" onClick={() => add()}>
+        {!mirror && <button className="primary" data-add-record={type} onClick={() => add()}>
           + Add {type}
         </button>}
       </div>
@@ -551,7 +551,7 @@ function ObjectEditor({
                     <dd role={type === "Investment" && ["expected_return", "volatility"].includes(name) ? "group" : undefined} aria-label={FIELD_LABELS[name] ?? name.replaceAll("_", " ")}>
                       {type === "Investment" && ["expected_return", "volatility"].includes(name) ? <>
                         <p>{editing[name] == null ? "Not set" : formatRate(editing[name])}</p><small>{FIELD_HELP[name]} Supported changes use Change investment returns or the linked Projected annual return.</small>
-                        {editing[name] != null && <button type="button" onClick={() => saveField(name, null)}>Clear stored {FIELD_LABELS[name]}</button>}
+                        {editing[name] != null && <button type="button" data-repair={`entity:${editingId}:${name}`} onClick={() => saveField(name, null)}>Clear stored {FIELD_LABELS[name]}</button>}
                       </> : editing[name] ? (fields[name]?.ref === "Event" ? referenceLabel(draft, "Event", editing[name]) + " · read-only here" : "Configured · read-only here") : "Not configured · managed outside this editor"}
                     </dd>
                   </div>)}
@@ -648,7 +648,7 @@ function RawFieldControl({ fieldName, field, value, draft, currency, entityType,
     <small>{unsupportedReturn ? FIELD_HELP[fieldName] : "Read-only · set at creation. This fact cannot be overwritten on this record."}</small>
     {unsupportedReturn && value !== undefined && value !== null && <>
       <p>This stored value prevents deterministic forecasting. It is preserved until you explicitly clear it. Supported return changes use the linked assumption or What-If workflow.</p>
-      <button type="button" className="secondary" onClick={() => onChange(null)}>Clear stored {label}</button>
+      <button type="button" className="secondary" data-repair={repairKey} onClick={() => onChange(null)}>Clear stored {label}</button>
     </>}
   </div>;
   const required = field.required;

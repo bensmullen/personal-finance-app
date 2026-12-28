@@ -3,7 +3,7 @@ import { createContext, useContext, useEffect, useRef, useState, type ReactNode 
 import { annualFieldOwners, annualFieldsFor, resolveAnnualFinancialFact, recordAnnualFinancialFact, contributionFactSources, authoredAnnualFacts, type AnnualField } from "../../src/application/financialFacts.js";
 import type { FactScope } from "../../src/application/factResolution.js";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
-import { FieldShell, focusRepair } from "./FieldShell.js";
+import { FieldShell, captureEditorReturn, focusRepair } from "./FieldShell.js";
 import { financialField, fieldProblem } from "./fieldContract.js";
 import { referenceLabel, objectEntries } from "../entityPresentation.js";
 import { authoringFailure } from "./contributionChoices.js";
@@ -43,10 +43,10 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
   const dismiss = () => value === original ? close() : setDiscard(true);
   const problem = choices[field] ? !choices[field]!.includes(value) ? "Choose an established value for this year." : undefined : fieldProblem(meta, value, true);
   useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
+    const restoreFocus = captureEditorReturn();
     const overflow = document.body.style.overflow; document.body.style.overflow = "hidden";
-    focusRepair(root.current?.querySelector<HTMLElement>("input, select, button"));
-    return () => { document.body.style.overflow = overflow; if (opener?.isConnected) opener.focus(); };
+    focusRepair(root.current?.querySelector<HTMLElement>("input, select") ?? root.current?.querySelector<HTMLElement>("button"));
+    return () => { document.body.style.overflow = overflow; restoreFocus(); };
   }, []);
   return <div className="drawer-backdrop" onMouseDown={event => { if (event.target === event.currentTarget) dismiss(); }}>
     <aside className="drawer" ref={root} role="dialog" aria-modal="true" aria-label={`Edit ${meta.label}`} onKeyDown={event => {

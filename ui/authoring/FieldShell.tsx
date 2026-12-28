@@ -13,6 +13,16 @@ export function FieldStateCue({ state }: { state: FinancialField["state"] }) {
   if (state === "optional") return <em className="field-optional"> (optional)</em>;
   return <span className="field-managed"> ({state === "derived" ? "calculated" : "read-only"})</span>;
 }
+/** A successful edit can remove the very issue that opened the drawer. */
+export function captureEditorReturn() {
+  const opener = document.activeElement as HTMLElement | null;
+  const recovery = opener?.closest("#forecast-issues, #forecast-help, .calm-blocker")
+    ? document.getElementById("forecast-help") : null;
+  return () => {
+    if (opener?.isConnected && opener.getClientRects().length) opener.focus();
+    else recovery?.focus();
+  };
+}
 /** Opens all enclosing disclosures before focusing the actual repair control. */
 export function focusRepair(target: HTMLElement | null | undefined) {
   if (!target) return;

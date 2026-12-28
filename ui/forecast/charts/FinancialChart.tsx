@@ -182,7 +182,7 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
   const cashAxis: React.ComponentProps<typeof YAxis> = kind === "cash" ? { domain: [(min: number) => Math.min(0, min), (max: number) => Math.max(0, max)], label: { value: source.currency ?? "Currency", angle: -90, position: "insideLeft" } } : {};
   // A single closing value has no line segment. Show that one observed
   // balance without inventing an opening or extending it over missing months.
-  const singleBalance = kind === "investing" && points.length === 1;
+  const singleBalance = (kind === "investing" || kind === "wealth") && points.length === 1;
   const legend = <div className="chart-legend" role="group" aria-label={`${title} legend`}>{series.map((item, index) => <button key={item.key} type="button" aria-pressed={!hidden.includes(item.key)} onClick={() => setHidden(current => current.includes(item.key) ? current.filter(key => key !== item.key) : [...current, item.key])}><span aria-hidden="true" style={{ color: item.color }}>{item.bar || singleBalance ? "▥" : index === 0 ? "━━" : index === 1 ? "┄┄" : "···"}</span> {item.label}</button>)}</div>;
   const openingDetails = opening && kind !== "statement" && <details className="chart-opening"><summary>Opening position · {date(opening.at)} · snapshot, separate from projected periods</summary><dl className="chart-exact-values">{series.filter(item => !item.bar).map(item => <div key={item.key}><dt>{item.label}</dt><dd>{exactChartValue(opening.metrics[item.key])}</dd></div>)}</dl></details>;
   const controls = <div className="chart-controls">
@@ -231,7 +231,7 @@ export function FinancialChart({ annual, monthly, kind, stale, pending = false, 
         {keyboardPoint && <div className="chart-keyboard-readout" role="status"><AnchoredPeriod x={keyboardX} point={keyboardPoint} series={plotted} stale={stale || pending} /></div>}
       </div>
     </>}
-    {!pending && singleBalance && plotted.length > 0 && <p className="chart-axis-note">
+    {!pending && kind === "investing" && singleBalance && plotted.length > 0 && <p className="chart-axis-note">
       Investment value at the close of {readablePeriod(points[0]!)} · {exactChartValue(points[0]!.metrics.totalInvestmentValue)}
     </p>}
     {points.length > 0 && <>{legend}{controls}</>}
