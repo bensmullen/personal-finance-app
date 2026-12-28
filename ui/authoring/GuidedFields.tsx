@@ -17,8 +17,8 @@ export const FIELD_ALIASES: Readonly<Record<string, string>> = {
 };
 const labels = new Map(Object.values(FINANCIAL_FIELDS).map(field => [field.label, field.key]));
 type NodeProps = { children?: ReactNode; value?: unknown; checked?: boolean; required?: boolean; readOnly?: boolean; disabled?: boolean; "aria-invalid"?: boolean; "aria-label"?: string; "data-repair"?: string; type?: string };
-export function GuidedFields({ children, scope, aliases = {}, required = [], errors = {}, repairKeys = {}, presentations = {} }: {
-  children: ReactNode; scope: string; aliases?: Readonly<Record<string, string>>; required?: readonly string[]; errors?: Readonly<Record<string, string | undefined>>; repairKeys?: Readonly<Record<string, string | undefined>>; presentations?: Readonly<Record<string, FinancialField>>;
+export function GuidedFields({ children, scope, aliases = {}, required = [], requiredOnSubmit = [], errors = {}, repairKeys = {}, presentations = {} }: {
+  children: ReactNode; scope: string; aliases?: Readonly<Record<string, string>>; required?: readonly string[]; requiredOnSubmit?: readonly string[]; errors?: Readonly<Record<string, string | undefined>>; repairKeys?: Readonly<Record<string, string | undefined>>; presentations?: Readonly<Record<string, FinancialField>>;
 }) {
   const identity = useId(), problems: { target: string; message: string }[] = [];
   const visit = (nodes: ReactNode, path = ""): ReactNode => Children.map(nodes, (node, index) => {
@@ -41,7 +41,7 @@ export function GuidedFields({ children, scope, aliases = {}, required = [], err
       const target = repairKeys[key] ?? control.props["data-repair"] ?? `${scope}:${identity}:${key}:${nextPath}`;
       if (problem) problems.push({ target, message: `${field.label}: ${problem}` });
       const notices = contents.filter(child => isValidElement<{ role?: string }>(child) && child.props.role === "note");
-      return <div key={node.key ?? nextPath}><FieldShell fieldKey={key} presentation={field} required={needed} error={problem} repairKey={target}>{control as Parameters<typeof FieldShell>[0]["children"]}</FieldShell>{notices}</div>;
+      return <div key={node.key ?? nextPath}><FieldShell fieldKey={key} presentation={field} required={needed} requiredOnSubmit={requiredOnSubmit.includes(key)} error={problem} repairKey={target}>{control as Parameters<typeof FieldShell>[0]["children"]}</FieldShell>{notices}</div>;
     }
     return node.props.children === undefined ? node : cloneElement(node, {}, visit(node.props.children, nextPath));
   });

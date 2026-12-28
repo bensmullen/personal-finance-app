@@ -41,14 +41,17 @@ export function commitAtControl(control: HTMLElement, commit: () => void) {
     control.focus({ preventScroll: true });
   });
 }
-export function FieldShell({ fieldKey, children, required = false, error, hint, repairKey, presentation }: {
-  fieldKey: string; children: Control; required?: boolean; error?: string | undefined; hint?: string; repairKey?: string | undefined; presentation?: FinancialField | undefined;
+export function FieldShell({ fieldKey, children, required = false, requiredOnSubmit = false, error, hint, repairKey, presentation }: {
+  fieldKey: string; children: Control; required?: boolean; requiredOnSubmit?: boolean; error?: string | undefined; hint?: string; repairKey?: string | undefined; presentation?: FinancialField | undefined;
 }) {
   const field = presentation ?? financialField(fieldKey), id = useId();
   const [alternateDate, setAlternateDate] = useState("");
   if (field.disclosure !== "technical" && !field.semanticFamily) throw new Error(`Missing financial ownership binding: ${fieldKey}`);
   const readOnly = children.props.readOnly || field.state === "read-only" || field.state === "derived";
-  const state = field.state === "derived" ? "derived" : readOnly ? "read-only" : required ? "required" : "optional";
+  // An optional subtask can have mandatory inputs without making every
+  // empty subtask an error before the user tries to submit it.
+  const mandatory = !readOnly && (required || requiredOnSubmit);
+  const state = field.state === "derived" ? "derived" : readOnly ? "read-only" : mandatory ? "required" : "optional";
   const value = financialControlValue(fieldKey, children.props);
   const problem = readOnly ? undefined : error ?? fieldProblem(field, value, required);
   const normalization = !readOnly && children.type === "input" && typeof value === "string" && ["money", "decimal", "percent"].includes(field.format)
@@ -69,7 +72,7 @@ export function FieldShell({ fieldKey, children, required = false, error, hint, 
     <div className="field-heading"><label htmlFor={id}>{field.label}<FieldStateCue state={state} /></label>
       <details className="field-help"><summary role="button" aria-label={`Help for ${field.label}`} aria-description={help} title={help}>?</summary><div role="note">{help}</div></details>
     </div>
-    {cloneElement(children, { id, required: !readOnly && required && (children.props.type !== "checkbox" || confirmationField(fieldKey)), "aria-required": !readOnly && required, "aria-label": children.props["aria-label"] ?? field.label, "aria-invalid": !!problem,
+    {cloneElement(children, { id, required: mandatory && (children.props.type !== "checkbox" || confirmationField(fieldKey)), "aria-required": mandatory, "aria-label": children.props["aria-label"] ?? field.label, "aria-invalid": !!problem,
       "aria-describedby": `${id}-hint${problem ? ` ${id}-error` : ""}`, ...({ "data-repair": repairKey ?? fieldKey } as object) })}
     <small id={`${id}-hint`}>{hint ?? field.unit} · {state === "derived" ? "Calculated" : state === "read-only" ? "Read-only" : state === "required" ? "Required" : "Optional"}</small>
     {normalization?.ok && normalization.canonical !== value && <div className="normalization-preview" role="note">Preview: {normalization.canonical} {normalization.unit}. <button type="button" onClick={() => applyCanonical(normalization.canonical)}>Use normalized value</button></div>}

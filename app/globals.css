@@ -49,8 +49,8 @@
 /* R4: readable disclosures, keyboard focus, and layouts that retain controls. */
 button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, [tabindex]:focus-visible { outline: 3px solid #26755f; outline-offset: 3px; }
 .topbar button:focus-visible { outline-color: #a4dfc4; }
-.skip-link { position: fixed; top: -80px; left: 12px; z-index: 30; padding: 12px; background: white; color: var(--green-dark); }
-.skip-link:focus { top: 12px; }
+.skip-link { position: fixed; top: 0; transform: translateY(-110%); left: 12px; z-index: 30; padding: 12px; background: white; color: var(--green-dark); }
+.skip-link:focus { top: 12px; transform: none; }
 summary { cursor: pointer; font-weight: 650; padding: 8px 0; }
 details p, details dl { line-height: 1.5; }
 pre, code { overflow-wrap: anywhere; white-space: pre-wrap; }
@@ -739,6 +739,10 @@ details.result-warning button { display: block; max-width: 100%; text-align: sta
 .calm-blocker .calm-action, .recovery-row .calm-action { white-space: normal; max-width: 100%; }
 .workspace:has(#forecast-issues:not([hidden])) .priority-pane { display: none; }
 .priority-pane { min-width: 0; }
+/* Leave room for the wrapping recovery strip and phone navigation when
+   keyboard focus moves among records, logs and correction actions. */
+:is(.priority-pane, .record-group, .error-log, .local-failure, .recovery-row) :is(button, summary),
+.priority-pane { scroll-margin-block: 5rem calc(var(--mobile-nav-height, 60px) + 1rem); }
 .priority-pane .calm-blocker { margin-bottom: 0; }
 .workspace > .error-log { padding-inline: 1rem; }
 .forecast-help:has(.error-log > section, .record-group[open]),

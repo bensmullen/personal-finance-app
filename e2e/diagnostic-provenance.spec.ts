@@ -81,7 +81,10 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await expect(panel.getByRole("button", { name: "RETIREMENT-DEMO" })).toBeVisible();
     await panel.getByText("Technical evidence", { exact: true }).first().click();
     await expect(panel).toContainText("PLAN_COMPENSATION_REQUIRED");
+    await panel.evaluate(node => node.scrollIntoView({block:"start",behavior:"instant"}));
+    await page.screenshot({ path: info.outputPath("investigation-screen.png") });
     await panel.screenshot({ path: info.outputPath("investigation.png") });
+    await page.evaluate(() => window.scrollTo({top:0,behavior:"instant"}));
     await page.screenshot({ path: info.outputPath("roth-logs.png"), fullPage: true });
     await page.keyboard.press("Escape");
     await expect(logs).toBeFocused();
@@ -92,7 +95,19 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     await expect(annual(page)).toBeFocused();
     if (width === 390) {
       await page.addStyleTag({ content: "html {font-size:200%}" });
-      await page.locator(".priority-pane").screenshot({path:info.outputPath("cause-200.png")});
+      // A tall element screenshot composites fixed navigation over the
+      // element. Inspect real viewports and hit-test the focused controls.
+      await page.locator(".priority-pane").evaluate(node => node.scrollIntoView({block:"start",behavior:"instant"}));
+      for (const [name,control] of [["cause",annual(page)],["records",income],["logs",logs]] as const) {
+        if (name !== "cause") await control.evaluate(node => node.scrollIntoView({block:"center",behavior:"instant"}));
+        await expect(control).toBeInViewport();
+        expect(await control.evaluate(node => {
+          const box = node.getBoundingClientRect();
+          return node.contains(document.elementFromPoint(box.x+box.width/2, box.y+box.height/2));
+        })).toBe(true);
+        await page.screenshot({path:info.outputPath(name+"-200.png")});
+      }
+      await page.evaluate(() => window.scrollTo({top:0,behavior:"instant"}));
       await page.screenshot({ path: info.outputPath("roth-200.png"), fullPage: true });
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
     }
@@ -115,6 +130,7 @@ for (const width of [1440, 390]) test.describe("Roth 401(k) " + width, () => {
     const usageCents = 45000 + 45111 + 45222 + 45334 + 45446 + 45558;
     await expect(table.getByRole("row").filter({ hasText: "24500" }).getByRole("cell").nth(4)).toHaveText(String(Math.floor(usageCents / 100)) + "." + usageCents % 100);
     await table.screenshot({ path: info.outputPath("usage.png") });
+    await page.evaluate(() => window.scrollTo({top:0,behavior:"instant"}));
     await page.screenshot({ path: info.outputPath("roth-corrected.png"), fullPage: true });
   });
 });
@@ -153,6 +169,7 @@ test("import checks distinguish simultaneous canonical collection failures and h
     await expect(logs).toBeFocused();
   }
   await expect(page.locator("body")).not.toContainText("PRIVATE_COLLECTION");
+  await page.evaluate(() => window.scrollTo({top:0,behavior:"instant"}));
   await page.screenshot({ path: info.outputPath("import-collections.png"), fullPage:true });
   await inspect("{");
   await expect(page.getByRole("alert").filter({hasText: "not valid JSON"})).toBeVisible();
@@ -185,7 +202,14 @@ test("opening lot errors stay with their holding, date, units and basis", async 
     await error.getByRole("button",{name:"Review opening lot"}).click();
     const field = lot.getByLabel(name,{exact:true});
     await expect(field).toBeFocused();
+    await expect(field).toHaveAttribute("aria-required","true");
+    if (name === "Opening lot cost basis") {
+      await error.locator(".record-group > summary").click();
+      await expect(error.getByRole("button",{name:"RETIREMENT-DEMO",exact:true})).toBeVisible();
+      await error.screenshot({path:info.outputPath("opening-lot-rejected.png")});
+    }
     await field.fill(value);
+    await expect(error).toHaveCount(0);
   }
   await expect(lot.getByLabel("Lot acquisition date",{exact:true})).toHaveValue("2025-01-03");
   await lot.screenshot({path:info.outputPath("opening-lot.png")});

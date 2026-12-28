@@ -1,7 +1,8 @@
 "use client";
 import { OpeningLotError } from "../../src/application/compiler/domainMechanics.js";
 import { EditorFailure } from "../authoring/LocalFailure.js";
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { RecordLinks, RecoveryNavigation } from "../authoring/ErrorLogs.js";
 import { authorDomainOperation, authorOpeningInvestmentLot, authorMortgageRefinance, authorMortgageExtra, type AuthoredDomainOperation, type PersonalDraft, type JsonObject } from "../../src/application/personalMvp.js";
 import { objectEntries, objectId, objectLabel } from "../entityPresentation.js";
 import { PercentageInput, FieldHelp } from "./PercentageInput.js";
@@ -18,11 +19,16 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
   const holding = objectEntries(draft, "Investment").find(item => item.investment_id === holdingId);
   const account = objectEntries(draft, "Account").find(item => item.account_id === holding?.account_id);
   const {available,fixedIncome} = activityChoices(scope,holding,account);
+  const act = useContext(RecoveryNavigation);
   const [lotFailure, setLotFailure] = useState<OpeningLotError>();
   const [failure, setFailure] = useState("");
   const [kind, setKind] = useState<string>(available[0]?.[0] ?? "sale"), [fields, setFields] = useState<Record<string, string>>({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", amount: "", order: "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" }), [message, setMessage] = useState("");
   const [editingEvent, setEditingEvent] = useState<string>();
-  const change = (key: string, value: string) => setFields(prior => ({ ...prior, [key]: value, ...(kind === "call_exercise" && key === "quantity" ? { amount: callExerciseAmount(draft, holdingId ?? "", value) ?? "" } : {}) }));
+  const change = (key: string, value: string) => {
+    if (key === lotFailure?.field) setLotFailure(undefined);
+    if (!key.startsWith("lot")) setFailure("");
+    setFields(prior => ({ ...prior, [key]: value, ...(kind === "call_exercise" && key === "quantity" ? { amount: callExerciseAmount(draft, holdingId ?? "", value) ?? "" } : {}) }));
+  };
   const text = (key: string, label: string, type = "text") => <label key={key}>{label}<input aria-label={label} type={type} readOnly={kind === "call_exercise" && key === "amount"} value={fields[key] ?? ""} onChange={event => change(key, event.target.value)} /></label>;
   const select = (key: string, label: string, items: readonly { id: string; label: string }[]) => <label key={key}>{label}<select aria-label={label} disabled={scope === "investment" && ["holdingId", "lotHolding"].includes(key)} value={fields[key] ?? ""} onChange={event => change(key, event.target.value)}><option value="">Choose {label.toLowerCase()}</option>{items.filter(item => !["holdingId", "lotHolding"].includes(key) || scope === "mortgage" || item.id === holdingId).map(item => <option key={item.id} value={item.id}>{item.label}</option>)}</select></label>;
   const investments = objectEntries(draft, "Investment").filter(item => kind !== "purchase" || item.investment_type === "crypto" || item.instrument_subtype === "long_equity_call").map(item => ({ id: objectId("Investment", item), label: objectLabel("Investment", item) }));
@@ -91,7 +97,7 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
     operationFunding: deposit && compareDecimal(fields.replacementAmount ?? "","0") === 1 && !fields.sourceAccountId ? "Choose a replacement funding account." : ["purchase", "call_exercise", "indirect_distribution", "mortgage_extra"].includes(kind) && fields.cashAccountId && !banks.some(item => item.id === fields.cashAccountId) ? "Choose a compatible checking or savings account." : kind === "indirect_deposit" && fields.sourceAccountId && !banks.some(item => item.id === fields.sourceAccountId) ? "Choose compatible replacement funding." : undefined,
   };
   if (scope === "investment" && !available.length) return <p role="note">{fixedIncome ? "Use this holding's instrument terms for acquisition, interest and maturity; additional transactions are not supported." : "Activity for this account type is not supported yet."}</p>;
-  return <GuidedFields scope="scheduled-activity" required={required} presentations={presentations} errors={selectionProblems}><section className="panel" tabIndex={-1} aria-label={scope === "mortgage" ? "Mortgage operations" : "Investment and retirement operations"} data-source-holding={holdingId}><h2>{scope === "mortgage" ? "Extra principal & refinancing" : "Activity & transfers"}</h2>
+  return <GuidedFields scope="scheduled-activity" required={required} requiredOnSubmit={["lotDate","lotUnits","lotBasis"]} presentations={presentations} errors={selectionProblems}><section className="panel" tabIndex={-1} aria-label={scope === "mortgage" ? "Mortgage operations" : "Investment and retirement operations"} data-source-holding={holdingId}><h2>{scope === "mortgage" ? "Extra principal & refinancing" : "Activity & transfers"}</h2>
     {scope === "investment" && <p>{objectLabel("Investment", holding!)} · {objectLabel("Account", account!)}. Saved activity uses this holding's funds and recorded basis.</p>}
     <label>Activity type<select aria-label="Activity type" value={kind} disabled={!!editingEvent} onChange={event => { setKind(event.target.value); setFields(prior => ({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", order: prior.order ?? "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" })); setFailure(""); setMessage(""); }}>{available.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
     {text("date", "Operation date", "date")}
@@ -110,7 +116,12 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
       {["sale", "call_exercise"].includes(kind) && <p>Lots use FIFO within this holding/account unless selected below.</p>}
       {["sale", "call_exercise"].includes(kind) && select("lotIds", "Specific opening lot (optional)", (draft.objects.Investment ?? []).filter(record).filter(item => item.investment_id === fields.holdingId).flatMap(item => Array.isArray(item.tax_lots) ? item.tax_lots.filter(record).map(lot => ({ id: String(lot.id), label: String(lot.acquired) + " · " + String(lot.quantity) + " units · basis " + String(lot.basis) })) : item.acquisition_date != null ? [{ id: String(item.investment_id) + ":opening", label: String(item.acquisition_date) + " · opening lot" }] : []))}
     </>}
-    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure site="save-activity" operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" />}{message && <p role="status" data-notification="activity-saved">{message}</p>}
+    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure site="save-activity" operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" selector='[data-financial-field="operationDate"] input'>
+      {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:[
+        editingEvent,holdingId,account?.account_id,account?.owner_id,fields.liabilityId,fields.cashAccountId,
+        fields.sourceAccountId,fields.destinationHoldingId,fields.rothHoldingId,fields.linkedOperationId,
+      ].filter((id):id is string => typeof id === "string" && !!id)}} />}
+    </EditorFailure>}{message && <p role="status" data-notification="activity-saved">{message}</p>}
     {editingEvent && <button onClick={() => { setEditingEvent(undefined); setFailure(""); setMessage(""); setFields({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", amount: "", order: "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" }); }}>Finish editing / new activity</button>}
     <ul>{savedRows.map(row => <li key={String(row.event.event_id)}>{String(row.event.name)} · {String(row.event.start_date)}
       {scope === "investment" && available.some(([value]) => value === row.terms.kind) && <button data-edit-activity={String(row.event.event_id)} onClick={() => {
@@ -129,7 +140,10 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
         problem={lotFailure.message} action={lotFailure.field === "identity" ? "Review lot submission" : "Review opening lot"}
         reference={lotFailure.field} selector={lotFailure.field === "lotBasis" ? '[aria-label="Opening lot cost basis"]' :
           lotFailure.field === "lotQuantity" ? '[aria-label="Opening lot units"]' : lotFailure.field === "lotAcquired" ?
-            '[aria-label="Lot acquisition date"]' : "[data-lot-save]"} />}
+            '[aria-label="Lot acquisition date"]' : "[data-lot-save]"}>
+        {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:[holdingId,account?.account_id,account?.owner_id]
+          .filter((id):id is string => typeof id === "string" && !!id)}} />}
+      </EditorFailure>}
       <ul>{(draft.objects.Investment ?? []).filter(record).filter(item => item.investment_id === fields.lotHolding).flatMap(item => Array.isArray(item.tax_lots) ? item.tax_lots.filter(record).map(lot => <li key={String(lot.id)}>{String(lot.acquired)} · {String(lot.quantity)} units · basis {String(lot.basis)} <button onClick={() => setDraft({ ...draft, objects: { ...draft.objects, Investment: (draft.objects.Investment ?? []).filter(record).map(investment => investment === item ? { ...investment, tax_lots: (item.tax_lots as readonly JsonObject[]).filter(prior => prior !== lot) } : investment) } })}>Remove lot</button></li>) : [])}</ul>
     </details>}
   </section></GuidedFields>;
