@@ -143,3 +143,28 @@ test("the shared error surfaces require cause, action, target and investigation 
   expect(global).toContain("<RecoveryButton");
   expect(global).toContain("<ErrorLogs");
 });
+
+// A shared component can hide dozens of distinct consumers behind one
+// role=alert. Require registration at the actual call site as well.
+test("every local editor and operation has an independently named error site", () => {
+  const sites:Record<string,string> = {
+    "EntityEditor": "delete-record create-record read-contributions",
+    "PersonalFinanceApp": "browser-storage saved-model run-setup comparison-worker mortgage-evidence standalone-worker mortgage-terms withholding comparison-rate investment-return extra-principal current-plan contribution-policy payroll-eligibility historical-eligibility prior-readiness prior-save annual-capacity retirement-proposal retirement-date forecast-cutoff file-read",
+    "authoring/FieldShell": "date-preview field-check",
+    "authoring/FinancialFactEditors": "annual-conflict annual-save",
+    "authoring/ImportFailures": "file-inspection",
+    "authoring/InsuranceSection": "coverage insured-death",
+    "authoring/PlanningGoals": "scheduled-question save-request request-dates",
+    "forecast/DomainMechanicsPanel": "save-activity opening-lot",
+    "forecast/ForecastSetupSuggestions": "age-target plan-start",
+    "forecast/LoanSetupSuggestions": "loan-terms",
+    "forecast/MonthlyMoneyPanel": "monthly-evidence",
+    "forecast/PlanEffects": "activity-evidence",
+  };
+  const expected = Object.entries(sites).flatMap(([path,labels]) => labels.split(" ").map(label => "ui/"+path+".tsx "+label));
+  const found = [...sources("ui",".tsx"),...sources("app",".tsx")].filter(path=>path!=="ui/authoring/LocalFailure.tsx")
+    .flatMap(path => [...readFileSync(path,"utf8").matchAll(/<(?:LocalFailure|EditorFailure)\b(?: site="([^"]+)")?/g)]
+      .map(match => path + " " + (match[1] ?? "unregistered")));
+  expect(found.sort()).toEqual(expected.sort());
+  expect(new Set(found.map(row => row.split(" ")[1])).size).toBe(found.length);
+});

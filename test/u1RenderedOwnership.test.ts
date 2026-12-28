@@ -61,6 +61,10 @@ describe("U1 rendered-control ownership guard", () => {
     const rejected = {entityId:id(7), entityType:"domain_mechanics", code:"DOMAIN_INSUFFICIENT_CASH",
       requirement:"The replacement account cannot cover the rollover withholding.",fieldPath:"operationFunding"};
     expect(explain(rejected,supported,true).action).toEqual({kind:"activity",holdingId:ids.retirementInvestment,eventId:id(7),field:"operationFunding"});
+    for (const field of ["operationAmount","replacementCash"]) {
+      const issue = {...rejected,code:"DOMAIN_ROLLOVER_DEPOSIT_INVALID",fieldPath:field};
+      expect(explain(issue,supported,true).action).toEqual({kind:"activity",holdingId:ids.retirementInvestment,eventId:id(7),field});
+    }
     const unlinked = {...supported, objects:{...supported.objects, Event:objects(deposit,"Event").filter(item=>item.event_id!==id(4))}};
     expect(explain(rejected,unlinked,true).action.kind).toBe("import");
     expect(holdingDomainActivities(deposit, ids.brokerageInvestment).map(row => row.terms.kind)).toEqual(["sale"]);

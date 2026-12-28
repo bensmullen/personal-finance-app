@@ -5,7 +5,7 @@ import { mortgageRemainingSchedule } from "../../src/application/compiler/liabil
 export function LoanSetupSuggestions({ firstPayment, maturity, origination, asOf, count, confirm }: { firstPayment: string; maturity: string; origination: string; asOf: string; count: string; confirm: (count: string) => void }) {
   const schedule = mortgageRemainingSchedule(firstPayment, maturity, asOf);
   if (!firstPayment) return <p>What is the first contractual monthly payment date? Enter the date from the loan agreement below.</p>;
-  if (!schedule || firstPayment <= origination) return <EditorFailure operation="Monthly mortgage schedule" problem={firstPayment <= origination ?
+  if (!schedule || firstPayment <= origination) return <EditorFailure site="loan-terms" operation="Monthly mortgage schedule" problem={firstPayment <= origination ?
     "The first payment must follow origination." : "The first payment and recorded maturity do not form a supported monthly schedule after origination. Confirm the dated loan evidence."}
     action="Review first payment" selector='[data-repair$=":paymentAnchor"]' />;
   return <aside className="starting-points" aria-label="Derived mortgage schedule"><p>Source: first payment {firstPayment}, recorded maturity {maturity}, forecast boundary {asOf}.</p>

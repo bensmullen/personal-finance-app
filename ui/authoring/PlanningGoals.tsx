@@ -173,7 +173,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
   };
   const savedProblems = (row: Request) => Object.entries(requestProblems(draft,row)).map(([key, problem]) => {
     const question = requestQuestions(draft,row.goal,row.answers).find(q => q.key === key);
-    return <LocalFailure key={key} operation={goals[row.goal][1] + " · " + (question?.label ?? "Linked record")}
+    return <LocalFailure site="scheduled-question" key={key} operation={goals[row.goal][1] + " · " + (question?.label ?? "Linked record")}
       problem={String(problem)} action="Review linked fact" repair={() => {
         open(row); setAttempted(true);
         requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>('[data-repair="' + CSS.escape(row.goal + "." + key) + '"]') ??
@@ -217,7 +217,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
   };
   return <section id={"plan-goals-" + area} tabIndex={-1} className="panel planning-goals" ref={section} aria-label={title}>
     <h2 tabIndex={-1}>{editingPolicy ? "Edit health policy" : request ? goals[request.goal][1] : title}</h2>
-    {failed && <LocalFailure operation={request ? goals[request.goal][1] : title} problem={failed} action="Review request" repair={() => {
+    {failed && <LocalFailure site="save-request" operation={request ? goals[request.goal][1] : title} problem={failed} action="Review request" repair={() => {
       setReviewed(undefined); setAttempted(true);
       requestAnimationFrame(() => focusRepair(section.current?.querySelector<HTMLElement>('[aria-invalid="true"]') ??
         section.current?.querySelector<HTMLElement>('[data-repair],h2')));
@@ -319,7 +319,7 @@ export function PlanningGoals({ area, result, active, draft, settings, commit, e
         <AnswersSummary draft={draft} request={request} />
         <p>{impact[request.goal]} Forecast window {settings.simulationStart} to {settings.simulationEnd} exclusive. Data cutoff {settings.dataCutoff}.</p>
         {!loan && paymentDate && (paymentDate < settings.simulationStart || paymentDate >= settings.simulationEnd) &&
-          <LocalFailure operation={goals[request.goal][1]} problem="Outside this forecast." action="Review dates" repair={() => visit("setup")} />}
+          <LocalFailure site="request-dates" operation={goals[request.goal][1]} problem="Outside this forecast." action="Review dates" repair={() => visit("setup")} />}
       </> : <>
         {request.goal === "draw" && request.answers.account && <p>Opening retirement cash · {formatExactMoney(objectEntries(draft, "Account").find(row => row.account_id === request.answers.account)?.opening_balance, "USD")}. Check available cash before scheduling repeat withdrawals.</p>}
         {request.goal === "workplace" && <p>Choose a 403(b), governmental 457(b), SEP or SIMPLE IRA. For a federal Thrift Savings Plan, choose Other and confirm the plan. Check tax treatment under Additional financial details.</p>}

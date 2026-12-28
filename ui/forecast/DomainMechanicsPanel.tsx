@@ -9,7 +9,7 @@ import { PercentageInput, FieldHelp } from "./PercentageInput.js";
 import { GuidedFields } from "../authoring/GuidedFields.js";
 import { authoringFailure } from "../authoring/contributionChoices.js";
 import { OPERATION_OWNERS, ownedField, operationBindings } from "../authoring/activityOwnership.js";
-import { fieldProblem } from "../authoring/fieldContract.js";
+import { compareDecimal, fieldProblem } from "../authoring/fieldContract.js";
 import { callExerciseAmount, domainActivities, holdingDomainActivities } from "../../src/application/investmentActivity.js";
 
 import { activityChoices, choices } from "../authoring/activityChoices.js";
@@ -55,7 +55,7 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
           ...(retirement && kind !== "indirect_distribution" ? { destinationHoldingId: fields.destinationHoldingId ?? "" } : {}),
           ...(kind === "mixed_rollover" ? { rothHoldingId: fields.rothHoldingId ?? "" } : {}),
           ...(kind === "conversion" ? { samePlanConfirmed: fields.samePlan === "yes" } : {}),
-          ...(kind === "indirect_deposit" ? { linkedOperationId: fields.linkedOperationId ?? "", sourceAccountId: fields.sourceAccountId ?? "", replacementAmount: fields.replacementAmount ?? "0" } : {}),
+          ...(kind === "indirect_deposit" ? { linkedOperationId: fields.linkedOperationId ?? "", ...(fields.sourceAccountId ? { sourceAccountId: fields.sourceAccountId } : {}), replacementAmount: fields.replacementAmount ?? "0" } : {}),
           ...(kind === "reinvest_dividend" ? { dividendCharacter: fields.dividendCharacter as "ordinary" | "qualified" } : {}),
           ...(fields.lotIds && ["sale", "call_exercise"].includes(kind) ? { lotIds: fields.lotIds.split(",").map(id => id.trim()).filter(Boolean) } : {}),
         };
@@ -75,11 +75,20 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
   presentations.lotHolding = { ...presentations.lotHolding!, state: "read-only" };
   const labelKeys: Record<string, string> = { date: "operationDate", amount: "operationAmount", quantity: "operationUnits", holdingId: "operationHolding", cashAccountId: "operationFunding", order: "operationOrder", destinationHoldingId: "operationDestination", rothHoldingId: "rothDestination", linkedOperationId: "linkedDistribution", replacementAmount: "replacementCash", totalPayments: "totalPayments", liabilityId: "operationMortgage" };
   const draftProblems = Object.entries(labelKeys).filter(([, key]) => required.includes(key)).map(([name, key]) => fieldProblem(presentations[key]!, fields[name], true)).filter(Boolean);
+  const distributions = savedRows.filter(row => row.terms.kind === "indirect_distribution" && row.event.enabled === true);
+  const matches = distributions.filter(row => row.event.event_id === fields.linkedOperationId);
+  const deposit = kind === "indirect_deposit";
+  const gross = matches.length === 1 ? matches[0]!.terms.amount : undefined;
   const selectionProblems = {
+    linkedDistribution: deposit && matches.length !== 1 ? "Choose one original participant distribution." : undefined,
+    operationAmount: deposit && fields.amount && compareDecimal(fields.amount,"0") === 0 ? "The rollover deposit must be positive."
+      : deposit && typeof gross === "string" && compareDecimal(fields.amount ?? "",gross) === 1 ? "The rollover deposit exceeds the gross distribution." : undefined,
+    replacementCash: deposit && fields.replacementAmount && fields.amount && compareDecimal(fields.replacementAmount, fields.amount) === 1
+      ? "Replacement cash exceeds the rollover deposit." : undefined,
     operation: available.some(([value]) => value === kind) ? undefined : "Choose an activity supported by this account and holding.",
     operationUnits: kind === "call_exercise" && !callExerciseAmount(draft, holdingId ?? "", fields.quantity ?? "") ? "Enter positive whole call contracts with established strike and multiplier terms." : undefined,
     operationDestination: retirement && kind !== "indirect_distribution" && fields.destinationHoldingId && !destinations.some(item => item.id === fields.destinationHoldingId) ? "Choose a compatible destination owned by the same person." : undefined,
-    operationFunding: ["purchase", "call_exercise", "indirect_distribution", "mortgage_extra"].includes(kind) && fields.cashAccountId && !banks.some(item => item.id === fields.cashAccountId) ? "Choose a compatible checking or savings account." : kind === "indirect_deposit" && fields.sourceAccountId && !banks.some(item => item.id === fields.sourceAccountId) ? "Choose compatible replacement funding." : undefined,
+    operationFunding: deposit && compareDecimal(fields.replacementAmount ?? "","0") === 1 && !fields.sourceAccountId ? "Choose a replacement funding account." : ["purchase", "call_exercise", "indirect_distribution", "mortgage_extra"].includes(kind) && fields.cashAccountId && !banks.some(item => item.id === fields.cashAccountId) ? "Choose a compatible checking or savings account." : kind === "indirect_deposit" && fields.sourceAccountId && !banks.some(item => item.id === fields.sourceAccountId) ? "Choose compatible replacement funding." : undefined,
   };
   if (scope === "investment" && !available.length) return <p role="note">{fixedIncome ? "Use this holding's instrument terms for acquisition, interest and maturity; additional transactions are not supported." : "Activity for this account type is not supported yet."}</p>;
   return <GuidedFields scope="scheduled-activity" required={required} presentations={presentations} errors={selectionProblems}><section className="panel" tabIndex={-1} aria-label={scope === "mortgage" ? "Mortgage operations" : "Investment and retirement operations"} data-source-holding={holdingId}><h2>{scope === "mortgage" ? "Extra principal & refinancing" : "Activity & transfers"}</h2>
@@ -96,12 +105,12 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
       {retirement && kind !== "indirect_distribution" && select("destinationHoldingId", "Retirement destination holding", destinations)}
       {kind === "conversion" && <label><input type="checkbox" checked={fields.samePlan === "yes"} onChange={event => change("samePlan", event.target.checked ? "yes" : "no")} />Source and Roth destination are compartments of the same employer plan.</label>}
       {kind === "mixed_rollover" && select("rothHoldingId", "After-tax Roth IRA destination", rothDestinations)}
-      {kind === "indirect_deposit" && <>{select("linkedOperationId", "Original participant distribution", savedRows.filter(row => row.terms.kind === "indirect_distribution" && row.event.enabled === true).map(row => ({ id: String(row.event.event_id), label: String(row.event.name) + " · " + String(row.event.start_date) })))}{text("replacementAmount", "Withholding replacement cash")}{select("sourceAccountId", "Replacement funding account", banks)}</>}
+      {kind === "indirect_deposit" && <>{select("linkedOperationId", "Original participant distribution", distributions.map(row => ({ id: String(row.event.event_id), label: String(row.event.name) + " · " + String(row.event.start_date) })))}{text("replacementAmount", "Withholding replacement cash")}{select("sourceAccountId", "Replacement funding account", banks)}</>}
       {kind === "reinvest_dividend" && select("dividendCharacter", "Reinvested dividend character", [{ id: "ordinary", label: "Ordinary" }, { id: "qualified", label: "Qualified eligibility established" }])}
       {["sale", "call_exercise"].includes(kind) && <p>Lots use FIFO within this holding/account unless selected below.</p>}
       {["sale", "call_exercise"].includes(kind) && select("lotIds", "Specific opening lot (optional)", (draft.objects.Investment ?? []).filter(record).filter(item => item.investment_id === fields.holdingId).flatMap(item => Array.isArray(item.tax_lots) ? item.tax_lots.filter(record).map(lot => ({ id: String(lot.id), label: String(lot.acquired) + " · " + String(lot.quantity) + " units · basis " + String(lot.basis) })) : item.acquisition_date != null ? [{ id: String(item.investment_id) + ":opening", label: String(item.acquisition_date) + " · opening lot" }] : []))}
     </>}
-    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" />}{message && <p role="status" data-notification="activity-saved">{message}</p>}
+    <button className="primary" disabled={draftProblems.length > 0 || Object.values(selectionProblems).some(Boolean) || retirement && fields.acceptance !== "yes" || kind === "conversion" && fields.samePlan !== "yes" || kind === "mixed_rollover" && !fields.rothHoldingId || kind === "indirect_deposit" && !fields.linkedOperationId} onClick={save}>Save activity</button>{failure && <EditorFailure site="save-activity" operation={kind.replaceAll("_"," ")} problem={failure} action="Review activity" />}{message && <p role="status" data-notification="activity-saved">{message}</p>}
     {editingEvent && <button onClick={() => { setEditingEvent(undefined); setFailure(""); setMessage(""); setFields({ holdingId: holdingId ?? "", lotHolding: holdingId ?? "", amount: "", order: "10", replacementAmount: "0", totalPayments: "360", dividendCharacter: "ordinary" }); }}>Finish editing / new activity</button>}
     <ul>{savedRows.map(row => <li key={String(row.event.event_id)}>{String(row.event.name)} · {String(row.event.start_date)}
       {scope === "investment" && available.some(([value]) => value === row.terms.kind) && <button data-edit-activity={String(row.event.event_id)} onClick={() => {
@@ -116,7 +125,7 @@ export function DomainMechanicsPanel({ draft, setDraft, scope, holdingId }: { re
           setMessage("");
           setLotFailure(error instanceof OpeningLotError ? error : new OpeningLotError("identity","The lot was not saved. Retry this lot and report a repeated failure."));
         } }}>Add opening lot</button>
-      {lotFailure && <EditorFailure operation={"Opening lot · " + (investments.find(row => row.id === holdingId)?.label ?? "Investment")}
+      {lotFailure && <EditorFailure site="opening-lot" operation={"Opening lot · " + (investments.find(row => row.id === holdingId)?.label ?? "Investment")}
         problem={lotFailure.message} action={lotFailure.field === "identity" ? "Review lot submission" : "Review opening lot"}
         reference={lotFailure.field} selector={lotFailure.field === "lotBasis" ? '[aria-label="Opening lot cost basis"]' :
           lotFailure.field === "lotQuantity" ? '[aria-label="Opening lot units"]' : lotFailure.field === "lotAcquired" ?

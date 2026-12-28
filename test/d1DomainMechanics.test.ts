@@ -217,6 +217,15 @@ describe("D1-B independent financial effects (opening bank 10000, wrapper 0, hol
       [replacement]:{...before.state.accounts[bank]!,id:domainId("account",replacement),cash:money("199.99",USD)}}}};
     const receipt = executeDomainOperation(initial,configuration,original);
     const snapshot = JSON.stringify(receipt);
+    for (const [amount,replacementAmount,fieldPath,reason] of [
+      ["0","0","operationAmount","positive"],["1000.01","200","operationAmount","gross distribution"],
+      ["1000","-0.01","replacementCash","negative"],["1000","1000.01","replacementCash","exceeds"],
+      ["1000","199.99","replacementCash","do not cover"],
+    ] as const) {
+      expect(() => executeDomainOperation(receipt,configuration,{...deposit,amount,replacementAmount})).toThrow(expect.objectContaining({
+        issues:[expect.objectContaining({code:"DOMAIN_ROLLOVER_DEPOSIT_INVALID",fieldPath,requirement:expect.stringContaining(reason)})]
+      }));
+    }
     expect(() => executeDomainOperation(receipt,configuration,deposit)).toThrow(expect.objectContaining({
       issues:[expect.objectContaining({code:"DOMAIN_INSUFFICIENT_CASH",entityId:deposit.id,fieldPath:"operationFunding",
         relatedIds:expect.arrayContaining([original.id,bank,replacement,position,destination])})]

@@ -1,5 +1,5 @@
 "use client";
-import { RecordLink, RecoveryNavigation } from "./authoring/ErrorLogs.js";
+import { RecordLink, RecordLinks, RecoveryNavigation } from "./authoring/ErrorLogs.js";
 import { exactDiagnosticTargets } from "./authoring/diagnosticTargets.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
 
@@ -411,7 +411,7 @@ function ObjectEditor({
               {!mirror && <button className="danger-link" aria-describedby={`${type}-${objectId(type, item)}-label`} onClick={() => remove(item)}>
                 Delete
               </button>}
-              {act && blocked?.item === item && blocked.result.draft === draft && <LocalFailure operation={"Delete " + objectLabel(type,item)}
+              {act && blocked?.item === item && blocked.result.draft === draft && <LocalFailure site="delete-record" operation={"Delete " + objectLabel(type,item)}
                 problem="Other records still refer to this item. Keep it until those links are reconciled."
                 action="Keep record" repair={button => {
                   focusRepair(button.closest("article")?.querySelector<HTMLElement>(".card-main"));
@@ -583,7 +583,7 @@ function ObjectEditor({
               <button type="submit" className="primary" disabled={editorProblems.length > 0}>{creating ? `Create ${type}` : "Save changes"}</button>
               <button type="button" className="secondary" onClick={dismiss}>Cancel</button>
             </div>}
-            {creationError && <EditorFailure operation={"Save " + type} problem={creationError} action="Review entry" />}
+            {creationError && <EditorFailure site="create-record" operation={"Save " + type} problem={creationError} action="Review entry" />}
             {/^[A-Z][A-Z0-9_]{2,99}$/.test(technicalError) && <details><summary>Technical save details</summary><pre>{technicalError}</pre></details>}
             </form>
             <details>
@@ -633,8 +633,15 @@ function ContextualContributions({ item, type, draft, open }: { item: JsonObject
       {!holdings.length && <p>Add a supported holding in this account before scheduling contributions.</p>}
     </section>;
   } catch (failure) {
-    return <LocalFailure operation="Read saved contributions" problem={authoringFailure(failure)}
-      action="Review contribution schedules" repair={() => act?.({kind: "contributions"})} />;
+    const owner = failure instanceof Error && "investmentId" in failure && typeof failure.investmentId === "string" ? failure.investmentId : undefined;
+    const ids = failure instanceof Error && "relatedIds" in failure && Array.isArray(failure.relatedIds)
+      ? failure.relatedIds.filter((id): id is string => typeof id === "string") : [];
+    if (!holdings.some(holding => holding.investment_id === owner || ids.includes(String(holding.investment_id))))
+      return <small>Contribution summary unavailable. <button type="button" onClick={() => act?.({kind:"contributions"})}>Review saved schedules</button></small>;
+    return <LocalFailure site="read-contributions" operation="Read saved contributions" problem={authoringFailure(failure)}
+      action="Review corrected model import" repair={() => act?.({kind: "import"})}>
+      {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:owner ? [owner,...ids] : ids}} />}
+    </LocalFailure>;
   }
 }
 

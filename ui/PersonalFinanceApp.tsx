@@ -3,7 +3,8 @@
 import { zodResolver } from "@hookform/resolvers/zod";
 import { ImportFailures } from "./authoring/ImportFailures.js";
 import { EditorFailure, LocalFailure } from "./authoring/LocalFailure.js";
-import { PayrollReadiness } from "./authoring/FinancialFactEditors.js";
+import { payrollPrerequisiteDetails } from "../src/application/contributionYearFacts.js";
+import type { FactScope } from "../src/application/factResolution.js";
 import { ErrorLogs, RecordLink, RecordLinks, RecoveryNavigation, comparisonLabel, TechnicalFields, type LogContext } from "./authoring/ErrorLogs.js";
 import { ForecastHelp, Correction, RecoveryButton } from "./authoring/ForecastHelp.js";
 import { diagnosticIdentity, explain, forecastRecovery, workerProblem, membershipIssue, settingsTarget, type RecoveryIssue, type RecoveryAction } from "./authoring/forecastRecovery.js";
@@ -1008,6 +1009,15 @@ export function PersonalFinanceApp() {
       });
       return;
     }
+    if (action.kind === "history") {
+      navigate("Net Worth","Investments & retirement");
+      requestAnimationFrame(() => {
+        const editor = document.getElementById("historical-eligibility");
+        editor?.querySelector<HTMLButtonElement>(`[data-history-id="${CSS.escape(action.id)}"]`)?.click();
+        requestAnimationFrame(() => focusRepair(editor?.querySelector<HTMLElement>('[data-financial-field="taxYear"] input')));
+      });
+      return;
+    }
     if (action.kind === "allocation") {
       const kind = action.field === "purchaseAmount" ? "personal" : "payroll";
       setContributionTarget({ kind, investmentId: action.investmentId });
@@ -1222,7 +1232,7 @@ export function PersonalFinanceApp() {
             </details>}
           {primary === "Plan" && subnav === "Compare Plans" && <ForecastStatus label="Household comparison" state={interactive.comparison} retryComparison={interactive.retryComparison} />}
 
-          {persistenceError && <LocalFailure operation="Browser storage" problem={persistenceError}
+          {persistenceError && <LocalFailure site="browser-storage" operation="Browser storage" problem={persistenceError}
             action="Export current model" repair={exportModel} />}
           {notice && (
             <div className="notice" role="status" data-notification="model-notice">
@@ -1653,7 +1663,7 @@ function SetupWizard({
             </div>
           )}
         {persistenceError && (
-          <LocalFailure operation="Saved model" problem={persistenceError} action="Retry storage access" repair={retryStorage} />
+          <LocalFailure site="saved-model" operation="Saved model" problem={persistenceError} action="Retry storage access" repair={retryStorage} />
         )}
         <p className="privacy">
           {persistenceMode === "disabled"
@@ -1705,7 +1715,7 @@ export function sharedContextIdentity(draft: PersonalDraft, selectedRootScenario
 
 function RunFailure({ problem }: { problem: string }) {
   const { repairRun } = useContext(FinancialResultModels);
-  return <LocalFailure operation="Run forecast" problem={problem} action="Review run settings" repair={() => repairRun?.()} />;
+  return <LocalFailure site="run-setup" operation="Run forecast" problem={problem} action="Review run settings" repair={() => repairRun?.()} />;
 }
 
 function ForecastStatus({ label, state, retryComparison, compact = false, setupChanged = false, update, ribbon = false, coverage }: { label: string; state: ForecastView; retryComparison?: () => void; compact?: boolean; setupChanged?: boolean; update?: () => void; ribbon?: boolean; coverage?: ReactNode }) {
@@ -1730,7 +1740,7 @@ function ForecastStatus({ label, state, retryComparison, compact = false, setupC
     {!state.pending && !state.stale && !setupChanged && state.lifecycle === "incomplete" && <><span>Some outputs are incomplete; after-tax totals may be unavailable.</span>
       </>}
     {blocked && !summary && <span>Review the guidance below, correct the supported setup or import a supported model, then Update forecast.</span>}
-    {state.lifecycle === "error" && retryComparison && <LocalFailure operation={label}
+    {state.lifecycle === "error" && retryComparison && <LocalFailure site="comparison-worker" operation={label}
       problem={workerProblem(state.message)} action="Retry comparison" repair={retryComparison}
       reference={"Request " + state.requestId + " · Run " + (state.submittedRunId ?? "unknown")} />}
     {state.message && !ribbon && !(blocked && summary) && !compact && state.lifecycle !== "error" && <span>{friendlyText(state.message)}</span>}
@@ -1822,7 +1832,7 @@ function MortgageOutlook({ draft, forecast, property = false, currency, selected
         {forecast?.status === "incomplete" && <p>Partial forecast horizon · only successfully modeled periods are available.</p>}
         {selectedMonth && !points.some(point => point.periodStart === selectedMonth) && <p>The previously selected month is outside this forecast. Showing the first supported month.</p>}
         {points.slice(startIndex, startIndex + 12).length < 12 && <p>Partial window at the forecast boundary · no months beyond the supported result are assumed.</p>}
-        {active?.error ? <><LocalFailure operation={"Mortgage evidence · " + selectedStart.slice(0,7)} problem={active.error} action="Retry mortgage evidence" repair={active.refresh}>
+        {active?.error ? <><LocalFailure site="mortgage-evidence" operation={"Mortgage evidence · " + selectedStart.slice(0,7)} problem={active.error} action="Retry mortgage evidence" repair={active.refresh}>
           {selected && <button type="button" onClick={() => review(liabilityId)}>{objectLabel("Liability",selected)}</button>}
         </LocalFailure><button onClick={setup}>Review forecast setup</button></>
           : active?.window ? <MortgageAmortization window={active.window} loanName={objectLabel("Liability", selected!)} selectedStart={selectedStart} selectMonth={selectMonth} /> : <ForecastChartPending title={`${objectLabel("Liability", selected!)} · mortgage paydown`} />}
@@ -2116,7 +2126,7 @@ function StandaloneStatus({ view, cancel, retry }: { retry: () => void; view: im
     {view.pending && <><ForecastProgress pending label="Calculating standalone forecast in a worker…" /><button onClick={cancel}>Cancel standalone forecast</button></>}
     {view.stale && <p role="status" data-notification="standalone-stale">The retained standalone result is out of date. Run the forecast to refresh it.</p>}
     {view.cancelled && <p role="status" data-notification="standalone-cancel">Standalone forecast cancelled. Run the forecast to try again.</p>}
-    {view.error && <LocalFailure operation={`Standalone ${view.scope?.replaceAll("_"," ") ?? "forecast"}`} problem={view.error}
+    {view.error && <LocalFailure site="standalone-worker" operation={`Standalone ${view.scope?.replaceAll("_"," ") ?? "forecast"}`} problem={view.error}
       reference={`Request ${view.requestId}`} action="Retry standalone forecast" repair={retry} />}
     {view.durationMs !== undefined && !view.pending && !view.stale && <details><summary>Standalone execution timing</summary><p>Worker calculation: {Math.round(view.durationMs)} ms</p></details>}
   </section>;
@@ -2369,7 +2379,7 @@ function LiabilityExecutionControls({
             
             {!suggestedCount && String(mortgage.origination_date) >= asOf && !profile.totalPayments && <button type="button" onClick={() => updateProfile(id, "totalPayments", "360")}>Suggest illustrative new-loan term · 30 years monthly (original count; confirm the contract)</button>}
             {finalPayment && <p>Calculated final scheduled payment: <strong>{finalPayment}</strong> · {profile.totalPayments} monthly payments starting {profile.paymentAnchor}. Months without the payment day are skipped under this contract.</p>}
-            {mismatch && <EditorFailure operation={objectLabel("Liability", mortgage)} problem={`Schedule mismatch: recorded maturity ${String(mortgage.maturity_date)} differs from calculated final payment ${finalPayment}. Confirm the first payment and count.`} selector='[data-repair$=":paymentAnchor"]' action="Review first payment" />}
+            {mismatch && <EditorFailure site="mortgage-terms" operation={objectLabel("Liability", mortgage)} problem={`Schedule mismatch: recorded maturity ${String(mortgage.maturity_date)} differs from calculated final payment ${finalPayment}. Confirm the first payment and count.`} selector='[data-repair$=":paymentAnchor"]' action="Review first payment" />}
             {finalPayment && (mismatch || mortgage.maturity_date == null) && setDraft && <button type="button" onClick={() => setDraft(patchPersonalObject(draft, "Liability", id, { maturity_date: finalPayment }))}>Use calculated contractual maturity {finalPayment}</button>}
             <label>
               Funding account
@@ -2461,7 +2471,7 @@ function PaycheckAuthoring({ draft, setDraft }: { draft: PersonalDraft; setDraft
         calculation: method === "fixed" ? { kind: "fixed", amount } : { kind: "percent_gross", rate: percentageToRate(amount) } }); setDraft(next); setConfirmed(false); setError(""); setEditing(undefined);
       } catch (failure) { setError(failure instanceof Error ? failure.message : "Review paycheck evidence."); }
     }}>Save accepted paycheck evidence</button>
-    {(error || saved.error) && <EditorFailure operation="Paycheck withholding" problem={error || saved.error} action="Review paycheck" />}
+    {(error || saved.error) && <EditorFailure site="withholding" operation="Paycheck withholding" problem={error || saved.error} action="Review paycheck" />}
     <ul>{saved.plans.map(plan => <li key={plan.id}>{referenceLabel(draft, "Income", plan.incomeId)} · {plan.jurisdiction} · {plan.calculation.kind === "fixed" ? `${plan.calculation.amount.amount.toString()} USD` : `${rateToPercentage(plan.calculation.rate)}% of gross`} · {referenceLabel(draft, "Account", String(plan.depositAccountId))} · {plan.start.slice(0, 10)} → {plan.end?.slice(0, 10) ?? "open"}. Source: {plan.provenance} <button type="button" onClick={() => { setEditing(plan.id); setIncomeId(plan.incomeId); setAccountId(String(plan.depositAccountId)); setJurisdiction(plan.jurisdiction); setStart(plan.start.slice(0, 10)); setEnd(plan.end?.slice(0, 10) ?? ""); setMethod(plan.calculation.kind); setAmount(plan.calculation.kind === "fixed" ? plan.calculation.amount.amount.toString() : rateToPercentage(plan.calculation.rate)); setProvenance(plan.provenance); setConfirmed(false); }}>Review or edit paycheck evidence</button></li>)}</ul>
   </section>;
 }
@@ -2661,7 +2671,7 @@ function WhatIfStarter({
         </label>
         <PercentageInput label="Annual growth / return" value={rate} onChange={setRate} />
         {!exactRate && (
-          <EditorFailure operation="Comparison rate" problem="Enter a percentage, such as 5 for 5%." selector='[aria-label="Annual growth / return"]' action="Review percentage" />
+          <EditorFailure site="comparison-rate" operation="Comparison rate" problem="Enter a percentage, such as 5 for 5%." selector='[aria-label="Annual growth / return"]' action="Review percentage" />
         )}
         <div className="object-grid">
           <article className="object-card">
@@ -2789,7 +2799,7 @@ function WhatIfStarter({
             >
               Compare investment return
             </button>
-            {effectiveAnnualReturnProblem(rate) && <LocalFailure operation="Investment comparison" problem={effectiveAnnualReturnProblem(rate)!} action="Review annual return" repair={() => focusRepair(document.querySelector<HTMLElement>('[aria-label="Annual growth / return"]'))} />}
+            {effectiveAnnualReturnProblem(rate) && <LocalFailure site="investment-return" operation="Investment comparison" problem={effectiveAnnualReturnProblem(rate)!} action="Review annual return" repair={() => focusRepair(document.querySelector<HTMLElement>('[aria-label="Annual growth / return"]'))} />}
             {(!householdExecution?.investmentExecutionOwnerId || investments.length === 0) && (
               <p className="capability">
                 {investments.length === 0
@@ -2826,7 +2836,7 @@ function WhatIfStarter({
               onChange={(event) => setExtraAmount(event.target.value)}
             />
             {extraAmount && !exactExtraAmount && (
-              <EditorFailure operation="Extra principal" problem="Enter an exact decimal amount, such as 100.00." selector='[aria-label="Extra principal amount"]' action="Review principal" />
+              <EditorFailure site="extra-principal" operation="Extra principal" problem="Enter an exact decimal amount, such as 100.00." selector='[aria-label="Extra principal amount"]' action="Review principal" />
             )}
             <input
               aria-label="Extra principal date"
@@ -3443,7 +3453,7 @@ function PlanHorizonSettings({ draft, settings, setSettings, setDraft, retiremen
     <label>Current plan end<input aria-label="Current plan end" type="date" value={end} readOnly={!setDraft} onChange={event => setEnd(event.target.value)} /></label>
     {setDraft ? <button disabled={!!proposedProblem} onClick={() => { try { setDraft(replaceCurrentPlanHorizon(draft, randomId(), start, end, { start: settings.simulationStart, end: settings.simulationEnd }, retirementDates)); setError(""); } catch (error) { setError(error instanceof Error ? error.message : "Plan dates could not be applied."); } }}>Apply Current Plan dates</button> : <p>Change plan dates under Plan → Current Plan.</p>}
     <p>Extending your plan makes a longer simulation window available. Simulation end remains your choice.</p>
-    {error && <EditorFailure operation="Current Plan" problem={error} action="Review plan dates" />}
+    {error && <EditorFailure site="current-plan" operation="Current Plan" problem={error} action="Review plan dates" />}
     <p>Available simulation range: {String(plan?.start_date)} → {String(plan?.end_date)} (exclusive end).</p>
     {setSettings && <><label>Simulation start<input aria-label="Simulation start" type="date" min={String(plan?.start_date ?? "")} max={String(plan?.end_date ?? "")} value={settings.simulationStart} onChange={event => setSettings(prior => ({ ...prior, simulationStart: event.target.value }))} /></label>
       <label>Simulation end<input aria-label="Simulation end" type="date" min={settings.simulationStart} max={String(plan?.end_date ?? "")} value={settings.simulationEnd} onChange={event => setSettings(prior => ({ ...prior, simulationEnd: event.target.value }))} /></label></>}
@@ -3533,20 +3543,49 @@ function DiagnosticReferences({ targets }: { targets: readonly DiagnosticTarget[
   </li>)}</ul>;
 }
 
-function AuthoringError({ reason, route }: { reason: string; route: "personal" | "payroll" }) {
-  const root = useRef<HTMLDivElement>(null);
-  const [repairTarget, setRepairTarget] = useState<string>();
-  const target = /UNVESTED/.test(reason) ? "unvested" : /VESTING/.test(reason) ? "vested" : /RATE/.test(reason) ? "payrollRate" : /AMOUNT/.test(reason) ? route === "personal" ? "purchaseAmount" : "payrollAmount" : /CURRENCY|CHECKING|SAVINGS/.test(reason) ? "purchaseFunding" : /OWNER|DESTINATION/.test(reason) ? route === "personal" ? "purchaseInvestment" : "payrollSalary" : /DATE|SCHEDULE/.test(reason) ? "purchaseDate" : /ORDER|PRIORITY/.test(reason) ? route === "personal" ? "purchaseOrder" : "payrollPriority" : /FACT|COMPENSATION|ELIGIB/.test(reason) ? route === "personal" ? "taxableCompensation" : "taxYear" : undefined;
-  useEffect(() => {
-    const region = root.current?.closest("section");
-    const candidate = target && region?.querySelector(`[data-financial-field="${target}"] :is(input, select)`) ? target : route === "personal" ? "purchaseInvestment" : "payrollDestination";
-    setRepairTarget(region?.querySelector(`[data-financial-field="${candidate}"] :is(input, select)`) ? candidate : undefined);
-  }, [target, route, reason]);
-  return <div ref={root}><LocalFailure operation={route === "personal" ? "Investment purchase" : "Payroll contribution"}
-    problem={authoringFailure(new Error(reason))} reference={/^[A-Z_]{2,90}$/.test(reason) ? reason : undefined}
-    action={repairTarget ? "Review " + financialField(repairTarget).label.toLowerCase() : "Review contribution"}
-    repair={() => focusRepair(root.current?.closest("section")?.querySelector<HTMLElement>(repairTarget ?
-      `[data-financial-field="${repairTarget}"] :is(input, select)` : "select"))} /></div>;
+// Capture the rejected policy before any subsequent selection changes.
+// Saved adapter failures own their references even inside an unrelated form.
+function rejectedPolicy(error: unknown, attempt?: { investmentId:string; ids:unknown[]; year:string }) {
+  const reason = error instanceof Error ? error.message : "";
+  const scoped = error instanceof Error && "relatedIds" in error && Array.isArray(error.relatedIds);
+  const investmentId = scoped ? "investmentId" in error ? error.investmentId : undefined : attempt?.investmentId;
+  const related = scoped ? error.relatedIds as unknown[] : attempt?.ids ?? [];
+  const requirement = scoped && "requirement" in error && typeof error.requirement === "string" ? error.requirement : "";
+  const targets = [...new Set([investmentId,...related].filter((id): id is string => typeof id === "string" && !!id))];
+  return { reason, requirement, relatedIds:targets, year:!scoped && attempt && /^\d{4}$/.test(attempt.year) ? attempt.year : "",
+    local:!!attempt && (!scoped || investmentId === attempt.investmentId) };
+}
+
+function AuthoringError({ failure, route, draft }: {
+  failure: ReturnType<typeof rejectedPolicy>; route: "personal" | "payroll"; draft:PersonalDraft;
+}) {
+  const { act } = useContext(FinancialResultModels);
+  const {reason,requirement,year,local} = failure;
+  const fields: Record<string,string> = route === "personal" ? {
+    PERSONAL_PURCHASE_AMOUNT_INVALID:"purchaseAmount", PERSONAL_PURCHASE_INVESTMENT_REQUIRED:"purchaseInvestment",
+    PERSONAL_PURCHASE_CHECKING_OR_SAVINGS_REQUIRED:"purchaseFunding", PERSONAL_PURCHASE_CURRENCY_MISMATCH:"purchaseFunding",
+    PERSONAL_PURCHASE_SCHEDULE_UNSUPPORTED:"purchaseDate", PERSONAL_PURCHASE_DESTINATION_CHARACTER_UNSUPPORTED:"purchaseInvestment",
+  } : {
+    PAYROLL_DESTINATION_REQUIRED:"payrollDestination", PAYROLL_PRIORITY_REQUIRED:"payrollPriority",
+    PAYROLL_RATE_INVALID:"payrollRate", PAYROLL_MATCH_CAP_INVALID:"matchCap", PAYROLL_VESTED_SHARE_INVALID:"vested",
+    PAYROLL_FIXED_AMOUNT_INVALID:"payrollAmount", PAYROLL_CALCULATION_REQUIRED:"method",
+    PAYROLL_CALCULATION_UNSUPPORTED:"method", PAYROLL_DESTINATION_CHARACTER_MISMATCH:"character",
+    CONTRIBUTION_FACT_YEAR_REQUIRED:"taxYear", ANNUAL_ADDITIONS_PLAN_SCOPE_REQUIRED:"planKey",
+    ANNUAL_ADDITIONS_ACCOUNT_PLAN_AMBIGUOUS:"planKey", CONTRIBUTION_EXCESS_POLICY_INVALID:"excess",
+  };
+  const salary = reason === "PAYROLL_GROSS_SALARY_OWNER_REQUIRED" && /^[A-Za-z ]+$/.test(requirement);
+  const target = !local ? undefined : salary && route === "payroll"
+    ? /destination|holding/.test(requirement) ? "payrollDestination" : "payrollSalary"
+    : Object.hasOwn(fields,reason) ? fields[reason] : undefined;
+  const operation = (route === "personal" ? "Investment purchase" : "Payroll contribution") + (year ? " · "+year : "");
+  return <LocalFailure site="contribution-policy" operation={operation}
+    problem={salary ? requirement + "." : authoringFailure(new Error(reason))}
+    reference={/^[A-Z_]{2,90}$/.test(reason) ? reason : undefined}
+    action={target ? "Review " + financialField(target).label.toLowerCase() : "Review corrected model import"}
+    repair={button => target ? focusRepair(button.closest("section")?.querySelector<HTMLElement>(
+      `[data-financial-field="${target}"] :is(input, select)`)) : act?.({kind:"import"})}>
+    {act && <RecordLinks draft={draft} act={act} evidence={{relatedIds:failure.relatedIds}} />}
+  </LocalFailure>;
 }
 function PersonalPurchaseAuthoring({ draft, setDraft, initialInvestmentId }: { draft: PersonalDraft; setDraft: (draft: PersonalDraft) => void; initialInvestmentId?: string }) {
   const annualFacts = useAuthoredAnnualFacts(draft);
@@ -3559,7 +3598,7 @@ function PersonalPurchaseAuthoring({ draft, setDraft, initialInvestmentId }: { d
   const [date, setDate] = useState("");
   const [frequency, setFrequency] = useState<"once" | "monthly">("monthly");
   const [order, setOrder] = useState("10");
-  const [error, setError] = useState("");
+  const [error, setError] = useState<ReturnType<typeof rejectedPolicy>>();
   const [age, setAge] = useState("");
   const [compensation, setCompensation] = useState("");
   const [rothMagi, setRothMagi] = useState("");
@@ -3574,12 +3613,13 @@ function PersonalPurchaseAuthoring({ draft, setDraft, initialInvestmentId }: { d
   const destination = objectEntries(draft, "Account").find(item => objectId("Account", item) === selectedInvestment?.account_id);
   const ira = destination?.account_type === "traditional_ira" || destination?.account_type === "roth_ira";
   const savedPurchases = useMemo(() => {
-    try { return { plans: getPersonalPurchasePlans(draft), error: "" }; }
-    catch (failure) { return { plans: [], error: failure instanceof Error ? failure.message : "Saved purchase policy is unsupported" }; }
+    try { return { plans: getPersonalPurchasePlans(draft), error: undefined }; }
+    catch (failure) { return { plans: [], error: rejectedPolicy(failure) }; }
   }, [draft]);
   useEffect(() => {
+    setError(undefined);
     const plan = savedPurchases.plans.find(item => item.investmentId === investmentId);
-    if (!plan) { setBankId(""); setAmount(""); setDate(""); setOrder("10"); setFrequency("monthly"); setAge(""); setCompensation(""); setRothMagi(""); setDeductionMagi(""); setFilingStatus(""); setCovered(""); setSpouseCovered(""); setLivesWithSpouse(""); setProjectAnnualFacts(false); setError(""); return; }
+    if (!plan) { setBankId(""); setAmount(""); setDate(""); setOrder("10"); setFrequency("monthly"); setAge(""); setCompensation(""); setRothMagi(""); setDeductionMagi(""); setFilingStatus(""); setCovered(""); setSpouseCovered(""); setLivesWithSpouse(""); setProjectAnnualFacts(false); setError(undefined); return; }
     setBankId(plan.sourceCashAccountId); setAmount(plan.amount); setOrder(String(plan.order));
     setFrequency(plan.schedule.kind === "utc_monthly" ? "monthly" : "once");
     setDate(plan.schedule.kind === "utc_monthly" ? plan.schedule.anchor : plan.schedule.dates[0] ?? "");
@@ -3615,11 +3655,11 @@ function PersonalPurchaseAuthoring({ draft, setDraft, initialInvestmentId }: { d
       const selected = investments.find(investment => objectId("Investment", investment) === investmentId);
       try {
         setDraft(authorPersonalPurchasePlan(draft, { primitiveId: typeof selected?.contribution_model_id === "string" ? selected.contribution_model_id : randomId(), investmentId, sourceCashAccountId: bankId, amount, date, frequency, order: Number(order), ...(ira ? { excessPolicy, contributionFacts: annualFacts(String(destination?.account_type), { personId: String(destination?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destination?.owner_id)?.household_id ?? ""), taxYear: Number(date.slice(0, 4)) }) } : {}) }));
-        setError("");
-      } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+        setError(undefined);
+      } catch (failure) { setError(rejectedPolicy(failure,{investmentId,year:date.slice(0,4),ids:[bankId,selected?.account_id,selected?.owner_id,selected?.contribution_model_id]})); }
     }}>Save investment purchase</button>
-    {error && <AuthoringError reason={error} route="personal" />}
-    {savedPurchases.error && <AuthoringError reason={savedPurchases.error} route="personal" />}
+    {error && <AuthoringError draft={draft} failure={error} route="personal" />}
+    {savedPurchases.error && <AuthoringError draft={draft} failure={savedPurchases.error} route="personal" />}
     {savedPurchases.plans.map(plan => <p key={plan.id}>Saved purchase: {objectLabel("Investment", investments.find(investment => objectId("Investment", investment) === plan.investmentId) ?? {})} — {plan.amount} {String(banks.find(bank => objectId("Account", bank) === plan.sourceCashAccountId)?.currency ?? "")} {plan.schedule.kind === "utc_monthly" ? "monthly" : "one time"} from {objectLabel("Account", banks.find(bank => objectId("Account", bank) === plan.sourceCashAccountId) ?? {})}.</p>)}
   </section></GuidedFields>;
 }
@@ -3640,6 +3680,33 @@ function contributionFieldHelp(key: string): string {
   return help[key] ?? "Use the recorded annual contribution fact in the displayed unit. The app needs this to apply the correct eligibility limit; unknown facts remain incomplete. For example select Single only when that is the established filing status for the contribution year.";
 }
 
+function PayrollReadiness({ draft, character, scope, investmentId, incomeId, accountId }: {
+  draft: PersonalDraft; character: string; scope: FactScope; investmentId: string; incomeId: string; accountId: string;
+}) {
+  const { act } = useContext(FinancialResultModels);
+  const read = useAuthoredAnnualFacts(draft);
+  if (!act || !scope.personId || !Number.isInteger(scope.taxYear) || scope.taxYear < 2026 || scope.taxYear > 9998 ||
+    (!character.endsWith("_hsa") && !scope.sponsorId?.trim())) return null;
+  const origin = { positionId:investmentId, incomeId, accountId, personId:scope.personId, ...(scope.householdId ? {householdId:scope.householdId} : {}),
+    character, taxYear:String(scope.taxYear), ...(scope.sponsorId ? {sponsorId:scope.sponsorId} : {}) };
+  try {
+    const issues = payrollPrerequisiteDetails(character, read(character, scope)).map(detail => {
+      const evidence = {...origin,...detail,code:"RULE_INPUT_INVALID",entityType:"contribution",operation:"Check draft payroll eligibility"};
+      return {...explain(evidence,draft,true),evidence};
+    });
+    if (!issues.length) return null;
+    return <div className="capability" role="note">
+      {issues.map(issue => <Correction key={diagnosticIdentity(issue.evidence)} draft={draft} act={act} issue={issue} />)}
+      <ErrorLogs draft={draft} act={act} items={issues} context={{operation:"Payroll contribution",status:"Draft eligibility"}} />
+    </div>;
+  } catch (error) {
+    return <EditorFailure site="payroll-eligibility" operation={"Payroll eligibility · " + scope.taxYear} problem={authoringFailure(error)}
+      selector='[data-financial-field="taxYear"] input' action="Review contribution year">
+      <RecordLinks draft={draft} act={act} evidence={origin} />
+    </EditorFailure>;
+  }
+}
+
 function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId }: { draft: PersonalDraft; setDraft: (draft: PersonalDraft) => void; initialInvestmentId?: string }) {
   const annualFacts = useAuthoredAnnualFacts(draft);
   const accounts = objectEntries(draft, "Account").filter(item => ["traditional_401k", "roth_401k", "hsa", "hsa_investment"].includes(String(item.account_type)));
@@ -3653,11 +3720,12 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId }: 
   const [openingUnvested, setOpeningUnvested] = useState("0");
   const [vestDate, setVestDate] = useState(""); const [forfeitDate, setForfeitDate] = useState("");
   const [fields, setFields] = useState<Record<string, string>>({ taxYear: "2026" });
-  const [excessPolicy, setExcessPolicy] = useState<"reject" | "auto_cap">("reject"); const [error, setError] = useState("");
-  const saved = useMemo(() => { try { return { plans: getPayrollContributionPlans(draft), error: "" }; } catch (failure) { return { plans: [], error: failure instanceof Error ? failure.message : "Unsupported saved payroll policy" }; } }, [draft]);
+  const [excessPolicy, setExcessPolicy] = useState<"reject" | "auto_cap">("reject"); const [error, setError] = useState<ReturnType<typeof rejectedPolicy>>();
+  const saved = useMemo(() => { try { return { plans: getPayrollContributionPlans(draft), error: undefined }; } catch (failure) { return { plans: [], error: rejectedPolicy(failure) }; } }, [draft]);
   useEffect(() => {
+    setError(undefined);
     setOpeningUnvested(getPayrollOpeningUnvestedUnits(draft, investmentId));
-    const plan = saved.plans.find(item => item.allocation.positionId === investmentId); if (!plan) { setIncomeId(""); setAmount(""); setRate(""); setCapRate(""); setPriority("10"); setPlanKey(""); setVested("1"); setVestDate(""); setForfeitDate(""); setFields({ taxYear: "2026" }); setError(""); return; }
+    const plan = saved.plans.find(item => item.allocation.positionId === investmentId); if (!plan) { setIncomeId(""); setAmount(""); setRate(""); setCapRate(""); setPriority("10"); setPlanKey(""); setVested("1"); setVestDate(""); setForfeitDate(""); setFields({ taxYear: "2026" }); setError(undefined); return; }
     const allocation = plan.allocation; setIncomeId(plan.incomeId); setCharacter(allocation.policy.character === "traditional_ira" || allocation.policy.character === "roth_ira" ? "traditional_401k" : allocation.policy.character);
     setKind(allocation.calculation.kind); setAmount(allocation.calculation.kind === "fixed" ? allocation.calculation.amount.amount.toString() : ""); setRate(allocation.calculation.kind === "fixed" ? "" : allocation.calculation.rate); setCapRate(allocation.calculation.kind === "match" ? allocation.calculation.compensationCapRate : "");
     setPriority(String(allocation.priority)); setPlanKey(allocation.policy.limits.find(item => item.kind === "401k_additions")?.bucketKey.slice("401k_additions:".length) ?? ""); setVested(allocation.vestedFraction); setExcessPolicy(allocation.policy.excessPolicy);
@@ -3713,7 +3781,7 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId }: 
     {character === "employer_401k" && <fieldset><legend>Optional full contingent reclassification</legend><p>These dates reclassify all then-current unvested value in this holding. Complex schedules and partial forfeiture are unsupported. A forfeiture date does not infer a salary end date; author the employment-income end separately.</p><label>Full vesting date<input type="date" value={vestDate} onChange={event => setVestDate(event.target.value)} /></label><label>Full contingent forfeiture date<input type="date" value={forfeitDate} onChange={event => setForfeitDate(event.target.value)} /></label></fieldset>}
     <FinancialSection title="Annual eligibility facts" open={!!investmentId}>{input("taxYear", "Payroll contribution year")}
       <AnnualFactsReview draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
-      <PayrollReadiness draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
+      <PayrollReadiness draft={draft} character={character} investmentId={investmentId} incomeId={incomeId} accountId={String(destinationAccount?.account_id ?? "")} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
     </FinancialSection>
     <label>When a contribution exceeds the limit<select aria-label="When a contribution exceeds the limit" value={excessPolicy} onChange={event => setExcessPolicy(event.target.value === "auto_cap" ? "auto_cap" : "reject")}><option value="reject">Stop and report the excess</option><option value="auto_cap">Reduce to the remaining allowance</option></select></label>
     <FieldHelp label="When a contribution exceeds the limit">Payroll excess policy chooses whether to reject an over-limit contribution or reduce it to the known remaining allowance. For example, if $100 remains and $150 is requested, reducing contributes $100. Missing eligibility facts still stay incomplete.</FieldHelp>
@@ -3722,10 +3790,12 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId }: 
         const existing = saved.plans.find(item => item.allocation.positionId === investmentId);
         setDraft(authorPayrollContributionPlan(draft, { primitiveId: typeof investment.contribution_model_id === "string" ? investment.contribution_model_id : randomId(), investmentId, incomeId, priority: Number(priority), character, calculation: kind === "fixed" ? { kind, amount } : kind === "percent" ? { kind, rate } : { kind, rate, compensationCapRate: capRate }, planKey, vestedFraction: character === "employer_401k" ? vested : "1", excessPolicy, ...(!character.endsWith("_hsa") ? { openingUnvestedQuantity: openingUnvested } : {}),
           contingentEvents: character !== "employer_401k" ? [] : [...(vestDate ? [{ eventId: existing?.events.find(event => event.kind === "vest")?.eventId ?? randomId(), kind: "vest" as const, date: vestDate }] : []), ...(forfeitDate ? [{ eventId: existing?.events.find(event => event.kind === "forfeit")?.eventId ?? randomId(), kind: "forfeit" as const, date: forfeitDate }] : [])],
-          facts: annualFacts(character, { personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }) })); setError("");
-      } catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)); }
+          facts: annualFacts(character, { personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }) })); setError(undefined);
+        setError(undefined);
+      } catch (failure) { setError(rejectedPolicy(failure,{investmentId,year:fields.taxYear ?? "",ids:[incomeId,destinationAccount?.account_id,destinationAccount?.owner_id]})); }
     }}>Save payroll contribution</button>
-    {(error || saved.error) && <AuthoringError reason={error || saved.error} route="payroll" />}
+    {error && <AuthoringError draft={draft} failure={error} route="payroll" />}
+    {saved.error && <AuthoringError draft={draft} failure={saved.error} route="payroll" />}
     {saved.plans.map(item => <p key={item.allocation.id}>Saved payroll: {item.allocation.policy.character.replaceAll("_", " ")} to {objectLabel("Investment", destinations.find(destination => destination.investment_id === item.allocation.positionId) ?? {})}.</p>)}
   </section></GuidedFields>;
 }
@@ -3741,18 +3811,26 @@ function HistoricalContributionScopeAuthoring({ draft, setDraft }: { draft: Pers
   const holding = holdings.find(item => item.investment_id === investmentId);
   const account = accounts.find(item => item.account_id === holding?.account_id);
   const hsa = String(account?.account_type).startsWith("hsa"), ira = String(account?.account_type).endsWith("_ira");
-  useEffect(() => {
-    const scope = saved.find(item => item.investmentId === investmentId);
-    setFields(scope ? Object.fromEntries(Object.entries(scope.policy.facts).map(([key, value]) => [key, typeof value === "object" ? value.amount.toString() : String(value)])) : { taxYear: "2026" });
+  const chooseScope = (holdingId: string, scope?: typeof saved[number]) => {
+    setInvestmentId(holdingId);
+    setFields(scope ? { taxYear: String(scope.policy.facts.taxYear) } : { taxYear: "2026" });
     setPlanKey(scope?.policy.limits.find(item => item.kind === "401k_additions")?.bucketKey.slice("401k_additions:".length) ?? "");
     setError(""); setSuccess("");
-  }, [investmentId]);
+  };
   const input = (key: string, label: string) => <div><label>{label}<input value={fields[key] ?? ""} onChange={event => setFields({ ...fields, [key]: event.target.value })} /></label><FieldHelp label={label}>{contributionFieldHelp(key)}</FieldHelp></div>;
   const booleanInput = (key: string, label: string) => <div><label>{label}<select value={fields[key] ?? ""} onChange={event => setFields({ ...fields, [key]: event.target.value })}><option value="">Unknown</option><option value="true">Yes</option><option value="false">No</option></select></label><FieldHelp label={label}>{contributionFieldHelp(key)}</FieldHelp></div>;
   return <GuidedFields scope="contribution-history" required={["historicalHolding", "taxYear", ...(!hsa && !ira && investmentId ? ["planKey"] : [])]}><fieldset id="historical-eligibility"><legend>Historical account or employer plan</legend>
     <p>Record contributions already made this year, including contributions to a former employer’s plan. Add that account and holding first if it is missing.</p>
     <FieldHelp label="Prior contribution history">The forecast needs earlier contributions to know how much annual allowance remains. Enter each account’s contribution year and eligibility facts, then its year-to-date dollar amounts below. Use a separate employer/plan group for a former employer, for example Former Employer, so its employer limit remains separate from the active employer. This records prior usage without adding forecast cash or changing opening balances.</FieldHelp>
-    <label>Historical holding<select aria-label="Historical holding" value={investmentId} onChange={event => setInvestmentId(event.target.value)}><option value="">Choose holding</option>{holdings.map(item => <option key={String(item.investment_id)} value={String(item.investment_id)}>{objectLabel("Investment", item)}</option>)}</select></label>
+    {saved.length > 0 && <details><summary>Saved historical eligibility</summary>{saved.map(scope =>
+      <button type="button" key={scope.id} data-history-id={scope.id} onClick={() => chooseScope(scope.investmentId,scope)}>
+        {referenceLabel(draft,"Investment",scope.investmentId)} · {scope.policy.facts.taxYear}
+      </button>)}</details>}
+    <label>Historical holding<select aria-label="Historical holding" value={investmentId} onChange={event => {
+      const id = event.target.value;
+      const scopes = saved.filter(row => row.investmentId === id);
+      chooseScope(id, scopes.length === 1 ? scopes[0] : undefined);
+    }}><option value="">Choose holding</option>{holdings.map(item => <option key={String(item.investment_id)} value={String(item.investment_id)}>{objectLabel("Investment", item)}</option>)}</select></label>
     {input("taxYear", "Historical contribution year")}
     {investmentId && !hsa && !ira && <label>Historical employer / plan group<input value={planKey} onChange={event => setPlanKey(event.target.value)} /></label>}
     {investmentId && <AnnualFactsReview draft={draft} character={hsa ? "employee_hsa" : ira ? String(account?.account_type) : "traditional_401k"} scope={{ personId: String(account?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === account?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />}
@@ -3762,7 +3840,7 @@ function HistoricalContributionScopeAuthoring({ draft, setDraft }: { draft: Pers
         const next = authorHistoricalContributionScope(draft, { id: saved.find(item => item.investmentId === investmentId && item.policy.facts.taxYear === facts.taxYear)?.id ?? randomId(), investmentId, facts, ...(!hsa && !ira ? { planKey } : {}) });
         commitAtControl(event.currentTarget, () => { setDraft(next); setError(""); setSuccess(`Historical eligibility saved for ${objectLabel("Investment", holding ?? {})} · ${facts.taxYear}. Review and confirm prior totals below.`); });
       } catch (failure) { setError(failure instanceof Error ? failure.message : "Historical scope could not be saved"); }
-    }}>Save historical scope</button>{success && <p role="status" data-notification="history-saved">{success}</p>}{error && <EditorFailure operation="Historical eligibility" problem={authoringFailure(new Error(error))} action="Review historical eligibility" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
+    }}>Save historical scope</button>{success && <p role="status" data-notification="history-saved">{success}</p>}{error && <EditorFailure site="historical-eligibility" operation="Historical eligibility" problem={authoringFailure(new Error(error))} action="Review historical eligibility" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
   </fieldset></GuidedFields>;
 }
 
@@ -3803,7 +3881,7 @@ function OpeningContributionUsageAuthoring({ draft, setDraft }: { draft: Persona
     {act && historyIssues?.length ? <div className="capability" id="prior-usage-next-step">
       {historyIssues.map(issue => <Correction key={diagnosticIdentity(issue.evidence)} draft={draft} act={act} issue={issue} />)}
       <ErrorLogs items={historyIssues} draft={draft} act={act} context={{operation:"Prior contribution usage"}} />
-    </div> : prerequisite ? <LocalFailure operation={"Prior usage" + (date ? " · " + date.slice(0,4) : "")} descriptionId="prior-usage-next-step"
+    </div> : prerequisite ? <LocalFailure site="prior-readiness" operation={"Prior usage" + (date ? " · " + date.slice(0,4) : "")} descriptionId="prior-usage-next-step"
       problem={nextStep} reference={/^[A-Z_]{2,90}$/.test(prerequisite) ? prerequisite : undefined}
       action={prerequisite === "OPENING_USAGE_BOUNDARY_INVALID" ? "Review forecast boundary" : "Review historical eligibility"}
       repair={() => focusRepair(document.querySelector<HTMLElement>(prerequisite === "OPENING_USAGE_BOUNDARY_INVALID"
@@ -3816,7 +3894,7 @@ function OpeningContributionUsageAuthoring({ draft, setDraft }: { draft: Persona
         const prior = saved?.entries.find(item => item.investmentId === option.investmentId && item.character === option.character);
         return { id: prior?.id ?? randomId(), investmentId: option.investmentId, character: option.character, amount: value.amount, ordinaryAmount: value.ordinary };
       }) }); commitAtControl(event.currentTarget, () => { setDraft(next); setError(""); setSuccess(`Prior usage saved for ${date.slice(0, 4)} before ${date} across ${matching.length} contribution categories. Save the model to keep it in this browser.`); }); } catch (failure) { setSuccess(""); setError(failure instanceof Error ? failure.message : "Prior usage could not be saved"); }
-    }}>Save prior YTD usage</button>{success && <p role="status" data-notification="usage-saved">{success}</p>}{error && <EditorFailure operation="Prior contributions" problem={authoringFailure(new Error(error))} action="Review prior contributions" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
+    }}>Save prior YTD usage</button>{success && <p role="status" data-notification="usage-saved">{success}</p>}{error && <EditorFailure site="prior-save" operation="Prior contributions" problem={authoringFailure(new Error(error))} action="Review prior contributions" reference={/^[A-Z_]{2,90}$/.test(error) ? error : undefined} />}
     {saved && <details><summary>Saved prior usage · {saved.asOf.slice(0, 4)}</summary><p>Before {saved.asOf}; all prior usage confirmed, including zero for omitted categories.</p><ul>{saved.entries.map(entry => <li key={entry.id}>{referenceLabel(draft, "Investment", entry.investmentId)} · {entry.character.replaceAll("_", " ")} · {entry.amount} USD{entry.ordinaryAmount !== undefined && ` (${entry.ordinaryAmount} excluding catch-up)`}</li>)}</ul></details>}
   </section></GuidedFields>;
 }
@@ -3854,7 +3932,7 @@ function ContributionCapacityPanel({ draft, forecast }: { draft: PersonalDraft; 
     const reason = failure instanceof Error ? failure.message : "";
     const evidence = failure instanceof Error && "relatedIds" in failure && Array.isArray(failure.relatedIds)
       ? { relatedIds: failure.relatedIds.filter((id): id is string => typeof id === "string") } : undefined;
-    return <LocalFailure operation="Annual contribution allowance" problem={authoringFailure(failure)}
+    return <LocalFailure site="annual-capacity" operation="Annual contribution allowance" problem={authoringFailure(failure)}
       reference={/^[A-Z_]{2,90}$/.test(reason) ? reason : undefined}
       action="Review corrected model import" repair={() => act?.({kind:"import"})}>
       {act && evidence && <RecordLinks draft={draft} act={act} evidence={evidence} />}
@@ -3876,7 +3954,7 @@ function RetirementStartingPoint({ draft, proposal, apply }: { draft: PersonalDr
     <p>Suggested starting point — edit or dismiss. Accepting stops only this person's supported salary streams at the selected date. It does not claim benefits or authorize withdrawals.</p>
     <FinancialInput fieldKey="retirementDate" value={date} onChange={setDate} required />
     <button type="button" onClick={() => { try { apply(acceptRetirementProposal(draft, proposal.personId, date, proposal.incomeIds.map(() => randomId()))); setError(""); } catch (failure) { setError(failure instanceof Error ? failure.message : "Review Current Plan dates first."); } }}>Accept {proposal.name}'s retirement proposal</button>
-    <button type="button" onClick={() => setDismissed(true)}>Dismiss {proposal.name}'s retirement proposal</button>{error && <EditorFailure operation={proposal.name + " · retirement"} problem={error} action="Review retirement date" selector='[data-financial-field="retirementDate"] input' />}
+    <button type="button" onClick={() => setDismissed(true)}>Dismiss {proposal.name}'s retirement proposal</button>{error && <EditorFailure site="retirement-proposal" operation={proposal.name + " · retirement"} problem={error} action="Review retirement date" selector='[data-financial-field="retirementDate"] input' />}
   </section>;
 }
 
@@ -3901,7 +3979,7 @@ function RetirementDateAuthoring({ draft, setDraft, asOf }: { draft: PersonalDra
       catch (failure) { setError(failure instanceof Error ? failure.message : "Retirement date could not be updated"); }
     }}>Save planned retirement date</button>
     {!plans.length && <p>No supported scheduled retirement event is linked to income in the baseline plan.</p>}
-    {error && <EditorFailure operation={selected?.label ?? "Planned retirement"} problem={error} action="Review retirement date" selector='input[aria-label="Planned retirement date"]' />}
+    {error && <EditorFailure site="retirement-date" operation={selected?.label ?? "Planned retirement"} problem={error} action="Review retirement date" selector='input[aria-label="Planned retirement date"]' />}
   </section></GuidedFields>;
 }
 
@@ -4094,7 +4172,7 @@ function ForecastCutoff({ forecast, draft }: { forecast: Extract<PersonalHouseho
         start: forecast.requestedHorizon.start, end: forecast.requestedHorizon.end,
         request: baseline?.lastGoodResult === forecast ? baseline.requestId : undefined,
         run: baseline?.lastGoodResult === forecast ? baseline.submittedRunId : undefined }} />
-    </> : <LocalFailure operation="Forecast cutoff" problem="The worker supplied no reason for stopping. Only earlier periods are available."
+    </> : <LocalFailure site="forecast-cutoff" operation="Forecast cutoff" problem="The worker supplied no reason for stopping. Only earlier periods are available."
       action="Retry forecast" repair={() => act?.({kind: "retry"})} />}
   </section>;
 }
@@ -4626,7 +4704,7 @@ function Portability({
               event.target.files?.[0] && readImport(event.target.files[0])
             }
           />
-          {fileFailure && <LocalFailure operation="File import" problem={fileFailure} action="Choose another file" repair={() => fileRef.current?.click()} />}
+          {fileFailure && <LocalFailure site="file-read" operation="File import" problem={fileFailure} action="Choose another file" repair={() => fileRef.current?.click()} />}
           {report && (
             <div className="compatibility">
               <strong>

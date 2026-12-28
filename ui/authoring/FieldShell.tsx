@@ -75,11 +75,11 @@ export function FieldShell({ fieldKey, children, required = false, error, hint, 
     {normalization?.ok && normalization.canonical !== value && <div className="normalization-preview" role="note">Preview: {normalization.canonical} {normalization.unit}. <button type="button" onClick={() => applyCanonical(normalization.canonical)}>Use normalized value</button></div>}
     {!readOnly && field.format === "date" && <details className="date-entry"><summary>Enter another date format</summary><label htmlFor={`${id}-alternate`}>Unambiguous full date</label><input id={`${id}-alternate`} aria-label={`Alternate date for ${field.label}`} value={alternateDate} onChange={event => setAlternateDate(event.target.value)} placeholder="31/12/2026 or 2026-12-31" />
       <small>Day/month order must be unambiguous. Month/year entry is supported only for forecast boundaries that require the first day of the month.</small>
-      {datePreview?.ok ? <p>Preview: {datePreview.canonical} · {datePreview.unit}. <button type="button" onClick={() => { applyCanonical(datePreview.canonical); setAlternateDate(""); }}>Use normalized date</button></p> : datePreview && <LocalFailure operation={field.label + " · alternate date"} problem={datePreview.reason}
+      {datePreview?.ok ? <p>Preview: {datePreview.canonical} · {datePreview.unit}. <button type="button" onClick={() => { applyCanonical(datePreview.canonical); setAlternateDate(""); }}>Use normalized date</button></p> : datePreview && <LocalFailure site="date-preview" operation={field.label + " · alternate date"} problem={datePreview.reason}
         action="Correct date" repair={() => focusRepair(document.getElementById(id + "-alternate"))} />}
     </details>}
     {problem && <div className="field-error">
-      <LocalFailure descriptionId={`${id}-error`} operation={field.label} problem={problem} action={"Correct " + field.label.toLowerCase()}
+      <LocalFailure site="field-check" descriptionId={`${id}-error`} operation={field.label} problem={problem} action={"Correct " + field.label.toLowerCase()}
         repair={() => focusRepair(document.getElementById(id))} reference={[field.semanticFamily,field.semanticBinding,field.unit].filter(Boolean).join(" · ")} />
     </div>}
   </div>;

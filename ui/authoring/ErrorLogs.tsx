@@ -21,8 +21,10 @@ export function RecordLinks({ draft, act, evidence, expanded = false }: Navigati
   if (!targets.length) return null;
   const links = <div className="record-links" role="group" aria-label="Affected records">{targets.map(target =>
     target.id === evidence.allocationId && targets.some(t => t.id === evidence.positionId && t.type === "Investment")
-      && target.type === "PrimitiveInstance" && evidence.positionId ?
-      <button key={target.id} type="button" onClick={() => act({ kind: "allocation", investmentId: evidence.positionId!, field: evidence.incomeId ? "payrollDestination" : "purchaseAmount" })}>
+      && target.type === "PrimitiveInstance" && target.policy && evidence.positionId ?
+      <button key={target.id} type="button" onClick={() => act(target.policy === "historical"
+        ? { kind:"history", id:target.id }
+        : { kind: "allocation", investmentId: evidence.positionId!, field: target.policy === "payroll" ? "payrollDestination" : "purchaseAmount" })}>
         {target.label}{evidence.sponsorId && " · " + evidence.sponsorId}</button>
       : <RecordLink key={target.id} target={target} act={act} />)}</div>;
   return expanded ? links :

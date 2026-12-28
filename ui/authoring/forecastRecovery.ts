@@ -15,6 +15,7 @@ import { entityField, financialField } from "./fieldContract.js";
 
 export type RecoveryAction =
   | { kind: "annual"; field: AnnualField; scope: FactScope }
+  | { kind: "history"; id: string }
   | { kind: "allocation"; investmentId: string; field: string }
   | { kind: "comparison"; field: string }
   | { kind: "activity"; eventId: string; holdingId: string; field: string }
@@ -79,8 +80,9 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
     action: category === "opening_tax_year" ? setup("simulationStart") : { kind: "review" } };
   if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.fieldPath === "OPENING_USAGE_SCOPE_INCOMPLETE")
     return ruleRecovery(d, draft);
-  if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.requirement === "OPENING_USAGE_UNVERIFIED")
-    return {group:external,problem:"The saved opening usage could not be verified.",remedy:"Reconcile history with the source and import corrected records.",action:{kind:"import"}};
+  if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && !d.requirement)
+    return {group:external,problem:[year,historyCauses[code]].filter(Boolean).join(" · "),
+      remedy:"Check the prior totals against the opening date.",action:setup("ytdDate")};
   if (code === "OPENING_CONTRIBUTION_USAGE_INCOMPLETE" && d.requirement && Object.hasOwn(historyCauses,d.requirement)) {
     const problem = [year,historyCauses[d.requirement]].filter(Boolean).join(" · ");
     if (["OPENING_USAGE_SCOPE_REQUIRED","OPENING_USAGE_SCOPE_INCOMPLETE","HISTORICAL_SCOPE_CONFLICT"].includes(d.requirement))
@@ -113,10 +115,10 @@ export function explain(d: Diagnostic, draft: PersonalDraft, blocking: boolean):
         const fields: Record<string,string> = { DOMAIN_QUANTITY_UNAVAILABLE:"operationUnits",DOMAIN_QUANTITY_REQUIRED:"operationUnits",
           DOMAIN_OPTION_CONTRACTS_INVALID:"operationUnits", DOMAIN_LOT_DATE_INVALID:"operationDate", DOMAIN_OPTION_EXPIRATION_INVALID:"operationDate",
           DOMAIN_INSUFFICIENT_CASH:activity?.terms.kind === "call_exercise" ? "operationUnits" : "operationAmount",
-          DOMAIN_ROLLOVER_RECEIPT_REQUIRED:"linkedDistribution", DOMAIN_ROLLOVER_DEPOSIT_INVALID:"replacementCash",
+          DOMAIN_ROLLOVER_RECEIPT_REQUIRED:"linkedDistribution",
           DOMAIN_AMOUNT_INVALID:"operationAmount",DOMAIN_PURCHASE_PRICE_MISMATCH:"operationAmount",DOMAIN_REINVESTMENT_PRICE_MISMATCH:"operationUnits",
           DOMAIN_FUNDING_ACCOUNT_UNSUPPORTED:"operationFunding",DOMAIN_RETIREMENT_DESTINATION_REQUIRED:"operationDestination" };
-        const field = d.fieldPath && ["operationFunding","operationOrder","operationDate","operationUnits","operationAmount","operationAcceptance","operationDestination"].includes(d.fieldPath)
+        const field = d.fieldPath && ["replacementCash","operationFunding","operationOrder","operationDate","operationUnits","operationAmount","operationAcceptance","operationDestination"].includes(d.fieldPath)
           ? d.fieldPath : Object.hasOwn(fields,code) ? fields[code] : undefined;
         if (field) return {group:fix,problem,remedy:"Check the scheduled " + financialField(field).label.toLowerCase() + ".",
           action:{kind:"activity",eventId:owner.id,holdingId,field}};

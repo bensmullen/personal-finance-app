@@ -2,8 +2,8 @@ import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react"
 
 /** Keep local failures beside the unsaved editor. No snapshots of draft data,
  * file contents, exception objects or financial evidence enter this view. */
-export function LocalFailure({ operation, problem, action, repair, reference, descriptionId, children }: {
-  operation: string; problem: string; action: string; repair: (button: HTMLButtonElement) => void;
+export function LocalFailure({ site, operation, problem, action, repair, reference, descriptionId, children }: {
+  site: string; operation: string; problem: string; action: string; repair: (button: HTMLButtonElement) => void;
   reference?: string | undefined; descriptionId?: string; children?: ReactNode;
 }) {
   const id = useId();
@@ -11,7 +11,7 @@ export function LocalFailure({ operation, problem, action, repair, reference, de
   const panel = useRef<HTMLElement>(null), opener = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => { if (open) panel.current?.focus(); }, [open]);
   const close = () => { setOpen(false); opener.current?.focus(); };
-  return <div className="local-failure">
+  return <div className="local-failure" data-error-site={site}>
     <div role="alert" data-notification="inline-repair" className="recovery-row">
       <p><strong>{operation}</strong> · <span id={descriptionId}>{problem}</span></p>
       <button type="button" className="calm-action" onClick={event => repair(event.currentTarget)}>{action}</button>
@@ -24,7 +24,7 @@ export function LocalFailure({ operation, problem, action, repair, reference, de
       }}>
         <button type="button" onClick={close}>Close logs</button>
         <h4>{operation}</h4><p>{problem}</p><p>Next step · {action}</p>{children}
-        {reference && <details><summary>Technical evidence</summary><code>{reference}</code></details>}
+        <details><summary>Technical evidence</summary><code>{site}{reference && " · " + reference}</code></details>
       </section>}
     </div>
   </div>;
@@ -32,10 +32,10 @@ export function LocalFailure({ operation, problem, action, repair, reference, de
 
 /** Scope queries to the editor which raised the failure. The same field may
  * also appear in another plan, policy, or a background page under a drawer. */
-export function EditorFailure({ operation, problem, action, selector, reference, children }: {
-  operation: string; problem: string; action: string; selector?: string; reference?: string | undefined; children?: ReactNode;
+export function EditorFailure({ site, operation, problem, action, selector, reference, children }: {
+  site: string; operation: string; problem: string; action: string; selector?: string; reference?: string | undefined; children?: ReactNode;
 }) {
-  return <LocalFailure operation={operation} problem={problem} action={action} reference={reference}
+  return <LocalFailure site={site} operation={operation} problem={problem} action={action} reference={reference}
     repair={button => {
       const editor = button.closest('form, section, [role="dialog"], fieldset') ?? button.parentElement;
       const target = editor?.querySelector<HTMLElement>(selector ?? '[aria-invalid="true"]')

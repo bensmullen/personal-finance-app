@@ -7,7 +7,6 @@ import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { FieldShell, captureEditorReturn, focusRepair } from "./FieldShell.js";
 import { financialField, fieldProblem } from "./fieldContract.js";
 import { referenceLabel, objectEntries } from "../entityPresentation.js";
-import { payrollPrerequisites } from "../../src/application/contributionYearFacts.js";
 import { authoringFailure } from "./contributionChoices.js";
 const OwnerEditor = createContext<(field: AnnualField, scope: FactScope) => void>(() => {});
 const OpeningReference = createContext<string | undefined>(undefined);
@@ -70,7 +69,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
       <small>Saved once · {resolved.repair.owner}</small>
       {field === "filingStatus" && <p role="note">One household filing status for all of {scope.taxYear}. Tax calculations and IRA eligibility use this same annual fact.</p>}
       {futureAssumption && <small>Future-year planning assumption · saving explicitly confirms {scope.taxYear} only.</small>}
-      {resolved.status === "true_conflict" && <EditorFailure operation={meta.label + " · " + scope.taxYear} problem="Recorded sources disagree. Confirm the correct value to reconcile the listed sources." action="Review annual value" />}
+      {resolved.status === "true_conflict" && <EditorFailure site="annual-conflict" operation={meta.label + " · " + scope.taxYear} problem="Recorded sources disagree. Confirm the correct value to reconcile the listed sources." action="Review annual value" />}
       {!!resolved.sources.length && <details open={resolved.status === "true_conflict"}><summary>Recorded sources</summary><ul>{resolved.sources.map(source => <li key={source.id}>{source.label}: {factLabel(field, source.value)}</li>)}</ul></details>}
       {field === "ageAtYearEnd" ? <><p>Age on December 31: {original || "Date of birth needed"}. This is calculated from the person's recorded birth date.</p><p>Update the person's date of birth in Household & People; annual age has no independent edit.</p></> :
         <form onSubmit={event => {
@@ -84,7 +83,7 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
               : <input aria-label={meta.label} inputMode="decimal" placeholder={meta.example} value={value} onChange={event => setValue(event.target.value)} />}
           </FieldShell>
           <small>Save confirms this year and these named sources only. Original evidence and prior contribution totals are preserved.</small>
-          {error && <EditorFailure operation={meta.label + " · " + scope.taxYear} problem={error} action="Review annual fact" />}
+          {error && <EditorFailure site="annual-save" operation={meta.label + " · " + scope.taxYear} problem={error} action="Review annual fact" />}
           <button className="primary" type="submit" disabled={!!problem}>Confirm & save fact</button>
         </form>}
       {discard && <section role="alert" data-notification="discard-annual"><p>Discard unsaved changes?</p><button onClick={close}>Discard changes</button><button autoFocus onClick={() => setDiscard(false)}>Continue editing</button></section>}
@@ -119,28 +118,4 @@ export function AnnualFactsOwner({ draft, owner }: { draft: PersonalDraft; owner
       return <div key={field}><dt>{meta.label}</dt><dd>{resolved.status === "true_conflict" ? "Conflicting sources" : resolved.value === undefined ? "Not established" : factLabel(field, resolved.value)}{resolved.status === "assumed" && <small>Confirmed annual assumption</small>} <button type="button" disabled={!scope.personId || !year || Number(year) < 2026 || !!annualFieldOwners[field].sponsor && !sponsorId} onClick={() => open(field, scope)}>Review {meta.label.toLowerCase()}</button></dd></div>;
     })}</dl>
   </details>;
-}
-
-
-export function PayrollReadiness({ draft, character, scope }: { draft: PersonalDraft; character: string; scope: FactScope }) {
-  const read = useAuthoredAnnualFacts(draft);
-  if (!scope.personId || !Number.isInteger(scope.taxYear) || scope.taxYear < 2026 || scope.taxYear > 9998 ||
-    (!character.endsWith("_hsa") && !scope.sponsorId?.trim())) return null;
-  try {
-    const facts = read(character, scope);
-    const issues = payrollPrerequisites(character, facts);
-    return <>{issues.map(reason => {
-      const field = reason === "PLAN_COMPENSATION_REQUIRED" ? "eligiblePlanCompensation" :
-        reason === "ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED" ? facts.planHasRoth ? "priorYearSponsorWages" : "planHasRoth" :
-        reason === "HSA_FULL_YEAR_ELIGIBILITY_AND_COVERAGE_REQUIRED" ? facts.hsaFullYearEligible ? "hsaCoverage" : "hsaFullYearEligible" :
-        reason.startsWith("HSA_FAMILY_ALLOCATION") ? "hsaFamilyAllocation" : undefined;
-      if (reason === "CONTRIBUTION_LAW_YEAR_UNAVAILABLE") return <p key={reason}>The {scope.taxYear} limit requires a supported forecast law selection. Check projected law in Current Plan.</p>;
-      return <div className="repair-summary" role="note" key={reason}>
-        <p>{scope.taxYear} · {authoringFailure(new Error(reason))}</p>
-        {field && <AnnualRepair field={field} scope={scope} />}
-      </div>;
-    })}</>;
-  } catch (error) {
-    return <p role="note">{authoringFailure(error)}</p>;
-  }
 }

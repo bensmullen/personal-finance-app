@@ -38,7 +38,7 @@ export function PlanEffects(props: Props) {
             {points.map(row => <option key={row.periodStart}>{row.periodStart.slice(0, 7)}</option>)}
           </select>
         </label>
-        {error ? <LocalFailure operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem={error} repair={refresh} action="Try again" />
+        {error ? <LocalFailure site="activity-evidence" operation={"Monthly activity · " + point?.periodStart.slice(0,7)} problem={error} repair={refresh} action="Try again" />
           : point && prior && (detail ? <>
             <p>Simulation · {result?.status === "incomplete" ? "Partial forecast. Check missing tax or source details before relying on these figures." : "Based on your current plan."}</p>
             <dl>

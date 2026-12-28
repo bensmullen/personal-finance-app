@@ -122,6 +122,8 @@ export const payrollCauses: Readonly<Record<string,string>> = {
   PAYROLL_VESTING_OR_MATCH_UNSUPPORTED: "The ownership share or match is invalid for this contribution type.",
   PAYROLL_EXECUTABLE_POSITION_REQUIRED: "Payroll requires a fund or equity with a positive price.",
   PAYROLL_POLICY_BINDING_AMBIGUOUS: "More than one holding uses the same payroll policy.",
+  PAYROLL_MATCH_CAP_INVALID: "The employer match cap must be a percentage from 0 to 100%.",
+  PAYROLL_VESTED_SHARE_INVALID: "The employer contribution’s owned share must be a percentage from 0 to 100%.",
   PAYROLL_RATE_INVALID: "The saved payroll rate is outside 0–100% or malformed.",
   PAYROLL_FIXED_AMOUNT_INVALID: "The fixed payroll amount must use nonnegative USD cents.",
   CONTRIBUTION_RULE_YEAR_MISMATCH: "The saved contribution rule and eligibility year disagree.",
@@ -133,6 +135,8 @@ export const payrollCauses: Readonly<Record<string,string>> = {
 };
 
 export const historyCauses: Readonly<Record<string,string>> = {
+  OPENING_CONTRIBUTION_USAGE_INCOMPLETE: "The forecast could not verify prior contributions at the opening date.",
+  OPENING_USAGE_UNVERIFIED: "The saved opening usage could not be verified.",
   OPENING_CONTRIBUTION_USAGE_REQUIRED: "Prior usage is unconfirmed at the forecast start.",
   OPENING_USAGE_ACCOUNT_REQUIRED: "The contribution account is missing.",
   OPENING_USAGE_AMOUNT_INVALID: "Prior contributions require a nonnegative amount in dollars and cents.",

@@ -190,3 +190,39 @@ test("opening lot errors stay with their holding, date, units and basis", async 
   await expect(lot.getByLabel("Lot acquisition date",{exact:true})).toHaveValue("2025-01-03");
   await lot.screenshot({path:info.outputPath("opening-lot.png")});
 });
+
+test("prior usage identifies missing eligible pay and opens the saved historical scope", async ({page},info) => {
+  test.setTimeout(120_000);
+  await page.goto("/");
+  await page.getByRole("button", { name:"Use synthetic example", exact:true }).click();
+  await navigateOwner(page,"Net Worth","Investments & retirement");
+  await openFinancialSection(page,"Contributions already made this year");
+  const usage = page.getByRole("region",{name:"Prior year-to-date contributions"});
+  const holding = usage.getByLabel("Historical holding",{exact:true});
+  await holding.selectOption({label:"RETIREMENT-DEMO"});
+  const sponsor = usage.getByLabel("Employer / plan group",{exact:true});
+  await sponsor.fill("Former supplier");
+  await usage.getByRole("button",{name:"Save historical scope",exact:true}).click();
+  await expect(usage.getByText(/Historical eligibility saved/)).toBeVisible();
+  await usage.getByLabel("YTD forecast boundary",{exact:true}).fill("2026-07-01");
+  const issue = usage.locator("#prior-usage-next-step");
+  await expect(issue).toContainText("Annual pay eligible for this plan is not established");
+  await issue.getByRole("button",{name:"Error Logs"}).click();
+  await expect(issue.getByRole("region",{name:"Error investigation"})).toContainText("PLAN_COMPENSATION_REQUIRED");
+  await page.keyboard.press("Escape");
+  const repair = issue.getByRole("button",{name:/Review 2026 annual pay eligible for this plan · Former supplier/});
+  await repair.click();
+  await expect(dialog(page).getByLabel("Annual pay eligible for this plan",{exact:true})).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(repair).toBeFocused();
+  await issue.screenshot({path:info.outputPath("historical-eligibility.png")});
+  await holding.selectOption("");
+  await openFinancialSection(page,"Annual contribution allowance");
+  const missing = page.getByRole("region",{name:"Contribution capacity"})
+    .locator('[data-notification="capacity"]').filter({hasText:"Annual pay eligible for this plan is not established"});
+  await missing.locator(".record-group > summary").click();
+  await missing.getByRole("button",{name:/Prior contributions · Former supplier/}).click();
+  await expect(usage.locator('[data-financial-field="taxYear"] input')).toBeFocused();
+  await expect(sponsor).toHaveValue("Former supplier");
+  await expect(usage.getByLabel("YTD forecast boundary",{exact:true})).toHaveValue("2026-07-01");
+});

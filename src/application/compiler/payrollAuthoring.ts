@@ -14,8 +14,12 @@ import { historicalContributionScopes } from "./contributionHistoryScopes.js";
 export const PAYROLL_ADAPTER = "d1-payroll-contribution/v1";
 const record = (value: JsonValue | undefined): value is CanonicalObject => typeof value === "object" && value !== null && !Array.isArray(value);
 const fail = (message: string): never => { throw new Error(message); };
-const rate = (value: JsonValue | undefined): string => {
-  if (typeof value !== "string" || !EXACT_DECIMAL.test(value) || decimal(value).isNegative() || decimal(value).compare(decimal("1")) > 0) return fail("PAYROLL_RATE_INVALID");
+const rate = (value: JsonValue | undefined, field: "rate" | "cap" | "vested" = "rate"): string => {
+  if (typeof value !== "string" || !EXACT_DECIMAL.test(value) || decimal(value).isNegative() || decimal(value).compare(decimal("1")) > 0) {
+    if (field === "cap") return fail("PAYROLL_MATCH_CAP_INVALID");
+    if (field === "vested") return fail("PAYROLL_VESTED_SHARE_INVALID");
+    return fail("PAYROLL_RATE_INVALID");
+  }
   return value;
 };
 const fixed = (value: JsonValue | undefined) => {
@@ -81,8 +85,8 @@ export const durablePayrollAllocations = (model: PortableModelEnvelope): readonl
     if (!record(calculation)) return fail("PAYROLL_CALCULATION_REQUIRED");
     const parsed: PayrollContributionAllocation["calculation"] = calculation.kind === "fixed" ? { kind: "fixed", amount: fixed(calculation.amount) }
       : calculation.kind === "percent" ? { kind: "percent", rate: rate(calculation.rate) }
-        : calculation.kind === "match" ? { kind: "match", rate: rate(calculation.rate), compensationCapRate: rate(calculation.compensationCapRate) } : fail("PAYROLL_CALCULATION_UNSUPPORTED");
-    const priority = primitive.parameters.priority, fraction = rate(primitive.parameters.vestedFraction);
+        : calculation.kind === "match" ? { kind: "match", rate: rate(calculation.rate), compensationCapRate: rate(calculation.compensationCapRate,"cap") } : fail("PAYROLL_CALCULATION_UNSUPPORTED");
+    const priority = primitive.parameters.priority, fraction = rate(primitive.parameters.vestedFraction,"vested");
     if (typeof priority !== "number" || !Number.isSafeInteger(priority) || priority < 0) return fail("PAYROLL_PRIORITY_REQUIRED");
     const employer = policy.character.startsWith("employer_");
     if (!employer && fraction !== "1" || policy.character === "employer_hsa" && fraction !== "1" || !employer && parsed.kind === "match") return fail("PAYROLL_VESTING_OR_MATCH_UNSUPPORTED");

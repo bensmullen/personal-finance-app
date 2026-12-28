@@ -11,6 +11,7 @@ type HelpProps = {
 };
 function actionLabel(action: RecoveryAction) {
   switch (action.kind) {
+    case "history": return "Review prior eligibility";
     case "comparison": return "Review comparison";
     case "review": return "Review evidence";
     case "activity":

@@ -5,6 +5,7 @@ import { investmentFieldApplies } from "./investmentFields.js";
 
 export interface DiagnosticTarget {
   id: string; type: string; label: string; context?: string; objectType?: PersonalObjectType;
+  policy?: "payroll" | "personal" | "historical";
   field?: string; editable: boolean; description?: string;
 }
 type Entry = { target: DiagnosticTarget; item: JsonObject };
@@ -46,7 +47,10 @@ function indexFor(draft: PersonalDraft) {
         type === "PrimitiveInstance" ? managed : type === "ForecastSchedule" ? item.goal === "draw" ? "Scheduled withdrawal" : "Scheduled premium" : type === "EventEffect" ? "Activity effect" : type));
       const dates = [item.effective_date ?? item.start_date, item.expiration_date ?? item.end_date]
         .filter(value => typeof value === "string" && /^\d{4}-\d\d-\d\d$/.test(value)).join(" to ");
-      add(item, { id, type, label, editable: false, description: [type === "TaxRule" ? "Read-only rule" :
+      const policy = adapter === "d1-payroll-contribution/v1" ? "payroll" :
+        adapter === "d1-personal-purchase/v1" ? "personal" :
+        adapter === "d1-historical-contribution-scope/v1" ? "historical" : undefined;
+      add(item, { id, type, label, ...(policy ? {policy} : {}), editable: false, description: [type === "TaxRule" ? "Read-only rule" :
         item.enabled === false ? "Disabled record" : "Managed record", dates, rule].filter(Boolean).join(" · ") });
     }
   }
@@ -72,7 +76,7 @@ export function exactDiagnosticTargets(draft: PersonalDraft, id: string, fieldPa
 
 export function diagnosticTargets(draft: PersonalDraft, diagnostic: DisplayDiagnostic): readonly DiagnosticTarget[] {
   const ids = new Set([diagnostic.entityId, ...(diagnostic.relatedIds ?? []), diagnostic.ruleId,
-    diagnostic.personId, diagnostic.accountId, diagnostic.positionId, diagnostic.allocationId, diagnostic.incomeId, diagnostic.householdId]);
+    diagnostic.personId, diagnostic.fundingId, diagnostic.accountId, diagnostic.positionId, diagnostic.allocationId, diagnostic.incomeId, diagnostic.householdId]);
   // A generated comparison scenario need not be a saved Scenario record.
   if (diagnostic.scenarioId && indexFor(draft).get(diagnostic.scenarioId)?.some(entry=>entry.target.type==="Scenario"))
     ids.add(diagnostic.scenarioId);

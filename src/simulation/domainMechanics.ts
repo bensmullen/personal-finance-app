@@ -341,7 +341,12 @@ const executeActivity = (opening: OperationState, input: DomainMechanicsInput, o
       }
       if (at.slice(0, 4) !== receipt.at.slice(0, 4)) fail("DOMAIN_CROSS_YEAR_INDIRECT_UNSUPPORTED", "A cross-tax-year deposit requires prior-year tax revision semantics.");
       const gross = Money.parse(receipt.gross, currency), received = Money.parse(receipt.received, currency), replacement = Money.parse(operation.replacementAmount ?? "0", currency);
-      if (!amount.isPositive() || amount.compare(gross) > 0 || replacement.isNegative() || amount.minus(replacement).isNegative() || amount.minus(replacement).compare(received) > 0) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Deposit received proceeds plus explicit replacement cash, up to the gross distribution.");
+      if (!amount.isPositive()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "The rollover deposit must be positive.", "operationAmount");
+      if (amount.compare(gross) > 0) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "The rollover deposit exceeds the gross distribution.", "operationAmount");
+      if (replacement.isNegative()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Replacement cash cannot be negative.", "replacementCash");
+      if (amount.minus(replacement).isNegative()) fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Replacement cash exceeds the rollover deposit.", "replacementCash");
+      if (amount.minus(replacement).compare(received) > 0)
+        fail("DOMAIN_ROLLOVER_DEPOSIT_INVALID", "Received proceeds and replacement cash do not cover the deposit.", "replacementCash");
       const participant = fund(receipt.accountId, amount.minus(replacement)), source = replacement.isPositive() ? fund(operation.sourceAccountId, replacement, true) : undefined;
       if (source?.id === participant.id && participant.cash.compare(amount) < 0) fail("DOMAIN_INSUFFICIENT_CASH", "Combined proceeds and replacement cash exceed available cash.", "operationFunding");
       post("deposit", [retireDestination(operation.destinationHoldingId, amount), cashLeg(participant.id, amount.minus(replacement), "credit", true), ...(source ? [cashLeg(source.id, replacement, "credit", true)] : [])]);

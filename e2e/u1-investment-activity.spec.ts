@@ -84,7 +84,16 @@ test("U1 source-holding activity owns distributions, exercise and linked retirem
     if (kind === "indirect_distribution") await workplace.getByLabel("Received proceeds account", { exact: true }).selectOption(ids.checking);
     if (kind === "indirect_deposit") {
       await workplace.getByLabel("Original participant distribution", { exact: true }).selectOption({ index: 1 });
-      await workplace.getByLabel("Withholding replacement cash", { exact: true }).fill("200");
+      const deposit = workplace.getByLabel("Operation cash amount", { exact: true });
+      await deposit.fill("1000.01");
+      await expect(workplace.getByRole("button", { name:"Save activity",exact:true })).toBeDisabled();
+      await expect(deposit).toHaveAttribute("aria-invalid","true");
+      await deposit.fill("1000");
+      const replacement = workplace.getByLabel("Withholding replacement cash", { exact: true });
+      await replacement.fill("1000.01");
+      await expect(replacement).toHaveAttribute("aria-invalid","true");
+      await replacement.fill("200");
+      await expect(workplace.getByRole("button", { name:"Save activity",exact:true })).toBeDisabled();
       await workplace.getByLabel("Replacement funding account", { exact: true }).selectOption(ids.checking);
     }
     await workplace.getByRole("button", { name: "Save activity", exact: true }).click();
