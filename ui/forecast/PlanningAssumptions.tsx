@@ -3,7 +3,7 @@ import { currentPlan, reserveTarget, starterValues } from "../../src/application
 import { useMemo, useState, useRef } from "react";
 import type { PersonalDraft } from "../../src/application/personalMvp.js";
 import { reviewPlanning, type planningReview } from "../../src/application/planningReview.js";
-import { changeOverride, newPlanning, planPayChoices, savePlanning, type PlanPay } from "../../src/application/scenarioPlanning.js";
+import { changeOverride, editWorkplace, workplaceChoice, rothChoices, newPlanning, planPayChoices, savePlanning, type PlanPay } from "../../src/application/scenarioPlanning.js";
 import { ambiguousSalary, type Workplace } from "../../src/application/planCompensation.js";
 import { AnnualRepair } from "../authoring/FinancialFactEditors.js";
 import { FieldShell } from "../authoring/FieldShell.js";
@@ -60,76 +60,107 @@ function Override({ model, apply, incomeId, year, review, law }: Editor & { law:
   </>;
 }
 
-function GroupPolicy({ model, apply, group, review, year }: Editor & { group: Workplace; review: Review; year: number }) {
-  const config = review.config;
-  const prior = config?.plans.find(p => p.personId === group.personId && p.sponsorId === group.sponsorId && year >= p.firstYear && year <= p.lastYear);
-  const [policy, setPolicy] = useState<PlanPay["policy"]>(prior?.policy ?? config?.defaultPay ?? "verified");
+function GroupPolicy({ model, apply, group, review, year, law }: Editor & { group: Workplace; review: Review; year: number; law: boolean }) {
+  const config = review.config ?? { ...newPlanning(), projectedLaw: law };
+  const choice = workplaceChoice(config, group, year);
+  const prior = choice.pay;
+  const saved = choice.policy;
+  const [policy, setPolicy] = useState<PlanPay["policy"]>(saved);
+  const [roth, setRoth] = useState(choice.roth);
   const [links, setLinks] = useState<readonly string[]>(prior?.componentIds ?? []);
   const [error, setError] = useState("");
-  const [single, setSingle] = useState(!!prior && prior.firstYear === prior.lastYear);
+  const [single, setSingle] = useState(choice.current?.single ?? false);
   const [dirty, setDirty] = useState(false);
+  const [payChanged, setPayChanged] = useState(false);
+  const [rothChanged, setRothChanged] = useState(false);
+  const ref = useRef<HTMLFieldSetElement>(null);
+  const focus = () => requestAnimationFrame(() => ref.current?.querySelector("select")?.focus());
+  const feature = review.roth(group, year);
+  const scope = { personId: group.personId, householdId: String((model.objects.Person as readonly Record<string, unknown>[]).find(p => p.person_id === group.personId)?.household_id), taxYear: year, sponsorId: group.sponsorId };
   const components = policy === "custom" ? [...review.salaries.filter(s => group.salaryIds.includes(String(s.income_id))), ...review.components] : review.components;
   const linked = components.filter(c => c.owner_id === group.personId && c.gross_or_net === "gross" && c.frequency === "monthly" &&
     (policy !== "bonus" || c.income_type === "bonus"));
   const extras = policy !== "base" && policy !== "verified";
   const pay = review.eligible(group, year);
-  if (!config) return null;
-  const saved = prior?.policy ?? config.defaultPay;
-  function save() {
-    if (!config) return;
+  function cancel() {
+    setPolicy(saved); setRoth(choice.roth); setLinks(prior?.componentIds ?? []);
+    setPayChanged(false); setRothChanged(false); setDirty(false); setSingle(choice.current?.single ?? false);
+    setError(""); focus();
+  }
+  function save(remove = false) {
     const selected = extras ? links.filter(id => linked.some(c => c.income_id === id)) : [];
-    if (extras && !selected.length) { setError("Select a recorded monthly gross component from this employer first."); return; }
-    if (policy !== "verified" && ambiguousSalary(review.groups, group)) {
+    if (!remove && payChanged && extras && (!selected.length || selected.length !== links.length)) { setError("Select a recorded monthly gross component from this employer first."); return; }
+    if (!remove && (policy !== "verified" || roth !== "verified") && ambiguousSalary(review.groups, group)) {
       setError("This paycheck belongs to multiple employer groups. Correct the payroll salary in Investing, or use verified annual compensation.");
       return;
     }
-    const firstYear = single ? year : review.first, lastYear = single ? year : review.last;
-    const plans = config.plans.flatMap(p => {
-      if (p.personId !== group.personId || p.sponsorId !== group.sponsorId || p.lastYear < firstYear || p.firstYear > lastYear) return [p];
-      return [...(p.firstYear < firstYear ? [{ ...p, lastYear: firstYear - 1 }] : []), ...(p.lastYear > lastYear ? [{ ...p, firstYear: lastYear + 1 }] : [])];
-    });
     try {
-      apply(savePlanning(model, { ...config, plans: [...plans, { ...group, policy, componentIds: selected, firstYear, lastYear }] }, makeId));
+      const next = editWorkplace(config, group, year, remove ? undefined : {
+        single, ...(payChanged ? { pay: { policy, componentIds: selected } } : choice.current?.pay ? { pay: choice.current.pay } : {}),
+        ...(rothChanged || choice.current?.roth ? { roth } : {}),
+      });
+      apply(savePlanning(model, next, makeId));
       setDirty(false); setError("");
-    } catch { setError("Check this plan’s dates and employer group."); }
+      const target = ref.current?.id;
+      requestAnimationFrame(() => target && document.getElementById(target)?.querySelector("select")?.focus());
+    } catch { setError("Check dates and make sure each pay component belongs to just one employer."); }
   }
-  return <fieldset><legend>{label(model, group)} · {year}</legend>
+  return <fieldset ref={ref} id={"workplace-" + group.personId + "-" + encodeURIComponent(group.sponsorId)}
+    onKeyDown={e => { if (dirty && e.key === "Escape") cancel(); }}>
+    <legend>{label(model, group)} · {year}</legend>
+    <p>{single ? "Only " + year : "From " + year + " until changed"}, while this job and plan apply. Use gross pay before withholding.</p>
+    {config.changes?.some(p => p.personId === group.personId && p.sponsorId === group.sponsorId) &&
+      <p>Changed years · {config.changes.filter(p => p.personId === group.personId && p.sponsorId === group.sponsorId)
+        .map(p => p.firstYear).sort((a,b) => a-b).join(", ")}. Select a changed year to edit or remove it.</p>}
     <p>{dirty && <>Saved result · {planPayChoices[saved]} · </>}{pay ? <><strong>{usd(pay.amount)}</strong> · {pay.policy ? "Modeled assumption" : pay.status === "known" ? "Recorded annual fact" : "Confirmed annual assumption"}
       {pay.capacity && <> · Combined limit before usage {usd(pay.capacity)}{year > 2026 && " · Projected current law"}</>}</> :
       "Plan pay not established. Review salary links and annual sources."}</p>
     <FieldShell fieldKey="payPolicy"><select value={policy} onChange={e => {
-      setPolicy(e.target.value as PlanPay["policy"]); setLinks(e.target.value === "custom" ? group.salaryIds : []); setDirty(true); setError("");
+      setPayChanged(true); setPolicy(e.target.value as PlanPay["policy"]); setLinks(e.target.value === "custom" ? group.salaryIds : []); setDirty(true); setError("");
     }}>{Object.entries(planPayChoices).map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></FieldShell>
     {extras && <><p>{policy === "custom" ? "Count only the checked wages from this employer." : "Include base pay plus the selected gross sources from this employer only."}</p>
       {!linked.length && <p>No supported monthly component recorded. Add gross pay in Cash → Income.</p>}
       {linked.map(c => <label key={String(c.income_id)}><input type="checkbox" data-financial-field="payComponent"
-        checked={links.includes(String(c.income_id))} onChange={e => { setDirty(true); setLinks(e.target.checked ?
+        checked={links.includes(String(c.income_id))} onChange={e => { setPayChanged(true); setDirty(true); setLinks(e.target.checked ?
           [...links, String(c.income_id)] : links.filter(id => id !== c.income_id)); }} />
         {String(c.source || "Recorded pay")} · {String(c.income_type)} · {String(c.start_date)}</label>)}</>}
-    {(dirty || !pay && saved !== "verified") && <>
+    <p>{rothChanged && "Saved result · "}{feature?.status === "modeled" ? <>Roth available — {feature.value ? "Yes" : "No"} · Planning assumption</> :
+      feature?.status === "true_conflict" ? "Roth records disagree. Review the annual sources." :
+      feature ? <>Roth available — {feature.value ? "Yes" : "No"} · {feature.status === "known" ? "Recorded plan terms" : "Annual assumption"}
+        {choice.roth !== "verified" && (choice.roth === "yes") !== feature.value && ". This takes priority over the scenario choice."}</> :
+      "Roth availability needs an active salary and applicable plan terms."}
+      {feature?.value === false && " Roth contributions cannot run for this year."}</p>
+    <FieldShell fieldKey="rothPolicy"><select value={roth} onChange={e => {
+      setRoth(e.target.value as keyof typeof rothChoices); setDirty(true); setRothChanged(true); setError("");
+    }}>{Object.entries(rothChoices).map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select></FieldShell>
+    {dirty && <>
       <label><input type="checkbox" data-financial-field="payYearOnly" checked={single} onChange={e => setSingle(e.target.checked)} /> Only {year}</label>
-      {!single && config.plans.some(p => p.personId === group.personId && p.sponsorId === group.sponsorId && p.firstYear === p.lastYear) &&
-        <p>Saving all years replaces this plan’s individual year choices.</p>}
-      <button type="button" onClick={save}>Save for {single ? year : "all plan years"}</button>
-      <button type="button" onClick={() => { setPolicy(saved); setLinks(prior?.componentIds ?? []); setDirty(false); setSingle(!!prior && prior.firstYear === prior.lastYear); setError(""); }}>Cancel</button>
+      <button type="button" onClick={() => save()}>{single ? "Save for " : "Save from "}{year}</button>
+      <button type="button" onClick={cancel}>Cancel</button>
     </>}
+    {!dirty && choice.current && <button type="button" onClick={() => save(true)}>Return to prior assumption</button>}
     {error && <p role="alert" data-notification="plan-pay">{error}</p>}
-    <AnnualRepair field="eligiblePlanCompensation" scope={{ personId: group.personId, householdId: String((model.objects.Person as readonly Record<string, unknown>[]).find(p => p.person_id === group.personId)?.household_id), taxYear: year, sponsorId: group.sponsorId }} />
+    <details><summary>Annual plan records · {year}</summary>
+      <AnnualRepair field="eligiblePlanCompensation" scope={scope} />
+      <AnnualRepair field="planHasRoth" scope={scope} />
+    </details>
   </fieldset>;
 }
 
-export function PlanningAssumptions({ model, apply, edit, route, law, starters, dismiss }: Editor & {
+export function PlanningAssumptions({ model, apply, edit, route, law, starters, dismiss, initialYear, back }: Editor & {
+  initialYear?: number | undefined; back?: (() => void) | undefined;
   edit: (type: "Income" | "Assumption", id: string) => void;
   route: (section: "Current Plan" | "Life Events" | "Investments & retirement" | "Spending") => void;
   law: boolean; starters: boolean; dismiss: () => void;
 }) {
   const review = useMemo(() => reviewPlanning(model), [model]);
-  const [selected, setSelected] = useState<number>();
+  const [selected, setSelected] = useState<number | undefined>(initialYear);
   const [showRates, setShowRates] = useState(starters);
   const [offset, setOffset] = useState(0);
   if (!review || !Number.isInteger(review.first) || !Number.isInteger(review.last) || review.last < review.first)
     return <p role="alert" data-notification="assumption-source">Review Current Plan dates and imported assumptions before projecting pay.</p>;
-  const { config, salaries, groups, first, last } = review;
+  const { salaries, groups, first, last } = review;
+  const config = review.config ?? { ...newPlanning(), projectedLaw: law };
   const months = starterValues(model).reserveMonths;
   const target = months && reserveTarget(model, months);
   const year = selected && selected >= first && selected <= last ? selected : first;
@@ -137,18 +168,19 @@ export function PlanningAssumptions({ model, apply, edit, route, law, starters, 
   const years = Array.from({ length: Math.min(10, last - begin + 1) }, (_, i) => begin + i);
   return <section className="panel planning-assumptions" aria-label="Planning assumptions">
     <h2 id="planning-assumptions" tabIndex={-1}>Planning assumptions</h2>
+    {back && <button type="button" onClick={back}>Return to contribution</button>}
     <p>Recorded facts take priority. Scenario estimates do not confirm plan terms or move money.</p>
     {salaries.length > 0 && <><h3>Pay &amp; workplace plan</h3>
-      {(!config || config.defaultPay === "verified") && <><p>Existing plan preserved. Plan pay defaults to recorded compensation only.</p>
+      {(config.defaultPay === "verified" && !groups.length) && <><p>Plan pay requires verified annual compensation.</p>
         <button type="button" onClick={() => apply(savePlanning(model, { ...(config ?? newPlanning()), defaultPay: "base", projectedLaw: law }, makeId))}>Model 401(k) pay from base salary</button></>}
-      {config?.defaultPay === "base" && !groups.length && <p>401(k) plan pay · {planPayChoices[config.defaultPay]} · Modeled assumption. No contribution elected here.</p>}
+      {config?.defaultPay === "base" && !groups.length && <p>401(k) plan pay · {planPayChoices[config.defaultPay]} · Modeled assumption. Roth available — Yes · Planning assumption. No contribution elected here.</p>}
       {config?.defaultPay === "base" && !groups.length && <button type="button"
         onClick={() => apply(savePlanning(model, { ...config, defaultPay: "verified" }, makeId))}>Require verified plan pay</button>}
       {review.payrollProblem && <p role="alert" data-notification="payroll-election">Review the saved payroll election in Investing.</p>}
       {groups.length > 0 && config && <>
         <FieldShell fieldKey="payYear"><select value={year} onChange={e => setSelected(Number(e.target.value))}>
           {Array.from({ length: last - first + 1 }, (_, i) => <option key={i}>{first + i}</option>)}</select></FieldShell>
-        {groups.map(group => <GroupPolicy key={JSON.stringify([group.personId, group.sponsorId, year, config.plans])} group={group} review={review} year={year} model={model} apply={apply} />)}
+        {groups.map(group => <GroupPolicy key={JSON.stringify([group.personId, group.sponsorId, year, config.plans, config.changes])} law={law} group={group} review={review} year={year} model={model} apply={apply} />)}
       </>}
       {salaries.map(source => {
         const id = String(source.income_id), growth = linkedGrowthAssumption(model, source);

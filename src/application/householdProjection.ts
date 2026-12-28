@@ -442,12 +442,12 @@ function forecastExecutable(compiled: CompiledHouseholdProjection, model: Portab
     asOf: template.asOf, dataCutoff: template.dataCutoff, simulationStart: template.simulationStart,
     simulationEnd: template.simulationEnd, baseCurrency: template.baseCurrency,
   } });
-  const resolvePolicy = modeledPlanPolicies(model, executable.cashFlowInput);
+  const resolvePolicy = modeledPlanPolicies(model, executable.cashFlowInput, executable.scenarioIdentity);
   return { ...executable, cashFlowInput: { ...executable.cashFlowInput, incomes: executable.cashFlowInput.incomes.map(income => {
+    const binding = readModeledIncomeBinding(income.modeledPayroll);
+    if (binding === undefined) return income;
     const stream = income.payrollContributions?.length ? { ...income, payrollContributions: income.payrollContributions.map(allocation =>
       ({ ...allocation, policy: resolvePolicy(allocation.policy) })) } : income;
-    const binding = readModeledIncomeBinding(stream.modeledPayroll);
-    if (binding === undefined) return stream;
     const bank = executable.reconciledOpeningState.accounts[stream.depositAccountId]!;
     return issueForecastSalary({ ...binding, stream: withoutModeledPayroll(stream), householdId: executable.cashFlowInput!.householdId,
       events: executable.cashFlowInput!.events.filter(event => event.targetId === stream.id),

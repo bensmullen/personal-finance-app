@@ -601,6 +601,7 @@ export function PersonalFinanceApp() {
     setDebtMonth("");
     setCashReturn(false);
     setContributionTarget(undefined);
+    setWorkplaceTarget(undefined);
     setInsuranceTarget(undefined);
     setReplacementIdentity(value => value + 1);
     updateCanonicalModel(next);
@@ -733,7 +734,14 @@ export function PersonalFinanceApp() {
     navigate(next, section);
     requestAnimationFrame(() => document.getElementById("main-content")?.focus());
   };
+  const [workplaceTarget, setWorkplaceTarget] = useState<{ personId: string; sponsorId: string; year: number; investmentId: string }>();
+  const reviewWorkplace = (target: NonNullable<typeof workplaceTarget>) => {
+    setWorkplaceTarget(target);
+    navigate("Plan", "Assumptions");
+    requestAnimationFrame(() => focusRepair(document.getElementById("workplace-" + target.personId + "-" + encodeURIComponent(target.sponsorId))?.querySelector("select") ?? document.getElementById("planning-assumptions")));
+  };
   const openAssumptions = () => {
+    setWorkplaceTarget(undefined);
     navigate("Plan", "Assumptions");
     requestAnimationFrame(() => focusRepair(document.getElementById("planning-assumptions")));
   };
@@ -1005,7 +1013,7 @@ export function PersonalFinanceApp() {
   };
 
   const act = (action: RecoveryAction) => {
-    if (action.kind === "assumptions") { openAssumptions(); return; }
+    if (action.kind === "assumptions") { if (action.workplace) reviewWorkplace(action.workplace); else openAssumptions(); return; }
     if (action.kind === "retry") {
       document.getElementById("forecast-help")?.focus();
       runHouseholdForecast();
@@ -1508,6 +1516,12 @@ export function PersonalFinanceApp() {
             </>
           )}
           {primary === "Plan" && subnav === "Assumptions" && <PlanningAssumptions key={replacementIdentity} model={draft} apply={updateCanonicalModel}
+            initialYear={workplaceTarget?.year} back={workplaceTarget ? () => {
+              setContributionTarget({ investmentId: workplaceTarget.investmentId, kind: "payroll" });
+              setWorkplaceTarget(undefined);
+              navigate("Net Worth", "Investments & retirement");
+              requestAnimationFrame(() => focusRepair(document.getElementById("review-workplace")));
+            } : undefined}
             edit={(objectType, objectId) => setEntityRepair({ objectType, objectId, field: "", token: randomId() })}
             route={section => navigate(section === "Spending" ? "Money" : section === "Investments & retirement" ? "Net Worth" : "Plan", section)}
             law={lawAccepted} starters={newPlanStarters} dismiss={() => setNewPlanStarters(false)} />}
@@ -1542,7 +1556,7 @@ export function PersonalFinanceApp() {
               <h2>Contributions in your accounts</h2><p>Choose Manage contributions on a holding above to review its funding and future activity.</p>
             </section>
             <FinancialSection title="IRA & brokerage contributions" open={contributionTarget?.kind === "personal"}><PersonalPurchaseAuthoring key={`personal:${contributionTarget?.kind === "personal" ? contributionTarget.investmentId : "overview"}`} draft={draft} setDraft={updateCanonicalModel} initialInvestmentId={contributionTarget?.kind === "personal" ? contributionTarget.investmentId : undefined} /></FinancialSection>
-            <FinancialSection title="Workplace & HSA contributions" open={contributionTarget?.kind === "payroll"}><PayrollContributionAuthoring change={openAssumptions} key={`payroll:${contributionTarget?.kind === "payroll" ? contributionTarget.investmentId : "overview"}`} draft={draft} setDraft={updateCanonicalModel} initialInvestmentId={contributionTarget?.kind === "payroll" ? contributionTarget.investmentId : undefined} /></FinancialSection>
+            <FinancialSection title="Workplace & HSA contributions" open={contributionTarget?.kind === "payroll"}><PayrollContributionAuthoring change={reviewWorkplace} key={`payroll:${contributionTarget?.kind === "payroll" ? contributionTarget.investmentId : "overview"}`} draft={draft} setDraft={updateCanonicalModel} initialInvestmentId={contributionTarget?.kind === "payroll" ? contributionTarget.investmentId : undefined} /></FinancialSection>
             <FinancialSection title="Contributions already made this year"><OpeningContributionUsageAuthoring draft={draft} setDraft={updateCanonicalModel} /></FinancialSection>
             <AnnualFactsOwner draft={draft} owner="investment" />
             <FinancialSection title="Annual contribution allowance"><ContributionCapacityPanel draft={draft} forecast={householdForecast} /></FinancialSection>
@@ -3718,7 +3732,7 @@ function contributionFieldHelp(key: string): string {
   return help[key] ?? "Use the recorded annual contribution fact in the displayed unit. The app needs this to apply the correct eligibility limit; unknown facts remain incomplete. For example select Single only when that is the established filing status for the contribution year.";
 }
 
-function PayrollReadiness({ draft, character, scope, investmentId, incomeId, accountId, modeledPay }: { modeledPay?: string | undefined;
+function PayrollReadiness({ draft, character, scope, investmentId, incomeId, accountId, modeledPay, modeledRoth }: { modeledRoth?: boolean | undefined; modeledPay?: string | undefined;
   draft: PersonalDraft; character: string; scope: FactScope; investmentId: string; incomeId: string; accountId: string;
 }) {
   const { act } = useContext(FinancialResultModels);
@@ -3728,7 +3742,7 @@ function PayrollReadiness({ draft, character, scope, investmentId, incomeId, acc
   const origin = { positionId:investmentId, incomeId, accountId, personId:scope.personId, ...(scope.householdId ? {householdId:scope.householdId} : {}),
     character, taxYear:String(scope.taxYear), ...(scope.sponsorId ? {sponsorId:scope.sponsorId} : {}) };
   try {
-    const issues = payrollPrerequisiteDetails(character, { ...(modeledPay === undefined ? {} : { eligiblePlanCompensation: modeledPay }), ...read(character, scope) }).map(detail => {
+    const issues = payrollPrerequisiteDetails(character, { ...(modeledPay === undefined ? {} : { eligiblePlanCompensation: modeledPay }), ...(modeledRoth === undefined ? {} : { planHasRoth: modeledRoth }), ...read(character, scope) }, true).map(detail => {
       const evidence = {...origin,...detail,code:"RULE_INPUT_INVALID",entityType:"contribution",operation:"Check draft payroll eligibility"};
       return {...explain(evidence,draft,true),evidence};
     });
@@ -3745,7 +3759,7 @@ function PayrollReadiness({ draft, character, scope, investmentId, incomeId, acc
   }
 }
 
-function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, change }: { change: () => void; draft: PersonalDraft; setDraft: (draft: PersonalDraft) => void; initialInvestmentId?: string }) {
+function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, change }: { change: (target: { personId: string; sponsorId: string; year: number; investmentId: string }) => void; draft: PersonalDraft; setDraft: (draft: PersonalDraft) => void; initialInvestmentId?: string }) {
   const annualFacts = useAuthoredAnnualFacts(draft);
   const accounts = objectEntries(draft, "Account").filter(item => ["traditional_401k", "roth_401k", "hsa", "hsa_investment"].includes(String(item.account_type)));
   const destinations = objectEntries(draft, "Investment").filter(item => accounts.some(account => account.account_id === item.account_id));
@@ -3766,8 +3780,8 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
     const plan = saved.plans.find(item => item.allocation.positionId === investmentId); if (!plan) {
       const account = accounts.find(a => a.account_id === destinations.find(d => d.investment_id === investmentId)?.account_id);
       const candidates = incomes.filter(i => i.owner_id === account?.owner_id && i.gross_or_net === "gross" && i.frequency === "monthly");
-      setIncomeId(review?.config && candidates.length === 1 ? String(candidates[0]!.income_id) : "");
-      setExcessPolicy("reject"); setKind("percent"); setAmount(""); setRate(""); setCapRate(""); setPriority("10"); setPlanKey(""); setVested("1"); setVestDate(""); setForfeitDate(""); setFields({ taxYear: review?.config ? String(review.first) : "2026" }); setError(undefined); return; }
+      setIncomeId(review && candidates.length === 1 ? String(candidates[0]!.income_id) : "");
+      setExcessPolicy("reject"); setKind("percent"); setAmount(""); setRate(""); setCapRate(""); setPriority("10"); setPlanKey(""); setVested("1"); setVestDate(""); setForfeitDate(""); setFields({ taxYear: review && Number.isInteger(review.first) ? String(review.first) : "2026" }); setError(undefined); return; }
     const allocation = plan.allocation; setIncomeId(plan.incomeId); setCharacter(allocation.policy.character === "traditional_ira" || allocation.policy.character === "roth_ira" ? "traditional_401k" : allocation.policy.character);
     setKind(allocation.calculation.kind); setAmount(allocation.calculation.kind === "fixed" ? allocation.calculation.amount.amount.toString() : ""); setRate(allocation.calculation.kind === "fixed" ? "" : allocation.calculation.rate); setCapRate(allocation.calculation.kind === "match" ? allocation.calculation.compensationCapRate : "");
     setPriority(String(allocation.priority)); setPlanKey(allocation.policy.limits.find(item => item.kind === "401k_additions")?.bucketKey.slice("401k_additions:".length) ?? ""); setVested(allocation.vestedFraction); setExcessPolicy(allocation.policy.excessPolicy);
@@ -3799,11 +3813,14 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
   };
   const review = useMemo(() => reviewPlanning(draft), [draft]);
   const personId = String(destinationAccount?.owner_id ?? "");
-  const pay = useMemo(() => {
-    if (!review?.config || !incomeId || !character.endsWith("_401k") || !planKey) return;
+  const workplace = useMemo(() => {
+    if (!review || !incomeId || !character.endsWith("_401k") || !planKey) return;
     const group = review.groups.find(g => g.personId === personId && g.sponsorId === planKey);
-    return review.eligible({ personId, sponsorId: planKey, salaryIds: [...new Set([...(group?.salaryIds ?? []), incomeId])] }, Number(fields.taxYear));
+    return { personId, sponsorId: planKey, salaryIds: [...new Set([...(group?.salaryIds ?? []), incomeId])] };
   }, [review, personId, incomeId, character, planKey, fields.taxYear]);
+  const pay = workplace && review?.eligible(workplace, Number(fields.taxYear));
+  const roth = workplace && character === "roth_401k" ? review?.roth(workplace, Number(fields.taxYear)) : undefined;
+  const modeledRoth = roth?.status === "modeled" ? roth.value : undefined;
   const payrollInvalid = Object.values(payrollProblems).some(Boolean);
   const input = (key: string, label: string) => <div key={key}><label>{label}<input value={fields[key] ?? ""} onChange={event => setFields({ ...fields, [key]: event.target.value })} /></label><FieldHelp label={label}>{contributionFieldHelp(key)}</FieldHelp></div>;
   const booleanInput = (key: string, label: string) => <div key={key}><label>{label}<select aria-label={label} value={fields[key] ?? ""} onChange={event => setFields({ ...fields, [key]: event.target.value })}><option value="">Unknown</option><option value="true">Yes</option><option value="false">No</option></select></label><FieldHelp label={label}>{contributionFieldHelp(key)}</FieldHelp></div>;
@@ -3828,12 +3845,21 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
     {!character.endsWith("_hsa") && <FinancialSection title="Employer vesting"><label>Opening unvested employer units<input aria-label="Opening unvested employer units" value={openingUnvested} onChange={event => setOpeningUnvested(event.target.value)} /><small>Subset of this holding's total opening units funded by the employer and still unvested. Employee-funded units remain fully owned.</small></label></FinancialSection>}
     {!character.endsWith("_hsa") && <FieldHelp label="Opening unvested employer units">Enter the number of existing investment units funded by the employer that you do not yet own under the vesting schedule. For example enter 100 when 100 of the holding’s opening units are unvested. This excludes contingent employer value from owned net worth; enter units, not dollars or a percentage.</FieldHelp>}
     {character === "employer_401k" && <fieldset><legend>Optional full contingent reclassification</legend><p>These dates reclassify all then-current unvested value in this holding. Complex schedules and partial forfeiture are unsupported. A forfeiture date does not infer a salary end date; author the employment-income end separately.</p><label>Full vesting date<input type="date" value={vestDate} onChange={event => setVestDate(event.target.value)} /></label><label>Full contingent forfeiture date<input type="date" value={forfeitDate} onChange={event => setForfeitDate(event.target.value)} /></label></fieldset>}
-    {pay?.policy && <p role="status" data-notification="modeled-pay">401(k) plan pay · {planPayChoices[pay.policy]} · Modeled assumption · {fields.taxYear} · {formatExactMoney(pay.amount,"USD")}
-      {pay.capacity && <> · Combined limit before usage {formatExactMoney(pay.capacity,"USD")}</>}
-      {saved.plans.some(p => p.allocation.positionId === investmentId) ? <button type="button" onClick={change}>Change</button> : " · Save the election to customize plan pay."}</p>}
+    {workplace && <div className="workplace-summary" role="status" data-notification="modeled-pay">
+      <strong>{fields.taxYear} · {planKey}</strong>
+      <p>Plan pay: {pay?.policy ? <>{planPayChoices[pay.policy]} · Modeled</> : pay ? pay.status === "known" ? "Recorded" : "Annual assumption" : "Review salary and annual records"}
+        {pay && <> · {formatExactMoney(pay.amount,"USD")}</>}</p>
+      {character === "roth_401k" && <p>Roth feature: {roth?.value === undefined ? "Review plan terms" : <>{roth.value ? "Yes" : "No"} · {roth.status === "modeled" ? "Assumed" : roth.status === "known" ? "Recorded" : "Annual assumption"}</>}
+        {roth?.value === false && ". This election cannot run."}</p>}
+      <small>Gross pay before withholding. Planning assumptions apply until changed. They do not confirm employer terms.</small>
+      {saved.plans.some(p => p.allocation.positionId === investmentId && p.incomeId === incomeId &&
+        p.allocation.policy.limits.some(b => b.bucketKey === "401k_additions:" + planKey)) ?
+        <button type="button" id="review-workplace" onClick={() => change({ personId, sponsorId: planKey, year: Number(fields.taxYear), investmentId })}>Review assumptions</button> :
+        <small> Save this election to customize assumptions.</small>}
+    </div>}
     <FinancialSection title="Annual eligibility facts" open={!!investmentId && !pay?.policy}>{input("taxYear", "Payroll contribution year")}
-      <AnnualFactsReview modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
-      <PayrollReadiness modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} investmentId={investmentId} incomeId={incomeId} accountId={String(destinationAccount?.account_id ?? "")} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
+      <AnnualFactsReview modeledRoth={modeledRoth} modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
+      <PayrollReadiness modeledRoth={modeledRoth} modeledPay={pay?.policy ? pay.amount : undefined} draft={draft} character={character} investmentId={investmentId} incomeId={incomeId} accountId={String(destinationAccount?.account_id ?? "")} scope={{ personId: String(destinationAccount?.owner_id ?? ""), householdId: String(objectEntries(draft, "Person").find(person => person.person_id === destinationAccount?.owner_id)?.household_id ?? ""), taxYear: Number(fields.taxYear), ...(planKey ? { sponsorId: planKey } : {}) }} />
     </FinancialSection>
     <label>When a contribution exceeds the limit<select aria-label="When a contribution exceeds the limit" value={excessPolicy} onChange={event => setExcessPolicy(event.target.value === "auto_cap" ? "auto_cap" : "reject")}><option value="reject">Stop and report the excess</option><option value="auto_cap">Reduce to the remaining allowance</option></select></label>
     <FieldHelp label="When a contribution exceeds the limit">Payroll excess policy chooses whether to reject an over-limit contribution or reduce it to the known remaining allowance. For example, if $100 remains and $150 is requested, reducing contributes $100. Missing eligibility facts still stay incomplete.</FieldHelp>
@@ -3845,9 +3871,11 @@ function PayrollContributionAuthoring({ draft, setDraft, initialInvestmentId, ch
         // another owner must remain revocable there, never become a second source.
         const original = contributionFactSources(draft).find(row => row.id === investment.contribution_model_id &&
           row.scope.personId === personId && row.scope.taxYear === resolved.taxYear && row.scope.sponsorId === planKey);
-        const { eligiblePlanCompensation: _resolvedPay, ...otherFacts } = resolved;
-        const facts = typeof original?.facts.eligiblePlanCompensation === "string"
-          ? { ...otherFacts, eligiblePlanCompensation: original.facts.eligiblePlanCompensation } : otherFacts;
+        const { eligiblePlanCompensation: _pay, planHasRoth: _feature, priorYearSponsorWages: _prior, ...otherFacts } = resolved;
+        const facts = { ...otherFacts,
+          ...(typeof original?.facts.eligiblePlanCompensation === "string" ? { eligiblePlanCompensation: original.facts.eligiblePlanCompensation } : {}),
+          ...(typeof original?.facts.planHasRoth === "boolean" ? { planHasRoth: original.facts.planHasRoth } : {}),
+          ...(typeof original?.facts.priorYearSponsorWages === "string" ? { priorYearSponsorWages: original.facts.priorYearSponsorWages } : {}) };
         setDraft(authorPayrollContributionPlan(draft, { primitiveId: typeof investment.contribution_model_id === "string" ? investment.contribution_model_id : randomId(), investmentId, incomeId, priority: Number(priority), character, calculation: kind === "fixed" ? { kind, amount } : kind === "percent" ? { kind, rate } : { kind, rate, compensationCapRate: capRate }, planKey, vestedFraction: character === "employer_401k" ? vested : "1", excessPolicy, ...(!character.endsWith("_hsa") ? { openingUnvestedQuantity: openingUnvested } : {}),
           contingentEvents: character !== "employer_401k" ? [] : [...(vestDate ? [{ eventId: existing?.events.find(event => event.kind === "vest")?.eventId ?? randomId(), kind: "vest" as const, date: vestDate }] : []), ...(forfeitDate ? [{ eventId: existing?.events.find(event => event.kind === "forfeit")?.eventId ?? randomId(), kind: "forfeit" as const, date: forfeitDate }] : [])],
           facts })); setError(undefined);
@@ -4008,6 +4036,8 @@ function ContributionCapacityPanel({ draft, forecast }: { draft: PersonalDraft; 
       <thead role="rowgroup"><tr role="row">{headings.map(title => <th role="columnheader" scope="col" key={title}>{title}</th>)}</tr></thead>
       <tbody role="rowgroup">{rows.map(row => <tr role="row" key={`${row.accountId}:${row.bucketIdentity}`}>
         <td role="cell" data-heading={headings[0]}>{objectLabel("Account", objectEntries(draft, "Account").find(item => item.account_id === row.accountId) ?? {})} / {row.bucketIdentity === "unconfigured" ? "No year selected" : row.year}
+          {row.modeledRoth && <p>Assumed Roth feature</p>}
+          {row.catchupPending && <p>Ordinary limit only · catch-up needs prior sponsor wages</p>}
           {row.modeledCompensation && <p>Modeled plan pay</p>}
           {row.provenance === "projected_current_law" && <p>Projected current law · {row.lawVersion}</p>}
         </td>

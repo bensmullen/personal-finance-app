@@ -653,18 +653,16 @@
     },
     "employer.plan_terms": {
       "default": "unknown",
-      "alternatives": "Dated evidence for Roth or match",
-      "classification": "source-only blocker",
-      "questions": [
-        1,
-        1
-      ],
-      "visibility": "owner when applicable",
-      "oracle": "u1bForecastReadiness.test.ts",
-      "journey": "personal-mvp.spec.ts"
+      "scenarioDefault": "Yes for modeled Roth 401(k), effective forward until changed",
+      "alternatives": "No, verified terms only, dated evidence. No inferred match.",
+      "classification": "annual source with separate scenario choice",
+      "questions": [1, 0],
+      "visibility": "election summary and Planning assumptions",
+      "oracle": "rothForward.test.ts",
+      "journey": "roth-forward.spec.ts"
     },
     "employer.eligible_pay": {
-      "default": "base salary only in new scenario",
+      "default": "base gross salary only in new and existing scenarios until changed",
       "alternatives": "Linked bonus, commission, overtime, custom subset or verified annual only",
       "classification": "calculated",
       "questions": [
@@ -1136,6 +1134,7 @@
     "planKey": "employer.plan_terms",
     "planHasRoth": "employer.plan_terms",
     "eligiblePlanCompensation": "employer.eligible_pay",
+    "rothPolicy": "employer.plan_terms",
     "payPolicy": "employer.eligible_pay",
     "payComponent": "employer.eligible_pay",
     "payYear": "employer.eligible_pay",
@@ -1465,6 +1464,7 @@
     "overrideReason",
     "payYear",
     "payYearOnly",
+    "rothPolicy",
     "payPolicy",
     "payComponent",
     "planKey",
@@ -1508,6 +1508,7 @@
       0,
       0
     ],
+    "rothPolicy": ["optional override", 0, 0],
     "payPolicy": [
       "optional override",
       0,
@@ -2339,6 +2340,11 @@
         "employer.eligible_pay"
       ],
       [
+        "select",
+        "{roth}",
+        "employer.plan_terms"
+      ],
+      [
         "input",
         "{single}",
         "employer.eligible_pay"
@@ -2451,7 +2457,7 @@
         "planKey",
         "payrollRate"
       ],
-      "qualification": "Two years of the same employer plan. Counts are manual value decisions. No new election until explicit Save. Existing plans still require a modeling choice."
+      "qualification": "Unconfigured saved or new scenario with a single compatible gross salary. Save remains explicit. Annual pay and Roth assumptions require zero confirmations. Real evidence remains annual."
     }
   ]
 }

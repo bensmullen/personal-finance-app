@@ -11,7 +11,7 @@ type HelpProps = {
 };
 function actionLabel(action: RecoveryAction) {
   switch (action.kind) {
-    case "assumptions": return "Review salary overrides";
+    case "assumptions": return action.workplace ? "Review assumptions" : "Review salary overrides";
     case "history": return "Review prior eligibility";
     case "comparison": return "Review comparison";
     case "review": return "Review evidence";
@@ -44,6 +44,33 @@ export function Correction({ issue, draft, act, priority = false }: HelpProps & 
   </div>;
 }
 
+// Keep each annual source, correction link and year in Error Logs. A
+// repeating model choice has just one editor and one summary per scope.
+export function workplaceSummaries(items: readonly RecoveryIssue[]) {
+  const summaries: RecoveryIssue[] = [];
+  const changes = new Map<string, { index: number; years: Set<string> }>();
+  for (const issue of items) {
+    const d = issue.evidence;
+    if (d?.category !== "contribution_annual_facts" || !d.taxYear || !d.allocationId || !d.personId || !d.sponsorId ||
+        !["ROTH_FEATURE_UNAVAILABLE","ROTH_FEATURE_REQUIRED","PLAN_COMPENSATION_REQUIRED"].includes(d.requirement ?? "")) {
+      summaries.push(issue);
+      continue;
+    }
+    const key = JSON.stringify([d.comparisonRunId,d.comparisonLeg,d.scenarioId,d.personId,d.sponsorId,d.incomeId,
+      d.accountId,d.positionId,d.allocationId,d.requirement,issue.action.kind]);
+    const prior = changes.get(key);
+    if (!prior) {
+      changes.set(key, { index: summaries.length, years: new Set([d.taxYear]) });
+      summaries.push(issue);
+    } else prior.years.add(d.taxYear);
+  }
+  for (const { index, years } of changes.values()) if (years.size > 1) {
+    const first = summaries[index]!;
+    summaries[index] = { ...first, remedy: first.remedy + " Affects " + years.size + " years. See Error Logs for each year." };
+  }
+  return summaries;
+}
+
 export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo, feedback, technical, back, context }: HelpProps & {
   items: readonly RecoveryIssue[];
   context: LogContext;
@@ -61,7 +88,8 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
   // preserves the draft, its disclosure and the original keyboard target.
   const close = () => { setExpanded(false); setLimit(10); };
   useLayoutEffect(close, [draft]);
-  const first = items[0];
+  const visible = workplaceSummaries(items);
+  const first = visible[0];
   const open = expanded && !!first;
   const list = useRef<HTMLElement>(null);
   // Focus when the disclosure is committed. A deferred callback can steal
@@ -82,7 +110,7 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
       {first && <button type="button" aria-expanded={open} aria-controls="forecast-issues" onClick={() => {
         if (open) close();
         else setExpanded(true);
-      }}>{open ? "Hide issues" : items.length === 1 ? "Review 1 issue" : "See all " + items.length + " issues"}</button>}
+      }}>{open ? "Hide issues" : visible.length === 1 ? "Review 1 issue" : "See all " + visible.length + " issues"}</button>}
       {back && <button type="button" onClick={back}>Back to forecast</button>}
       {partial && !open && <ErrorLogs draft={draft} act={act} items={items} context={context} />}
     </div>
@@ -92,12 +120,12 @@ export function ForecastHelp({ draft, act, items, stale, blocked, pending, undo,
     <section ref={list} id="forecast-issues" tabIndex={-1} hidden={!open} aria-label="All forecast issues">
       {open && <>
         {groups.map(group => {
-          const rows = items.slice(0, limit).filter(item => item.group === group);
+          const rows = visible.slice(0, limit).filter(item => item.group === group);
           return rows.length ? <section key={group}><h3>{group}</h3>
             {rows.map((issue, index) => <Correction key={issue.key ?? index} draft={draft} issue={issue} act={act} />)}
           </section> : null;
         })}
-        {items.length > limit && <button className="secondary" onClick={() => setLimit(count => count + 10)}>Show more issues</button>}
+        {visible.length > limit && <button className="secondary" onClick={() => setLimit(count => count + 10)}>Show more issues</button>}
         <details><summary>Technical recovery details</summary>
           <p>{technical}</p>
           {items.slice(0, limit).map(({ evidence }, index) => evidence && <p key={index}>

@@ -18,7 +18,7 @@ const groups: Readonly<Record<string, readonly string[]>> = {
   "investment.payroll": ["payrollDestination", "payrollSalary", "character", "method", "payrollAmount", "payrollRate", "matchCap", "payrollPriority", "vested", "vestDate", "forfeitDate"],
   "investment.annual_eligibility": ["excess", "taxYear"], "investment.contribution_projection": ["annualFacts"],
   "investment.past_usage": ["historicalHolding", "ytdDate", "ytdTotal", "ytdOrdinary", "ytdConfirmed"],
-  "employer.plan_terms": ["planKey", "planHasRoth"], "employer.eligible_pay": ["eligiblePlanCompensation", "payPolicy", "payComponent", "payYear", "payYearOnly"],
+  "employer.plan_terms": ["planKey", "planHasRoth", "rothPolicy"], "employer.eligible_pay": ["eligiblePlanCompensation", "payPolicy", "payComponent", "payYear", "payYearOnly"],
   "debt.mortgage_contract": ["totalPayments", "setupDebt", "principal", "current_balance", "interest_rate", "origination_date", "rate_type", "payment_frequency", "maturity_date", "collateral_id"],
   "debt.mortgage_funding": ["paymentAnchor", "mortgageFunding", "settlementPriority"], "debt.extra_refinance": ["extra_payment"],
   "property.asset": ["setupAsset", "asset_type", "acquisition_cost", "liquidity_class"], "property.valuation": ["valuation_method"],

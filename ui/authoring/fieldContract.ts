@@ -177,6 +177,7 @@ const rows: readonly Row[] = [
   ["overrideReason", "Reason for override", "Explain this temporary change to your plan.", "text", "scenario note", "One year away", "advanced"],
   ["payYear", "Plan pay year", "Inspect the selected year’s compensation and capacity.", "choice", "year", "2026", "advanced"],
   ["payYearOnly", "Only this year", "Restrict a compensation policy to one calendar year.", "choice", "year", "2026", "advanced"],
+  ["rothPolicy", "Roth availability", "Choose a planning assumption for this employer plan. Recorded terms take priority.", "choice", "scenario", "Yes", "advanced", ["planKey"]],
   ["payPolicy", "401(k) plan pay", "Choose modeled wages for this employer and plan. Recorded annual compensation takes priority.", "choice", "scenario", "Base salary only", "advanced", ["planKey"]],
   ["payComponent", "Included pay", "Select only gross earnings from this employer that count in the scenario.", "choice", "income source", "Annual bonus", "advanced", ["planKey"]],
   ["planKey", "Employer / plan group", "Related contributions share this employer's limit. Changing the name changes shared limits.", "text", "stable employer name", "Example Employer", "common", ["payrollDestination"]],

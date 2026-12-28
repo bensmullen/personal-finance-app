@@ -67,6 +67,11 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     assertModeledPayrollOccurrence(input.modeledPayroll, opening.accounts[input.depositAccountId], input);
     if (input.healthPremium !== undefined || input.householdWage !== undefined) return invalid("HOUSEHOLD_PAYROLL_HEALTH_REQUIRES_S4");
   }
+  if (!input.modeledPayroll && input.allocations.some(({ policy }) =>
+      policy.modeledWorkplace || policy.modeledPlanPay || policy.modeledRoth ||
+      policy.annualFacts?.some(row => row.status === "modeled" ||
+        row.sources.some(source => source.ruleVersion.startsWith("modeled-roth/") || source.ruleVersion.startsWith("modeled-pay/")))))
+    return invalid("Modeled workplace assumptions require a forecast salary");
   // Person-to-Person salary deposits remain supported for existing D1 family HSA.
   // Only Household-owned BANK income requires independently qualified D2 wage
   // or a compiler-issued modeled payroll witness.
@@ -117,6 +122,7 @@ export const payrollContributionCandidate = (opening: AuthoritativeState, input:
     if (allocation.policy.character === "employer_401k" || allocation.policy.character === "employer_hsa") { employers.push(allocation); continue; }
     if (!["traditional_401k", "roth_401k", "after_tax_401k", "employee_hsa"].includes(allocation.policy.character) || allocation.vestedFraction !== "1" || allocation.calculation.kind === "match") return invalid("Unsupported employee payroll contribution or vesting", allocation);
     const requested = allocation.calculation.kind === "fixed" ? allocation.calculation.amount : input.gross.times(percent(allocation.calculation.rate, message => invalid(message, allocation))).round(rounding);
+    if (requested.isZero()) continue;
     const decision = decideContribution(candidate, allocation.policy, allocation.accountId, input.at, requested, origin(allocation));
     if (decision.incompleteFacts) { diagnostics.push(...projectedContributionDiagnostics(allocation.policy, input.at, { ...origin(allocation), accountId: allocation.accountId })); continue; }
     appliedRuleIds.push(...decision.buckets.flatMap(bucket => [bucket.ruleId, ...(typeof bucket.facts.baseRuleId === "string" ? [domainId("tax-rule", bucket.facts.baseRuleId)] : [])]));

@@ -90,17 +90,17 @@ function AnnualFactDialog({ draft, setDraft, field, scope, close }: { draft: Per
     </aside>
   </div>;
 }
-export function AnnualFactsReview({ draft, character, scope, modeledPay }: { modeledPay?: string | undefined; draft: PersonalDraft; character: string; scope: FactScope }) {
+export function AnnualFactsReview({ draft, character, scope, modeledPay, modeledRoth }: { modeledRoth?: boolean | undefined; modeledPay?: string | undefined; draft: PersonalDraft; character: string; scope: FactScope }) {
   const open = useContext(OwnerEditor);
   const openingReference = useContext(OpeningReference);
   if (!scope.personId || !Number.isSafeInteger(scope.taxYear)) return <p>Choose an account and contribution year to review eligibility.</p>;
   return <details className="financial-section"><summary>Annual eligibility · {scope.taxYear}</summary><dl>{annualFieldsFor(character).map(field => {
     const resolved = resolveAnnualFinancialFact(draft, field, scope, openingReference), meta = financialField(annualFieldOwners[field].fieldKey);
-    return <div key={field} data-semantic-fact={resolved.semanticId}><dt>{meta.label} <details className="field-help"><summary role="button" aria-label={`Help for ${meta.label}`} title={`${meta.description} Example: ${meta.example}`}>?</summary><span role="note">{meta.description} Unit: {meta.unit}. Example: {meta.example}. {meta.suggestion}</span></details></dt><dd>{resolved.status === "true_conflict" ? "Conflicting sources" : resolved.value === undefined ? field === "eligiblePlanCompensation" && modeledPay !== undefined ? modeledPay + " USD · Modeled assumption" : "Not established" : factLabel(field, resolved.value)}{resolved.status === "assumed" && <small>Confirmed annual assumption</small>}
+    return <div key={field} data-semantic-fact={resolved.semanticId}><dt>{meta.label} <details className="field-help"><summary role="button" aria-label={`Help for ${meta.label}`} title={`${meta.description} Example: ${meta.example}`}>?</summary><span role="note">{meta.description} Unit: {meta.unit}. Example: {meta.example}. {meta.suggestion}</span></details></dt><dd>{resolved.status === "true_conflict" ? "Conflicting sources" : resolved.value === undefined ? field === "planHasRoth" && modeledRoth !== undefined ? (modeledRoth ? "Yes" : "No") + " · Planning assumption" : field === "eligiblePlanCompensation" && modeledPay !== undefined ? modeledPay + " USD · Modeled assumption" : "Not established" : factLabel(field, resolved.value)}{resolved.status === "assumed" && <small>Confirmed annual assumption</small>}
       {field !== "ageAtYearEnd" && <button type="button" onClick={() => open(field, scope)}>{resolved.status === "true_conflict" ? "Reconcile" : "Review"} {meta.label.toLowerCase()}</button>}
       {field === "ageAtYearEnd" && <small>From date of birth · Household & People</small>}
     </dd></div>;
-  })}</dl><small>Each value belongs to its named source editor; this summary does not edit a second copy. Later years need their own dated facts.</small></details>;
+  })}</dl><small>Each value belongs to its named source editor; this summary does not edit a second copy. Annual records apply to this year only. Scenario choices continue until changed.</small></details>;
 }
 export function AnnualFactsOwner({ draft, owner }: { draft: PersonalDraft; owner: "people" | "income" | "investment" }) {
   const open = useContext(OwnerEditor);

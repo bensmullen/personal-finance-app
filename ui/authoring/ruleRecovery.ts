@@ -6,6 +6,8 @@ import { financialField } from "./fieldContract.js";
 import type { RecoveryIssue } from "./forecastRecovery.js";
 
 const annual: Record<string, AnnualField> = {
+  ROTH_CATCHUP_PRIOR_WAGES_REQUIRED: "priorYearSponsorWages",
+  ROTH_FEATURE_UNAVAILABLE: "planHasRoth", ROTH_FEATURE_REQUIRED: "planHasRoth",
   PLAN_COMPENSATION_REQUIRED: "eligiblePlanCompensation", ROTH_CATCHUP_PLAN_AND_PRIOR_WAGES_REQUIRED: "planHasRoth",
   HSA_FULL_YEAR_ELIGIBILITY_AND_COVERAGE_REQUIRED: "hsaFullYearEligible", HSA_FAMILY_COVERAGE_REQUIRED: "hsaCoverage",
   HSA_FAMILY_ALLOCATION_REQUIRED: "hsaFamilyAllocation", HSA_FAMILY_ALLOCATION_EXCESS: "hsaFamilyAllocation",
@@ -70,6 +72,14 @@ export function ruleRecovery(d: DisplayDiagnostic, draft: PersonalDraft): Recove
       && (!annualFieldOwners[field].sponsor || d.sponsorId)) {
       const scope = { personId: d.personId, householdId: d.householdId, taxYear: Number(year), ...(d.sponsorId ? { sponsorId: d.sponsorId } : {}) };
       const resolved = resolveAnnualFinancialFact(draft, field, scope);
+      if (requirement === "ROTH_FEATURE_UNAVAILABLE" || requirement === "ROTH_FEATURE_REQUIRED") {
+        if (resolved.value === false) return { group: "Fix now", problem: prefix + "This plan’s annual record says Roth is unavailable.",
+          remedy: "Check the plan record or change the election.", action: { kind: "annual", field, scope } };
+        if (payroll && d.positionId && d.sponsorId) return { group: "Fix now",
+          problem: prefix + (requirement === "ROTH_FEATURE_REQUIRED" ? "Roth availability needs verified plan terms." : "The scenario excludes Roth contributions."),
+          remedy: "Review this plan’s assumption or annual record.",
+          action: { kind: "assumptions", workplace: { personId: d.personId, sponsorId: d.sponsorId, year: Number(year), investmentId: d.positionId } } };
+      }
       const actual = field === "planHasRoth" && resolved.value === true ? "priorYearSponsorWages"
         : field === "hsaFullYearEligible" && resolved.value === true ? "hsaCoverage" : field;
       const label = financialField(annualFieldOwners[actual].fieldKey).label;

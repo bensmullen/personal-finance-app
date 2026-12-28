@@ -2,7 +2,7 @@ import { accountingTransactionId, createAccountingLeg, createAccountingTransacti
 import { failValidation, issueCodes } from "../diagnostics/index.js";
 import { domainId } from "../identity/index.js";
 import { calculationTraceId, calculationTraceRef } from "../lineage/index.js";
-import { deriveD1ContributionCapacity, contributionCharacters, type ContributionCharacter, type D1CapacityKind, type D1ContributionFacts } from "../rules/contribution2026.js";
+import { workplaceCapacity, deriveD1ContributionCapacity, contributionCharacters, type ContributionCharacter, type D1CapacityKind, type D1ContributionFacts } from "../rules/contribution2026.js";
 import { contributionBucketIdentity, evaluateContributionBuckets, type ContributionBucketDecision } from "../rules/contribution.js";
 import { resolveContributionLimitBindings } from "../rules/resolver.js";
 import type { AnnualContributionLimitRule, RuleTarget } from "../rules/contracts.js";
@@ -20,6 +20,8 @@ export interface ContributionLimitBinding {
   readonly includedCharacters: readonly string[];
 }
 export interface ContributionPolicy {
+  readonly modeledWorkplace?: true;
+  readonly modeledRoth?: { readonly value: boolean; readonly from: number; readonly scenarioId: string };
   readonly modeledPlanPay?: { readonly policy: string; readonly incomeIds: readonly string[] };
   readonly forecastLawPolicy?: "projected_current_law";
   readonly character: ContributionCharacter;
@@ -93,13 +95,16 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
     if (binding.includedCharacters.length !== characters.length || characters.some(character => !binding.includedCharacters.includes(character))) return invalid("Statutory bucket must include all legally shared contribution characters", "includedCharacters", binding);
     if (["ira_shared", "roth_ira", "401k_elective", "hsa_individual"].includes(binding.kind) && (binding.target.targetType !== "person" || binding.target.targetId !== policy.personId)) return invalid("Participant statutory bucket must target the contributor", "personId", binding);
     if (binding.kind === "hsa_family" && (binding.target.targetType !== "household" || binding.target.targetId !== policy.householdId)) return invalid("Family HSA bucket must target the household", "householdId", binding);
-    const capacity = deriveD1ContributionCapacity(binding.kind, policy.facts);
+    const capacity = workplaceCapacity(binding.kind, policy.facts, policy.character, policy.modeledWorkplace);
     if (capacity.status !== "complete") return invalid(capacity.diagnostics.join(", "), "facts", binding);
     const bucket = `${binding.target.targetType}:${binding.target.targetId}:${binding.bucketKey}:${policy.facts.taxYear}`;
     if (Object.values(state.contributions ?? {}).some(entry => entry.buckets.some(prior => prior.identity === bucket && !prior.annualLimit.equals(capacity.capacity)))) return invalid("Conflicting annual facts for the same committed statutory bucket", "annualLimit", binding);
     return { id: domainId("tax-rule", contributionRuleIdAt(binding.ruleId, basePolicy, at)), kind: "annual_contribution_limit", target: binding.target, bucketKey: binding.bucketKey, includedCharacters: binding.includedCharacters,
       effectiveFrom: instant(`${policy.facts.taxYear}-01-01T00:00:00.000Z`), effectiveUntil: instant(`${policy.facts.taxYear + 1}-01-01T00:00:00.000Z`), calendarYear: policy.facts.taxYear, calendar: "utc", annualLimit: capacity.capacity,
       capacityFacts: { lawVersion: capacity.lawVersion, kind: binding.kind,
+        ...(capacity.catchupPending ? { catchupPending: true, ordinaryLimit: capacity.ordinaryCapacity.amount.toString() } : {}),
+        ...(policy.modeledRoth && policy.facts.taxYear === basePolicy.facts.taxYear && binding.kind === "401k_elective"
+          ? { rothBasis: "modeled-roth/v1:" + policy.modeledRoth.from, scenarioId: policy.modeledRoth.scenarioId } : {}),
         ...(policy.modeledPlanPay && policy.facts.taxYear === basePolicy.facts.taxYear && binding.kind === "401k_additions"
           ? { planCompensationBasis: "modeled-pay/v1:" + policy.modeledPlanPay.policy, planIncomeIds: JSON.stringify(policy.modeledPlanPay.incomeIds) } : {}),
         ...(policy.facts.lawProjection === undefined ? {} : { provenance: policy.facts.lawProjection, baseRuleId: binding.ruleId, baseYear: "2026", projectedYear: String(policy.facts.taxYear), projectionPolicy: "nominal_statutory_law", annualFacts: basePolicy.facts.taxYear === policy.facts.taxYear ? "explicit_year_facts" : "source_qualified_year_facts",
@@ -116,7 +121,7 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
   const qualifications: Record<string, { maximumAccepted: Money; qualifyingCeiling: Money; independentCapacity: Money }> = {};
   const elective = catalog.find(rule => rule.capacityFacts?.kind === "401k_elective");
   if (elective) {
-    const capacity = deriveD1ContributionCapacity("401k_elective", policy.facts);
+    const capacity = workplaceCapacity("401k_elective", policy.facts, policy.character, policy.modeledWorkplace);
     if (capacity.status !== "complete") return invalid("Elective-deferral facts are incomplete", "facts");
     const priorElective = Object.values(state.contributions ?? {}).filter(entry => entry.buckets.some(bucket => bucket.identity === contributionBucketIdentity(elective)));
     const ordinaryUsed = priorElective.reduce((sum, entry) => sum.plus(entry.buckets.find(bucket => bucket.identity.includes(":401k_additions:"))?.amount ?? entry.amount), Money.zero(requested.currency));
@@ -125,6 +130,8 @@ export const decideContribution = (state: AuthoritativeState, policy: Contributi
     for (const rule of catalog.filter(rule => rule.capacityFacts?.kind === "401k_additions")) {
       const additionsRemaining = remaining(rule.annualLimit, used(rule));
       const nonCatchup = min(additionsRemaining, ordinaryRemaining);
+      if (capacity.catchupPending && requested.compare(nonCatchup) > 0)
+        return invalid("ROTH_CATCHUP_PRIOR_WAGES_REQUIRED", "facts", policy.limits.find(b => b.kind === "401k_elective"));
       const mandatoryRoth = capacity.rothCatchupRequired && policy.character === "traditional_401k";
       if (mandatoryRoth && policy.excessPolicy === "reject" && requested.compare(nonCatchup) > 0) return invalid("Applicable catch-up deferrals must be Roth", "character");
       qualifications[rule.id] = { maximumAccepted: min(requested, mandatoryRoth ? nonCatchup : nonCatchup.plus(catchupRemaining)), qualifyingCeiling: nonCatchup,

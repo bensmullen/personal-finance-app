@@ -44,7 +44,11 @@ describe("Scenario pay is never annual evidence", () => {
     expect(restored.objects.Transaction).toEqual(original.objects.Transaction);
   });
   it("requires a scenario, respects same-year confirmed zero and includes only linked employer components", () => {
-    expect(planningReview(createFlagshipHouseholdDraft()).eligible(group,2026)).toBeUndefined();
+    const legacy = createFlagshipHouseholdDraft();
+    expect(planningReview(legacy).eligible(group,2026)).toMatchObject({ amount: "54334.04", status: "modeled" });
+    expect(planning(legacy)).toBeUndefined();
+    const verified = savePlanning(legacy, { ...newPlanning(), defaultPay: "verified" }, key);
+    expect(planningReview(verified).eligible(group,2026)).toBeUndefined();
     const draft = model(), bonusId = integratedId(854);
     const withBonus = { ...draft, objects: { ...draft.objects, Income: [...objects(draft,"Income"),
       { ...objects(draft,"Income")[0]!, income_id: bonusId, income_type: "bonus", amount: "250", related_event_id: null, growth_model_id: null }] } };
@@ -96,6 +100,8 @@ it("rebuilds only forecast additions on a fresh worker at 1, 12 and 24 months wi
     expect(resolveAnnualFinancialFact(draft,"eligiblePlanCompensation",scope).status).toBe("missing");
     expect(exportPersonalModelJson(draft)).toEqual(original);
     bytes.push(JSON.stringify(result.contributionCapacities).length);
+    expect(bytes.at(-1)!).toBeLessThan(result.contributionCapacities.length * 1024);
+    expect(result.contributionCapacities.filter(r=>r.modeledRoth)).toHaveLength(months === 24 ? 2 : 1);
   }
   expect(bytes[2]!).toBeLessThan(bytes[1]! * 3);
 }, 30000);

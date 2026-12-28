@@ -5,7 +5,16 @@ const modulePath = new URL("../tools/roadmap/goal-issue-metadata.mjs", import.me
 const tracePath = new URL("../tools/roadmap/verify-issue-stage-register.mjs", import.meta.url).href;
 const { bodyDigest, compareLiveShadow, exportLegacy, metadataBody, observeInventory, parseIssueMetadata,
   planMigrationBatch, projectMetadata, restoreLegacy, resumeMigrationBatch, shadowReport, transitionMetadata } = await import(modulePath);
-const { readIssueInventory, traceability } = await import(tracePath);
+const { readIssueInventory, traceability, pendingClassification } = await import(tracePath);
+it("reports a newly opened issue pending in the implementation PR without relaxing merge or release coverage", () => {
+  const gap = { coverage: "incomplete", uncovered_open: [4001] };
+  expect(pendingClassification(gap, "issues", "4001")).toBe(true);
+  for (const event of ["pull_request","schedule","workflow_dispatch"])
+    expect(pendingClassification(gap,event,"4001")).toBe(false);
+  expect(pendingClassification(gap,"issues","4002")).toBe(false);
+  expect(pendingClassification({...gap,uncovered_open:[4001,4002]},"issues","4001")).toBe(false);
+});
+
 const repository = "bensmullen/personal-finance-app";
 const register = JSON.parse(readFileSync(new URL("../docs/development/milestone-issue-register.json", import.meta.url), "utf8"));
 const imported = exportLegacy(register, repository);

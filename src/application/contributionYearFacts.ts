@@ -1,7 +1,7 @@
 import type { PortableModelEnvelope, JsonValue } from "../model/modelVersion.js";
 import type { ContributionPolicy, SourceQualifiedContributionYear } from "../simulation/contributions.js";
 import type { D1ContributionFacts } from "../rules/contribution2026.js";
-import { deriveD1ContributionCapacity } from "../rules/contribution2026.js";
+import { deriveD1ContributionCapacity, workplaceCapacity } from "../rules/contribution2026.js";
 import { parseContributionFacts } from "./compiler/contributionAuthoring.js";
 import { resolveAnnualFinancialFact, type AnnualField } from "./financialFacts.js";
 import type { FilingStatus } from "../rules/tax/contracts.js";
@@ -59,13 +59,13 @@ export function withContributionYearSchedule(model: PortableModelEnvelope, polic
 
 /** Advisory check for a draft election. It cannot establish usage, authorize a
  * posting or project a year of law on the user's behalf. */
-export function payrollPrerequisiteDetails(character: string, values: import("./compiler/contributionAuthoring.js").AuthoredContributionFacts) {
+export function payrollPrerequisiteDetails(character: string, values: import("./compiler/contributionAuthoring.js").AuthoredContributionFacts, modeled = false) {
   const facts = parseContributionFacts({ ...values });
   const kinds: import("../rules/contribution2026.js").D1CapacityKind[] = character.endsWith("_hsa")
     ? ["hsa_individual"] : character === "traditional_401k" || character === "roth_401k"
       ? ["401k_additions","401k_elective"] : ["401k_additions"];
   return kinds.flatMap(kind => {
-    const capacity = deriveD1ContributionCapacity(kind, facts);
+    const capacity = modeled && character === "roth_401k" ? workplaceCapacity(kind, facts, character, true) : deriveD1ContributionCapacity(kind, facts);
     return capacity.status === "incomplete" ? capacity.diagnostics.map(requirement => ({ruleKind:kind, requirement})) : [];
   });
 }

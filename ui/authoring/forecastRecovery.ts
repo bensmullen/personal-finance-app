@@ -21,7 +21,7 @@ export type RecoveryAction =
   | { kind: "activity"; eventId: string; holdingId: string; field: string }
   | { kind: "schedule"; id: string; goal:"draw"|"premium"; field: string }
   | { kind: "review" }
-  | { kind: "assumptions" }
+  | { kind: "assumptions"; workplace?: { personId: string; sponsorId: string; year: number; investmentId: string } }
   | { kind: "setup"; target: string }
   | { kind: "entity"; target: DiagnosticTarget }
   | { kind: "filing"; personId: string; year: string }

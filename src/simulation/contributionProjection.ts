@@ -2,7 +2,7 @@ import { contributionEvidence, type ContributionOrigin } from "./contributionEvi
 import type { ContributionPolicy } from "./contributions.js";
 import type { Instant } from "../time/index.js";
 import { domainId } from "../identity/index.js";
-import { deriveD1ContributionCapacity } from "../rules/contribution2026.js";
+import { workplaceCapacity } from "../rules/contribution2026.js";
 import { taxDiagnostic } from "./tax/contracts.js";
 import { Money } from "../values/index.js";
 
@@ -50,7 +50,7 @@ export function projectedContributionDiagnostics(policy: ContributionPolicy, at:
   const kinds = policy.limits.filter(binding => binding.includedCharacters.includes(policy.character)).map(binding => binding.kind);
   const selected = selectedFacts(policy, at);
   const missing = [...new Set([...selected.problems, ...kinds.flatMap(kind => {
-    const capacity = deriveD1ContributionCapacity(kind, projected.facts);
+    const capacity = workplaceCapacity(kind, projected.facts, policy.character, policy.modeledWorkplace);
     return capacity.status === "incomplete" ? capacity.diagnostics : [];
   })])];
   return missing.map(requirement => ({ ...taxDiagnostic("contribution_annual_facts", `${projected.facts.taxYear} ${policy.character.replaceAll("_", " ")} capacity/tax treatment is incomplete: ${requirement}. Future contributions are not executed. Review that year's named income, employer, tax or health-coverage source; base-year facts are not reused automatically.`, "US:FEDERAL", policy.personId), taxYear: String(projected.facts.taxYear),

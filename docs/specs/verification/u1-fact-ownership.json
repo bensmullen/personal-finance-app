@@ -726,7 +726,7 @@
         "Settings → Household & People",
         "Plan → Current Plan"
       ],
-      "resolution_policy": "one plan-level editor, not repeated for every holding, employee and match contribution",
+      "resolution_policy": "Annual records remain at the plan owner. Planning alone edits the separate hypothetical Yes, No or verified-only policy from the selected year for this scenario, person and plan. Recorded No blocks a Roth election.",
       "delivery_gate": "U1"
     },
     {
@@ -744,7 +744,7 @@
         "Money → Income",
         "Plan → Current Plan"
       ],
-      "resolution_policy": "Actual eligibility requires real same-scope plan evidence. Under PFA-UX-021 new scenarios model base salary only by default. An explicit component policy may replace this for the person, sponsor/plan and year. Prefer scoped evidence and reject conflicts. Forecast-only amounts never become actual pay or posting authority.",
+      "resolution_policy": "Actual eligibility requires real same-scope plan evidence. Under PFA-UX-021 new and existing scenarios model base gross salary only by default. Planning owns forward changes for that scenario, person, sponsor/plan and active salary links. Prefer scoped evidence and reject conflicts. Forecast-only amounts never become actual pay or posting authority.",
       "delivery_gate": "U1"
     },
     {

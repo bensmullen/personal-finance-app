@@ -138,6 +138,14 @@ export function traceability({ registry, imported, observations, authority = "le
   return { ...report, authority, coverage: report.uncovered_open.length === 0 ? "complete" : "incomplete" };
 }
 
+// An issue event observes main before its implementation can add the row.
+// Keep the report incomplete and the missing IDs visible. PR and release
+// checks always require full coverage, including this same issue.
+export function pendingClassification(report, eventName, issueNumber) {
+  return eventName === "issues" && report.coverage === "incomplete" &&
+    report.uncovered_open.length === 1 && String(report.uncovered_open[0]) === issueNumber;
+}
+
 async function main() {
   const registry = JSON.parse(readFileSync(new URL("../../docs/development/milestone-issue-register.json", import.meta.url), "utf8"));
   const imported = exportLegacy(registry, repository);
@@ -157,7 +165,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(JSON.stringify(report, null, 2));
     if (report.coverage === "incomplete") {
       console.error(`Unregistered open GitHub issues: ${report.uncovered_open.map(n => `#${n}`).join(", ")}`);
-      process.exitCode = 1;
+      if (pendingClassification(report, process.env.GITHUB_EVENT_NAME, process.env.TRACE_ISSUE_NUMBER)) {
+        console.warn("::warning::Include this pending classification in the implementation PR before merge.");
+      } else process.exitCode = 1;
     }
   } catch (error) {
     // Only emit controlled diagnostics. Provider JSON, issue text and tokens stay private.
