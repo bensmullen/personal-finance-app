@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "as_of": "2026-12-27",
+  "as_of": "2026-12-28",
   "authority": "Roadmap issue allocation during metadata shadow. Financial meaning remains in controlled specifications. GitHub provides live issue observations; acceptance requires separate evidence.",
   "lifecycle": "Every new non-learning product, bug, milestone or framework issue must be registered at creation and linked to an owner stage and first mandatory closeout gate. Deferred means explicitly gated, not forgotten. Closing or moving an issue requires reconciliation here and in roadmap. U1 handoff completed: #94 is superseded by #120 after PR #98 merged; only #120 holds final U1/D1 owner acceptance. #94 technical closeout is not U1 UAT approval; all historical #94 dependency edges now point to #120. D2 parallel reallocation 2026-10-17: #103's unimplemented retirement distribution/RMD scope is consolidated into #146; backend #146/#147/#148 may overlap U1 #120 after approved financial contracts and #149 shared interface freeze. #149 alone owns deferred cross-domain/UI seams and final D2-D acceptance. #114 is merged preparation, not D2 functionality. U1B-C #142 closed after PR #157 merged; U1B-D #161 newly allocated to its own stage, implementation sequential after merged registration PR, not blocked by final #120 UAT. U1B-E requires separate later authorization.",
   "stage_gates": {
@@ -8,7 +8,8 @@
       "stage": "U1 / D1 final acceptance",
       "blocking_transition": "Declare D1/U1B UI product accepted only after #120 uncoached PM UAT proves user journeys and financial forecast semantics end-to-end for integrated D1 and supported D2, with source handshakes owned by D2-D #149. Technical checkpoint merges do not imply acceptance.",
       "required_issue_numbers": [
-        120
+        120,
+        498
       ]
     },
     "D2": {
@@ -303,7 +304,8 @@
       "owner_stage": "U1",
       "blocking_gate": "D1_U1",
       "depends_on": [
-        493
+        493,
+        498
       ],
       "spec_requirement_ids": [
         "PFA-DET-013",
@@ -1590,6 +1592,26 @@
         "PFA-UX-024"
       ],
       "scope": "PM UAT defect after merged #492: deliver always-discoverable cross-screen forecast diagnosis with constructive next action, direct deep-link/focus repair, preserved user inputs, safe bounded Undo, truthful stale/external-source/worker/financial limits, and 1440/390/200%-text real-browser UAT evidence under #120. No additional financial/issuer authority, RMD #350 remains NO-GO."
+    },
+    {
+      "issue_number": 498,
+      "owner_stage": "U1B-forecast-derived-financial-facts-and-overrides",
+      "blocking_gate": "D1_U1",
+      "depends_on": [],
+      "spec_requirement_ids": [
+        "PFA-DET-014",
+        "PFA-DET-015",
+        "PFA-UX-016",
+        "PFA-UX-017",
+        "PFA-UX-018",
+        "PFA-UX-019",
+        "PFA-UX-020",
+        "PFA-UX-021",
+        "PFA-UX-022",
+        "PFA-UX-023",
+        "PFA-UX-024"
+      ],
+      "scope": "PM UAT derived-state capability: remove repeat entry of supported projected annual salaries and other calculable onboarding/forecast facts, show provenance and reactive P03/P08 model results, permit scoped dated future overrides, derive 401(k) plan-eligible compensation only with established same-plan rules or explicit source-bounded modeling assumptions, protect missing authority/tax/RMD and final worker/reference. Original #498; final uncoached UAT #120 remains owner."
     }
   ],
   "legacy_open_task_reconciliation": {
